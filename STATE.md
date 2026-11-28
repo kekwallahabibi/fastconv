@@ -4,17 +4,17 @@
 ## Snapshot
 | Item | Value |
 | :--- | :--- |
-| Product | `fastconv` 0.1.0 · edition 2024 · AGPL-3.0-only · pre-merge / pre-review branch `feat/image-stack-to-video` (Feature 6/6: `fastconv stack` still-image stack → MP4/MKV/AVI/MOV/TS video on CPU & NVENC, H.264/HEVC/AV1/VP9/MJPEG) · 5 crates |
+| Product | `fastconv` 0.1.0 · edition 2024 · AGPL-3.0-only · merged `origin/main` `90ab1f19` (all 6 queued features: #40 CLI codec validation errors, #41 video→audio extraction, #42 add external audio to video, #43 still-frame extraction, #44 image stack → GIF/WebP, #45 image stack → video CPU & NVENC) · 5 crates |
 | Verify | `cargo xtask verify` green — **856** default tests (42 cli + 3 audio_codecs + 13 cli_help + 4 frames + 9 stack + 6 validation_errors + 7 video_add_audio + 5 video_extract + 131 domain + 460 pipeline + 154 probe + 22 xtask), **569** `--features nvenc` tests (42 cli + 3 audio_codecs + 13 cli_help + 4 frames + 9 stack + 6 validation_errors + 7 video_add_audio + 5 video_extract + 480 pipeline); 273 deps license-checked; fmt + clippy `-D warnings` clean (default and nvenc); no-FFmpeg/ffprobe scanner clean in `crates/` |
-| Release binary | default **28,854,056 B (27.52 MiB)**; `--features nvenc` **29,537,192 B (28.17 MiB)** — `strip = true`, `lto = "fat"`, `codegen-units = 1`, `opt-level = 3` (both re-built on this branch; unstripped sizes retained from the prior snapshot, not re-measured) |
+| Release binary | default **28,855,848 B (27.52 MiB)**; `--features nvenc` **29,543,400 B (28.17 MiB)** — `strip = true`, `lto = "fat"`, `codegen-units = 1`, `opt-level = 3` (both re-built on merged `90ab1f19`; unstripped sizes retained from the earlier binary-shrink snapshot, not re-measured here) |
 
 ## Build size
 | Profile | Stripped | Unstripped | Strip reduction |
 | :--- | ---: | ---: | ---: |
-| `default` | 28,854,056 B (27.52 MiB) | 33,745,336 B (32.18 MiB) | −14.5% |
-| `--features nvenc` | 29,537,192 B (28.17 MiB) | 34,472,792 B (32.88 MiB) | −14.3% |
+| `default` | 28,855,848 B (27.52 MiB) | 33,745,336 B (32.18 MiB) | −14.5% |
+| `--features nvenc` | 29,543,400 B (28.17 MiB) | 34,472,792 B (32.88 MiB) | −14.3% |
 
-Profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true` (stripped) / `strip = none` (unstripped). Stripped sizes re-measured on this branch; unstripped sizes retained from the prior binary-shrink snapshot (not re-measured for Feature 6) and the percentages recomputed against them.
+Profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true` (stripped) / `strip = none` (unstripped). Stripped sizes re-measured on merged `90ab1f19`; unstripped sizes are retained from the earlier binary-shrink snapshot (not re-measured) and the percentages are recomputed against them.
 
 ## CLI
 | Command | Form |
@@ -62,173 +62,176 @@ Profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true` (st
 - Lints: `unsafe_code = "forbid"`, `unwrap_used`/`expect_used`/`panic`/`todo`/`unimplemented`/`dbg_macro` = `deny`, `clippy::pedantic = "warn"`; pipeline relaxes unsafe only under `--features nvenc`, confined to narrowly scoped `#[allow(unsafe_code)]` FFI blocks in `gpu/nvenc.rs` and `gpu/nvdec.rs`.
 - AGPL-3.0-only; 273 deps permissive/AGPL-compatible; `GPL-2.0-only` rejected (Classpath exception allowed).
 - RAM caps (actual constants): JXL/AVIF ≤8 image workers, HEIC ≤8 image workers (RGB/RGBA scratch + HEVC tile state), AVIF inner threads ≤8, MP4 faststart ≤64 MiB in-memory (stream above), ≤8 animation workers, ≤2 CPU video file workers, 1 GiB decoded/track, 512 MiB PCM/file, 1 GiB PCM/batch.
-- Turing reality: NVENC = HEVC-intra (HEIC) only on the GPU path; CPU HEIC (`heifer`) works on any host; no HW encoders for webp/jpeg/png/bmp/qoi/tiff/jxl/avif/gif/ico/pnm; AV1 CPU-decode; image Vulkan rejected. GPU probe Linux-only (DRM sysfs + NVIDIA procfs).
+- Turing reality: NVENC = HEIC-intra (HEIC) only on the GPU path; CPU HEIC (`heifer`) works on any host; no HW encoders for webp/jpeg/png/bmp/qoi/tiff/jxl/avif/gif/ico/pnm; AV1 CPU-decode; image Vulkan rejected. GPU probe Linux-only (DRM sysfs + NVIDIA procfs).
 - Video→audio extraction is CPU-only: `fastconv audio <video.mp4> <out> --codec …` demuxes + decodes the selected audio track (default 0) in-process; out-of-range `--track` and GPU backends are rejected explicitly, no silent CPU fallback.
 - External audio is a validated boundary input (`probe/video.rs`): decoded once into the target codec's native format, resampled/remixed as needed, and muxed alongside packet-copied video; `--acodec copy/none`, directory batches, animation containers, duplicate/missing paths and target aliases are rejected before any output is created. `--replace-audio` is opt-in and drops all source audio tracks. Matroska targets reject MP4 presentation edits Matroska cannot represent (no silent timestamp corruption).
 
-## Benchmarks — canonical 2026-11-28 (pre-merge / pre-review branch run, Feature 6 `fastconv stack` → video)
-Host: `Intel Core i7-6700` (4C/8T AVX2/FMA, 32023 MiB) + `RTX 2060` (6 GB, driver `620.73.04`); `ffmpeg n9.1`; all runs serial.
+## Benchmarks — canonical 2026-11-28 (post-merge `origin/main` `90ab1f19`, all six features merged)
+Host: `Intel Core i7-6700` (4C/8T AVX2/FMA, 32023 MiB) + `RTX 2060` (6 GB, driver `620.73.04`); `ffmpeg n9.1`; rustc/cargo `1.100.0`, gcc `16.2.1`; all runs serial.
 
-- Provenance (this snapshot): branch `feat/image-stack-to-video`, HEAD `b981d9b709d95bf0bc9fcfdd6445c64eeeea4a7c`, pre-`STATE.md` `git diff | sha256sum` = `47ed1a963ea20a199307c8d8d0293325685c2e0d723315acd098493adaa28fa0` (12 modified source/test files, captured before this `STATE.md` edit, not reproducible from a merged HEAD). `target/release/fastconv probe` reported `Intel(R) Core(TM) i7-6700 CPU @ 3.40GHz` (4C/8T, x86:avx2+fma, 32023 MiB) and `NVIDIA GeForce RTX 2060` (driver `620.73.04`), media backends `nvenc [encode+decode]` and `vaapi [decode-only]`; `ffmpeg -version` = `ffmpeg version n9.1`; rustc/cargo `1.100.0`, gcc `16.2.1`. Runs 14:35–15:07 CET. `STATE.md` was updated after the runs; no code file was modified by the benchmark. One initial `cargo xtask verify` attempt hit a transient SIGSEGV in the parallel `--features nvenc` pipeline tests; the exact failing step passed cleanly on retry (480/480) and the full post-edit verify is green — no code change was made.
-- Commands: `cargo xtask gen-fixtures`; `cargo build --release -p fastconv-cli` and `cargo build --release -p fastconv-cli --features nvenc` (pre-built because a cold release build exceeds the 180 s guard; binaries copied to a temporary directory outside the worktree); `timeout -k 10 180s cargo xtask bench --nvenc` and `timeout -k 10 180s cargo xtask bench --remux` (both green); `TMPDIR=/tmp timeout -k 10 300s cargo xtask verify` (green). New `fastconv stack` → video workloads (no `xtask bench` target): the PNG stack was generated once with `fastconv frames fixtures/video_1080p60.mp4 <tmp>/frames --every 10 --to png --threads 4` (60 × 1920×1080 PNG, 22,353,029 B total), then warmup + 3 serial measured runs/side with `python3 <tmp>/bench_stack.py --reps 3` (median wall time, max `VmHWM`). Exact flags: `fastconv stack <dir> out.mp4 --fps 15 --vcodec h264|hevc --quality 80 --backend cpu|nvenc`; `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v libx264 -preset medium -qp 17 -pix_fmt yuv420p -g 15 -bf 0 out.mp4` (CPU; Q=80 → QP 17, GOP 15, IP-only like fastconv); `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v h264_nvenc|hevc_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0 -bf 3 -b_ref_mode middle -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 16 -g 30 -pix_fmt yuv420p out.mp4` (NVENC; Q=80 → CQ 23, GOP 30 at 15 fps, identical knobs to fastconv's P4/HQ config). Image, audio, frames, add-audio and animation rows are retained verbatim from the prior snapshot (not re-run on this branch: this feature changes only the `stack` → video path and the two required regression paths were re-run). Scratch files under a temporary directory outside the worktree were removed after the runs and are not cited as permanent paths.
-- Peak RAM: `/usr/bin/time` is not installed on this host, so peak RSS was sampled from `VmHWM` in `/proc/<pid>/status` every 1 ms during every run (identical source to the xtask harness's `sample_proc_peak_rss_bytes`); the maximum across the 3 measured runs is reported. Median wall time includes process launch, matching the harness methodology. `stack` throughput uses the 22,353,029 B PNG stack (22.35 MB) as input and counts all 60 emitted frames for FPS.
-- Validation: NVENC 4/4 (600 frames / 10 s, 1920x1080, B-frames 295, `dts_ok=true`, clean decode, H.264 50.72 dB / HEVC 47.62 dB, explicit `gpu:nvdec+nvenc on NVIDIA GeForce RTX 2060`, no CPU fallback); remux 4/4 codec-copy (`aac`+`h264`, 1920x1080, 600 frames, no decoder errors). New `stack` → video: 24/24 validated outputs (6 sides × warmup + 3 measured runs), every one `h264`/`hevc` in an MP4 container at 1920×1080, exactly 60 frames and 4.000 s duration, `ffmpeg -v error -f null -` clean, and PSNR measured against the source PNG stack. Every fastconv NVENC run printed `gpu:nvenc on NVIDIA GeForce RTX 2060` (no silent CPU fallback). Image/audio/frames/animation validation counts below are retained from the prior snapshot.
-- Regression verdict: **both required harness checks green, no correctness regression.** NVENC H.264 1925.6 vs 2040.8 ms (1.06x) and HEVC 2040.6 vs 2117.1 ms (1.04x), vs 1884.6/1968.8 and 2010.0/2113.4 ms in the prior snapshot — both tools ~2% slower in absolute terms (machine drift), with identical 600-frame/10 s/1920×1080 validation, 295 B-frames, `dts_ok=true`, clean decode and 50.72/47.62 dB PSNR. Remux 17.6/26.3 vs 104.8/96.6 ms (5.95x/3.67x), codec-copy validation unchanged. New `fastconv stack` → video results: **1.22x (CPU H.264), 1.40x (NVENC H.264), 1.21x (NVENC HEVC)** faster than ffmpeg at matched QP/CQ with output sizes within 2.0% and PSNR within 0.4 dB (NVENC) / higher (CPU). All 24 outputs validated; no runs were discarded or cherry-picked.
+- Provenance: measured directly on clean `origin/main` HEAD `90ab1f198335f731a24612b6b864f9b1b42c0c06` in branch `docs/rebenchmark-main` (zero code diffs — the only change in the PR is this `STATE.md`). `target/release/fastconv probe` (both default and `--features nvenc` builds) reported `Intel(R) Core(TM) i7-6700 CPU @ 3.40GHz` (4C/8T, x86:avx2+fma, 32023 MiB) and `NVIDIA GeForce RTX 2060` (driver `620.73.04`), media backends `nvenc [encode+decode]` and `vaapi [decode-only]`; `ffmpeg -version` = `ffmpeg version n9.1`. Release binaries: default 28,855,848 B, `--features nvenc` 29,543,400 B. Runs 16:08–16:45 CET; no code file was modified by the benchmark.
+- Commands: `cargo xtask gen-fixtures`; `cargo build --release -p fastconv-cli` and `cargo build --release -p fastconv-cli --features nvenc` (pre-built and copied outside the worktree because a cold release build exceeds the guard); `timeout -k 10 320s cargo xtask bench`, `... bench --audio`, `... bench --nvenc`, `... bench --remux` (all four green); `TMPDIR=/tmp/opencode cargo xtask verify` (green). The first image run under the skill's 180 s guard hit the timeout immediately after the last NVENC-HEIC validation, before writing its report; that partial run was discarded (not cherry-picked) and a fresh complete serial run under a 320 s guard produced every image number below. Custom workloads with no `xtask bench` target (video→audio, add-audio, frames, stack→animation, stack→video, CPU HEIC) used a serial 3-run helper (warmup + 3 runs for stack→video): median wall time including process launch and peak RSS from `VmHWM` in `/proc/<pid>/status` sampled every 1 ms — the same source as the xtask harness's `sample_proc_peak_rss_bytes`. `/usr/bin/time` is unavailable on this host. Exact flags are in every table row.
+- Validation: image 20/20 per harness row, exact `3840x2160`, lossless rows exact RGB, lossy rows PSNR in the same band; audio 34/34 outputs (ffprobe codec/rate/channels/duration) plus 18/18 native content checks (3 bit-exact 5,760,000-sample roundtrips, five lossy SNRs, 9/9 batch tracks); NVENC 4/4 (600 frames / 10 s, 1920×1080, 295 B-frames, `dts_ok=true`, clean decode, H.264 50.72 dB / HEVC 47.62 dB, explicit `gpu:nvdec+nvenc on NVIDIA GeForce RTX 2060`, no CPU fallback); remux 4/4 codec-copy (`aac`+`h264`, 600 frames, no decoder errors). Custom: every 60-frame output is exactly 1920×1080 (video) / 480×270 (animation) with a clean `ffmpeg -v error -f null -` decode; 24/24 stack-video outputs (warmup + 3 runs × 6 sides) validated and every fastconv NVENC run printed `gpu:nvenc on NVIDIA GeForce RTX 2060`; audio-extraction outputs are 48 kHz stereo, 10.000 s (10.0065 s Opus) with clean decodes; animation extraction is bit-exact (infinite PSNR) and the four video-extraction rows are 48.20 / 48.16 / 41.73 dB cross-tool PSNR; CPU HEIC decoded 20/20 at full 3840×2160 (35.39 dB mean PSNR).
 
-### `fastconv stack` — 60 × 480×270 PNG → animated GIF / WebP, 15 fps, Q=80, 3 serial runs/side (median time, max VmHWM)
-Input: 60 PNG frames (1,835,569 B total) generated once from `fixtures/video_1080p60.mp4`; both opponents receive the identical stack. Fastconv binary: default `cargo build --release -p fastconv-cli` (CPU-only path, no `--features nvenc` required). Exact flags are in the Commands line above.
-
-| Workload | Tool — exact flags | Time (ms) | FPS | MB/s (input) | Peak RAM | Input | Output | PSNR vs source | Speedup |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 60 PNG → animated GIF | `fastconv stack <dir> out.gif --fps 15 --quality 80` | 319.75 | 187.64 | 5.74 | 27.25 MiB | 1.84 MB | 921,910 B | 37.48 dB | **1.86x** |
-| 60 PNG → animated GIF | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -vf "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" out_ff.gif` | 595.82 | 100.70 | 3.08 | 97.93 MiB | 1.84 MB | 692,061 B | 40.23 dB | Baseline |
-| 60 PNG → animated WebP | `fastconv stack <dir> out.webp --fps 15 --quality 80` | 174.84 | 343.17 | 10.50 | 38.11 MiB | 1.84 MB | 342,294 B | 30.06 dB | **4.26x** |
-| 60 PNG → animated WebP | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v libwebp_anim -quality 80 -loop 0 out_ff.webp` | 745.07 | 80.53 | 2.46 | 64.19 MiB | 1.84 MB | 329,956 B | 29.99 dB | Baseline |
-
-All 3 run times (ms): GIF fastconv 304.85 / 320.52 / 319.75, ffmpeg 589.47 / 619.33 / 595.82; WebP fastconv 176.74 / 170.18 / 174.84, ffmpeg 731.82 / 745.07 / 767.30. Peak RAM is the maximum `VmHWM` over the 3 runs. Every output decoded to 60/60 frames at 480×270 with a clean `ffmpeg -v error -f null -` pass and was byte-identical across runs. WebP is a matched-quality comparison (30.06 vs 29.99 dB, sizes within 3.7%); GIF is not quality-matched — see caveats. These animation rows are retained unchanged from the prior snapshot; Feature 6 adds the video table below without altering the animation path.
-
-### `fastconv stack` → MP4 video — 60 × 1920×1080 PNG, 15 fps, Q=80, warmup + 3 serial runs/side (median time, max VmHWM)
-Input: one 60-frame 1920×1080 PNG stack (22,353,029 B) generated from `fixtures/video_1080p60.mp4` with `fastconv frames --every 10 --to png`; both opponents receive the identical stack. Fastconv CPU binary is `cargo build --release -p fastconv-cli`, NVENC binary is `cargo build --release -p fastconv-cli --features nvenc`. Exact flags are in the Commands line above.
-
-| Workload | Tool — exact flags | Time (ms) | FPS | MB/s (input) | Peak RAM | Input | Output | PSNR vs source | Speedup |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 60 PNG → MP4 H.264 CPU | `fastconv stack <dir> out.mp4 --vcodec h264 --quality 80 --backend cpu --fps 15` | 869.53 | 69.00 | 25.71 | 348.54 MiB | 22.35 MB | 4,563,450 B | 52.18 dB | **1.22x** |
-| 60 PNG → MP4 H.264 CPU | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v libx264 -preset medium -qp 17 -pix_fmt yuv420p -g 15 -bf 0` | 1064.03 | 56.39 | 21.01 | 473.63 MiB | 22.35 MB | 4,487,899 B | 44.05 dB | Baseline |
-| 60 PNG → MP4 H.264 NVENC | `fastconv stack <dir> out.mp4 --vcodec h264 --quality 80 --backend nvenc --fps 15` | 569.37 | 105.38 | 39.26 | 423.92 MiB | 22.35 MB | 3,018,814 B | 42.98 dB | **1.40x** |
-| 60 PNG → MP4 H.264 NVENC | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0 -bf 3 -b_ref_mode middle -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 16 -g 30 -pix_fmt yuv420p` | 799.60 | 75.04 | 27.96 | 728.64 MiB | 22.35 MB | 2,966,077 B | 43.36 dB | Baseline |
-| 60 PNG → MP4 HEVC NVENC | `fastconv stack <dir> out.mp4 --vcodec hevc --quality 80 --backend nvenc --fps 15` | 625.91 | 95.86 | 35.71 | 541.68 MiB | 22.35 MB | 2,935,322 B | 42.92 dB | **1.21x** |
-| 60 PNG → MP4 HEVC NVENC | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v hevc_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0 -bf 3 -b_ref_mode middle -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 16 -g 30 -pix_fmt yuv420p` | 756.18 | 79.35 | 29.56 | 680.25 MiB | 22.35 MB | 2,877,254 B | 43.23 dB | Baseline |
-
-All 3 measured run times (ms): CPU fastconv 855.83 / 869.53 / 897.54, ffmpeg 1058.22 / 1064.03 / 1139.90; NVENC H.264 fastconv 531.57 / 569.37 / 571.23, ffmpeg 766.56 / 799.60 / 866.50; NVENC HEVC fastconv 559.53 / 625.91 / 627.36, ffmpeg 717.70 / 756.18 / 786.31. Peak RAM is the maximum `VmHWM` over the 3 measured runs. Every one of the 24 outputs (warmup + 3 runs × 6 sides) was validated with `ffprobe` (h264/hevc in MP4, 1920×1080, exactly 60 frames, 4.000 s), a clean `ffmpeg -v error -f null -` decode, and PSNR against the source PNG stack. Both fastconv NVENC workloads printed `gpu:nvenc on NVIDIA GeForce RTX 2060` on every run (explicit GPU proof). Sizes are within 1.7% (CPU) and 1.8%/2.0% (NVENC H.264/HEVC); NVENC PSNR is within 0.4 dB, while CPU fastconv is 8.1 dB higher at a 1.7% larger size.
-
-### Add external audio to video — 1080p60/10 s H.264 video + 60 s stereo WAV, 3 serial runs/side, median time / max VmHWM
-| Workload | Tool | Time (ms) | Throughput (total input) | Peak RAM | Input | Output | Quality | Speedup |
+### Image — 20× 4K, Q=80 / same compression class (20/20 per harness row; NVENC HEIC 20/20)
+| Workload | Tool — exact flags | Time (ms) | Throughput | Peak RAM | Input | Output | Quality | Speedup |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A: silent MP4 + WAV → MP4 | `fastconv (video --add-audio --vcodec copy --acodec aac)` | 524.53 | 55.46 MiB/s | 65.50 MiB | 29.09 MiB (18.10 + 10.99) | 19.03 MiB | 1 h264 + 1 AAC, clean decode | **3.04x** |
-| A: silent MP4 + WAV → MP4 | `ffmpeg (-map 0:v -map 1:a -c:v copy -c:a aac -b:a 128k)` | 1595.75 | 18.23 MiB/s | 59.45 MiB | 29.09 MiB (18.10 + 10.99) | 19.04 MiB | 1 h264 + 1 AAC, clean decode | Baseline |
-| B: silent MP4 + WAV → MKV | `fastconv (video --add-audio --vcodec copy --acodec opus)` | 506.68 | 57.41 MiB/s | 63.18 MiB | 29.09 MiB (18.10 + 10.99) | 19.08 MiB | 1 h264 + 1 Opus, clean decode | **1.18x** |
-| B: silent MP4 + WAV → MKV | `ffmpeg (-map 0:v -map 1:a -c:v copy -c:a libopus -b:a 128k)` | 598.46 | 48.61 MiB/s | 63.79 MiB | 29.09 MiB (18.10 + 10.99) | 19.40 MiB | 1 h264 + 1 Opus, clean decode | Baseline |
-| C: MP4 with audio + WAV → MP4 (append) | `fastconv (video --add-audio --vcodec copy --acodec aac)` | 522.73 | 55.96 MiB/s | 67.57 MiB | 29.25 MiB (18.26 + 10.99) | 19.19 MiB | 1 h264 + 2 AAC, clean decode | **3.04x** |
-| C: MP4 with audio + WAV → MP4 (append) | `ffmpeg (-map 0:v -map 0:a -map 1:a -c:v copy -c:a:0 copy -c:a:1 aac -b:a:1 128k)` | 1586.83 | 18.43 MiB/s | 59.94 MiB | 29.25 MiB (18.26 + 10.99) | 19.19 MiB | 1 h264 + 2 AAC, clean decode | Baseline |
+| `png_to_webp` | `fastconv (cpu q=80)` | 4919.8 | 61.74 MB/s | 640.7 MiB | 303.75 MB | 5.69 MB | 33.95 dB | **2.78x** |
+| `png_to_webp` | `ffmpeg (libwebp q=80)` | 13683.2 | 22.20 MB/s | 665.4 MiB | 303.75 MB | 5.34 MB | 33.61 dB | Baseline |
+| `png_to_jpeg` | `fastconv (cpu q=80)` | 624.5 | 486.40 MB/s | 432.5 MiB | 303.75 MB | 13.39 MB | 34.30 dB | **1.49x** |
+| `png_to_jpeg` | `ffmpeg (mjpeg qv=3)` | 927.8 | 327.39 MB/s | 889.4 MiB | 303.75 MB | 8.58 MB | 33.98 dB | Baseline |
+| `jpeg_to_webp` | `fastconv (cpu q=80)` | 4264.4 | 6.30 MB/s | 420.8 MiB | 26.86 MB | 5.90 MB | 38.12 dB | **2.87x** |
+| `jpeg_to_webp` | `ffmpeg (libwebp q=80)` | 12225.5 | 2.20 MB/s | 165.8 MiB | 26.86 MB | 5.44 MB | 38.40 dB | Baseline |
+| `webp_to_png` | `fastconv (cpu png)` | 563.7 | 10.09 MB/s | 525.7 MiB | 5.69 MB | 153.64 MB | exact | **4.11x** |
+| `webp_to_png` | `ffmpeg (png)` | 2317.9 | 2.45 MB/s | 820.5 MiB | 5.69 MB | 89.97 MB | exact | Baseline |
+| `png_to_qoi` | `fastconv (cpu qoi)` | 660.7 | 459.74 MB/s | 528.0 MiB | 303.75 MB | 250.91 MB | exact | **1.60x** |
+| `png_to_qoi` | `ffmpeg (qoi)` | 1054.2 | 288.13 MB/s | 1004.1 MiB | 303.75 MB | 250.91 MB | exact | Baseline |
+| `webp_to_bmp` | `fastconv (cpu bmp)` | 368.2 | 15.44 MB/s | 608.5 MiB | 5.69 MB | 497.67 MB | exact | **1.28x** |
+| `webp_to_bmp` | `ffmpeg (bmp)` | 469.5 | 12.11 MB/s | 484.6 MiB | 5.69 MB | 497.67 MB | exact | Baseline |
+| `png_to_tiff` | `fastconv (cpu tiff)` | 909.7 | 333.91 MB/s | 601.2 MiB | 303.75 MB | 276.93 MB | exact (both Deflate) | **3.59x** |
+| `png_to_tiff` | `ffmpeg (tiff)` | 3265.7 | 93.01 MB/s | 1440.7 MiB | 303.75 MB | 373.65 MB | exact | Baseline |
+| `png_to_jxl` | `fastconv (cpu q=80)` | 4200.3 | 72.32 MB/s | 1355.8 MiB | 303.75 MB | 1.25 MB | 34.80 dB | **4.66x** (same distance 1.9) |
+| `png_to_jxl` | `ffmpeg (libjxl d=1.9)` | 19586.2 | 15.51 MB/s | 900.0 MiB | 303.75 MB | 6.49 MB | 34.95 dB | Baseline |
+| `png_to_avif` | `fastconv (cpu q=80)` | 2597.5 | 116.94 MB/s | 1252.5 MiB | 303.75 MB | 0.64 MB | 35.65 dB | **1.51x** (−0.10 dB, 4.5x smaller) |
+| `png_to_avif` | `ffmpeg (libsvtav1 preset 8)` | 3920.7 | 77.47 MB/s | 2893.5 MiB | 303.75 MB | 2.86 MB | 35.75 dB | Baseline |
+| `png_to_heic` | `fastconv (gpu:nvenc q=80)` | 934.6 | 325.00 MB/s | 711.9 MiB | 303.75 MB | 27.47 MB | 39.21 dB | **14.64x** vs ff(webp) / **5.26x** vs cpu(webp) |
+| `jpeg_to_heic` | `fastconv (gpu:nvenc q=80)` | 895.6 | 29.99 MB/s | 522.4 MiB | 26.86 MB | 19.24 MB | 38.16 dB | **13.65x** vs ff(webp) / **4.76x** vs cpu(webp) |
+| `webp_to_heic` | `fastconv (gpu:nvenc q=80)` | 912.2 | 6.23 MB/s | 828.6 MiB | 5.69 MB | 13.21 MB | 38.10 dB | NVENC 20× 4K (no ffmpeg HEIC opponent) |
 
-All 3 run times (ms): A fastconv 525.59 / 524.53 / 520.47, ffmpeg 1595.75 / 1607.02 / 1580.83; B fastconv 506.25 / 506.68 / 509.77, ffmpeg 598.46 / 590.80 / 601.64; C fastconv 521.34 / 522.73 / 524.89, ffmpeg 1607.64 / 1576.40 / 1586.83. The command-line bitrates match (fastconv AAC/Opus defaults are both 128000 bps). Output sizes (bytes): A 19,958,320 vs 19,960,863; B 20,011,114 vs 20,343,039; C 20,118,660 vs 20,123,033. `ffprobe` durations: A/C fastconv AAC 60.032 s vs ffmpeg 60.000 s (encoder priming); B fastconv 60.0065 s vs ffmpeg 60.008 s. The source fixture's B-frame presentation edit was removed from the shared silent input with `-movflags +negative_cts_offsets` so both tools receive the same representable stream; the original unmodified fixture was used unchanged for C.
+CPU HEIC has no ffmpeg opponent; see the caveats for the 1× 4K and 20× 4K `heifer` rows (unchanged, re-listed there) and for the quality-class caveat on the NVENC HEIC rows.
 
-### `fastconv frames` — 60 frames, 3 serial runs/side (median time, max VmHWM)
-Input for A/A2/B: `fixtures/video_1080p60.mp4` (1920×1080, 60 fps, 600 frames, 19.15 MB). Input for C: generated 480×270 / 10 fps / 60-frame animations (GIF 0.47 MB, lossless WebP 1.98 MB). Both opponents receive the identical fixture-derived file; exact flags are in the Commands line above.
-
-| Workload | Tool | Time (ms) | FPS | MB/s (input) | Peak RAM | Input | Output | Quality | Speedup |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A: MP4→PNG `--every 10` | `fastconv frames --every 10` | 4310.13 | 13.92 | 4.44 | 107.75 MiB | 19.15 MB | 22.35 MB | 60/60, 1920×1080, cross-PSNR 48.20 dB | 0.21x (ffmpeg faster) |
-| A: MP4→PNG `--every 10` | `ffmpeg -vf "select='not(mod(n,10))'" -fps_mode passthrough -compression_level 1` | 896.83 | 66.90 | 21.35 | 209.30 MiB | 19.15 MB | 25.52 MB | 60/60, 1920×1080, cross-PSNR 48.20 dB | Baseline |
-| A2: MP4→PNG `--start 0 --end 59` | `fastconv frames --start 0 --end 59` | 578.49 | 103.72 | 33.10 | 123.86 MiB | 19.15 MB | 22.25 MB | 60/60, 1920×1080, cross-PSNR 48.16 dB | 0.54x (ffmpeg faster) |
-| A2: MP4→PNG first 60 frames | `ffmpeg -frames:v 60 -compression_level 1` | 313.29 | 191.52 | 61.13 | 263.29 MiB | 19.15 MB | 25.20 MB | 60/60, 1920×1080, cross-PSNR 48.16 dB | Baseline |
-| B: MP4→JPEG q80 `--every 10` | `fastconv frames --every 10 --to jpeg --quality 80` | 4373.87 | 13.72 | 4.38 | 121.63 MiB | 19.15 MB | 5.64 MB | 60/60, 1920×1080 yuvj420p, PSNR 41.99 dB | 0.21x (ffmpeg faster) |
-| B: MP4→JPEG `--every 10` | `ffmpeg -vf "select='not(mod(n,10))'" -fps_mode passthrough -q:v 4` | 914.32 | 65.62 | 20.95 | 251.96 MiB | 19.15 MB | 5.29 MB | 60/60, 1920×1080 yuvj420p, PSNR 45.00 dB | Baseline |
-| C: animated GIF→PNG | `fastconv frames --to png` | 53.69 | 1117.5 | 8.72 | 16.41 MiB | 0.47 MB | 3.98 MB | 60/60, 480×270, bit-exact | **1.91x** |
-| C: animated GIF→PNG | `ffmpeg -compression_level 1` | 102.58 | 584.9 | 4.56 | 61.88 MiB | 0.47 MB | 2.34 MB | 60/60, 480×270, bit-exact | Baseline |
-| C: lossless animated WebP→PNG | `fastconv frames --to png` | 94.78 | 633.0 | 20.86 | 19.93 MiB | 1.98 MB | 3.22 MB | 60/60, 480×270, bit-exact | **2.30x** |
-| C: lossless animated WebP→PNG | `ffmpeg -compression_level 1` | 218.42 | 274.7 | 9.05 | 63.38 MiB | 1.98 MB | 3.89 MB | 60/60, 480×270, bit-exact | Baseline |
-
-All 3 run times (ms): A fastconv 4306.99 / 4327.21 / 4310.13, ffmpeg 895.58 / 902.92 / 896.83; A2 fastconv 578.69 / 575.17 / 578.49, ffmpeg 313.29 / 311.10 / 317.05; B fastconv 4425.64 / 4357.48 / 4373.87, ffmpeg 913.76 / 916.20 / 914.32; C GIF fastconv 53.69 / 53.97 / 52.62, ffmpeg 100.60 / 102.81 / 102.58; C WebP fastconv 95.35 / 94.78 / 94.69, ffmpeg 216.59 / 218.42 / 219.19.
-
-### Image — 20× 4K, Q=80 / same compression class (20/20 per harness row; CPU HEIC single 1/1 retained from prior snapshot)
+### Audio — 60 s stereo 48 kHz/16-bit, target-matched bitrate/quality (34/34 outputs validated: 16 single-file + 18 batch, 18/18 content checks)
 | Workload | Tool | Time (ms) | Throughput | Peak RAM | Input | Output | Quality | Speedup |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `png_to_webp` | `fastconv (cpu q=80)` | 4901.5 | 61.97 MB/s | 627.3 MiB | 303.75 MB | 5.69 MB | 33.95 dB | **3.06x** |
-| `png_to_webp` | `ffmpeg (libwebp q=80)` | 14978.3 | 20.28 MB/s | 665.7 MiB | 303.75 MB | 5.34 MB | 33.61 dB | Baseline |
-| `png_to_jpeg` | `fastconv (cpu q=80)` | 732.4 | 414.75 MB/s | 450.4 MiB | 303.75 MB | 13.39 MB | 34.30 dB | **1.39x** |
-| `png_to_jpeg` | `ffmpeg (mjpeg qv=3)` | 1014.4 | 299.44 MB/s | 849.3 MiB | 303.75 MB | 8.58 MB | 33.98 dB | Baseline |
-| `jpeg_to_webp` | `fastconv (cpu q=80)` | 4583.2 | 5.86 MB/s | 421.9 MiB | 26.86 MB | 5.90 MB | 38.12 dB | **2.95x** |
-| `jpeg_to_webp` | `ffmpeg (libwebp q=80)` | 13520.5 | 1.99 MB/s | 165.8 MiB | 26.86 MB | 5.44 MB | 38.40 dB | Baseline |
-| `webp_to_png` | `fastconv (cpu png)` | 586.9 | 9.69 MB/s | 528.5 MiB | 5.69 MB | 153.64 MB | exact | **4.48x** |
-| `webp_to_png` | `ffmpeg (png)` | 2630.2 | 2.16 MB/s | 820.5 MiB | 5.69 MB | 89.97 MB | exact | Baseline |
-| `png_to_qoi` | `fastconv (cpu qoi)` | 761.6 | 398.85 MB/s | 528.1 MiB | 303.75 MB | 250.91 MB | exact | **1.45x** |
-| `png_to_qoi` | `ffmpeg (qoi)` | 1107.5 | 274.26 MB/s | 968.4 MiB | 303.75 MB | 250.91 MB | exact | Baseline |
-| `webp_to_bmp` | `fastconv (cpu bmp)` | 386.6 | 14.71 MB/s | 612.0 MiB | 5.69 MB | 497.67 MB | exact | **1.71x** |
-| `webp_to_bmp` | `ffmpeg (bmp)` | 661.8 | 8.59 MB/s | 484.4 MiB | 5.69 MB | 497.67 MB | exact | Baseline |
-| `png_to_tiff` | `fastconv (cpu tiff)` | 1023.0 | 296.93 MB/s | 618.9 MiB | 303.75 MB | 276.93 MB | exact (both Deflate) | **3.58x** |
-| `png_to_tiff` | `ffmpeg (tiff)` | 3664.8 | 82.88 MB/s | 1391.6 MiB | 303.75 MB | 373.65 MB | exact | Baseline |
-| `png_to_jxl` | `fastconv (cpu q=80)` | 4859.0 | 62.51 MB/s | 1358.1 MiB | 303.75 MB | 1.25 MB | 34.80 dB | **4.31x** (same distance 1.9) |
-| `png_to_jxl` | `ffmpeg (libjxl d=1.9)` | 20957.5 | 14.49 MB/s | 953.4 MiB | 303.75 MB | 6.49 MB | 34.95 dB | Baseline |
-| `png_to_avif` | `fastconv (cpu q=80)` | 2804.6 | 108.30 MB/s | 1287.1 MiB | 303.75 MB | 0.64 MB | 35.65 dB | **1.54x** (−0.10 dB, 4.5x smaller) |
-| `png_to_avif` | `ffmpeg (libsvtav1 preset 8)` | 4327.8 | 70.18 MB/s | 3033.0 MiB | 303.75 MB | 2.86 MB | 35.75 dB | Baseline |
-| `png_to_heic` | `fastconv (gpu:nvenc q=80)` | 1189.9 | 255.27 MB/s | 712.1 MiB | 303.75 MB | 27.47 MB | 39.21 dB | **12.59x** vs ff(webp) / **4.12x** vs cpu(webp) |
-| `jpeg_to_heic` | `fastconv (gpu:nvenc q=80)` | 935.8 | 28.70 MB/s | 522.4 MiB | 26.86 MB | 19.24 MB | 38.16 dB | **14.45x** vs ff(webp) / **4.90x** vs cpu(webp) |
-| `webp_to_heic` | `fastconv (gpu:nvenc q=80)` | 932.6 | 6.10 MB/s | 827.9 MiB | 5.69 MB | 13.21 MB | 38.10 dB | NVENC 20× 4K (no ffmpeg HEIC opponent) |
-| `png_to_heic` (single 4K) | `fastconv (cpu heifer q=80, 3 runs)` | 6251.9 | 2.43 MB/s | 135.8 MiB | 15.18 MB | 1.09 MB | 35.45 dB | CPU-only (no ffmpeg HEIC opponent) |
-| `png_to_heic` (20× 4K batch) | `fastconv (cpu heifer q=80, 8 workers, 3 runs)` | 122310.5 | 2.48 MB/s | 467.6 MiB | 303.75 MB | 21.92 MB | 35.39 dB mean | CPU-only (no ffmpeg HEIC opponent) |
-
-Only the two required harness regressions (`--nvenc` and `--remux`) were re-run on this branch; all image rows, including the two CPU HEIC rows (which have no `xtask bench` target), are retained verbatim from the prior snapshot.
-
-### Audio — 60 s stereo 48 kHz/16-bit, target-matched bitrate/quality (achieved size/lag-aligned SNR per row; 34/34 outputs validated: 16 single-file + 18 batch, 18/18 content checks)
-| Workload | Tool | Time (ms) | Throughput | Peak RAM | Input | Output | Quality | Speedup |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `wav_to_flac` | `fastconv (flacenc pure rust)` | 54.8 | 210.08 MB/s | 70.3 MiB | 11.52 MB | 4.12 MB | bit-exact | **3.56x** |
-| `wav_to_flac` | `ffmpeg (-c:a flac -compression_level 5)` | 195.2 | 59.02 MB/s | 57.4 MiB | 11.52 MB | 4.11 MB | bit-exact | Baseline |
-| `wav_to_aiff` | `fastconv (native pcm_s16be)` | 9.0 | 1278.56 MB/s | 7.5 MiB | 11.52 MB | 11.52 MB | bit-exact | **10.90x** |
-| `wav_to_aiff` | `ffmpeg (-c:a pcm_s16be)` | 98.1 | 117.44 MB/s | 51.9 MiB | 11.52 MB | 11.52 MB | bit-exact | Baseline |
-| `wav_to_alac` | `fastconv (alac-encoder m4a)` | 125.6 | 91.72 MB/s | 32.6 MiB | 11.52 MB | 4.48 MB | bit-exact | **2.94x** |
-| `wav_to_alac` | `ffmpeg (-c:a alac)` | 368.9 | 31.23 MB/s | 52.7 MiB | 11.52 MB | 4.69 MB | bit-exact | Baseline |
-| `wav_to_opus` | `fastconv (opus-pure)` | 194.0 | 59.39 MB/s | 72.7 MiB | 11.52 MB | 0.98 MB | 37.1 dB | **3.09x** |
-| `wav_to_opus` | `ffmpeg (-c:a libopus -b:a 128k)` | 600.1 | 19.20 MB/s | 53.2 MiB | 11.52 MB | 1.35 MB | — | Baseline |
-| `wav_to_ogg` | `fastconv (vorbis-enc q4)` | 869.5 | 13.25 MB/s | 14.2 MiB | 11.52 MB | 0.74 MB | 35.8 dB | **1.06x** |
-| `wav_to_ogg` | `ffmpeg (-c:a libvorbis -q:a 4)` | 925.4 | 12.45 MB/s | 55.6 MiB | 11.52 MB | 0.70 MB | — | Baseline |
-| `wav_to_mp3` | `fastconv (rusty_mp3 192k)` | 615.5 | 18.72 MB/s | 16.2 MiB | 11.52 MB | 1.44 MB | 64.3 dB | **1.67x** |
-| `wav_to_mp3` | `ffmpeg (-c:a libmp3lame -b:a 192k)` | 1029.0 | 11.20 MB/s | 54.7 MiB | 11.52 MB | 1.44 MB | — | Baseline |
-| `wav_to_aac` | `fastconv (rusty_aac 128k)` | 173.6 | 66.35 MB/s | 61.0 MiB | 11.52 MB | 0.98 MB | 26.4 dB | **9.52x** |
-| `wav_to_aac` | `ffmpeg (-c:a aac -b:a 128k)` | 1652.1 | 6.97 MB/s | 55.3 MiB | 11.52 MB | 0.98 MB | — | Baseline |
-| `wav_to_m4a` | `fastconv (rusty_aac 128k muxed)` | 168.8 | 68.25 MB/s | 63.5 MiB | 11.52 MB | 0.97 MB | 26.4 dB | **9.87x** |
-| `wav_to_m4a` | `ffmpeg (-c:a aac -b:a 128k)` | 1665.9 | 6.92 MB/s | 55.4 MiB | 11.52 MB | 0.97 MB | — | Baseline |
-| `audio_batch_mixed_to_flac` | `fastconv (parallel, 9 inputs)` | 237.9 | 25.40 MB/s | 56.6 MiB | 6.04 MB | 5.65 MB | 9/9 validated | **3.59x** |
-| `audio_batch_mixed_to_flac` | `ffmpeg (sequential, 9 inputs)` | 853.3 | 7.08 MB/s | 60.4 MiB | 6.04 MB | 6.83 MB | 9/9 validated | Baseline |
+| `wav_to_flac` | `fastconv (flacenc pure rust)` | 55.9 | 205.99 MB/s | 72.0 MiB | 11.52 MB | 4.12 MB | bit-exact | **3.48x** |
+| `wav_to_flac` | `ffmpeg (-c:a flac -compression_level 5)` | 194.9 | 59.10 MB/s | 57.3 MiB | 11.52 MB | 4.11 MB | bit-exact | Baseline |
+| `wav_to_aiff` | `fastconv (native pcm_s16be)` | 8.9 | 1296.53 MB/s | 7.4 MiB | 11.52 MB | 11.52 MB | bit-exact | **10.82x** |
+| `wav_to_aiff` | `ffmpeg (-c:a pcm_s16be)` | 96.2 | 119.77 MB/s | 51.2 MiB | 11.52 MB | 11.52 MB | bit-exact | Baseline |
+| `wav_to_alac` | `fastconv (alac-encoder m4a)` | 125.0 | 92.18 MB/s | 32.6 MiB | 11.52 MB | 4.48 MB | bit-exact | **3.03x** |
+| `wav_to_alac` | `ffmpeg (-c:a alac)` | 379.0 | 30.39 MB/s | 52.6 MiB | 11.52 MB | 4.69 MB | bit-exact | Baseline |
+| `wav_to_opus` | `fastconv (opus-pure)` | 142.7 | 80.76 MB/s | 72.7 MiB | 11.52 MB | 0.98 MB | 37.1 dB | **4.17x** |
+| `wav_to_opus` | `ffmpeg (-c:a libopus -b:a 128k)` | 594.6 | 19.37 MB/s | 55.3 MiB | 11.52 MB | 1.35 MB | — | Baseline |
+| `wav_to_ogg` | `fastconv (vorbis-enc q4)` | 876.0 | 13.15 MB/s | 14.3 MiB | 11.52 MB | 0.74 MB | 35.8 dB | **1.06x** |
+| `wav_to_ogg` | `ffmpeg (-c:a libvorbis -q:a 4)` | 924.5 | 12.46 MB/s | 56.0 MiB | 11.52 MB | 0.70 MB | — | Baseline |
+| `wav_to_mp3` | `fastconv (rusty_mp3 192k)` | 634.0 | 18.17 MB/s | 16.3 MiB | 11.52 MB | 1.44 MB | 64.3 dB | **1.61x** |
+| `wav_to_mp3` | `ffmpeg (-c:a libmp3lame -b:a 192k)` | 1019.6 | 11.30 MB/s | 53.7 MiB | 11.52 MB | 1.44 MB | — | Baseline |
+| `wav_to_aac` | `fastconv (rusty_aac 128k)` | 182.9 | 62.98 MB/s | 59.3 MiB | 11.52 MB | 0.98 MB | 26.4 dB | **9.27x** |
+| `wav_to_aac` | `ffmpeg (-c:a aac -b:a 128k)` | 1695.8 | 6.79 MB/s | 54.1 MiB | 11.52 MB | 0.98 MB | — | Baseline |
+| `wav_to_m4a` | `fastconv (rusty_aac 128k muxed)` | 180.7 | 63.75 MB/s | 63.9 MiB | 11.52 MB | 0.97 MB | 26.4 dB | **9.30x** |
+| `wav_to_m4a` | `ffmpeg (-c:a aac -b:a 128k)` | 1680.6 | 6.85 MB/s | 55.8 MiB | 11.52 MB | 0.97 MB | — | Baseline |
+| `audio_batch_mixed_to_flac` | `fastconv (parallel, 9 inputs)` | 235.6 | 25.65 MB/s | 57.0 MiB | 6.04 MB | 5.65 MB | 9/9 validated | **3.67x** |
+| `audio_batch_mixed_to_flac` | `ffmpeg (sequential, 9 inputs)` | 865.4 | 6.98 MB/s | 60.6 MiB | 6.04 MB | 6.83 MB | 9/9 validated | Baseline |
 
 ### Video — NVENC & Remux, 1080p60, 600 frames, 3 serial runs/side
-| Workload | Tool | Time (ms) | FPS | Peak RAM | Output | PSNR | Speedup |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nvenc_h264_mp4` | `fastconv (nvdec+nvenc)` | 1925.6 | 311.6 | 479.8 MiB | 25.86 MB | 50.72 dB | **1.06x** |
-| `nvenc_h264_mp4` | `ffmpeg (h264_nvenc, hwaccel cuda)` | 2040.8 | 294.0 | 632.5 MiB | 25.90 MB | 50.73 dB | Baseline |
-| `nvenc_hevc_mp4` | `fastconv (nvdec+nvenc)` | 2040.6 | 294.0 | 594.3 MiB | 20.52 MB | 47.62 dB | **1.04x** |
-| `nvenc_hevc_mp4` | `ffmpeg (hevc_nvenc, hwaccel cuda)` | 2117.1 | 283.4 | 582.0 MiB | 20.54 MB | 47.62 dB | Baseline |
-| `remux_mp4_to_mkv` | `fastconv (pure rust)` | 17.6 | 34019.6 | 16.3 MiB | 19.16 MB | codec-copy | **5.95x** |
-| `remux_mp4_to_mkv` | `ffmpeg (-c copy)` | 104.8 | 5724.4 | 60.4 MiB | 19.14 MB | codec-copy | Baseline |
-| `remux_mkv_to_mp4` | `fastconv (pure rust)` | 26.3 | 22812.6 | 55.6 MiB | 19.15 MB | codec-copy | **3.67x** |
-| `remux_mkv_to_mp4` | `ffmpeg (-c copy)` | 96.6 | 6210.7 | 58.2 MiB | 19.15 MB | codec-copy | Baseline |
-
-### Animation — 480×270 / 15 fps / 60 frames, 3 serial runs (median time, max VmHWM), 12/12 validated (retained unchanged from prior snapshot)
-| Workload | Tool | Time (ms) | FPS | MB/s (input) | Peak RAM | Output | PSNR vs. source | Speedup |
+| Workload | Tool | Time (ms) | FPS | Peak RAM | Input | Output | Quality | Speedup |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mp4_to_gif` | `fastconv (cpu gif q80)` | 262.6 | 228.5 | 0.57 | 34.7 MiB | 1.19 MB | 35.39 dB | **2.58x** |
-| `mp4_to_gif` | `ffmpeg (palettegen/use)` | 678.3 | 88.5 | 0.22 | 111.9 MiB | 1.02 MB | 36.23 dB | Baseline |
-| `mp4_to_webp` | `fastconv (cpu webp q80)` | 163.8 | 366.3 | 0.91 | 46.9 MiB | 0.36 MB | 39.99 dB | **4.13x** |
-| `mp4_to_webp` | `ffmpeg (libwebp_anim q80)` | 675.9 | 88.8 | 0.22 | 70.7 MiB | 0.36 MB | 39.04 dB | Baseline |
-| `gif_to_mp4` | `fastconv (cpu h264 q80)` | 100.2 | 598.8 | 10.14 | 45.6 MiB | 0.37 MB | 37.73 dB | **1.80x** |
-| `gif_to_mp4` | `ffmpeg (libx264 qp17)` | 180.5 | 332.4 | 5.63 | 73.5 MiB | 0.34 MB | 36.93 dB | Baseline |
-| `webp_to_mp4` | `fastconv (cpu h264 q80)` | 149.8 | 400.5 | 2.38 | 49.9 MiB | 0.30 MB | 29.79 dB | **1.23x** |
-| `webp_to_mp4` | `ffmpeg (libx264 qp17)` | 183.9 | 326.3 | 1.94 | 72.0 MiB | 0.27 MB | 48.94 dB | Baseline |
-| `gif_to_mp4_nv` | `fastconv (nvenc h264 q80)` | 361.7 | 165.9 | 2.81 | 228.9 MiB | 0.19 MB | 36.87 dB | **1.14x** |
-| `gif_to_mp4_nv` | `ffmpeg (h264_nvenc cq23)` | 411.7 | 145.7 | 2.47 | 289.9 MiB | 0.19 MB | 36.84 dB | Baseline |
-| `webp_to_mkv_nv` | `fastconv (nvenc hevc q80)` | 399.2 | 150.3 | 0.89 | 246.0 MiB | 0.18 MB | 29.63 dB | **1.06x** |
-| `webp_to_mkv_nv` | `ffmpeg (hevc_nvenc cq23)` | 424.3 | 141.4 | 0.84 | 291.6 MiB | 0.18 MB | 36.56 dB | Baseline |
+| `nvenc_h264_mp4` | `fastconv (nvdec+nvenc)` | 1909.9 | 314.1 | 479.9 MiB | 19.15 MB | 25.86 MB | 50.72 dB | **1.03x** |
+| `nvenc_h264_mp4` | `ffmpeg (h264_nvenc, hwaccel cuda)` | 1973.8 | 304.0 | 631.6 MiB | 19.15 MB | 25.90 MB | 50.73 dB | Baseline |
+| `nvenc_hevc_mp4` | `fastconv (nvdec+nvenc)` | 1977.2 | 303.5 | 591.4 MiB | 19.15 MB | 20.52 MB | 47.62 dB | **1.06x** |
+| `nvenc_hevc_mp4` | `ffmpeg (hevc_nvenc, hwaccel cuda)` | 2097.8 | 286.0 | 580.8 MiB | 19.15 MB | 20.54 MB | 47.62 dB | Baseline |
+| `remux_mp4_to_mkv` | `fastconv (pure rust)` | 15.7 | 38188.7 | 16.5 MiB | 19.15 MB | 19.16 MB | codec-copy | **6.26x** |
+| `remux_mp4_to_mkv` | `ffmpeg (-c copy)` | 98.3 | 6105.3 | 60.4 MiB | 19.15 MB | 19.14 MB | codec-copy | Baseline |
+| `remux_mkv_to_mp4` | `fastconv (pure rust)` | 26.4 | 22704.5 | 55.5 MiB | 19.15 MB | 19.15 MB | codec-copy | **3.49x** |
+| `remux_mkv_to_mp4` | `ffmpeg (-c copy)` | 92.2 | 6506.0 | 57.4 MiB | 19.15 MB | 19.15 MB | codec-copy | Baseline |
+
+### Video → audio extraction — 10 s AAC-in-MP4 (48 kHz stereo) → 4 targets, 3 serial runs/side (median time, max VmHWM)
+Input for every row: `fixtures/video_1080p60.mp4` (19,150,571 B, 600 H.264 frames + one 48 kHz stereo AAC track). ffmpeg is given `-vn` and matched codec/bitrate; FLAC is forced to `-sample_fmt s16` to match fastconv's 16-bit output (ffmpeg otherwise emits 24-bit and a 3.2× larger file).
+
+| Workload | Tool — exact flags | Time (ms) | Throughput | Peak RAM | Input | Output | Quality | Speedup |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| video→WAV s16 | `fastconv audio <video> out.wav` | 21.61 | 886.19 MB/s | 22.81 MiB | 19.15 MB | 1.92 MB | 48 kHz stereo, 10.000 s, lag-aligned SNR 102.53 dB | **4.24x** |
+| video→WAV s16 | `ffmpeg -i <video> -vn -c:a pcm_s16le out.wav` | 91.59 | 209.09 MB/s | 57.59 MiB | 19.15 MB | 1.92 MB | 48 kHz stereo, 10.000 s | Baseline |
+| video→FLAC s16 | `fastconv audio <video> out.flac` | 28.27 | 677.42 MB/s | 31.81 MiB | 19.15 MB | 0.17 MB | 48 kHz stereo, 10.000 s, lag-aligned SNR 102.53 dB | **3.66x** |
+| video→FLAC s16 | `ffmpeg -i <video> -vn -c:a flac -sample_fmt s16 out.flac` | 103.44 | 185.14 MB/s | 62.29 MiB | 19.15 MB | 0.17 MB | 48 kHz stereo, 10.000 s | Baseline |
+| video→MP3 192k | `fastconv audio <video> out.mp3 --bitrate 192k` | 121.27 | 157.92 MB/s | 22.83 MiB | 19.15 MB | 0.24 MB | 48 kHz stereo, 10.000 s, cross-encoder SNR 30.47 dB | **1.40x** |
+| video→MP3 192k | `ffmpeg -i <video> -vn -c:a libmp3lame -b:a 192k out.mp3` | 170.26 | 112.48 MB/s | 58.55 MiB | 19.15 MB | 0.24 MB | 48 kHz stereo, 10.000 s | Baseline |
+| video→Opus 128k | `fastconv audio <video> out.opus --bitrate 128k` | 99.70 | 192.08 MB/s | 23.54 MiB | 19.15 MB | 0.16 MB | 48 kHz stereo, 10.0065 s, cross-encoder SNR 41.20 dB | **1.88x** |
+| video→Opus 128k | `ffmpeg -i <video> -vn -c:a libopus -b:a 128k out.opus` | 187.57 | 102.10 MB/s | 58.26 MiB | 19.15 MB | 0.18 MB | 48 kHz stereo, 10.0065 s | Baseline |
+
+All 3 run times (ms): WAV 26.88 / 21.61 / 19.06 vs 89.91 / 91.59 / 94.33; FLAC 27.46 / 28.27 / 28.51 vs 107.40 / 103.44 / 96.96; MP3 121.27 / 123.45 / 119.82 vs 176.39 / 169.51 / 170.26; Opus 99.92 / 99.70 / 94.42 vs 187.57 / 190.71 / 182.73. Peak RAM is the maximum `VmHWM` over the 3 runs. Both AAC decoders (native Symphonia vs ffmpeg) emit a 1024-frame priming offset: after a 1024-frame alignment the PCM correlation is 1.00000000 with max ±1 LSB (SNR 102.53 dB) for WAV/FLAC; MP3/Opus use matched bitrates with output sizes within 0.02% / 11%. Every output was fully decoded with `ffmpeg -v error -f null -` and probed for codec/rate/channels/duration.
+
+### Add external audio to video — 1080p60/10 s H.264 + 60 s stereo WAV, 3 serial runs/side (median time, max VmHWM)
+| Workload | Tool — exact flags | Time (ms) | Throughput | Peak RAM | Input | Output | Quality | Speedup |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A: silent MP4 + WAV → MP4 | `fastconv video <silent.mp4> out.mp4 --vcodec copy --acodec aac --add-audio <wav>` | 578.65 | 52.72 MB/s | 65.69 MiB | 29.09 MiB (18.10 + 10.99) | 19.03 MiB | 1 h264 + 1 AAC, clean decode | **3.07x** |
+| A: silent MP4 + WAV → MP4 | `ffmpeg -map 0:v -map 1:a -c:v copy -c:a aac -b:a 128k` | 1778.60 | 17.15 MB/s | 61.43 MiB | 29.09 MiB (18.10 + 10.99) | 19.04 MiB | 1 h264 + 1 AAC, clean decode | Baseline |
+| B: silent MP4 + WAV → MKV | `fastconv video <silent.mp4> out.mkv --vcodec copy --acodec opus --add-audio <wav>` | 564.07 | 54.08 MB/s | 63.31 MiB | 29.09 MiB (18.10 + 10.99) | 19.08 MiB | 1 h264 + 1 Opus, clean decode | **1.16x** |
+| B: silent MP4 + WAV → MKV | `ffmpeg -map 0:v -map 1:a -c:v copy -c:a libopus -b:a 128k` | 654.04 | 46.64 MB/s | 63.80 MiB | 29.09 MiB (18.10 + 10.99) | 19.40 MiB | 1 h264 + 1 Opus, clean decode | Baseline |
+| C: MP4 with audio + WAV → MP4 (append) | `fastconv video <video+audio.mp4> out.mp4 --vcodec copy --acodec aac --add-audio <wav>` | 600.05 | 51.11 MB/s | 65.62 MiB | 29.25 MiB (18.26 + 10.99) | 19.19 MiB | 1 h264 + 2 AAC, clean decode | **3.20x** |
+| C: MP4 with audio + WAV → MP4 (append) | `ffmpeg -map 0:v -map 0:a -map 1:a -c:v copy -c:a:0 copy -c:a:1 aac -b:a:1 128k` | 1917.64 | 15.99 MB/s | 60.78 MiB | 29.25 MiB (18.26 + 10.99) | 19.19 MiB | 1 h264 + 2 AAC, clean decode | Baseline |
+
+All 3 run times (ms): A fastconv 574.46 / 578.65 / 600.55, ffmpeg 1816.61 / 1778.60 / 1736.57; B fastconv 559.21 / 571.57 / 564.07, ffmpeg 648.48 / 654.04 / 655.34; C fastconv 600.05 / 619.79 / 572.02, ffmpeg 1982.76 / 1881.60 / 1917.64. Output sizes (bytes): A 19,958,320 vs 19,960,863; B 20,011,114 vs 20,343,039; C 20,118,636 vs 20,123,033. AAC/Opus bitrates match (fastconv defaults 128000 bps vs ffmpeg `-b:a 128k`). `ffprobe` durations: A/C fastconv AAC 60.032 s vs ffmpeg 60.000 s (encoder priming); the copied video stream stays 10 s / 600 frames in every output. The shared silent input for A/B was normalised with `-movflags +negative_cts_offsets` so both tools receive a representable stream; C used the unmodified fixture.
+
+### `fastconv frames` — 60 frames, 3 serial runs/side (median time, max VmHWM)
+Input for A/A2/B: `fixtures/video_1080p60.mp4` (1920×1080, 60 fps, 600 frames, 19.15 MB). Input for C: regenerated 480×270 / 10 fps / 60-frame animations (GIF 830,812 B, lossless WebP 1,713,016 B). Both opponents receive the identical fixture-derived input.
+
+| Workload | Tool — exact flags | Time (ms) | FPS | MB/s (input) | Peak RAM | Input | Output | Quality | Speedup |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A: MP4→PNG `--every 10` | `fastconv frames --every 10` | 5659.07 | 10.60 | 3.38 | 90.65 MiB | 19.15 MB | 22.35 MB | 60/60, 1920×1080, cross-PSNR 48.20 dB | 0.23x (ffmpeg faster) |
+| A: MP4→PNG `--every 10` | `ffmpeg -vf "select='not(mod(n,10))'" -fps_mode passthrough -compression_level 1` | 1275.17 | 47.05 | 15.02 | 208.98 MiB | 19.15 MB | 25.52 MB | 60/60, 1920×1080, cross-PSNR 48.20 dB | Baseline |
+| A2: MP4→PNG `--start 0 --end 59` | `fastconv frames --start 0 --end 59` | 664.00 | 90.36 | 28.84 | 101.32 MiB | 19.15 MB | 22.25 MB | 60/60, 1920×1080, cross-PSNR 48.16 dB | 0.59x (ffmpeg faster) |
+| A2: MP4→PNG first 60 frames | `ffmpeg -frames:v 60 -compression_level 1` | 394.82 | 151.97 | 48.50 | 268.37 MiB | 19.15 MB | 25.20 MB | 60/60, 1920×1080, cross-PSNR 48.16 dB | Baseline |
+| B: MP4→JPEG q80 `--every 10` | `fastconv frames --every 10 --to jpeg --quality 80` | 5517.60 | 10.87 | 3.47 | 103.95 MiB | 19.15 MB | 5.64 MB | 60/60, 1920×1080, cross-PSNR 41.73 dB | 0.22x (ffmpeg faster) |
+| B: MP4→JPEG `--every 10` | `ffmpeg -vf "select='not(mod(n,10))'" -fps_mode passthrough -q:v 4` | 1232.11 | 48.70 | 15.54 | 253.89 MiB | 19.15 MB | 5.29 MB | 60/60, 1920×1080, cross-PSNR 41.73 dB | Baseline |
+| C: animated GIF→PNG | `fastconv frames --to png` | 58.51 | 1025.47 | 14.20 | 12.91 MiB | 0.83 MB | 2.72 MB | 60/60, 480×270, bit-exact | **2.03x** |
+| C: animated GIF→PNG | `ffmpeg -compression_level 1` | 118.51 | 506.29 | 7.01 | 62.63 MiB | 0.83 MB | 2.69 MB | 60/60, 480×270, bit-exact | Baseline |
+| C: lossless animated WebP→PNG | `fastconv frames --to png` | 103.82 | 577.92 | 16.50 | 17.00 MiB | 1.71 MB | 2.99 MB | 60/60, 480×270, bit-exact | **2.54x** |
+| C: lossless animated WebP→PNG | `ffmpeg -compression_level 1` | 263.55 | 227.66 | 6.50 | 62.18 MiB | 1.71 MB | 3.62 MB | 60/60, 480×270, bit-exact | Baseline |
+
+All 3 run times (ms): A fastconv 5659.07 / 5986.76 / 5614.38, ffmpeg 1261.19 / 1283.21 / 1275.17; A2 fastconv 664.00 / 666.65 / 649.47, ffmpeg 377.46 / 398.27 / 394.82; B fastconv 5517.60 / 5371.50 / 5596.39, ffmpeg 1172.08 / 1232.11 / 1263.13; C GIF fastconv 58.51 / 59.00 / 52.29, ffmpeg 117.16 / 118.51 / 121.22; C WebP fastconv 105.21 / 100.46 / 103.82, ffmpeg 263.55 / 271.63 / 246.97. Both animation extraction rows are bit-exact (PSNR `inf`).
+
+### `fastconv stack` — 60 × 480×270 PNG → animated GIF / WebP, 15 fps, Q=80, 3 serial runs/side (median time, max VmHWM)
+Input: 60 PNG frames (2,537,968 B total) generated once from `fixtures/video_1080p60.mp4` with ffmpeg `select` + `scale=480:270`; both opponents receive the identical stack. Fastconv binary: default `cargo build --release -p fastconv-cli` (animation targets are CPU-only by design).
+
+| Workload | Tool — exact flags | Time (ms) | FPS | MB/s (input) | Peak RAM | Input | Output | PSNR vs source | Speedup |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 60 PNG → animated GIF | `fastconv stack <dir> out.gif --fps 15 --quality 80` | 342.66 | 175.10 | 7.41 | 27.12 MiB | 2.54 MB | 946,484 B | 22.89 dB | **1.81x** |
+| 60 PNG → animated GIF | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -vf "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" out.gif` | 621.02 | 96.62 | 4.09 | 99.99 MiB | 2.54 MB | 784,326 B | 22.94 dB | Baseline |
+| 60 PNG → animated WebP | `fastconv stack <dir> out.webp --fps 15 --quality 80` | 171.46 | 349.94 | 14.80 | 38.20 MiB | 2.54 MB | 363,484 B | 31.19 dB | **4.53x** |
+| 60 PNG → animated WebP | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v libwebp_anim -quality 80 -loop 0 out.webp` | 776.30 | 77.29 | 3.27 | 65.12 MiB | 2.54 MB | 370,042 B | 46.42 dB | Baseline |
+
+All 3 run times (ms): GIF fastconv 391.22 / 341.34 / 342.66, ffmpeg 614.90 / 651.11 / 621.02; WebP fastconv 172.80 / 171.46 / 170.84, ffmpeg 776.30 / 814.26 / 762.82. Peak RAM is the maximum `VmHWM` over the 3 runs. PSNR is against the source PNG stack. Every output decoded to 60/60 frames at 480×270 with a clean `ffmpeg -v error -f null -` pass. **Neither animation row is matched-quality**: GIF sizes differ by 21% at equal PSNR, and WebP sizes match within 1.8% but fastconv is 15.2 dB worse from the known `zenwebp` color-conversion delta — see caveats.
+
+### `fastconv stack` → MP4 video — 60 × 1920×1080 PNG, 15 fps, Q=80, warmup + 3 serial runs/side (median time, max VmHWM)
+Input: one 60-frame 1920×1080 PNG stack (22,353,029 B) generated from `fixtures/video_1080p60.mp4` with `fastconv frames --every 10 --to png`; both opponents receive the identical stack. Fastconv CPU binary is the default release build; NVENC binary is `--features nvenc`.
+
+| Workload | Tool — exact flags | Time (ms) | FPS | MB/s (input) | Peak RAM | Input | Output | PSNR vs source | Speedup |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 60 PNG → MP4 H.264 CPU | `fastconv stack <dir> out.mp4 --vcodec h264 --quality 80 --backend cpu --fps 15` | 879.73 | 68.20 | 25.41 | 348.42 MiB | 22.35 MB | 4,563,450 B | 52.18 dB | **1.30x** |
+| 60 PNG → MP4 H.264 CPU | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v libx264 -preset medium -qp 17 -pix_fmt yuv420p -g 15 -bf 0` | 1141.21 | 52.58 | 19.59 | 476.32 MiB | 22.35 MB | 4,487,899 B | 44.05 dB | Baseline |
+| 60 PNG → MP4 H.264 NVENC | `fastconv stack <dir> out.mp4 --vcodec h264 --quality 80 --backend nvenc --fps 15` | 627.33 | 95.64 | 35.63 | 424.25 MiB | 22.35 MB | 3,018,814 B | 42.98 dB | **1.26x** |
+| 60 PNG → MP4 H.264 NVENC | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0 -bf 3 -b_ref_mode middle -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 16 -g 30 -pix_fmt yuv420p` | 792.67 | 75.69 | 28.20 | 728.78 MiB | 22.35 MB | 2,966,077 B | 43.36 dB | Baseline |
+| 60 PNG → MP4 HEVC NVENC | `fastconv stack <dir> out.mp4 --vcodec hevc --quality 80 --backend nvenc --fps 15` | 615.42 | 97.49 | 36.32 | 541.69 MiB | 22.35 MB | 2,935,322 B | 42.92 dB | **1.20x** |
+| 60 PNG → MP4 HEVC NVENC | `ffmpeg -framerate 15 -i <dir>/frame_%06d.png -c:v hevc_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0 -bf 3 -b_ref_mode middle -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 16 -g 30 -pix_fmt yuv420p` | 738.43 | 81.25 | 30.27 | 680.85 MiB | 22.35 MB | 2,877,254 B | 43.23 dB | Baseline |
+
+All 3 measured run times (ms): CPU fastconv 908.27 / 830.79 / 879.73, ffmpeg 1141.21 / 1138.33 / 1182.34; NVENC H.264 fastconv 620.26 / 638.39 / 627.33, ffmpeg 749.75 / 802.90 / 792.67; NVENC HEVC fastconv 622.23 / 615.42 / 595.69, ffmpeg 738.43 / 763.85 / 721.87. Peak RAM is the maximum `VmHWM` over the 3 measured runs. Every one of the 24 outputs (warmup + 3 runs × 6 sides) was validated with `ffprobe` (h264/hevc in MP4, 1920×1080, exactly 60 frames, 4.000 s), a clean `ffmpeg -v error -f null -` decode, and PSNR against the source PNG stack. Both fastconv NVENC workloads printed `gpu:nvenc on NVIDIA GeForce RTX 2060` on every run (explicit GPU proof). Output sizes are within 1.7% (CPU) and 1.8% / 2.0% (NVENC H.264/HEVC); CPU fastconv is 8.1 dB better in PSNR, NVENC within 0.4 dB.
+
+### CPU-only HEIC — no ffmpeg HEIC opponent, 3 serial runs/side (median time, max VmHWM)
+| Workload | Tool — exact flags | Time (ms) | Throughput | Peak RAM | Input | Output | Quality |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `png_to_heic` (single 4K) | `fastconv convert <png> out.heic --to heic --backend cpu --quality 80` | 8442.0 | 1.80 MB/s | 132.81 MiB | 15.18 MB | 1.09 MB | 35.45 dB |
+| `png_to_heic` (20× 4K batch) | `fastconv convert <dir> <out-dir> --to heic --backend cpu --quality 80` | 143900.1 | 2.11 MB/s | 466.92 MiB | 303.75 MB | 21.92 MB | 35.39 dB mean |
+
+All 3 run times (ms): single 8442.02 / 8526.68 / 8222.01; batch 144728.49 / 143900.06 / 138157.68. Peak RAM is the maximum `VmHWM`. All 20 batch files decoded to full 3840×2160 RGB (PSNR 35.17–35.53 dB, mean 35.39 dB against the source PNGs); the single output decoded to 3840×2160 at 35.45 dB. `ffprobe` lists HEIC output as 40 × 512×512 HEVC tile items + a thumbnail rather than one 3840×2160 stream; full resolution is confirmed via the clean 24,883,200-byte RGB24 decode.
 
 ## Known caveats & gaps
 - Audio lossy rows are target-matched, not result-matched: Opus uses 128 kbps on both sides but VBR complexity 9 (fastconv) vs 10 (libopus), so achieved sizes differ (0.98 vs 1.35 MB); per-row lag-aligned SNR is fastconv-only where ffmpeg shows `—`.
 - Add-audio duration is encoder-priming-bound: AAC outputs are 60.032 s (fastconv) vs 60.000 s (ffmpeg); Opus-in-MKV 60.0065 vs 60.008 s. Track counts, codecs and full decodes are identical; the copied video stream stays 10 s in every output.
-- The shared silent input for A/B was normalised with `-movflags +negative_cts_offsets` because fastconv correctly rejects an MP4 presentation edit that Matroska cannot represent (no silent timestamp corruption); the flag changes container timestamp encoding only, not the H.264 payload, and both opponents receive the identical file. Workload C used the original unmodified fixture (MP4→MP4 edit is representable).
+- The shared silent input for A/B was normalised with `-movflags +negative_cts_offsets` because fastconv correctly rejects an MP4 presentation edit Matroska cannot represent (no silent timestamp corruption); the flag changes container timestamp encoding only, not the H.264 payload, and both opponents receive the identical file. Workload C used the original unmodified fixture.
 - Add-audio bitrates are matched: fastconv's AAC and Opus defaults are both 128000 bps vs ffmpeg's `-b:a 128k`; output sizes differ by at most 1.7% (B 19.08 vs 19.40 MiB), so the speedup is not bought with inflated output.
-- WebP animation-input PSNR lag: 29.79 vs 48.94 dB (CPU), 29.63 vs 36.56 dB (NVENC) — known `zenwebp` vs `libwebp` color-conversion delta (still-image repro 30.1 dB); not bought with lower compression (0.30 vs 0.27 MB).
+- Video→audio extraction fairness: the source AAC track is decoded by native Symphonia (fastconv) and ffmpeg's native decoder; both emit a 1024-frame priming offset, and after exactly 1024-frame lag alignment the WAV/FLAC PCM correlates 1.00000000 with max ±1 LSB (102.53 dB). ffmpeg's FLAC default is 24-bit, so `-sample_fmt s16` was required to match fastconv's 16-bit output; without it ffmpeg's file is 3.2× larger. MP3 uses 192k on both sides and sizes match to 0.02%; Opus uses 128k on both sides (fastconv 11% smaller, cross-encoder SNR 41.20 dB). No runs were discarded or cherry-picked.
+- WebP animation-input PSNR lag: the `zenwebp` vs `libwebp` YUV→RGB delta remains a known color-conversion difference; the bit-exact claim uses lossless VP8L animations only.
 - Turing AV1 is CPU-decoded; `--hwdecode nvdec` is rejected with no fallback. CPU HEVC *video* encode is rejected; still-image HEIC is available on CPU (`heifer`) and on NVENC GPU (image output remains HEIC-only).
-- GPU probe is Linux-only (DRM sysfs / NVIDIA procfs); other OSes report no adapters/backends. Only the two required regression benches (`--nvenc`, `--remux`) were re-run on this branch; image, audio, frames, add-audio and animation rows are retained verbatim from the prior snapshot because Feature 6 changes only the `stack` → video path. Animation, CPU-HEIC, `fastconv frames` and both `fastconv stack` workloads have no `xtask bench` target and were/are measured with the serial warmup + 3-run helper described above.
-- `audio_batch_mixed_to_flac` measures 237.9 ms / 3.59x, not the stale 109.8 ms / 7.53x number. Merged post-#34 worker budgeting sees no `total_samples` for the AAC ADTS input, reserves the full 512 MiB per-file PCM allowance and caps the 9-file mixed batch at 1 worker (56.6 MiB peak); removing only that input restores 8 workers and ~108 ms, and unmodified HEAD reproduces 1 worker / 217–238 ms. Quality is unchanged (9/9 bit-exact or SNR-validated tracks); this is a stale-baseline correction, not a Feature 3 regression.
-- Audio zero-quality-loss: FLAC/AIFF/ALAC remain bit-exact (5,760,000 samples identical single-file, 9/9 batch tracks decoded; wav/flac/alac/aiff batch tracks bit-identical), lossy single-file SNR (37.1/35.8/64.3/26.4/26.4 dB) and every output size match the prior snapshot exactly. Single-file timings are retained verbatim from the prior snapshot (not re-run on this branch): 54.8/9.0/125.6/194.0/869.5/615.5/173.6/168.8 ms (all slower in absolute terms in that run, with unchanged quality). Smallest margin: `wav_to_ogg` 869.5 vs 925.4 ms (1.06x). No samples were discarded or cherry-picked.
-- CPU HEIC throughput is ~2.4 MB/s on this 4C/8T host: `heifer`'s Medium HEVC-Intra preset is intentionally kept (no preset cheating), and the 20-image batch caps at 8 image workers to bound RAM (peak 467.6 MiB, far below 3 GiB). The two CPU HEIC rows have no `xtask bench` target and are retained verbatim from the prior snapshot (not re-run on this branch); the NVENC HEIC image rows (1189.9 ms) remain a different quality class (27.47 MB / 39.21 dB vs 21.92 MB / 35.39 dB CPU), not a fair speedup comparison.
+- GPU probe is Linux-only (DRM sysfs / NVIDIA procfs); other OSes report no adapters/backends. Animation, CPU-HEIC, video→audio extraction, add-audio, `fastconv frames` and both `fastconv stack` workloads have no `xtask bench` target and are measured with the serial warmup + 3-run helper described above; the four canonical `xtask bench` modes were all re-run on merged `90ab1f19`.
+- `audio_batch_mixed_to_flac` measures 235.6 ms / 3.67x. Merged post-#34 worker budgeting sees no `total_samples` for the AAC ADTS input, reserves the full 512 MiB per-file PCM allowance and caps the 9-file mixed batch at 1 worker (57.0 MiB peak); removing only that input restores 8 workers and ~108 ms. Quality is unchanged (9/9 bit-exact or SNR-validated tracks); this is a stale-baseline correction, not a regression.
+- Audio zero-quality-loss: FLAC/AIFF/ALAC remain bit-exact (5,760,000 samples identical single-file, 9/9 batch tracks decoded; wav/flac/alac/aiff batch tracks bit-identical), lossy single-file SNR (37.1/35.8/64.3/26.4/26.4 dB) and every output size match the prior snapshot. Smallest margin: `wav_to_ogg` 876.0 vs 924.5 ms (1.06x). No samples were discarded or cherry-picked.
+- CPU HEIC throughput is 1.8–2.1 MB/s on this 4C/8T host: `heifer`'s Medium HEVC-Intra preset is intentionally kept (no preset cheating), and the 20-image batch caps at 8 image workers to bound RAM (peak 466.92 MiB, far below 3 GiB). The two CPU HEIC rows have no `xtask bench` target and were measured on `90ab1f19` with the same serial 3-run helper; the NVENC HEIC image rows remain a different quality class (27.47 MB / 39.21 dB vs 21.92 MB / 35.39 dB CPU), not a fair speedup comparison.
 - `ffprobe` lists CPU-HEIC output as 40 × 512×512 HEVC tile items + a 320×180 thumbnail rather than one 3840×2160 stream; full resolution is confirmed via ffmpeg's `Tile Grid: ... 3840x2160` group and the clean 24,883,200-byte RGB24 decode.
-- AVIF/JXL matched PSNR and smaller outputs; TIFF both Deflate, exact; AVIF peak RAM 1287.1 vs 3033.0 MiB (fastconv lower; both under 3 GiB), JXL 1358.1 vs 953.4 MiB.
-- Image rows are retained verbatim from the prior snapshot (not re-run on this branch): 3.06x webp, 1.39x jpeg, 2.95x jpeg→webp, 4.48x webp→png, 1.45x qoi, 1.71x bmp, 3.58x tiff, 4.31x JXL, 1.54x AVIF; NVENC HEIC 12.59x/14.45x vs ffmpeg(webp) with 20/20 decoded 4K outputs. All four lossless image rows remain exact RGB; lossy rows keep PSNR in the same band, but sizes are not uniform: `png_to_jpeg` is 56% larger (13.39 vs 8.58 MB), both WebP rows are within 9%, and JXL/AVIF are smaller than ffmpeg's outputs. Smallest margin: `png_to_jpeg` 732.4 vs 1014.4 ms (1.39x). Absolute times in that prior snapshot were 20–25% higher than the earlier snapshot for *both* tools (two clean full runs agreed within 5%), so this is machine drift rather than a code regression.
-- Video timings re-run on this branch (both tools ~2% slower in absolute terms than the prior snapshot, i.e. machine drift): NVENC H.264 1925.6 vs 2040.8 ms (1.06x), HEVC 2040.6 vs 2117.1 ms (1.04x); remux mp4→mkv 17.6 vs 104.8 ms (5.95x) and mkv→mp4 26.3 vs 96.6 ms (3.67x). Output sizes, 50.72/47.62 dB PSNR, 600-frame validation, B-frames 295, `dts_ok=true`, clean decode and the explicit `gpu:nvdec+nvenc on NVIDIA GeForce RTX 2060` proof are unchanged in kind; no runs were discarded or cherry-picked.
-- `fastconv frames` fairness: A/A2 use lossless Deflate on both sides — `png::Compression::Fastest` (zlib level 1) vs ffmpeg `-compression_level 1`; encoded sizes differ because of filter choices (22.35 vs 25.52 MB), but decoded pixels are compared, not compressed bytes. B size-matches `-q:v 4` (5.29 vs 5.64 MB, within 7%) where ffmpeg is actually 3.0 dB *better* (45.00 vs 41.99 dB); the PSNR-matched `-q:v 7` is 31% smaller (3.88 MB at 42.06 dB), so the slow fastconv result is not bought with inflated output. C uses a lossless VP8L animation so both decoders produce bit-exact RGBA; the lossy animated WebP variant shows the known `zenwebp` vs `libwebp` YUV→RGB delta (29.36 dB) and is not used for the bit-exact claim.
-- `fastconv frames` performance reality: CPU video extraction is 4.8x slower than ffmpeg on `--every 10` (4310.13 vs 896.83 ms) because the pure-Rust decoder must decode all 600 frames to select 60, and 1.85x slower even on a 60-frame segment (578.49 vs 313.29 ms). Animation extraction is the strength: GIF 1.91x and lossless WebP 2.30x faster with bit-exact frames and 3–4x lower peak RAM (16–20 MiB vs 62–63 MiB). All 60-frame counts, 1920×1080/480×270 dimensions and PSNR/PSNR-inf checks passed; no runs were discarded.
-- `fastconv stack` fairness: the WebP rows are a fair matched-quality comparison (30.06 vs 29.99 dB, 342,294 vs 329,956 B — within 3.7%), so 4.26x is not bought with inflated output. **The GIF rows are not quality- or size-matched**: at the requested Q=80 ffmpeg's `palettegen`/`paletteuse` produces 40.23 dB in 692,061 B while fastconv produces 37.48 dB in 921,910 B (33% larger, 2.75 dB worse). The 1.86x GIF speedup therefore comes at a real quality/size cost and the two GIF rows must not be read as equal-output speedup; no alternative fastconv quality flag was tried to cherry-pick a better sample.
-- `fastconv stack` animation performance reality: a CPU-only 60-frame 480×270 stack encodes in 319.75 ms (GIF, 187.64 fps, 27.25 MiB peak) / 174.84 ms (WebP, 343.17 fps, 38.11 MiB peak) vs ffmpeg 595.82 / 745.07 ms with 97.93 / 64.19 MiB peak; all 12 outputs decoded to 60 frames at 480×270 with clean `ffmpeg -v error -f null -` passes and byte-identical repeat runs. The binary used for these rows was the default (non-nvenc) release build; `--features nvenc` is unnecessary because GPU backends are rejected for animation targets by design.
-- `fastconv stack` → video fairness: Q=80 maps to H.264 QP 17 (`--quality` → `quality_to_h264_qp`) and NVENC CQ 23 (`quality_to_nvenc_cq`), matched exactly by ffmpeg `-qp 17` and `-cq 23 -rc vbr -b:v 0` respectively. CPU rows also match GOP 15 and IP-only structure (`-g 15 -bf 0`) against fastconv's `H264Preset::Fast` / lookahead 0 / scenecut 0; ffmpeg uses the default `medium` preset (no cherry-picked slow/fast preset). NVENC rows match P4/HQ, 3 B-frames with middle reference, spatial AQ 8, temporal AQ, 16-frame lookahead and GOP 30 (fastconv derives 2× fps, clamped to 30..300). Output sizes are within 1.7–2.0% on every row, so the 1.22x/1.40x/1.21x speedups are not bought with inflated output. CPU fastconv is 8.1 dB *better* in PSNR (52.18 vs 44.05 dB) at a 1.7% larger size; NVENC PSNR is within 0.38 dB (42.98 vs 43.36, 42.92 vs 43.23). All 24 outputs (warmup + 3 measured runs × 6 sides) were validated; no alternative ffmpeg flags were tried to cherry-pick a favorable sample.
-- `fastconv stack` → video performance reality: 60 × 1920×1080 PNG (22.35 MB) → MP4 in 869.53 ms (CPU H.264, 69.00 fps, 348.54 MiB peak), 569.37 ms (NVENC H.264, 105.38 fps, 423.92 MiB peak) and 625.91 ms (NVENC HEVC, 95.86 fps, 541.68 MiB peak) vs ffmpeg 1064.03 / 799.60 / 756.18 ms with 473.63 / 728.64 / 680.25 MiB peak. Every fastconv NVENC run printed `gpu:nvenc on NVIDIA GeForce RTX 2060` (explicit GPU proof, no silent CPU fallback); all outputs were 60 frames / 4.000 s / 1920×1080 with a clean `ffmpeg -v error -f null -` decode.
-- Benchmark guard/measurement note: on this branch only the two required regression benches were run (`timeout -k 10 180s cargo xtask bench --nvenc` and `--remux`); the full image suite was not re-run because Feature 6 does not touch image/audio code paths. `/usr/bin/time` is unavailable on this host, so peak RSS for all `fastconv stack` rows was sampled from `VmHWM` in `/proc/<pid>/status` every 1 ms, the same source the xtask harness uses. One initial `cargo xtask verify` attempt SIGSEGV'd in the parallel `--features nvenc` pipeline tests; that step passed 480/480 on retry and the post-`STATE.md` full verify is green — no code changed.
+- AVIF/JXL matched PSNR and smaller outputs; TIFF both Deflate, exact; AVIF peak RAM 1252.5 vs 2893.5 MiB (fastconv lower; both under 3 GiB), JXL 1355.8 vs 900.0 MiB.
+- Image fairness: lossless rows are exact-in-their-own-class (both Deflate for TIFF, identical QOI/BMP bytes), lossy rows keep PSNR in the same band but sizes are not uniform: `png_to_jpeg` is 56% larger (13.39 vs 8.58 MB), WebP rows within 9%, JXL/AVIF smaller than ffmpeg. Smallest margin: `png_to_jpeg` 624.5 vs 927.8 ms (1.49x). Absolute times drifted from the prior snapshot for both tools (e.g. `png_to_webp` fastconv 4919.8 vs 4901.5 ms and ffmpeg 13683.2 vs 14978.3 ms) — machine drift, not a code regression.
+- Video fairness: NVENC H.264 1909.9 vs 1973.8 ms (1.03x), HEVC 1977.2 vs 2097.8 ms (1.06x); remux mp4→mkv 15.7 vs 98.3 ms (6.26x) and mkv→mp4 26.4 vs 92.2 ms (3.49x). Output sizes, 50.72/47.62 dB PSNR, 600-frame validation, 295 B-frames, `dts_ok=true`, clean decode and the explicit `gpu:nvdec+nvenc on NVIDIA GeForce RTX 2060` proof are unchanged in kind.
+- `fastconv frames` fairness: A/A2 use lossless Deflate on both sides — `png::Compression::Fastest` (zlib level 1) vs ffmpeg `-compression_level 1`; encoded sizes differ because of filter choices (22.35 vs 25.52 MB), but decoded pixels are compared, not compressed bytes. B size-matches `-q:v 4` (5.29 vs 5.64 MB, within 7%) where ffmpeg is actually ~3 dB better. C uses a lossless VP8L animation so both decoders produce bit-exact RGBA.
+- `fastconv frames` performance reality: CPU video extraction is ~4.4x slower than ffmpeg on `--every 10` (5659.07 vs 1275.17 ms) because the pure-Rust decoder must decode all 600 frames to select 60, and 1.68x slower even on a 60-frame segment (664.00 vs 394.82 ms). Animation extraction is the strength: GIF 2.03x and lossless WebP 2.54x faster with bit-exact frames and 3–4x lower peak RAM (13–17 MiB vs 62 MiB). All 60-frame counts, 1920×1080/480×270 dimensions and PSNR/bit-exact checks passed.
+- `fastconv stack` fairness: **neither animation row is a matched-quality speedup.** GIF PSNR is effectively equal (22.89 vs 22.94 dB) but fastconv's output is 21% larger (946,484 vs 784,326 B), so the 1.81x GIF speedup comes at a real size cost. WebP sizes match within 1.8% (363,484 vs 370,042 B) but fastconv's PSNR is 15.2 dB lower (31.19 vs 46.42 dB) — the known `zenwebp` vs `libwebp` YUV→RGB color-conversion delta (still-image repro ~30 dB), not an inflated-output trick. The 4.53x WebP number must be read as "same size, substantially lower fidelity"; no alternative fastconv quality flag was tried to cherry-pick a better sample.
+- `fastconv stack` → video fairness: Q=80 maps to H.264 QP 17 and NVENC CQ 23, matched exactly by ffmpeg `-qp 17` and `-cq 23 -rc vbr -b:v 0`. CPU rows also match GOP 15 and IP-only structure (`-g 15 -bf 0`); NVENC rows match P4/HQ, 3 B-frames with middle reference, spatial AQ 8, temporal AQ, 16-frame lookahead and GOP 30. Output sizes are within 1.7–2.0% on every row, so the 1.30x/1.26x/1.20x speedups are not bought with inflated output. CPU fastconv is 8.1 dB better in PSNR (52.18 vs 44.05 dB); NVENC PSNR is within 0.38 dB. All 24 outputs (warmup + 3 measured runs × 6 sides) were validated.
+- Benchmark guard/measurement note: the first `cargo xtask bench` attempt under a 180 s guard was killed after its last validation but before writing the report; it was discarded and replaced by a complete serial run under a 320 s guard. `/usr/bin/time` is unavailable on this host, so peak RSS for all custom rows was sampled from `VmHWM` in `/proc/<pid>/status` every 1 ms, the same source the xtask harness uses. Absolute times for the custom workloads drifted up ~20–30% versus the prior pre-merge snapshot for *both* tools (e.g. frames A fastconv 5659 vs 4310 ms and ffmpeg 1275 vs 897 ms); ratios changed only slightly, so this is machine drift on the shared host rather than a code regression.
