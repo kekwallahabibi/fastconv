@@ -6,15 +6,15 @@
 | :--- | :--- |
 | Product | `fastconv` 0.1.0 · edition 2024 · AGPL-3.0-only · merged `origin/main` `90ab1f19` (all 6 queued features: #40 CLI codec validation errors, #41 video→audio extraction, #42 add external audio to video, #43 still-frame extraction, #44 image stack → GIF/WebP, #45 image stack → video CPU & NVENC) · 5 crates |
 | Verify | `cargo xtask verify` green — **856** default tests (42 cli + 3 audio_codecs + 13 cli_help + 4 frames + 9 stack + 6 validation_errors + 7 video_add_audio + 5 video_extract + 131 domain + 460 pipeline + 154 probe + 22 xtask), **569** `--features nvenc` tests (42 cli + 3 audio_codecs + 13 cli_help + 4 frames + 9 stack + 6 validation_errors + 7 video_add_audio + 5 video_extract + 480 pipeline); 273 deps license-checked; fmt + clippy `-D warnings` clean (default and nvenc); no-FFmpeg/ffprobe scanner clean in `crates/` |
-| Release binary | default **28,855,848 B (27.52 MiB)**; `--features nvenc` **29,543,400 B (28.17 MiB)** — `strip = true`, `lto = "fat"`, `codegen-units = 1`, `opt-level = 3` (both re-built on merged `90ab1f19`; unstripped sizes retained from the earlier binary-shrink snapshot, not re-measured here) |
+| Release binary | default **28,855,848 B (27.52 MiB)**; `--features nvenc` **29,543,400 B (28.17 MiB)** — `strip = true`, `lto = "fat"`, `codegen-units = 1`, `opt-level = 3` (both re-built on merged `90ab1f19`; strip-reduction percentages unavailable — see Build size) |
 
 ## Build size
-| Profile | Stripped | Unstripped | Strip reduction |
-| :--- | ---: | ---: | ---: |
-| `default` | 28,855,848 B (27.52 MiB) | 33,745,336 B (32.18 MiB) | −14.5% |
-| `--features nvenc` | 29,543,400 B (28.17 MiB) | 34,472,792 B (32.88 MiB) | −14.3% |
+| Profile | Stripped (this snapshot) | Unstripped (earlier snapshot) |
+| :--- | ---: | ---: |
+| `default` | 28,855,848 B (27.52 MiB) | 33,745,336 B (32.18 MiB) |
+| `--features nvenc` | 29,543,400 B (28.17 MiB) | 34,472,792 B (32.88 MiB) |
 
-Profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true` (stripped) / `strip = none` (unstripped). Stripped sizes re-measured on merged `90ab1f19`; unstripped sizes are retained from the earlier binary-shrink snapshot (not re-measured) and the percentages are recomputed against them.
+Profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true` (stripped) / `strip = none` (unstripped). Stripped sizes were re-measured on merged `90ab1f19`; unstripped sizes come from the earlier binary-shrink snapshot and were **not** re-measured on this HEAD. Strip-reduction percentages are therefore **unavailable** — a ratio between the two snapshots would not measure the effect of stripping either build, so none is reported here.
 
 ## CLI
 | Command | Form |
