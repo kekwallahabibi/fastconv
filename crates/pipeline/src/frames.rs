@@ -25,9 +25,11 @@ use fastconv_domain::{
 };
 
 use crate::PipelineError;
+use crate::avif_anim::decode_avif_frames_streaming_pixels_ctrl;
 use crate::bmp::BmpFrameScratch;
 use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_frame_pixels};
 use crate::decode::DecodedPixelFormat;
+use crate::heic_anim::decode_heic_frames_streaming_pixels_ctrl;
 use crate::video_anim::{
     decode_apng_frames_streaming_pixels_ctrl, decode_gif_frames_streaming_pixels_ctrl,
     decode_jxl_frames_streaming_pixels_ctrl, decode_webp_frames_streaming_pixels_ctrl,
@@ -1125,6 +1127,10 @@ fn decode_animation(
     // quarter and a half of the pool respectively.
     let max_apng_canvas_bytes = pool.limit / 4;
     let max_jxl_frame_bytes = pool.limit / 2;
+    // AVIF/HEIC decode into a reusable packed frame, so one frame buffer must
+    // coexist with an emitted frame: charge half the pool like JXL.
+    let max_avif_frame_bytes = pool.limit / 2;
+    let max_heic_frame_bytes = pool.limit / 2;
     let mut frame_index = 0_u64;
     let mut anim_canvas_hold: Option<ExternalHold<'_>> = None;
     let mut emit_anim_frame = |info: crate::video_anim::AnimFrameInfo,
@@ -1226,6 +1232,16 @@ fn decode_animation(
                 emit_anim_frame(info, pixels, true)
             })
         }
+        VideoContainerFormat::Avif => decode_avif_frames_streaming_pixels_ctrl(
+            source,
+            max_avif_frame_bytes,
+            |info, pixels| emit_anim_frame(info, pixels, true),
+        ),
+        VideoContainerFormat::Heic => decode_heic_frames_streaming_pixels_ctrl(
+            source,
+            max_heic_frame_bytes,
+            |info, pixels| emit_anim_frame(info, pixels, true),
+        ),
         _ => Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: "not an animation container".to_owned(),
@@ -1334,7 +1350,9 @@ fn run_decode(
         VideoContainerFormat::Gif
         | VideoContainerFormat::Webp
         | VideoContainerFormat::Apng
-        | VideoContainerFormat::Jxl => {
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => {
             decode_animation(plan.source(), plan.source_container(), emitter)?
         }
         container => decode_video(plan.source(), container, emitter)?,
@@ -2028,7 +2046,12 @@ mod tests {
     #[test]
     fn extracts_apng_and_jxl_animations_into_png() -> Result<(), Box<dyn Error>> {
         let root = temp_root("apng-jxl-frames")?;
-        for format in [VideoContainerFormat::Apng, VideoContainerFormat::Jxl] {
+        for format in [
+            VideoContainerFormat::Apng,
+            VideoContainerFormat::Jxl,
+            VideoContainerFormat::Avif,
+            VideoContainerFormat::Heic,
+        ] {
             let source = root.join(format!("anim.{}", format.extension()));
             write_animation_source(&source, format, 3)?;
             let out = root.join(format!("png-{}", format.extension()));
@@ -2047,8 +2070,12 @@ mod tests {
             let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buffer")?];
             let frame = reader.next_frame(&mut buf)?;
             assert_eq!(frame.color_type, png::ColorType::Rgba);
-            assert_eq!(buf[3], 255, "left half stays opaque");
-            assert_eq!(buf[(4 * 7 + 3) * 4 + 3], 0, "right half stays transparent");
+            assert_eq!(buf[3], 255, "{format} left half stays opaque");
+            assert_eq!(
+                buf[(4 * 7 + 3) * 4 + 3],
+                0,
+                "{format} right half stays transparent"
+            );
         }
         fs::remove_dir_all(&root)?;
         Ok(())
@@ -2060,6 +2087,8 @@ mod tests {
         for (format, budget) in [
             (VideoContainerFormat::Apng, 8 * 8 * 4),
             (VideoContainerFormat::Jxl, 8 * 8 * 4),
+            (VideoContainerFormat::Avif, 8 * 8 * 4),
+            (VideoContainerFormat::Heic, 8 * 8 * 4),
         ] {
             let source = root.join(format!("anim.{}", format.extension()));
             write_animation_source(&source, format, 2)?;

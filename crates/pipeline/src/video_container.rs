@@ -1381,12 +1381,8 @@ pub(crate) fn demux_video(
         VideoContainerFormat::Webp => crate::video_anim::demux_webp_metadata(path),
         VideoContainerFormat::Apng => crate::video_anim::demux_apng_metadata(path),
         VideoContainerFormat::Jxl => crate::video_anim::demux_jxl_metadata(path),
-        VideoContainerFormat::Avif | VideoContainerFormat::Heic => {
-            Err(PipelineError::DecodeFailed {
-                path: path.to_path_buf(),
-                reason: "AVIF/HEIC demuxing is not implemented in the pipeline yet".to_owned(),
-            })
-        }
+        VideoContainerFormat::Avif => crate::avif_anim::demux_avif_metadata(path),
+        VideoContainerFormat::Heic => crate::heic_anim::demux_heic_metadata(path),
     }
 }
 

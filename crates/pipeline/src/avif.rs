@@ -26,7 +26,7 @@ use crate::decode::{DecodedFrameMeta, DecodedPixelFormat};
 
 /// 1..=100 quality to AV1 quantizer. Matches ravif 0.13's transfer curve so
 /// high-quality settings keep the same encoder quality as the previous backend.
-fn quality_to_quantizer(quality: u8) -> usize {
+pub(crate) fn quality_to_quantizer(quality: u8) -> usize {
     let q = f64::from(quality.clamp(1, 100)) / 100.0;
     let x = if q >= 0.82 {
         (1.0 - q) * 2.6

@@ -3374,6 +3374,12 @@ fn apply_frame_presentation_edit(
 
 /// Encodes an animation container directly from decoded frames: audio is
 /// dropped and the video frames bypass 4:2:0 entirely for animation sources.
+// Every source container is dispatched in one place so loop/alpha metadata is
+// carried unchanged from the probe into the animation encoder.
+#[allow(
+    clippy::too_many_lines,
+    reason = "source-container dispatch and frame staging share one decode pass"
+)]
 fn transcode_to_animation(
     item: &VideoTranscodeItem,
     tag: usize,
@@ -3448,6 +3454,16 @@ fn transcode_to_animation(
             }
             VideoContainerFormat::Jxl => {
                 video_anim::decode_jxl_frames_streaming_pixels(source, |info, rgb| sink(info, rgb))
+            }
+            VideoContainerFormat::Avif => {
+                crate::avif_anim::decode_avif_frames_streaming_pixels(source, |info, rgb| {
+                    sink(info, rgb)
+                })
+            }
+            VideoContainerFormat::Heic => {
+                crate::heic_anim::decode_heic_frames_streaming_pixels(source, |info, rgb| {
+                    sink(info, rgb)
+                })
             }
             _ => decode_video_track_streaming(source, track, decode_packets, |info, pack| {
                 let Some(info) = apply_frame_presentation_edit(track.presentation_edit, info)
@@ -3554,6 +3570,8 @@ fn transcode_file(
             | VideoContainerFormat::Webp
             | VideoContainerFormat::Apng
             | VideoContainerFormat::Jxl
+            | VideoContainerFormat::Avif
+            | VideoContainerFormat::Heic
     ) {
         return transcode_to_animation(item, tag, frame_workers, decoded_video);
     }
@@ -6423,6 +6441,24 @@ mod tests {
                     media.packets,
                 )
             }
+            VideoContainerFormat::Avif => {
+                let media = crate::avif_anim::demux_avif_metadata(path)?;
+                (
+                    media.tracks[0].codec,
+                    media.tracks[0].width,
+                    media.tracks[0].height,
+                    media.packets,
+                )
+            }
+            VideoContainerFormat::Heic => {
+                let media = crate::heic_anim::demux_heic_metadata(path)?;
+                (
+                    media.tracks[0].codec,
+                    media.tracks[0].width,
+                    media.tracks[0].height,
+                    media.packets,
+                )
+            }
             _ => return Err(decode_error(path, "expected an animation container")),
         };
         assert_eq!(media_codec, format.default_video_codec().as_video_codec());
@@ -6485,6 +6521,20 @@ mod tests {
                             * usize::try_from(height).unwrap_or(0)
                             * 3
                     );
+                    decoded = decoded.saturating_add(1);
+                    Ok(())
+                })?;
+            }
+            VideoContainerFormat::Avif => {
+                crate::avif_anim::decode_avif_frames_streaming_rgb(path, |info, _rgb| {
+                    assert_eq!((info.width, info.height), (width, height));
+                    decoded = decoded.saturating_add(1);
+                    Ok(())
+                })?;
+            }
+            VideoContainerFormat::Heic => {
+                crate::heic_anim::decode_heic_frames_streaming_rgb(path, |info, _rgb| {
+                    assert_eq!((info.width, info.height), (width, height));
                     decoded = decoded.saturating_add(1);
                     Ok(())
                 })?;
@@ -6579,6 +6629,8 @@ mod tests {
             VideoContainerFormat::Webp,
             VideoContainerFormat::Apng,
             VideoContainerFormat::Jxl,
+            VideoContainerFormat::Avif,
+            VideoContainerFormat::Heic,
         ] {
             let source = dir.join(format!("anim.{}", input.extension()));
             make_animation_source(&source, input, 64, 48, 3)?;
@@ -6650,6 +6702,41 @@ mod tests {
                 VideoContainerFormat::Jxl,
                 VideoContainerFormat::Apng,
                 VideoEncodeMode::CpuApng {
+                    quality: fastconv_domain::VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Gif,
+                VideoContainerFormat::Avif,
+                VideoEncodeMode::CpuAvif {
+                    quality: fastconv_domain::VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Avif,
+                VideoContainerFormat::Webp,
+                VideoEncodeMode::CpuWebp {
+                    quality: fastconv_domain::VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Apng,
+                VideoContainerFormat::Heic,
+                VideoEncodeMode::CpuHeic {
+                    quality: fastconv_domain::VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Heic,
+                VideoContainerFormat::Avif,
+                VideoEncodeMode::CpuAvif {
+                    quality: fastconv_domain::VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Avif,
+                VideoContainerFormat::Heic,
+                VideoEncodeMode::CpuHeic {
                     quality: fastconv_domain::VideoQuality::DEFAULT,
                 },
             ),

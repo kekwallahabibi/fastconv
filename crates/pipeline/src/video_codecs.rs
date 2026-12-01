@@ -1007,6 +1007,14 @@ pub(crate) fn decode_video_track(
             path,
             crate::video_anim::ANIM_DECODED_BUDGET,
         ),
+        VideoCodec::Avif => crate::avif_anim::decode_avif_frames_yuv420(
+            path,
+            crate::video_anim::ANIM_DECODED_BUDGET,
+        ),
+        VideoCodec::Heic => crate::heic_anim::decode_heic_frames_yuv420(
+            path,
+            crate::video_anim::ANIM_DECODED_BUDGET,
+        ),
         other => Err(decode_error(
             path,
             format!("codec {other} is not a supported video decoder"),
@@ -1943,6 +1951,10 @@ mod streaming {
     /// pitch; the closure writes one NV12 frame directly into it. Returning `Err`
     /// from the callback aborts decoding immediately.
     // One branch per codec keeps decode-order and timestamp handling explicit.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one explicit decode branch per supported codec"
+    )]
     pub(crate) fn decode_video_track_streaming<F>(
         path: &Path,
         track: &ContainerTrack,
@@ -2018,6 +2030,34 @@ mod streaming {
             }
             VideoCodec::Jxl => {
                 crate::video_anim::decode_jxl_frames_streaming_nv12(path, |info, pack| {
+                    deliver(
+                        DecodedFrameInfo {
+                            width: info.width,
+                            height: info.height,
+                            pts_us: info.pts_us,
+                            duration_us: info.duration_us,
+                            color: YuvColor::default(),
+                        },
+                        pack,
+                    )
+                })
+            }
+            VideoCodec::Avif => {
+                crate::avif_anim::decode_avif_frames_streaming_nv12(path, |info, pack| {
+                    deliver(
+                        DecodedFrameInfo {
+                            width: info.width,
+                            height: info.height,
+                            pts_us: info.pts_us,
+                            duration_us: info.duration_us,
+                            color: YuvColor::default(),
+                        },
+                        pack,
+                    )
+                })
+            }
+            VideoCodec::Heic => {
+                crate::heic_anim::decode_heic_frames_streaming_nv12(path, |info, pack| {
                     deliver(
                         DecodedFrameInfo {
                             width: info.width,

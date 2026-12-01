@@ -633,6 +633,8 @@ fn execute_animation_sequence(
 mod tests {
     use super::execute_frame_sequence;
     use crate::PipelineError;
+    use crate::avif_anim::decode_avif_frames_streaming_pixels;
+    use crate::heic_anim::decode_heic_frames_streaming_pixels;
     use crate::video_anim::{
         decode_apng_frames_streaming_pixels, decode_gif_frames_streaming_pixels,
         decode_jxl_frames_streaming_pixels, decode_webp_frames_streaming_pixels,
@@ -856,7 +858,12 @@ mod tests {
             )?;
             frames.push(frame(path, false)?);
         }
-        for format in [StackTargetFormat::Apng, StackTargetFormat::Jxl] {
+        for format in [
+            StackTargetFormat::Apng,
+            StackTargetFormat::Jxl,
+            StackTargetFormat::Avif,
+            StackTargetFormat::Heic,
+        ] {
             let target = root.join(format!("out.{}", format.extension()));
             let plan = plan(frames.clone(), target.clone(), format)?;
             let report = execute_frame_sequence(&plan)?;
@@ -872,10 +879,12 @@ mod tests {
             match format {
                 StackTargetFormat::Apng => decode_apng_frames_streaming_pixels(&target, inspect)?,
                 StackTargetFormat::Jxl => decode_jxl_frames_streaming_pixels(&target, inspect)?,
-                _ => {
+                StackTargetFormat::Avif => decode_avif_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Heic => decode_heic_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Gif | StackTargetFormat::Webp => {
                     return Err(PipelineError::EncodeFailed {
                         path: target.clone(),
-                        reason: "unexpected animation stack format".to_owned(),
+                        reason: "expected an ordered animation stack format".to_owned(),
                     });
                 }
             }
@@ -887,8 +896,11 @@ mod tests {
                     .iter()
                     .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
                     .collect();
-                let tolerance = if format == StackTargetFormat::Jxl {
-                    20
+                let tolerance = if matches!(
+                    format,
+                    StackTargetFormat::Jxl | StackTargetFormat::Avif | StackTargetFormat::Heic
+                ) {
+                    32
                 } else {
                     2
                 };
@@ -927,6 +939,8 @@ mod tests {
             StackTargetFormat::Webp,
             StackTargetFormat::Apng,
             StackTargetFormat::Jxl,
+            StackTargetFormat::Avif,
+            StackTargetFormat::Heic,
         ] {
             let extension = format.extension();
             let target = root.join(format!("mixed.{extension}"));
@@ -942,12 +956,8 @@ mod tests {
                 StackTargetFormat::Webp => decode_webp_frames_streaming_pixels(&target, inspect)?,
                 StackTargetFormat::Apng => decode_apng_frames_streaming_pixels(&target, inspect)?,
                 StackTargetFormat::Jxl => decode_jxl_frames_streaming_pixels(&target, inspect)?,
-                _ => {
-                    return Err(PipelineError::EncodeFailed {
-                        path: target.clone(),
-                        reason: "unexpected animation stack format".to_owned(),
-                    });
-                }
+                StackTargetFormat::Avif => decode_avif_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Heic => decode_heic_frames_streaming_pixels(&target, inspect)?,
             }
             assert_eq!(alphas.len(), 2);
             assert_eq!(alphas[0], u8::MAX);

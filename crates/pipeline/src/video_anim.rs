@@ -41,11 +41,15 @@ use crate::video_codecs::{Yuv420Frame, YuvColor, YuvMatrix, YuvRange};
 use crate::video_container::{ContainerMedia, ContainerPacket, ContainerTrack, US_TIMESCALE};
 
 /// Decoder memory ceiling for both animation codecs (512 MiB).
-const ANIM_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+pub(crate) const ANIM_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 /// Total decoded bytes one animation track may retain during a full decode.
 pub(crate) const ANIM_DECODED_BUDGET: u64 = 1_073_741_824;
 /// Upper bound on parallel per-frame quantisation/encoding workers.
 pub(crate) const MAX_ANIM_WORKERS: usize = 8;
+/// Upper bound on buffered animation frames. Attacker-declared frame counts must
+/// never drive unbounded `Vec<u64>`/`Vec<EncodedFrame>` allocations: one million
+/// eight-byte durations is still only 8 MiB.
+pub(crate) const MAX_ANIM_FRAMES: usize = 1_000_000;
 /// Private sentinel used to translate a `ControlFlow::Break` from a streaming
 /// callback through the older `Result`-based decoder plumbing. It never leaves
 /// the extraction pipeline as a user-visible error.
@@ -77,11 +81,11 @@ fn clamp_u8(value: i32) -> u8 {
 }
 
 /// Rounds a dimension up to the even value required by 4:2:0 chroma.
-fn even_dim(value: u32) -> Option<u32> {
+pub(crate) fn even_dim(value: u32) -> Option<u32> {
     value.checked_add(value & 1)
 }
 
-fn byte_len(width: u32, height: u32, bpp: usize) -> Result<usize, PipelineError> {
+pub(crate) fn byte_len(width: u32, height: u32, bpp: usize) -> Result<usize, PipelineError> {
     let path = Path::new("animation-frame");
     let pixels = usize::try_from(width)
         .ok()
@@ -352,7 +356,10 @@ fn nv12_validate_dst(
 
 /// SIMD conversion of an even-dimension, tightly packed frame into a pitched
 /// NV12 destination. `channels` is 3 for RGB8 and 4 for RGBA8.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "source, destination, geometry, pitch and layout are one explicit converter signature"
+)]
 fn nv12_simd_write(
     path: &Path,
     pixels: &[u8],
@@ -1059,7 +1066,7 @@ pub(crate) fn demux_jxl_metadata(path: &Path) -> Result<ContainerMedia, Pipeline
     ))
 }
 
-fn animation_media(
+pub(crate) fn animation_media(
     width: u32,
     height: u32,
     codec: fastconv_domain::VideoCodec,
@@ -1166,7 +1173,12 @@ fn le_u16_at(bytes: &[u8]) -> Option<u16> {
 // Animated GIF decoding
 // ---------------------------------------------------------------------------
 
-fn rgba_to_rgb(src: &[u8], bpp: usize, width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn rgba_to_rgb(
+    src: &[u8],
+    bpp: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PipelineError> {
     if src.len() != byte_len(width, height, bpp)? {
         return Err(decode_error(
             Path::new("animation-rgba-to-rgb"),
@@ -1194,7 +1206,7 @@ fn rgba_to_rgb(src: &[u8], bpp: usize, width: u32, height: u32) -> Result<Vec<u8
 
 /// Expands flattened RGB into RGBA with fully opaque alpha, so an animation
 /// source without transparency still has a well-defined pixel layout.
-fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
     if src.len() != byte_len(width, height, 3)? {
         return Err(decode_error(
             Path::new("animation-rgb-to-rgba"),
@@ -1215,7 +1227,7 @@ fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineE
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AnimPixelMode {
+pub(crate) enum AnimPixelMode {
     FlattenedRgb,
     AlwaysRgba,
     /// Preserves the decoder's native channel count (RGB8 when opaque, RGBA8
@@ -1602,7 +1614,10 @@ pub(crate) fn decode_gif_frames_yuv420(
 /// Reads a WebP from one open handle, capped at `limit + 1` bytes. Reading one
 /// extra byte closes the metadata/read TOCTOU window: the decoder receives
 /// exactly the bytes that were checked against the memory limit.
-fn read_bounded_animation_file(path: &Path, limit: u64) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn read_bounded_animation_file(
+    path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, PipelineError> {
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
     let capacity = limit.saturating_add(1);
     let mut bytes = Vec::new();
@@ -3204,7 +3219,13 @@ where
 /// 8K stack cannot multiply a small worker count into gigabytes of RAM. A
 /// single frame larger than the budget is still encoded through one worker,
 /// with memory bounded to that one frame.
-#[allow(clippy::too_many_arguments)] // Flat budget knobs keep the default wrapper zero-cost.
+// The format branches, worker setup and ordered writer share one bounded
+// admission protocol; splitting them would duplicate the slot accounting.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "flat budget knobs and per-format single-shot branches share one admission protocol"
+)]
 pub(crate) fn encode_animation_stream_bounded<P>(
     format: VideoContainerFormat,
     quality: VideoQuality,
@@ -3220,6 +3241,26 @@ where
         &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
+    if format == VideoContainerFormat::Avif {
+        return crate::avif_anim::encode_avif_animation_stream(
+            quality,
+            worker_threads,
+            loop_count,
+            file,
+            max_inflight_bytes,
+            produce,
+        );
+    }
+    if format == VideoContainerFormat::Heic {
+        return crate::heic_anim::encode_heic_animation_stream(
+            quality,
+            worker_threads,
+            loop_count,
+            file,
+            max_inflight_bytes,
+            produce,
+        );
+    }
     if format == VideoContainerFormat::Jxl {
         return encode_jxl_animation_stream(
             quality,
@@ -3322,7 +3363,10 @@ where
 
 // `push_animation_frame` keeps the mutable timing state in one place so the
 // producer closure itself stays tiny.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "format, timing state, pixel data, two queues and index are one explicit hand-off"
+)]
 fn push_animation_frame(
     format: VideoContainerFormat,
     info: AnimFrameInfo,
@@ -3351,7 +3395,9 @@ fn push_animation_frame(
             let (max_w, max_h) = match format {
                 VideoContainerFormat::Gif
                 | VideoContainerFormat::Apng
-                | VideoContainerFormat::Jxl => (u32::from(u16::MAX), u32::from(u16::MAX)),
+                | VideoContainerFormat::Jxl
+                | VideoContainerFormat::Avif
+                | VideoContainerFormat::Heic => (u32::from(u16::MAX), u32::from(u16::MAX)),
                 VideoContainerFormat::Webp => (16_383, 16_383),
                 _ => return Err(encode_error(path, "unsupported animation output")),
             };
