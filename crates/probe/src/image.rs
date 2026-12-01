@@ -1116,7 +1116,7 @@ fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
     if parser.major_brand() == b"avis" || parser.animation_info().is_some() {
         return Err(invalid_image(
             path,
-            "animated AVIF is not supported by the still-image pipeline",
+            "animated AVIF is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
         ));
     }
     let (width, height) = if let Some(grid) = parser.grid_config() {
@@ -1197,7 +1197,7 @@ fn screen_heic_moov_tracks(header_buf: &[u8], path: &Path) -> Result<(), ProbeEr
                         if sample_count > 1 {
                             return Err(invalid_image(
                                 path,
-                                "animated/sequence HEIC is not supported by the still-image pipeline",
+                                "animated/sequence HEIC is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
                             ));
                         }
                     }
@@ -2120,7 +2120,7 @@ fn probe_heic(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), P
                 if matches!(&brand.0, b"msf1" | b"hevc" | b"hevx") {
                     return Err(invalid_image(
                         path,
-                        "animated/sequence HEIC is not supported by the still-image pipeline",
+                        "animated/sequence HEIC is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
                     ));
                 }
             }
@@ -2143,7 +2143,7 @@ fn probe_heic(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), P
         if is_main && track.samples.len() > 1 {
             return Err(invalid_image(
                 path,
-                "animated/sequence HEIC is not supported by the still-image pipeline",
+                "animated/sequence HEIC is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
             ));
         }
     }
@@ -2740,7 +2740,7 @@ fn probe_opened_image_with_alpha(
             if reject_animated_png && info.animation_control.is_some() {
                 return Err(invalid_image(
                     path,
-                    "animated PNG is not supported by the still-image pipeline",
+                    "animated PNG is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
                 ));
             }
             let has_alpha = matches!(
@@ -2842,7 +2842,7 @@ fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
                 if info.animation.is_some() {
                     return Err(invalid_image(
                         path,
-                        "animated JPEG XL is not supported by the still-image pipeline",
+                        "animated JPEG XL is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
                     ));
                 }
                 let has_alpha = info
@@ -3330,7 +3330,7 @@ fn resolve_single_target(
             path: target.to_path_buf(),
             expected: match expected {
                 ImageOutputFormat::Webp => ".webp",
-                ImageOutputFormat::Heic => ".heic",
+                ImageOutputFormat::Heic => ".heic or .heif",
                 ImageOutputFormat::Jpeg => ".jpg or .jpeg",
                 ImageOutputFormat::Png => ".png",
                 ImageOutputFormat::Bmp => ".bmp",
@@ -3346,7 +3346,7 @@ fn resolve_single_target(
         (None, Some(actual)) => Ok((target.to_path_buf(), actual)),
         (None, None) => Err(ProbeError::UnsupportedTargetFormat {
             path: target.to_path_buf(),
-            expected: ".webp, .heic, .jpg, .jpeg, .png, .bmp, .qoi, .tif, .tiff, .jxl, .avif, .gif, .ico, .pnm, .ppm, .pgm, .pbm, or .pam",
+            expected: ".webp, .heic, .heif, .jpg, .jpeg, .png, .bmp, .qoi, .tif, .tiff, .jxl, .avif, .gif, .ico, .pnm, .ppm, .pgm, .pbm, or .pam",
         }),
     }
 }
@@ -3354,7 +3354,7 @@ fn resolve_single_target(
 fn infer_format_from_extension(path: &Path) -> Option<ImageOutputFormat> {
     if has_extension(path, "webp") {
         Some(ImageOutputFormat::Webp)
-    } else if has_extension(path, "heic") {
+    } else if has_any_extension(path, &["heic", "heif"]) {
         Some(ImageOutputFormat::Heic)
     } else if has_any_extension(path, &["jpg", "jpeg"]) {
         Some(ImageOutputFormat::Jpeg)

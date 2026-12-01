@@ -19,6 +19,7 @@ heifer.workspace = true
 hound.workspace = true
 jpeg-encoder.workspace = true
 jxl.workspace = true
+jxl-encoder.workspace = true
 jixel.workspace = true
 libloading = { workspace = true, optional = true }
 nvidia-video-codec-sdk = { workspace = true, optional = true }

@@ -25,11 +25,14 @@ use fastconv_domain::{
 };
 
 use crate::PipelineError;
+use crate::avif_anim::decode_avif_frames_streaming_pixels_ctrl;
 use crate::bmp::BmpFrameScratch;
 use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_frame_pixels};
 use crate::decode::DecodedPixelFormat;
+use crate::heic_anim::decode_heic_frames_streaming_pixels_ctrl;
 use crate::video_anim::{
-    decode_gif_frames_streaming_pixels_ctrl, decode_webp_frames_streaming_pixels_ctrl,
+    decode_apng_frames_streaming_pixels_ctrl, decode_gif_frames_streaming_pixels_ctrl,
+    decode_jxl_frames_streaming_pixels_ctrl, decode_webp_frames_streaming_pixels_ctrl,
     nv12_to_rgb8_into,
 };
 use crate::video_codecs::{decode_video_track_streaming_ctrl, nv12_buffer_len};
@@ -1104,6 +1107,9 @@ fn ensure_canvas_hold<'pool>(
     }
 }
 
+// The four animation containers share one emitter and one canvas budget; a
+// split would duplicate that state without making the seeks easier to audit.
+#[allow(clippy::too_many_lines)]
 fn decode_animation(
     source: &Path,
     container: VideoContainerFormat,
@@ -1116,8 +1122,22 @@ fn decode_animation(
     // while WebP holds 1x frame buffer alongside an emitted frame (<= 1/2).
     let max_gif_canvas_bytes = pool.limit.saturating_sub(pool.limit / 3);
     let max_webp_frame_bytes = pool.limit / 2;
+    // APNG retains a canvas plus a reusable sub-frame buffer; JXL retains one
+    // frame buffer. Both must coexist with an emitted frame, so charge a
+    // quarter and a half of the pool respectively.
+    let max_apng_canvas_bytes = pool.limit / 4;
+    let max_jxl_frame_bytes = pool.limit / 2;
+    // AVIF/HEIC decode into a reusable packed frame, so one frame buffer must
+    // coexist with an emitted frame: charge half the pool like JXL.
+    let max_avif_frame_bytes = pool.limit / 2;
+    let max_heic_frame_bytes = pool.limit / 2;
     let mut frame_index = 0_u64;
-    let mut webp_canvas_hold: Option<ExternalHold<'_>> = None;
+    let mut anim_canvas_hold: Option<ExternalHold<'_>> = None;
+    // APNG keeps four full-size decoder buffers live while a frame is emitted
+    // (PNG row scratch, composited canvas, RGBA expansion, `Previous` backup).
+    // Charge the aggregate from the same pool as the canvas and the emitted
+    // frame; `ensure_canvas_hold` replaces the hold when dimensions change.
+    let mut apng_decoder_hold: Option<ExternalHold<'_>> = None;
     let mut emit_anim_frame = |info: crate::video_anim::AnimFrameInfo,
                                pixels: &[u8],
                                charge_hold: bool|
@@ -1140,7 +1160,7 @@ fn decode_animation(
                 }
             };
             if charge_hold {
-                ensure_canvas_hold(pool, source, &mut webp_canvas_hold, pixels.len())?;
+                ensure_canvas_hold(pool, source, &mut anim_canvas_hold, pixels.len())?;
             }
             emitter.emit(
                 source,
@@ -1205,6 +1225,100 @@ fn decode_animation(
         VideoContainerFormat::Webp => decode_webp_frames_streaming_pixels_ctrl(
             source,
             max_webp_frame_bytes,
+            |info, pixels| emit_anim_frame(info, pixels, true),
+        ),
+        VideoContainerFormat::Apng => decode_apng_frames_streaming_pixels_ctrl(
+            source,
+            max_apng_canvas_bytes,
+            |info, pixels| {
+                // All four decoder-side buffers can be canvas-sized at once:
+                // `scratch`, `canvas`, `rgba_buf` and the `Previous` backup.
+                // They already include this canvas, so emission must not charge
+                // it again; `emitter.emit` reserves the output buffer itself.
+                let decoder_hold =
+                    pixels
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| PipelineError::DecodeFailed {
+                            path: source.to_path_buf(),
+                            reason: "APNG decoder buffer hold overflows usize".to_owned(),
+                        })?;
+                ensure_canvas_hold(pool, source, &mut apng_decoder_hold, decoder_hold)?;
+                emit_anim_frame(info, pixels, false)
+            },
+        ),
+        VideoContainerFormat::Jxl => {
+            decode_jxl_frames_streaming_pixels_ctrl(source, max_jxl_frame_bytes, |info, pixels| {
+                emit_anim_frame(info, pixels, true)
+            })
+        }
+        VideoContainerFormat::Avif => {
+            // A tiled still AVIF reports composed dimensions in `ftyp`/`ispe`,
+            // but the sequence decoder's still branch would hand the grid
+            // descriptor (not coded tile data) to the AV1 decoder. Route still
+            // grids through the grid-capable still decoder; animations and
+            // non-grid stills keep the streaming sequence path.
+            let bytes = crate::video_anim::read_bounded_animation_file(
+                source,
+                crate::video_anim::ANIM_MEMORY_LIMIT,
+            )?;
+            let grid_still = {
+                let parser = zenavif_parse::AvifParser::from_bytes(&bytes).map_err(|err| {
+                    PipelineError::DecodeFailed {
+                        path: source.to_path_buf(),
+                        reason: format!("invalid AVIF container: {err}"),
+                    }
+                })?;
+                parser.grid_config().is_some() && parser.animation_info().is_none()
+            };
+            if grid_still {
+                // The composed file bytes stay live through decoding and
+                // emission, so charge them to the same aggregate pool as the
+                // decoded pixel buffer. A separate hold avoids borrowing the
+                // closure's canvas hold.
+                let mut grid_file_hold: Option<ExternalHold<'_>> = None;
+                ensure_canvas_hold(pool, source, &mut grid_file_hold, bytes.len())?;
+                let mut pixel_buf = Vec::new();
+                let (width, height, format, byte_len) =
+                    crate::avif::decode_avif_slice_into(source, &bytes, &mut pixel_buf)?;
+                // The decoder's fourth value is the decoded byte length, not a
+                // channel count; the pixel layout comes from `format`. The
+                // emitter only accepts packed RGB8/RGBA8, so reject grayscale
+                // grids instead of misreading their rows as 3/4-channel data.
+                let channels = match format {
+                    DecodedPixelFormat::Rgb8 => 3_u8,
+                    DecodedPixelFormat::Rgba8 => 4_u8,
+                    DecodedPixelFormat::L8 | DecodedPixelFormat::La8 => {
+                        return Err(PipelineError::DecodeFailed {
+                            path: source.to_path_buf(),
+                            reason: format!(
+                                "unsupported AVIF grid pixel layout {format:?} ({byte_len} decoded bytes)"
+                            ),
+                        });
+                    }
+                };
+                let info = crate::video_anim::AnimFrameInfo {
+                    width,
+                    height,
+                    pts_us: 0,
+                    duration_us: 100_000,
+                    channels,
+                };
+                return emit_anim_frame(info, &pixel_buf[..byte_len], true);
+            }
+            // The grid branch returned with its file bytes and hold intact.
+            // Non-grid decoding re-reads the source into a second bounded
+            // buffer, so release the first copy before that allocation.
+            drop(bytes);
+            decode_avif_frames_streaming_pixels_ctrl(
+                source,
+                max_avif_frame_bytes,
+                |info, pixels| emit_anim_frame(info, pixels, true),
+            )
+        }
+        VideoContainerFormat::Heic => decode_heic_frames_streaming_pixels_ctrl(
+            source,
+            max_heic_frame_bytes,
             |info, pixels| emit_anim_frame(info, pixels, true),
         ),
         _ => Err(PipelineError::DecodeFailed {
@@ -1312,7 +1426,12 @@ fn run_decode(
     emitter: &mut FrameEmitter<'_, '_>,
 ) -> Result<(), PipelineError> {
     let flow = match plan.source_container() {
-        VideoContainerFormat::Gif | VideoContainerFormat::Webp => {
+        VideoContainerFormat::Gif
+        | VideoContainerFormat::Webp
+        | VideoContainerFormat::Apng
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => {
             decode_animation(plan.source(), plan.source_container(), emitter)?
         }
         container => decode_video(plan.source(), container, emitter)?,
@@ -1735,7 +1854,12 @@ mod tests {
             VideoContainerFormat::Webm => VideoEncodeMode::CpuVp9 {
                 rate_control: VideoRateControl::Quality(VideoQuality::DEFAULT),
             },
-            VideoContainerFormat::Gif | VideoContainerFormat::Webp => {
+            VideoContainerFormat::Gif
+            | VideoContainerFormat::Webp
+            | VideoContainerFormat::Apng
+            | VideoContainerFormat::Jxl
+            | VideoContainerFormat::Avif
+            | VideoContainerFormat::Heic => {
                 return Err("animation fixtures use encode_animation_stream".into());
             }
         };
@@ -1947,6 +2071,131 @@ mod tests {
                 Ok(())
             },
         )?;
+        Ok(())
+    }
+
+    fn write_animation_source(
+        path: &Path,
+        format: VideoContainerFormat,
+        count: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        // APNG patches its `acTL` chunk at finish, so the handle must be readable.
+        let file = {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(true);
+            options.open(path)?
+        };
+        encode_animation_stream(
+            format,
+            VideoQuality::new(100)?,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |sink| {
+                for index in 0..count {
+                    let mut rgba = Vec::with_capacity(8 * 8 * 4);
+                    for y in 0_u32..8 {
+                        for x in 0_u32..8 {
+                            let alpha = if x < 4 { 255 } else { 0 };
+                            rgba.extend_from_slice(&[
+                                u8::try_from(index * 40).unwrap_or(0),
+                                u8::try_from(y * 20).unwrap_or(0),
+                                u8::try_from(x * 20).unwrap_or(0),
+                                alpha,
+                            ]);
+                        }
+                    }
+                    sink(
+                        AnimFrameInfo {
+                            width: 8,
+                            height: 8,
+                            pts_us: i64::from(index) * 100_000,
+                            duration_us: 100_000,
+                            channels: 4,
+                        },
+                        &rgba,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_apng_and_jxl_animations_into_png() -> Result<(), Box<dyn Error>> {
+        let root = temp_root("apng-jxl-frames")?;
+        for format in [
+            VideoContainerFormat::Apng,
+            VideoContainerFormat::Jxl,
+            VideoContainerFormat::Avif,
+            VideoContainerFormat::Heic,
+        ] {
+            let source = root.join(format!("anim.{}", format.extension()));
+            write_animation_source(&source, format, 3)?;
+            let out = root.join(format!("png-{}", format.extension()));
+            let report = execute_frame_extraction(&plan(
+                &source,
+                &out,
+                format,
+                ImageOutputFormat::Png,
+                FrameSelection::All,
+                FrameRange::new(0, None)?,
+            )?)?;
+            assert_eq!(report.frames_extracted().get(), 3);
+            let decoder =
+                png::Decoder::new(BufReader::new(File::open(out.join("frame_000002.png"))?));
+            let mut reader = decoder.read_info()?;
+            let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buffer")?];
+            let frame = reader.next_frame(&mut buf)?;
+            assert_eq!(frame.color_type, png::ColorType::Rgba);
+            assert_eq!(buf[3], 255, "{format} left half stays opaque");
+            assert_eq!(
+                buf[(4 * 7 + 3) * 4 + 3],
+                0,
+                "{format} right half stays transparent"
+            );
+        }
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn decode_animation_enforces_apng_and_jxl_pool_budgets() -> Result<(), Box<dyn Error>> {
+        let root = temp_root("apng-jxl-budget")?;
+        for (format, budget) in [
+            (VideoContainerFormat::Apng, 8 * 8 * 4),
+            (VideoContainerFormat::Jxl, 8 * 8 * 4),
+            (VideoContainerFormat::Avif, 8 * 8 * 4),
+            (VideoContainerFormat::Heic, 8 * 8 * 4),
+        ] {
+            let source = root.join(format!("anim.{}", format.extension()));
+            write_animation_source(&source, format, 2)?;
+            let pool = PixelPool::new(budget);
+            let (job_tx, job_rx) = channel::unbounded::<FrameJob<'_>>();
+            drop(job_rx);
+            let (_error_tx, error_rx) = channel::unbounded::<PipelineError>();
+            let failed = AtomicBool::new(false);
+            let mut emitter = FrameEmitter {
+                selector: Selector::new(FrameSelection::All, 0),
+                range: FrameRange::new(0, None)?,
+                expected: Some((8, 8)),
+                pool: &pool,
+                job_tx,
+                error_rx: &error_rx,
+                failed: &failed,
+                sequence: 0,
+                last_dims: None,
+            };
+            assert!(
+                matches!(
+                    decode_animation(&source, format, &mut emitter),
+                    Err(PipelineError::DecodeFailed { .. })
+                ),
+                "{format} must reject a canvas that cannot coexist with an emitted frame"
+            );
+        }
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 

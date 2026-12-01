@@ -1,4 +1,5 @@
-//! Animated GIF and animated WebP decoding/encoding with BT.601 colour math.
+//! Animated GIF, animated WebP, APNG and animated JPEG XL decoding/encoding
+//! with BT.601 colour math.
 //!
 //! Everything in this module is safe Rust. Animation frames are composited in
 //! RGB space (never through 4:2:0) on the decode-to-encode path, and encoded
@@ -15,6 +16,21 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use fastconv_domain::{AnimationLoop, VideoContainerFormat, VideoQuality};
+use jxl::api::{
+    Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
+    JxlPixelFormat,
+};
+use jxl_encoder::{
+    AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
+    LosslessConfig as JxlLosslessConfig, LossyConfig as JxlLossyConfig,
+    PixelLayout as JxlPixelLayout,
+};
+use png::{
+    BitDepth as PngBitDepth, BlendOp as PngBlendOp, ColorType as PngColorType,
+    Compression as PngCompression, DecodeOptions as PngDecodeOptions, Decoder as PngDecoder,
+    DisposeOp as PngDisposeOp, Encoder as PngEncoder, Limits as PngLimits,
+    Transformations as PngTransformations, Writer as PngWriter,
+};
 use yuv::{
     BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
     YuvRange as SimdYuvRange, YuvStandardMatrix,
@@ -25,11 +41,15 @@ use crate::video_codecs::{Yuv420Frame, YuvColor, YuvMatrix, YuvRange};
 use crate::video_container::{ContainerMedia, ContainerPacket, ContainerTrack, US_TIMESCALE};
 
 /// Decoder memory ceiling for both animation codecs (512 MiB).
-const ANIM_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+pub(crate) const ANIM_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 /// Total decoded bytes one animation track may retain during a full decode.
 pub(crate) const ANIM_DECODED_BUDGET: u64 = 1_073_741_824;
 /// Upper bound on parallel per-frame quantisation/encoding workers.
 pub(crate) const MAX_ANIM_WORKERS: usize = 8;
+/// Upper bound on buffered animation frames. Attacker-declared frame counts must
+/// never drive unbounded `Vec<u64>`/`Vec<EncodedFrame>` allocations: one million
+/// eight-byte durations is still only 8 MiB.
+pub(crate) const MAX_ANIM_FRAMES: usize = 1_000_000;
 /// Private sentinel used to translate a `ControlFlow::Break` from a streaming
 /// callback through the older `Result`-based decoder plumbing. It never leaves
 /// the extraction pipeline as a user-visible error.
@@ -61,11 +81,11 @@ fn clamp_u8(value: i32) -> u8 {
 }
 
 /// Rounds a dimension up to the even value required by 4:2:0 chroma.
-fn even_dim(value: u32) -> Option<u32> {
+pub(crate) fn even_dim(value: u32) -> Option<u32> {
     value.checked_add(value & 1)
 }
 
-fn byte_len(width: u32, height: u32, bpp: usize) -> Result<usize, PipelineError> {
+pub(crate) fn byte_len(width: u32, height: u32, bpp: usize) -> Result<usize, PipelineError> {
     let path = Path::new("animation-frame");
     let pixels = usize::try_from(width)
         .ok()
@@ -336,7 +356,10 @@ fn nv12_validate_dst(
 
 /// SIMD conversion of an even-dimension, tightly packed frame into a pitched
 /// NV12 destination. `channels` is 3 for RGB8 and 4 for RGBA8.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "source, destination, geometry, pitch and layout are one explicit converter signature"
+)]
 fn nv12_simd_write(
     path: &Path,
     pixels: &[u8],
@@ -914,6 +937,229 @@ pub(crate) fn demux_webp_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
     })
 }
 
+/// Lightweight APNG metadata scan. `next_frame_info` advances over the
+/// previous frame's `IDAT`/`fdAT` payload with no output buffer, so the `png`
+/// decoder skips inflation instead of decompressing pixels twice (once here,
+/// once in the real conversion pass). No full-frame scratch buffer is needed.
+pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
+    let file = File::open(path).map_err(|source| io_error(path, source))?;
+    // `png` silently drops ancillary chunks with a bad CRC by default, and
+    // `fdAT` is ancillary. APNG durations must describe an intact chunk stream,
+    // so require ancillary CRCs to match instead of tolerating corruption.
+    let mut options = PngDecodeOptions::default();
+    options.set_skip_ancillary_crc_failures(false);
+    let mut decoder = PngDecoder::new_with_options(BufReader::new(file), options);
+    decoder.set_transformations(PngTransformations::EXPAND | PngTransformations::STRIP_16);
+    decoder.set_limits(png_limits());
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| decode_error(path, format!("PNG header is invalid: {err}")))?;
+    let width = reader.info().width;
+    let height = reader.info().height;
+    if width == 0 || height == 0 {
+        return Err(decode_error(path, "PNG canvas has a zero width or height"));
+    }
+    let frame_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| decode_error(path, "PNG frame buffer size overflows"))?;
+    if u64::try_from(frame_len).unwrap_or(u64::MAX) > ANIM_MEMORY_LIMIT {
+        return Err(decode_error(
+            path,
+            "PNG frame exceeds the animation memory limit",
+        ));
+    }
+    let mut durations = Vec::new();
+    if let Some(animation) = reader.info().animation_control().copied() {
+        if animation.num_frames == 0 {
+            return Err(decode_error(path, "APNG declares zero frames"));
+        }
+        let num_frames = usize::try_from(animation.num_frames).unwrap_or(usize::MAX);
+        if num_frames > MAX_ANIM_FRAMES {
+            return Err(decode_error(
+                path,
+                "APNG declares too many frames to buffer safely",
+            ));
+        }
+        durations.reserve(num_frames);
+        // Per W3C APNG, an `IDAT` without a preceding `fcTL` is a fallback
+        // still image, not part of the animation. The first `next_frame_info`
+        // skips its payload and returns the first animation frame's control;
+        // a frame control read by `read_info` belongs to frame zero when an
+        // `fcTL` precedes `IDAT`. The fallback never gets a duration entry.
+        let first = reader.info().frame_control().is_some();
+        for index in 0..num_frames {
+            let control = if index == 0 && first {
+                *reader
+                    .info()
+                    .frame_control()
+                    .ok_or_else(|| decode_error(path, "APNG frame control is missing"))?
+            } else {
+                *reader.next_frame_info().map_err(|err| {
+                    decode_error(path, format!("APNG frame control is invalid: {err}"))
+                })?
+            };
+            durations.push(apng_duration_us(&control));
+        }
+    } else {
+        durations.push(100_000);
+    }
+    // Walk to IEND so the skipped `IDAT`/`fdAT` payloads and the trailing IEND
+    // are CRC-verified without inflating pixels. Strict ancillary CRC checking
+    // was enabled above, so a bad `fdAT` CRC surfaces as `decode_error` during
+    // the scan (from `finish()` for the final frame) instead of being silently
+    // dropped while durations are collected.
+    reader
+        .finish()
+        .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
+    if durations.is_empty() {
+        return Err(decode_error(path, "PNG contains no frames"));
+    }
+    Ok(animation_media(
+        width,
+        height,
+        fastconv_domain::VideoCodec::Apng,
+        &durations,
+    ))
+}
+
+/// Lightweight animated-JXL metadata scan. `scan_frames_only` parses frame
+/// headers and never allocates decoded pixels.
+pub(crate) fn demux_jxl_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
+    let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
+    let mut input = bytes.as_slice();
+    let mut options = JxlDecoderOptions::default();
+    options.sample_limit = Some(usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX));
+    options.scan_frames_only = true;
+    let mut decoder = JxlDecoder::new(options);
+    let mut basic = None;
+    loop {
+        match decoder.process(&mut input, None, None) {
+            Ok(JxlEvent::BasicInfo) => basic = decoder.basic_info().cloned(),
+            Ok(JxlEvent::NeedMoreInput { .. }) => {
+                if input.is_empty() {
+                    return Err(decode_error(path, "truncated JPEG XL stream"));
+                }
+            }
+            Ok(JxlEvent::Complete) => break,
+            Ok(JxlEvent::FrameHeader | JxlEvent::FrameComplete { .. }) => {}
+            Err(err) => {
+                return Err(decode_error(path, format!("invalid JPEG XL stream: {err}")));
+            }
+        }
+    }
+    let basic =
+        basic.ok_or_else(|| decode_error(path, "JPEG XL has no basic image information"))?;
+    let (raw_width, raw_height) = basic.size;
+    if raw_width == 0 || raw_height == 0 {
+        return Err(decode_error(
+            path,
+            "JPEG XL canvas has a zero width or height",
+        ));
+    }
+    let width = u32::try_from(raw_width)
+        .map_err(|_| decode_error(path, format!("JPEG XL width {raw_width} is too large")))?;
+    let height = u32::try_from(raw_height)
+        .map_err(|_| decode_error(path, format!("JPEG XL height {raw_height} is too large")))?;
+    let mut durations = Vec::new();
+    if basic.animation.is_some() {
+        let frames = decoder.scanned_frames();
+        if frames.is_empty() {
+            return Err(decode_error(path, "animated JPEG XL has no visible frames"));
+        }
+        for frame in frames {
+            durations.push(jxl_duration_us(frame.duration_ms));
+        }
+    } else {
+        durations.push(100_000);
+    }
+    Ok(animation_media(
+        width,
+        height,
+        fastconv_domain::VideoCodec::Jxl,
+        &durations,
+    ))
+}
+
+pub(crate) fn animation_media(
+    width: u32,
+    height: u32,
+    codec: fastconv_domain::VideoCodec,
+    durations: &[u64],
+) -> ContainerMedia {
+    let even_w = u16::try_from(even_dim(width).unwrap_or(0xFFFF_FFFF)).unwrap_or(u16::MAX);
+    let even_h = u16::try_from(even_dim(height).unwrap_or(0xFFFF_FFFF)).unwrap_or(u16::MAX);
+    let mut pts_us = 0_i64;
+    let mut packets = Vec::with_capacity(durations.len());
+    for &duration in durations {
+        packets.push(ContainerPacket {
+            track: 0,
+            pts: pts_us,
+            dts: pts_us,
+            duration,
+            keyframe: true,
+            data: Vec::new(),
+        });
+        pts_us = pts_us.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
+    }
+    ContainerMedia {
+        tracks: vec![ContainerTrack {
+            codec,
+            width: Some(even_w),
+            height: Some(even_h),
+            channels: None,
+            sample_rate: None,
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            presentation_edit: None,
+            pcm_format: None,
+        }],
+        packets,
+    }
+}
+
+fn png_limits() -> PngLimits {
+    PngLimits {
+        bytes: usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX),
+    }
+}
+
+/// W3C APNG delay: a zero denominator means hundredths of a second. A zero
+/// numerator asks for the fastest possible display; like GIF/WebP we clamp it
+/// to 100 ms so timing stays well defined.
+fn apng_duration_us(control: &png::FrameControl) -> u64 {
+    let denominator = if control.delay_den == 0 {
+        100_u64
+    } else {
+        u64::from(control.delay_den)
+    };
+    if control.delay_num == 0 {
+        100_000_u64
+    } else {
+        (u64::from(control.delay_num) * 1_000_000 / denominator).max(1_000)
+    }
+}
+
+/// libjxl frame durations are milliseconds (or None for still images). Clamp
+/// non-finite and zero values to the same 100 ms default as GIF/WebP.
+// libjxl hands us an f64; after the finite/range guard the cast is defined and
+// far simpler than a fixed-point reimplementation of its tick conversion.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the finite/range guard makes the f64-to-u64 cast defined"
+)]
+fn jxl_duration_us(ms: f64) -> u64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        return 100_000;
+    }
+    let us = ms.mul_add(1_000.0, 0.5);
+    if us >= 18_446_744_073_709_551_616.0 {
+        u64::MAX
+    } else {
+        (us as u64).max(1_000)
+    }
+}
+
 fn parse_vp8_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     if payload.get(3..6)? != [0x9D, 0x01, 0x2A] {
         return None;
@@ -941,7 +1187,12 @@ fn le_u16_at(bytes: &[u8]) -> Option<u16> {
 // Animated GIF decoding
 // ---------------------------------------------------------------------------
 
-fn rgba_to_rgb(src: &[u8], bpp: usize, width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn rgba_to_rgb(
+    src: &[u8],
+    bpp: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PipelineError> {
     if src.len() != byte_len(width, height, bpp)? {
         return Err(decode_error(
             Path::new("animation-rgba-to-rgb"),
@@ -969,7 +1220,7 @@ fn rgba_to_rgb(src: &[u8], bpp: usize, width: u32, height: u32) -> Result<Vec<u8
 
 /// Expands flattened RGB into RGBA with fully opaque alpha, so an animation
 /// source without transparency still has a well-defined pixel layout.
-fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
     if src.len() != byte_len(width, height, 3)? {
         return Err(decode_error(
             Path::new("animation-rgb-to-rgba"),
@@ -990,7 +1241,7 @@ fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineE
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AnimPixelMode {
+pub(crate) enum AnimPixelMode {
     FlattenedRgb,
     AlwaysRgba,
     /// Preserves the decoder's native channel count (RGB8 when opaque, RGBA8
@@ -1377,7 +1628,10 @@ pub(crate) fn decode_gif_frames_yuv420(
 /// Reads a WebP from one open handle, capped at `limit + 1` bytes. Reading one
 /// extra byte closes the metadata/read TOCTOU window: the decoder receives
 /// exactly the bytes that were checked against the memory limit.
-fn read_bounded_animation_file(path: &Path, limit: u64) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn read_bounded_animation_file(
+    path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, PipelineError> {
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
     let capacity = limit.saturating_add(1);
     let mut bytes = Vec::new();
@@ -1388,7 +1642,7 @@ fn read_bounded_animation_file(path: &Path, limit: u64) -> Result<Vec<u8>, Pipel
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(decode_error(
             path,
-            format!("WebP input exceeds the {limit}-byte memory limit"),
+            format!("animation input exceeds the {limit}-byte memory limit"),
         ));
     }
     Ok(bytes)
@@ -1655,6 +1909,875 @@ pub(crate) fn decode_webp_frames_yuv420(
 }
 
 // ---------------------------------------------------------------------------
+// Animated PNG (APNG) decoding
+// ---------------------------------------------------------------------------
+
+/// Samples per pixel after `EXPAND | STRIP_16`. Indexed colour is expanded by
+/// the decoder, so only the four byte-aligned truecolour/gray layouts remain.
+fn png_output_bpp(color: PngColorType, depth: PngBitDepth) -> Option<usize> {
+    if depth != PngBitDepth::Eight {
+        return None;
+    }
+    match color {
+        PngColorType::Grayscale => Some(1),
+        PngColorType::GrayscaleAlpha => Some(2),
+        PngColorType::Rgb => Some(3),
+        PngColorType::Rgba => Some(4),
+        PngColorType::Indexed => None,
+    }
+}
+
+/// Converts one decoded APNG sub-frame into tightly packed RGBA8 using a
+/// caller-owned buffer so consecutive frames do not reallocate.
+fn png_subframe_to_rgba(
+    frame: &[u8],
+    color: PngColorType,
+    bpp: usize,
+    width: usize,
+    height: usize,
+    rgba_buf: &mut Vec<u8>,
+) -> Result<(), PipelineError> {
+    let path = Path::new("animation-apng-subframe");
+    let expected = byte_len(
+        u32::try_from(width).unwrap_or(u32::MAX),
+        u32::try_from(height).unwrap_or(u32::MAX),
+        bpp,
+    )?;
+    if frame.len() != expected {
+        return Err(decode_error(
+            path,
+            format!(
+                "APNG sub-frame is {} bytes, expected {expected}",
+                frame.len()
+            ),
+        ));
+    }
+    rgba_buf.clear();
+    rgba_buf.resize(
+        byte_len(
+            u32::try_from(width).unwrap_or(u32::MAX),
+            u32::try_from(height).unwrap_or(u32::MAX),
+            4,
+        )?,
+        0,
+    );
+    for (dst, src) in rgba_buf
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(frame.chunks_exact(bpp))
+    {
+        match (color, bpp) {
+            (PngColorType::Grayscale, 1) => {
+                dst[0] = src[0];
+                dst[1] = src[0];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+            (PngColorType::GrayscaleAlpha, 2) => {
+                dst[0] = src[0];
+                dst[1] = src[0];
+                dst[2] = src[0];
+                dst[3] = src[1];
+            }
+            (PngColorType::Rgb, 3) => {
+                dst[..3].copy_from_slice(&src[..3]);
+                dst[3] = 255;
+            }
+            (PngColorType::Rgba, 4) => dst.copy_from_slice(&src[..4]),
+            _ => {
+                return Err(decode_error(
+                    path,
+                    format!("unsupported APNG pixel layout: {color:?} at {bpp} bytes per pixel"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Composites a decoded sub-frame onto the RGBA canvas using the W3C APNG
+/// blend rules. `BlendOp::Over` is exact integer Porter-Duff source-over on
+/// unpremultiplied samples.
+fn composite_apng_frame(
+    canvas: &mut [u8],
+    canvas_dims: (usize, usize),
+    frame: &[u8],
+    rect: (u32, u32, u32, u32),
+    blend: PngBlendOp,
+) -> Result<(), PipelineError> {
+    let path = Path::new("animation-apng-composite");
+    let (canvas_w, canvas_h) = canvas_dims;
+    let (x_offset, y_offset, width, height) = rect;
+    let right = u64::from(x_offset)
+        .checked_add(u64::from(width))
+        .ok_or_else(|| decode_error(path, "APNG frame x offset overflows"))?;
+    let bottom = u64::from(y_offset)
+        .checked_add(u64::from(height))
+        .ok_or_else(|| decode_error(path, "APNG frame y offset overflows"))?;
+    if right > u64::try_from(canvas_w).unwrap_or(u64::MAX)
+        || bottom > u64::try_from(canvas_h).unwrap_or(u64::MAX)
+    {
+        return Err(decode_error(
+            path,
+            "APNG frame rectangle does not fit the canvas",
+        ));
+    }
+    let left =
+        usize::try_from(x_offset).map_err(|_| decode_error(path, "APNG x offset overflows"))?;
+    let top =
+        usize::try_from(y_offset).map_err(|_| decode_error(path, "APNG y offset overflows"))?;
+    let fw = usize::try_from(width).map_err(|_| decode_error(path, "APNG width overflows"))?;
+    let fh = usize::try_from(height).map_err(|_| decode_error(path, "APNG height overflows"))?;
+    for y in 0..fh {
+        for x in 0..fw {
+            let src_idx = (y * fw + x) * 4;
+            let Some(src) = frame.get(src_idx..src_idx + 4) else {
+                return Err(decode_error(path, "APNG sub-frame buffer is truncated"));
+            };
+            let dst_idx = ((top + y) * canvas_w + left + x) * 4;
+            let Some(dst) = canvas.get_mut(dst_idx..dst_idx + 4) else {
+                return Err(decode_error(
+                    path,
+                    "APNG frame rectangle escapes the canvas",
+                ));
+            };
+            match blend {
+                PngBlendOp::Source => dst.copy_from_slice(src),
+                PngBlendOp::Over => {
+                    let sa = u32::from(src[3]);
+                    let da = u32::from(dst[3]);
+                    let inv_sa = 255 - sa;
+                    // `alpha_num` is out_a * 255, keeping the whole blend in
+                    // integer arithmetic with a single rounded division.
+                    let alpha_num = sa * 255 + da * inv_sa;
+                    if alpha_num == 0 {
+                        dst.fill(0);
+                        continue;
+                    }
+                    let half = alpha_num / 2;
+                    for channel in 0..3 {
+                        let num = u32::from(src[channel]) * sa * 255
+                            + u32::from(dst[channel]) * da * inv_sa;
+                        dst[channel] = u8::try_from((num + half) / alpha_num).unwrap_or(255);
+                    }
+                    dst[3] = u8::try_from((alpha_num + 127) / 255).unwrap_or(255);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Backs up the composited canvas for a `Previous` disposal. The caller's
+/// single-canvas limit already pays for the live canvas and the decoder's
+/// scratch buffer; the extra backup is charged to the aggregate animation
+/// budget (and reserved from the extraction pool by the caller), so a disposal
+/// does not fail merely because two canvases exceed the limit for one canvas.
+fn save_apng_previous_canvas(
+    path: &Path,
+    canvas: &[u8],
+    scratch_len: usize,
+    saved: &mut Option<Vec<u8>>,
+) -> Result<(), PipelineError> {
+    let canvas_bytes = u64::try_from(canvas.len()).unwrap_or(u64::MAX);
+    let scratch_bytes = u64::try_from(scratch_len).unwrap_or(u64::MAX);
+    // Live canvas + backup + full-frame decoder scratch must fit the aggregate.
+    let aggregate = canvas_bytes.saturating_mul(2).saturating_add(scratch_bytes);
+    if aggregate > ANIM_MEMORY_LIMIT {
+        return Err(decode_error(
+            path,
+            format!(
+                "APNG previous-frame canvas backup ({aggregate} bytes with canvas and scratch) exceeds the animation memory limit"
+            ),
+        ));
+    }
+    match saved {
+        Some(buf) if buf.len() == canvas.len() => buf.copy_from_slice(canvas),
+        slot => *slot = Some(canvas.to_vec()),
+    }
+    Ok(())
+}
+
+fn apply_apng_disposal(
+    canvas: &mut Vec<u8>,
+    canvas_dims: (usize, usize),
+    rect: (u32, u32, u32, u32),
+    disposal: PngDisposeOp,
+    saved: &mut Option<Vec<u8>>,
+) {
+    let (canvas_w, canvas_h) = canvas_dims;
+    let (x_offset, y_offset, width, height) = rect;
+    match disposal {
+        PngDisposeOp::None => {}
+        PngDisposeOp::Background => {
+            let left = usize::try_from(x_offset)
+                .unwrap_or(usize::MAX)
+                .min(canvas_w);
+            let top = usize::try_from(y_offset)
+                .unwrap_or(usize::MAX)
+                .min(canvas_h);
+            let right = u64::from(x_offset)
+                .checked_add(u64::from(width))
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX)
+                .min(canvas_w);
+            let bottom = u64::from(y_offset)
+                .checked_add(u64::from(height))
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX)
+                .min(canvas_h);
+            for y in top..bottom {
+                let start = (y * canvas_w + left) * 4;
+                let end = (y * canvas_w + right) * 4;
+                if let Some(row) = canvas.get_mut(start..end) {
+                    row.fill(0);
+                }
+            }
+        }
+        PngDisposeOp::Previous => {
+            if let Some(previous) = saved.take() {
+                *canvas = previous;
+            }
+        }
+    }
+}
+
+/// Decodes still or animated PNG into composited RGBA8 frames (or flattened
+/// RGB8). The frame buffer is reused across frames; the PNG decoder's own row
+/// buffers are bounded by [`PngLimits`].
+// Canvas compositing, disposal and frame emission must share the same reader
+// state; splitting them would need a second pass over the APNG chunk stream.
+#[allow(
+    clippy::too_many_lines,
+    reason = "APNG compositing/disposal/emission must share one reader pass"
+)]
+fn apng_streaming_pixels_impl<F>(
+    path: &Path,
+    mode: AnimPixelMode,
+    canvas_memory_limit: u64,
+    mut on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+{
+    let preserve_alpha = mode != AnimPixelMode::FlattenedRgb;
+    let file = File::open(path).map_err(|source| io_error(path, source))?;
+    let mut decoder = PngDecoder::new(BufReader::new(file));
+    decoder.set_transformations(PngTransformations::EXPAND | PngTransformations::STRIP_16);
+    decoder.set_limits(png_limits());
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| decode_error(path, format!("PNG header is invalid: {err}")))?;
+    let canvas_w = usize::try_from(reader.info().width)
+        .map_err(|_| decode_error(path, "PNG width overflows usize"))?;
+    let canvas_h = usize::try_from(reader.info().height)
+        .map_err(|_| decode_error(path, "PNG height overflows usize"))?;
+    let anim_w = reader.info().width;
+    let anim_h = reader.info().height;
+    if canvas_w == 0 || canvas_h == 0 {
+        return Err(decode_error(path, "PNG canvas has a zero width or height"));
+    }
+    let canvas_len = byte_len(anim_w, anim_h, 4)?;
+    let decoder_limit = ANIM_MEMORY_LIMIT.min(canvas_memory_limit.max(1));
+    if u64::try_from(canvas_len).unwrap_or(u64::MAX) > decoder_limit {
+        return Err(decode_error(
+            path,
+            format!("PNG canvas ({canvas_len} bytes) exceeds the animation memory limit"),
+        ));
+    }
+    let (color, depth) = reader.output_color_type();
+    let bpp = png_output_bpp(color, depth)
+        .ok_or_else(|| decode_error(path, "unsupported APNG output colour layout"))?;
+    let scratch_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| decode_error(path, "PNG frame buffer size overflows"))?;
+    let mut scratch = vec![0_u8; scratch_len];
+    let mut canvas = vec![0_u8; canvas_len];
+    // Reused for every sub-frame's RGBA8 expansion, including the still path.
+    let mut rgba_buf = Vec::new();
+    let mut pts_us = 0_i64;
+    let mut saved: Option<Vec<u8>> = None;
+    let animation = reader.info().animation_control().copied();
+    let mut frame_index = 0_u32;
+
+    let Some(animation) = animation else {
+        // A still PNG has no `fcTL`, so `next_frame_info` cannot be used. Decode
+        // the single `IDAT` directly and give it the same 100 ms default as the
+        // other animation codecs.
+        reader
+            .next_frame(&mut scratch)
+            .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
+        let still_len = byte_len(anim_w, anim_h, bpp)?;
+        png_subframe_to_rgba(
+            &scratch[..still_len],
+            color,
+            bpp,
+            canvas_w,
+            canvas_h,
+            &mut rgba_buf,
+        )?;
+        canvas.copy_from_slice(&rgba_buf);
+        let info = AnimFrameInfo {
+            width: anim_w,
+            height: anim_h,
+            pts_us: 0,
+            duration_us: 100_000,
+            channels: if preserve_alpha { 4 } else { 3 },
+        };
+        if preserve_alpha {
+            on_frame(info, &canvas)?;
+        } else {
+            let rgb = rgba_to_rgb(&canvas, 4, anim_w, anim_h)?;
+            on_frame(info, &rgb)?;
+        }
+        return Ok(());
+    };
+
+    // For APNG where the default `IDAT` precedes the first `fcTL`, the default
+    // image is not part of the animation: decode it into scratch and discard it.
+    if reader.info().frame_control().is_none() {
+        reader
+            .next_frame(&mut scratch)
+            .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
+    }
+    // An `fcTL` before `IDAT` means the default image is animation frame zero.
+    let mut use_current_frame = reader.info().frame_control().is_some();
+
+    loop {
+        let control = if use_current_frame {
+            let Some(control) = reader.info().frame_control().copied() else {
+                break;
+            };
+            control
+        } else {
+            match reader.next_frame_info() {
+                Ok(control) => *control,
+                Err(png::DecodingError::Parameter(_)) => break,
+                Err(err) => {
+                    return Err(decode_error(
+                        path,
+                        format!("APNG frame control is invalid: {err}"),
+                    ));
+                }
+            }
+        };
+        let rect = (
+            control.x_offset,
+            control.y_offset,
+            control.width,
+            control.height,
+        );
+        let fw = usize::try_from(control.width)
+            .map_err(|_| decode_error(path, "APNG frame width overflows usize"))?;
+        let fh = usize::try_from(control.height)
+            .map_err(|_| decode_error(path, "APNG frame height overflows usize"))?;
+        let sub_len = byte_len(control.width, control.height, bpp)?;
+        if sub_len > scratch.len() {
+            return Err(decode_error(
+                path,
+                "APNG sub-frame is larger than the decoder output buffer",
+            ));
+        }
+        // Frame zero's `Previous` disposal is defined as `Background`.
+        let disposal = if frame_index == 0 && control.dispose_op == PngDisposeOp::Previous {
+            PngDisposeOp::Background
+        } else {
+            control.dispose_op
+        };
+        if disposal == PngDisposeOp::Previous {
+            save_apng_previous_canvas(path, &canvas, scratch.len(), &mut saved)?;
+        }
+        let output = reader
+            .next_frame(&mut scratch)
+            .map_err(|err| decode_error(path, format!("APNG frame is invalid: {err}")))?;
+        if usize::try_from(output.width).unwrap_or(0) != fw
+            || usize::try_from(output.height).unwrap_or(0) != fh
+            || output.line_size != fw * bpp
+        {
+            return Err(decode_error(
+                path,
+                "interlaced APNG sub-frames are not supported",
+            ));
+        }
+        png_subframe_to_rgba(&scratch[..sub_len], color, bpp, fw, fh, &mut rgba_buf)?;
+        composite_apng_frame(
+            &mut canvas,
+            (canvas_w, canvas_h),
+            &rgba_buf,
+            rect,
+            control.blend_op,
+        )?;
+
+        let duration = apng_duration_us(&control);
+        if preserve_alpha {
+            let info = AnimFrameInfo {
+                width: anim_w,
+                height: anim_h,
+                pts_us,
+                duration_us: duration,
+                channels: 4,
+            };
+            on_frame(info, &canvas)?;
+        } else {
+            let rgb = rgba_to_rgb(&canvas, 4, anim_w, anim_h)?;
+            let info = AnimFrameInfo {
+                width: anim_w,
+                height: anim_h,
+                pts_us,
+                duration_us: duration,
+                channels: 3,
+            };
+            on_frame(info, &rgb)?;
+        }
+        pts_us = pts_us.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
+        apply_apng_disposal(
+            &mut canvas,
+            (canvas_w, canvas_h),
+            rect,
+            disposal,
+            &mut saved,
+        );
+        frame_index = frame_index.saturating_add(1);
+        use_current_frame = false;
+        if frame_index >= animation.num_frames {
+            break;
+        }
+    }
+    if frame_index == 0 {
+        return Err(decode_error(path, "PNG contains no frames"));
+    }
+    Ok(())
+}
+
+/// Composites APNG frames and streams flattened RGB8 for test/Opaque outputs.
+#[cfg(test)]
+pub(crate) fn decode_apng_frames_streaming_rgb<F>(
+    path: &Path,
+    on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+{
+    apng_streaming_pixels_impl(
+        path,
+        AnimPixelMode::FlattenedRgb,
+        ANIM_MEMORY_LIMIT,
+        on_frame,
+    )
+}
+
+/// Composites APNG frames and streams RGBA8 so transparency survives animation
+/// re-encoding.
+pub(crate) fn decode_apng_frames_streaming_pixels<F>(
+    path: &Path,
+    on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+{
+    apng_streaming_pixels_impl(path, AnimPixelMode::AlwaysRgba, ANIM_MEMORY_LIMIT, on_frame)
+}
+
+/// `ControlFlow`-returning APNG variant: `Break` stops compositing immediately.
+pub(crate) fn decode_apng_frames_streaming_pixels_ctrl<F>(
+    path: &Path,
+    max_canvas_bytes: usize,
+    mut on_frame: F,
+) -> Result<ControlFlow<()>, PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<ControlFlow<()>, PipelineError>,
+{
+    let mut stopped = false;
+    let wrapped = |info: AnimFrameInfo, pixels: &[u8]| -> Result<(), PipelineError> {
+        match on_frame(info, pixels)? {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => {
+                stopped = true;
+                Err(decode_error(path, FRAMES_EARLY_STOP))
+            }
+        }
+    };
+    let limit = u64::try_from(max_canvas_bytes)
+        .unwrap_or(u64::MAX)
+        .min(ANIM_MEMORY_LIMIT);
+    match apng_streaming_pixels_impl(path, AnimPixelMode::AlwaysRgba, limit, wrapped) {
+        Ok(()) => Ok(ControlFlow::Continue(())),
+        Err(PipelineError::DecodeFailed { reason, .. })
+            if stopped && reason == FRAMES_EARLY_STOP =>
+        {
+            Ok(ControlFlow::Break(()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Streams APNG frames directly into a caller-supplied pitched NV12 buffer.
+pub(crate) fn decode_apng_frames_streaming_nv12<F>(
+    path: &Path,
+    mut on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(
+        AnimFrameInfo,
+        &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError>,
+{
+    decode_apng_frames_streaming_pixels(path, |info, pixels| {
+        let padded_width =
+            even_dim(info.width).ok_or_else(|| decode_error(path, "APNG width overflow"))?;
+        let padded_height =
+            even_dim(info.height).ok_or_else(|| decode_error(path, "APNG height overflow"))?;
+        let nv12_info = AnimFrameInfo {
+            width: padded_width,
+            height: padded_height,
+            ..info
+        };
+        let mut pack = |dst: &mut [u8], pitch: usize| {
+            write_pixels_nv12(
+                pixels,
+                info.width,
+                info.height,
+                dst,
+                pitch,
+                usize::from(info.channels),
+            )
+        };
+        on_frame(nv12_info, &mut pack)
+    })
+}
+
+/// Decodes all APNG frames into display-ordered planar YUV420 frames.
+pub(crate) fn decode_apng_frames_yuv420(
+    path: &Path,
+    max_decoded_bytes: u64,
+) -> Result<Vec<Yuv420Frame>, PipelineError> {
+    let mut frames = Vec::new();
+    let mut used = 0_u64;
+    decode_apng_frames_streaming_pixels(path, |info, pixels| {
+        let channels = usize::from(info.channels);
+        let frame = pixels_to_yuv420(info, pixels, channels)?;
+        used = used.saturating_add(
+            u64::try_from(
+                frame
+                    .y
+                    .len()
+                    .saturating_add(frame.u.len())
+                    .saturating_add(frame.v.len()),
+            )
+            .unwrap_or(u64::MAX),
+        );
+        if used > max_decoded_bytes {
+            return Err(decode_error(
+                path,
+                format!("decoded APNG exceeds the {max_decoded_bytes}-byte budget"),
+            ));
+        }
+        frames.push(frame);
+        Ok(())
+    })?;
+    Ok(frames)
+}
+
+// ---------------------------------------------------------------------------
+// Animated JPEG XL decoding
+// ---------------------------------------------------------------------------
+
+/// Decodes still or animated JPEG XL into packed RGB8/RGBA8 frames using one
+/// reusable output buffer. `frame_memory_limit` caps that buffer before it is
+/// allocated, so a hostile header cannot force an unbounded allocation.
+// The libjxl event loop, output-buffer setup and frame emission are one state
+// machine; splitting it would duplicate the decoder's borrow-sensitive setup.
+#[allow(
+    clippy::too_many_lines,
+    reason = "libjxl decoder setup/event loop/emission are one borrow-sensitive state machine"
+)]
+fn jxl_streaming_pixels_impl<F>(
+    path: &Path,
+    mode: AnimPixelMode,
+    frame_memory_limit: u64,
+    mut on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+{
+    let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
+    let mut input = bytes.as_slice();
+    let mut options = JxlDecoderOptions::default();
+    options.sample_limit = Some(usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX));
+    options.alpha_mode = jxl::api::AlphaMode::Unpremultiplied;
+    let mut decoder = JxlDecoder::new(options);
+    let mut buffers: Option<[JxlOutputBuffer<'_>; 1]> = None;
+    let mut pixel_buf: Vec<u8> = Vec::new();
+    let mut width = 0_u32;
+    let mut height = 0_u32;
+    let mut bpp = 0_usize;
+    let mut pts_us = 0_i64;
+    let mut duration_us = 100_000_u64;
+    let mut frames_emitted = 0_u64;
+
+    loop {
+        let out = buffers.as_mut().map(|bufs| &mut bufs[..]);
+        let event = decoder
+            .process(&mut input, out, None)
+            .map_err(|err| decode_error(path, format!("invalid JPEG XL stream: {err}")))?;
+        match event {
+            JxlEvent::BasicInfo => {
+                // Release the previous frame's output borrow before resizing.
+                buffers = None;
+                let info = decoder
+                    .basic_info()
+                    .ok_or_else(|| decode_error(path, "missing JPEG XL basic information"))?;
+                let (raw_w, raw_h) = info.size;
+                if raw_w == 0 || raw_h == 0 {
+                    return Err(decode_error(
+                        path,
+                        "JPEG XL canvas has a zero width or height",
+                    ));
+                }
+                width = u32::try_from(raw_w).map_err(|_| {
+                    decode_error(path, format!("JPEG XL width {raw_w} is too large"))
+                })?;
+                height = u32::try_from(raw_h).map_err(|_| {
+                    decode_error(path, format!("JPEG XL height {raw_h} is too large"))
+                })?;
+                let has_alpha = info
+                    .extra_channels
+                    .iter()
+                    .any(|channel| channel.ec_type == jxl::api::ExtraChannel::Alpha)
+                    || decoder
+                        .current_pixel_format()
+                        .is_some_and(|format| format.color_type.has_alpha());
+                let color_type = if has_alpha {
+                    JxlColorType::Rgba
+                } else {
+                    JxlColorType::Rgb
+                };
+                bpp = color_type.samples_per_pixel();
+                let required = byte_len(width, height, bpp)?;
+                if u64::try_from(required).unwrap_or(u64::MAX) > frame_memory_limit
+                    || u64::try_from(required).unwrap_or(u64::MAX) > ANIM_MEMORY_LIMIT
+                {
+                    return Err(decode_error(
+                        path,
+                        format!("JPEG XL frame ({required} bytes) exceeds the memory limit"),
+                    ));
+                }
+                pixel_buf
+                    .try_reserve_exact(required)
+                    .map_err(|_| decode_error(path, "JPEG XL frame buffer allocation failed"))?;
+                pixel_buf.resize(required, 0);
+                let pixel_format = JxlPixelFormat {
+                    color_type,
+                    color_data_format: Some(JxlDataFormat::U8 { bit_depth: 8 }),
+                    extra_channel_format: vec![None; info.extra_channels.len()],
+                };
+                decoder.set_pixel_format(pixel_format).map_err(|err| {
+                    decode_error(path, format!("failed to configure JPEG XL output: {err}"))
+                })?;
+            }
+            JxlEvent::FrameHeader => {
+                duration_us = decoder
+                    .frame_header()
+                    .and_then(|header| header.duration)
+                    .map_or(100_000, jxl_duration_us);
+                buffers = Some([JxlOutputBuffer::new(
+                    pixel_buf.as_mut_slice(),
+                    height as usize,
+                    width as usize * bpp,
+                )]);
+            }
+            JxlEvent::FrameComplete { has_more_frames } => {
+                buffers = None;
+                if width == 0 || height == 0 || bpp == 0 {
+                    return Err(decode_error(path, "JPEG XL produced no image data"));
+                }
+                let needed = byte_len(width, height, bpp)?;
+                if pixel_buf.len() < needed {
+                    return Err(decode_error(
+                        path,
+                        "JPEG XL decoder produced a short frame buffer",
+                    ));
+                }
+                let out_channels = match mode {
+                    AnimPixelMode::FlattenedRgb => 3_u8,
+                    AnimPixelMode::AlwaysRgba => 4_u8,
+                    AnimPixelMode::Native => u8::try_from(bpp).unwrap_or(4),
+                };
+                let info = AnimFrameInfo {
+                    width,
+                    height,
+                    pts_us,
+                    duration_us,
+                    channels: out_channels,
+                };
+                match mode {
+                    AnimPixelMode::Native => on_frame(info, &pixel_buf[..needed])?,
+                    AnimPixelMode::AlwaysRgba => {
+                        if bpp == 4 {
+                            on_frame(info, &pixel_buf[..needed])?;
+                        } else {
+                            let rgba = rgb_to_rgba(&pixel_buf[..needed], width, height)?;
+                            on_frame(info, &rgba)?;
+                        }
+                    }
+                    AnimPixelMode::FlattenedRgb => {
+                        let rgb = rgba_to_rgb(&pixel_buf[..needed], bpp, width, height)?;
+                        on_frame(info, &rgb)?;
+                    }
+                }
+                pts_us = pts_us.saturating_add(i64::try_from(duration_us).unwrap_or(i64::MAX));
+                frames_emitted = frames_emitted.saturating_add(1);
+                if !has_more_frames {
+                    break;
+                }
+            }
+            JxlEvent::Complete => break,
+            JxlEvent::NeedMoreInput { .. } => {
+                if input.is_empty() {
+                    return Err(decode_error(path, "truncated JPEG XL stream"));
+                }
+            }
+        }
+    }
+    // Both still and animated JPEG XL emit at least one visible frame. A
+    // decoder that never emitted `FrameComplete` produced no usable image.
+    if frames_emitted == 0 {
+        return Err(decode_error(path, "JPEG XL decoder produced no frames"));
+    }
+    Ok(())
+}
+
+/// Streams flattened RGB8 frames from a still or animated JPEG XL file.
+#[cfg(test)]
+pub(crate) fn decode_jxl_frames_streaming_rgb<F>(
+    path: &Path,
+    on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+{
+    jxl_streaming_pixels_impl(
+        path,
+        AnimPixelMode::FlattenedRgb,
+        ANIM_MEMORY_LIMIT,
+        on_frame,
+    )
+}
+
+/// Streams JPEG XL frames as RGBA8 so transparency survives animation
+/// re-encoding.
+pub(crate) fn decode_jxl_frames_streaming_pixels<F>(
+    path: &Path,
+    on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+{
+    jxl_streaming_pixels_impl(path, AnimPixelMode::AlwaysRgba, ANIM_MEMORY_LIMIT, on_frame)
+}
+
+/// `ControlFlow`-returning JPEG XL variant used by frame extraction.
+pub(crate) fn decode_jxl_frames_streaming_pixels_ctrl<F>(
+    path: &Path,
+    max_frame_bytes: usize,
+    mut on_frame: F,
+) -> Result<ControlFlow<()>, PipelineError>
+where
+    F: FnMut(AnimFrameInfo, &[u8]) -> Result<ControlFlow<()>, PipelineError>,
+{
+    let mut stopped = false;
+    let wrapped = |info: AnimFrameInfo, pixels: &[u8]| -> Result<(), PipelineError> {
+        match on_frame(info, pixels)? {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => {
+                stopped = true;
+                Err(decode_error(path, FRAMES_EARLY_STOP))
+            }
+        }
+    };
+    let limit = u64::try_from(max_frame_bytes)
+        .unwrap_or(u64::MAX)
+        .min(ANIM_MEMORY_LIMIT);
+    match jxl_streaming_pixels_impl(path, AnimPixelMode::Native, limit, wrapped) {
+        Ok(()) => Ok(ControlFlow::Continue(())),
+        Err(PipelineError::DecodeFailed { reason, .. })
+            if stopped && reason == FRAMES_EARLY_STOP =>
+        {
+            Ok(ControlFlow::Break(()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Streams JPEG XL frames directly into a caller-supplied pitched NV12 buffer.
+pub(crate) fn decode_jxl_frames_streaming_nv12<F>(
+    path: &Path,
+    mut on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(
+        AnimFrameInfo,
+        &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError>,
+{
+    decode_jxl_frames_streaming_pixels(path, |info, pixels| {
+        let padded_width =
+            even_dim(info.width).ok_or_else(|| decode_error(path, "JPEG XL width overflow"))?;
+        let padded_height =
+            even_dim(info.height).ok_or_else(|| decode_error(path, "JPEG XL height overflow"))?;
+        let nv12_info = AnimFrameInfo {
+            width: padded_width,
+            height: padded_height,
+            ..info
+        };
+        let mut pack = |dst: &mut [u8], pitch: usize| {
+            write_pixels_nv12(
+                pixels,
+                info.width,
+                info.height,
+                dst,
+                pitch,
+                usize::from(info.channels),
+            )
+        };
+        on_frame(nv12_info, &mut pack)
+    })
+}
+
+/// Decodes all JPEG XL frames into display-ordered planar YUV420 frames.
+pub(crate) fn decode_jxl_frames_yuv420(
+    path: &Path,
+    max_decoded_bytes: u64,
+) -> Result<Vec<Yuv420Frame>, PipelineError> {
+    let mut frames = Vec::new();
+    let mut used = 0_u64;
+    decode_jxl_frames_streaming_pixels(path, |info, pixels| {
+        let channels = usize::from(info.channels);
+        let frame = pixels_to_yuv420(info, pixels, channels)?;
+        used = used.saturating_add(
+            u64::try_from(
+                frame
+                    .y
+                    .len()
+                    .saturating_add(frame.u.len())
+                    .saturating_add(frame.v.len()),
+            )
+            .unwrap_or(u64::MAX),
+        );
+        if used > max_decoded_bytes {
+            return Err(decode_error(
+                path,
+                format!("decoded JPEG XL exceeds the {max_decoded_bytes}-byte budget"),
+            ));
+        }
+        frames.push(frame);
+        Ok(())
+    })?;
+    Ok(frames)
+}
+
+// ---------------------------------------------------------------------------
 // Streaming parallel animation encoding
 // ---------------------------------------------------------------------------
 
@@ -1733,7 +2856,56 @@ enum PreparedFrame {
         delay_ms: u32,
         has_alpha: bool,
     },
+    /// Raw RGB/RGBA pixels; the ordered writer performs the APNG streaming
+    /// encode so no per-frame compressed allocation escapes its budget.
+    Apng {
+        pixels: Vec<u8>,
+        compression: PngCompression,
+    },
     Failed(String),
+}
+
+/// Maps `VideoQuality` onto PNG's DEFLATE presets. The default (80) keeps the
+/// widely used Balanced preset: fast enough for animation stacks while staying
+/// compact. Only the top of the range opts into the slower `High` preset.
+fn apng_compression(quality: VideoQuality) -> PngCompression {
+    match u32::from(quality.get()) {
+        0..=40 => PngCompression::Fast,
+        41..=85 => PngCompression::Balanced,
+        _ => PngCompression::High,
+    }
+}
+
+/// Converts a frame duration into APNG's `(delay_num, delay_den)` rational,
+/// preferring millisecond precision and falling back to coarser units when the
+/// numerator no longer fits in a `u16`.
+fn apng_delay_rational(duration_us: u64) -> (u16, u16) {
+    let millis = duration_us.saturating_add(500) / 1_000;
+    if u16::try_from(millis).is_ok() {
+        return (u16::try_from(millis).unwrap_or(1).max(1), 1_000);
+    }
+    let centis = duration_us.saturating_add(5_000) / 10_000;
+    if u16::try_from(centis).is_ok() && centis > 0 {
+        return (u16::try_from(centis).unwrap_or(1), 100);
+    }
+    let deciseconds = duration_us.saturating_add(50_000) / 100_000;
+    if u16::try_from(deciseconds).is_ok() && deciseconds > 0 {
+        return (u16::try_from(deciseconds).unwrap_or(1), 10);
+    }
+    // One second is 1,000,000 us; round to the nearest whole second as the
+    // finer branches round to their respective units.
+    (
+        u16::try_from(duration_us.saturating_add(500_000) / 1_000_000)
+            .unwrap_or(u16::MAX)
+            .max(1),
+        1,
+    )
+}
+
+/// JXL animation ticks use a 1000 Hz clock: one tick is one millisecond.
+fn jxl_duration_ticks(duration_us: u64) -> u32 {
+    u32::try_from((duration_us.saturating_add(500) / 1_000).clamp(1, u64::from(u32::MAX)))
+        .unwrap_or(u32::MAX)
 }
 
 fn prepare_frame(
@@ -1743,6 +2915,12 @@ fn prepare_frame(
 ) -> Result<PreparedFrame, PipelineError> {
     let w = u16::try_from(job.info.width).unwrap_or(u16::MAX);
     let h = u16::try_from(job.info.height).unwrap_or(u16::MAX);
+    if format == VideoContainerFormat::Apng {
+        return Ok(PreparedFrame::Apng {
+            pixels: job.rgb,
+            compression: apng_compression(quality),
+        });
+    }
     if format == VideoContainerFormat::Gif {
         let mut frame = if job.info.channels == 4 {
             // GIF stores a one-bit transparency mask; `from_rgba_speed`
@@ -1876,6 +3054,158 @@ fn spawn_animation_workers<'scope>(
     Ok(handles)
 }
 
+/// Butteraugli distance used for lossy animated JXL, matching the curve the
+/// still-image path uses via `jixel::distance_from_quality` in `cpu.rs`.
+/// Quality 100 is never passed here: the caller selects `JxlLosslessConfig`.
+fn jxl_animation_distance(quality: u8) -> f32 {
+    let q = f32::from(quality).clamp(0.0, 100.0);
+    let distance = if q >= 99.0 {
+        // Reserve the last quality point for the practical VarDCT ceiling.
+        0.05 * 2.0_f32.powf(100.0 - q)
+    } else if q >= 90.0 {
+        10.0_f32.powf((99.0 - q) / 9.0 - 1.0)
+    } else if q >= 30.0 {
+        0.1 + (100.0 - q) * 0.09
+    } else {
+        6.24 + 2.5_f32.powf((30.0 - q) / 5.0) / 6.25
+    };
+    distance.min(25.0)
+}
+
+/// Encodes an animated JPEG XL stream. Unlike GIF/WebP/APNG, `jxl-encoder`
+/// takes the whole animation at once, so frames are accumulated under an
+/// explicit byte budget before the single encode call. The caller owns the
+/// staging file and commits it only after this function returns successfully.
+// Collection, budget accounting and the lossy/lossless encode setup stay in
+// one pass so every buffered frame is charged before the encoder sees it.
+#[allow(
+    clippy::too_many_lines,
+    reason = "frame collection, budget accounting and encode setup share one pass"
+)]
+fn encode_jxl_animation_stream<P>(
+    quality: VideoQuality,
+    worker_threads: usize,
+    loop_count: AnimationLoop,
+    file: &File,
+    max_inflight_bytes: u64,
+    produce: P,
+) -> Result<u64, PipelineError>
+where
+    P: FnOnce(
+        &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError>,
+{
+    let path = Path::new("animation-jxl-encoder");
+    let budget = ANIM_DECODED_BUDGET.min(ANIM_MEMORY_LIMIT);
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut durations: Vec<u32> = Vec::new();
+    let mut dimensions: Option<(u32, u32, u8)> = None;
+    let mut used = 0_u64;
+    {
+        let mut push = |info: AnimFrameInfo, pixels: &[u8]| -> Result<(), PipelineError> {
+            let dims = (info.width, info.height, info.channels);
+            match dimensions {
+                Some(expected) if expected != dims => {
+                    return Err(encode_error(
+                        path,
+                        format!(
+                            "JXL animation frames must share dimensions and pixel layout; expected {}x{} ({} ch), got {}x{} ({} ch)",
+                            expected.0, expected.1, expected.2, dims.0, dims.1, dims.2
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    if info.width == 0
+                        || info.height == 0
+                        || info.width > u32::from(u16::MAX)
+                        || info.height > u32::from(u16::MAX)
+                    {
+                        return Err(encode_error(
+                            path,
+                            format!("invalid JXL animation dimensions {}x{}", dims.0, dims.1),
+                        ));
+                    }
+                    if !matches!(info.channels, 3 | 4) {
+                        return Err(encode_error(
+                            path,
+                            format!("unsupported JXL pixel layout: {} channels", info.channels),
+                        ));
+                    }
+                    dimensions = Some(dims);
+                }
+            }
+            let expected_len = byte_len(info.width, info.height, usize::from(info.channels))?;
+            if pixels.len() != expected_len {
+                return Err(encode_error(
+                    path,
+                    "JXL animation frame has the wrong pixel buffer length",
+                ));
+            }
+            let next = used.saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX));
+            if next > budget || (max_inflight_bytes != u64::MAX && next > max_inflight_bytes) {
+                return Err(encode_error(
+                    path,
+                    "JXL animation exceeds the decoded-frame memory budget",
+                ));
+            }
+            used = next;
+            frames.push(pixels.to_vec());
+            durations.push(jxl_duration_ticks(info.duration_us));
+            Ok(())
+        };
+        produce(&mut push)?;
+    }
+    let (width, height, channels) =
+        dimensions.ok_or_else(|| encode_error(path, "JXL animation source produced no frames"))?;
+    let layout = if channels == 4 {
+        JxlPixelLayout::Rgba8
+    } else {
+        JxlPixelLayout::Rgb8
+    };
+    let num_loops = match loop_count {
+        AnimationLoop::Infinite => 0,
+        AnimationLoop::Times(times) => u32::from(times.get()),
+    };
+    let animation = JxlAnimationParams {
+        tps_numerator: 1_000,
+        tps_denominator: 1,
+        num_loops,
+    };
+    let pending: Vec<JxlEncoderFrame<'_>> = frames
+        .iter()
+        .zip(durations.iter())
+        .map(|(pixels, duration)| JxlEncoderFrame {
+            pixels: pixels.as_slice(),
+            duration: *duration,
+        })
+        .collect();
+    let threads = worker_threads.clamp(1, MAX_ANIM_WORKERS);
+    let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if quality.get() == 100 {
+            JxlLosslessConfig::new()
+                .with_effort(5)
+                .with_threads(threads)
+                .encode_animation(width, height, layout, &animation, &pending)
+        } else {
+            JxlLossyConfig::new(jxl_animation_distance(quality.get()))
+                .with_effort(5)
+                .with_threads(threads)
+                .encode_animation(width, height, layout, &animation, &pending)
+        }
+    }))
+    .map_err(|_| encode_error(path, "JXL animation encoder panicked"))?
+    .map_err(|err| encode_error(path, format!("JXL animation encoding failed: {err}")))?;
+    if encoded.is_empty() {
+        return Err(encode_error(path, "JXL encoder produced no output"));
+    }
+    let mut out = BufWriter::new(file);
+    out.write_all(&encoded)
+        .map_err(|source| io_error(path, source))?;
+    out.flush().map_err(|source| io_error(path, source))?;
+    Ok(u64::try_from(frames.len()).unwrap_or(u64::MAX))
+}
+
 /// Drives a bounded, ordered animation encode from a frame producer.
 ///
 /// The producer pushes raw RGB frames; worker threads quantise/encode them in
@@ -1911,7 +3241,13 @@ where
 /// 8K stack cannot multiply a small worker count into gigabytes of RAM. A
 /// single frame larger than the budget is still encoded through one worker,
 /// with memory bounded to that one frame.
-#[allow(clippy::too_many_arguments)] // Flat budget knobs keep the default wrapper zero-cost.
+// The format branches, worker setup and ordered writer share one bounded
+// admission protocol; splitting them would duplicate the slot accounting.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "flat budget knobs and per-format single-shot branches share one admission protocol"
+)]
 pub(crate) fn encode_animation_stream_bounded<P>(
     format: VideoContainerFormat,
     quality: VideoQuality,
@@ -1927,6 +3263,36 @@ where
         &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
+    if format == VideoContainerFormat::Avif {
+        return crate::avif_anim::encode_avif_animation_stream(
+            quality,
+            worker_threads,
+            loop_count,
+            file,
+            max_inflight_bytes,
+            produce,
+        );
+    }
+    if format == VideoContainerFormat::Heic {
+        return crate::heic_anim::encode_heic_animation_stream(
+            quality,
+            worker_threads,
+            loop_count,
+            file,
+            max_inflight_bytes,
+            produce,
+        );
+    }
+    if format == VideoContainerFormat::Jxl {
+        return encode_jxl_animation_stream(
+            quality,
+            worker_threads,
+            loop_count,
+            file,
+            max_inflight_bytes,
+            produce,
+        );
+    }
     let workers = worker_threads.clamp(1, MAX_ANIM_WORKERS);
     // Two admission slots per worker (one queued, one being prepared) plus one
     // reserved for the ordered writer. Every slot costs one raw frame.
@@ -2019,7 +3385,10 @@ where
 
 // `push_animation_frame` keeps the mutable timing state in one place so the
 // producer closure itself stays tiny.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "format, timing state, pixel data, two queues and index are one explicit hand-off"
+)]
 fn push_animation_frame(
     format: VideoContainerFormat,
     info: AnimFrameInfo,
@@ -2046,7 +3415,11 @@ fn push_animation_frame(
         Some(_) => {}
         None => {
             let (max_w, max_h) = match format {
-                VideoContainerFormat::Gif => (u32::from(u16::MAX), u32::from(u16::MAX)),
+                VideoContainerFormat::Gif
+                | VideoContainerFormat::Apng
+                | VideoContainerFormat::Jxl
+                | VideoContainerFormat::Avif
+                | VideoContainerFormat::Heic => (u32::from(u16::MAX), u32::from(u16::MAX)),
                 VideoContainerFormat::Webp => (16_383, 16_383),
                 _ => return Err(encode_error(path, "unsupported animation output")),
             };
@@ -2136,9 +3509,92 @@ fn write_webp_frame(
         .ok_or_else(|| encode_error(path, "ANMF chunk size overflow"))
 }
 
+/// Writes one APNG frame. Every frame is a full-canvas snapshot with `Source`
+/// blending and `None` disposal, so compositing is deterministic and independent
+/// of the source format's disposal semantics.
+fn write_apng_frame(
+    writer: &mut PngWriter<BufWriter<&File>>,
+    info: AnimFrameInfo,
+    pixels: &[u8],
+) -> Result<(), PipelineError> {
+    let path = Path::new("animation-apng-encoder");
+    let (num, den) = apng_delay_rational(info.duration_us);
+    writer
+        .set_frame_delay(num, den)
+        .map_err(|err| encode_error(path, format!("APNG frame delay failed: {err}")))?;
+    writer
+        .set_dispose_op(PngDisposeOp::None)
+        .map_err(|err| encode_error(path, format!("APNG dispose op failed: {err}")))?;
+    writer
+        .set_blend_op(PngBlendOp::Source)
+        .map_err(|err| encode_error(path, format!("APNG blend op failed: {err}")))?;
+    writer
+        .write_image_data(pixels)
+        .map_err(|err| encode_error(path, format!("APNG frame encode failed: {err}")))
+}
+
+/// IEEE CRC-32 (the PNG chunk checksum) computed bit by bit; no extra
+/// dependency is needed just to patch the `acTL` frame count at finish time.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The encoder is told `u32::MAX` frames up front so it never stops emitting
+/// `fcTL` early. At finish we patch `num_frames` (and refresh its CRC) with the
+/// real count. Layout is fixed: 8-byte signature + 25-byte IHDR + 8-byte acTL
+/// header, because no optional chunks are added to the encoder.
+fn patch_apng_frame_count(
+    path: &Path,
+    mut file: &File,
+    num_frames: u32,
+    num_plays: u32,
+) -> Result<(), PipelineError> {
+    const ACTL_START: usize = 33;
+    const ACTL_DATA: usize = ACTL_START + 8;
+    const ACTL_END: usize = ACTL_DATA + 8;
+    if num_frames == 0 {
+        return Err(encode_error(path, "APNG source produced no frames"));
+    }
+    let mut prefix = [0_u8; ACTL_END + 4];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut prefix))
+        .map_err(|source| io_error(path, source))?;
+    if prefix[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        || prefix[8..12] != 13_u32.to_be_bytes()
+        || prefix[12..16] != *b"IHDR"
+        || prefix[33..37] != 8_u32.to_be_bytes()
+        || prefix[37..41] != *b"acTL"
+    {
+        return Err(encode_error(path, "APNG header layout is unexpected"));
+    }
+    prefix[ACTL_DATA..ACTL_DATA + 4].copy_from_slice(&num_frames.to_be_bytes());
+    prefix[ACTL_DATA + 4..ACTL_END].copy_from_slice(&num_plays.to_be_bytes());
+    let checksum = crc32(&prefix[ACTL_START + 4..ACTL_END]);
+    prefix[ACTL_END..ACTL_END + 4].copy_from_slice(&checksum.to_be_bytes());
+    let offset = u64::try_from(ACTL_DATA).unwrap_or(0);
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.write_all(&prefix[ACTL_DATA..ACTL_END]))
+        .and_then(|()| file.write_all(&prefix[ACTL_END..ACTL_END + 4]))
+        .map_err(|source| io_error(path, source))
+}
+
 struct AnimationWriters<'a> {
     gif: Option<gif::Encoder<BufWriter<&'a File>>>,
     webp: Option<BufWriter<&'a File>>,
+    apng: Option<PngWriter<BufWriter<&'a File>>>,
+    apng_frames: u64,
+    apng_num_plays: u32,
     riff_len: u64,
     webp_has_alpha: bool,
 }
@@ -2148,13 +3604,16 @@ impl AnimationWriters<'_> {
         Self {
             gif: None,
             webp: None,
+            apng: None,
+            apng_frames: 0,
+            apng_num_plays: 0,
             riff_len: 0,
             webp_has_alpha: false,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.gif.is_none() && self.webp.is_none()
+        self.gif.is_none() && self.webp.is_none() && self.apng.is_none()
     }
 }
 
@@ -2184,6 +3643,9 @@ fn init_animation_writer<'a>(
             Ok(AnimationWriters {
                 gif: Some(encoder),
                 webp: None,
+                apng: None,
+                apng_frames: 0,
+                apng_num_plays: 0,
                 riff_len: 0,
                 webp_has_alpha: false,
             })
@@ -2195,8 +3657,41 @@ fn init_animation_writer<'a>(
             Ok(AnimationWriters {
                 gif: None,
                 webp: Some(out),
+                apng: None,
+                apng_frames: 0,
+                apng_num_plays: 0,
                 riff_len: 44_u64,
                 webp_has_alpha: *has_alpha,
+            })
+        }
+        (VideoContainerFormat::Apng, PreparedFrame::Apng { compression, .. }) => {
+            let num_plays = match loop_count {
+                AnimationLoop::Infinite => 0,
+                AnimationLoop::Times(times) => u32::from(times.get()),
+            };
+            let mut encoder = PngEncoder::new(BufWriter::new(file), info.width, info.height);
+            encoder.set_color(if info.channels == 4 {
+                PngColorType::Rgba
+            } else {
+                PngColorType::Rgb
+            });
+            encoder.set_depth(PngBitDepth::Eight);
+            encoder.set_compression(*compression);
+            // The real frame count is only known at finish; patch `acTL` then.
+            encoder
+                .set_animated(u32::MAX, num_plays)
+                .map_err(|err| encode_error(path, format!("APNG setup failed: {err}")))?;
+            let writer = encoder
+                .write_header()
+                .map_err(|err| encode_error(path, format!("APNG header failed: {err}")))?;
+            Ok(AnimationWriters {
+                gif: None,
+                webp: None,
+                apng: Some(writer),
+                apng_frames: 0,
+                apng_num_plays: num_plays,
+                riff_len: 0,
+                webp_has_alpha: false,
             })
         }
         _ => Err(encode_error(path, "animation encoder/format mismatch")),
@@ -2213,6 +3708,14 @@ fn finish_animation_writer(
             .into_inner()
             .map_err(|err| encode_error(path, format!("GIF encoder failed: {err}")))?;
         buffered.flush().map_err(|source| io_error(path, source))?;
+    }
+    if let Some(writer) = writers.apng {
+        writer
+            .finish()
+            .map_err(|err| encode_error(path, format!("APNG finish failed: {err}")))?;
+        let frames = u32::try_from(writers.apng_frames)
+            .map_err(|_| encode_error(path, "APNG frame count exceeds u32"))?;
+        patch_apng_frame_count(path, file, frames, writers.apng_num_plays)?;
     }
     if let Some(mut out) = writers.webp {
         out.flush().map_err(|source| io_error(path, source))?;
@@ -2263,9 +3766,17 @@ fn write_animation_frames(
             if writers.is_empty() {
                 writers = init_animation_writer(format, loop_count, file, frame_info, &prepared)?;
             }
+            if format == VideoContainerFormat::Apng {
+                writers.apng_frames = writers.apng_frames.saturating_add(1);
+            }
             let mut webp_bytes = 0_u64;
-            match (&mut writers.gif, &mut writers.webp, prepared) {
-                (Some(encoder), _, PreparedFrame::Gif(frame)) => {
+            match (
+                &mut writers.gif,
+                &mut writers.webp,
+                &mut writers.apng,
+                prepared,
+            ) {
+                (Some(encoder), _, _, PreparedFrame::Gif(frame)) => {
                     encoder
                         .write_frame(&frame)
                         .map_err(|err| encode_error(path, format!("GIF encode failed: {err}")))?;
@@ -2273,6 +3784,7 @@ fn write_animation_frames(
                 (
                     _,
                     Some(out),
+                    _,
                     PreparedFrame::Webp {
                         inner,
                         delay_ms,
@@ -2282,7 +3794,18 @@ fn write_animation_frames(
                     writers.webp_has_alpha |= has_alpha;
                     webp_bytes = write_webp_frame(out, frame_info, &inner, delay_ms)?;
                 }
-                (_, _, PreparedFrame::Failed(reason)) => {
+                (
+                    _,
+                    _,
+                    Some(apng),
+                    PreparedFrame::Apng {
+                        pixels,
+                        compression: _,
+                    },
+                ) => {
+                    write_apng_frame(apng, frame_info, &pixels)?;
+                }
+                (_, _, _, PreparedFrame::Failed(reason)) => {
                     return Err(encode_error(path, reason));
                 }
                 _ => return Err(encode_error(path, "animation encoder/format mismatch")),
@@ -2313,6 +3836,15 @@ fn write_animation_frames(
 mod tests {
     use super::*;
     use std::fs;
+    use std::num::NonZeroU16;
+
+    /// Animation encoders patch chunk headers in place, so test files must be
+    /// opened read-write just like `StagingTarget`'s reserved handles.
+    fn create_rw(path: &Path) -> std::io::Result<File> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(true);
+        options.open(path)
+    }
 
     fn info(w: u32, h: u32) -> AnimFrameInfo {
         AnimFrameInfo {
@@ -2358,6 +3890,19 @@ mod tests {
             );
         }
         assert_eq!(rgb_to_yuv_block(255, 0, 0), (82, 90, 240));
+    }
+
+    #[test]
+    fn apng_delay_rational_preserves_whole_seconds() {
+        // 0.0001 fps means 10,000 s per frame; the old 2,000,000 divisor
+        // reported 5,000 s instead.
+        assert_eq!(apng_delay_rational(10_000_000_000), (10_000, 1));
+        assert_eq!(apng_delay_rational(6_600_000_000), (6_600, 1));
+        assert_eq!(apng_delay_rational(65_535_000_000), (u16::MAX, 1));
+        assert_eq!(apng_delay_rational(65_536_000_000), (u16::MAX, 1));
+        // Finer branches keep their millisecond/centisecond/decisecond units.
+        assert_eq!(apng_delay_rational(100_000), (100, 1_000));
+        assert_eq!(apng_delay_rational(65_535_000), (65_535, 1_000));
     }
 
     #[test]
@@ -2567,7 +4112,7 @@ mod tests {
         fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         let path = dir.join("sub.gif");
         {
-            let mut file = File::create(&path).map_err(|source| io_error(&path, source))?;
+            let mut file = create_rw(&path).map_err(|source| io_error(&path, source))?;
             let mut encoder = gif::Encoder::new(&mut file, 5, 5, &[])
                 .map_err(|err| encode_error(&path, format!("{err}")))?;
             let mut put =
@@ -2614,7 +4159,7 @@ mod tests {
         fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         let path = dir.join("anim.webp");
         let quality = VideoQuality::new(80).map_err(|_| encode_error(&path, "quality"))?;
-        let file = File::create(&path).map_err(|source| io_error(&path, source))?;
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
         let written = encode_animation_stream(
             VideoContainerFormat::Webp,
             quality,
@@ -2701,7 +4246,7 @@ mod tests {
         fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         let path = dir.join("odd.webp");
         let quality = VideoQuality::new(80).map_err(|_| encode_error(&path, "quality"))?;
-        let file = File::create(&path).map_err(|source| io_error(&path, source))?;
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
         encode_animation_stream(
             VideoContainerFormat::Webp,
             quality,
@@ -2803,7 +4348,7 @@ mod tests {
 
         for format in [VideoContainerFormat::Gif, VideoContainerFormat::Webp] {
             let path = dir.join(format!("alpha.{}", format.extension()));
-            let file = File::create(&path).map_err(|source| io_error(&path, source))?;
+            let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
             encode_animation_stream(format, quality, 1, AnimationLoop::Infinite, &file, |sink| {
                 sink(info, &rgba)?;
                 Ok(())
@@ -2854,7 +4399,7 @@ mod tests {
         let dir = temp_anim_dir("bounded-read")?;
         let path = dir.join("small.webp");
         let quality = VideoQuality::new(80).map_err(|_| encode_error(&path, "quality"))?;
-        let file = File::create(&path).map_err(|source| io_error(&path, source))?;
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
         encode_animation_stream(
             VideoContainerFormat::Webp,
             quality,
@@ -2879,7 +4424,7 @@ mod tests {
         let quality = VideoQuality::new(80).map_err(|_| encode_error(&dir, "quality"))?;
         let times = std::num::NonZeroU16::new(3).unwrap_or(std::num::NonZeroU16::MIN);
         let webp = dir.join("loop.webp");
-        let file = File::create(&webp).map_err(|source| io_error(&webp, source))?;
+        let file = create_rw(&webp).map_err(|source| io_error(&webp, source))?;
         encode_animation_stream(
             VideoContainerFormat::Webp,
             quality,
@@ -2901,7 +4446,7 @@ mod tests {
         );
 
         let gif = dir.join("loop.gif");
-        let file = File::create(&gif).map_err(|source| io_error(&gif, source))?;
+        let file = create_rw(&gif).map_err(|source| io_error(&gif, source))?;
         encode_animation_stream(
             VideoContainerFormat::Gif,
             quality,
@@ -2986,7 +4531,7 @@ mod tests {
     fn admission_slots_release_after_ordered_writes() -> Result<(), PipelineError> {
         let dir = temp_anim_dir("slot-release")?;
         let path = dir.join("slots.gif");
-        let file = File::create(&path).map_err(|source| io_error(&path, source))?;
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(8);
         let (slot_tx, slot_rx) = mpsc::sync_channel::<()>(2);
         // Two tokens for four frames: receiving frames must not free slots.
@@ -3091,7 +4636,7 @@ mod tests {
         let mut frame_info = info(2, 2);
         frame_info.channels = 4;
 
-        let file = File::create(&path).map_err(|source| io_error(&path, source))?;
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
         encode_animation_stream(
             VideoContainerFormat::Gif,
             quality,
@@ -3139,7 +4684,7 @@ mod tests {
         frame_info.channels = 4;
 
         let late_alpha = dir.join("late-alpha.webp");
-        let file = File::create(&late_alpha).map_err(|source| io_error(&late_alpha, source))?;
+        let file = create_rw(&late_alpha).map_err(|source| io_error(&late_alpha, source))?;
         encode_animation_stream(
             VideoContainerFormat::Webp,
             quality,
@@ -3171,7 +4716,7 @@ mod tests {
 
         // Opaque RGB animation must leave the VP8X alpha bit clear.
         let opaque = dir.join("opaque.webp");
-        let file = File::create(&opaque).map_err(|source| io_error(&opaque, source))?;
+        let file = create_rw(&opaque).map_err(|source| io_error(&opaque, source))?;
         encode_animation_stream(
             VideoContainerFormat::Webp,
             quality,
@@ -3265,5 +4810,753 @@ mod tests {
         }
         fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         Ok(())
+    }
+
+    fn anim_info(w: u32, h: u32, duration_us: u64, channels: u8) -> AnimFrameInfo {
+        AnimFrameInfo {
+            width: w,
+            height: h,
+            pts_us: 0,
+            duration_us,
+            channels,
+        }
+    }
+
+    fn solid_frame(width: u32, height: u32, channels: u8, color: [u8; 4]) -> Vec<u8> {
+        let mut pixels =
+            Vec::with_capacity(byte_len(width, height, usize::from(channels)).unwrap_or(0));
+        for _ in 0..width.saturating_mul(height) {
+            pixels.extend_from_slice(&color[..usize::from(channels)]);
+        }
+        pixels
+    }
+
+    #[test]
+    fn apng_roundtrip_rgb_rgba_loops_and_variable_delays() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-roundtrip")?;
+        let delays = [100_000_u64, 250_000, 40_000];
+        let cases = [
+            (3_u8, AnimationLoop::Infinite, 0_u32, 80_u8),
+            (
+                4,
+                AnimationLoop::Times(NonZeroU16::new(3).unwrap_or(NonZeroU16::MIN)),
+                3,
+                100,
+            ),
+        ];
+        for (channels, loop_count, expected_plays, quality_value) in cases {
+            let path = dir.join(format!("anim-{channels}-{expected_plays}.png"));
+            let quality =
+                VideoQuality::new(quality_value).map_err(|_| encode_error(&path, "quality"))?;
+            let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+            let written = encode_animation_stream(
+                VideoContainerFormat::Apng,
+                quality,
+                2,
+                loop_count,
+                &file,
+                |sink| {
+                    for (index, &duration) in delays.iter().enumerate() {
+                        let color = [u8::try_from(index * 60).unwrap_or(180), 90, 30, 255];
+                        let pixels = solid_frame(5, 4, channels, color);
+                        sink(anim_info(5, 4, duration, channels), &pixels)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(written, 3);
+            drop(file);
+
+            let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+            assert_eq!(
+                &bytes[..8],
+                &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+            );
+            assert_eq!(&bytes[12..16], b"IHDR");
+            assert_eq!(&bytes[37..41], b"acTL");
+            let num_frames = u32::from_be_bytes([bytes[41], bytes[42], bytes[43], bytes[44]]);
+            let num_plays = u32::from_be_bytes([bytes[45], bytes[46], bytes[47], bytes[48]]);
+            assert_eq!(num_frames, 3, "acTL num_frames must be patched");
+            assert_eq!(num_plays, expected_plays);
+            assert_eq!(
+                crc32(&bytes[37..49]),
+                u32::from_be_bytes([bytes[49], bytes[50], bytes[51], bytes[52]]),
+                "acTL CRC must be recomputed after patching"
+            );
+
+            let media = demux_apng_metadata(&path)?;
+            assert_eq!(media.tracks[0].codec, fastconv_domain::VideoCodec::Apng);
+            let media_delays: Vec<u64> =
+                media.packets.iter().map(|packet| packet.duration).collect();
+            assert_eq!(media_delays, delays);
+
+            let mut decoded = Vec::new();
+            decode_apng_frames_streaming_rgb(&path, |info, rgb| {
+                assert_eq!((info.width, info.height), (5, 4));
+                assert_eq!(rgb.len(), 5 * 4 * 3);
+                decoded.push(info.duration_us);
+                Ok(())
+            })?;
+            assert_eq!(decoded, delays);
+        }
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_alpha_survives_roundtrip() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-alpha")?;
+        let path = dir.join("alpha.png");
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        encode_animation_stream(
+            VideoContainerFormat::Apng,
+            VideoQuality::DEFAULT,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |sink| {
+                let mut pixels = solid_frame(2, 2, 4, [255, 0, 0, 255]);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = 96;
+                }
+                sink(anim_info(2, 2, 100_000, 4), &pixels)
+            },
+        )?;
+        drop(file);
+        let mut seen = 0_usize;
+        decode_apng_frames_streaming_pixels(&path, |info, pixels| {
+            assert_eq!(info.channels, 4);
+            assert_eq!(pixels.len(), 2 * 2 * 4);
+            assert_eq!(pixels[3], 96, "alpha must not be flattened");
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, 1);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    struct TestApngFrame {
+        pixels: Vec<u8>,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        delay_num: u16,
+        delay_den: u16,
+        dispose: PngDisposeOp,
+        blend: PngBlendOp,
+    }
+
+    fn write_test_apng(
+        path: &Path,
+        width: u32,
+        height: u32,
+        frames: &[TestApngFrame],
+        separate_default: bool,
+    ) -> Result<(), PipelineError> {
+        let file = create_rw(path).map_err(|source| io_error(path, source))?;
+        let mut encoder = PngEncoder::new(BufWriter::new(file), width, height);
+        encoder.set_color(PngColorType::Rgba);
+        encoder.set_depth(PngBitDepth::Eight);
+        encoder
+            .set_animated(u32::try_from(frames.len()).unwrap_or(u32::MAX), 0)
+            .map_err(|err| encode_error(path, format!("APNG setup failed: {err}")))?;
+        if separate_default {
+            encoder
+                .set_sep_def_img(true)
+                .map_err(|err| encode_error(path, format!("APNG setup failed: {err}")))?;
+        }
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| encode_error(path, format!("APNG header failed: {err}")))?;
+        if separate_default {
+            writer
+                .write_image_data(&solid_frame(width, height, 4, [0, 0, 0, 255]))
+                .map_err(|err| encode_error(path, format!("APNG default image failed: {err}")))?;
+        }
+        for frame in frames {
+            writer
+                .set_frame_dimension(frame.w, frame.h)
+                .and_then(|()| writer.set_frame_position(frame.x, frame.y))
+                .and_then(|()| writer.set_frame_delay(frame.delay_num, frame.delay_den))
+                .and_then(|()| writer.set_dispose_op(frame.dispose))
+                .and_then(|()| writer.set_blend_op(frame.blend))
+                .map_err(|err| encode_error(path, format!("APNG frame setup failed: {err}")))?;
+            writer
+                .write_image_data(&frame.pixels)
+                .map_err(|err| encode_error(path, format!("APNG frame failed: {err}")))?;
+        }
+        writer
+            .finish()
+            .map_err(|err| encode_error(path, format!("APNG finish failed: {err}")))
+    }
+
+    fn test_frame(
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        color: [u8; 4],
+        dispose: PngDisposeOp,
+        blend: PngBlendOp,
+    ) -> TestApngFrame {
+        TestApngFrame {
+            pixels: solid_frame(w, h, 4, color),
+            x,
+            y,
+            w,
+            h,
+            delay_num: 1,
+            delay_den: 10,
+            dispose,
+            blend,
+        }
+    }
+
+    fn decode_apng_canvases(path: &Path) -> Result<Vec<Vec<u8>>, PipelineError> {
+        let mut canvases = Vec::new();
+        decode_apng_frames_streaming_pixels(path, |_info, pixels| {
+            canvases.push(pixels.to_vec());
+            Ok(())
+        })?;
+        Ok(canvases)
+    }
+
+    #[test]
+    fn apng_compositor_disposal_blend_and_offsets() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-composite")?;
+        let path = dir.join("composite.png");
+        let frames = vec![
+            // Full opaque red canvas.
+            test_frame(
+                0,
+                0,
+                3,
+                3,
+                [255, 0, 0, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+            // Sub-rect with `Over`, 50% green: expected RGB (128, 128, 0) over red.
+            test_frame(
+                1,
+                1,
+                1,
+                1,
+                [0, 255, 0, 128],
+                PngDisposeOp::None,
+                PngBlendOp::Over,
+            ),
+            // Previous must restore the canvas as it was before this frame.
+            test_frame(
+                1,
+                1,
+                1,
+                1,
+                [0, 0, 255, 255],
+                PngDisposeOp::Previous,
+                PngBlendOp::Source,
+            ),
+            // Background clears the (1,1) pixel *after* this frame is emitted.
+            test_frame(
+                1,
+                1,
+                1,
+                1,
+                [0, 0, 0, 255],
+                PngDisposeOp::Background,
+                PngBlendOp::Source,
+            ),
+            // A later frame reveals the cleared pixel.
+            test_frame(
+                2,
+                2,
+                1,
+                1,
+                [9, 9, 9, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 3, 3, &frames, false)?;
+        let canvases = decode_apng_canvases(&path)?;
+        assert_eq!(canvases.len(), 5);
+        let pixel = |canvas: &Vec<u8>, x: usize, y: usize| {
+            let idx = (y * 3 + x) * 4;
+            [
+                canvas[idx],
+                canvas[idx + 1],
+                canvas[idx + 2],
+                canvas[idx + 3],
+            ]
+        };
+        assert_eq!(pixel(&canvases[0], 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&canvases[1], 1, 1), [127, 128, 0, 255]);
+        assert_eq!(pixel(&canvases[1], 0, 0), [255, 0, 0, 255], "sub-rect only");
+        assert_eq!(
+            pixel(&canvases[2], 1, 1),
+            [0, 0, 255, 255],
+            "frame 2 shows blue before previous restore"
+        );
+        assert_eq!(
+            pixel(&canvases[3], 1, 1),
+            [0, 0, 0, 255],
+            "background disposal runs after emission"
+        );
+        assert_eq!(
+            pixel(&canvases[4], 1, 1),
+            [0, 0, 0, 0],
+            "background cleared the sub-rect"
+        );
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_frame_zero_previous_is_background() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-first-previous")?;
+        let path = dir.join("first-previous.png");
+        let frames = vec![
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [10, 20, 30, 255],
+                PngDisposeOp::Previous,
+                PngBlendOp::Source,
+            ),
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [40, 50, 60, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 2, 2, &frames, false)?;
+        let canvases = decode_apng_canvases(&path)?;
+        assert_eq!(canvases.len(), 2);
+        // Frame zero's `Previous` disposal must not poison the second frame:
+        // the full-canvas frame overwrites everything regardless, so verify
+        // that the decoder did not fail while applying it.
+        assert_eq!(canvases[1][0..4], [40, 50, 60, 255]);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_skips_default_idat_not_part_of_animation() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-default-idat")?;
+        let path = dir.join("separate.png");
+        let frames = vec![
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [0, 0, 0, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [200, 100, 50, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 2, 2, &frames, true)?;
+        let media = demux_apng_metadata(&path)?;
+        assert_eq!(media.packets.len(), 2, "fallback IDAT must not be emitted");
+        let durations: Vec<u64> = media.packets.iter().map(|p| p.duration).collect();
+        assert_eq!(durations, vec![100_000_u64, 100_000]);
+        let canvases = decode_apng_canvases(&path)?;
+        assert_eq!(canvases.len(), 2);
+        assert_eq!(canvases[0][0..4], [0, 0, 0, 255]);
+        assert_eq!(canvases[1][0..4], [200, 100, 50, 255]);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_previous_backup_uses_aggregate_budget() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-previous-budget")?;
+        let path = dir.join("previous-budget.png");
+        let frames = vec![
+            test_frame(
+                0,
+                0,
+                3,
+                3,
+                [255, 0, 0, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+            test_frame(
+                1,
+                1,
+                1,
+                1,
+                [0, 0, 255, 255],
+                PngDisposeOp::Previous,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 3, 3, &frames, false)?;
+        // The caller reserves one canvas (36 bytes); a `Previous` backup must
+        // be charged to the aggregate budget instead of failing at 2x that
+        // single-canvas limit.
+        let mut count = 0;
+        let flow = decode_apng_frames_streaming_pixels_ctrl(&path, 3 * 3 * 4, |_, _| {
+            count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(count, 2);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn still_png_decodes_as_one_100ms_frame() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-still")?;
+        let path = dir.join("still.png");
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        let mut encoder = PngEncoder::new(BufWriter::new(file), 2, 2);
+        encoder.set_color(PngColorType::Rgb);
+        encoder.set_depth(PngBitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| encode_error(&path, format!("PNG header failed: {err}")))?;
+        writer
+            .write_image_data(&solid_frame(2, 2, 3, [12, 34, 56, 255]))
+            .map_err(|err| encode_error(&path, format!("PNG frame failed: {err}")))?;
+        writer
+            .finish()
+            .map_err(|err| encode_error(&path, format!("PNG finish failed: {err}")))?;
+        let media = demux_apng_metadata(&path)?;
+        assert_eq!(media.packets.len(), 1);
+        assert_eq!(media.packets[0].duration, 100_000);
+        let mut count = 0;
+        decode_apng_frames_streaming_rgb(&path, |info, rgb| {
+            assert_eq!(info.duration_us, 100_000);
+            assert_eq!(rgb.len(), 2 * 2 * 3);
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 1);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_truncated_input_is_rejected() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-truncated")?;
+        let path = dir.join("truncated.png");
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        encode_animation_stream(
+            VideoContainerFormat::Apng,
+            VideoQuality::DEFAULT,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |sink| {
+                sink(
+                    anim_info(2, 2, 100_000, 3),
+                    &solid_frame(2, 2, 3, [1, 2, 3, 255]),
+                )
+            },
+        )?;
+        drop(file);
+        let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+        fs::write(&path, &bytes[..bytes.len().saturating_sub(6)])
+            .map_err(|source| io_error(&path, source))?;
+        assert!(decode_apng_frames_streaming_pixels(&path, |_, _| Ok(())).is_err());
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_corrupt_fdat_crc_is_rejected_by_metadata_scan() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-bad-fdat-crc")?;
+        let path = dir.join("bad-crc.png");
+        let frames = vec![
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [255, 0, 0, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [0, 0, 255, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 2, 2, &frames, false)?;
+        let mut bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+        // Walk the chunk stream (skipping the 8-byte signature) and flip a bit
+        // in the first `fdAT` chunk's trailing CRC.
+        let mut offset = 8_usize;
+        let mut crc_offset = None;
+        while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
+            let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            let Some(chunk_end) = offset
+                .checked_add(12)
+                .and_then(|end| end.checked_add(length))
+            else {
+                break;
+            };
+            if chunk_end > bytes.len() {
+                break;
+            }
+            if &header[4..8] == b"fdAT" {
+                crc_offset = Some(chunk_end.saturating_sub(4));
+                break;
+            }
+            offset = chunk_end;
+        }
+        let crc_offset =
+            crc_offset.ok_or_else(|| encode_error(&path, "test APNG has no fdAT chunk"))?;
+        bytes[crc_offset] ^= 0x01;
+        fs::write(&path, &bytes).map_err(|source| io_error(&path, source))?;
+
+        let result = demux_apng_metadata(&path);
+        let reason = match result {
+            Err(PipelineError::DecodeFailed { reason, .. }) => reason,
+            other => {
+                return Err(encode_error(
+                    &path,
+                    format!("expected CRC decode error, got {other:?}"),
+                ));
+            }
+        };
+        assert!(reason.contains("CRC"), "unexpected reason: {reason}");
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_decode_memory_budget_is_enforced() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-budget")?;
+        let path = dir.join("budget.png");
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        encode_animation_stream(
+            VideoContainerFormat::Apng,
+            VideoQuality::DEFAULT,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |sink| {
+                sink(
+                    anim_info(8, 8, 100_000, 3),
+                    &solid_frame(8, 8, 3, [1, 2, 3, 255]),
+                )
+            },
+        )?;
+        drop(file);
+        let result = decode_apng_frames_streaming_pixels_ctrl(&path, 32, |_, _| {
+            Ok(ControlFlow::Continue(()))
+        });
+        assert!(matches!(result, Err(PipelineError::DecodeFailed { .. })));
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_roundtrip_rgb_rgba_lossy_lossless_loops_and_delays() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("jxl-roundtrip")?;
+        let delays = [100_000_u64, 250_000, 40_000];
+        let cases = [
+            (3_u8, AnimationLoop::Infinite, 80_u8),
+            (
+                4,
+                AnimationLoop::Times(NonZeroU16::new(2).unwrap_or(NonZeroU16::MIN)),
+                100,
+            ),
+        ];
+        for (channels, loop_count, quality_value) in cases {
+            let path = dir.join(format!("anim-{channels}-{quality_value}.jxl"));
+            let quality =
+                VideoQuality::new(quality_value).map_err(|_| encode_error(&path, "quality"))?;
+            let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+            let written = encode_animation_stream(
+                VideoContainerFormat::Jxl,
+                quality,
+                2,
+                loop_count,
+                &file,
+                |sink| {
+                    for (index, &duration) in delays.iter().enumerate() {
+                        let color = [u8::try_from(index * 70).unwrap_or(140), 80, 20, 255];
+                        let pixels = solid_frame(8, 6, channels, color);
+                        sink(anim_info(8, 6, duration, channels), &pixels)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(written, 3);
+            drop(file);
+
+            let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+            assert!(bytes.len() > 16, "JXL output must not be empty");
+            let media = demux_jxl_metadata(&path)?;
+            assert_eq!(media.tracks[0].codec, fastconv_domain::VideoCodec::Jxl);
+            assert_eq!(media.packets.len(), 3);
+            let media_delays: Vec<u64> =
+                media.packets.iter().map(|packet| packet.duration).collect();
+            assert_eq!(
+                media_delays, delays,
+                "JXL tick conversion must preserve delays"
+            );
+
+            let mut decoded = Vec::new();
+            decode_jxl_frames_streaming_rgb(&path, |info, rgb| {
+                assert_eq!((info.width, info.height), (8, 6));
+                assert_eq!(rgb.len(), 8 * 6 * 3);
+                decoded.push(info.duration_us);
+                Ok(())
+            })?;
+            assert_eq!(decoded, delays);
+        }
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_alpha_survives_lossless_roundtrip() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("jxl-alpha")?;
+        let path = dir.join("alpha.jxl");
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        let quality = VideoQuality::new(100).map_err(|_| encode_error(&path, "quality"))?;
+        encode_animation_stream(
+            VideoContainerFormat::Jxl,
+            quality,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |sink| {
+                let mut pixels = solid_frame(4, 4, 4, [10, 20, 30, 255]);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = 77;
+                }
+                sink(anim_info(4, 4, 100_000, 4), &pixels)
+            },
+        )?;
+        drop(file);
+        let mut seen = 0;
+        decode_jxl_frames_streaming_pixels(&path, |info, pixels| {
+            assert_eq!(info.channels, 4);
+            assert_eq!(pixels.len(), 4 * 4 * 4);
+            assert!(
+                (i32::from(pixels[3]) - 77).abs() <= 2,
+                "alpha: {}",
+                pixels[3]
+            );
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, 1);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_invalid_and_truncated_inputs_are_rejected() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("jxl-invalid")?;
+        let path = dir.join("broken.jxl");
+        fs::write(&path, b"not a jpeg xl stream").map_err(|source| io_error(&path, source))?;
+        assert!(demux_jxl_metadata(&path).is_err());
+        assert!(decode_jxl_frames_streaming_pixels(&path, |_, _| Ok(())).is_err());
+
+        let good = dir.join("good.jxl");
+        let file = create_rw(&good).map_err(|source| io_error(&good, source))?;
+        let quality = VideoQuality::new(100).map_err(|_| encode_error(&good, "quality"))?;
+        encode_animation_stream(
+            VideoContainerFormat::Jxl,
+            quality,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |sink| {
+                sink(
+                    anim_info(4, 4, 100_000, 3),
+                    &solid_frame(4, 4, 3, [1, 2, 3, 255]),
+                )
+            },
+        )?;
+        drop(file);
+        let bytes = fs::read(&good).map_err(|source| io_error(&good, source))?;
+        fs::write(&good, &bytes[..bytes.len().saturating_sub(8)])
+            .map_err(|source| io_error(&good, source))?;
+        assert!(decode_jxl_frames_streaming_pixels(&good, |_, _| Ok(())).is_err());
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_encode_rejects_empty_stream_and_budget_overrun() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("jxl-budget")?;
+        let path = dir.join("budget.jxl");
+        let quality = VideoQuality::DEFAULT;
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        let empty = encode_animation_stream(
+            VideoContainerFormat::Jxl,
+            quality,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            |_| Ok(()),
+        );
+        assert!(matches!(empty, Err(PipelineError::EncodeFailed { .. })));
+
+        let result = encode_animation_stream_bounded(
+            VideoContainerFormat::Jxl,
+            quality,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            32,
+            1,
+            |sink| {
+                sink(
+                    anim_info(8, 8, 100_000, 3),
+                    &solid_frame(8, 8, 3, [1, 2, 3, 255]),
+                )?;
+                sink(
+                    anim_info(8, 8, 100_000, 3),
+                    &solid_frame(8, 8, 3, [4, 5, 6, 255]),
+                )
+            },
+        );
+        assert!(matches!(result, Err(PipelineError::EncodeFailed { .. })));
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_jxl_delay_rational_and_tick_conversion() {
+        assert_eq!(apng_delay_rational(100_000), (100, 1_000));
+        assert_eq!(apng_delay_rational(0), (1, 1_000));
+        assert_eq!(apng_delay_rational(70_000_000), (7_000, 100));
+        assert_eq!(apng_delay_rational(700_000_000), (7000, 10));
+        assert_eq!(jxl_duration_ticks(0), 1);
+        assert_eq!(jxl_duration_ticks(250_000), 250);
+        assert_eq!(jxl_duration_ticks(u64::MAX), u32::MAX);
     }
 }

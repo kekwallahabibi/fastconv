@@ -390,6 +390,13 @@ fn decode_png_slice_into(
             reason: err.to_string(),
         })?;
 
+    if reader.info().animation_control().is_some() {
+        return Err(PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: "animated APNG is not supported by the still-image pipeline".to_owned(),
+        });
+    }
+
     let required_len = reader
         .output_buffer_size()
         .ok_or_else(|| PipelineError::DecodeFailed {
@@ -1185,6 +1192,67 @@ mod tests {
             );
         }
 
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn still_conversion_rejects_animated_apng_and_jxl() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::video_anim::{AnimFrameInfo, encode_animation_stream};
+        use fastconv_domain::{AnimationLoop, VideoContainerFormat, VideoQuality};
+        use std::fs::OpenOptions;
+
+        let root = create_temp_dir("anim-still-reject")?;
+        for format in [VideoContainerFormat::Apng, VideoContainerFormat::Jxl] {
+            let src = root.join(format!("anim.{}", format.extension()));
+            let file = {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(true);
+                options.open(&src)?
+            };
+            encode_animation_stream(
+                format,
+                VideoQuality::DEFAULT,
+                1,
+                AnimationLoop::Infinite,
+                &file,
+                |sink| {
+                    let pixels = vec![32_u8; 8 * 8 * 3];
+                    sink(
+                        AnimFrameInfo {
+                            width: 8,
+                            height: 8,
+                            pts_us: 0,
+                            duration_us: 100_000,
+                            channels: 3,
+                        },
+                        &pixels,
+                    )
+                },
+            )
+            .map_err(|err| format!("encode {format}: {err}"))?;
+            drop(file);
+
+            let input = if format == VideoContainerFormat::Apng {
+                ImageInputFormat::Png
+            } else {
+                ImageInputFormat::Jxl
+            };
+            let dst = root.join(format!("out-{format}.png"));
+            let item = ImageBatchItem::new(src, dst, input, ImageDimensions::new(8, 8)?)?;
+            let mut file_bytes = Vec::new();
+            let mut pixel_buf = Vec::new();
+            let result = decode_image_into(
+                &item,
+                DecodeTargetHint::Native,
+                &mut file_bytes,
+                &mut pixel_buf,
+            );
+            assert!(
+                matches!(result, Err(PipelineError::DecodeFailed { .. })),
+                "{format}: animated source must be rejected by the still pipeline"
+            );
+        }
         fs::remove_dir_all(&root)?;
         Ok(())
     }

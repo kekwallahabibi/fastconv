@@ -27,12 +27,12 @@ const GLOBAL_HELP: &str = r"Usage:
            (also accepts opus/flac), m4a defaults to aac (also accepts alac).
   audio sources: wav/flac/mp3/ogg/opus/aac/m4a/alac/aiff, or an audio track
            from mp4/mov/mkv/webm/avi/ts (--track <N>, zero-based, default 0).
-  fastconv frames <source> <output-dir> [--to <png|jpeg|webp|qoi|bmp|tiff|jxl|avif|gif|ico|pnm|heic>]
+  fastconv frames <source> <output-dir> [--to <png|jpeg|webp|qoi|bmp|tiff|jxl|avif|gif|ico|pnm|heic|heif>]
                   [--quality <0..=100> | --lossless] [--fps <N> | --every <N>]
                   [--start <N>] [--end <N>] [--threads <N>] [--backend <auto|cpu>]
   fastconv stack <image-dir | img1 img2 ...> <target>
-                 [--fps <N>] [--to <gif|webp|mp4|mkv|webm|mov|avi|ts>]
-                 [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp>]
+                 [--fps <N>] [--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>]
+                 [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]
                  [--quality <0..=100> | --vbitrate <rate>]
                  [--loop <infinite|N>] [--threads <N>]
                  [--backend <auto|cpu|nvenc>]
@@ -48,8 +48,8 @@ const GLOBAL_HELP: &str = r"Usage:
 Commands:
   probe    Inspect CPU, GPU adapters, and GPU media backends
   convert  Convert still images (lossy/lossless; CPU or NVENC HEIC)
-  frames   Extract still image frames from video or animated GIF/WebP
-  stack    Encode a stack of still images into GIF/WebP or a video container
+  frames   Extract still image frames from video or animated GIF/WebP/APNG/JXL/AVIF/HEIC
+  stack    Encode a stack of still images into GIF/WebP/APNG/JXL/AVIF/HEIC or a video container
   audio    Convert audio files or extract audio tracks from video containers
   remux    Losslessly remux video containers (no re-encoding)
   video    Transcode audio/video tracks between containers
@@ -91,7 +91,7 @@ Arguments:
 
 Options:
   --to <format>         Output format; directory batches default to webp, single
-                        files infer it from the target extension: webp, heic,
+                        files infer it from the target extension: webp, heic/heif,
                         jpeg, png, bmp, qoi, tiff, jxl, avif, gif, ico, pnm
   --quality <0..=100>   Lossy encoding quality (default 80); mutually exclusive
                         with --lossless. Supported: webp, jpeg, jxl, avif, heic.
@@ -227,7 +227,7 @@ pub(crate) fn parse_backend(value: &str) -> Result<HardwareBackend, String> {
 pub(crate) fn parse_target_format(value: &str) -> Result<ImageOutputFormat, String> {
     match value {
         "webp" => Ok(ImageOutputFormat::Webp),
-        "heic" => Ok(ImageOutputFormat::Heic),
+        "heic" | "heif" => Ok(ImageOutputFormat::Heic),
         "jpeg" | "jpg" => Ok(ImageOutputFormat::Jpeg),
         "png" => Ok(ImageOutputFormat::Png),
         "bmp" => Ok(ImageOutputFormat::Bmp),
@@ -239,7 +239,7 @@ pub(crate) fn parse_target_format(value: &str) -> Result<ImageOutputFormat, Stri
         "ico" => Ok(ImageOutputFormat::Ico),
         "pnm" | "ppm" | "pgm" | "pbm" | "pam" => Ok(ImageOutputFormat::Pnm),
         other => Err(format!(
-            "unknown format '{other}' (expected webp, heic, jpeg, png, bmp, qoi, tiff, jxl, avif, gif, ico, or pnm)"
+            "unknown format '{other}' (expected webp, heic/heif, jpeg, png, bmp, qoi, tiff, jxl, avif, gif, ico, or pnm)"
         )),
     }
 }

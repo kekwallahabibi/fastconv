@@ -2,8 +2,8 @@
 //! animation or a video container. No I/O happens here: every external fact is
 //! validated once in `fastconv-probe` before a plan is built.
 //!
-//! [`StackExecutionMode`] has exactly two legal variants: animation (GIF/WebP)
-//! and video (a validated container/encoder pair). There is no backend field
+//! [`StackExecutionMode`] has exactly two legal variants: animation (GIF, WebP,
+//! APNG, JXL, AVIF, HEIC) and video (a validated container/encoder pair). There is no backend field
 //! that could disagree with the encoder, so a GPU request can only be rejected
 //! at the boundary, never silently downgraded.
 
@@ -33,16 +33,31 @@ const MJPEG_MAX_PIXELS: u64 = 16_777_216;
 pub enum StackTargetFormat {
     Gif,
     Webp,
+    Apng,
+    Jxl,
+    Avif,
+    Heic,
 }
 
 impl StackTargetFormat {
-    pub const ALL: [Self; 2] = [Self::Gif, Self::Webp];
+    pub const ALL: [Self; 6] = [
+        Self::Gif,
+        Self::Webp,
+        Self::Apng,
+        Self::Jxl,
+        Self::Avif,
+        Self::Heic,
+    ];
 
     #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Apng => "apng",
+            Self::Jxl => "jxl",
+            Self::Avif => "avif",
+            Self::Heic => "heic",
         }
     }
 
@@ -51,6 +66,10 @@ impl StackTargetFormat {
         match self {
             Self::Gif => "GIF",
             Self::Webp => "WebP",
+            Self::Apng => "APNG",
+            Self::Jxl => "JXL",
+            Self::Avif => "AVIF",
+            Self::Heic => "HEIC",
         }
     }
 
@@ -59,6 +78,10 @@ impl StackTargetFormat {
         match ext.trim().to_ascii_lowercase().as_str() {
             "gif" => Some(Self::Gif),
             "webp" => Some(Self::Webp),
+            "apng" | "png" => Some(Self::Apng),
+            "jxl" => Some(Self::Jxl),
+            "avif" => Some(Self::Avif),
+            "heic" | "heif" | "heics" | "heifs" => Some(Self::Heic),
             _ => None,
         }
     }
@@ -70,6 +93,10 @@ impl StackTargetFormat {
         match self {
             Self::Gif => VideoContainerFormat::Gif,
             Self::Webp => VideoContainerFormat::Webp,
+            Self::Apng => VideoContainerFormat::Apng,
+            Self::Jxl => VideoContainerFormat::Jxl,
+            Self::Avif => VideoContainerFormat::Avif,
+            Self::Heic => VideoContainerFormat::Heic,
         }
     }
 
@@ -77,8 +104,11 @@ impl StackTargetFormat {
     #[must_use]
     pub const fn max_dimensions(self) -> (u32, u32) {
         match self {
-            // GIF's logical screen descriptor stores each axis as a u16.
-            Self::Gif => (65_535, 65_535),
+            // GIF's logical screen descriptor stores each axis as a u16. APNG
+            // uses u32 IHDR axes, but the animation frame encoder and the
+            // ISOBMFF sample entries backing the other formats store each axis
+            // as a u16, so all five share that representable maximum.
+            Self::Gif | Self::Apng | Self::Jxl | Self::Avif | Self::Heic => (65_535, 65_535),
             // WebP's VP8X canvas stores each axis minus one in 14 bits.
             Self::Webp => (16_383, 16_383),
         }
@@ -398,11 +428,7 @@ impl StackExecutionMode {
         encode_mode: VideoEncodeMode,
     ) -> Result<Self, DomainError> {
         let codec = encode_mode.codec();
-        if matches!(
-            container,
-            VideoContainerFormat::Gif | VideoContainerFormat::Webp
-        ) || !codec.supported_in(container)
-        {
+        if container.is_animation() || !codec.supported_in(container) {
             return Err(DomainError::UnsupportedVideoCodec {
                 codec: codec.as_video_codec(),
                 container,
@@ -452,10 +478,7 @@ impl StackExecutionMode {
             }
         };
 
-        if matches!(
-            container,
-            VideoContainerFormat::Gif | VideoContainerFormat::Webp
-        ) {
+        if container.is_animation() {
             let resolved = match backend {
                 StackBackendRequest::Auto => HardwareBackend::Cpu,
                 StackBackendRequest::Explicit(backend) => backend,
@@ -1022,6 +1045,53 @@ mod tests {
             "webp"
         );
         assert_eq!(StackTargetFormat::Gif.to_string(), ".gif");
+    }
+
+    #[test]
+    fn new_animation_stack_targets_map_to_their_containers() -> Result<(), DomainError> {
+        assert_eq!(StackTargetFormat::ALL.len(), 6);
+        for (format, extension, label) in [
+            (StackTargetFormat::Apng, "apng", "APNG"),
+            (StackTargetFormat::Jxl, "jxl", "JXL"),
+            (StackTargetFormat::Avif, "avif", "AVIF"),
+            (StackTargetFormat::Heic, "heic", "HEIC"),
+        ] {
+            assert_eq!(format.extension(), extension);
+            assert_eq!(format.label(), label);
+            assert_eq!(format.to_string(), format!(".{extension}"));
+            assert_eq!(StackTargetFormat::from_extension(extension), Some(format));
+            assert_eq!(format.max_dimensions(), (65_535, 65_535));
+            let container = format.as_video_container();
+            assert!(container.is_animation());
+            assert_eq!(container.extension(), extension);
+            assert_eq!(
+                StackExecutionMode::resolve_with_hardware(
+                    container,
+                    None,
+                    VideoRateControl::DEFAULT,
+                    Some(AnimationLoop::Infinite),
+                    StackBackendRequest::Auto,
+                    false,
+                    None,
+                )?,
+                StackExecutionMode::animation(
+                    format,
+                    VideoQuality::DEFAULT,
+                    AnimationLoop::Infinite
+                )
+            );
+        }
+        assert_eq!(
+            StackTargetFormat::from_extension("png"),
+            Some(StackTargetFormat::Apng)
+        );
+        for alias in ["heif", "heics", "heifs"] {
+            assert_eq!(
+                StackTargetFormat::from_extension(alias),
+                Some(StackTargetFormat::Heic)
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -536,6 +536,7 @@ dependencies = [
  "jixel",
  "jpeg-encoder",
  "jxl",
+ "jxl-encoder",
  "libloading",
  "nvidia-video-codec-sdk",
  "ogg",
@@ -870,6 +871,34 @@ dependencies = [
  "num-derive",
  "num-traits",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "jxl-encoder"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "630118972a621da35a54494c7b0a1efb5d672cdc42f0b531cdff2ae9e20f4328"
+dependencies = [
+ "archmage",
+ "bytemuck",
+ "enough",
+ "hashbrown",
+ "jxl-encoder-simd",
+ "once_cell",
+ "rayon",
+ "thiserror 2.0.21",
+ "whereat",
+]
+
+[[package]]
+name = "jxl-encoder-simd"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99ef8d24e3c244a039668df09ee80af9bf833024eff1e8ba8e9eff1b1f260989"
+dependencies = [
+ "archmage",
+ "libm",
+ "magetypes",
 ]
 
 [[package]]

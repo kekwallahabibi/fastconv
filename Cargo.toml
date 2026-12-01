@@ -32,6 +32,10 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 # JPEG XL decode is the pure-Rust `jxl` (jxl-rs) port; encode is the pure-Rust
 # Decode keeps AVX2/SSE4.2/NEON at full speed; drop unused AVX-512/WASM SIMD.
 jxl = { version = "0.8.0", default-features = false, features = ["avx", "sse42", "neon"] }
+# `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
+# LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
+# `std` + `parallel` are all the animation path needs.
+jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", "parallel"] }
 # `jixel` is the pure-Rust JPEG XL encoder used for JXL output.
 # It is dual-licensed BSD-3-Clause OR Apache-2.0.
 jixel = { version = "0.5.13", default-features = false, features = ["avx", "sse"] }
@@ -123,6 +127,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.jxl]
+opt-level = 3
+
+[profile.dev.package.jxl-encoder]
 opt-level = 3
 
 

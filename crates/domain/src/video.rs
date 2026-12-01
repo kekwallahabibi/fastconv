@@ -23,12 +23,16 @@ pub enum VideoContainerFormat {
     Ts,
     Gif,
     Webp,
+    Apng,
+    Jxl,
+    Avif,
+    Heic,
 }
 
 impl VideoContainerFormat {
     /// Every video container, in canonical order. Reverse codec lookups use
     /// this order so diagnostics list containers consistently.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Mp4,
         Self::Mov,
         Self::Mkv,
@@ -37,6 +41,10 @@ impl VideoContainerFormat {
         Self::Ts,
         Self::Gif,
         Self::Webp,
+        Self::Apng,
+        Self::Jxl,
+        Self::Avif,
+        Self::Heic,
     ];
 
     #[must_use]
@@ -50,6 +58,10 @@ impl VideoContainerFormat {
             Self::Ts => "ts",
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Apng => "apng",
+            Self::Jxl => "jxl",
+            Self::Avif => "avif",
+            Self::Heic => "heic",
         }
     }
 
@@ -64,6 +76,10 @@ impl VideoContainerFormat {
             Self::Ts => "TS",
             Self::Gif => "GIF",
             Self::Webp => "WebP",
+            Self::Apng => "APNG",
+            Self::Jxl => "JXL",
+            Self::Avif => "AVIF",
+            Self::Heic => "HEIC",
         }
     }
 
@@ -78,20 +94,34 @@ impl VideoContainerFormat {
             "ts" | "m2ts" | "mts" => Some(Self::Ts),
             "gif" => Some(Self::Gif),
             "webp" => Some(Self::Webp),
+            "apng" | "png" => Some(Self::Apng),
+            "jxl" => Some(Self::Jxl),
+            "avif" => Some(Self::Avif),
+            "heic" | "heif" | "heics" | "heifs" => Some(Self::Heic),
             _ => None,
         }
+    }
+
+    /// Whether this container is a frame-sequence animation format. Such
+    /// containers carry no audio, cannot be stream-copied and are CPU-only.
+    #[must_use]
+    pub const fn is_animation(self) -> bool {
+        matches!(
+            self,
+            Self::Gif | Self::Webp | Self::Apng | Self::Jxl | Self::Avif | Self::Heic
+        )
     }
 
     /// Whether this container can carry a stream copy (no re-encoding).
     #[must_use]
     pub const fn supports_remux(self) -> bool {
-        !matches!(self, Self::Gif | Self::Webp)
+        !self.is_animation()
     }
 
     /// Whether this container can carry an audio track.
     #[must_use]
     pub const fn supports_audio(self) -> bool {
-        !matches!(self, Self::Gif | Self::Webp)
+        !self.is_animation()
     }
 
     #[must_use]
@@ -100,6 +130,10 @@ impl VideoContainerFormat {
             Self::Webm => TargetVideoCodec::Vp9,
             Self::Gif => TargetVideoCodec::Gif,
             Self::Webp => TargetVideoCodec::Webp,
+            Self::Apng => TargetVideoCodec::Apng,
+            Self::Jxl => TargetVideoCodec::Jxl,
+            Self::Avif => TargetVideoCodec::Avif,
+            Self::Heic => TargetVideoCodec::Heic,
             Self::Mp4 | Self::Mkv | Self::Mov | Self::Avi | Self::Ts => TargetVideoCodec::H264,
         }
     }
@@ -108,7 +142,7 @@ impl VideoContainerFormat {
     #[must_use]
     pub const fn default_audio_codec(self) -> Option<TargetAudioCodec> {
         match self {
-            Self::Gif | Self::Webp => None,
+            Self::Gif | Self::Webp | Self::Apng | Self::Jxl | Self::Avif | Self::Heic => None,
             Self::Webm => Some(TargetAudioCodec::Opus),
             Self::Mp4 | Self::Mkv | Self::Mov | Self::Avi | Self::Ts => Some(TargetAudioCodec::Aac),
         }
@@ -125,7 +159,7 @@ impl VideoContainerFormat {
         match self {
             Self::Mp4 | Self::Mov | Self::Avi | Self::Ts => Some(TargetAudioCodec::Aac),
             Self::Mkv | Self::Webm => Some(TargetAudioCodec::Opus),
-            Self::Gif | Self::Webp => None,
+            Self::Gif | Self::Webp | Self::Apng | Self::Jxl | Self::Avif | Self::Heic => None,
         }
     }
 
@@ -155,6 +189,10 @@ impl VideoContainerFormat {
             ],
             Self::Gif => &[TargetVideoCodec::Gif],
             Self::Webp => &[TargetVideoCodec::Webp],
+            Self::Apng => &[TargetVideoCodec::Apng],
+            Self::Jxl => &[TargetVideoCodec::Jxl],
+            Self::Avif => &[TargetVideoCodec::Avif],
+            Self::Heic => &[TargetVideoCodec::Heic],
         }
     }
 
@@ -196,7 +234,7 @@ impl VideoContainerFormat {
                 TargetAudioCodec::Opus,
                 TargetAudioCodec::Mp3,
             ],
-            Self::Gif | Self::Webp => &[],
+            Self::Gif | Self::Webp | Self::Apng | Self::Jxl | Self::Avif | Self::Heic => &[],
         }
     }
 }
@@ -225,12 +263,16 @@ pub enum VideoCodec {
     TimedText,
     Gif,
     Webp,
+    Apng,
+    Jxl,
+    Avif,
+    Heic,
     Unknown,
 }
 
 impl VideoCodec {
     /// Every recognised video/audio/subtitle codec, in canonical order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::H264,
         Self::Hevc,
         Self::Av1,
@@ -245,6 +287,10 @@ impl VideoCodec {
         Self::TimedText,
         Self::Gif,
         Self::Webp,
+        Self::Apng,
+        Self::Jxl,
+        Self::Avif,
+        Self::Heic,
         Self::Unknown,
     ];
 
@@ -265,6 +311,10 @@ impl VideoCodec {
             Self::TimedText => "Timed text",
             Self::Gif => "GIF",
             Self::Webp => "WebP",
+            Self::Apng => "APNG",
+            Self::Jxl => "JXL",
+            Self::Avif => "AVIF",
+            Self::Heic => "HEIC",
             Self::Unknown => "unknown",
         }
     }
@@ -287,6 +337,10 @@ impl VideoCodec {
             Self::TimedText => "timed-text",
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Apng => "apng",
+            Self::Jxl => "jxl",
+            Self::Avif => "avif",
+            Self::Heic => "heic",
             Self::Unknown => "unknown",
         }
     }
@@ -307,6 +361,10 @@ impl VideoCodec {
             Self::Flac | Self::TimedText => &[C::Mp4, C::Mov, C::Mkv],
             Self::Gif => &[C::Gif],
             Self::Webp => &[C::Webp],
+            Self::Apng => &[C::Apng],
+            Self::Jxl => &[C::Jxl],
+            Self::Avif => &[C::Avif],
+            Self::Heic => &[C::Heic],
             Self::Unknown => &[],
         }
     }
@@ -379,6 +437,10 @@ impl VideoCodec {
             ),
             VideoContainerFormat::Gif => matches!(self, Self::Gif),
             VideoContainerFormat::Webp => matches!(self, Self::Webp),
+            VideoContainerFormat::Apng => matches!(self, Self::Apng),
+            VideoContainerFormat::Jxl => matches!(self, Self::Jxl),
+            VideoContainerFormat::Avif => matches!(self, Self::Avif),
+            VideoContainerFormat::Heic => matches!(self, Self::Heic),
         }
     }
 
@@ -386,7 +448,17 @@ impl VideoCodec {
     pub const fn is_video(self) -> bool {
         matches!(
             self,
-            Self::H264 | Self::Hevc | Self::Av1 | Self::Vp9 | Self::Mjpeg | Self::Gif | Self::Webp
+            Self::H264
+                | Self::Hevc
+                | Self::Av1
+                | Self::Vp9
+                | Self::Mjpeg
+                | Self::Gif
+                | Self::Webp
+                | Self::Apng
+                | Self::Jxl
+                | Self::Avif
+                | Self::Heic
         )
     }
 
@@ -401,7 +473,7 @@ impl VideoCodec {
     /// Whether NVDEC can decode this bitstream on a Turing-or-newer GPU.
     ///
     /// AV1 is deliberately excluded: this host's RTX 2060 (Turing) has no
-    /// AV1 decode block, and GIF/WebP are image sequences, not NVDEC inputs.
+    /// AV1 decode block, and animation formats are image sequences, not NVDEC inputs.
     #[must_use]
     pub const fn nvdec_decodable(self) -> bool {
         matches!(self, Self::H264 | Self::Hevc | Self::Vp9)
@@ -425,11 +497,15 @@ pub enum TargetVideoCodec {
     Mjpeg,
     Gif,
     Webp,
+    Apng,
+    Jxl,
+    Avif,
+    Heic,
 }
 
 impl TargetVideoCodec {
     /// Every selectable video codec, in CLI help order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::H264,
         Self::Hevc,
         Self::Av1,
@@ -437,6 +513,10 @@ impl TargetVideoCodec {
         Self::Mjpeg,
         Self::Gif,
         Self::Webp,
+        Self::Apng,
+        Self::Jxl,
+        Self::Avif,
+        Self::Heic,
     ];
 
     #[must_use]
@@ -449,6 +529,10 @@ impl TargetVideoCodec {
             Self::Mjpeg => "MJPEG",
             Self::Gif => "GIF",
             Self::Webp => "WebP",
+            Self::Apng => "APNG",
+            Self::Jxl => "JXL",
+            Self::Avif => "AVIF",
+            Self::Heic => "HEIC",
         }
     }
 
@@ -463,6 +547,10 @@ impl TargetVideoCodec {
             Self::Mjpeg => "mjpeg",
             Self::Gif => "gif",
             Self::Webp => "webp",
+            Self::Apng => "apng",
+            Self::Jxl => "jxl",
+            Self::Avif => "avif",
+            Self::Heic => "heic",
         }
     }
 
@@ -477,6 +565,10 @@ impl TargetVideoCodec {
             Self::Mjpeg => &[C::Mov, C::Mkv, C::Avi],
             Self::Gif => &[C::Gif],
             Self::Webp => &[C::Webp],
+            Self::Apng => &[C::Apng],
+            Self::Jxl => &[C::Jxl],
+            Self::Avif => &[C::Avif],
+            Self::Heic => &[C::Heic],
         }
     }
 
@@ -490,6 +582,10 @@ impl TargetVideoCodec {
             Self::Mjpeg => VideoCodec::Mjpeg,
             Self::Gif => VideoCodec::Gif,
             Self::Webp => VideoCodec::Webp,
+            Self::Apng => VideoCodec::Apng,
+            Self::Jxl => VideoCodec::Jxl,
+            Self::Avif => VideoCodec::Avif,
+            Self::Heic => VideoCodec::Heic,
         }
     }
 
@@ -508,8 +604,22 @@ impl TargetVideoCodec {
             "mjpeg" | "mjpg" => Some(Self::Mjpeg),
             "gif" => Some(Self::Gif),
             "webp" => Some(Self::Webp),
+            "apng" | "png" => Some(Self::Apng),
+            "jxl" => Some(Self::Jxl),
+            "avif" => Some(Self::Avif),
+            "heic" | "heif" | "heics" | "heifs" => Some(Self::Heic),
             _ => None,
         }
+    }
+
+    /// Whether this codec encodes a frame-sequence animation. All animation
+    /// codecs are quality-driven and CPU-only.
+    #[must_use]
+    pub const fn is_animation(self) -> bool {
+        matches!(
+            self,
+            Self::Gif | Self::Webp | Self::Apng | Self::Jxl | Self::Avif | Self::Heic
+        )
     }
 }
 
@@ -1424,6 +1534,10 @@ pub enum VideoEncodeMode {
     CpuMjpeg { quality: VideoQuality },
     CpuGif { quality: VideoQuality },
     CpuWebp { quality: VideoQuality },
+    CpuApng { quality: VideoQuality },
+    CpuJxl { quality: VideoQuality },
+    CpuAvif { quality: VideoQuality },
+    CpuHeic { quality: VideoQuality },
     NvencH264 { rate_control: VideoRateControl },
     NvencHevc { rate_control: VideoRateControl },
 }
@@ -1435,16 +1549,14 @@ impl VideoEncodeMode {
     ///
     /// Returns [`DomainError::UnsupportedVideoPipeline`] when the requested codec
     /// has no encoder on the selected backend, when bitrate targeting is
-    /// requested for GIF/WebP/MJPEG (which have no bitrate-aware encoder), or
+    /// requested for animation codecs/MJPEG (no bitrate-aware encoder), or
     /// when a CPU-only codec is paired with a GPU backend.
     pub fn resolve(
         codec: TargetVideoCodec,
         rate_control: VideoRateControl,
         backend: HardwareBackend,
     ) -> Result<Self, DomainError> {
-        if matches!(codec, TargetVideoCodec::Gif | TargetVideoCodec::Webp)
-            && matches!(rate_control, VideoRateControl::Bitrate(_))
-        {
+        if codec.is_animation() && matches!(rate_control, VideoRateControl::Bitrate(_)) {
             return Err(DomainError::UnsupportedVideoPipeline {
                 codec: codec.as_video_codec(),
                 backend,
@@ -1475,13 +1587,25 @@ impl VideoEncodeMode {
             (TargetVideoCodec::Webp, HardwareBackend::Cpu) => Ok(Self::CpuWebp {
                 quality: rate_control.quality().unwrap_or(VideoQuality::DEFAULT),
             }),
-            (TargetVideoCodec::Gif | TargetVideoCodec::Webp, HardwareBackend::Gpu(_)) => {
+            (TargetVideoCodec::Apng, HardwareBackend::Cpu) => Ok(Self::CpuApng {
+                quality: rate_control.quality().unwrap_or(VideoQuality::DEFAULT),
+            }),
+            (TargetVideoCodec::Jxl, HardwareBackend::Cpu) => Ok(Self::CpuJxl {
+                quality: rate_control.quality().unwrap_or(VideoQuality::DEFAULT),
+            }),
+            (TargetVideoCodec::Avif, HardwareBackend::Cpu) => Ok(Self::CpuAvif {
+                quality: rate_control.quality().unwrap_or(VideoQuality::DEFAULT),
+            }),
+            (TargetVideoCodec::Heic, HardwareBackend::Cpu) => Ok(Self::CpuHeic {
+                quality: rate_control.quality().unwrap_or(VideoQuality::DEFAULT),
+            }),
+            (codec, HardwareBackend::Gpu(_)) if codec.is_animation() => {
                 Err(DomainError::UnsupportedVideoPipeline {
                     codec: codec.as_video_codec(),
                     backend,
-                    reason:
-                        "animation encoding (GIF/WebP) runs on CPU only; no silent CPU fallback"
-                            .to_owned(),
+                    reason: format!(
+                        "{codec} animation encoding runs on CPU only; no silent CPU fallback"
+                    ),
                 })
             }
             (TargetVideoCodec::Mjpeg, HardwareBackend::Gpu(_)) => {
@@ -1534,12 +1658,16 @@ impl VideoEncodeMode {
             Self::CpuMjpeg { .. } => TargetVideoCodec::Mjpeg,
             Self::CpuGif { .. } => TargetVideoCodec::Gif,
             Self::CpuWebp { .. } => TargetVideoCodec::Webp,
+            Self::CpuApng { .. } => TargetVideoCodec::Apng,
+            Self::CpuJxl { .. } => TargetVideoCodec::Jxl,
+            Self::CpuAvif { .. } => TargetVideoCodec::Avif,
+            Self::CpuHeic { .. } => TargetVideoCodec::Heic,
             Self::NvencHevc { .. } => TargetVideoCodec::Hevc,
         }
     }
 
-    /// Rate control of a bitrate-aware encoder. GIF/WebP have no bitrate
-    /// control, so they expose only [`Self::quality`].
+    /// Rate control of a bitrate-aware encoder. Animation codecs have no
+    /// bitrate control, so they expose only [`Self::quality`].
     #[must_use]
     pub const fn rate_control(self) -> Option<VideoRateControl> {
         match self {
@@ -1548,7 +1676,13 @@ impl VideoEncodeMode {
             | Self::CpuVp9 { rate_control }
             | Self::NvencH264 { rate_control }
             | Self::NvencHevc { rate_control } => Some(rate_control),
-            Self::CpuMjpeg { .. } | Self::CpuGif { .. } | Self::CpuWebp { .. } => None,
+            Self::CpuMjpeg { .. }
+            | Self::CpuGif { .. }
+            | Self::CpuWebp { .. }
+            | Self::CpuApng { .. }
+            | Self::CpuJxl { .. }
+            | Self::CpuAvif { .. }
+            | Self::CpuHeic { .. } => None,
         }
     }
 
@@ -1558,9 +1692,13 @@ impl VideoEncodeMode {
     #[must_use]
     pub const fn quality(self) -> VideoQuality {
         match self {
-            Self::CpuMjpeg { quality } | Self::CpuGif { quality } | Self::CpuWebp { quality } => {
-                quality
-            }
+            Self::CpuMjpeg { quality }
+            | Self::CpuGif { quality }
+            | Self::CpuWebp { quality }
+            | Self::CpuApng { quality }
+            | Self::CpuJxl { quality }
+            | Self::CpuAvif { quality }
+            | Self::CpuHeic { quality } => quality,
             Self::CpuH264 { rate_control }
             | Self::CpuAv1 { rate_control }
             | Self::CpuVp9 { rate_control }
@@ -1580,7 +1718,11 @@ impl VideoEncodeMode {
             | Self::CpuVp9 { .. }
             | Self::CpuMjpeg { .. }
             | Self::CpuGif { .. }
-            | Self::CpuWebp { .. } => HardwareBackend::Cpu,
+            | Self::CpuWebp { .. }
+            | Self::CpuApng { .. }
+            | Self::CpuJxl { .. }
+            | Self::CpuAvif { .. }
+            | Self::CpuHeic { .. } => HardwareBackend::Cpu,
             Self::NvencH264 { .. } | Self::NvencHevc { .. } => {
                 HardwareBackend::Gpu(GpuBackend::Nvenc)
             }
@@ -2051,7 +2193,7 @@ impl VideoRemuxPlan {
                 return Err(DomainError::UnsupportedVideoPipeline {
                     codec: VideoCodec::Unknown,
                     backend: HardwareBackend::Cpu,
-                    reason: "GIF and WebP are animation containers and cannot be stream-copied; use `fastconv video`"
+                    reason: "animation containers cannot be stream-copied; use `fastconv video`"
                         .to_owned(),
                 });
             }
@@ -2343,7 +2485,7 @@ impl VideoTranscodeItem {
                     return Err(DomainError::UnsupportedVideoPipeline {
                         codec: VideoCodec::Unknown,
                         backend: HardwareBackend::Cpu,
-                        reason: "GIF and WebP containers have no audio track; drop audio streams for animation output"
+                        reason: "animation containers have no audio track; drop audio streams for animation output"
                             .to_owned(),
                     });
                 }
@@ -2377,7 +2519,7 @@ impl VideoTranscodeItem {
             return Err(DomainError::UnsupportedVideoPipeline {
                 codec: VideoCodec::Unknown,
                 backend: HardwareBackend::Cpu,
-                reason: "GIF and WebP containers require at least one video stream".to_owned(),
+                reason: "animation containers require at least one video stream".to_owned(),
             });
         }
 
@@ -2733,6 +2875,18 @@ mod tests {
                 quality: VideoQuality::DEFAULT,
             },
             TargetVideoCodec::Webp => VideoEncodeMode::CpuWebp {
+                quality: VideoQuality::DEFAULT,
+            },
+            TargetVideoCodec::Apng => VideoEncodeMode::CpuApng {
+                quality: VideoQuality::DEFAULT,
+            },
+            TargetVideoCodec::Jxl => VideoEncodeMode::CpuJxl {
+                quality: VideoQuality::DEFAULT,
+            },
+            TargetVideoCodec::Avif => VideoEncodeMode::CpuAvif {
+                quality: VideoQuality::DEFAULT,
+            },
+            TargetVideoCodec::Heic => VideoEncodeMode::CpuHeic {
                 quality: VideoQuality::DEFAULT,
             },
         })
@@ -3299,20 +3453,24 @@ mod tests {
                 })
             );
         }
-        for codec in [TargetVideoCodec::Gif, TargetVideoCodec::Webp] {
+        for codec in [
+            TargetVideoCodec::Gif,
+            TargetVideoCodec::Webp,
+            TargetVideoCodec::Apng,
+            TargetVideoCodec::Jxl,
+            TargetVideoCodec::Avif,
+            TargetVideoCodec::Heic,
+        ] {
             for backend in [
                 HardwareBackend::Gpu(GpuBackend::Nvenc),
                 HardwareBackend::Gpu(GpuBackend::Vaapi),
             ] {
-                assert_eq!(
-                    VideoEncodeMode::resolve(codec, rc, backend),
-                    Err(DomainError::UnsupportedVideoPipeline {
-                        codec: codec.as_video_codec(),
-                        backend,
-                        reason:
-                            "animation encoding (GIF/WebP) runs on CPU only; no silent CPU fallback"
-                                .to_owned(),
-                    })
+                assert!(
+                    matches!(
+                        VideoEncodeMode::resolve(codec, rc, backend),
+                        Err(DomainError::UnsupportedVideoPipeline { .. })
+                    ),
+                    "GPU backend {backend} must reject {codec} without CPU fallback"
                 );
             }
         }
@@ -4486,10 +4644,140 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one test asserts the full 12-container animation contract side by side"
+    )]
+    fn new_animation_formats_complete_the_domain_contract() -> Result<(), DomainError> {
+        let cases = [
+            (
+                VideoContainerFormat::Apng,
+                "apng",
+                "APNG",
+                TargetVideoCodec::Apng,
+                VideoCodec::Apng,
+                VideoEncodeMode::CpuApng {
+                    quality: VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Jxl,
+                "jxl",
+                "JXL",
+                TargetVideoCodec::Jxl,
+                VideoCodec::Jxl,
+                VideoEncodeMode::CpuJxl {
+                    quality: VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Avif,
+                "avif",
+                "AVIF",
+                TargetVideoCodec::Avif,
+                VideoCodec::Avif,
+                VideoEncodeMode::CpuAvif {
+                    quality: VideoQuality::DEFAULT,
+                },
+            ),
+            (
+                VideoContainerFormat::Heic,
+                "heic",
+                "HEIC",
+                TargetVideoCodec::Heic,
+                VideoCodec::Heic,
+                VideoEncodeMode::CpuHeic {
+                    quality: VideoQuality::DEFAULT,
+                },
+            ),
+        ];
+        for (container, extension, label, target, codec, expected_mode) in cases {
+            assert!(container.is_animation());
+            assert_eq!(container.extension(), extension);
+            assert_eq!(container.label(), label);
+            assert!(!container.supports_remux());
+            assert!(!container.supports_audio());
+            assert_eq!(container.default_video_codec(), target);
+            assert_eq!(container.default_audio_codec(), None);
+            assert_eq!(container.default_added_audio_codec(), None);
+            assert_eq!(container.supported_video_codecs(), &[target]);
+            assert_eq!(container.supported_audio_codecs(), &[]);
+            assert_eq!(target.as_video_codec(), codec);
+            assert_eq!(target.supported_containers(), &[container]);
+            assert!(target.supported_in(container));
+            assert!(codec.supported_in(container));
+            assert!(codec.is_video());
+            assert_eq!(
+                VideoEncodeMode::resolve(target, VideoRateControl::DEFAULT, HardwareBackend::Cpu)?,
+                expected_mode
+            );
+            let mode = expected_mode;
+            assert_eq!(mode.codec(), target);
+            assert_eq!(mode.backend(), HardwareBackend::Cpu);
+            assert_eq!(mode.quality(), VideoQuality::DEFAULT);
+            assert_eq!(mode.rate_control(), None);
+            assert!(matches!(
+                VideoEncodeMode::resolve(
+                    target,
+                    VideoRateControl::Bitrate(vb(2_000_000)),
+                    HardwareBackend::Cpu
+                ),
+                Err(DomainError::UnsupportedVideoPipeline { .. })
+            ));
+            for backend in [
+                HardwareBackend::Gpu(GpuBackend::Nvenc),
+                HardwareBackend::Gpu(GpuBackend::Vulkan),
+            ] {
+                assert!(matches!(
+                    VideoEncodeMode::resolve(target, VideoRateControl::DEFAULT, backend),
+                    Err(DomainError::UnsupportedVideoPipeline { .. })
+                ));
+            }
+        }
+
+        assert_eq!(VideoContainerFormat::ALL.len(), 12);
+        assert_eq!(VideoCodec::ALL.len(), 19);
+        assert_eq!(TargetVideoCodec::ALL.len(), 11);
+        for (ext, expected) in [
+            ("apng", VideoContainerFormat::Apng),
+            ("png", VideoContainerFormat::Apng),
+            ("jxl", VideoContainerFormat::Jxl),
+            ("avif", VideoContainerFormat::Avif),
+            ("heic", VideoContainerFormat::Heic),
+            ("heif", VideoContainerFormat::Heic),
+            ("heics", VideoContainerFormat::Heic),
+            ("heifs", VideoContainerFormat::Heic),
+            ("HEIF", VideoContainerFormat::Heic),
+        ] {
+            assert_eq!(VideoContainerFormat::from_extension(ext), Some(expected));
+        }
+        for (name, expected) in [
+            ("apng", TargetVideoCodec::Apng),
+            ("png", TargetVideoCodec::Apng),
+            ("jxl", TargetVideoCodec::Jxl),
+            ("avif", TargetVideoCodec::Avif),
+            ("heic", TargetVideoCodec::Heic),
+            ("heif", TargetVideoCodec::Heic),
+            ("heics", TargetVideoCodec::Heic),
+            ("heifs", TargetVideoCodec::Heic),
+        ] {
+            assert_eq!(TargetVideoCodec::from_name(name), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn animation_modes_cannot_hold_bitrate_and_display_is_stable() {
         let bitrate = vb(2_000_000);
         let rate_control = VideoRateControl::Bitrate(bitrate);
-        for codec in [TargetVideoCodec::Gif, TargetVideoCodec::Webp] {
+        for codec in [
+            TargetVideoCodec::Gif,
+            TargetVideoCodec::Webp,
+            TargetVideoCodec::Apng,
+            TargetVideoCodec::Jxl,
+            TargetVideoCodec::Avif,
+            TargetVideoCodec::Heic,
+        ] {
             assert_eq!(
                 VideoEncodeMode::resolve(codec, rate_control, HardwareBackend::Cpu)
                     .err()

@@ -521,18 +521,21 @@ pub fn execute_frame_sequence(
                 VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
                     execute_nvenc_video_sequence(plan, encode_mode)
                 }
-                VideoEncodeMode::CpuGif { .. } | VideoEncodeMode::CpuWebp { .. } => {
-                    Err(PipelineError::EncodeFailed {
-                        path: plan.target_path().to_path_buf(),
-                        reason: "animated GIF/WebP stacks must use the animation path".to_owned(),
-                    })
-                }
+                VideoEncodeMode::CpuGif { .. }
+                | VideoEncodeMode::CpuWebp { .. }
+                | VideoEncodeMode::CpuApng { .. }
+                | VideoEncodeMode::CpuJxl { .. }
+                | VideoEncodeMode::CpuAvif { .. }
+                | VideoEncodeMode::CpuHeic { .. } => Err(PipelineError::EncodeFailed {
+                    path: plan.target_path().to_path_buf(),
+                    reason: "animation stacks must use the animation path".to_owned(),
+                }),
             }
         }
     }
 }
 
-/// Executes a validated frame sequence into its animated GIF/WebP target.
+/// Executes a validated frame sequence into its animation target.
 ///
 /// # Errors
 ///
@@ -630,8 +633,11 @@ fn execute_animation_sequence(
 mod tests {
     use super::execute_frame_sequence;
     use crate::PipelineError;
+    use crate::avif_anim::decode_avif_frames_streaming_pixels;
+    use crate::heic_anim::decode_heic_frames_streaming_pixels;
     use crate::video_anim::{
-        decode_gif_frames_streaming_pixels, decode_webp_frames_streaming_pixels,
+        decode_apng_frames_streaming_pixels, decode_gif_frames_streaming_pixels,
+        decode_jxl_frames_streaming_pixels, decode_webp_frames_streaming_pixels,
     };
     #[cfg(feature = "nvenc")]
     use fastconv_domain::TargetVideoCodec;
@@ -838,6 +844,77 @@ mod tests {
     }
 
     #[test]
+    fn encodes_ordered_three_frame_apng_and_jxl_stacks() -> Result<(), PipelineError> {
+        let root = temp_dir("ordered-apng-jxl")?;
+        let mut frames = Vec::new();
+        for index in 0_u8..3 {
+            let path = root.join(format!("frame_{index}.png"));
+            write_png(
+                &path,
+                24,
+                16,
+                png::ColorType::Rgb,
+                &solid_rgb(24, 16, index),
+            )?;
+            frames.push(frame(path, false)?);
+        }
+        for format in [
+            StackTargetFormat::Apng,
+            StackTargetFormat::Jxl,
+            StackTargetFormat::Avif,
+            StackTargetFormat::Heic,
+        ] {
+            let target = root.join(format!("out.{}", format.extension()));
+            let plan = plan(frames.clone(), target.clone(), format)?;
+            let report = execute_frame_sequence(&plan)?;
+            assert_eq!(report.frames_encoded().get(), 3);
+            assert!(report.output_bytes().get() > 0);
+            let mut seen = Vec::new();
+            let inspect = |info: crate::video_anim::AnimFrameInfo, pixels: &[u8]| {
+                assert_eq!((info.width, info.height, info.channels), (24, 16, 4));
+                assert_eq!(info.duration_us, 100_000);
+                seen.push(pixels.to_vec());
+                Ok(())
+            };
+            match format {
+                StackTargetFormat::Apng => decode_apng_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Jxl => decode_jxl_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Avif => decode_avif_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Heic => decode_heic_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Gif | StackTargetFormat::Webp => {
+                    return Err(PipelineError::EncodeFailed {
+                        path: target.clone(),
+                        reason: "expected an ordered animation stack format".to_owned(),
+                    });
+                }
+            }
+            assert_eq!(seen.len(), 3);
+            for (decoded, expected) in seen.iter().zip((0_u8..3).map(|i| solid_rgb(24, 16, i))) {
+                let rgb: Vec<u8> = decoded
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                    .collect();
+                let tolerance = if matches!(
+                    format,
+                    StackTargetFormat::Jxl | StackTargetFormat::Avif | StackTargetFormat::Heic
+                ) {
+                    32
+                } else {
+                    2
+                };
+                assert_close(&rgb, &expected, tolerance);
+            }
+        }
+        fs::remove_dir_all(&root).map_err(|source| PipelineError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn mixed_rgb_and_alpha_frames_preserve_transparency() -> Result<(), PipelineError> {
         let root = temp_dir("alpha")?;
         let rgb = root.join("rgb.png");
@@ -857,7 +934,14 @@ mod tests {
         write_png(&rgba, 24, 16, png::ColorType::Rgba, &transparent_pixels)?;
         let frames = vec![frame(rgb, false)?, frame(rgba, true)?];
 
-        for format in [StackTargetFormat::Gif, StackTargetFormat::Webp] {
+        for format in [
+            StackTargetFormat::Gif,
+            StackTargetFormat::Webp,
+            StackTargetFormat::Apng,
+            StackTargetFormat::Jxl,
+            StackTargetFormat::Avif,
+            StackTargetFormat::Heic,
+        ] {
             let extension = format.extension();
             let target = root.join(format!("mixed.{extension}"));
             execute_frame_sequence(&plan(frames.clone(), target.clone(), format)?)?;
@@ -867,10 +951,13 @@ mod tests {
                 alphas.push(pixels.as_chunks::<4>().0[0][3]);
                 Ok(())
             };
-            if format == StackTargetFormat::Gif {
-                decode_gif_frames_streaming_pixels(&target, inspect)?;
-            } else {
-                decode_webp_frames_streaming_pixels(&target, inspect)?;
+            match format {
+                StackTargetFormat::Gif => decode_gif_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Webp => decode_webp_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Apng => decode_apng_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Jxl => decode_jxl_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Avif => decode_avif_frames_streaming_pixels(&target, inspect)?,
+                StackTargetFormat::Heic => decode_heic_frames_streaming_pixels(&target, inspect)?,
             }
             assert_eq!(alphas.len(), 2);
             assert_eq!(alphas[0], u8::MAX);
