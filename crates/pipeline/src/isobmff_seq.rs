@@ -219,6 +219,43 @@ fn ispe_box(width: u32, height: u32) -> Vec<u8> {
     full_box(b"ispe", 0, 0, &body)
 }
 
+/// Coded picture size stored in `ispe`. rav1e refuses pictures smaller than
+/// 16x16, so AVIF encodes even dimensions rounded up to a multiple of 16;
+/// HEVC only needs even dimensions. This mirrors the encoder padding in
+/// `avif_anim.rs`/`heic_anim.rs`, while `clap` carries the visible crop.
+fn coded_dimensions(seq: &ImageSequence<'_>) -> Option<(u32, u32)> {
+    let pad = |value: u32| -> Option<u32> {
+        let even = crate::video_anim::even_dim(value)?;
+        match seq.codec {
+            SeqCodecConfig::Avif(_) => even.checked_add(15).map(|value| value & !15),
+            SeqCodecConfig::Heic(_) => Some(even),
+        }
+    };
+    Some((pad(seq.width)?, pad(seq.height)?))
+}
+
+/// ISO/IEC 14496-12 `clap`: the visible window centred inside the coded
+/// picture. Offsets are expressed in halves of a pixel so odd crops are exact.
+fn clap_box(coded_width: u32, coded_height: u32, width: u32, height: u32) -> Option<Vec<u8>> {
+    let offset = |visible: u32, coded: u32| -> Option<i32> {
+        i32::try_from(visible)
+            .ok()?
+            .checked_sub(i32::try_from(coded).ok()?)
+    };
+    let horiz = offset(width, coded_width)?;
+    let vert = offset(height, coded_height)?;
+    let mut body = Vec::with_capacity(32);
+    for value in [width, 1_u32, height, 1_u32] {
+        push_u32(&mut body, value);
+    }
+    body.extend_from_slice(&horiz.to_be_bytes());
+    push_u32(&mut body, 2);
+    body.extend_from_slice(&vert.to_be_bytes());
+    push_u32(&mut body, 2);
+    // `clap` is a plain box, unlike the ispe/pixi FullBoxes around it.
+    Some(box_bytes(b"clap", &body))
+}
+
 fn pixi_box(channels: u8) -> Vec<u8> {
     let mut body = vec![8_u8; 1 + usize::from(channels)];
     body[0] = channels;
@@ -267,20 +304,22 @@ fn iinf_box(has_alpha: bool, codec: &SeqCodecConfig) -> Vec<u8> {
 fn ipma_box(has_alpha: bool) -> Vec<u8> {
     let mut body = Vec::new();
     push_u32(&mut body, if has_alpha { 2 } else { 1 });
-    // Item 1: ispe, pixi, colr, codec config (all essential).
+    // Item 1: ispe, pixi, colr, codec config, clap (all essential). MIAF
+    // requires clap to be essential, otherwise decoders ignore the crop.
     let mut item = Vec::new();
     push_u16(&mut item, 1);
-    item.push(4);
-    for index in 1_u8..=4 {
+    item.push(5);
+    for index in 1_u8..=5 {
         item.push(0x80 | index);
     }
     body.extend_from_slice(&item);
     if has_alpha {
-        // Item 2: auxC, ispe, pixi, monochrome codec config.
+        // Item 2: auxC, ispe, pixi, monochrome codec config, then the shared
+        // clap property kept last so it is applied after the other properties.
         let mut item = Vec::new();
         push_u16(&mut item, 2);
-        item.push(4);
-        for index in 5_u8..=8 {
+        item.push(5);
+        for index in [6_u8, 7, 8, 9, 5] {
             item.push(0x80 | index);
         }
         body.extend_from_slice(&item);
@@ -288,15 +327,19 @@ fn ipma_box(has_alpha: bool) -> Vec<u8> {
     full_box(b"ipma", 0, 0, &body)
 }
 
-fn iprp_box(seq: &ImageSequence<'_>) -> Vec<u8> {
+fn iprp_box(seq: &ImageSequence<'_>) -> Option<Vec<u8>> {
+    let (coded_width, coded_height) = coded_dimensions(seq)?;
+    let clap = clap_box(coded_width, coded_height, seq.width, seq.height)?;
     let mut props = Vec::new();
-    props.extend_from_slice(&ispe_box(seq.width, seq.height));
+    // ispe describes the coded picture; clap carries the visible crop.
+    props.extend_from_slice(&ispe_box(coded_width, coded_height));
     props.extend_from_slice(&pixi_box(3));
     props.extend_from_slice(&colr_box());
     props.extend_from_slice(&seq.codec.config_box());
+    props.extend_from_slice(&clap);
     if !seq.alpha.is_empty() {
         props.extend_from_slice(&auxc_box());
-        props.extend_from_slice(&ispe_box(seq.width, seq.height));
+        props.extend_from_slice(&ispe_box(coded_width, coded_height));
         props.extend_from_slice(&pixi_box(1));
         props.extend_from_slice(&seq.alpha_codec.as_ref().map_or_else(
             || seq.codec.alpha_variant().config_box(),
@@ -304,10 +347,10 @@ fn iprp_box(seq: &ImageSequence<'_>) -> Vec<u8> {
         ));
     }
     let ipco = box_bytes(b"ipco", &props);
-    let mut body = Vec::with_capacity(ipco.len() + 64);
+    let mut body = Vec::with_capacity(ipco.len().saturating_add(64));
     body.extend_from_slice(&ipco);
     body.extend_from_slice(&ipma_box(!seq.alpha.is_empty()));
-    box_bytes(b"iprp", &body)
+    Some(box_bytes(b"iprp", &body))
 }
 
 fn iref_box() -> Vec<u8> {
@@ -366,14 +409,14 @@ fn meta_box(
     color_len: usize,
     alpha_offset: u64,
     alpha_len: usize,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     body.extend_from_slice(&hdlr_box(b"pict"));
     let mut pitm = Vec::new();
     push_u16(&mut pitm, 1);
     body.extend_from_slice(&full_box(b"pitm", 0, 0, &pitm));
     body.extend_from_slice(&iinf_box(!seq.alpha.is_empty(), seq.codec));
-    body.extend_from_slice(&iprp_box(seq));
+    body.extend_from_slice(&iprp_box(seq)?);
     if !seq.alpha.is_empty() {
         body.extend_from_slice(&iref_box());
     }
@@ -385,7 +428,7 @@ fn meta_box(
         alpha_offset,
         alpha_len,
     ));
-    full_box(b"meta", 0, 0, &body)
+    Some(full_box(b"meta", 0, 0, &body))
 }
 
 fn fixed_matrix() -> [u8; 36] {
@@ -468,26 +511,22 @@ fn tkhd_box(
 fn elst_box(loop_count: AnimationLoop, media_duration: u64, wide: bool) -> Vec<u8> {
     let repeats = loop_count != AnimationLoop::Times(std::num::NonZeroU16::MIN);
     let flags = u32::from(repeats);
-    // A finite loop is written as one standard edit entry per play so external
-    // players repeat the sequence too; the private flag bit stays for fastconv's
-    // own test-only loop-count reader. Their durations now agree with `tkhd`.
-    let plays = match loop_count {
-        AnimationLoop::Times(times) => u64::from(times.get()),
-        AnimationLoop::Infinite => 1,
-    };
+    // libavif rejects a repeating edit list whose entry_count is not 1, so a
+    // finite loop must use ONE repeating entry whose segment is one play. The
+    // finite count lives in `tkhd`/`mvhd` (N * media_duration) and is recovered
+    // by the test-only `read_loop_count`; other consumers may ignore that limit
+    // and loop indefinitely with this libavif-compatible form.
     let mut body = Vec::new();
-    push_u32(&mut body, u32::try_from(plays).unwrap_or(u32::MAX));
-    for _ in 0..plays {
-        if wide {
-            push_u64(&mut body, media_duration);
-            push_u64(&mut body, 0); // media_time
-        } else {
-            push_u32(&mut body, u32::try_from(media_duration).unwrap_or(u32::MAX));
-            push_u32(&mut body, 0); // media_time
-        }
-        push_u16(&mut body, 1); // media_rate_integer
-        push_u16(&mut body, 0); // media_rate_fraction
+    push_u32(&mut body, 1);
+    if wide {
+        push_u64(&mut body, media_duration);
+        push_u64(&mut body, 0); // media_time
+    } else {
+        push_u32(&mut body, u32::try_from(media_duration).unwrap_or(u32::MAX));
+        push_u32(&mut body, 0); // media_time
     }
+    push_u16(&mut body, 1); // media_rate_integer
+    push_u16(&mut body, 0); // media_rate_fraction
     let edts = full_box(b"elst", u8::from(wide), flags, &body);
     box_bytes(b"edts", &edts)
 }
@@ -794,7 +833,9 @@ pub(crate) fn read_loop_count(bytes: &[u8]) -> AnimationLoop {
             continue;
         };
         let duration = if tkhd_version == 1 {
-            tkhd.get(28..36)
+            // Version 1 payload: creation(8) + modification(8) + track_ID(4)
+            // + reserved(4) + duration(8).
+            tkhd.get(24..32)
                 .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
                 .map(u64::from_be_bytes)
         } else {
@@ -879,20 +920,161 @@ fn child_box<'a>(bytes: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
         .map(|(_, content)| content)
 }
 
-/// Reads the primary image dimensions from `meta/iprp/ipco/ispe` without
-/// decoding any pixels. Used by the HEIC sequence demuxer for still files.
+/// Rounds `numerator / denominator` half up and clamps it to `limit`. All
+/// products are checked in u128 so arbitrary clap fractions stay bounded.
+fn rounded_ratio(numerator: u128, denominator: u128, limit: u32) -> Option<u32> {
+    let rounded = numerator
+        .checked_add(denominator / 2)?
+        .checked_div(denominator)?;
+    Some(u32::try_from(rounded).unwrap_or(limit).min(limit))
+}
+
+/// Top-left crop origin: `offset/offset_den + full/2 - kept/(2*kept_den)`
+/// (the ISO centring formula simplified), rounded and clamped to the coded
+/// dimension. Negative results become zero.
+fn clap_origin(
+    offset_num: i32,
+    offset_den: u32,
+    full: u32,
+    kept_num: u32,
+    kept_den: u32,
+) -> Option<u32> {
+    let offset_den = u128::from(offset_den);
+    let kept_den = u128::from(kept_den);
+    // Common denominator 2 * offset_den * kept_den keeps every term integral.
+    let common = offset_den.checked_mul(2)?.checked_mul(kept_den)?;
+    let mut positive = u128::from(full)
+        .checked_mul(offset_den)?
+        .checked_mul(kept_den)?;
+    let mut negative = u128::from(kept_num).checked_mul(offset_den)?;
+    let magnitude = u128::from(offset_num.unsigned_abs())
+        .checked_mul(2)?
+        .checked_mul(kept_den)?;
+    if offset_num >= 0 {
+        positive = positive.checked_add(magnitude)?;
+    } else {
+        negative = negative.checked_add(magnitude)?;
+    }
+    if positive < negative {
+        return Some(0);
+    }
+    rounded_ratio(positive - negative, common, full)
+}
+
+/// Applies an associated `clap` crop to coded dimensions. Integer rationals
+/// reproduce heifer's `clean_aperture` and the probe's rounding exactly.
+fn clap_dimensions((width, height): (u32, u32), clap: &[u8]) -> Option<(u32, u32)> {
+    // `clap` is a plain box: the first field is widthNum, not a FullBox header.
+    let field = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(
+            <[u8; 4]>::try_from(clap.get(at..at.checked_add(4)?)?).ok()?,
+        ))
+    };
+    let (width_num, width_den) = (field(0)?, field(4)?);
+    let (height_num, height_den) = (field(8)?, field(12)?);
+    let horiz_num = i32::from_be_bytes(<[u8; 4]>::try_from(clap.get(16..20)?).ok()?);
+    let horiz_den = field(20)?;
+    let vert_num = i32::from_be_bytes(<[u8; 4]>::try_from(clap.get(24..28)?).ok()?);
+    let vert_den = field(28)?;
+    if width_den == 0 || height_den == 0 || horiz_den == 0 || vert_den == 0 {
+        return None;
+    }
+    let left = clap_origin(horiz_num, horiz_den, width, width_num, width_den)?;
+    let top = clap_origin(vert_num, vert_den, height, height_num, height_den)?;
+    let cropped_w = rounded_ratio(
+        u128::from(width_num),
+        u128::from(width_den),
+        width.saturating_sub(left),
+    )?;
+    let cropped_h = rounded_ratio(
+        u128::from(height_num),
+        u128::from(height_den),
+        height.saturating_sub(top),
+    )?;
+    (cropped_w > 0 && cropped_h > 0).then_some((cropped_w, cropped_h))
+}
+
+/// 1-based `ipco` indices associated with `item_id` in `meta/iprp/ipma`, both
+/// essential and non-essential. Shared properties may appear on several items.
+fn primary_associations(iprp: &[u8], item_id: u16) -> Option<Vec<u16>> {
+    let (version, flags, body) = parse_full_box(b"ipma", iprp)?;
+    if version > 1 {
+        return None;
+    }
+    let count = u32::from_be_bytes(<[u8; 4]>::try_from(body.get(0..4)?).ok()?);
+    let entries = usize::try_from(count).ok()?;
+    let id_len = if version == 0 { 2_usize } else { 4 };
+    let assoc_len = if flags & 1 != 0 { 2_usize } else { 1 };
+    if entries > body.len().saturating_sub(4) / id_len.saturating_add(1) {
+        return None;
+    }
+    let mut pos = 4_usize;
+    for _ in 0..entries {
+        let raw_id = body.get(pos..pos.checked_add(id_len)?)?;
+        let current = if version == 0 {
+            u32::from(u16::from_be_bytes(<[u8; 2]>::try_from(raw_id).ok()?))
+        } else {
+            u32::from_be_bytes(<[u8; 4]>::try_from(raw_id).ok()?)
+        };
+        pos = pos.checked_add(id_len)?;
+        let assoc_count = usize::from(*body.get(pos)?);
+        pos = pos.checked_add(1)?;
+        if current == u32::from(item_id) {
+            if assoc_count > body.len().saturating_sub(pos) / assoc_len {
+                return None;
+            }
+            let mut indices = Vec::with_capacity(assoc_count);
+            for _ in 0..assoc_count {
+                let raw = body.get(pos..pos.checked_add(assoc_len)?)?;
+                let index = if assoc_len == 2 {
+                    u16::from_be_bytes(<[u8; 2]>::try_from(raw).ok()?) & 0x7FFF
+                } else {
+                    u16::from(*raw.first()? & 0x7F)
+                };
+                pos = pos.checked_add(assoc_len)?;
+                if index != 0 {
+                    indices.push(index);
+                }
+            }
+            return Some(indices);
+        }
+        pos = pos.checked_add(assoc_count.checked_mul(assoc_len)?)?;
+    }
+    None
+}
+
+/// Reads the primary image's *display* dimensions without decoding pixels.
+/// `pitm` selects the primary item; its `ipma` associations select which `ispe`
+/// (and `clap`) properties belong to it, so unrelated thumbnails cannot win.
 pub(crate) fn primary_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let meta = child_box(bytes, b"meta")?;
     let meta = meta.get(4..)?; // meta is a FullBox
+    let pitm = parse_full_box(b"pitm", meta)?.2;
+    let item_id = u16::from_be_bytes(<[u8; 2]>::try_from(pitm.get(0..2)?).ok()?);
     let iprp = child_box(meta, b"iprp")?;
     let ipco = child_box(iprp, b"ipco")?;
-    let ispe = child_box(ipco, b"ispe")?;
-    let width = u32::from_be_bytes(<[u8; 4]>::try_from(ispe.get(4..8)?).ok()?);
-    let height = u32::from_be_bytes(<[u8; 4]>::try_from(ispe.get(8..12)?).ok()?);
-    (width > 0 && height > 0).then_some((width, height))
+    let properties: Vec<([u8; 4], &[u8])> = child_boxes(ipco).collect();
+    let mut coded = None;
+    let mut crops = Vec::new();
+    for index in primary_associations(iprp, item_id)? {
+        let Some(&(kind, payload)) = properties.get(usize::from(index).checked_sub(1)?) else {
+            continue;
+        };
+        if kind == *b"ispe" && coded.is_none() {
+            let width = u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(4..8)?).ok()?);
+            let height = u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(8..12)?).ok()?);
+            coded = Some((width, height));
+        } else if kind == *b"clap" {
+            crops.push(payload);
+        }
+    }
+    let mut size = coded?;
+    for crop in crops {
+        size = clap_dimensions(size, crop)?;
+    }
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
-#[cfg(test)]
 fn parse_full_box<'a>(kind: &[u8; 4], parent: &'a [u8]) -> Option<(u8, u32, &'a [u8])> {
     let content = child_box(parent, kind)?;
     let version = *content.first()?;
@@ -961,14 +1143,18 @@ pub(crate) fn write_image_sequence(
     let (meta, moov) = {
         let mut built = None;
         for _ in 0..4 {
-            let meta = meta_box(
+            let Some(meta) = meta_box(
                 seq,
                 iloc64,
                 0,
                 color_ranges[0].1,
                 0,
                 alpha_ranges.first().map_or(0, |range| range.1),
-            );
+            ) else {
+                return Err(error(
+                    "image sequence dimensions cannot be represented in ispe/clap".to_owned(),
+                ));
+            };
             let moov = moov_box(seq, media_duration, duration, wide, wide_offsets, 0, 0);
             let start = u64::try_from(
                 ftyp.len()
@@ -1011,14 +1197,18 @@ pub(crate) fn write_image_sequence(
     });
     // One final rebuild with the resolved absolute offsets. The box sizes do
     // not depend on the offset values, so no further iteration is needed.
-    let meta = meta_box(
+    let Some(meta) = meta_box(
         seq,
         iloc64,
         color_offset,
         color_ranges[0].1,
         alpha_offset,
         alpha_ranges.first().map_or(0, |range| range.1),
-    );
+    ) else {
+        return Err(error(
+            "image sequence dimensions cannot be represented in ispe/clap".to_owned(),
+        ));
+    };
     let moov = moov_box(
         seq,
         media_duration,
@@ -1161,34 +1351,154 @@ mod tests {
             .collect()
     }
 
+    fn elst_flags(bytes: &[u8]) -> u32 {
+        let edts = child_box(bytes, b"edts").unwrap_or_default();
+        parse_full_box(b"elst", edts).map_or(0, |(_, flags, _)| flags)
+    }
+
     #[test]
-    fn finite_loops_write_one_edit_entry_per_play() {
+    fn finite_loops_use_one_repeating_edit_entry() {
         let once = AnimationLoop::Times(std::num::NonZeroU16::MIN);
         let thrice =
             AnimationLoop::Times(std::num::NonZeroU16::new(3).unwrap_or(std::num::NonZeroU16::MIN));
         let media_duration = 100_u64;
 
-        assert_eq!(
-            elst_entries(&elst_box(once, media_duration, false)),
-            vec![(100, 0)]
-        );
-        let expected = vec![(100, 0), (100, 0), (100, 0)];
-        assert_eq!(
-            elst_entries(&elst_box(thrice, media_duration, false)),
-            expected
-        );
-        assert_eq!(
-            elst_entries(&elst_box(thrice, media_duration, true)),
-            expected
-        );
+        for wide in [false, true] {
+            let single = elst_box(once, media_duration, wide);
+            assert_eq!(elst_entries(&single), vec![(100, 0)]);
+            assert_eq!(elst_flags(&single), 0);
+
+            let repeated = elst_box(thrice, media_duration, wide);
+            // libavif rejects a repeating edit list with entry_count > 1.
+            assert_eq!(elst_entries(&repeated), vec![(100, 0)]);
+            assert_eq!(elst_flags(&repeated), 1);
+        }
         assert_eq!(
             track_duration(thrice, media_duration).unwrap_or(0),
             300,
-            "tkhd duration must span every edit entry"
+            "tkhd duration still spans every play"
         );
+        let infinite = elst_box(AnimationLoop::Infinite, media_duration, false);
+        assert_eq!(elst_entries(&infinite).len(), 1);
+        assert_eq!(elst_flags(&infinite), 1);
+
+        // The test-only loop reader recovers the count from tkhd/elst.
+        for loop_count in [once, thrice, AnimationLoop::Infinite] {
+            let duration = track_duration(loop_count, media_duration).unwrap_or(0);
+            let trak = box_bytes(
+                b"trak",
+                &[
+                    tkhd_box(1, duration, false, false, 16, 12),
+                    elst_box(loop_count, media_duration, false),
+                ]
+                .concat(),
+            );
+            assert_eq!(read_loop_count(&box_bytes(b"moov", &trak)), loop_count);
+        }
+    }
+
+    type IprpGeometry = ((u32, u32), (u32, u32), (i32, i32));
+
+    fn iprp_geometry(iprp: &[u8]) -> Option<IprpGeometry> {
+        let body = child_box(iprp, b"iprp")?;
+        let ipco = child_box(body, b"ipco")?;
+        let mut size = None;
+        let mut crop = None;
+        for (kind, payload) in child_boxes(ipco) {
+            if kind == *b"ispe" {
+                size = Some((
+                    u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(4..8)?).ok()?),
+                    u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(8..12)?).ok()?),
+                ));
+            } else if kind == *b"clap" {
+                crop = Some((
+                    (
+                        u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(0..4)?).ok()?),
+                        u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(8..12)?).ok()?),
+                    ),
+                    (
+                        i32::from_be_bytes(<[u8; 4]>::try_from(payload.get(16..20)?).ok()?),
+                        i32::from_be_bytes(<[u8; 4]>::try_from(payload.get(24..28)?).ok()?),
+                    ),
+                ));
+            }
+        }
+        let size = size?;
+        let (visible, offset) = crop?;
+        Some((size, visible, offset))
+    }
+
+    fn sample_sequence<'a>(
+        codec: &'a SeqCodecConfig,
+        width: u32,
+        height: u32,
+        samples: &'a [SeqSample],
+    ) -> ImageSequence<'a> {
+        ImageSequence {
+            width,
+            height,
+            codec,
+            alpha_codec: None,
+            color: samples,
+            alpha: &[],
+            loop_count: AnimationLoop::Times(std::num::NonZeroU16::MIN),
+        }
+    }
+
+    #[test]
+    fn ispe_is_coded_size_and_clap_carries_display_size() {
+        let samples = [SeqSample {
+            data: vec![0],
+            duration_ms: 100,
+            keyframe: true,
+        }];
+
+        let avif = SeqCodecConfig::Avif(vec![0; 4]);
+        let iprp = iprp_box(&sample_sequence(&avif, 16, 12, &samples)).unwrap_or_default();
+        // rav1e codes the 16x12 frame as 16x16; the crop is 16x12 at the top-left.
+        assert_eq!(iprp_geometry(&iprp), Some(((16, 16), (16, 12), (0, -4))));
+        let mut meta_body = Vec::new();
+        meta_body.extend_from_slice(&full_box(b"pitm", 0, 0, &1_u16.to_be_bytes()));
+        meta_body.extend_from_slice(&iprp);
         assert_eq!(
-            elst_entries(&elst_box(AnimationLoop::Infinite, media_duration, false)).len(),
-            1
+            primary_dimensions(&full_box(b"meta", 0, 0, &meta_body)),
+            Some((16, 12))
+        );
+
+        let heic = SeqCodecConfig::Heic(HevcConfigData {
+            profile_idc: 1,
+            level_idc: 1,
+            chroma_format: 2,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            nal_units: Vec::new(),
+        });
+        let iprp = iprp_box(&sample_sequence(&heic, 15, 17, &samples)).unwrap_or_default();
+        assert_eq!(iprp_geometry(&iprp), Some(((16, 18), (15, 17), (-1, -1))));
+    }
+
+    #[test]
+    fn primary_dimensions_uses_primary_item_associations() {
+        let mut props = Vec::new();
+        props.extend_from_slice(&ispe_box(320, 240)); // unrelated thumbnail
+        props.extend_from_slice(&ispe_box(1600, 1200)); // primary item
+        let ipco = box_bytes(b"ipco", &props);
+        let mut associations = Vec::new();
+        push_u32(&mut associations, 2);
+        push_u16(&mut associations, 10); // thumbnail item
+        associations.push(1);
+        associations.push(0x80 | 1); // essential
+        push_u16(&mut associations, 1); // pitm says item 1 is primary
+        associations.push(1);
+        associations.push(2); // non-essential association still resolves
+        let ipma = full_box(b"ipma", 0, 0, &associations);
+        let iprp = box_bytes(b"iprp", &[ipco, ipma].concat());
+        let mut meta_body = Vec::new();
+        meta_body.extend_from_slice(&full_box(b"pitm", 0, 0, &1_u16.to_be_bytes()));
+        meta_body.extend_from_slice(&iprp);
+        assert_eq!(
+            primary_dimensions(&full_box(b"meta", 0, 0, &meta_body)),
+            Some((1600, 1200))
         );
     }
 }

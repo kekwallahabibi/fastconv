@@ -14,6 +14,7 @@ use fastconv_domain::{AnimationLoop, VideoCodec, VideoQuality};
 use heifer::heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncoderConfig, Planes16, SequenceEncoder, SpeedPreset,
 };
+use heifer::heifer_isobmff::{HeifFile, boxes::Property};
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     rgb_to_yuv420, rgba_to_yuv420,
@@ -25,9 +26,9 @@ use crate::isobmff_seq::{
     write_image_sequence,
 };
 use crate::video_anim::{
-    ANIM_DECODED_BUDGET, ANIM_MEMORY_LIMIT, AnimFrameInfo, AnimPixelMode, FRAMES_EARLY_STOP,
-    MAX_ANIM_FRAMES, animation_media, byte_len, even_dim, read_bounded_animation_file, rgb_to_rgba,
-    rgba_to_rgb, write_pixels_nv12,
+    ANIM_MEMORY_LIMIT, AnimFrameInfo, AnimPixelMode, FRAMES_EARLY_STOP, MAX_ANIM_FRAMES,
+    animation_media, byte_len, even_dim, read_bounded_animation_file, rgb_to_rgba, rgba_to_rgb,
+    write_pixels_nv12,
 };
 use crate::video_codecs::Yuv420Frame;
 use crate::video_container::ContainerMedia;
@@ -50,6 +51,48 @@ fn decode_options() -> heifer::Options {
     heifer::Options::new()
         .with_max_threads(1)
         .with_max_pixels(128 * 1024 * 1024)
+}
+
+/// `ispe` stores the pre-rotation size, while heifer applies `irot` on decode.
+/// A net odd number of 90° quarter-turns therefore swaps the displayed
+/// width and height.
+fn displayed_dimensions(width: u32, height: u32, irot_quarters: u8) -> (u32, u32) {
+    if irot_quarters % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// Net `irot` quarter-turns associated with the primary item. Returns 0 when
+/// the container cannot be parsed; the caller then sees the raw `ispe` size.
+fn primary_rotation_quarters(bytes: &[u8]) -> u8 {
+    let Ok(file) = HeifFile::parse(bytes) else {
+        return 0;
+    };
+    let Ok(properties) = file.item_properties(file.primary_id) else {
+        return 0;
+    };
+    let quarters = properties.fold(0_u64, |total, property| match property {
+        Property::Rotation(q) => total.saturating_add(u64::from(*q)),
+        _ => total,
+    });
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the remainder modulo 4 is provably in 0..=3"
+    )]
+    let result = (quarters % 4) as u8;
+    result
+}
+
+/// Displayed (post-rotation) dimensions of the primary still image.
+fn primary_display_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (width, height) = primary_dimensions(bytes)?;
+    Some(displayed_dimensions(
+        width,
+        height,
+        primary_rotation_quarters(bytes),
+    ))
 }
 
 /// Frame-delay conversion shared by the metadata scan and the frame decoder.
@@ -101,7 +144,7 @@ pub(crate) fn demux_heic_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
             ))
         }
         Ok(None) => {
-            let (width, height) = primary_dimensions(&bytes)
+            let (width, height) = primary_display_dimensions(&bytes)
                 .ok_or_else(|| decode_error(path, "still HEIC has no readable image dimensions"))?;
             Ok(animation_media(
                 width,
@@ -272,7 +315,8 @@ fn emit(
 }
 
 /// The HEIC streaming state machine: one sequence iterator and one reusable
-/// output buffer, with an explicit decoded-byte budget.
+/// output buffer. Retained-frame memory is bounded by each collector; frames
+/// released by the caller are not charged to this per-frame callback.
 fn heic_streaming_impl<F>(
     path: &Path,
     mode: AnimPixelMode,
@@ -299,7 +343,7 @@ where
             .collect();
         (sequence.width, sequence.height, durations, true)
     } else {
-        let (width, height) = primary_dimensions(&bytes)
+        let (width, height) = primary_display_dimensions(&bytes)
             .ok_or_else(|| decode_error(path, "still HEIC has no readable image dimensions"))?;
         (width, height, vec![100_000_u64], false)
     };
@@ -323,7 +367,6 @@ where
     pixel_buf.resize(needed, 0);
     let mut pts_us = 0_i64;
     let mut emitted = 0_u64;
-    let mut decoded_bytes = 0_u64;
     if animated {
         let frames = heifer::decode_sequence_with_options(&bytes, &decode_options())
             .map_err(|err| decode_error(path, format!("HEIC sequence decode failed: {err}")))?;
@@ -336,18 +379,9 @@ where
                     "HEIC frame dimensions do not match the sequence canvas",
                 ));
             }
-            // heifer hands back u16 RGBA samples; charge two bytes per sample so
-            // the cumulative budget tracks the real decoded footprint.
-            decoded_bytes = decoded_bytes.saturating_add(
-                u64::try_from(image.data.len().saturating_mul(std::mem::size_of::<u16>()))
-                    .unwrap_or(u64::MAX),
-            );
-            if decoded_bytes > ANIM_DECODED_BUDGET {
-                return Err(decode_error(
-                    path,
-                    "animated HEIC exceeds the decoded byte budget",
-                ));
-            }
+            // No cumulative charge here: each output frame is released by the
+            // caller before the next decode, so only retained frames must be
+            // budgeted (done by each collector, e.g. `decode_heic_frames_yuv420`).
             let actual_channels = copy_image_u16(path, &image, mode, &mut pixel_buf)?;
             let duration = durations.get(index).copied().unwrap_or(100_000);
             let info = AnimFrameInfo {
@@ -489,6 +523,8 @@ pub(crate) fn decode_heic_frames_yuv420(
     max_decoded_bytes: u64,
 ) -> Result<Vec<Yuv420Frame>, PipelineError> {
     let mut frames = Vec::new();
+    // Only frames still owned by `frames` are charged: the reusable decode
+    // buffer is released between callbacks, so it must not count here.
     let mut used = 0_u64;
     heic_streaming_impl(
         path,
@@ -566,23 +602,24 @@ fn prefix_nals(
     Ok(out)
 }
 
-/// Charge each compressed packet against one cumulative ceiling so a long
-/// animation cannot buffer an unbounded number of NAL samples.
+/// Charge each compressed packet against the single combined live-buffer
+/// counter so NAL samples share `ANIM_MEMORY_LIMIT` with the raw frames, the
+/// u16 planes and the conversion scratch instead of getting a separate ceiling.
 fn account_encoded_packet(
     path: &Path,
-    encoded_bytes: &mut u64,
+    live_bytes: &mut u64,
     packet: &[u8],
 ) -> Result<(), PipelineError> {
-    let next = encoded_bytes
+    let next = live_bytes
         .checked_add(u64::try_from(packet.len()).unwrap_or(u64::MAX))
         .ok_or_else(|| encode_error(path, "HEVC packet byte count overflow"))?;
     if next > ANIM_MEMORY_LIMIT {
         return Err(encode_error(
             path,
-            "HEVC compressed packets exceed the memory limit",
+            "HEIC encoded buffers exceed the memory limit",
         ));
     }
-    *encoded_bytes = next;
+    *live_bytes = next;
     Ok(())
 }
 
@@ -738,7 +775,6 @@ where
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut infos: Vec<AnimFrameInfo> = Vec::new();
     let mut used = 0_u64;
-    let mut encoded_bytes = 0_u64;
     {
         let mut push = |info: AnimFrameInfo, pixels: &[u8]| -> Result<(), PipelineError> {
             if info.width == 0 || info.height == 0 || !matches!(info.channels, 3 | 4) {
@@ -831,9 +867,22 @@ where
         })
         .ok_or_else(|| encode_error(path, "HEIC luma plane overflow"))?;
     let chroma_len = luma / 4;
-    // Four u16 working planes plus the two encoded-frame vectors must fit
-    // under the same ceiling as the buffered raw pixels, before any of them
-    // is allocated. `frames.len()` is already bounded by MAX_ANIM_FRAMES.
+    // `convert_planes` keeps three u8 scratch planes (one padded row of slack
+    // each) alive while the u16 planes and the raw frames are still resident.
+    // Size them here so they are charged by the same check, not a second ceiling.
+    let w = usize::try_from(padded_w).unwrap_or(usize::MAX);
+    let scratch_len = luma
+        .checked_add(w)
+        .ok_or_else(|| encode_error(path, "HEIC scratch length overflow"))?;
+    let conversion_scratch_bytes = u64::try_from(scratch_len)
+        .unwrap_or(u64::MAX)
+        .checked_mul(3)
+        .ok_or_else(|| encode_error(path, "HEIC scratch budget overflow"))?;
+    // ONE combined admission check, before growing any working buffer: raw
+    // frames, four u16 planes, conversion scratch and the two encoded-frame
+    // vectors. Retained NAL bytes join the same counter via
+    // `account_encoded_packet`, so the ceilings can no longer be summed past
+    // ANIM_MEMORY_LIMIT. `frames.len()` is already bounded by MAX_ANIM_FRAMES.
     let planes_bytes = u64::try_from(luma)
         .unwrap_or(u64::MAX)
         .checked_mul(8)
@@ -844,12 +893,13 @@ where
         .checked_mul(per_frame)
         .ok_or_else(|| encode_error(path, "HEIC frame vector budget overflow"))?;
     let alpha_vec_bytes = if has_alpha { color_vec_bytes } else { 0 };
-    let total = used
+    let mut live_bytes = used
         .checked_add(planes_bytes)
+        .and_then(|sum| sum.checked_add(conversion_scratch_bytes))
         .and_then(|sum| sum.checked_add(color_vec_bytes))
         .and_then(|sum| sum.checked_add(alpha_vec_bytes))
         .ok_or_else(|| encode_error(path, "HEIC encoder budget overflow"))?;
-    if total > ANIM_MEMORY_LIMIT {
+    if live_bytes > ANIM_MEMORY_LIMIT {
         return Err(encode_error(
             path,
             "HEIC encoder working buffers exceed the memory limit",
@@ -873,7 +923,7 @@ where
             })
             .map_err(|err| encode_error(path, format!("HEVC colour encoding failed: {err}")))?;
         let samples = prefix_nals(path, &picture)?;
-        account_encoded_packet(path, &mut encoded_bytes, &samples)?;
+        account_encoded_packet(path, &mut live_bytes, &samples)?;
         color_frames.push(EncodedFrame {
             samples,
             keyframe,
@@ -905,7 +955,7 @@ where
                 })
                 .map_err(|err| encode_error(path, format!("HEVC alpha encoding failed: {err}")))?;
             let samples = prefix_nals(path, &picture)?;
-            account_encoded_packet(path, &mut encoded_bytes, &samples)?;
+            account_encoded_packet(path, &mut live_bytes, &samples)?;
             alpha_frames.push(EncodedFrame {
                 samples,
                 keyframe,
@@ -918,12 +968,15 @@ where
         .map(|frame| frame.config.clone())
         .ok_or_else(|| encode_error(path, "HEVC encoder produced no frames"))?;
     let alpha_config = alpha_frames.first().map(|frame| frame.config.clone());
-    let to_samples = |encoded: &[EncodedFrame]| -> Vec<SeqSample> {
+    // Move the packets into their samples: the encoded-frame vectors are no
+    // longer needed here, and cloning would double the live packet bytes that
+    // the combined budget already charged.
+    let to_samples = |encoded: Vec<EncodedFrame>| -> Vec<SeqSample> {
         encoded
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(index, frame)| SeqSample {
-                data: frame.samples.clone(),
+                data: frame.samples,
                 duration_ms: infos.get(index).map_or(100, |info| {
                     u32::try_from(info.duration_us.saturating_add(500) / 1_000)
                         .unwrap_or(u32::MAX)
@@ -933,11 +986,11 @@ where
             })
             .collect()
     };
-    let mut samples = to_samples(&color_frames);
+    let mut samples = to_samples(color_frames);
     if let Some(sample) = samples.first_mut() {
         sample.keyframe = true;
     }
-    let mut alpha_samples = to_samples(&alpha_frames);
+    let mut alpha_samples = to_samples(alpha_frames);
     if let Some(sample) = alpha_samples.first_mut() {
         sample.keyframe = true;
     }

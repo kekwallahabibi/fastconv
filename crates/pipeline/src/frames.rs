@@ -1133,6 +1133,9 @@ fn decode_animation(
     let max_heic_frame_bytes = pool.limit / 2;
     let mut frame_index = 0_u64;
     let mut anim_canvas_hold: Option<ExternalHold<'_>> = None;
+    // APNG `Previous` disposal keeps a second full canvas alive alongside the
+    // active one; reserve it from the same aggregate pool as the first canvas.
+    let mut apng_backup_hold: Option<ExternalHold<'_>> = None;
     let mut emit_anim_frame = |info: crate::video_anim::AnimFrameInfo,
                                pixels: &[u8],
                                charge_hold: bool|
@@ -1225,18 +1228,64 @@ fn decode_animation(
         VideoContainerFormat::Apng => decode_apng_frames_streaming_pixels_ctrl(
             source,
             max_apng_canvas_bytes,
-            |info, pixels| emit_anim_frame(info, pixels, true),
+            |info, pixels| {
+                ensure_canvas_hold(pool, source, &mut apng_backup_hold, pixels.len())?;
+                emit_anim_frame(info, pixels, true)
+            },
         ),
         VideoContainerFormat::Jxl => {
             decode_jxl_frames_streaming_pixels_ctrl(source, max_jxl_frame_bytes, |info, pixels| {
                 emit_anim_frame(info, pixels, true)
             })
         }
-        VideoContainerFormat::Avif => decode_avif_frames_streaming_pixels_ctrl(
-            source,
-            max_avif_frame_bytes,
-            |info, pixels| emit_anim_frame(info, pixels, true),
-        ),
+        VideoContainerFormat::Avif => {
+            // A tiled still AVIF reports composed dimensions in `ftyp`/`ispe`,
+            // but the sequence decoder's still branch would hand the grid
+            // descriptor (not coded tile data) to the AV1 decoder. Route still
+            // grids through the grid-capable still decoder; animations and
+            // non-grid stills keep the streaming sequence path.
+            let bytes = crate::video_anim::read_bounded_animation_file(
+                source,
+                crate::video_anim::ANIM_MEMORY_LIMIT,
+            )?;
+            let grid_still = {
+                let parser = zenavif_parse::AvifParser::from_bytes(&bytes).map_err(|err| {
+                    PipelineError::DecodeFailed {
+                        path: source.to_path_buf(),
+                        reason: format!("invalid AVIF container: {err}"),
+                    }
+                })?;
+                parser.grid_config().is_some() && parser.animation_info().is_none()
+            };
+            if grid_still {
+                // The composed file bytes stay live through decoding and
+                // emission, so charge them to the same aggregate pool as the
+                // decoded pixel buffer. A separate hold avoids borrowing the
+                // closure's canvas hold.
+                let mut grid_file_hold: Option<ExternalHold<'_>> = None;
+                ensure_canvas_hold(pool, source, &mut grid_file_hold, bytes.len())?;
+                let mut pixel_buf = Vec::new();
+                let (width, height, _format, channels) =
+                    crate::avif::decode_avif_slice_into(source, &bytes, &mut pixel_buf)?;
+                let channels = u8::try_from(channels).map_err(|_| PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "AVIF grid frame has too many channels".to_owned(),
+                })?;
+                let info = crate::video_anim::AnimFrameInfo {
+                    width,
+                    height,
+                    pts_us: 0,
+                    duration_us: 100_000,
+                    channels,
+                };
+                return emit_anim_frame(info, &pixel_buf, true);
+            }
+            decode_avif_frames_streaming_pixels_ctrl(
+                source,
+                max_avif_frame_bytes,
+                |info, pixels| emit_anim_frame(info, pixels, true),
+            )
+        }
         VideoContainerFormat::Heic => decode_heic_frames_streaming_pixels_ctrl(
             source,
             max_heic_frame_bytes,

@@ -1,7 +1,7 @@
 use super::{
     ANIM_MEMORY_LIMIT, AnimFrameInfo, AnimPixelMode, decode_heic_frames_streaming_pixels,
-    decode_heic_frames_streaming_rgb, demux_heic_metadata, encode_heic_animation_stream,
-    heic_streaming_impl,
+    decode_heic_frames_streaming_rgb, demux_heic_metadata, displayed_dimensions,
+    encode_heic_animation_stream, heic_streaming_impl,
 };
 use crate::PipelineError;
 use fastconv_domain::{AnimationLoop, VideoQuality};
@@ -463,4 +463,15 @@ fn heic_still_native_colour_fidelity() -> Result<(), PipelineError> {
         Ok(())
     })?;
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
+}
+
+/// `ispe` stores pre-rotation dimensions but `heifer::decode_rgba8` applies
+/// `irot`, so a 90°/270° rotate must swap the size the streaming path checks.
+#[test]
+fn heic_rotated_dimensions_match_decoder_output() {
+    let (width, height) = (4032_u32, 3024_u32);
+    assert_eq!(displayed_dimensions(width, height, 0), (width, height));
+    assert_eq!(displayed_dimensions(width, height, 1), (height, width));
+    assert_eq!(displayed_dimensions(width, height, 2), (width, height));
+    assert_eq!(displayed_dimensions(width, height, 3), (height, width));
 }

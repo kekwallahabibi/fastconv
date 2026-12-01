@@ -25,8 +25,8 @@ use rav1e::prelude::{
 };
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvGrayImage, YuvPlanarImage, YuvPlanarImageMut,
-    YuvRange as SimdRange, YuvStandardMatrix, rgb_to_yuv420, rgba_to_yuv420, yuv400_to_rgb,
-    yuv420_to_rgb, yuv422_to_rgb, yuv444_to_rgb,
+    YuvRange as SimdRange, YuvStandardMatrix, gbr_to_rgb, gbr_to_rgba, rgb_to_yuv420,
+    rgba_to_yuv420, yuv400_to_rgb, yuv420_to_rgb, yuv422_to_rgb, yuv444_to_rgb,
 };
 
 use crate::PipelineError;
@@ -203,21 +203,59 @@ impl PlaneScratch {
     }
 }
 
-fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> (SimdRange, YuvStandardMatrix) {
+/// How a decoded frame's planes become RGB. Identity-matrix (CICP 0) 4:4:4
+/// frames already hold G/B/R components and must not pass through a YUV matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColorConversion {
+    Gbr(SimdRange),
+    Yuv(SimdRange, YuvStandardMatrix),
+}
+
+fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversion, PipelineError> {
+    let path = Path::new("avif-decoder");
+    if matrix == Rav1dMatrix::Identity {
+        // CICP 0 requires full range and unsampled chroma; rav1d's strict mode
+        // rejects subsampled identity streams. A limited-range identity signal
+        // has no defined GBR expansion, so reject it instead of guessing.
+        if range != Rav1dRange::Full {
+            return Err(decode_error(
+                path,
+                "AVIF identity matrix requires full range",
+            ));
+        }
+        return Ok(ColorConversion::Gbr(SimdRange::Full));
+    }
     let range = match range {
         Rav1dRange::Full => SimdRange::Full,
         Rav1dRange::Limited => SimdRange::Limited,
     };
+    // Only matrices the `yuv` converters below can implement are mapped.
+    // BT.470BG shares the BT.601 matrix (H.273 table 4); `yuv`'s Bt470_6
+    // variant means a different matrix. Unspecified keeps the conventional
+    // BT.601 fallback used elsewhere in the pipeline.
     let matrix = match matrix {
         Rav1dMatrix::BT709 => YuvStandardMatrix::Bt709,
-        Rav1dMatrix::BT2020NCL | Rav1dMatrix::BT2020CL => YuvStandardMatrix::Bt2020,
+        Rav1dMatrix::BT2020NCL => YuvStandardMatrix::Bt2020,
         Rav1dMatrix::SMPTE240 => YuvStandardMatrix::Smpte240,
+        Rav1dMatrix::FCC => YuvStandardMatrix::Fcc,
         Rav1dMatrix::BT470BG | Rav1dMatrix::BT601 | Rav1dMatrix::Unspecified => {
             YuvStandardMatrix::Bt601
         }
-        _ => YuvStandardMatrix::Bt601,
+        Rav1dMatrix::Identity
+        | Rav1dMatrix::Reserved
+        | Rav1dMatrix::YCgCo
+        | Rav1dMatrix::BT2020CL
+        | Rav1dMatrix::SMPTE2085
+        | Rav1dMatrix::ChromaDerivedNCL
+        | Rav1dMatrix::ChromaDerivedCL
+        | Rav1dMatrix::ICtCp => {
+            return Err(decode_error(
+                path,
+                format!("AVIF colour matrix {matrix:?} is not supported"),
+            ));
+        }
     };
-    (range, matrix)
+    Ok(ColorConversion::Yuv(range, matrix))
 }
 
 fn downshift(value: u16, bit_depth: u8) -> u8 {
@@ -296,7 +334,7 @@ fn convert_frame(
     let bit_depth = frame.bit_depth();
     let layout = frame.pixel_layout();
     let color = frame.color_info();
-    let (range, matrix) = color_params(color.matrix_coefficients, color.color_range);
+    let conversion = color_params(color.matrix_coefficients, color.color_range)?;
     let (cw, ch) = match layout {
         PixelLayout::I400 => (0_usize, 0_usize),
         PixelLayout::I420 => (
@@ -363,33 +401,16 @@ fn convert_frame(
     // `stride` is a byte stride for every plane, including the packed RGB
     // output; multiplying it by the channel count again would skip rows.
     let rgb_len = y_len;
-    let converted = match layout {
-        PixelLayout::I400 => {
-            let gray = YuvGrayImage {
-                y_plane: &scratch.y[..y_len],
-                y_stride: plane_stride,
-                width: out_width,
-                height: out_height,
-            };
-            if channels == 4 {
-                yuv::yuv400_to_rgba(
-                    &gray,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
-            } else {
-                yuv400_to_rgb(
-                    &gray,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
+    let converted = match conversion {
+        ColorConversion::Gbr(range) => {
+            if layout != PixelLayout::I444 {
+                return Err(decode_error(
+                    path,
+                    "AVIF identity matrix requires 4:4:4 chroma sampling",
+                ));
             }
-        }
-        PixelLayout::I420 => {
+            // Identity-matrix planes are G/B/R, not Y/U/V: feed them to the
+            // GBR converter so no luma/chroma matrix is applied to RGB data.
             let image = YuvPlanarImage {
                 y_plane: &scratch.y[..y_len],
                 y_stride: plane_stride,
@@ -401,81 +422,125 @@ fn convert_frame(
                 height: out_height,
             };
             if channels == 4 {
-                yuv::yuv420_to_rgba(
-                    &image,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
+                gbr_to_rgba(&image, &mut scratch.rgb[..rgb_len], plane_stride, range)
             } else {
-                yuv420_to_rgb(
-                    &image,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
+                gbr_to_rgb(&image, &mut scratch.rgb[..rgb_len], plane_stride, range)
             }
         }
-        PixelLayout::I422 => {
-            let image = YuvPlanarImage {
-                y_plane: &scratch.y[..y_len],
-                y_stride: plane_stride,
-                u_plane: &scratch.u[..y_len],
-                u_stride: plane_stride,
-                v_plane: &scratch.v[..y_len],
-                v_stride: plane_stride,
-                width: out_width,
-                height: out_height,
-            };
-            if channels == 4 {
-                yuv::yuv422_to_rgba(
-                    &image,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
-            } else {
-                yuv422_to_rgb(
-                    &image,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
+        ColorConversion::Yuv(range, matrix) => match layout {
+            PixelLayout::I400 => {
+                let gray = YuvGrayImage {
+                    y_plane: &scratch.y[..y_len],
+                    y_stride: plane_stride,
+                    width: out_width,
+                    height: out_height,
+                };
+                if channels == 4 {
+                    yuv::yuv400_to_rgba(
+                        &gray,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                } else {
+                    yuv400_to_rgb(
+                        &gray,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                }
             }
-        }
-        PixelLayout::I444 => {
-            let image = YuvPlanarImage {
-                y_plane: &scratch.y[..y_len],
-                y_stride: plane_stride,
-                u_plane: &scratch.u[..y_len],
-                u_stride: plane_stride,
-                v_plane: &scratch.v[..y_len],
-                v_stride: plane_stride,
-                width: out_width,
-                height: out_height,
-            };
-            if channels == 4 {
-                yuv::yuv444_to_rgba(
-                    &image,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
-            } else {
-                yuv444_to_rgb(
-                    &image,
-                    &mut scratch.rgb[..rgb_len],
-                    plane_stride,
-                    range,
-                    matrix,
-                )
+            PixelLayout::I420 => {
+                let image = YuvPlanarImage {
+                    y_plane: &scratch.y[..y_len],
+                    y_stride: plane_stride,
+                    u_plane: &scratch.u[..y_len],
+                    u_stride: plane_stride,
+                    v_plane: &scratch.v[..y_len],
+                    v_stride: plane_stride,
+                    width: out_width,
+                    height: out_height,
+                };
+                if channels == 4 {
+                    yuv::yuv420_to_rgba(
+                        &image,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                } else {
+                    yuv420_to_rgb(
+                        &image,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                }
             }
-        }
+            PixelLayout::I422 => {
+                let image = YuvPlanarImage {
+                    y_plane: &scratch.y[..y_len],
+                    y_stride: plane_stride,
+                    u_plane: &scratch.u[..y_len],
+                    u_stride: plane_stride,
+                    v_plane: &scratch.v[..y_len],
+                    v_stride: plane_stride,
+                    width: out_width,
+                    height: out_height,
+                };
+                if channels == 4 {
+                    yuv::yuv422_to_rgba(
+                        &image,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                } else {
+                    yuv422_to_rgb(
+                        &image,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                }
+            }
+            PixelLayout::I444 => {
+                let image = YuvPlanarImage {
+                    y_plane: &scratch.y[..y_len],
+                    y_stride: plane_stride,
+                    u_plane: &scratch.u[..y_len],
+                    u_stride: plane_stride,
+                    v_plane: &scratch.v[..y_len],
+                    v_stride: plane_stride,
+                    width: out_width,
+                    height: out_height,
+                };
+                if channels == 4 {
+                    yuv::yuv444_to_rgba(
+                        &image,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                } else {
+                    yuv444_to_rgb(
+                        &image,
+                        &mut scratch.rgb[..rgb_len],
+                        plane_stride,
+                        range,
+                        matrix,
+                    )
+                }
+            }
+        },
     };
     converted.map_err(|err| decode_error(path, format!("AVIF colour conversion failed: {err}")))?;
     if let Some(alpha) = alpha_frame {
@@ -1041,7 +1106,11 @@ where
                 .iter()
                 .any(|pixel| pixel[3] != u8::MAX)
         });
-    let mut encoded_bytes = 0_u64;
+    // One high-water counter charges every buffer that stays live during the
+    // sequence encode: buffered raw frames, the padded codec picture, colour
+    // conversion scratch and retained packets. Each used to have its own
+    // ANIM_MEMORY_LIMIT check, so they could coexist above the single cap.
+    let mut live_bytes = used;
     let (color, color_config) = encode_av1_sequence(
         path,
         width,
@@ -1053,7 +1122,7 @@ where
         &frames,
         channels,
         false,
-        &mut encoded_bytes,
+        &mut live_bytes,
     )?;
     let (alpha, alpha_header) = if has_alpha {
         let (packets, header) = encode_av1_sequence(
@@ -1067,7 +1136,7 @@ where
             &frames,
             channels,
             true,
-            &mut encoded_bytes,
+            &mut live_bytes,
         )?;
         (Some(packets), Some(header))
     } else {
@@ -1181,9 +1250,26 @@ fn encoder_config(
     enc
 }
 
+/// Charges one more simultaneously-live working buffer to the shared encoder
+/// budget, rejecting before allocation when the combined working set would
+/// exceed `ANIM_MEMORY_LIMIT`.
+fn charge_avif_memory(path: &Path, live_bytes: &mut u64, bytes: u64) -> Result<(), PipelineError> {
+    let next = live_bytes
+        .checked_add(bytes)
+        .ok_or_else(|| encode_error(path, "AVIF encoder budget overflow"))?;
+    if next > ANIM_MEMORY_LIMIT {
+        return Err(encode_error(
+            path,
+            "AVIF encoder working buffers exceed the memory limit",
+        ));
+    }
+    *live_bytes = next;
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "source/coded geometry, quality, threads, frames, layout, alpha mode and packet budget are one encoder pass"
+    reason = "source/coded geometry, quality, threads, frames, layout, alpha mode and shared live-byte budget are one encoder pass"
 )]
 fn encode_av1_sequence(
     path: &Path,
@@ -1196,7 +1282,7 @@ fn encode_av1_sequence(
     frames: &[Vec<u8>],
     channels: usize,
     alpha: bool,
-    encoded_bytes: &mut u64,
+    live_bytes: &mut u64,
 ) -> Result<(Vec<EncodedPacket>, Vec<u8>), PipelineError> {
     let cfg = Config::new()
         .with_encoder_config(encoder_config(
@@ -1217,13 +1303,13 @@ fn encode_av1_sequence(
         .checked_mul(ch)
         .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or_else(|| encode_error(path, "AVIF padded frame length overflow"))?;
-    if u64::try_from(padded_len).unwrap_or(u64::MAX) > ANIM_MEMORY_LIMIT {
-        return Err(encode_error(
-            path,
-            "AVIF padded frame exceeds the memory limit",
-        ));
-    }
+    charge_avif_memory(
+        path,
+        live_bytes,
+        u64::try_from(padded_len).unwrap_or(u64::MAX),
+    )?;
     let mut padded = vec![0_u8; padded_len];
+    let mut packets = Vec::new();
     for pixels in frames {
         pad_pixels(
             pixels,
@@ -1255,14 +1341,18 @@ fn encode_av1_sequence(
                 coded_width,
                 coded_height,
                 channels,
+                live_bytes,
             )?;
         }
         ctx.send_frame(frame)
             .map_err(|err| encode_error(path, format!("failed to send AV1 frame: {err}")))?;
+        // rav1e retains each submitted padded frame until it is encoded. Drain
+        // ready packets per frame so a long stack of narrow frames cannot pile
+        // up one padded picture per input; packet order is unchanged.
+        drain_packets(path, &mut ctx, &mut packets, live_bytes)?;
     }
     ctx.flush();
-    let mut packets = Vec::new();
-    drain_packets(path, &mut ctx, &mut packets, encoded_bytes)?;
+    drain_packets(path, &mut ctx, &mut packets, live_bytes)?;
     Ok((packets, config))
 }
 
@@ -1326,6 +1416,7 @@ fn fill_color_plane(
     width: u32,
     height: u32,
     channels: usize,
+    live_bytes: &mut u64,
 ) -> Result<(), PipelineError> {
     let w = usize::try_from(width).unwrap_or(usize::MAX);
     let h = usize::try_from(height).unwrap_or(usize::MAX);
@@ -1361,12 +1452,7 @@ fn fill_color_plane(
         .checked_add(chroma_len)
         .and_then(|sum| sum.checked_add(chroma_len))
         .ok_or_else(|| encode_error(path, "AVIF YUV scratch overflow"))?;
-    if u64::try_from(total).unwrap_or(u64::MAX) > ANIM_MEMORY_LIMIT {
-        return Err(encode_error(
-            path,
-            "AVIF colour conversion exceeds the memory limit",
-        ));
-    }
+    charge_avif_memory(path, live_bytes, u64::try_from(total).unwrap_or(u64::MAX))?;
     let mut converted_y = vec![0_u8; luma_len];
     let mut converted_u = vec![0_u8; chroma_len];
     let mut converted_v = vec![0_u8; chroma_len];
@@ -1447,7 +1533,7 @@ fn drain_packets(
                 if next > ANIM_MEMORY_LIMIT {
                     return Err(encode_error(
                         path,
-                        "AV1 compressed packets exceed the memory limit",
+                        "AVIF encoder working buffers exceed the memory limit",
                     ));
                 }
                 *encoded_bytes = next;

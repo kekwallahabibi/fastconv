@@ -1,6 +1,7 @@
 use super::{
-    AnimFrameInfo, decode_avif_frames_streaming_pixels, decode_avif_frames_streaming_rgb,
-    decode_error, demux_avif_metadata, encode_avif_animation_stream,
+    AnimFrameInfo, ColorConversion, color_params, decode_avif_frames_streaming_pixels,
+    decode_avif_frames_streaming_rgb, decode_error, demux_avif_metadata,
+    encode_avif_animation_stream,
 };
 use crate::PipelineError;
 use fastconv_domain::{AnimationLoop, VideoQuality};
@@ -8,6 +9,9 @@ use std::fs;
 use std::fs::File;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+
+use rav1d_safe::src::managed::{ColorRange as Rav1dRange, MatrixCoefficients as Rav1dMatrix};
+use yuv::{YuvRange as SimdRange, YuvStandardMatrix};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -89,8 +93,8 @@ fn avif_sequence_roundtrip() -> Result<(), PipelineError> {
     );
     let still = zenavif::decode(&bytes)
         .map_err(|err| decode_error(&path, format!("primary item not decodable: {err}")))?;
-    // rav1e codes at least 16x16; the primary item is decodable at coded size
-    // while `meta/ispe` and the animation decoder report the display size.
+    // rav1e codes at least 16x16; `meta/ispe` declares the coded size and
+    // `meta/iprp/ipco/clap` carries the display crop the decoder applies.
     assert!(still.width() >= 16 && still.height() >= 12);
     let mut decoded = 0_usize;
     decode_avif_frames_streaming_rgb(&path, |info, rgb| {
@@ -383,6 +387,104 @@ fn avif_full_range_extremes_round_trip() -> Result<(), PipelineError> {
         assert!(
             decoded.abs_diff(expected) <= 12,
             "full-range AVIF frame diverged: {decoded} vs {expected}"
+        );
+    }
+    fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
+}
+
+/// Identity-matrix planes already carry G/B/R; they must never be fed through
+/// a YUV matrix, and matrices without a converter must fail explicitly.
+#[test]
+fn avif_colour_matrix_mapping() -> Result<(), PipelineError> {
+    assert_eq!(
+        color_params(Rav1dMatrix::Identity, Rav1dRange::Full)?,
+        ColorConversion::Gbr(SimdRange::Full)
+    );
+    assert!(color_params(Rav1dMatrix::Identity, Rav1dRange::Limited).is_err());
+    assert_eq!(
+        color_params(Rav1dMatrix::BT601, Rav1dRange::Full)?,
+        ColorConversion::Yuv(SimdRange::Full, YuvStandardMatrix::Bt601)
+    );
+    assert_eq!(
+        color_params(Rav1dMatrix::BT470BG, Rav1dRange::Limited)?,
+        ColorConversion::Yuv(SimdRange::Limited, YuvStandardMatrix::Bt601)
+    );
+    assert_eq!(
+        color_params(Rav1dMatrix::FCC, Rav1dRange::Full)?,
+        ColorConversion::Yuv(SimdRange::Full, YuvStandardMatrix::Fcc)
+    );
+    assert_eq!(
+        color_params(Rav1dMatrix::BT2020NCL, Rav1dRange::Full)?,
+        ColorConversion::Yuv(SimdRange::Full, YuvStandardMatrix::Bt2020)
+    );
+    for matrix in [
+        Rav1dMatrix::Reserved,
+        Rav1dMatrix::YCgCo,
+        Rav1dMatrix::BT2020CL,
+        Rav1dMatrix::SMPTE2085,
+        Rav1dMatrix::ChromaDerivedNCL,
+        Rav1dMatrix::ChromaDerivedCL,
+        Rav1dMatrix::ICtCp,
+    ] {
+        assert!(
+            color_params(matrix, Rav1dRange::Full).is_err(),
+            "unsupported matrix {matrix:?} must not fall back to BT.601"
+        );
+    }
+    Ok(())
+}
+
+/// A stack of narrow frames must drain rav1e packets between submissions;
+/// every frame must still come out exactly once and in input order.
+#[test]
+fn avif_many_narrow_frames_keep_packet_order() -> Result<(), PipelineError> {
+    let path = temp_path("many-narrow-frames");
+    let count = 24_u32;
+    let levels: Vec<u8> = (0..count)
+        .map(|index| u8::try_from(20_u32 + index * 9).unwrap_or(u8::MAX))
+        .collect();
+    {
+        let file = rw(&path)?;
+        let produced = encode_avif_animation_stream(
+            VideoQuality::new(95).map_err(|_| PipelineError::EncodeFailed {
+                path: path.clone(),
+                reason: "bad quality".to_owned(),
+            })?,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            u64::MAX,
+            |sink| {
+                for (index, &level) in levels.iter().enumerate() {
+                    sink(
+                        AnimFrameInfo {
+                            width: 8,
+                            height: 8,
+                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            duration_us: 100_000,
+                            channels: 3,
+                        },
+                        &[level; 8 * 8 * 3],
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(produced, u64::from(count));
+    }
+    let media = demux_avif_metadata(&path)?;
+    assert_eq!(media.packets.len(), levels.len());
+    let mut seen = Vec::new();
+    decode_avif_frames_streaming_rgb(&path, |info, rgb| {
+        assert_eq!((info.width, info.height), (8, 8));
+        seen.push(rgb[0]);
+        Ok(())
+    })?;
+    assert_eq!(seen.len(), levels.len());
+    for (&decoded, &expected) in seen.iter().zip(levels.iter()) {
+        assert!(
+            decoded.abs_diff(expected) <= 16,
+            "drained AVIF frame diverged: {decoded} vs {expected}"
         );
     }
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })

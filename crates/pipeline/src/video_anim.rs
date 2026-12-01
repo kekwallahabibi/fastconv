@@ -937,8 +937,10 @@ pub(crate) fn demux_webp_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
     })
 }
 
-/// Lightweight APNG metadata scan. `next_frame_info` skips compressed image
-/// data without decoding pixels, so the scan stays O(1) in RAM.
+/// Lightweight APNG metadata scan. `next_frame_info` advances over the
+/// previous frame's `IDAT`/`fdAT` payload with no output buffer, so the `png`
+/// decoder skips inflation instead of decompressing pixels twice (once here,
+/// once in the real conversion pass). No full-frame scratch buffer is needed.
 pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let file = File::open(path).map_err(|source| io_error(path, source))?;
     let mut decoder = PngDecoder::new(BufReader::new(file));
@@ -952,29 +954,35 @@ pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
     if width == 0 || height == 0 {
         return Err(decode_error(path, "PNG canvas has a zero width or height"));
     }
-    let scratch_len = reader
+    let frame_len = reader
         .output_buffer_size()
         .ok_or_else(|| decode_error(path, "PNG frame buffer size overflows"))?;
-    if u64::try_from(scratch_len).unwrap_or(u64::MAX) > ANIM_MEMORY_LIMIT {
+    if u64::try_from(frame_len).unwrap_or(u64::MAX) > ANIM_MEMORY_LIMIT {
         return Err(decode_error(
             path,
             "PNG frame exceeds the animation memory limit",
         ));
     }
-    let mut scratch = vec![0_u8; scratch_len];
-    let animation = reader.info().animation_control().copied();
     let mut durations = Vec::new();
-    if let Some(animation) = animation {
-        // Per W3C APNG, an `IDAT` without a preceding `fcTL` is a fallback
-        // still image, not part of the animation. Consume it without
-        // emitting a packet, then walk exactly `num_frames` animation frames.
-        if reader.info().frame_control().is_none() {
-            reader
-                .next_frame(&mut scratch)
-                .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
+    if let Some(animation) = reader.info().animation_control().copied() {
+        if animation.num_frames == 0 {
+            return Err(decode_error(path, "APNG declares zero frames"));
         }
-        let mut first = reader.info().frame_control().is_some();
-        for index in 0..animation.num_frames {
+        let num_frames = usize::try_from(animation.num_frames).unwrap_or(usize::MAX);
+        if num_frames > MAX_ANIM_FRAMES {
+            return Err(decode_error(
+                path,
+                "APNG declares too many frames to buffer safely",
+            ));
+        }
+        durations.reserve(num_frames);
+        // Per W3C APNG, an `IDAT` without a preceding `fcTL` is a fallback
+        // still image, not part of the animation. The first `next_frame_info`
+        // skips its payload and returns the first animation frame's control;
+        // a frame control read by `read_info` belongs to frame zero when an
+        // `fcTL` precedes `IDAT`. The fallback never gets a duration entry.
+        let first = reader.info().frame_control().is_some();
+        for index in 0..num_frames {
             let control = if index == 0 && first {
                 *reader
                     .info()
@@ -986,17 +994,15 @@ pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
                 })?
             };
             durations.push(apng_duration_us(&control));
-            reader
-                .next_frame(&mut scratch)
-                .map_err(|err| decode_error(path, format!("APNG frame is invalid: {err}")))?;
-            first = false;
         }
     } else {
-        reader
-            .next_frame(&mut scratch)
-            .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
         durations.push(100_000);
     }
+    // Validate the skipped payloads' chunk CRCs and the trailing IEND without
+    // inflating pixels, so truncated/corrupt chunk framing is still rejected.
+    reader
+        .finish()
+        .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
     if durations.is_empty() {
         return Err(decode_error(path, "PNG contains no frames"));
     }
@@ -2055,20 +2061,26 @@ fn composite_apng_frame(
     Ok(())
 }
 
+/// Backs up the composited canvas for a `Previous` disposal. The caller's
+/// single-canvas limit already pays for the live canvas and the decoder's
+/// scratch buffer; the extra backup is charged to the aggregate animation
+/// budget (and reserved from the extraction pool by the caller), so a disposal
+/// does not fail merely because two canvases exceed the limit for one canvas.
 fn save_apng_previous_canvas(
     path: &Path,
     canvas: &[u8],
-    canvas_memory_limit: u64,
+    scratch_len: usize,
     saved: &mut Option<Vec<u8>>,
 ) -> Result<(), PipelineError> {
-    let two_canvases = u64::try_from(canvas.len())
-        .unwrap_or(u64::MAX)
-        .saturating_mul(2);
-    if two_canvases > canvas_memory_limit || two_canvases > ANIM_MEMORY_LIMIT {
+    let canvas_bytes = u64::try_from(canvas.len()).unwrap_or(u64::MAX);
+    let scratch_bytes = u64::try_from(scratch_len).unwrap_or(u64::MAX);
+    // Live canvas + backup + full-frame decoder scratch must fit the aggregate.
+    let aggregate = canvas_bytes.saturating_mul(2).saturating_add(scratch_bytes);
+    if aggregate > ANIM_MEMORY_LIMIT {
         return Err(decode_error(
             path,
             format!(
-                "APNG previous-frame canvas backup ({two_canvases} bytes) exceeds the memory limit"
+                "APNG previous-frame canvas backup ({aggregate} bytes with canvas and scratch) exceeds the animation memory limit"
             ),
         ));
     }
@@ -2266,7 +2278,7 @@ where
             control.dispose_op
         };
         if disposal == PngDisposeOp::Previous {
-            save_apng_previous_canvas(path, &canvas, canvas_memory_limit, &mut saved)?;
+            save_apng_previous_canvas(path, &canvas, scratch.len(), &mut saved)?;
         }
         let output = reader
             .next_frame(&mut scratch)
@@ -2872,8 +2884,10 @@ fn apng_delay_rational(duration_us: u64) -> (u16, u16) {
     if u16::try_from(deciseconds).is_ok() && deciseconds > 0 {
         return (u16::try_from(deciseconds).unwrap_or(1), 10);
     }
+    // One second is 1,000,000 us; round to the nearest whole second as the
+    // finer branches round to their respective units.
     (
-        u16::try_from(duration_us.saturating_add(1_000_000) / 2_000_000)
+        u16::try_from(duration_us.saturating_add(500_000) / 1_000_000)
             .unwrap_or(u16::MAX)
             .max(1),
         1,
@@ -3868,6 +3882,19 @@ mod tests {
             );
         }
         assert_eq!(rgb_to_yuv_block(255, 0, 0), (82, 90, 240));
+    }
+
+    #[test]
+    fn apng_delay_rational_preserves_whole_seconds() {
+        // 0.0001 fps means 10,000 s per frame; the old 2,000,000 divisor
+        // reported 5,000 s instead.
+        assert_eq!(apng_delay_rational(10_000_000_000), (10_000, 1));
+        assert_eq!(apng_delay_rational(6_600_000_000), (6_600, 1));
+        assert_eq!(apng_delay_rational(65_535_000_000), (u16::MAX, 1));
+        assert_eq!(apng_delay_rational(65_536_000_000), (u16::MAX, 1));
+        // Finer branches keep their millisecond/centisecond/decisecond units.
+        assert_eq!(apng_delay_rational(100_000), (100, 1_000));
+        assert_eq!(apng_delay_rational(65_535_000), (65_535, 1_000));
     }
 
     #[test]
@@ -5140,10 +5167,51 @@ mod tests {
         write_test_apng(&path, 2, 2, &frames, true)?;
         let media = demux_apng_metadata(&path)?;
         assert_eq!(media.packets.len(), 2, "fallback IDAT must not be emitted");
+        let durations: Vec<u64> = media.packets.iter().map(|p| p.duration).collect();
+        assert_eq!(durations, vec![100_000_u64, 100_000]);
         let canvases = decode_apng_canvases(&path)?;
         assert_eq!(canvases.len(), 2);
         assert_eq!(canvases[0][0..4], [0, 0, 0, 255]);
         assert_eq!(canvases[1][0..4], [200, 100, 50, 255]);
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_previous_backup_uses_aggregate_budget() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-previous-budget")?;
+        let path = dir.join("previous-budget.png");
+        let frames = vec![
+            test_frame(
+                0,
+                0,
+                3,
+                3,
+                [255, 0, 0, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+            test_frame(
+                1,
+                1,
+                1,
+                1,
+                [0, 0, 255, 255],
+                PngDisposeOp::Previous,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 3, 3, &frames, false)?;
+        // The caller reserves one canvas (36 bytes); a `Previous` backup must
+        // be charged to the aggregate budget instead of failing at 2x that
+        // single-canvas limit.
+        let mut count = 0;
+        let flow = decode_apng_frames_streaming_pixels_ctrl(&path, 3 * 3 * 4, |_, _| {
+            count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert!(matches!(flow, ControlFlow::Continue(())));
+        assert_eq!(count, 2);
         fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         Ok(())
     }

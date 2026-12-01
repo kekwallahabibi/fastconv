@@ -163,9 +163,11 @@ fn detect_isobmff_video(bytes: &[u8]) -> Option<VideoContainerFormat> {
     let has = |brand: &[u8; 4]| has_compatible_brand(compatible, *brand);
 
     // `mif1`/`mif2`/`msf1`/`miaf` are generic image-sequence brands; only a
-    // compatible brand decides whether the payload is AVIF or HEIF.
+    // compatible brand decides whether the payload is AVIF or HEIF. An `avis`
+    // or `avif` compatible brand identifies AVIF even when the major brand is
+    // generic (`isom`), so it must win before the MP4 demuxer fallback.
     let image_sequence = matches!(major, b"mif1" | b"mif2" | b"msf1" | b"miaf");
-    if matches!(major, b"avif" | b"avis") || (image_sequence && (has(b"avif") || has(b"avis"))) {
+    if matches!(major, b"avif" | b"avis") || has(b"avif") || has(b"avis") {
         return Some(VideoContainerFormat::Avif);
     }
     if matches!(
@@ -2104,6 +2106,9 @@ const ALPHA_AUX_URNS: [&[u8]; 2] = [
 /// Reads the ISO/IEC 23008-12 §7.5.3.1 loop indicator and the alpha auxiliary
 /// track shared by animated AVIF and HEIC. A version-1 `elst` with a finite
 /// track duration means a finite repeat count; absent edit lists play once.
+/// `zenavif-parse` derives `loop_count == 0` from the repeat flag alone, so the
+/// track/edit durations must be read before concluding that playback is
+/// infinite: a finite `--loop N` AVIF also sets that repeat flag.
 fn isobmff_loop_and_alpha(
     bytes: &[u8],
     parser_loop_count: Option<u32>,
@@ -2121,6 +2126,7 @@ fn isobmff_loop_and_alpha(
     };
     let mut loop_count = AnimationLoop::Times(NonZeroU16::MIN);
     let mut loop_found = false;
+    let mut finite_duration_found = false;
     let mut has_alpha = false;
     for (_, trak) in IsoBoxIter::new(moov).filter(|(kind, _)| kind == b"trak") {
         let tkhd = isobmff_child(trak, *b"tkhd").unwrap_or(&[]);
@@ -2143,33 +2149,30 @@ fn isobmff_loop_and_alpha(
             let flags = u32::from_be_bytes([0, elst[1], elst[2], elst[3]]);
             if flags & 1 != 0 {
                 loop_found = true;
-                if parser_loop_count == Some(0) {
+                let media_duration = if elst[0] == 1 {
+                    elst.get(8..16).map(|raw| {
+                        u64::from_be_bytes([
+                            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                        ])
+                    })
+                } else {
+                    elst.get(8..12)
+                        .map(|raw| u64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+                };
+                let indefinite = duration.is_none()
+                    || duration == Some(0)
+                    || duration == Some(u64::from(u32::MAX))
+                    || duration == Some(u64::MAX)
+                    || media_duration.is_none_or(|value| value == 0);
+                if indefinite {
                     loop_count = AnimationLoop::Infinite;
                 } else {
-                    let media_duration = if elst[0] == 1 {
-                        elst.get(8..16).map(|raw| {
-                            u64::from_be_bytes([
-                                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                            ])
-                        })
-                    } else {
-                        elst.get(8..12).map(|raw| {
-                            u64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
-                        })
-                    };
-                    let indefinite = duration.is_none()
-                        || duration == Some(0)
-                        || duration == Some(u64::from(u32::MAX))
-                        || duration == Some(u64::MAX)
-                        || media_duration.is_none_or(|value| value == 0);
-                    loop_count = if indefinite {
-                        AnimationLoop::Infinite
-                    } else {
-                        let plays = (duration.unwrap_or(1) / media_duration.unwrap_or(1))
-                            .clamp(1, u64::from(u16::MAX));
-                        let plays = u16::try_from(plays).unwrap_or(u16::MAX);
-                        AnimationLoop::Times(NonZeroU16::new(plays).unwrap_or(NonZeroU16::MIN))
-                    };
+                    finite_duration_found = true;
+                    let plays = (duration.unwrap_or(1) / media_duration.unwrap_or(1))
+                        .clamp(1, u64::from(u16::MAX));
+                    let plays = u16::try_from(plays).unwrap_or(u16::MAX);
+                    loop_count =
+                        AnimationLoop::Times(NonZeroU16::new(plays).unwrap_or(NonZeroU16::MIN));
                 }
             }
         }
@@ -2193,6 +2196,11 @@ fn isobmff_loop_and_alpha(
         {
             has_alpha = true;
         }
+    }
+    if !finite_duration_found && parser_loop_count == Some(0) {
+        // A repeat flag with no usable track/edit duration is genuinely
+        // indefinite; a finite duration above has already produced a count.
+        loop_count = AnimationLoop::Infinite;
     }
     (loop_count, has_alpha)
 }
@@ -2974,6 +2982,124 @@ fn detect_video_magic_file(path: &Path) -> Option<VideoContainerFormat> {
         .and_then(|(prefix, filled)| detect_video_magic(&prefix[..filled]))
 }
 
+/// Whether a PNG declares the `acTL` chunk that makes it an APNG. A still
+/// poster is probed as a one-frame APNG for single-file inputs, but it must
+/// not join a directory batch where its stem already belongs to a video.
+fn png_declares_animation(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let mut signature = [0_u8; 8];
+    if read_chunk_at(path, &mut file, 0, &mut signature).is_err()
+        || signature != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        return false;
+    }
+    let mut pos = 8_u64;
+    while pos.saturating_add(8) <= metadata.len() {
+        let mut header = [0_u8; 8];
+        if read_chunk_at(path, &mut file, pos, &mut header).is_err() {
+            return false;
+        }
+        let length = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let kind = [header[4], header[5], header[6], header[7]];
+        if kind == *b"acTL" {
+            return true;
+        }
+        // APNG requires `acTL` before the first `IDAT`, so a still PNG cannot
+        // hide one further down the chunk stream.
+        if kind == *b"IDAT" || kind == *b"IEND" {
+            return false;
+        }
+        let Some(end) = pos
+            .checked_add(8)
+            .and_then(|payload| payload.checked_add(length))
+            .and_then(|payload_end| payload_end.checked_add(4))
+        else {
+            return false;
+        };
+        if end <= pos {
+            return false;
+        }
+        pos = end;
+    }
+    false
+}
+
+/// Whether a WebP declares animation via an `ANIM` chunk or the VP8X flag.
+fn webp_declares_animation(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let mut header = [0_u8; 12];
+    if read_chunk_at(path, &mut file, 0, &mut header).is_err()
+        || &header[..4] != b"RIFF"
+        || &header[8..12] != b"WEBP"
+    {
+        return false;
+    }
+    let declared = u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ]));
+    let riff_end = declared.saturating_add(8).min(metadata.len());
+    let mut pos = 12_u64;
+    while pos.saturating_add(8) <= riff_end {
+        let mut chunk = [0_u8; 8];
+        if read_chunk_at(path, &mut file, pos, &mut chunk).is_err() {
+            return false;
+        }
+        let id = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        let payload_start = pos.saturating_add(8);
+        if id == *b"ANIM" {
+            return true;
+        }
+        if id == *b"VP8X" && size >= 1 {
+            let mut flags = [0_u8; 1];
+            if read_chunk_at(path, &mut file, payload_start, &mut flags).is_err() {
+                return false;
+            }
+            // RFC 9649 VP8X flags: bit 1 marks an animated image.
+            if flags[0] & 0x02 != 0 {
+                return true;
+            }
+        }
+        let Some(end) = payload_start
+            .checked_add(size)
+            .and_then(|payload_end| payload_end.checked_add(size & 1))
+        else {
+            return false;
+        };
+        if end <= pos {
+            return false;
+        }
+        pos = end;
+    }
+    false
+}
+
+/// Directory discovery admits actual video containers and genuinely animated
+/// images only. A still poster beside a video maps to the same target stem and
+/// would make `VideoTranscodePlan::new` reject the whole batch.
+fn is_directory_video_source(path: &Path) -> bool {
+    let Some(format) = detect_video_magic_file(path) else {
+        return false;
+    };
+    match format {
+        VideoContainerFormat::Apng => png_declares_animation(path),
+        VideoContainerFormat::Webp => webp_declares_animation(path),
+        _ => true,
+    }
+}
+
 /// Builds a validated [`VideoRemuxPlan`] from CLI inputs.
 ///
 /// # Errors
@@ -3334,7 +3460,7 @@ pub fn prepare_video_transcode_batch_with_options(
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.is_file())
-            .filter(|path| detect_video_magic_file(path).is_some())
+            .filter(|path| is_directory_video_source(path))
             .collect();
         sources.sort();
         if sources.is_empty() {
@@ -3982,6 +4108,30 @@ mod tests {
                 "{major:?}/{compatible:?}"
             );
         }
+        // `avis` in compatible brands marks AVIF even with a generic major
+        // brand; a plain `isom` file stays on the MP4 path.
+        let mut ftyp = 24_u32.to_be_bytes().to_vec();
+        ftyp.extend_from_slice(b"ftyp");
+        ftyp.extend_from_slice(b"isom");
+        ftyp.extend_from_slice(&[0, 0, 0, 0]);
+        ftyp.extend_from_slice(b"avis");
+        ftyp.extend_from_slice(b"miaf");
+        assert_eq!(
+            detect_video_magic(&ftyp),
+            Some(VideoContainerFormat::Avif),
+            "isom with avis/miaf compatible brands"
+        );
+        let mut plain = 20_u32.to_be_bytes().to_vec();
+        plain.extend_from_slice(b"ftyp");
+        plain.extend_from_slice(b"isom");
+        plain.extend_from_slice(&[0, 0, 0, 0]);
+        plain.extend_from_slice(b"iso2");
+        assert_eq!(
+            detect_video_magic(&plain),
+            Some(VideoContainerFormat::Mp4),
+            "isom without an image brand"
+        );
+
         // A truncated `ftyp` box and the 64-bit largesize form must not panic.
         let mut bare = 8_u32.to_be_bytes().to_vec();
         bare.extend_from_slice(b"ftyp");
@@ -4112,6 +4262,69 @@ mod tests {
                 .animation()
                 .ok_or("still PNG must carry animation metadata")?
                 .loop_count(),
+            AnimationLoop::Infinite
+        );
+        Ok(())
+    }
+
+    fn iso_box(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8_usize.saturating_add(body.len())).unwrap_or(0);
+        let mut out = size.to_be_bytes().to_vec();
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn iso_full_box(kind: [u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut content = vec![version];
+        content.extend_from_slice(&flags.to_be_bytes()[1..]);
+        content.extend_from_slice(body);
+        iso_box(kind, &content)
+    }
+
+    /// A repeating `elst` with a finite `tkhd` duration, as fastconv writes for
+    /// `--loop 3`: the repeat flag alone makes `zenavif-parse` report loop 0.
+    fn repeating_edit_moov(track_duration: u32, media_duration: u32) -> Vec<u8> {
+        // Full-box prefix (version + flags) is followed by creation,
+        // modification, track id and reserved words; `tkhd` duration sits at
+        // body offset 16, i.e. content offset 20.
+        let mut tkhd_body = vec![0_u8; 16];
+        tkhd_body.extend_from_slice(&track_duration.to_be_bytes());
+        let tkhd = iso_full_box(*b"tkhd", 0, 7, &tkhd_body);
+
+        let mut elst_body = 3_u32.to_be_bytes().to_vec();
+        for _ in 0..3 {
+            elst_body.extend_from_slice(&media_duration.to_be_bytes());
+            elst_body.extend_from_slice(&0_u32.to_be_bytes());
+            elst_body.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        }
+        let elst = iso_full_box(*b"elst", 0, 1, &elst_body);
+        let edts = iso_box(*b"edts", &elst);
+        let mut trak_body = tkhd;
+        trak_body.extend_from_slice(&edts);
+        iso_box(*b"moov", &iso_box(*b"trak", &trak_body))
+    }
+
+    #[test]
+    fn finite_avif_track_duration_beats_zero_parser_loop_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let moov = repeating_edit_moov(3_000, 1_000);
+        let expected = AnimationLoop::Times(NonZeroU16::try_from(3_u16)?);
+        assert_eq!(isobmff_loop_and_alpha(&moov, Some(0), None).0, expected);
+        assert_eq!(isobmff_loop_and_alpha(&moov, None, None).0, expected);
+
+        let indeterminate = repeating_edit_moov(0, 1_000);
+        assert_eq!(
+            isobmff_loop_and_alpha(&indeterminate, Some(0), None).0,
+            AnimationLoop::Infinite
+        );
+        let zero_media = repeating_edit_moov(3_000, 0);
+        assert_eq!(
+            isobmff_loop_and_alpha(&zero_media, Some(0), None).0,
+            AnimationLoop::Infinite
+        );
+        assert_eq!(
+            isobmff_loop_and_alpha(&[], Some(0), None).0,
             AnimationLoop::Infinite
         );
         Ok(())
@@ -4917,6 +5130,51 @@ mod tests {
         assert_eq!(plan.items()[0].target(), &target_dir.join("a.webm"));
         assert_eq!(plan.items()[1].target(), &target_dir.join("b.webm"));
         assert!(target_dir.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn transcode_batch_ignores_still_poster_beside_video() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let source_dir = temp_path("transcode-dir-poster-source");
+        fs::create_dir_all(&source_dir)?;
+        let poster = source_dir.join("clip.png");
+        fs::write(source_dir.join("clip.avi"), minimal_avi())?;
+        fs::write(&poster, synthetic_png(8, 8, 2, None, &[]))?;
+        assert!(!png_declares_animation(&poster));
+        assert!(!is_directory_video_source(&poster));
+
+        let target_dir = temp_path("transcode-dir-poster-target");
+        let plan = prepare_video_transcode_batch(
+            &source_dir,
+            &target_dir,
+            Some(VideoContainerFormat::Webm),
+            None,
+            None,
+            VideoQuality::DEFAULT,
+            HardwareBackend::Cpu,
+            Some(plan_threads()),
+        )?;
+        assert_eq!(
+            plan.items().len(),
+            1,
+            "still poster must not join the batch"
+        );
+        assert_eq!(plan.items()[0].target(), &target_dir.join("clip.webm"));
+
+        // An explicit single-file PNG keeps working as a one-frame APNG.
+        let single_target = temp_path("poster-single").with_extension("webm");
+        let single = prepare_video_transcode_batch(
+            &poster,
+            &single_target,
+            Some(VideoContainerFormat::Webm),
+            None,
+            None,
+            VideoQuality::DEFAULT,
+            HardwareBackend::Cpu,
+            Some(plan_threads()),
+        )?;
+        assert_eq!(single.items().len(), 1);
         Ok(())
     }
 
