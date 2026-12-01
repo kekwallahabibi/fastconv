@@ -28,15 +28,15 @@ pub(crate) enum RemuxCommand {
 
 fn parse_target_format(value: &str) -> Result<VideoContainerFormat, String> {
     VideoContainerFormat::from_extension(value).ok_or_else(|| {
-        format!("unknown video format '{value}' (expected mp4, mkv, webm, mov, avi, or ts)")
+        format!("unknown video format '{value}' (expected mp4, mkv, webm, mov, avi, or ts; use `fastconv video` for animation formats)")
     })
 }
 
-/// `fastconv video` also accepts animated GIF/WebP targets, unlike remux.
+/// `fastconv video` also accepts animation targets, unlike remux.
 fn parse_video_target_format(value: &str) -> Result<VideoContainerFormat, String> {
     VideoContainerFormat::from_extension(value).ok_or_else(|| {
         format!(
-            "unknown video format '{value}' (expected mp4, mkv, webm, mov, avi, ts, gif, or webp)"
+            "unknown video format '{value}' (expected mp4, mkv, webm, mov, avi, ts, gif, webp, apng/png, jxl, avif, or heic/heif)"
         )
     })
 }
@@ -58,7 +58,7 @@ Options:
   -h, --help            Print this help
 
 Supported containers: mp4 (m4v), mkv, webm, mov (qt), avi, ts (m2ts, mts)
-GIF and WebP cannot be remuxed; use `fastconv video` to encode them.";
+Animation containers (GIF, WebP, APNG, JXL, AVIF, HEIC) cannot be remuxed; use `fastconv video` to encode them.";
 
 pub(crate) fn print_remux_help() {
     println!("{REMUX_HELP}");
@@ -87,7 +87,7 @@ pub(crate) fn parse_remux_args(args: &[&str]) -> Result<RemuxCommand, String> {
                 let parsed = parse_target_format(raw)?;
                 if !parsed.supports_remux() {
                     return Err(format!(
-                        "format '{raw}' cannot be remuxed; use `fastconv video` for GIF/WebP"
+                        "format '{raw}' cannot be remuxed; use `fastconv video` for animation formats"
                     ));
                 }
                 to = Some(parsed);
@@ -112,9 +112,9 @@ pub(crate) fn parse_remux_args(args: &[&str]) -> Result<RemuxCommand, String> {
                 .to_owned(),
         );
     };
-    // Do not reject GIF/WebP from the positional target here: an explicit
-    // `--to mkv` may name a directory whose path ends in `.gif`. The probe
-    // layer rejects animation *file* targets after target resolution.
+    // Do not reject animation extensions from the positional target here: an
+    // explicit `--to mkv` may name a directory whose path ends in `.gif`. The
+    // probe layer rejects animation *file* targets after target resolution.
 
     Ok(RemuxCommand::Run(RemuxArgs {
         source: PathBuf::from(*source),
@@ -189,7 +189,7 @@ Usage:
                  [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
 
 Transcode audio/video tracks while converting between MP4/MOV, MKV, WebM, AVI,
-TS, GIF, and WebP containers.
+TS, GIF, WebP, APNG, JXL, AVIF, and HEIC containers.
 
 Arguments:
   <source>              Source video file or directory
@@ -197,16 +197,17 @@ Arguments:
 
 Options:
   --to <format>         Output container (required for directory batches): mp4,
-                        mkv, webm, mov, avi, ts, gif, webp
+                        mkv, webm, mov, avi, ts, gif, webp, apng/png, jxl, avif,
+                        heic/heif
   --vcodec <codec>      Video codec: h264, hevc (h265), av1, vp9, mjpeg (mjpg),
-                        gif, webp, copy
+                        gif, webp, apng/png, jxl, avif, heic/heif, copy
   --acodec <codec>      Audio codec: aac, opus, mp3, vorbis, flac, pcm, none
                         (drop), copy. FLAC/PCM are lossless and reject --abitrate
   --quality <0..=100>   Encoding quality (default 80; mutually exclusive with
                         --vbitrate and --vcodec copy)
   --vbitrate <rate>     Target video bitrate, e.g. 500k, 2M, 2.5M or 2000000
                         (mutually exclusive with --quality and --vcodec copy;
-                        rejected for GIF/WebP/MJPEG)
+                        rejected for animation formats and MJPEG)
   --abitrate <rate>     Audio bitrate, e.g. 128k or 192000 (requires audio
                         re-encoding: rejected with --acodec copy/none)
   --asample-rate <Hz>   Audio sample rate (requires audio re-encoding; codec-
@@ -222,22 +223,26 @@ Options:
   --replace-audio       Drop the source video's audio tracks and keep only the
                         external track. Requires --add-audio.
   --threads <N>         Number of parallel workers
-  --backend <name>      cpu (default: H.264/AV1/VP9/MJPEG/GIF/WebP and copy) or
-                        nvenc (H.264/HEVC only; HEVC has no CPU encoder)
+  --backend <name>      cpu (default: H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/
+                        AVIF/HEIC and copy) or nvenc (H.264/HEVC only).
+                        HEVC has no CPU encoder
   --hwdecode <name>     auto (default), cpu, or nvdec (NVDEC + NVENC zero-copy).
                         Aliases: software -> cpu, cuda/gpu -> nvdec. A failed
                         NVDEC setup is a hard error, never a CPU fallback.
   -h, --help            Print this help
 
-Backends: cpu encodes H.264/AV1/VP9/MJPEG/GIF/WebP and --vcodec copy; nvenc
-          encodes H.264/HEVC only. HEVC requires nvenc; AV1/VP9/MJPEG require cpu.
+Backends: cpu encodes H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/AVIF/HEIC and
+          --vcodec copy; nvenc encodes H.264/HEVC only. HEVC requires nvenc;
+          AV1/VP9/MJPEG/animation formats require cpu.
 MJPEG: CPU-only, quality-driven (--vbitrate is rejected), and available in
        AVI, MOV and MKV only; every frame is an independent JPEG image.
 Decode: --hwdecode auto uses NVDEC for H.264/HEVC/VP9 with --backend nvenc;
         --hwdecode cpu forces CPU decode; --hwdecode nvdec requires --backend
         nvenc and a hardware-decodable source.
-Animated GIF/WebP encoding runs on CPU only and drops audio tracks by default.
-Container aliases: m4v -> mp4, qt -> mov, m2ts/mts -> ts";
+Animation encoding (GIF/WebP/APNG/JXL/AVIF/HEIC) runs on CPU only and drops
+audio tracks by default.
+Container aliases: m4v -> mp4, qt -> mov, m2ts/mts -> ts, png -> apng,
+heif/heics/heifs -> heic";
 
 pub(crate) fn print_video_help() {
     println!("{VIDEO_HELP}");
@@ -577,7 +582,8 @@ mod tests {
                 assert!(text.contains(flag), "missing {flag} in help");
             }
         }
-        assert!(REMUX_HELP.contains("GIF and WebP cannot be remuxed"));
+        assert!(REMUX_HELP.contains("Animation containers"));
+        assert!(REMUX_HELP.contains("cannot be remuxed"));
         assert!(REMUX_HELP.contains("use `fastconv video` to encode them"));
         assert!(VIDEO_HELP.contains("default 80"));
         assert!(VIDEO_HELP.contains("software -> cpu"));
@@ -764,6 +770,14 @@ mod tests {
             ("mts", VideoContainerFormat::Ts),
             ("gif", VideoContainerFormat::Gif),
             ("webp", VideoContainerFormat::Webp),
+            ("apng", VideoContainerFormat::Apng),
+            ("png", VideoContainerFormat::Apng),
+            ("jxl", VideoContainerFormat::Jxl),
+            ("avif", VideoContainerFormat::Avif),
+            ("heic", VideoContainerFormat::Heic),
+            ("heif", VideoContainerFormat::Heic),
+            ("heics", VideoContainerFormat::Heic),
+            ("heifs", VideoContainerFormat::Heic),
             ("WEBM", VideoContainerFormat::Webm),
             ("GIF", VideoContainerFormat::Gif),
             ("WEBP", VideoContainerFormat::Webp),
@@ -789,6 +803,12 @@ mod tests {
             ("MJPG", TargetVideoCodec::Mjpeg),
             ("gif", TargetVideoCodec::Gif),
             ("webp", TargetVideoCodec::Webp),
+            ("apng", TargetVideoCodec::Apng),
+            ("png", TargetVideoCodec::Apng),
+            ("jxl", TargetVideoCodec::Jxl),
+            ("avif", TargetVideoCodec::Avif),
+            ("heic", TargetVideoCodec::Heic),
+            ("heif", TargetVideoCodec::Heic),
         ] {
             let VideoCommand::Run(parsed) =
                 parse_video_args(&["in.mp4", "out.x", "--vcodec", raw])?
@@ -918,6 +938,12 @@ mod tests {
         for (to, container, vcodec) in [
             ("gif", VideoContainerFormat::Gif, TargetVideoCodec::Gif),
             ("webp", VideoContainerFormat::Webp, TargetVideoCodec::Webp),
+            ("apng", VideoContainerFormat::Apng, TargetVideoCodec::Apng),
+            ("png", VideoContainerFormat::Apng, TargetVideoCodec::Apng),
+            ("jxl", VideoContainerFormat::Jxl, TargetVideoCodec::Jxl),
+            ("avif", VideoContainerFormat::Avif, TargetVideoCodec::Avif),
+            ("heic", VideoContainerFormat::Heic, TargetVideoCodec::Heic),
+            ("heif", VideoContainerFormat::Heic, TargetVideoCodec::Heic),
         ] {
             let VideoCommand::Run(parsed) = parse_video_args(&[
                 "in.mp4",

@@ -521,18 +521,21 @@ pub fn execute_frame_sequence(
                 VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
                     execute_nvenc_video_sequence(plan, encode_mode)
                 }
-                VideoEncodeMode::CpuGif { .. } | VideoEncodeMode::CpuWebp { .. } => {
-                    Err(PipelineError::EncodeFailed {
-                        path: plan.target_path().to_path_buf(),
-                        reason: "animated GIF/WebP stacks must use the animation path".to_owned(),
-                    })
-                }
+                VideoEncodeMode::CpuGif { .. }
+                | VideoEncodeMode::CpuWebp { .. }
+                | VideoEncodeMode::CpuApng { .. }
+                | VideoEncodeMode::CpuJxl { .. }
+                | VideoEncodeMode::CpuAvif { .. }
+                | VideoEncodeMode::CpuHeic { .. } => Err(PipelineError::EncodeFailed {
+                    path: plan.target_path().to_path_buf(),
+                    reason: "animation stacks must use the animation path".to_owned(),
+                }),
             }
         }
     }
 }
 
-/// Executes a validated frame sequence into its animated GIF/WebP target.
+/// Executes a validated frame sequence into its animation target.
 ///
 /// # Errors
 ///

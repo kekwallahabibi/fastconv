@@ -3391,11 +3391,16 @@ fn transcode_to_animation(
     };
     if !matches!(
         mode,
-        VideoEncodeMode::CpuGif { .. } | VideoEncodeMode::CpuWebp { .. }
+        VideoEncodeMode::CpuGif { .. }
+            | VideoEncodeMode::CpuWebp { .. }
+            | VideoEncodeMode::CpuApng { .. }
+            | VideoEncodeMode::CpuJxl { .. }
+            | VideoEncodeMode::CpuAvif { .. }
+            | VideoEncodeMode::CpuHeic { .. }
     ) {
         return Err(encode_error(
             source,
-            "animation output only supports CPU GIF/WebP encoding",
+            "animation output only supports CPU animation encoding",
         ));
     }
     let quality = mode.quality();
@@ -3866,7 +3871,12 @@ fn transcode_file(
                             hardware_device = Some(device);
                         }
                     }
-                    VideoEncodeMode::CpuGif { .. } | VideoEncodeMode::CpuWebp { .. } => {
+                    VideoEncodeMode::CpuGif { .. }
+                    | VideoEncodeMode::CpuWebp { .. }
+                    | VideoEncodeMode::CpuApng { .. }
+                    | VideoEncodeMode::CpuJxl { .. }
+                    | VideoEncodeMode::CpuAvif { .. }
+                    | VideoEncodeMode::CpuHeic { .. } => {
                         video_error = Some(encode_error(
                             source,
                             "animation output must be encoded before container muxing",

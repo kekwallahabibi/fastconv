@@ -1379,6 +1379,13 @@ pub(crate) fn demux_video(
         VideoContainerFormat::Ts => crate::mpegts::demux_ts(path),
         VideoContainerFormat::Gif => crate::video_anim::demux_gif_metadata(path),
         VideoContainerFormat::Webp => crate::video_anim::demux_webp_metadata(path),
+        VideoContainerFormat::Apng
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => Err(PipelineError::DecodeFailed {
+            path: path.to_path_buf(),
+            reason: "APNG/JXL/AVIF/HEIC demuxing is not implemented in the pipeline yet".to_owned(),
+        }),
     }
 }
 
@@ -1408,7 +1415,12 @@ pub(crate) fn demux_video_audio_track(
             demux_mkv(path, Some(audio_track_index))?
         }
         VideoContainerFormat::Avi | VideoContainerFormat::Ts => demux_video(path, format)?,
-        VideoContainerFormat::Gif | VideoContainerFormat::Webp => {
+        VideoContainerFormat::Gif
+        | VideoContainerFormat::Webp
+        | VideoContainerFormat::Apng
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => {
             return Err(container_error(
                 path,
                 "animated containers have no audio track",
@@ -2240,9 +2252,14 @@ pub(crate) fn mux_video(
         VideoContainerFormat::Webm => mux_mkv(target, target_path, media, DocType::WebM),
         VideoContainerFormat::Avi => crate::avi::mux_avi(target, target_path, media),
         VideoContainerFormat::Ts => crate::mpegts::mux_ts(target, target_path, media),
-        VideoContainerFormat::Gif | VideoContainerFormat::Webp => Err(container_error(
+        VideoContainerFormat::Gif
+        | VideoContainerFormat::Webp
+        | VideoContainerFormat::Apng
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => Err(container_error(
             target_path,
-            "animated GIF/WebP frames must be written by the animation path, not the generic muxer",
+            "animation frames must be written by the animation path, not the generic muxer",
         )),
     }
 }

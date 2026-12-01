@@ -101,6 +101,10 @@ pub fn prepare_frame_extraction(
             | VideoCodec::Mjpeg
             | VideoCodec::Gif
             | VideoCodec::Webp
+            | VideoCodec::Apng
+            | VideoCodec::Jxl
+            | VideoCodec::Avif
+            | VideoCodec::Heic
     ) {
         return Err(reject(
             source,

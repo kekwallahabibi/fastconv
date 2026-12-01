@@ -69,6 +69,8 @@ fn global_help_is_available_through_all_entry_points() -> Result<(), String> {
         "--track <N>",
         "fastconv <command> --help",
         "fastconv help <command>",
+        "--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>",
+        "--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>",
     ] {
         assert!(baseline.contains(needle), "global help missing '{needle}'");
     }
@@ -221,7 +223,8 @@ fn frames_help_documents_selection_and_backend_rules() -> Result<(), String> {
         "--backend <auto|cpu>",
         "-h, --help",
         "frame_000001",
-        "animated GIF/WebP",
+        "animated GIF/WebP/APNG/JXL/AVIF/HEIC",
+        "heic/heif",
         "default: png",
         "mutually exclusive",
         "no silent CPU fallback",
@@ -242,8 +245,8 @@ fn stack_help_documents_flags_and_backend_rules() -> Result<(), String> {
     let text = stdout(&["stack", "--help"])?;
     for needle in [
         "fastconv stack <image-dir | img1 img2 ...> <target>",
-        "[--fps <N>] [--to <gif|webp|mp4|mkv|webm|mov|avi|ts>]",
-        "[--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp>]",
+        "[--fps <N>] [--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>]",
+        "[--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]",
         "[--quality <0..=100> | --vbitrate <rate>]",
         "[--loop <infinite|N>] [--threads <N>]",
         "--fps <N>",
@@ -262,8 +265,8 @@ fn stack_help_documents_flags_and_backend_rules() -> Result<(), String> {
         "default 80",
         "1..=65535",
         "no silent CPU fallback",
-        "mp4, mkv, webm, mov,",
-        "avi and ts",
+        "gif, webp, apng/png, jxl, avif,",
+        "heic/heif, mp4, mkv, webm, mov, avi and ts",
         "copy",
         "nvenc",
         "vulkan",
@@ -351,7 +354,7 @@ fn remux_and_video_help_cover_their_constraints() -> Result<(), String> {
         "mp4 (m4v)",
         "qt",
         "m2ts",
-        "GIF and WebP cannot be remuxed",
+        "Animation containers (GIF, WebP, APNG, JXL, AVIF, HEIC) cannot be remuxed",
         "fastconv video",
     ] {
         assert!(remux.contains(needle), "remux help missing '{needle}'");
@@ -377,9 +380,14 @@ fn remux_and_video_help_cover_their_constraints() -> Result<(), String> {
         "--replace-audio",
         "GIF",
         "webp",
+        "apng/png",
+        "jxl",
+        "avif",
+        "heic/heif",
         "mjpeg (mjpg)",
         "MJPEG: CPU-only",
         "HEVC has no CPU encoder",
+        "Animation encoding (GIF/WebP/APNG/JXL/AVIF/HEIC) runs on CPU only",
     ] {
         assert!(video.contains(needle), "video help missing '{needle}'");
     }

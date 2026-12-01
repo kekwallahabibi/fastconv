@@ -1142,7 +1142,7 @@ fn probe_video_audio_track(
     if VideoAudioContainer::try_from_video_container(video_format).is_none() {
         return Err(invalid_audio(
             path,
-            "animated GIF/WebP inputs contain no audio tracks; audio extraction requires a video container with an audio track",
+            "animated inputs contain no audio tracks; audio extraction requires a video container with an audio track",
         ));
     }
 

@@ -290,7 +290,7 @@ fn rejects_invalid_sources_and_targets() -> Result<(), String> {
     let gif = str_path(&gif_path)?;
 
     assert!(failure(&["stack", a_str, b_str, gif])?.contains("is 32x16"));
-    assert!(failure(&["stack", a_str, a_str, "--to", "gif"])?.contains("overwrite"));
+    assert!(failure(&["stack", a_str, a_str, "--to", "apng"])?.contains("overwrite"));
     assert!(failure(&["stack", a_str, str_path(&root)?, "--to", "gif"])?.contains("directory"));
     assert!(failure(&["stack", a_str, str_path(&root.join("out.bin"))?])?.contains("mp4"));
     assert!(

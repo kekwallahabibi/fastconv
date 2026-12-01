@@ -19,7 +19,8 @@ use fastconv_domain::{
 use crate::{ProbeError, available_cpu_threads, canonical_or_parent, probe_audio};
 
 /// Target containers accepted by `fastconv video` (animation included).
-const VIDEO_TARGETS: &str = "mp4, mkv, webm, mov, avi, ts, gif, or webp";
+const VIDEO_TARGETS: &str =
+    "mp4, mkv, webm, mov, avi, ts, gif, webp, apng/png, jxl, avif, or heic/heif";
 /// Target containers accepted by `fastconv remux` (stream copy only).
 const REMUX_TARGETS: &str = "mp4, mkv, webm, mov, avi, or ts";
 
@@ -122,6 +123,79 @@ fn trim_trailing_nuls(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Whether one 4-byte compatible brand is listed in an `ftyp` box payload.
+fn has_compatible_brand(compatible: &[u8], brand: [u8; 4]) -> bool {
+    compatible.as_chunks::<4>().0.contains(&brand)
+}
+
+/// Classifies an ISOBMFF `ftyp` box. Image-sequence brands are reported as the
+/// matching image container (or rejected as `None`) so a still image is never
+/// mistaken for an MP4 movie. Box sizes are parsed defensively: a zero size
+/// extends to the available bytes, a size of one uses the 64-bit largesize and
+/// a truncated box simply limits the compatible-brand scan.
+fn detect_isobmff_video(bytes: &[u8]) -> Option<VideoContainerFormat> {
+    let size32 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (major_range, compatible_start, ftyp_end) = if size32 == 1 {
+        let largesize = bytes.get(8..16).map_or(0, |raw| {
+            u64::from_be_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ])
+        });
+        (
+            16_usize..20,
+            24_usize,
+            usize::try_from(largesize)
+                .unwrap_or(bytes.len())
+                .min(bytes.len()),
+        )
+    } else {
+        let declared = if size32 == 0 {
+            bytes.len()
+        } else {
+            usize::try_from(size32).unwrap_or(bytes.len())
+        };
+        (8_usize..12, 16_usize, declared.min(bytes.len()))
+    };
+    let Some(major) = bytes.get(major_range) else {
+        return Some(VideoContainerFormat::Mp4);
+    };
+    let compatible = bytes.get(compatible_start..ftyp_end).unwrap_or(&[]);
+    let has = |brand: &[u8; 4]| has_compatible_brand(compatible, *brand);
+
+    // `mif1`/`mif2`/`msf1`/`miaf` are generic image-sequence brands; only a
+    // compatible brand decides whether the payload is AVIF or HEIF.
+    let image_sequence = matches!(major, b"mif1" | b"mif2" | b"msf1" | b"miaf");
+    if matches!(major, b"avif" | b"avis") || (image_sequence && (has(b"avif") || has(b"avis"))) {
+        return Some(VideoContainerFormat::Avif);
+    }
+    if matches!(
+        major,
+        b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx"
+    ) || (image_sequence
+        && (has(b"heic")
+            || has(b"heix")
+            || has(b"heim")
+            || has(b"heis")
+            || has(b"hevc")
+            || has(b"hevx")
+            || has(b"msf1")))
+    {
+        return Some(VideoContainerFormat::Heic);
+    }
+    if major == b"jxl " {
+        return Some(VideoContainerFormat::Jxl);
+    }
+    // A generic multi-image brand with no recognised compatible brand is an
+    // image, not a movie; audio probing relies on `IMAGE_MAJOR_BRANDS` too.
+    if image_sequence {
+        return None;
+    }
+    if major == b"qt  " {
+        return Some(VideoContainerFormat::Mov);
+    }
+    Some(VideoContainerFormat::Mp4)
+}
+
 /// Detects the container from leading bytes only; file extensions are never trusted.
 #[must_use]
 pub fn detect_video_magic(bytes: &[u8]) -> Option<VideoContainerFormat> {
@@ -147,19 +221,24 @@ pub fn detect_video_magic(bytes: &[u8]) -> Option<VideoContainerFormat> {
         return Some(VideoContainerFormat::Webp);
     }
 
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some(VideoContainerFormat::Apng);
+    }
+
+    if bytes.len() >= 12
+        && bytes[..12]
+            == [
+                0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+            ]
+    {
+        return Some(VideoContainerFormat::Jxl);
+    }
+    if bytes.len() >= 2 && bytes[..2] == [0xFF, 0x0A] {
+        return Some(VideoContainerFormat::Jxl);
+    }
+
     if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-        if bytes.len() >= 12 {
-            let brand = &bytes[8..12];
-            if IMAGE_MAJOR_BRANDS.iter().any(|known| *known == brand) {
-                return None;
-            }
-            return Some(if brand == b"qt  " {
-                VideoContainerFormat::Mov
-            } else {
-                VideoContainerFormat::Mp4
-            });
-        }
-        return Some(VideoContainerFormat::Mp4);
+        return detect_isobmff_video(bytes);
     }
 
     if bytes.len() >= 8
@@ -1879,6 +1958,647 @@ fn probe_webp_video(
     ])
 }
 
+/// Hard ceiling for bounded reads of the new animation containers (512 MiB).
+const ANIMATION_PROBE_BYTE_LIMIT: u64 = 512 * 1024 * 1024;
+/// Pixel ceiling matching the still-image pipeline's decoded-frame budget.
+const ANIMATION_PROBE_PIXEL_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// Converts a non-negative, finite millisecond duration to whole milliseconds.
+/// Invalid or zero values become the 100 ms default used by all animation
+/// probes; the rounding cast is bounded by the explicit finiteness check and a
+/// 1e18 ms ceiling (well below `u64::MAX` but exactly representable in `f64`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "duration is checked finite, non-negative and below 1e18 before conversion"
+)]
+fn animation_duration_ms(value: f64) -> u64 {
+    if !value.is_finite() || value <= 0.0 || value >= 1.0e18 {
+        return 100;
+    }
+    value.round().max(1.0) as u64
+}
+
+/// Reads exactly `file_len` bytes, rejecting files beyond the probe cap before
+/// any allocation. The reserved capacity comes from the validated length so a
+/// hostile size cannot trigger a huge `Vec::resize`.
+fn read_bounded_file(
+    path: &Path,
+    file: File,
+    file_len: u64,
+    label: &str,
+) -> Result<Vec<u8>, ProbeError> {
+    if file_len > ANIMATION_PROBE_BYTE_LIMIT {
+        return Err(invalid_video(
+            path,
+            format!("{label} file exceeds the 512 MiB probe cap"),
+        ));
+    }
+    let capacity = usize::try_from(file_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut limited = file.take(ANIMATION_PROBE_BYTE_LIMIT.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|source| ProbeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > ANIMATION_PROBE_BYTE_LIMIT {
+        return Err(invalid_video(
+            path,
+            format!("{label} file exceeds the 512 MiB probe cap"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Validates an animation canvas against the non-zero and pixel-count rules.
+fn validate_animation_dimensions(
+    path: &Path,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> Result<(), ProbeError> {
+    if width == 0 || height == 0 {
+        return Err(invalid_video(
+            path,
+            format!("{label} canvas has a zero width or height"),
+        ));
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels > ANIMATION_PROBE_PIXEL_LIMIT {
+        return Err(invalid_video(
+            path,
+            format!("{label} pixel count ({pixels}) exceeds the 128 megapixel probe cap"),
+        ));
+    }
+    Ok(())
+}
+
+/// One top-level ISOBMFF box, with its four-byte type and its content slice.
+struct IsoBoxIter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> IsoBoxIter<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for IsoBoxIter<'a> {
+    type Item = ([u8; 4], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos.saturating_add(8) > self.bytes.len() {
+            return None;
+        }
+        let size32 = u32::from_be_bytes([
+            self.bytes[self.pos],
+            self.bytes[self.pos + 1],
+            self.bytes[self.pos + 2],
+            self.bytes[self.pos + 3],
+        ]);
+        let kind = [
+            self.bytes[self.pos + 4],
+            self.bytes[self.pos + 5],
+            self.bytes[self.pos + 6],
+            self.bytes[self.pos + 7],
+        ];
+        let (header, declared) = if size32 == 1 {
+            let raw = self.bytes.get(self.pos + 8..self.pos + 16)?;
+            let large = u64::from_be_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            (16_usize, usize::try_from(large).ok()?)
+        } else if size32 == 0 {
+            (8_usize, self.bytes.len() - self.pos)
+        } else {
+            (8_usize, usize::try_from(size32).ok()?)
+        };
+        if declared < header {
+            return None;
+        }
+        let end = self.pos.checked_add(declared)?;
+        if end > self.bytes.len() {
+            return None;
+        }
+        let content = &self.bytes[self.pos + header..end];
+        self.pos = end;
+        Some((kind, content))
+    }
+}
+
+fn isobmff_child(parent: &[u8], wanted: [u8; 4]) -> Option<&[u8]> {
+    IsoBoxIter::new(parent)
+        .find(|(kind, _)| *kind == wanted)
+        .map(|(_, content)| content)
+}
+
+const ALPHA_AUX_URNS: [&[u8]; 2] = [
+    b"urn:mpeg:hevc:2015:auxid:1",
+    b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+];
+
+/// Reads the ISO/IEC 23008-12 §7.5.3.1 loop indicator and the alpha auxiliary
+/// track shared by animated AVIF and HEIC. A version-1 `elst` with a finite
+/// track duration means a finite repeat count; absent edit lists play once.
+fn isobmff_loop_and_alpha(
+    bytes: &[u8],
+    parser_loop_count: Option<u32>,
+    main_track_id: Option<u32>,
+) -> (AnimationLoop, bool) {
+    let Some(moov) = isobmff_child(bytes, *b"moov") else {
+        return (
+            if parser_loop_count == Some(0) {
+                AnimationLoop::Infinite
+            } else {
+                AnimationLoop::Times(NonZeroU16::MIN)
+            },
+            false,
+        );
+    };
+    let mut loop_count = AnimationLoop::Times(NonZeroU16::MIN);
+    let mut loop_found = false;
+    let mut has_alpha = false;
+    for (_, trak) in IsoBoxIter::new(moov).filter(|(kind, _)| kind == b"trak") {
+        let tkhd = isobmff_child(trak, *b"tkhd").unwrap_or(&[]);
+        let version1 = tkhd.first() == Some(&1);
+        let duration = if version1 {
+            tkhd.get(28..36).map(|raw| {
+                u64::from_be_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ])
+            })
+        } else {
+            tkhd.get(20..24)
+                .map(|raw| u64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+        };
+        if !loop_found
+            && let Some(elst) =
+                isobmff_child(trak, *b"edts").and_then(|edts| isobmff_child(edts, *b"elst"))
+            && elst.len() >= 12
+        {
+            let flags = u32::from_be_bytes([0, elst[1], elst[2], elst[3]]);
+            if flags & 1 != 0 {
+                loop_found = true;
+                if parser_loop_count == Some(0) {
+                    loop_count = AnimationLoop::Infinite;
+                } else {
+                    let media_duration = if elst[0] == 1 {
+                        elst.get(8..16).map(|raw| {
+                            u64::from_be_bytes([
+                                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                            ])
+                        })
+                    } else {
+                        elst.get(8..12).map(|raw| {
+                            u64::from(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                        })
+                    };
+                    let indefinite = duration.is_none()
+                        || duration == Some(0)
+                        || duration == Some(u64::from(u32::MAX))
+                        || duration == Some(u64::MAX)
+                        || media_duration.is_none_or(|value| value == 0);
+                    loop_count = if indefinite {
+                        AnimationLoop::Infinite
+                    } else {
+                        let plays = (duration.unwrap_or(1) / media_duration.unwrap_or(1))
+                            .clamp(1, u64::from(u16::MAX));
+                        let plays = u16::try_from(plays).unwrap_or(u16::MAX);
+                        AnimationLoop::Times(NonZeroU16::new(plays).unwrap_or(NonZeroU16::MIN))
+                    };
+                }
+            }
+        }
+        let handler_auxv = isobmff_child(trak, *b"mdia")
+            .and_then(|mdia| isobmff_child(mdia, *b"hdlr"))
+            .is_some_and(|hdlr| hdlr.get(8..12) == Some(&b"auxv"[..]));
+        let auxl_references_main = isobmff_child(trak, *b"tref")
+            .and_then(|tref| isobmff_child(tref, *b"auxl"))
+            .is_some_and(|auxl| {
+                auxl.as_chunks::<4>().0.iter().any(|raw| {
+                    let id = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    main_track_id.is_none_or(|main| id == main)
+                })
+            });
+        if handler_auxv && auxl_references_main {
+            has_alpha = true;
+        }
+        if ALPHA_AUX_URNS
+            .iter()
+            .any(|urn| trak.windows(urn.len()).any(|window| window == *urn))
+        {
+            has_alpha = true;
+        }
+    }
+    (loop_count, has_alpha)
+}
+
+/// Probes animated and still PNG files with a seek-based chunk walk. Only
+/// fixed-size chunk prefixes are read, so the probe stays O(1) in RAM.
+#[allow(clippy::too_many_lines)]
+fn probe_apng_video(
+    path: &Path,
+    file: &mut File,
+    file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    let mut signature = [0_u8; 8];
+    read_chunk_at(path, file, 0, &mut signature)?;
+    if signature != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Err(invalid_video(path, "invalid PNG signature"));
+    }
+
+    let mut canvas = None;
+    let mut trns = false;
+    let mut actl = None;
+    let mut frames = 0_u64;
+    let mut total_ms = 0_u64;
+    let mut pos = 8_u64;
+    while pos.saturating_add(8) <= file_len {
+        let mut header = [0_u8; 8];
+        read_chunk_at(path, file, pos, &mut header)?;
+        let length = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let kind = [header[4], header[5], header[6], header[7]];
+        let payload_start = pos.saturating_add(8);
+        let payload_end = payload_start
+            .checked_add(length)
+            .ok_or_else(|| invalid_video(path, "PNG chunk length overflows"))?;
+        let chunk_end = payload_end
+            .checked_add(4)
+            .ok_or_else(|| invalid_video(path, "PNG chunk CRC offset overflows"))?;
+        if chunk_end > file_len {
+            return Err(invalid_video(
+                path,
+                "PNG chunk extends past the end of the file",
+            ));
+        }
+        match &kind {
+            b"IHDR" => {
+                if length < 13 || canvas.is_some() {
+                    return Err(invalid_video(path, "PNG IHDR is missing or duplicated"));
+                }
+                let mut ihdr = [0_u8; 13];
+                read_chunk_at(path, file, payload_start, &mut ihdr)?;
+                let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
+                let height = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
+                if ihdr[9] > 6 || ihdr[10] != 0 || ihdr[11] != 0 || ihdr[12] > 1 {
+                    return Err(invalid_video(
+                        path,
+                        "PNG IHDR has an invalid encoding field",
+                    ));
+                }
+                validate_animation_dimensions(path, "PNG", width, height)?;
+                canvas = Some((width, height, ihdr[9]));
+            }
+            b"tRNS" => trns = true,
+            b"acTL" => {
+                if length < 8 || actl.is_some() {
+                    return Err(invalid_video(path, "PNG acTL is truncated or duplicated"));
+                }
+                let mut raw = [0_u8; 8];
+                read_chunk_at(path, file, payload_start, &mut raw)?;
+                let num_frames = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let num_plays = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                if num_frames == 0 {
+                    return Err(invalid_video(path, "APNG acTL declares zero frames"));
+                }
+                actl = Some(if num_plays == 0 {
+                    AnimationLoop::Infinite
+                } else {
+                    AnimationLoop::Times(
+                        NonZeroU16::new(u16::try_from(num_plays).unwrap_or(u16::MAX))
+                            .unwrap_or(NonZeroU16::MIN),
+                    )
+                });
+            }
+            b"fcTL" => {
+                if length < 26 {
+                    return Err(invalid_video(path, "APNG fcTL is truncated"));
+                }
+                let (canvas_w, canvas_h, _) =
+                    canvas.ok_or_else(|| invalid_video(path, "APNG fcTL appears before IHDR"))?;
+                let mut raw = [0_u8; 26];
+                read_chunk_at(path, file, payload_start, &mut raw)?;
+                let width = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let height = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                let x_offset = u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                let y_offset = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]);
+                if width == 0
+                    || height == 0
+                    || x_offset.checked_add(width).is_none_or(|end| end > canvas_w)
+                    || y_offset
+                        .checked_add(height)
+                        .is_none_or(|end| end > canvas_h)
+                {
+                    return Err(invalid_video(
+                        path,
+                        "APNG frame rectangle does not fit the canvas",
+                    ));
+                }
+                if raw[24] > 2 || raw[25] > 1 {
+                    return Err(invalid_video(
+                        path,
+                        "APNG frame has an invalid dispose or blend operation",
+                    ));
+                }
+                let delay_num = u16::from_be_bytes([raw[20], raw[21]]);
+                let delay_den = u16::from_be_bytes([raw[22], raw[23]]);
+                let denominator = if delay_den == 0 {
+                    100
+                } else {
+                    u32::from(delay_den)
+                };
+                let ms = if delay_num == 0 {
+                    100
+                } else {
+                    u32::from(delay_num)
+                        .saturating_mul(1000)
+                        .checked_div(denominator)
+                        .unwrap_or(100)
+                        .max(1)
+                };
+                total_ms = total_ms.saturating_add(u64::from(ms));
+                frames = frames.saturating_add(1);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = chunk_end;
+    }
+
+    let (width, height, color_type) =
+        canvas.ok_or_else(|| invalid_video(path, "PNG has no IHDR chunk"))?;
+    let (loop_count, duration_ms, has_alpha) = match actl {
+        Some(loop_count) => {
+            if frames == 0 {
+                return Err(invalid_video(path, "APNG has no fcTL frame header"));
+            }
+            (loop_count, total_ms, trns || matches!(color_type, 4 | 6))
+        }
+        None => (
+            AnimationLoop::Infinite,
+            100_u64,
+            trns || matches!(color_type, 4 | 6),
+        ),
+    };
+    Ok(vec![
+        VideoStreamInfo::new(
+            VideoCodec::Apng,
+            VideoStreamKind::Video,
+            Some(width),
+            Some(height),
+            None,
+            None,
+            1,
+            1000,
+            Some(duration_ms),
+            None,
+        )
+        .with_animation(AnimationMeta::new(loop_count, has_alpha)),
+    ])
+}
+
+/// Probes animated and still JPEG XL streams. Frame scanning reads headers
+/// only (`scan_frames_only`), never allocating decoded pixel buffers.
+fn probe_jxl_video(
+    path: &Path,
+    file: File,
+    file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    use jxl::api::JxlBitstreamInput;
+    if file_len > ANIMATION_PROBE_BYTE_LIMIT {
+        return Err(invalid_video(
+            path,
+            "JPEG XL file exceeds the 512 MiB probe cap",
+        ));
+    }
+    let mut reader = BufReader::new(file.take(ANIMATION_PROBE_BYTE_LIMIT));
+    let mut options = jxl::api::JxlDecoderOptions::default();
+    options.sample_limit = Some(usize::try_from(ANIMATION_PROBE_PIXEL_LIMIT).unwrap_or(usize::MAX));
+    options.scan_frames_only = true;
+    let mut decoder = jxl::api::JxlDecoder::new(options);
+    let mut basic = None;
+    loop {
+        match decoder.process(&mut reader, None, None) {
+            Ok(jxl::api::Event::BasicInfo) => {
+                basic = decoder.basic_info().cloned();
+            }
+            Ok(jxl::api::Event::NeedMoreInput { .. }) => {
+                let remaining = reader.available_bytes().map_err(|source| ProbeError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                if remaining == 0 {
+                    return Err(invalid_video(path, "truncated JPEG XL stream"));
+                }
+            }
+            Ok(jxl::api::Event::Complete) => break,
+            Ok(jxl::api::Event::FrameHeader | jxl::api::Event::FrameComplete { .. }) => {}
+            Err(err) => {
+                return Err(invalid_video(
+                    path,
+                    format!("invalid JPEG XL stream: {err}"),
+                ));
+            }
+        }
+    }
+    let basic =
+        basic.ok_or_else(|| invalid_video(path, "JPEG XL has no basic image information"))?;
+    let (width, height) = basic.size;
+    let width = u32::try_from(width)
+        .map_err(|_| invalid_video(path, format!("JPEG XL width {width} is too large")))?;
+    let height = u32::try_from(height)
+        .map_err(|_| invalid_video(path, format!("JPEG XL height {height} is too large")))?;
+    validate_animation_dimensions(path, "JPEG XL", width, height)?;
+    let has_alpha = basic
+        .extra_channels
+        .iter()
+        .any(|channel| channel.ec_type == jxl::api::ExtraChannel::Alpha)
+        || decoder
+            .current_pixel_format()
+            .is_some_and(|format| format.color_type.has_alpha());
+
+    let (loop_count, duration_ms) = match basic.animation {
+        Some(animation) => {
+            let scanned = decoder.scanned_frames();
+            if scanned.is_empty() {
+                return Err(invalid_video(
+                    path,
+                    "animated JPEG XL has no visible frames",
+                ));
+            }
+            let total = scanned.iter().fold(0_u64, |sum, frame| {
+                sum.saturating_add(animation_duration_ms(frame.duration_ms))
+            });
+            let loop_count = if animation.num_loops == 0 {
+                AnimationLoop::Infinite
+            } else {
+                AnimationLoop::Times(
+                    NonZeroU16::new(u16::try_from(animation.num_loops).unwrap_or(u16::MAX))
+                        .unwrap_or(NonZeroU16::MIN),
+                )
+            };
+            (loop_count, total)
+        }
+        None => (AnimationLoop::Infinite, 100_u64),
+    };
+    Ok(vec![
+        VideoStreamInfo::new(
+            VideoCodec::Jxl,
+            VideoStreamKind::Video,
+            Some(width),
+            Some(height),
+            None,
+            None,
+            1,
+            1000,
+            Some(duration_ms),
+            None,
+        )
+        .with_animation(AnimationMeta::new(loop_count, has_alpha)),
+    ])
+}
+
+/// AVIF dimensions come from the primary item, or from the derived grid when
+/// the image is tiled.
+fn avif_dimensions(parser: &zenavif_parse::AvifParser<'_>) -> Result<(u32, u32), String> {
+    if let Some(grid) = parser.grid_config() {
+        return Ok((grid.output_width, grid.output_height));
+    }
+    let meta = parser
+        .primary_metadata()
+        .map_err(|err| format!("invalid AVIF primary item: {err}"))?;
+    Ok((meta.max_frame_width.get(), meta.max_frame_height.get()))
+}
+
+/// Probes animated and still AVIF from a bounded in-memory parse of the boxes.
+fn probe_avif_video(
+    path: &Path,
+    file: File,
+    file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    let bytes = read_bounded_file(path, file, file_len, "AVIF")?;
+    let config = zenavif_parse::DecodeConfig::default()
+        .lenient(true)
+        .with_peak_memory_limit(ANIMATION_PROBE_BYTE_LIMIT)
+        .with_total_megapixels_limit(128);
+    let parser = zenavif_parse::AvifParser::from_bytes_with_config(
+        &bytes,
+        &config,
+        &zenavif_parse::Unstoppable,
+    )
+    .map_err(|err| invalid_video(path, format!("invalid AVIF container: {err}")))?;
+
+    let (width, height) = avif_dimensions(&parser).map_err(|reason| invalid_video(path, reason))?;
+    validate_animation_dimensions(path, "AVIF", width, height)?;
+
+    let (loop_count, duration_ms, has_alpha) = if let Some(animation) = parser.animation_info() {
+        if animation.frame_count == 0 {
+            return Err(invalid_video(path, "animated AVIF declares zero frames"));
+        }
+        let mut total = 0_u64;
+        for frame in parser.frames() {
+            let frame =
+                frame.map_err(|err| invalid_video(path, format!("invalid AVIF frame: {err}")))?;
+            let ms = u64::from(frame.duration_ms);
+            total = total.saturating_add(if ms == 0 { 100 } else { ms });
+        }
+        let (loop_count, aux_alpha) =
+            isobmff_loop_and_alpha(&bytes, Some(animation.loop_count), None);
+        (loop_count, total, animation.has_alpha || aux_alpha)
+    } else {
+        let alpha = parser
+            .alpha_metadata()
+            .transpose()
+            .map_err(|err| invalid_video(path, format!("invalid AVIF alpha item: {err}")))?
+            .is_some();
+        (AnimationLoop::Infinite, 100_u64, alpha)
+    };
+    Ok(vec![
+        VideoStreamInfo::new(
+            VideoCodec::Avif,
+            VideoStreamKind::Video,
+            Some(width),
+            Some(height),
+            None,
+            None,
+            1,
+            1000,
+            Some(duration_ms),
+            None,
+        )
+        .with_animation(AnimationMeta::new(loop_count, has_alpha)),
+    ])
+}
+
+/// Probes HEIC image sequences and still HEIC headers with bounded reads.
+fn probe_heic_video(
+    path: &Path,
+    file: File,
+    file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    let bytes = read_bounded_file(path, file, file_len, "HEIC")?;
+    match heifer::read_sequence(&bytes) {
+        Ok(Some(sequence)) => {
+            if sequence.frames.is_empty() {
+                return Err(invalid_video(path, "HEIC sequence has no frames"));
+            }
+            validate_animation_dimensions(path, "HEIC", sequence.width, sequence.height)?;
+            let total = sequence.frames.iter().fold(0_u64, |sum, frame| {
+                sum.saturating_add(animation_duration_ms(frame.duration * 1000.0))
+            });
+            let (loop_count, has_alpha) =
+                isobmff_loop_and_alpha(&bytes, None, Some(sequence.track_id));
+            Ok(vec![
+                VideoStreamInfo::new(
+                    VideoCodec::Heic,
+                    VideoStreamKind::Video,
+                    Some(sequence.width),
+                    Some(sequence.height),
+                    None,
+                    None,
+                    1,
+                    1000,
+                    Some(total),
+                    None,
+                )
+                .with_animation(AnimationMeta::new(loop_count, has_alpha)),
+            ])
+        }
+        Ok(None) => {
+            // A still HEIC has no sequence track; reuse the still-image header
+            // probe (which parses the primary item with heifer) for dimensions
+            // and alpha, then describe it as one 100 ms frame.
+            let still = crate::probe_image_with_alpha(path)
+                .map_err(|err| invalid_video(path, format!("invalid still HEIC header: {err}")))?;
+            let width = still.dimensions.width().get();
+            let height = still.dimensions.height().get();
+            validate_animation_dimensions(path, "HEIC", width, height)?;
+            Ok(vec![
+                VideoStreamInfo::new(
+                    VideoCodec::Heic,
+                    VideoStreamKind::Video,
+                    Some(width),
+                    Some(height),
+                    None,
+                    None,
+                    1,
+                    1000,
+                    Some(100),
+                    None,
+                )
+                .with_animation(AnimationMeta::new(AnimationLoop::Infinite, still.has_alpha)),
+            ])
+        }
+        Err(err) => Err(invalid_video(path, format!("invalid HEIC sequence: {err}"))),
+    }
+}
+
 // Each container family validates its codec-specific headers in one pass.
 #[allow(clippy::too_many_lines)]
 fn probe_containr(
@@ -1994,6 +2714,10 @@ fn probe_containr(
         VideoContainerFormat::Ts => probe_ts(path, &mut file, file_len)?,
         VideoContainerFormat::Gif => probe_gif_video(path, file)?,
         VideoContainerFormat::Webp => probe_webp_video(path, &mut file, file_len)?,
+        VideoContainerFormat::Apng => probe_apng_video(path, &mut file, file_len)?,
+        VideoContainerFormat::Jxl => probe_jxl_video(path, file, file_len)?,
+        VideoContainerFormat::Avif => probe_avif_video(path, file, file_len)?,
+        VideoContainerFormat::Heic => probe_heic_video(path, file, file_len)?,
     };
     Ok(streams)
 }
@@ -2028,7 +2752,7 @@ pub fn probe_video(path: &Path) -> Result<ProbedVideo, ProbeError> {
     let format = detect_video_magic(&prefix[..filled]).ok_or_else(|| {
         invalid_video(
             path,
-            "unrecognized container magic bytes (expected MP4, MKV, WebM, MOV, AVI, TS, GIF, or WebP)",
+            "unrecognized container magic bytes (expected MP4, MKV, WebM, MOV, AVI, TS, GIF, WebP, APNG, JXL, AVIF, or HEIC)",
         )
     })?;
     let streams = probe_containr(path, format, file, metadata.len())?;
@@ -2161,7 +2885,7 @@ fn prepare_directory_batch(
         if !probed.format.supports_remux() {
             return Err(invalid_video(
                 &source,
-                "GIF and WebP sources cannot be stream-copied; use `fastconv video`",
+                "animation sources cannot be stream-copied; use `fastconv video`",
             ));
         }
         let stem = source
@@ -2255,7 +2979,7 @@ pub fn prepare_video_batch(
     if !probed.format.supports_remux() {
         return Err(invalid_video(
             source,
-            "GIF and WebP sources cannot be stream-copied; use `fastconv video`",
+            "animation sources cannot be stream-copied; use `fastconv video`",
         ));
     }
     for stream in &probed.streams {
@@ -2622,12 +3346,9 @@ pub fn prepare_video_transcode_batch_with_options(
         Some(RequestedVideoCodec::Encode(codec)) => codec,
         _ => output_format.default_video_codec(),
     };
-    // GIF/WebP have no bitrate-aware encoder. Check the resolved codec *and*
-    // the container so an implicit animation default is rejected as well.
-    if matches!(rate_control, VideoRateControl::Bitrate(_))
-        && (matches!(encode_codec, TargetVideoCodec::Gif | TargetVideoCodec::Webp)
-            || !output_format.supports_audio())
-    {
+    // Animation codecs have no bitrate-aware encoder. Check the resolved codec
+    // so an implicit animation default is rejected as well.
+    if matches!(rate_control, VideoRateControl::Bitrate(_)) && encode_codec.is_animation() {
         return Err(DomainError::UnsupportedVideoPipeline {
             codec: encode_codec.as_video_codec(),
             backend,
@@ -2784,6 +3505,7 @@ mod tests {
     use super::*;
     use fastconv_domain::{AudioBitrate, AudioChannels, AudioSampleRate, VideoBitrate};
     use std::io::{Read, Seek, SeekFrom};
+    use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2810,6 +3532,10 @@ mod tests {
             TargetVideoCodec::Hevc => VideoEncodeMode::NvencHevc { rate_control },
             TargetVideoCodec::Gif => VideoEncodeMode::CpuGif { quality },
             TargetVideoCodec::Webp => VideoEncodeMode::CpuWebp { quality },
+            TargetVideoCodec::Apng => VideoEncodeMode::CpuApng { quality },
+            TargetVideoCodec::Jxl => VideoEncodeMode::CpuJxl { quality },
+            TargetVideoCodec::Avif => VideoEncodeMode::CpuAvif { quality },
+            TargetVideoCodec::Heic => VideoEncodeMode::CpuHeic { quality },
         })
     }
 
@@ -3169,11 +3895,46 @@ mod tests {
             detect_video_magic(&ftyp(*b"qt  ")),
             Some(VideoContainerFormat::Mov)
         );
-        for brand in [
-            b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"jxl ",
-        ] {
+        for brand in [b"avif", b"avis"] {
+            assert_eq!(
+                detect_video_magic(&ftyp(*brand)),
+                Some(VideoContainerFormat::Avif),
+                "brand {brand:?}"
+            );
+        }
+        for brand in [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"] {
+            assert_eq!(
+                detect_video_magic(&ftyp(*brand)),
+                Some(VideoContainerFormat::Heic),
+                "brand {brand:?}"
+            );
+        }
+        assert_eq!(
+            detect_video_magic(&ftyp(*b"jxl ")),
+            Some(VideoContainerFormat::Jxl)
+        );
+        for brand in [b"mif1", b"mif2", b"msf1", b"miaf"] {
             assert_eq!(detect_video_magic(&ftyp(*brand)), None, "brand {brand:?}");
         }
+        // Generic image-sequence brands are classified by compatible brands.
+        for (major, compatible, expected) in [
+            (*b"mif1", *b"avif", Some(VideoContainerFormat::Avif)),
+            (*b"mif1", *b"heic", Some(VideoContainerFormat::Heic)),
+            (*b"msf1", *b"msf1", Some(VideoContainerFormat::Heic)),
+            (*b"miaf", *b"isom", None),
+        ] {
+            let mut bytes = 20_u32.to_be_bytes().to_vec();
+            bytes.extend_from_slice(b"ftyp");
+            bytes.extend_from_slice(&major);
+            bytes.extend_from_slice(&[0, 0, 0, 0]);
+            bytes.extend_from_slice(&compatible);
+            assert_eq!(
+                detect_video_magic(&bytes),
+                expected,
+                "{major:?}/{compatible:?}"
+            );
+        }
+        // A truncated `ftyp` box and the 64-bit largesize form must not panic.
         let mut bare = 8_u32.to_be_bytes().to_vec();
         bare.extend_from_slice(b"ftyp");
         assert_eq!(detect_video_magic(&bare), Some(VideoContainerFormat::Mp4));
@@ -3182,6 +3943,154 @@ mod tests {
             bytes[4..8].copy_from_slice(box_type);
             assert_eq!(detect_video_magic(&bytes), Some(VideoContainerFormat::Mov));
         }
+    }
+
+    /// Tuple layout: `width`, `height`, `x_offset`, `y_offset`, `delay_num`,
+    /// `delay_den`, `dispose`, `blend`.
+    type ApngTestFrame = (u32, u32, u32, u32, u16, u16, u8, u8);
+
+    /// Minimal PNG/APNG byte stream containing only the chunks the probe reads.
+    /// CRC values are zero because the header walk never validates them.
+    fn synthetic_png(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        actl: Option<(u32, u32)>,
+        frames: &[ApngTestFrame],
+    ) -> Vec<u8> {
+        fn chunk(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(0).to_be_bytes());
+            out.extend_from_slice(&kind);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&[0; 4]);
+            out
+        }
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        out.extend_from_slice(&chunk(*b"IHDR", &ihdr));
+        if let Some((num_frames, num_plays)) = actl {
+            let mut body = Vec::with_capacity(8);
+            body.extend_from_slice(&num_frames.to_be_bytes());
+            body.extend_from_slice(&num_plays.to_be_bytes());
+            out.extend_from_slice(&chunk(*b"acTL", &body));
+        }
+        for (index, &(w, h, x, y, delay_num, delay_den, dispose, blend)) in
+            frames.iter().enumerate()
+        {
+            let mut body = Vec::with_capacity(26);
+            body.extend_from_slice(&u32::try_from(index + 1).unwrap_or(1).to_be_bytes());
+            body.extend_from_slice(&w.to_be_bytes());
+            body.extend_from_slice(&h.to_be_bytes());
+            body.extend_from_slice(&x.to_be_bytes());
+            body.extend_from_slice(&y.to_be_bytes());
+            body.extend_from_slice(&delay_num.to_be_bytes());
+            body.extend_from_slice(&delay_den.to_be_bytes());
+            body.extend_from_slice(&[dispose, blend]);
+            out.extend_from_slice(&chunk(*b"fcTL", &body));
+            out.extend_from_slice(&chunk(*b"IDAT", &[0]));
+        }
+        out.extend_from_slice(&chunk(*b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn detects_png_and_jxl_magic() {
+        assert_eq!(
+            detect_video_magic(&synthetic_png(8, 8, 6, None, &[])),
+            Some(VideoContainerFormat::Apng)
+        );
+        assert_eq!(
+            detect_video_magic(&[0xFF, 0x0A, 0x00, 0x01]),
+            Some(VideoContainerFormat::Jxl)
+        );
+        assert_eq!(
+            detect_video_magic(&[
+                0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A
+            ]),
+            Some(VideoContainerFormat::Jxl)
+        );
+    }
+
+    #[test]
+    fn probes_animated_and_still_apng() -> Result<(), Box<dyn std::error::Error>> {
+        let animated = temp_file(
+            "animated-apng",
+            &synthetic_png(
+                32,
+                24,
+                6,
+                Some((2, 0)),
+                &[(32, 24, 0, 0, 10, 100, 0, 0), (16, 12, 8, 4, 0, 0, 1, 1)],
+            ),
+        )?;
+        let probed = probe_video(&animated)?;
+        assert_eq!(probed.format, VideoContainerFormat::Apng);
+        let stream = &probed.streams[0];
+        assert_eq!(stream.codec(), VideoCodec::Apng);
+        assert_eq!(stream.width().map(NonZeroU32::get), Some(32));
+        assert_eq!(stream.height().map(NonZeroU32::get), Some(24));
+        assert_eq!(stream.timebase(), (1, 1000));
+        assert_eq!(stream.duration(), Some(200));
+        let meta = stream
+            .animation()
+            .ok_or("animated APNG must carry animation metadata")?;
+        assert_eq!(meta.loop_count(), AnimationLoop::Infinite);
+        assert!(meta.has_alpha());
+
+        let finite = temp_file(
+            "apng-finite-loop",
+            &synthetic_png(8, 6, 2, Some((1, 3)), &[(8, 6, 0, 0, 5, 10, 2, 0)]),
+        )?;
+        let probed = probe_video(&finite)?;
+        let meta = probed.streams[0]
+            .animation()
+            .ok_or("animated APNG must carry animation metadata")?;
+        assert_eq!(
+            meta.loop_count(),
+            AnimationLoop::Times(NonZeroU16::new(3).ok_or("non-zero loop count")?)
+        );
+        assert!(!meta.has_alpha());
+
+        let still = temp_file("still-png", &synthetic_png(8, 6, 2, None, &[]))?;
+        let probed = probe_video(&still)?;
+        assert_eq!(probed.format, VideoContainerFormat::Apng);
+        assert_eq!(probed.streams[0].duration(), Some(100));
+        assert_eq!(
+            probed.streams[0]
+                .animation()
+                .ok_or("still PNG must carry animation metadata")?
+                .loop_count(),
+            AnimationLoop::Infinite
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_apng_frames() -> Result<(), Box<dyn std::error::Error>> {
+        for (label, bytes) in [
+            (
+                "outside",
+                synthetic_png(8, 8, 6, Some((1, 0)), &[(9, 8, 0, 0, 1, 10, 0, 0)]),
+            ),
+            (
+                "dispose",
+                synthetic_png(8, 8, 6, Some((1, 0)), &[(8, 8, 0, 0, 1, 10, 3, 0)]),
+            ),
+            (
+                "blend",
+                synthetic_png(8, 8, 6, Some((1, 0)), &[(8, 8, 0, 0, 1, 10, 0, 2)]),
+            ),
+            ("zero-frames", synthetic_png(8, 8, 6, Some((0, 0)), &[])),
+            ("no-fctl", synthetic_png(8, 8, 6, Some((1, 0)), &[])),
+        ] {
+            let path = temp_file(label, &bytes)?;
+            assert!(probe_video(&path).is_err(), "must reject {label}");
+        }
+        Ok(())
     }
 
     fn riff_chunk(id: [u8; 4], payload: &[u8]) -> Vec<u8> {

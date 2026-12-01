@@ -16,8 +16,8 @@ pub(crate) const STACK_HELP: &str = r"fastconv stack - encode a stack of still i
 
 Usage:
   fastconv stack <image-dir | img1 img2 ...> <target>
-                  [--fps <N>] [--to <gif|webp|mp4|mkv|webm|mov|avi|ts>]
-                  [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp>]
+                  [--fps <N>] [--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>]
+                  [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]
                   [--quality <0..=100> | --vbitrate <rate>]
                   [--loop <infinite|N>] [--threads <N>]
                   [--backend <auto|cpu|nvenc>]
@@ -40,16 +40,16 @@ Options:
                          header (about >=0.000233 fps)
    --to <format>         Output container; inferred from the target extension
                          when omitted, and rejected if it conflicts with that
-                         extension. Supports gif, webp, mp4, mkv, webm, mov,
-                         avi and ts (with m4v, qt, m2ts and mts aliases)
+                         extension. Supports gif, webp, apng/png, jxl, avif,
+                         heic/heif, mp4, mkv, webm, mov, avi and ts (m4v, qt, m2ts, mts aliases)
    --vcodec <codec>      Video codec: h264, hevc (h265), av1, vp9, mjpeg, gif,
-                         webp. Defaults per container (mp4/mkv/mov/avi/ts:
-                         h264; webm: vp9; gif/webp: their animation codec).
+                         webp, apng/png, jxl, avif, heic/heif. Defaults per container (mp4/mkv/mov/avi/ts:
+                         h264; webm: vp9; animation containers: their animation codec).
                          'copy' is rejected: a stack has no source bitstream
    --quality <0..=100>   Encoding quality (default 80); mutually exclusive with
                          --vbitrate. MJPEG is quality-driven and accepts it
    --vbitrate <rate>     Target video bitrate (e.g. 500k, 2M); rejected for
-                         gif, webp and mjpeg, and mutually exclusive with
+                         animation formats and mjpeg, and mutually exclusive with
                          --quality
    --loop <infinite|N>   infinite (or 0) loops forever; 1..=65535 plays N times
                          (default: infinite). Animation containers only: a

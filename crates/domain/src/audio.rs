@@ -35,7 +35,12 @@ impl VideoAudioContainer {
             VideoContainerFormat::Webm => Some(Self::Webm),
             VideoContainerFormat::Avi => Some(Self::Avi),
             VideoContainerFormat::Ts => Some(Self::Ts),
-            VideoContainerFormat::Gif | VideoContainerFormat::Webp => None,
+            VideoContainerFormat::Gif
+            | VideoContainerFormat::Webp
+            | VideoContainerFormat::Apng
+            | VideoContainerFormat::Jxl
+            | VideoContainerFormat::Avif
+            | VideoContainerFormat::Heic => None,
         }
     }
 

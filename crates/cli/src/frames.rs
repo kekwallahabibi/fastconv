@@ -19,12 +19,12 @@ Usage:
                   [--start <N>] [--end <N>] [--threads <N>] [--backend <auto|cpu>]
 
 Arguments:
-  <source>              Video or animated GIF/WebP source file
+  <source>              Video or animated GIF/WebP/APNG/JXL/AVIF/HEIC source file
   <output-dir>          Directory receiving frame_000001.<ext>, frame_000002.<ext>, ...
 
 Options:
   --to <format>         Output image format (default: png): png, jpeg, webp, qoi,
-                        bmp, tiff, jxl, avif, gif, ico, pnm, heic
+                        bmp, tiff, jxl, avif, gif, ico, pnm, heic/heif
   --quality <0..=100>   Lossy quality (default 80 for lossy formats); mutually
                         exclusive with --lossless
   --lossless            Lossless encoding; mutually exclusive with --quality
@@ -341,6 +341,16 @@ mod tests {
                 backend: HardwareBackend::Cpu,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_heif_alias_for_still_heic_output() -> Result<(), String> {
+        let FramesCommand::Run(parsed) = parse_frames_args(&["in.mp4", "out", "--to", "heif"])?
+        else {
+            return Err("expected FramesCommand::Run".to_owned());
+        };
+        assert_eq!(parsed.to, Some(ImageOutputFormat::Heic));
         Ok(())
     }
 

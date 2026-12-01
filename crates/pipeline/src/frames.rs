@@ -1735,7 +1735,12 @@ mod tests {
             VideoContainerFormat::Webm => VideoEncodeMode::CpuVp9 {
                 rate_control: VideoRateControl::Quality(VideoQuality::DEFAULT),
             },
-            VideoContainerFormat::Gif | VideoContainerFormat::Webp => {
+            VideoContainerFormat::Gif
+            | VideoContainerFormat::Webp
+            | VideoContainerFormat::Apng
+            | VideoContainerFormat::Jxl
+            | VideoContainerFormat::Avif
+            | VideoContainerFormat::Heic => {
                 return Err("animation fixtures use encode_animation_stream".into());
             }
         };

@@ -100,7 +100,7 @@ fn resolve_target_format(
         (Some(requested), _) | (None, Some(requested)) => Ok(requested),
         (None, None) => Err(ProbeError::UnsupportedTargetFormat {
             path: target.to_path_buf(),
-            expected: "gif, webp, mp4, mkv, webm, mov, avi, or ts (pass --to <format>)",
+            expected: "gif, webp, apng/png, jxl, avif, heic/heif, mp4, mkv, webm, mov, avi, or ts (pass --to <format>)",
         }),
     }
 }
@@ -112,10 +112,7 @@ fn hardware_needed(
     codec: Option<TargetVideoCodec>,
     container: VideoContainerFormat,
 ) -> bool {
-    if matches!(
-        container,
-        VideoContainerFormat::Gif | VideoContainerFormat::Webp
-    ) {
+    if container.is_animation() {
         return false;
     }
     let effective = codec.unwrap_or_else(|| container.default_video_codec());
@@ -677,7 +674,7 @@ mod tests {
             std::slice::from_ref(&a),
             &a,
             StackFps::DEFAULT,
-            Some(VideoContainerFormat::Gif),
+            Some(VideoContainerFormat::Apng),
             VideoQuality::DEFAULT,
             AnimationLoop::Infinite,
             None,

@@ -2872,9 +2872,14 @@ pub(crate) fn encode_video_cpu(
         VideoEncodeMode::CpuMjpeg { quality } => {
             cpu_mjpeg(path, frames, quality, track_index, fps_num, fps_den)
         }
-        VideoEncodeMode::CpuGif { .. } | VideoEncodeMode::CpuWebp { .. } => Err(encode_error(
+        VideoEncodeMode::CpuGif { .. }
+        | VideoEncodeMode::CpuWebp { .. }
+        | VideoEncodeMode::CpuApng { .. }
+        | VideoEncodeMode::CpuJxl { .. }
+        | VideoEncodeMode::CpuAvif { .. }
+        | VideoEncodeMode::CpuHeic { .. } => Err(encode_error(
             path,
-            "animated GIF/WebP frames must be encoded by the animation path, not the frame encoder",
+            "animation frames must be encoded by the animation path, not the frame encoder",
         )),
         VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => Err(encode_error(
             path,
