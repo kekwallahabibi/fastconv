@@ -1106,10 +1106,12 @@ where
                 .iter()
                 .any(|pixel| pixel[3] != u8::MAX)
         });
-    // One high-water counter charges every buffer that stays live during the
-    // sequence encode: buffered raw frames, the padded codec picture, colour
-    // conversion scratch and retained packets. Each used to have its own
-    // ANIM_MEMORY_LIMIT check, so they could coexist above the single cap.
+    // One counter charges every buffer that is live at a given moment: buffered
+    // raw frames, the padded codec picture, colour conversion scratch and
+    // retained packets. Each used to have its own ANIM_MEMORY_LIMIT check, so
+    // they could coexist above the single cap. Transient buffers release their
+    // charge when dropped, so a long sequence is checked against the real
+    // simultaneous working set rather than the sum of every transient buffer.
     let mut live_bytes = used;
     let (color, color_config) = encode_av1_sequence(
         path,
@@ -1267,6 +1269,13 @@ fn charge_avif_memory(path: &Path, live_bytes: &mut u64, bytes: u64) -> Result<(
     Ok(())
 }
 
+/// Releases a charge once its buffer is dropped. Charge/release pairs in this
+/// module are balanced; saturating subtraction is a defensive guard against a
+/// future bookkeeping mistake so the counter can never underflow or panic.
+fn release_avif_memory(live_bytes: &mut u64, bytes: u64) {
+    *live_bytes = live_bytes.saturating_sub(bytes);
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "source/coded geometry, quality, threads, frames, layout, alpha mode and shared live-byte budget are one encoder pass"
@@ -1303,11 +1312,8 @@ fn encode_av1_sequence(
         .checked_mul(ch)
         .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or_else(|| encode_error(path, "AVIF padded frame length overflow"))?;
-    charge_avif_memory(
-        path,
-        live_bytes,
-        u64::try_from(padded_len).unwrap_or(u64::MAX),
-    )?;
+    let padded_bytes = u64::try_from(padded_len).unwrap_or(u64::MAX);
+    charge_avif_memory(path, live_bytes, padded_bytes)?;
     let mut padded = vec![0_u8; padded_len];
     let mut packets = Vec::new();
     for pixels in frames {
@@ -1353,6 +1359,9 @@ fn encode_av1_sequence(
     }
     ctx.flush();
     drain_packets(path, &mut ctx, &mut packets, live_bytes)?;
+    // `padded` is dropped at return. Release its charge so a second (alpha)
+    // pass charges only its own picture, not a stale copy of this one.
+    release_avif_memory(live_bytes, padded_bytes);
     Ok((packets, config))
 }
 
@@ -1452,7 +1461,8 @@ fn fill_color_plane(
         .checked_add(chroma_len)
         .and_then(|sum| sum.checked_add(chroma_len))
         .ok_or_else(|| encode_error(path, "AVIF YUV scratch overflow"))?;
-    charge_avif_memory(path, live_bytes, u64::try_from(total).unwrap_or(u64::MAX))?;
+    let scratch_bytes = u64::try_from(total).unwrap_or(u64::MAX);
+    charge_avif_memory(path, live_bytes, scratch_bytes)?;
     let mut converted_y = vec![0_u8; luma_len];
     let mut converted_u = vec![0_u8; chroma_len];
     let mut converted_v = vec![0_u8; chroma_len];
@@ -1515,6 +1525,9 @@ fn fill_color_plane(
         let take = cw.min(row.len());
         row[..take].copy_from_slice(&src[..take]);
     }
+    // The three conversion planes are dropped on return. Keep their charge only
+    // while they are actually live so 60 frames do not accumulate 60 charges.
+    release_avif_memory(live_bytes, scratch_bytes);
     Ok(())
 }
 

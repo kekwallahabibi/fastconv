@@ -27,9 +27,9 @@ use jxl_encoder::{
 };
 use png::{
     BitDepth as PngBitDepth, BlendOp as PngBlendOp, ColorType as PngColorType,
-    Compression as PngCompression, Decoder as PngDecoder, DisposeOp as PngDisposeOp,
-    Encoder as PngEncoder, Limits as PngLimits, Transformations as PngTransformations,
-    Writer as PngWriter,
+    Compression as PngCompression, DecodeOptions as PngDecodeOptions, Decoder as PngDecoder,
+    DisposeOp as PngDisposeOp, Encoder as PngEncoder, Limits as PngLimits,
+    Transformations as PngTransformations, Writer as PngWriter,
 };
 use yuv::{
     BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
@@ -943,7 +943,12 @@ pub(crate) fn demux_webp_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
 /// once in the real conversion pass). No full-frame scratch buffer is needed.
 pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let file = File::open(path).map_err(|source| io_error(path, source))?;
-    let mut decoder = PngDecoder::new(BufReader::new(file));
+    // `png` silently drops ancillary chunks with a bad CRC by default, and
+    // `fdAT` is ancillary. APNG durations must describe an intact chunk stream,
+    // so require ancillary CRCs to match instead of tolerating corruption.
+    let mut options = PngDecodeOptions::default();
+    options.set_skip_ancillary_crc_failures(false);
+    let mut decoder = PngDecoder::new_with_options(BufReader::new(file), options);
     decoder.set_transformations(PngTransformations::EXPAND | PngTransformations::STRIP_16);
     decoder.set_limits(png_limits());
     let mut reader = decoder
@@ -998,8 +1003,11 @@ pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
     } else {
         durations.push(100_000);
     }
-    // Validate the skipped payloads' chunk CRCs and the trailing IEND without
-    // inflating pixels, so truncated/corrupt chunk framing is still rejected.
+    // Walk to IEND so the skipped `IDAT`/`fdAT` payloads and the trailing IEND
+    // are CRC-verified without inflating pixels. Strict ancillary CRC checking
+    // was enabled above, so a bad `fdAT` CRC surfaces as `decode_error` during
+    // the scan (from `finish()` for the final frame) instead of being silently
+    // dropped while durations are collected.
     reader
         .finish()
         .map_err(|err| decode_error(path, format!("PNG frame is invalid: {err}")))?;
@@ -5271,6 +5279,74 @@ mod tests {
         fs::write(&path, &bytes[..bytes.len().saturating_sub(6)])
             .map_err(|source| io_error(&path, source))?;
         assert!(decode_apng_frames_streaming_pixels(&path, |_, _| Ok(())).is_err());
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn apng_corrupt_fdat_crc_is_rejected_by_metadata_scan() -> Result<(), PipelineError> {
+        let dir = temp_anim_dir("apng-bad-fdat-crc")?;
+        let path = dir.join("bad-crc.png");
+        let frames = vec![
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [255, 0, 0, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+            test_frame(
+                0,
+                0,
+                2,
+                2,
+                [0, 0, 255, 255],
+                PngDisposeOp::None,
+                PngBlendOp::Source,
+            ),
+        ];
+        write_test_apng(&path, 2, 2, &frames, false)?;
+        let mut bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+        // Walk the chunk stream (skipping the 8-byte signature) and flip a bit
+        // in the first `fdAT` chunk's trailing CRC.
+        let mut offset = 8_usize;
+        let mut crc_offset = None;
+        while let Some(header) = bytes.get(offset..offset.saturating_add(8)) {
+            let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            let Some(chunk_end) = offset
+                .checked_add(12)
+                .and_then(|end| end.checked_add(length))
+            else {
+                break;
+            };
+            if chunk_end > bytes.len() {
+                break;
+            }
+            if &header[4..8] == b"fdAT" {
+                crc_offset = Some(chunk_end.saturating_sub(4));
+                break;
+            }
+            offset = chunk_end;
+        }
+        let crc_offset =
+            crc_offset.ok_or_else(|| encode_error(&path, "test APNG has no fdAT chunk"))?;
+        bytes[crc_offset] ^= 0x01;
+        fs::write(&path, &bytes).map_err(|source| io_error(&path, source))?;
+
+        let result = demux_apng_metadata(&path);
+        let reason = match result {
+            Err(PipelineError::DecodeFailed { reason, .. }) => reason,
+            other => {
+                return Err(encode_error(
+                    &path,
+                    format!("expected CRC decode error, got {other:?}"),
+                ));
+            }
+        };
+        assert!(reason.contains("CRC"), "unexpected reason: {reason}");
         fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         Ok(())
     }

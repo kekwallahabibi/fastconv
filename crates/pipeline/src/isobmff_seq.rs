@@ -23,10 +23,13 @@ use std::path::Path;
 use fastconv_domain::AnimationLoop;
 
 use crate::PipelineError;
+use crate::video_anim::ANIM_MEMORY_LIMIT;
 
 /// NAL length-prefix width used by both the HEVC samples and its `hvcC`.
 const NAL_LENGTH_SIZE: u8 = 4;
 const ALPHA_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0";
+/// Largest `mdat` header written by `mdat_header` (extended-size form).
+const MAX_MDAT_HEADER_LEN: usize = 16;
 
 /// One coded animation sample. `data` is a raw AV1 OBU stream for AVIF, or a
 /// sequence of 4-byte-length-prefixed HEVC NAL units for HEIC.
@@ -219,10 +222,12 @@ fn ispe_box(width: u32, height: u32) -> Vec<u8> {
     full_box(b"ispe", 0, 0, &body)
 }
 
-/// Coded picture size stored in `ispe`. rav1e refuses pictures smaller than
-/// 16x16, so AVIF encodes even dimensions rounded up to a multiple of 16;
-/// HEVC only needs even dimensions. This mirrors the encoder padding in
-/// `avif_anim.rs`/`heic_anim.rs`, while `clap` carries the visible crop.
+/// Coded picture size stored in `ispe` and in the track's `stsd` sample entry.
+/// rav1e refuses pictures smaller than 16x16, so AVIF encodes even dimensions
+/// rounded up to a multiple of 16; HEVC only needs even dimensions. This
+/// mirrors the encoder padding in `avif_anim.rs`/`heic_anim.rs`, while `clap`
+/// carries the visible crop. The AV1 ISOBMFF binding requires the `av01`
+/// sample entry to match the Sequence Header's max frame dimensions.
 fn coded_dimensions(seq: &ImageSequence<'_>) -> Option<(u32, u32)> {
     let pad = |value: u32| -> Option<u32> {
         let even = crate::video_anim::even_dim(value)?;
@@ -597,8 +602,8 @@ fn stsd_box(codec: &SeqCodecConfig, width: u32, height: u32, alpha: bool) -> Vec
 
 fn stbl_box(
     codec: &SeqCodecConfig,
-    width: u32,
-    height: u32,
+    coded_width: u32,
+    coded_height: u32,
     alpha: bool,
     samples: &[SeqSample],
     chunk_offset: u64,
@@ -647,7 +652,7 @@ fn stbl_box(
         );
     }
     let mut body = Vec::new();
-    body.extend_from_slice(&stsd_box(codec, width, height, alpha));
+    body.extend_from_slice(&stsd_box(codec, coded_width, coded_height, alpha));
     body.extend_from_slice(&full_box(b"stts", 0, 0, &stts));
     body.extend_from_slice(&full_box(b"stsz", 0, 0, &stsz));
     body.extend_from_slice(&full_box(b"stsc", 0, 0, &stsc));
@@ -676,7 +681,7 @@ fn stbl_box(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "one track descriptor carries header, edit, media and sample-table facts"
+    reason = "one track descriptor carries display and coded geometry plus header, edit, media and sample-table facts"
 )]
 fn trak_box(
     track_id: u32,
@@ -685,6 +690,8 @@ fn trak_box(
     codec: &SeqCodecConfig,
     width: u32,
     height: u32,
+    coded_width: u32,
+    coded_height: u32,
     duration: u64,
     loop_count: AnimationLoop,
     media_duration: u64,
@@ -707,8 +714,8 @@ fn trak_box(
     minf.extend_from_slice(&dinf_box());
     minf.extend_from_slice(&stbl_box(
         codec,
-        width,
-        height,
+        coded_width,
+        coded_height,
         hidden,
         samples,
         chunk_offset,
@@ -730,7 +737,10 @@ fn moov_box(
     wide_offsets: bool,
     color_offset: u64,
     alpha_offset: u64,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    // `stsd` describes the coded frames, not the visible crop carried by
+    // `clap`. AV1 requires the sample entry to match the Sequence Header.
+    let (coded_width, coded_height) = coded_dimensions(seq)?;
     let mut body = Vec::new();
     let next_track_id = if seq.alpha.is_empty() { 2 } else { 3 };
     let mvhd_duration = match seq.loop_count {
@@ -751,6 +761,8 @@ fn moov_box(
         seq.codec,
         seq.width,
         seq.height,
+        coded_width,
+        coded_height,
         track_duration,
         seq.loop_count,
         media_duration,
@@ -771,6 +783,8 @@ fn moov_box(
             &alpha_codec,
             seq.width,
             seq.height,
+            coded_width,
+            coded_height,
             track_duration,
             seq.loop_count,
             media_duration,
@@ -780,7 +794,7 @@ fn moov_box(
             wide_offsets,
         ));
     }
-    box_bytes(b"moov", &body)
+    Some(box_bytes(b"moov", &body))
 }
 
 fn mdat_header(payload_len: usize) -> Vec<u8> {
@@ -996,7 +1010,7 @@ fn clap_dimensions((width, height): (u32, u32), clap: &[u8]) -> Option<(u32, u32
 
 /// 1-based `ipco` indices associated with `item_id` in `meta/iprp/ipma`, both
 /// essential and non-essential. Shared properties may appear on several items.
-fn primary_associations(iprp: &[u8], item_id: u16) -> Option<Vec<u16>> {
+fn primary_associations(iprp: &[u8], item_id: u32) -> Option<Vec<u16>> {
     let (version, flags, body) = parse_full_box(b"ipma", iprp)?;
     if version > 1 {
         return None;
@@ -1019,7 +1033,7 @@ fn primary_associations(iprp: &[u8], item_id: u16) -> Option<Vec<u16>> {
         pos = pos.checked_add(id_len)?;
         let assoc_count = usize::from(*body.get(pos)?);
         pos = pos.checked_add(1)?;
-        if current == u32::from(item_id) {
+        if current == item_id {
             if assoc_count > body.len().saturating_sub(pos) / assoc_len {
                 return None;
             }
@@ -1049,8 +1063,16 @@ fn primary_associations(iprp: &[u8], item_id: u16) -> Option<Vec<u16>> {
 pub(crate) fn primary_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let meta = child_box(bytes, b"meta")?;
     let meta = meta.get(4..)?; // meta is a FullBox
-    let pitm = parse_full_box(b"pitm", meta)?.2;
-    let item_id = u16::from_be_bytes(<[u8; 2]>::try_from(pitm.get(0..2)?).ok()?);
+    let (pitm_version, _, pitm) = parse_full_box(b"pitm", meta)?;
+    // `pitm` is a FullBox: version 0 carries a 16-bit item_ID, version 1 a
+    // 32-bit one. Truncating a version-1 ID would select the wrong item.
+    let item_id = match pitm_version {
+        0 => u32::from(u16::from_be_bytes(
+            <[u8; 2]>::try_from(pitm.get(0..2)?).ok()?,
+        )),
+        1 => u32::from_be_bytes(<[u8; 4]>::try_from(pitm.get(0..4)?).ok()?),
+        _ => return None,
+    };
     let iprp = child_box(meta, b"iprp")?;
     let ipco = child_box(iprp, b"ipco")?;
     let properties: Vec<([u8; 4], &[u8])> = child_boxes(ipco).collect();
@@ -1082,6 +1104,65 @@ fn parse_full_box<'a>(kind: &[u8; 4], parent: &'a [u8]) -> Option<(u8, u32, &'a 
     Some((version, flags, content.get(4..)?))
 }
 
+/// Charges the `mdat` copy of every colour and alpha packet plus the container
+/// headers against `limit` before that copy is allocated. The packets stay
+/// live in `seq` while the muxer duplicates them, so this extra working set
+/// must fit under the same ceiling that already bounds the encoder.
+fn charge_mdat_copy(
+    seq: &ImageSequence<'_>,
+    path: &Path,
+    limit: u64,
+) -> Result<u64, PipelineError> {
+    let error = |reason: String| PipelineError::EncodeFailed {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let media_duration = seq.color.iter().fold(0_u64, |sum, sample| {
+        sum.saturating_add(u64::from(sample.duration_ms))
+    });
+    let duration = track_duration(seq.loop_count, media_duration)?;
+    // Widest box variants bound the header: sizes depend on whether offsets
+    // need 64-bit fields, never on the offset values themselves.
+    let header = {
+        let ftyp = ftyp_box(seq.codec);
+        let Some(meta) = meta_box(seq, true, 0, 0, 0, 0) else {
+            return Err(error(
+                "image sequence dimensions cannot be represented in ispe/clap".to_owned(),
+            ));
+        };
+        let Some(moov) = moov_box(seq, media_duration, duration, true, true, 0, 0) else {
+            return Err(error(
+                "image sequence dimensions cannot be represented in ispe/clap".to_owned(),
+            ));
+        };
+        ftyp.len()
+            .checked_add(meta.len())
+            .and_then(|len| len.checked_add(moov.len()))
+            .and_then(|len| len.checked_add(MAX_MDAT_HEADER_LEN))
+    }
+    .ok_or_else(|| error("image sequence header exceeds usize".to_owned()))?;
+    let packets = seq
+        .color
+        .iter()
+        .chain(seq.alpha.iter())
+        .try_fold(0_u64, |sum, sample| {
+            let len = u64::try_from(sample.data.len())
+                .map_err(|_| error("image sequence packet length exceeds u64".to_owned()))?;
+            sum.checked_add(len)
+                .ok_or_else(|| error("image sequence packet bytes overflow u64".to_owned()))
+        })?;
+    let charge = u64::try_from(header)
+        .map_err(|_| error("image sequence header exceeds u64".to_owned()))?
+        .checked_add(packets)
+        .ok_or_else(|| error("image sequence mdat charge overflows u64".to_owned()))?;
+    if charge > limit {
+        return Err(error(format!(
+            "image sequence mdat copy ({charge} bytes including container headers) exceeds the {limit}-byte animation memory limit"
+        )));
+    }
+    Ok(charge)
+}
+
 /// Writes one image sequence into an open staging file.
 ///
 /// The caller owns the staging file and commits it only after this function
@@ -1111,6 +1192,7 @@ pub(crate) fn write_image_sequence(
     if seq.width == 0 || seq.height == 0 {
         return Err(error("image sequence has zero dimensions".to_owned()));
     }
+    charge_mdat_copy(seq, path, ANIM_MEMORY_LIMIT)?;
 
     let mut mdat = Vec::new();
     let mut color_ranges: Vec<(usize, usize)> = Vec::with_capacity(seq.color.len());
@@ -1155,7 +1237,10 @@ pub(crate) fn write_image_sequence(
                     "image sequence dimensions cannot be represented in ispe/clap".to_owned(),
                 ));
             };
-            let moov = moov_box(seq, media_duration, duration, wide, wide_offsets, 0, 0);
+            let moov = moov_box(seq, media_duration, duration, wide, wide_offsets, 0, 0)
+                .ok_or_else(|| {
+                    error("image sequence dimensions cannot be represented".to_owned())
+                })?;
             let start = u64::try_from(
                 ftyp.len()
                     .saturating_add(meta.len())
@@ -1217,7 +1302,8 @@ pub(crate) fn write_image_sequence(
         wide_offsets,
         color_offset,
         alpha_offset,
-    );
+    )
+    .ok_or_else(|| error("image sequence dimensions cannot be represented".to_owned()))?;
 
     let mut out = BufWriter::new(file);
     out.write_all(&ftyp).map_err(|source| PipelineError::Io {
@@ -1500,5 +1586,106 @@ mod tests {
             primary_dimensions(&full_box(b"meta", 0, 0, &meta_body)),
             Some((1600, 1200))
         );
+    }
+
+    fn stsd_sample_dimensions(trak: &[u8]) -> Option<(u32, u32)> {
+        let mdia = child_box(trak, b"mdia")?;
+        let minf = child_box(mdia, b"minf")?;
+        let stbl = child_box(minf, b"stbl")?;
+        let (_, _, stsd) = parse_full_box(b"stsd", stbl)?;
+        let entry = child_boxes(stsd.get(4..)?)
+            .find(|(kind, _)| *kind == *b"av01")?
+            .1;
+        // VisualSampleEntry: 6 reserved + 2 data_reference_index + 16 reserved
+        // bytes come before the 16-bit width and height fields.
+        let width = u16::from_be_bytes(<[u8; 2]>::try_from(entry.get(24..26)?).ok()?);
+        let height = u16::from_be_bytes(<[u8; 2]>::try_from(entry.get(26..28)?).ok()?);
+        Some((u32::from(width), u32::from(height)))
+    }
+
+    #[test]
+    fn stsd_uses_coded_dimensions_for_color_and_alpha() {
+        let samples = [SeqSample {
+            data: vec![0],
+            duration_ms: 100,
+            keyframe: true,
+        }];
+        let codec = SeqCodecConfig::Avif(vec![0; 4]);
+        let color_only = sample_sequence(&codec, 16, 12, &samples);
+        let with_alpha = ImageSequence {
+            alpha: &samples,
+            ..sample_sequence(&codec, 16, 12, &samples)
+        };
+        for seq in [&color_only, &with_alpha] {
+            let moov = moov_box(seq, 100, 100, false, false, 0, 0).unwrap_or_default();
+            let moov_payload = child_box(&moov, b"moov").unwrap_or_default();
+            let traks: Vec<&[u8]> = child_boxes(moov_payload)
+                .filter(|(kind, _)| *kind == *b"trak")
+                .map(|(_, body)| body)
+                .collect();
+            assert_eq!(traks.len(), if seq.alpha.is_empty() { 1 } else { 2 });
+            for trak in traks {
+                // AV1 codes the 16x12 frame as 16x16; the visible crop lives
+                // in `clap`, not in the sample entry.
+                assert_eq!(stsd_sample_dimensions(trak), Some((16, 16)));
+                let (_, _, tkhd) = parse_full_box(b"tkhd", trak).unwrap_or_default();
+                let field = |at: usize| {
+                    tkhd.get(at..at.saturating_add(4))
+                        .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+                        .map(|raw| u32::from_be_bytes(raw) >> 16)
+                };
+                assert_eq!((field(72), field(76)), (Some(16), Some(12)));
+            }
+        }
+    }
+
+    #[test]
+    fn primary_dimensions_reads_version1_pitm_item_id() {
+        let mut props = Vec::new();
+        props.extend_from_slice(&ispe_box(8, 8)); // decoy if the ID is truncated to 1
+        props.extend_from_slice(&ispe_box(320, 240)); // thumbnail, listed first
+        props.extend_from_slice(&ispe_box(1600, 1200)); // actual primary item
+        let ipco = box_bytes(b"ipco", &props);
+        let mut associations = Vec::new();
+        push_u32(&mut associations, 3);
+        for (id, index) in [(1_u32, 1_u8), (10, 2), (65537, 3)] {
+            push_u32(&mut associations, id); // version-1 ipma uses 32-bit IDs
+            associations.push(1);
+            associations.push(0x80 | index);
+        }
+        let ipma = full_box(b"ipma", 1, 0, &associations);
+        let iprp = box_bytes(b"iprp", &[ipco, ipma].concat());
+        let mut meta_body = Vec::new();
+        meta_body.extend_from_slice(&full_box(b"pitm", 1, 0, &65537_u32.to_be_bytes()));
+        meta_body.extend_from_slice(&iprp);
+        assert_eq!(
+            primary_dimensions(&full_box(b"meta", 0, 0, &meta_body)),
+            Some((1600, 1200))
+        );
+    }
+
+    #[test]
+    fn mdat_copy_is_charged_against_the_memory_limit() {
+        let codec = SeqCodecConfig::Avif(vec![0; 4]);
+        let samples: Vec<SeqSample> = (0..2)
+            .map(|_| SeqSample {
+                data: vec![0; 512],
+                duration_ms: 100,
+                keyframe: true,
+            })
+            .collect();
+        let color_only = sample_sequence(&codec, 16, 12, &samples);
+        let with_alpha = ImageSequence {
+            alpha: &samples,
+            ..sample_sequence(&codec, 16, 12, &samples)
+        };
+        let path = Path::new("isobmff-sequence");
+        let color_charge = charge_mdat_copy(&color_only, path, ANIM_MEMORY_LIMIT).unwrap_or(0);
+        let alpha_charge = charge_mdat_copy(&with_alpha, path, ANIM_MEMORY_LIMIT).unwrap_or(0);
+        assert!(alpha_charge >= color_charge.saturating_add(512));
+        assert!(matches!(
+            charge_mdat_copy(&with_alpha, path, alpha_charge.saturating_sub(1)),
+            Err(crate::PipelineError::EncodeFailed { .. })
+        ));
     }
 }

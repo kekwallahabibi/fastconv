@@ -1133,9 +1133,11 @@ fn decode_animation(
     let max_heic_frame_bytes = pool.limit / 2;
     let mut frame_index = 0_u64;
     let mut anim_canvas_hold: Option<ExternalHold<'_>> = None;
-    // APNG `Previous` disposal keeps a second full canvas alive alongside the
-    // active one; reserve it from the same aggregate pool as the first canvas.
-    let mut apng_backup_hold: Option<ExternalHold<'_>> = None;
+    // APNG keeps four full-size decoder buffers live while a frame is emitted
+    // (PNG row scratch, composited canvas, RGBA expansion, `Previous` backup).
+    // Charge the aggregate from the same pool as the canvas and the emitted
+    // frame; `ensure_canvas_hold` replaces the hold when dimensions change.
+    let mut apng_decoder_hold: Option<ExternalHold<'_>> = None;
     let mut emit_anim_frame = |info: crate::video_anim::AnimFrameInfo,
                                pixels: &[u8],
                                charge_hold: bool|
@@ -1229,7 +1231,18 @@ fn decode_animation(
             source,
             max_apng_canvas_bytes,
             |info, pixels| {
-                ensure_canvas_hold(pool, source, &mut apng_backup_hold, pixels.len())?;
+                // All four decoder-side buffers can be canvas-sized at once:
+                // `scratch`, `canvas`, `rgba_buf` and the `Previous` backup.
+                // The emitted frame buffer is charged separately by `emit`.
+                let decoder_hold =
+                    pixels
+                        .len()
+                        .checked_mul(4)
+                        .ok_or_else(|| PipelineError::DecodeFailed {
+                            path: source.to_path_buf(),
+                            reason: "APNG decoder buffer hold overflows usize".to_owned(),
+                        })?;
+                ensure_canvas_hold(pool, source, &mut apng_decoder_hold, decoder_hold)?;
                 emit_anim_frame(info, pixels, true)
             },
         ),
@@ -1265,12 +1278,24 @@ fn decode_animation(
                 let mut grid_file_hold: Option<ExternalHold<'_>> = None;
                 ensure_canvas_hold(pool, source, &mut grid_file_hold, bytes.len())?;
                 let mut pixel_buf = Vec::new();
-                let (width, height, _format, channels) =
+                let (width, height, format, byte_len) =
                     crate::avif::decode_avif_slice_into(source, &bytes, &mut pixel_buf)?;
-                let channels = u8::try_from(channels).map_err(|_| PipelineError::DecodeFailed {
-                    path: source.to_path_buf(),
-                    reason: "AVIF grid frame has too many channels".to_owned(),
-                })?;
+                // The decoder's fourth value is the decoded byte length, not a
+                // channel count; the pixel layout comes from `format`. The
+                // emitter only accepts packed RGB8/RGBA8, so reject grayscale
+                // grids instead of misreading their rows as 3/4-channel data.
+                let channels = match format {
+                    DecodedPixelFormat::Rgb8 => 3_u8,
+                    DecodedPixelFormat::Rgba8 => 4_u8,
+                    DecodedPixelFormat::L8 | DecodedPixelFormat::La8 => {
+                        return Err(PipelineError::DecodeFailed {
+                            path: source.to_path_buf(),
+                            reason: format!(
+                                "unsupported AVIF grid pixel layout {format:?} ({byte_len} decoded bytes)"
+                            ),
+                        });
+                    }
+                };
                 let info = crate::video_anim::AnimFrameInfo {
                     width,
                     height,
@@ -1278,8 +1303,12 @@ fn decode_animation(
                     duration_us: 100_000,
                     channels,
                 };
-                return emit_anim_frame(info, &pixel_buf, true);
+                return emit_anim_frame(info, &pixel_buf[..byte_len], true);
             }
+            // The grid branch returned with its file bytes and hold intact.
+            // Non-grid decoding re-reads the source into a second bounded
+            // buffer, so release the first copy before that allocation.
+            drop(bytes);
             decode_avif_frames_streaming_pixels_ctrl(
                 source,
                 max_avif_frame_bytes,

@@ -1,9 +1,10 @@
 use super::{
     AnimFrameInfo, ColorConversion, color_params, decode_avif_frames_streaming_pixels,
-    decode_avif_frames_streaming_rgb, decode_error, demux_avif_metadata,
+    decode_avif_frames_streaming_rgb, decode_error, demux_avif_metadata, encode_av1_sequence,
     encode_avif_animation_stream,
 };
 use crate::PipelineError;
+use crate::video_anim::ANIM_MEMORY_LIMIT;
 use fastconv_domain::{AnimationLoop, VideoQuality};
 use std::fs;
 use std::fs::File;
@@ -12,6 +13,10 @@ use std::path::PathBuf;
 
 use rav1d_safe::src::managed::{ColorRange as Rav1dRange, MatrixCoefficients as Rav1dMatrix};
 use yuv::{YuvRange as SimdRange, YuvStandardMatrix};
+
+fn test_pts_us<T: TryInto<i64>>(index: T) -> i64 {
+    index.try_into().unwrap_or(0).saturating_mul(100_000)
+}
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -70,7 +75,7 @@ fn avif_sequence_roundtrip() -> Result<(), PipelineError> {
                         AnimFrameInfo {
                             width: 16,
                             height: 12,
-                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us: 100_000,
                             channels: 3,
                         },
@@ -126,7 +131,7 @@ fn avif_sequence_odd_dimensions_and_alpha() -> Result<(), PipelineError> {
                         AnimFrameInfo {
                             width: 15,
                             height: 17,
-                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us: 120_000,
                             channels: 4,
                         },
@@ -185,7 +190,7 @@ fn avif_three_distinct_frames() -> Result<(), PipelineError> {
                         AnimFrameInfo {
                             width: 24,
                             height: 16,
-                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us: 100_000,
                             channels: 3,
                         },
@@ -249,7 +254,7 @@ fn avif_small_frame_alpha_survives() -> Result<(), PipelineError> {
                         AnimFrameInfo {
                             width: 8,
                             height: 8,
-                            pts_us: i64::from(index) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us: 100_000,
                             channels: 4,
                         },
@@ -292,7 +297,7 @@ fn avif_variable_delays_and_still_rejection() -> Result<(), PipelineError> {
                         AnimFrameInfo {
                             width: 16,
                             height: 16,
-                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us,
                             channels: 3,
                         },
@@ -366,7 +371,7 @@ fn avif_full_range_extremes_round_trip() -> Result<(), PipelineError> {
                         AnimFrameInfo {
                             width: 24,
                             height: 16,
-                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us: 100_000,
                             channels: 3,
                         },
@@ -435,13 +440,31 @@ fn avif_colour_matrix_mapping() -> Result<(), PipelineError> {
 }
 
 /// A stack of narrow frames must drain rav1e packets between submissions;
-/// every frame must still come out exactly once and in input order.
+/// every frame must still come out exactly once and in input order. The order
+/// is encoded as five high-contrast bits (0 vs 255) so an adjacent swap cannot
+/// hide inside lossy-decode noise as a narrow level sequence could.
 #[test]
 fn avif_many_narrow_frames_keep_packet_order() -> Result<(), PipelineError> {
     let path = temp_path("many-narrow-frames");
     let count = 24_u32;
-    let levels: Vec<u8> = (0..count)
-        .map(|index| u8::try_from(20_u32 + index * 9).unwrap_or(u8::MAX))
+    // 2x2 blocks at fixed positions encode one bit each; the rest is mid-grey.
+    let bit_blocks: [(usize, usize); 5] = [(0, 0), (0, 2), (0, 4), (0, 6), (2, 0)];
+    let frames: Vec<Vec<u8>> = (0..count)
+        .map(|index| {
+            let mut pixels = vec![128_u8; 8 * 8 * 3];
+            for (bit, &(row, col)) in bit_blocks.iter().enumerate() {
+                let value = if (index >> bit) & 1 == 1 { 255 } else { 0 };
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let offset = ((row + dy) * 8 + (col + dx)) * 3;
+                        if let Some(pixel) = pixels.get_mut(offset..offset + 3) {
+                            pixel.copy_from_slice(&[value, value, value]);
+                        }
+                    }
+                }
+            }
+            pixels
+        })
         .collect();
     {
         let file = rw(&path)?;
@@ -455,16 +478,16 @@ fn avif_many_narrow_frames_keep_packet_order() -> Result<(), PipelineError> {
             &file,
             u64::MAX,
             |sink| {
-                for (index, &level) in levels.iter().enumerate() {
+                for (index, pixels) in frames.iter().enumerate() {
                     sink(
                         AnimFrameInfo {
                             width: 8,
                             height: 8,
-                            pts_us: i64::try_from(index).unwrap_or(0) * 100_000,
+                            pts_us: test_pts_us(index),
                             duration_us: 100_000,
                             channels: 3,
                         },
-                        &[level; 8 * 8 * 3],
+                        pixels,
                     )?;
                 }
                 Ok(())
@@ -473,19 +496,55 @@ fn avif_many_narrow_frames_keep_packet_order() -> Result<(), PipelineError> {
         assert_eq!(produced, u64::from(count));
     }
     let media = demux_avif_metadata(&path)?;
-    assert_eq!(media.packets.len(), levels.len());
+    assert_eq!(media.packets.len(), frames.len());
     let mut seen = Vec::new();
     decode_avif_frames_streaming_rgb(&path, |info, rgb| {
         assert_eq!((info.width, info.height), (8, 8));
-        seen.push(rgb[0]);
+        let mut index = 0_u32;
+        for (bit, &(row, col)) in bit_blocks.iter().enumerate() {
+            let mut sum = 0_u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let offset = ((row + dy) * 8 + (col + dx)) * 3;
+                    sum += rgb.get(offset).copied().map_or(0_u32, u32::from);
+                }
+            }
+            if sum >= 512 {
+                index |= 1_u32 << bit;
+            }
+        }
+        seen.push(index);
         Ok(())
     })?;
-    assert_eq!(seen.len(), levels.len());
-    for (&decoded, &expected) in seen.iter().zip(levels.iter()) {
-        assert!(
-            decoded.abs_diff(expected) <= 16,
-            "drained AVIF frame diverged: {decoded} vs {expected}"
-        );
-    }
+    let expected: Vec<u32> = (0..count).collect();
+    assert_eq!(seen, expected, "drained AVIF frames left the input order");
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
+}
+
+/// Regression: per-frame RGB-to-YUV scratch is freed after conversion. The old
+/// code charged a fresh scratch set for every frame without releasing it, so a
+/// sequence crossed `ANIM_MEMORY_LIMIT` even though only one scratch set is
+/// live at a time. Start the shared budget just below the cap with tiny frames
+/// so the accounting path is exercised without encoding megapixel images.
+#[test]
+fn avif_frames_release_scratch_charge() -> Result<(), PipelineError> {
+    let path = temp_path("scratch-charge");
+    let frame = vec![64_u8; 8 * 8 * 3];
+    let frames = vec![frame.clone(), frame];
+    let mut live_bytes = ANIM_MEMORY_LIMIT - 8192;
+    let (packets, _header) = encode_av1_sequence(
+        &path,
+        8,
+        8,
+        16,
+        16,
+        252,
+        1,
+        &frames,
+        3,
+        false,
+        &mut live_bytes,
+    )?;
+    assert_eq!(packets.len(), 2);
+    Ok(())
 }

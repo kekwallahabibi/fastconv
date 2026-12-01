@@ -465,13 +465,119 @@ fn heic_still_native_colour_fidelity() -> Result<(), PipelineError> {
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 
+/// Encodes a small non-square still. heifer's public encoder has no transform
+/// property API, but it always writes an RGB `pixi` full box; the fixture below
+/// renames that box in place.
+fn heic_still_bytes(width: u32, height: u32, color: [u8; 3]) -> Result<Vec<u8>, PipelineError> {
+    let path = Path::new("synthetic-irot.heic");
+    let pixels = solid_frames(width, height, &[color], &[]);
+    let source = pixels.first().ok_or_else(|| PipelineError::EncodeFailed {
+        path: path.to_path_buf(),
+        reason: "no still pixels".to_owned(),
+    })?;
+    let options = EncodeOptions::new().with_max_threads(1);
+    heifer::encode_rgb8(width, height, source, &options).map_err(|err| {
+        PipelineError::EncodeFailed {
+            path: path.to_path_buf(),
+            reason: format!("HEVC still encoding failed: {err}"),
+        }
+    })
+}
+
+/// Turns the still's associated `pixi` property into `irot` without touching
+/// box lengths or `ipma` associations: a heifer RGB `pixi` box is 16 bytes
+/// (header + version/flags + channel count + three 8-bit depths). heifer's
+/// `irot` reader takes the first content byte — the former version byte — as
+/// the quarter-turn count. This is the same fixture technique used by the
+/// `probe` crate's HEIC transform test.
+fn patch_pixi_to_irot(bytes: &mut [u8], quarters: u8) -> Result<(), PipelineError> {
+    let path = Path::new("synthetic-irot.heic");
+    let no_pixi = || PipelineError::EncodeFailed {
+        path: path.to_path_buf(),
+        reason: "test HEIC has no RGB pixi property".to_owned(),
+    };
+    let at = bytes
+        .windows(4)
+        .position(|window| window == b"pixi")
+        .ok_or_else(no_pixi)?;
+    let size_at = at.checked_sub(4).ok_or_else(no_pixi)?;
+    let size = bytes
+        .get(size_at..at)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .ok_or_else(no_pixi)?;
+    // Guard against matching a coincidental byte sequence in coded data.
+    if u32::from_be_bytes(size) != 16
+        || bytes.get(at + 4..at + 8) != Some(&[0_u8, 0, 0, 0][..])
+        || bytes.get(at + 8) != Some(&3)
+    {
+        return Err(no_pixi());
+    }
+    bytes[at..at + 4].copy_from_slice(b"irot");
+    bytes[at + 4] = quarters & 0x03;
+    Ok(())
+}
+
 /// `ispe` stores pre-rotation dimensions but `heifer::decode_rgba8` applies
 /// `irot`, so a 90°/270° rotate must swap the size the streaming path checks.
 #[test]
-fn heic_rotated_dimensions_match_decoder_output() {
+fn heic_rotated_dimensions_match_decoder_output() -> Result<(), PipelineError> {
     let (width, height) = (4032_u32, 3024_u32);
     assert_eq!(displayed_dimensions(width, height, 0), (width, height));
     assert_eq!(displayed_dimensions(width, height, 1), (height, width));
     assert_eq!(displayed_dimensions(width, height, 2), (width, height));
     assert_eq!(displayed_dimensions(width, height, 3), (height, width));
+
+    // Exercise the real property lookup and decoder with a non-square still:
+    // the metadata scan reads `irot` through `primary_rotation_quarters`, while
+    // the still decoder applies the same property. `heic_streaming_impl`
+    // rejects a mismatch between the two sizes, so both must agree.
+    let color = [220_u8, 30, 30];
+    let original = heic_still_bytes(64, 48, color)?;
+    let path = temp_path("rotated-still");
+    let check_dimensions = |bytes: &[u8], expected: (u16, u16)| -> Result<(), PipelineError> {
+        fs::write(&path, bytes).map_err(|source| PipelineError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let media = demux_heic_metadata(&path)?;
+        assert_eq!(media.packets.len(), 1);
+        let track = media
+            .tracks
+            .first()
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: path.clone(),
+                reason: "rotated HEIC still has no video track".to_owned(),
+            })?;
+        assert_eq!(
+            (track.width, track.height),
+            (Some(expected.0), Some(expected.1))
+        );
+        let mut frames = 0_usize;
+        decode_native(&path, |info, pixels| {
+            assert_eq!(
+                (info.width, info.height),
+                (u32::from(expected.0), u32::from(expected.1))
+            );
+            assert_eq!(info.channels, 3);
+            assert_eq!(
+                pixels.len(),
+                usize::from(expected.0) * usize::from(expected.1) * 3
+            );
+            assert_solid_colour(pixels, color, 20);
+            frames += 1;
+            Ok(())
+        })?;
+        assert_eq!(frames, 1);
+        Ok(())
+    };
+
+    // No transform property: the coded 64x48 size is also the displayed size.
+    check_dimensions(&original, (64, 48))?;
+    // 90° and 270° rotations are associated with the primary item via `ipma`.
+    for quarters in [1_u8, 3] {
+        let mut rotated = original.clone();
+        patch_pixi_to_irot(&mut rotated, quarters)?;
+        check_dimensions(&rotated, (48, 64))?;
+    }
+    fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }

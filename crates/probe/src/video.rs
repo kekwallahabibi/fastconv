@@ -2168,7 +2168,13 @@ fn isobmff_loop_and_alpha(
                     loop_count = AnimationLoop::Infinite;
                 } else {
                     finite_duration_found = true;
-                    let plays = (duration.unwrap_or(1) / media_duration.unwrap_or(1))
+                    let duration = duration.unwrap_or(1);
+                    let segment = media_duration.unwrap_or(1);
+                    // libavif rounds the repeating segment count up: a partial
+                    // final play still needs its own edit. Avoid overflow from
+                    // the usual `(a + b - 1) / b` form.
+                    let plays = (duration / segment)
+                        .saturating_add(u64::from(duration % segment != 0))
                         .clamp(1, u64::from(u16::MAX));
                     let plays = u16::try_from(plays).unwrap_or(u16::MAX);
                     loop_count =
@@ -4312,6 +4318,13 @@ mod tests {
         let expected = AnimationLoop::Times(NonZeroU16::try_from(3_u16)?);
         assert_eq!(isobmff_loop_and_alpha(&moov, Some(0), None).0, expected);
         assert_eq!(isobmff_loop_and_alpha(&moov, None, None).0, expected);
+
+        // A partial final play still needs its own repeating edit.
+        let partial = repeating_edit_moov(2_500, 1_000);
+        assert_eq!(
+            isobmff_loop_and_alpha(&partial, Some(0), None).0,
+            AnimationLoop::Times(NonZeroU16::try_from(3_u16)?)
+        );
 
         let indeterminate = repeating_edit_moov(0, 1_000);
         assert_eq!(
