@@ -45,3 +45,13 @@ Note: a local `.git/hooks/pre-commit` hook also blocks accidental commits on `ma
 - **Pre-PR hardening (especially cheap models):** cap allocations before `Vec::resize`; exclusive atomic staging (`create_new(true)` everywhere, `.mode(0o600)`/`OpenOptionsExt` behind `#[cfg(unix)]`); reject path aliases in `probe`; never swallow decode errors; buffer file I/O (`BufWriter`/reusable buffers).
 - **Babysitting is never a subagent:** `$babysit` (and any PR watch) runs in a top-level thread of the executing model — delegated children cannot hold PR watches.
 - **Read-only spelunking:** when the expensive model needs crate-API facts from `~/.cargo/registry/src` or a large refactor, delegate a read-only researcher that returns a compact report with line numbers — keeps the expensive model's context small.
+
+## CodeRabbit escalation ladder
+
+When `$babysit` rounds 1–2 (plus at most one bounded round-3 polish for minor leftovers) leave genuinely hard findings open, escalate in this order:
+
+1. **NVIDIA/Nemotron 3.5 Super VL** — first escalation target.
+2. **NVIDIA/GLM-5.3-Flash** — if Nemotron still struggles.
+3. **antigravity/gemini-4-neon (`thought_level: high`)** — last resort only, and only with explicit user approval.
+
+Never escalate in round 1 (no finding-count or fix-diff trigger). Rounds 1–2 are fully autonomous by `$babysit`. After the bounded round-3 polish, if more than 10 real, genuinely hard-to-fix findings remain open or a genuine fix loop is detected (same root cause recurring across rounds, or ping-pong regressions), request approval to escalate per the ladder above.
