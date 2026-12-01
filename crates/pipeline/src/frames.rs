@@ -1233,7 +1233,8 @@ fn decode_animation(
             |info, pixels| {
                 // All four decoder-side buffers can be canvas-sized at once:
                 // `scratch`, `canvas`, `rgba_buf` and the `Previous` backup.
-                // The emitted frame buffer is charged separately by `emit`.
+                // They already include this canvas, so emission must not charge
+                // it again; `emitter.emit` reserves the output buffer itself.
                 let decoder_hold =
                     pixels
                         .len()
@@ -1243,7 +1244,7 @@ fn decode_animation(
                             reason: "APNG decoder buffer hold overflows usize".to_owned(),
                         })?;
                 ensure_canvas_hold(pool, source, &mut apng_decoder_hold, decoder_hold)?;
-                emit_anim_frame(info, pixels, true)
+                emit_anim_frame(info, pixels, false)
             },
         ),
         VideoContainerFormat::Jxl => {
