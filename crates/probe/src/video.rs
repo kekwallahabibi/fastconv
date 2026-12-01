@@ -2199,6 +2199,9 @@ fn isobmff_loop_and_alpha(
 
 /// Probes animated and still PNG files with a seek-based chunk walk. Only
 /// fixed-size chunk prefixes are read, so the probe stays O(1) in RAM.
+// The IHDR/acTL/fcTL/fdAT state must stay in one linear pass: splitting the
+// walk would duplicate the seek bookkeeping and let the halves disagree on
+// offsets and sequence numbers.
 #[allow(clippy::too_many_lines)]
 fn probe_apng_video(
     path: &Path,
@@ -2214,6 +2217,11 @@ fn probe_apng_video(
     let mut canvas = None;
     let mut trns = false;
     let mut actl = None;
+    let mut expected_frames = None;
+    // W3C APNG shares one monotonically increasing sequence number across both
+    // `fcTL` and `fdAT` chunks, starting at zero.
+    let mut expected_sequence = 0_u32;
+    let mut saw_iend = false;
     let mut frames = 0_u64;
     let mut total_ms = 0_u64;
     let mut pos = 8_u64;
@@ -2267,6 +2275,7 @@ fn probe_apng_video(
                 if num_frames == 0 {
                     return Err(invalid_video(path, "APNG acTL declares zero frames"));
                 }
+                expected_frames = Some(num_frames);
                 actl = Some(if num_plays == 0 {
                     AnimationLoop::Infinite
                 } else {
@@ -2284,6 +2293,16 @@ fn probe_apng_video(
                     canvas.ok_or_else(|| invalid_video(path, "APNG fcTL appears before IHDR"))?;
                 let mut raw = [0_u8; 26];
                 read_chunk_at(path, file, payload_start, &mut raw)?;
+                let sequence = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                if sequence != expected_sequence {
+                    return Err(invalid_video(
+                        path,
+                        "APNG fcTL sequence number is out of order",
+                    ));
+                }
+                expected_sequence = expected_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_video(path, "APNG sequence number overflows"))?;
                 let width = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
                 let height = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
                 let x_offset = u32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
@@ -2325,10 +2344,39 @@ fn probe_apng_video(
                 total_ms = total_ms.saturating_add(u64::from(ms));
                 frames = frames.saturating_add(1);
             }
-            b"IEND" => break,
+            b"fdAT" => {
+                if length < 4 {
+                    return Err(invalid_video(path, "APNG fdAT is truncated"));
+                }
+                let mut raw = [0_u8; 4];
+                read_chunk_at(path, file, payload_start, &mut raw)?;
+                let sequence = u32::from_be_bytes(raw);
+                if sequence != expected_sequence {
+                    return Err(invalid_video(
+                        path,
+                        "APNG fdAT sequence number is out of order",
+                    ));
+                }
+                expected_sequence = expected_sequence
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_video(path, "APNG sequence number overflows"))?;
+            }
+            b"IEND" => {
+                saw_iend = true;
+                break;
+            }
             _ => {}
         }
         pos = chunk_end;
+    }
+    if !saw_iend {
+        return Err(invalid_video(path, "PNG is missing its IEND chunk"));
+    }
+    if expected_frames.is_some_and(|expected| frames != u64::from(expected)) {
+        return Err(invalid_video(
+            path,
+            "APNG fcTL frame count does not match acTL",
+        ));
     }
 
     let (width, height, color_type) =
@@ -3982,7 +4030,7 @@ mod tests {
             frames.iter().enumerate()
         {
             let mut body = Vec::with_capacity(26);
-            body.extend_from_slice(&u32::try_from(index + 1).unwrap_or(1).to_be_bytes());
+            body.extend_from_slice(&u32::try_from(index).unwrap_or(0).to_be_bytes());
             body.extend_from_slice(&w.to_be_bytes());
             body.extend_from_slice(&h.to_be_bytes());
             body.extend_from_slice(&x.to_be_bytes());
@@ -4090,6 +4138,74 @@ mod tests {
             let path = temp_file(label, &bytes)?;
             assert!(probe_video(&path).is_err(), "must reject {label}");
         }
+        Ok(())
+    }
+
+    /// Encodes a real three-frame APNG. The default image is animation frame
+    /// zero (`fcTL` 0 + `IDAT`), followed by `fcTL` 1 + `fdAT` 2 and
+    /// `fcTL` 3 + `fdAT` 4: one shared sequence across both chunk kinds.
+    fn encoded_apng() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(3, 0)?;
+            let mut writer = encoder.write_header()?;
+            for frame in 0_u8..3 {
+                writer.set_frame_delay(1, 10)?;
+                let pixel = frame.saturating_mul(80);
+                writer.write_image_data(&vec![pixel; 8 * 8 * 4])?;
+            }
+            writer.finish()?;
+        }
+        Ok(bytes)
+    }
+
+    /// Returns the payload offset of the first `fdAT` sequence number.
+    fn first_fdat_sequence_offset(bytes: &[u8]) -> Option<usize> {
+        let mut pos = 8_usize;
+        while pos.saturating_add(8) <= bytes.len() {
+            let header: [u8; 4] = bytes.get(pos..pos + 4)?.try_into().ok()?;
+            let length = usize::try_from(u32::from_be_bytes(header)).ok()?;
+            let kind = bytes.get(pos + 4..pos + 8)?;
+            let end = pos.checked_add(8)?.checked_add(length)?.checked_add(4)?;
+            if end > bytes.len() {
+                return None;
+            }
+            if kind == b"fdAT".as_slice() && length >= 4 {
+                return Some(pos + 8);
+            }
+            pos = end;
+        }
+        None
+    }
+
+    #[test]
+    fn validates_real_apng_shared_sequence_numbers() -> Result<(), Box<dyn std::error::Error>> {
+        let good = encoded_apng()?;
+        let good_path = temp_file("encoded-apng", &good)?;
+        let probed = probe_video(&good_path)?;
+        assert_eq!(probed.format, VideoContainerFormat::Apng);
+        let stream = &probed.streams[0];
+        assert_eq!(stream.codec(), VideoCodec::Apng);
+        let meta = stream
+            .animation()
+            .ok_or("animated APNG must carry animation metadata")?;
+        assert_eq!(meta.loop_count(), AnimationLoop::Infinite);
+
+        let mut corrupt = good;
+        let offset =
+            first_fdat_sequence_offset(&corrupt).ok_or("encoded APNG has no fdAT chunk")?;
+        corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let corrupt_path = temp_file("corrupt-apng-fdat-sequence", &corrupt)?;
+        let Err(err) = probe_video(&corrupt_path) else {
+            return Err("corrupted fdAT sequence must be rejected".into());
+        };
+        assert!(
+            err.to_string().contains("fdAT sequence"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 

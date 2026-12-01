@@ -999,6 +999,14 @@ pub(crate) fn decode_video_track(
             path,
             crate::video_anim::ANIM_DECODED_BUDGET,
         ),
+        VideoCodec::Apng => crate::video_anim::decode_apng_frames_yuv420(
+            path,
+            crate::video_anim::ANIM_DECODED_BUDGET,
+        ),
+        VideoCodec::Jxl => crate::video_anim::decode_jxl_frames_yuv420(
+            path,
+            crate::video_anim::ANIM_DECODED_BUDGET,
+        ),
         other => Err(decode_error(
             path,
             format!("codec {other} is not a supported video decoder"),
@@ -1982,6 +1990,34 @@ mod streaming {
             }
             VideoCodec::Webp => {
                 crate::video_anim::decode_webp_frames_streaming_nv12(path, |info, pack| {
+                    deliver(
+                        DecodedFrameInfo {
+                            width: info.width,
+                            height: info.height,
+                            pts_us: info.pts_us,
+                            duration_us: info.duration_us,
+                            color: YuvColor::default(),
+                        },
+                        pack,
+                    )
+                })
+            }
+            VideoCodec::Apng => {
+                crate::video_anim::decode_apng_frames_streaming_nv12(path, |info, pack| {
+                    deliver(
+                        DecodedFrameInfo {
+                            width: info.width,
+                            height: info.height,
+                            pts_us: info.pts_us,
+                            duration_us: info.duration_us,
+                            color: YuvColor::default(),
+                        },
+                        pack,
+                    )
+                })
+            }
+            VideoCodec::Jxl => {
+                crate::video_anim::decode_jxl_frames_streaming_nv12(path, |info, pack| {
                     deliver(
                         DecodedFrameInfo {
                             width: info.width,

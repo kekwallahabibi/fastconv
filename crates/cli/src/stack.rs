@@ -147,7 +147,7 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
                 let format = raw.trim();
                 state.to = Some(
                     VideoContainerFormat::from_extension(format).ok_or_else(|| {
-                        format!("unknown format '{raw}' (expected gif, webp, mp4, mkv, webm, mov, avi, or ts)")
+                        format!("unknown format '{raw}' (expected gif, webp, apng, png, jxl, avif, heic, mp4, mkv, webm, mov, avi, or ts)")
                     })?,
                 );
                 i = next;

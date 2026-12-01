@@ -254,7 +254,7 @@ fn parse_video_codec(raw: &str) -> Result<RequestedVideoCodec, String> {
     }
     let codec = TargetVideoCodec::from_name(raw).ok_or_else(|| {
         format!(
-            "unknown video codec '{raw}' (expected h264, hevc (h265), av1, vp9, mjpeg (mjpg), gif, webp, or copy)"
+            "unknown video codec '{raw}' (expected h264, hevc (h265), av1, vp9, mjpeg (mjpg), gif, webp, apng/png, jxl, avif, heic/heif, or copy)"
         )
     })?;
     Ok(RequestedVideoCodec::Encode(codec))
