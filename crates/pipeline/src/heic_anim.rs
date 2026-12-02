@@ -6,6 +6,7 @@
 //! for colour and a monochrome one for alpha, producing length-prefixed NAL
 //! samples that the shared ISOBMFF muxer writes alongside the primary still.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -114,6 +115,41 @@ fn duration_us(seconds: f64) -> u64 {
     }
 }
 
+/// One-pass frame durations in seconds.
+///
+/// heifer 0.10 honours finite edit-list repeats in `read_sequence()` and
+/// `decode_sequence*()`, so a 3-frame clip with `loop = 3` presents 9 frames.
+/// fastconv keeps the loop count in `AnimationMeta` and must emit each stored
+/// sample once, so deduplicate by sample index (heifer 0.7's behaviour) instead
+/// of treating repeated presentations as distinct animation frames.
+fn unique_frame_seconds(
+    bytes: &[u8],
+    path: &Path,
+    track_id: u32,
+) -> Result<Vec<f64>, PipelineError> {
+    let tracks = heifer::heifer_isobmff::track::parse_tracks(bytes)
+        .map_err(|err| decode_error(path, format!("invalid HEIC sequence track: {err}")))?;
+    let track = tracks
+        .iter()
+        .find(|track| track.id == track_id)
+        .ok_or_else(|| decode_error(path, "HEIC sequence track not found"))?;
+    let scale = f64::from(track.timescale.max(1));
+    let mut seen = HashSet::new();
+    Ok(track
+        .presentation()
+        .into_iter()
+        .take_while(|(index, _)| seen.insert(*index))
+        .map(|(_, ticks)| {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
+            )]
+            let seconds = ticks as f64 / scale;
+            seconds
+        })
+        .collect())
+}
+
 /// Lightweight metadata scan, without decoding any pixels.
 pub(crate) fn demux_heic_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
@@ -125,17 +161,20 @@ pub(crate) fn demux_heic_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
             if sequence.width == 0 || sequence.height == 0 {
                 return Err(decode_error(path, "HEIC canvas has a zero width or height"));
             }
-            if sequence.frames.len() > MAX_ANIM_FRAMES {
+            let seconds = unique_frame_seconds(&bytes, path, sequence.track_id)?;
+            if seconds.is_empty() {
+                return Err(decode_error(
+                    path,
+                    "HEIC sequence has no displayable frames",
+                ));
+            }
+            if seconds.len() > MAX_ANIM_FRAMES {
                 return Err(decode_error(
                     path,
                     "HEIC sequence declares too many frames to buffer safely",
                 ));
             }
-            let durations: Vec<u64> = sequence
-                .frames
-                .iter()
-                .map(|frame| duration_us(frame.duration))
-                .collect();
+            let durations: Vec<u64> = seconds.into_iter().map(duration_us).collect();
             Ok(animation_media(
                 sequence.width,
                 sequence.height,
@@ -330,17 +369,20 @@ where
     let sequence = heifer::read_sequence(&bytes)
         .map_err(|err| decode_error(path, format!("invalid HEIC sequence: {err}")))?;
     let (width, height, durations, animated) = if let Some(sequence) = sequence {
-        if sequence.frames.len() > MAX_ANIM_FRAMES {
+        let seconds = unique_frame_seconds(&bytes, path, sequence.track_id)?;
+        if seconds.is_empty() {
+            return Err(decode_error(
+                path,
+                "HEIC sequence has no displayable frames",
+            ));
+        }
+        if seconds.len() > MAX_ANIM_FRAMES {
             return Err(decode_error(
                 path,
                 "animated HEIC frame count exceeds limit",
             ));
         }
-        let durations: Vec<u64> = sequence
-            .frames
-            .iter()
-            .map(|frame| duration_us(frame.duration))
-            .collect();
+        let durations: Vec<u64> = seconds.into_iter().map(duration_us).collect();
         (sequence.width, sequence.height, durations, true)
     } else {
         let (width, height) = primary_display_dimensions(&bytes)
@@ -370,7 +412,9 @@ where
     if animated {
         let frames = heifer::decode_sequence_with_options(&bytes, &decode_options())
             .map_err(|err| decode_error(path, format!("HEIC sequence decode failed: {err}")))?;
-        for (index, image) in frames.enumerate() {
+        // heifer 0.10 yields one image per presentation, including edit-list
+        // repeats; keep only the first pass so loop count stays in `AnimationMeta`.
+        for (index, image) in frames.take(durations.len()).enumerate() {
             let image = image
                 .map_err(|err| decode_error(path, format!("HEIC frame decode failed: {err}")))?;
             if image.width != width || image.height != height {

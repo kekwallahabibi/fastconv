@@ -97,7 +97,9 @@ fn heic_sequence_roundtrip() -> Result<(), PipelineError> {
             path: path.clone(),
             reason: "HEIC sequence not found".to_owned(),
         })?;
-    assert_eq!(sequence.frames.len(), count as usize);
+    // heifer 0.10 expands the three edit-list plays into presentation frames;
+    // fastconv must still decode and demux one frame per stored sample.
+    assert_eq!(sequence.frames.len(), count as usize * 3);
     let still = heifer::decode(&bytes).map_err(|err| PipelineError::DecodeFailed {
         path: path.clone(),
         reason: format!("primary item not decodable: {err}"),

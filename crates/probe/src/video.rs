@@ -2598,6 +2598,36 @@ fn probe_avif_video(
     ])
 }
 
+/// One-pass duration of a HEIC sequence, in milliseconds.
+///
+/// heifer 0.10 expands finite edit-list repeats in `read_sequence()`, so
+/// summing `sequence.frames` would count each loop's frames again on top of the
+/// separately reported `AnimationMeta::loop_count`. Deduplicate by sample
+/// index to preserve the pre-0.10 one-pass duration.
+fn heic_one_pass_duration_ms(bytes: &[u8], path: &Path, track_id: u32) -> Result<u64, ProbeError> {
+    let tracks = heifer::heifer_isobmff::track::parse_tracks(bytes)
+        .map_err(|err| invalid_video(path, format!("invalid HEIC sequence track: {err}")))?;
+    let track = tracks
+        .iter()
+        .find(|track| track.id == track_id)
+        .ok_or_else(|| invalid_video(path, "HEIC sequence track not found"))?;
+    let scale = f64::from(track.timescale.max(1));
+    let mut seen = HashSet::new();
+    Ok(track
+        .presentation()
+        .into_iter()
+        .take_while(|(index, _)| seen.insert(*index))
+        .map(|(_, ticks)| {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
+            )]
+            let seconds = ticks as f64 / scale;
+            animation_duration_ms(seconds * 1000.0)
+        })
+        .fold(0_u64, u64::saturating_add))
+}
+
 /// Probes HEIC image sequences and still HEIC headers with bounded reads.
 fn probe_heic_video(
     path: &Path,
@@ -2611,9 +2641,7 @@ fn probe_heic_video(
                 return Err(invalid_video(path, "HEIC sequence has no frames"));
             }
             validate_animation_dimensions(path, "HEIC", sequence.width, sequence.height)?;
-            let total = sequence.frames.iter().fold(0_u64, |sum, frame| {
-                sum.saturating_add(animation_duration_ms(frame.duration * 1000.0))
-            });
+            let total = heic_one_pass_duration_ms(&bytes, path, sequence.track_id)?;
             let (loop_count, has_alpha) =
                 isobmff_loop_and_alpha(&bytes, None, Some(sequence.track_id));
             Ok(vec![

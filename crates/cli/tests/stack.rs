@@ -638,3 +638,48 @@ fn rejects_video_stack_unsupported_backends() -> Result<(), String> {
     fs::remove_dir_all(&root).map_err(|err| err.to_string())?;
     Ok(())
 }
+
+#[test]
+fn heic_stack_probe_reports_single_pass_duration_for_finite_loops() -> Result<(), String> {
+    let root = temp_root("heic-probe-loop")?;
+    let sources = root.join("frames");
+    fs::create_dir_all(&sources).map_err(|err| err.to_string())?;
+    for (name, level) in [
+        ("frame_1.png", 0_u8),
+        ("frame_2.png", 1),
+        ("frame_3.png", 2),
+    ] {
+        write_png(&sources.join(name), 24, 16, &solid(24, 16, level))?;
+    }
+    let target = root.join("looped.heic");
+    stdout(&[
+        "stack",
+        str_path(&sources)?,
+        str_path(&target)?,
+        "--fps",
+        "10",
+        "--loop",
+        "3",
+        "--backend",
+        "cpu",
+    ])?;
+
+    let probed = fastconv_probe::probe_video(&target).map_err(|err| err.to_string())?;
+    let stream = probed
+        .streams
+        .first()
+        .ok_or_else(|| "missing HEIC video stream".to_owned())?;
+    assert_eq!(stream.codec(), fastconv_domain::VideoCodec::Heic);
+    assert_eq!(stream.duration(), Some(300));
+    let meta = stream
+        .animation()
+        .ok_or_else(|| "missing HEIC animation metadata".to_owned())?;
+    let expected_loops = std::num::NonZeroU16::new(3).ok_or_else(|| "non-zero 3".to_owned())?;
+    assert_eq!(
+        meta.loop_count(),
+        fastconv_domain::AnimationLoop::Times(expected_loops)
+    );
+
+    fs::remove_dir_all(&root).map_err(|err| err.to_string())?;
+    Ok(())
+}
