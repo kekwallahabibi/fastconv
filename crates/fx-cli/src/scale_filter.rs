@@ -295,13 +295,11 @@ impl SpatialFilter for ScaleSpatialFilter {
         true
     }
 
-    /// Infallible budget helper for geometry preflight: resolved target size,
-    /// falling back to the source size when a dynamic scale cannot be resolved.
-    /// The `filter_*` hooks use the fallible helper below so a bad scale is an
-    /// error instead of a silent identity resize.
-    fn target_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
+    /// Geometry preflight uses the same fallible resolution as the `filter_*`
+    /// hooks, so a bad scale is an error before any GPU session or decoded-byte
+    /// budget is sized — never a silent identity resize.
+    fn target_dimensions(&self, width: u32, height: u32) -> Result<(u32, u32), PipelineError> {
         self.resolve_target(width, height)
-            .unwrap_or((width, height))
     }
 
     fn filter_packed(
@@ -566,21 +564,45 @@ mod tests {
             height: nz(12),
         };
         let dynamic = ScaleSpatialFilter::dynamic(scale, ResizeAlgorithm::Bilinear, 1, u32::MAX);
-        assert_eq!(dynamic.target_dimensions(32, 24), (16, 12));
-        assert_eq!(dynamic.target_dimensions(64, 48), (16, 12));
+        assert_eq!(
+            dynamic
+                .target_dimensions(32, 24)
+                .map_err(|err| err.to_string())?,
+            (16, 12)
+        );
+        assert_eq!(
+            dynamic
+                .target_dimensions(64, 48)
+                .map_err(|err| err.to_string())?,
+            (16, 12)
+        );
         let fit = ScaleSpatialFilter::dynamic(
             ScaleSpec::FitWidth { width: nz(20) },
             ResizeAlgorithm::Bicubic,
             2,
             u32::MAX,
         );
-        assert_eq!(fit.target_dimensions(40, 30), (20, 16));
+        assert_eq!(
+            fit.target_dimensions(40, 30)
+                .map_err(|err| err.to_string())?,
+            (20, 16)
+        );
         let fixed = ScaleSpatialFilter::fixed(
             ImageDimensions::new(8, 6).map_err(|err| err.to_string())?,
             ResizeAlgorithm::Lanczos3,
         );
-        assert_eq!(fixed.target_dimensions(32, 24), (8, 6));
-        assert_eq!(fixed.target_dimensions(16, 12), (8, 6));
+        assert_eq!(
+            fixed
+                .target_dimensions(32, 24)
+                .map_err(|err| err.to_string())?,
+            (8, 6)
+        );
+        assert_eq!(
+            fixed
+                .target_dimensions(16, 12)
+                .map_err(|err| err.to_string())?,
+            (8, 6)
+        );
         assert!(dynamic.is_active());
         assert_eq!(
             dynamic.target,
@@ -591,6 +613,23 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn target_dimensions_never_falls_back_to_identity_on_unresolvable_scale() {
+        // Odd target width with alignment 2 cannot be resolved. Geometry
+        // preflight must surface that error instead of silently sizing GPU
+        // sessions and decoded-frame budgets at the source geometry.
+        let filter = ScaleSpatialFilter::dynamic(
+            ScaleSpec::Exact {
+                width: nz(17),
+                height: nz(12),
+            },
+            ResizeAlgorithm::Bilinear,
+            2,
+            u32::MAX,
+        );
+        assert!(filter.target_dimensions(32, 24).is_err());
     }
 
     #[test]

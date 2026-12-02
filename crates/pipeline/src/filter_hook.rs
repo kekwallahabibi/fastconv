@@ -118,9 +118,17 @@ pub trait SpatialFilter: Send + Sync {
     /// Resolves the dimensions this filter will produce for a given source.
     ///
     /// Backends that must size GPU sessions or reusable scratch before decoding
-    /// use this method. The default is the identity transform.
-    fn target_dimensions(&self, width: u32, height: u32) -> (u32, u32) {
-        (width, height)
+    /// use this method. The default is the identity transform. A filter that
+    /// cannot resolve its target must return an error rather than silently
+    /// falling back to the source geometry: callers use this to size GPU
+    /// sessions and decoded-frame budgets before the `filter_*` hooks run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::SpatialFilterFailed`] when the target cannot be
+    /// resolved for the given source dimensions.
+    fn target_dimensions(&self, width: u32, height: u32) -> Result<(u32, u32), PipelineError> {
+        Ok((width, height))
     }
 
     /// Filters packed pixels into `dst` (a reusable worker buffer).
@@ -227,8 +235,12 @@ pub(crate) mod tests {
             true
         }
 
-        fn target_dimensions(&self, _width: u32, _height: u32) -> (u32, u32) {
-            (self.width, self.height)
+        fn target_dimensions(
+            &self,
+            _width: u32,
+            _height: u32,
+        ) -> Result<(u32, u32), PipelineError> {
+            Ok((self.width, self.height))
         }
 
         fn filter_packed(

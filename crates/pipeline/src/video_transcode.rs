@@ -3133,13 +3133,14 @@ fn estimated_decoded_bytes<F: SpatialFilter>(
     track: &ContainerTrack,
     packet_count: usize,
     filter: &F,
-) -> u64 {
+) -> Result<u64, PipelineError> {
     let src_width = u32::from(track.width.unwrap_or(0));
     let src_height = u32::from(track.height.unwrap_or(0));
     // An active filter may upscale every decoded frame, so budget the raw
-    // pixels at the filtered geometry, not the source geometry.
+    // pixels at the filtered geometry, not the source geometry. An
+    // unresolvable scale is an error here — never fall back to source size.
     let (width, height) = if filter.is_active() {
-        filter.target_dimensions(src_width, src_height)
+        filter.target_dimensions(src_width, src_height)?
     } else {
         (src_width, src_height)
     };
@@ -3147,7 +3148,7 @@ fn estimated_decoded_bytes<F: SpatialFilter>(
         .saturating_mul(u64::from(height))
         .saturating_mul(3)
         / 2_u64;
-    bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX))
+    Ok(bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX)))
 }
 
 fn decoded_bytes(frames: &[Yuv420Frame]) -> u64 {
@@ -3989,7 +3990,7 @@ fn transcode_file<F: SpatialFilter>(
                                         &job.source_track,
                                         job.track_packets.len(),
                                         filter,
-                                    ),
+                                    )?,
                                 )?;
                                 let frames = decode_video_track(
                                     source,

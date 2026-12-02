@@ -319,7 +319,7 @@ mod enabled {
         let (target_w, target_h) = filter.target_dimensions(
             first_item.dimensions().width().get(),
             first_item.dimensions().height().get(),
-        );
+        )?;
         let first_dims = ImageDimensions::new(target_w, target_h).map_err(|err| {
             PipelineError::SpatialFilterFailed {
                 reason: format!(
@@ -516,12 +516,12 @@ mod enabled {
 
         let mut idx = 0_usize;
         while let Some(first_item) = items.get(idx) {
-            let (width, height) = target(first_item);
+            let (width, height) = target(first_item)?;
             let active = take_or_open_session(cuda_ctx, &mut preopened, width, height, qp)?;
             let (mut input, mut bitstream, pitch) = allocate_session_buffers(&active.session)?;
 
             while let Some(item) = items.get(idx) {
-                if target(item) != (width, height) {
+                if target(item)? != (width, height) {
                     break;
                 }
                 let frame = decode_to_rgba_frame(
@@ -2884,6 +2884,7 @@ mod enabled {
                 .map(|(width, height)| {
                     filter.target_dimensions(u32::from(width), u32::from(height))
                 })
+                .transpose()?
         } else {
             None
         };
