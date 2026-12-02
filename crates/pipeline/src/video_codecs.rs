@@ -901,6 +901,9 @@ pub(crate) fn decode_video_track(
             Ok(frames)
         }
         VideoCodec::Av1 => {
+            // `Av1Decoder::new()` uses rav1d-safe's default settings, which are
+            // `Strictness::Strict` since 0.6 (0.5 defaulted to lenient). Keep it:
+            // every decode/flush error below is propagated, never concealed.
             let mut decoder =
                 Av1Decoder::new().map_err(|err| decode_error(path, format!("{err}")))?;
             let mut frames = Vec::with_capacity(ordered.len());
