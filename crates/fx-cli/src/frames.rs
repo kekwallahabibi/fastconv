@@ -314,17 +314,35 @@ fn print_report(report: &FrameExtractionReport, elapsed: std::time::Duration) {
 pub(crate) fn run_frames(args: &FramesArgs) -> Result<(), String> {
     let output_format = args.to.unwrap_or(ImageOutputFormat::Png);
     let range = FrameRange::new(args.start, args.end).map_err(|err| err.to_string())?;
-    let plan = fastconv_probe::prepare_frame_extraction(
-        &args.source,
-        &args.output_dir,
-        output_format,
-        args.compression,
-        args.selection,
-        range,
-        args.threads,
-        args.backend,
-    )
-    .map_err(|err| err.to_string())?;
+    // A scale changes the geometry that must satisfy the output format's
+    // dimension limits, so resolve it at the probe boundary before building the
+    // plan; the filter validator below remains as defense in depth.
+    let plan = if args.scale.is_active() {
+        fastconv_probe::frames::prepare_frame_extraction_with_scale(
+            &args.source,
+            &args.output_dir,
+            output_format,
+            args.compression,
+            args.selection,
+            range,
+            args.threads,
+            args.backend,
+            args.scale.scale,
+        )
+        .map_err(|err| err.to_string())?
+    } else {
+        fastconv_probe::prepare_frame_extraction(
+            &args.source,
+            &args.output_dir,
+            output_format,
+            args.compression,
+            args.selection,
+            range,
+            args.threads,
+            args.backend,
+        )
+        .map_err(|err| err.to_string())?
+    };
 
     fastconv_filters::validate_frame_extraction_plan(&plan, &args.scale.image_chain())
         .map_err(|err| err.to_string())?;
@@ -514,6 +532,28 @@ mod tests {
         ] {
             assert!(parse_frames_args(args).is_err(), "must reject {args:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_ico_with_a_downscale_that_fits_the_format_limit() -> Result<(), String> {
+        // Regression for `frames --to ico --scale 128x96` on a 640x480 source:
+        // the plan must be built from the resolved 128x96 output geometry, not
+        // rejected for the unscaled 640x480 source dimensions.
+        let FramesCommand::Run(parsed) =
+            parse_frames_args(&["in.mp4", "frames", "--to", "ico", "--scale", "128x96"])?
+        else {
+            return Err("expected Run".to_owned());
+        };
+        assert_eq!(parsed.to, Some(ImageOutputFormat::Ico));
+        assert!(parsed.scale.is_active());
+        assert_eq!(
+            parsed.scale.scale,
+            Some(fastconv_domain::ScaleSpec::Exact {
+                width: NonZeroU32::new(128).ok_or("nz")?,
+                height: NonZeroU32::new(96).ok_or("nz")?,
+            })
+        );
         Ok(())
     }
 

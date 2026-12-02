@@ -6,8 +6,8 @@ use std::path::Path;
 
 use fastconv_domain::{
     DomainError, FrameExtractionPlan, FrameRange, FrameSelection, HardwareBackend,
-    ImageCompression, ImageDimensions, ImageExecutionMode, ImageOutputFormat, VideoCodec,
-    VideoStreamKind,
+    ImageCompression, ImageDimensions, ImageExecutionMode, ImageOutputFormat, ScaleSpec,
+    VideoCodec, VideoStreamKind,
 };
 
 use crate::{
@@ -48,6 +48,34 @@ fn is_generated_frame_path(
     Ok(ext == extension && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Resolves the geometry a scale will actually encode, using the same
+/// parameters as the CLI filter (`alignment = 1`, `max_dim = u32::MAX`).
+///
+/// `None` means no scale was requested, so the format limit stays on the
+/// native dimensions. A scale with unknown source dimensions or an
+/// unresolvable specification is a hard error: falling back to the native
+/// geometry would silently drop the requested resize.
+fn resolve_frame_scale(
+    source: &Path,
+    native: Option<ImageDimensions>,
+    scale: Option<ScaleSpec>,
+) -> Result<Option<ImageDimensions>, ProbeError> {
+    let Some(scale) = scale else {
+        return Ok(None);
+    };
+    let native = native.ok_or_else(|| {
+        reject(
+            source,
+            "--scale requires known source dimensions; the video stream does not report them",
+        )
+    })?;
+    let (width, height) = (native.width().get(), native.height().get());
+    scale
+        .resolve(width, height, 1, u32::MAX)
+        .map(Some)
+        .map_err(|err| reject(source, format!("cannot resolve --scale {scale}: {err}")))
+}
+
 /// Validates a frame-extraction request once at the filesystem/media boundary.
 ///
 /// GPUs are rejected outright: extraction is a CPU-only pipeline and a silent
@@ -57,8 +85,6 @@ fn is_generated_frame_path(
 ///
 /// Returns [`ProbeError`] for invalid sources, unsupported codecs/containers,
 /// invalid output directories, alias conflicts, or incompatible encoder options.
-// The probe boundary contract fixes all eight inputs (paths, format,
-// compression, selection, range, threading, backend) in one validated call.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_frame_extraction(
     source: &Path,
@@ -69,6 +95,45 @@ pub fn prepare_frame_extraction(
     range: FrameRange,
     worker_threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
+) -> Result<FrameExtractionPlan, ProbeError> {
+    prepare_frame_extraction_with_scale(
+        source,
+        output_dir,
+        output_format,
+        compression,
+        selection,
+        range,
+        worker_threads,
+        backend,
+        None,
+    )
+}
+
+/// Scale-aware sibling of [`prepare_frame_extraction`].
+///
+/// The probed native dimensions stay in the plan (the pipeline resolves the
+/// scale per decoded frame and needs that geometry). The resolved post-scale
+/// dimensions are used only to check the output format's static limits, so an
+/// oversized source can be scaled down to a representable output.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for the same reasons as [`prepare_frame_extraction`],
+/// plus an error when a requested scale cannot be resolved from the probed
+/// source dimensions.
+// The probe boundary contract fixes all nine inputs (paths, format,
+// compression, selection, range, threading, backend, scale) in one validated call.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_frame_extraction_with_scale(
+    source: &Path,
+    output_dir: &Path,
+    output_format: ImageOutputFormat,
+    compression: Option<ImageCompression>,
+    selection: FrameSelection,
+    range: FrameRange,
+    worker_threads: Option<NonZeroUsize>,
+    backend: HardwareBackend,
+    scale: Option<ScaleSpec>,
 ) -> Result<FrameExtractionPlan, ProbeError> {
     if let HardwareBackend::Gpu(backend) = backend {
         return Err(reject(
@@ -156,8 +221,9 @@ pub fn prepare_frame_extraction(
         Some(threads) => threads,
         None => available_cpu_threads()?,
     };
+    let output_dimensions = resolve_frame_scale(source, dimensions, scale)?;
 
-    FrameExtractionPlan::new(
+    FrameExtractionPlan::new_with_output_dimensions(
         validated_source,
         probed.format,
         dimensions,
@@ -167,20 +233,24 @@ pub fn prepare_frame_extraction(
         selection,
         range,
         threads,
+        output_dimensions,
     )
     .map_err(ProbeError::from)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_frame_extraction;
+    use super::{
+        prepare_frame_extraction, prepare_frame_extraction_with_scale, resolve_frame_scale,
+    };
     use crate::ProbeError;
     use fastconv_domain::{
-        FrameRange, FrameSelection, GpuBackend, HardwareBackend, ImageOutputFormat,
-        VideoContainerFormat,
+        DomainError, FrameRange, FrameSelection, GpuBackend, HardwareBackend, ImageDimensions,
+        ImageOutputFormat, ScaleSpec, VideoContainerFormat,
     };
     use std::env;
     use std::fs;
+    use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
     use std::process;
 
@@ -190,6 +260,20 @@ mod tests {
         0xFF, 0x00, 0x00, 0x00, 0x21, 0xF9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00,
         0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
     ];
+
+    /// `TINY_GIF` with its logical screen descriptor rewritten to `width x height`.
+    /// Frame metadata stays 1x1, which fits any canvas and needs no pixel data
+    /// because the GIF prober skips frame decoding.
+    fn gif_with_canvas(width: u16, height: u16) -> Vec<u8> {
+        let mut gif = TINY_GIF.to_vec();
+        gif[6..8].copy_from_slice(&width.to_le_bytes());
+        gif[8..10].copy_from_slice(&height.to_le_bytes());
+        gif
+    }
+
+    fn nz(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).unwrap_or(NonZeroU32::MIN)
+    }
 
     fn temp_root(label: &str) -> Result<PathBuf, ProbeError> {
         let path = env::temp_dir().join(format!("fastconv-probe-frames-{label}-{}", process::id()));
@@ -381,6 +465,97 @@ mod tests {
             path: root.clone(),
             source,
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_oversized_source_when_scale_fits_ico_limit() -> Result<(), ProbeError> {
+        let root = temp_root("scaled-ico")?;
+        let source = root.join("in.gif");
+        fs::write(&source, gif_with_canvas(640, 480)).map_err(|err| ProbeError::Io {
+            path: source.clone(),
+            source: err,
+        })?;
+        let plan = prepare_frame_extraction_with_scale(
+            &source,
+            &root.join("frames"),
+            ImageOutputFormat::Ico,
+            None,
+            FrameSelection::All,
+            FrameRange::new(0, None).map_err(ProbeError::from)?,
+            None,
+            HardwareBackend::Cpu,
+            Some(ScaleSpec::Exact {
+                width: nz(128),
+                height: nz(96),
+            }),
+        )?;
+        // The pipeline still sees the native geometry for decode expectations.
+        assert_eq!(
+            plan.source_dimensions(),
+            Some(ImageDimensions::new(640, 480).map_err(ProbeError::from)?)
+        );
+        fs::remove_dir_all(&root).map_err(|source| ProbeError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_source_without_a_scale() -> Result<(), ProbeError> {
+        let root = temp_root("native-ico")?;
+        let source = root.join("in.gif");
+        fs::write(&source, gif_with_canvas(640, 480)).map_err(|err| ProbeError::Io {
+            path: source.clone(),
+            source: err,
+        })?;
+        let result = prepare_frame_extraction(
+            &source,
+            &root.join("frames"),
+            ImageOutputFormat::Ico,
+            None,
+            FrameSelection::All,
+            FrameRange::new(0, None).map_err(ProbeError::from)?,
+            None,
+            HardwareBackend::Cpu,
+        );
+        assert!(matches!(
+            result,
+            Err(ProbeError::InvalidDomain(
+                DomainError::FrameDimensionLimit {
+                    format: ImageOutputFormat::Ico,
+                    ..
+                }
+            ))
+        ));
+        fs::remove_dir_all(&root).map_err(|source| ProbeError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn scale_resolution_uses_output_geometry_and_errors_when_unresolvable() -> Result<(), ProbeError>
+    {
+        let source = Path::new("in.mp4");
+        let native = ImageDimensions::new(640, 480).map_err(ProbeError::from)?;
+        let scale = ScaleSpec::Exact {
+            width: nz(128),
+            height: nz(96),
+        };
+        assert_eq!(
+            resolve_frame_scale(source, Some(native), Some(scale))?,
+            Some(ImageDimensions::new(128, 96).map_err(ProbeError::from)?)
+        );
+        assert_eq!(resolve_frame_scale(source, Some(native), None)?, None);
+        // No probed geometry means the scale cannot be resolved: error, never
+        // an identity fallback that would silently drop the resize.
+        assert!(matches!(
+            resolve_frame_scale(source, None, Some(scale)),
+            Err(ProbeError::InvalidVideo { .. })
+        ));
         Ok(())
     }
 }

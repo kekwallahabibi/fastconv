@@ -229,6 +229,11 @@ pub struct FrameExtractionPlan {
 impl FrameExtractionPlan {
     /// Builds a plan without performing any I/O.
     ///
+    /// The output-format dimension limit is checked against the native source
+    /// dimensions. Callers that scale frames should use
+    /// [`Self::new_with_output_dimensions`] so the limit is checked against the
+    /// geometry that will actually be encoded.
+    ///
     /// # Errors
     ///
     /// Rejects empty/identical paths, GPU backends (no silent fallback), a mode
@@ -245,6 +250,46 @@ impl FrameExtractionPlan {
         selection: FrameSelection,
         range: FrameRange,
         worker_threads: NonZeroUsize,
+    ) -> Result<Self, DomainError> {
+        Self::new_with_output_dimensions(
+            source,
+            source_container,
+            source_dimensions,
+            output_dir,
+            output_format,
+            mode,
+            selection,
+            range,
+            worker_threads,
+            None,
+        )
+    }
+
+    /// Builds a plan whose output-format dimension check uses the resolved
+    /// post-scale `output_dimensions` when present, and the native source
+    /// dimensions otherwise.
+    ///
+    /// `source_dimensions` is always stored unchanged: the pipeline decodes at
+    /// the native geometry and resolves the scale per frame. Supplying
+    /// `output_dimensions` only changes which geometry is checked against the
+    /// format limit, never the plan's recorded source geometry.
+    ///
+    /// # Errors
+    ///
+    /// Same validation as [`Self::new`], with the static output-format
+    /// dimension limit applied to `output_dimensions` when it is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_output_dimensions(
+        source: PathBuf,
+        source_container: VideoContainerFormat,
+        source_dimensions: Option<ImageDimensions>,
+        output_dir: PathBuf,
+        output_format: ImageOutputFormat,
+        mode: ImageExecutionMode,
+        selection: FrameSelection,
+        range: FrameRange,
+        worker_threads: NonZeroUsize,
+        output_dimensions: Option<ImageDimensions>,
     ) -> Result<Self, DomainError> {
         if source.as_os_str().is_empty() {
             return Err(DomainError::EmptyPath(PathRole::Source));
@@ -270,7 +315,7 @@ impl FrameExtractionPlan {
                 ),
             });
         }
-        if let Some(dimensions) = source_dimensions {
+        if let Some(dimensions) = output_dimensions.or(source_dimensions) {
             validate_dimensions(output_format, dimensions)?;
         }
 
@@ -519,6 +564,83 @@ mod tests {
         );
         assert!(matches!(
             oversized,
+            Err(DomainError::FrameDimensionLimit {
+                format: ImageOutputFormat::Ico,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_output_dimensions_pass_the_native_format_limit_and_keep_source()
+    -> Result<(), DomainError> {
+        // Regression: a 640x480 source scaled to 128x96 fits ICO's 256-pixel
+        // axis limit. Validating the native 640x480 geometry here used to reject
+        // the request before any filter could run.
+        let mode = ImageExecutionMode::resolve_cpu(ImageOutputFormat::Ico, None)?;
+        let source = ImageDimensions::new(640, 480)?;
+        let output = ImageDimensions::new(128, 96)?;
+        let built = FrameExtractionPlan::new_with_output_dimensions(
+            PathBuf::from("in.mp4"),
+            VideoContainerFormat::Mp4,
+            Some(source),
+            PathBuf::from("frames"),
+            ImageOutputFormat::Ico,
+            mode,
+            FrameSelection::All,
+            FrameRange::new(0, None)?,
+            NonZeroUsize::MIN,
+            Some(output),
+        )?;
+        assert_eq!(built.source_dimensions(), Some(source));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_output_dimensions_even_when_source_fits() -> Result<(), DomainError> {
+        let mode = ImageExecutionMode::resolve_cpu(ImageOutputFormat::Ico, None)?;
+        let result = FrameExtractionPlan::new_with_output_dimensions(
+            PathBuf::from("in.mp4"),
+            VideoContainerFormat::Mp4,
+            Some(ImageDimensions::new(100, 100)?),
+            PathBuf::from("frames"),
+            ImageOutputFormat::Ico,
+            mode,
+            FrameSelection::All,
+            FrameRange::new(0, None)?,
+            NonZeroUsize::MIN,
+            Some(ImageDimensions::new(300, 96)?),
+        );
+        assert!(matches!(
+            result,
+            Err(DomainError::FrameDimensionLimit {
+                format: ImageOutputFormat::Ico,
+                width: 300,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_native_dimensions_when_no_scale_is_requested() -> Result<(), DomainError> {
+        // The native-dimension check must still fire for an unscaled plan.
+        let mode = ImageExecutionMode::resolve_cpu(ImageOutputFormat::Ico, None)?;
+        let result = FrameExtractionPlan::new_with_output_dimensions(
+            PathBuf::from("in.mp4"),
+            VideoContainerFormat::Mp4,
+            Some(ImageDimensions::new(640, 480)?),
+            PathBuf::from("frames"),
+            ImageOutputFormat::Ico,
+            mode,
+            FrameSelection::All,
+            FrameRange::new(0, None)?,
+            NonZeroUsize::MIN,
+            None,
+        );
+        assert!(matches!(
+            result,
             Err(DomainError::FrameDimensionLimit {
                 format: ImageOutputFormat::Ico,
                 ..

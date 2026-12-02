@@ -3129,26 +3129,44 @@ fn enforce_live_pcm_budget(
     )
 }
 
-fn estimated_decoded_bytes<F: SpatialFilter>(
-    track: &ContainerTrack,
-    packet_count: usize,
-    filter: &F,
-) -> Result<u64, PipelineError> {
-    let src_width = u32::from(track.width.unwrap_or(0));
-    let src_height = u32::from(track.height.unwrap_or(0));
-    // An active filter may upscale every decoded frame, so budget the raw
-    // pixels at the filtered geometry, not the source geometry. An
-    // unresolvable scale is an error here — never fall back to source size.
-    let (width, height) = if filter.is_active() {
-        filter.target_dimensions(src_width, src_height)?
-    } else {
-        (src_width, src_height)
-    };
+/// Source planes are retained by the decoder before any filter runs, while an
+/// active spatial filter allocates a second set at the target geometry. Both
+/// working sets must fit the per-track budget independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedByteEstimates {
+    source_bytes: u64,
+    target_bytes: u64,
+}
+
+fn estimated_plane_bytes(width: u32, height: u32, packet_count: usize) -> u64 {
     let bytes_per_frame = u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(3)
         / 2_u64;
-    Ok(bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX)))
+    bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX))
+}
+
+fn estimated_decoded_bytes<F: SpatialFilter>(
+    track: &ContainerTrack,
+    packet_count: usize,
+    filter: &F,
+) -> Result<DecodedByteEstimates, PipelineError> {
+    let src_width = u32::from(track.width.unwrap_or(0));
+    let src_height = u32::from(track.height.unwrap_or(0));
+    let source_bytes = estimated_plane_bytes(src_width, src_height, packet_count);
+    // An active filter may upscale every decoded frame, so budget the filtered
+    // geometry too. Downscaling keeps the source planes as the binding limit.
+    // An unresolvable scale is an error here — never fall back to source size.
+    let target_bytes = if filter.is_active() {
+        let (width, height) = filter.target_dimensions(src_width, src_height)?;
+        estimated_plane_bytes(width, height, packet_count)
+    } else {
+        source_bytes
+    };
+    Ok(DecodedByteEstimates {
+        source_bytes,
+        target_bytes,
+    })
 }
 
 fn decoded_bytes(frames: &[Yuv420Frame]) -> u64 {
@@ -3984,14 +4002,16 @@ fn transcode_file<F: SpatialFilter>(
                         }
                         let decoded =
                             (|| -> Result<Vec<crate::video_codecs::Yuv420Frame>, PipelineError> {
-                                enforce_decoded_budget(
-                                    source,
-                                    estimated_decoded_bytes(
-                                        &job.source_track,
-                                        job.track_packets.len(),
-                                        filter,
-                                    )?,
+                                let estimates = estimated_decoded_bytes(
+                                    &job.source_track,
+                                    job.track_packets.len(),
+                                    filter,
                                 )?;
+                                // Decode retains source-sized planes and the
+                                // filter allocates target-sized planes, so a
+                                // downscale cannot hide an oversized source.
+                                enforce_decoded_budget(source, estimates.source_bytes)?;
+                                enforce_decoded_budget(source, estimates.target_bytes)?;
                                 let frames = decode_video_track(
                                     source,
                                     &job.source_track,
@@ -9108,6 +9128,49 @@ mod tests {
                 "{label}: encoded audio packets must be present"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn downscale_preflight_budgets_source_planes() -> Result<(), PipelineError> {
+        use crate::filter_hook::tests::TargetFilter;
+
+        // 400 1080p frames retain 1,244,160,000 bytes of source planes, while
+        // the 640x360 target needs only 138,240,000. The source estimate must
+        // still be rejected before decode_video_track allocates those planes.
+        let track = ContainerTrack {
+            codec: VideoCodec::H264,
+            width: Some(1_920),
+            height: Some(1_080),
+            channels: None,
+            sample_rate: None,
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            presentation_edit: None,
+            pcm_format: None,
+        };
+        let estimates = estimated_decoded_bytes(
+            &track,
+            400,
+            &TargetFilter {
+                width: 640,
+                height: 360,
+            },
+        )?;
+        assert_eq!(estimates.source_bytes, 1_244_160_000);
+        assert_eq!(estimates.target_bytes, 138_240_000);
+        assert!(estimates.target_bytes < MAX_DECODED_BYTES_PER_TRACK);
+        assert!(estimates.source_bytes > MAX_DECODED_BYTES_PER_TRACK);
+
+        let rejected = enforce_decoded_budget(Path::new("in.mp4"), estimates.source_bytes);
+        assert!(
+            matches!(
+                &rejected,
+                Err(PipelineError::DecodeFailed { reason, .. })
+                    if reason.contains("1244160000") && reason.contains("exceeding the")
+            ),
+            "source estimate must be rejected by the decoded-budget preflight: {rejected:?}"
+        );
         Ok(())
     }
 

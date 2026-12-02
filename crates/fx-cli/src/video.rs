@@ -255,9 +255,12 @@ Options:
                         allowed for animations and MJPEG).
   --scale-algo <bilinear|bicubic|lanczos3>
                         Resize kernel (default: lanczos3). Requires --scale.
-                        --hwdecode nvdec is rejected with --scale: pixel
-                        filters cannot run on the zero-copy path; use
-                        --hwdecode cpu instead.
+                        Pixel filters (--scale) cannot run on the NVDEC
+                        zero-copy decode path: --hwdecode nvdec is rejected,
+                        including the default --hwdecode auto when --backend
+                        nvenc resolves to NVDEC for H.264/HEVC/VP9 sources.
+                        Pass --hwdecode cpu to use --scale with NVENC
+                        encoding.
   --hwdecode <name>     auto (default), cpu, or nvdec (NVDEC + NVENC zero-copy).
                         Aliases: software -> cpu, cuda/gpu -> nvdec. A failed
                         NVDEC setup is a hard error, never a CPU fallback.
@@ -649,6 +652,30 @@ mod tests {
         assert!(VIDEO_HELP.contains("default 80"));
         assert!(VIDEO_HELP.contains("software -> cpu"));
         assert!(VIDEO_HELP.contains("cuda/gpu -> nvdec"));
+    }
+
+    #[test]
+    fn video_help_documents_scale_rejection_on_nvdec_zero_copy() {
+        let scale_help = VIDEO_HELP
+            .split("\n  --scale-algo <bilinear|bicubic|lanczos3>\n")
+            .nth(1)
+            .unwrap_or("")
+            .split("\n  --hwdecode <name>")
+            .next()
+            .unwrap_or("");
+        for expected in [
+            "Pixel filters (--scale) cannot run",
+            "--hwdecode nvdec is rejected",
+            "--hwdecode auto",
+            "--backend",
+            "NVDEC for H.264/HEVC/VP9",
+            "Pass --hwdecode cpu to use --scale with NVENC",
+        ] {
+            assert!(
+                scale_help.contains(expected),
+                "missing '{expected}' in --scale-algo help"
+            );
+        }
     }
 
     #[test]
