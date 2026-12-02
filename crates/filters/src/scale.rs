@@ -998,6 +998,29 @@ impl Yuv420Resizer {
                 * usize::try_from(src_height).unwrap_or(usize::MAX);
             let c_len = usize::try_from(sw).unwrap_or(usize::MAX)
                 * usize::try_from(sh).unwrap_or(usize::MAX);
+            // Identity copies need no backend workspace, but repacking scratch
+            // retained by an earlier NV12 call is still live and must count.
+            let repacking = sum_checked("repacking scratch", &self.repacking_capacities(), cap)?;
+            let total = sum_checked(
+                "YUV420 identity copy",
+                &[
+                    y_src,
+                    u_src,
+                    v_src,
+                    dst_y.capacity().max(y_len),
+                    dst_u.capacity().max(c_len),
+                    dst_v.capacity().max(c_len),
+                    repacking,
+                ],
+                cap,
+            )?;
+            if total > cap {
+                return Err(ScaleError::MemoryCapExceeded {
+                    label: "YUV420 identity copy",
+                    requested: total,
+                    max: cap,
+                });
+            }
             resize_exact("destination Y", dst_y, y_len, cap)?;
             resize_exact("destination U", dst_u, c_len, cap)?;
             resize_exact("destination V", dst_v, c_len, cap)?;

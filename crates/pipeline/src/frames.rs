@@ -1086,6 +1086,11 @@ struct FilterAdmission<'ctx, 'pool> {
     holds: Vec<ExternalHold<'pool>>,
     admitted: usize,
     charged_dest: usize,
+    /// Largest destination and workspace seen so far, tracked separately: a
+    /// worker can retain both maxima even when they came from different frame
+    /// geometries, so admission must reserve their sum.
+    max_dest: usize,
+    max_workspace: usize,
     resolved_from: Option<(u32, u32)>,
 }
 
@@ -1106,14 +1111,18 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
             holds: Vec::new(),
             admitted: 0,
             charged_dest: 0,
+            max_dest: 0,
+            max_workspace: 0,
             resolved_from: None,
         }
     }
 
     /// Resolves the destination geometry once per distinct source geometry and
-    /// charges every worker for destination plus retained workspace. Repeated
-    /// frames add no charge; a larger footprint adds only the delta, using the
-    /// same condvar protocol as leases.
+    /// charges every worker for the largest destination AND the largest
+    /// workspace seen so far, tracked independently: retained storage comes
+    /// from the maxima of each, even when they belonged to different frames.
+    /// Repeated frames add no charge; a larger footprint adds only the delta,
+    /// using the same condvar protocol as leases.
     fn admit(&mut self, width: u32, height: u32) -> Result<(), PipelineError> {
         if self.resolved_from == Some((width, height)) {
             return Ok(());
@@ -1122,8 +1131,10 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
         let dest = frame_byte_len(out_width, out_height, 4)?;
         let workspace = usize::try_from((self.workspace)(width, height, out_width, out_height))
             .unwrap_or(usize::MAX);
-        let per_worker = dest
-            .checked_add(workspace)
+        let max_dest = dest.max(self.max_dest);
+        let max_workspace = workspace.max(self.max_workspace);
+        let per_worker = max_dest
+            .checked_add(max_workspace)
             .ok_or_else(|| frame_error("per-worker filter byte budget overflows usize"))?;
         if per_worker > self.admitted {
             let delta = per_worker - self.admitted;
@@ -1136,12 +1147,14 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
             self.holds.extend(pending);
             self.admitted = per_worker;
         }
+        self.max_dest = max_dest;
+        self.max_workspace = max_workspace;
         // The worker grows its reusable destination to this exact byte count.
         // Keep the published charge monotonic so a smaller later frame cannot
         // make its retained capacity look over-budget.
-        if dest > self.charged_dest {
-            self.charged_dest = dest;
-            self.charge.store(dest, Ordering::Release);
+        if max_dest > self.charged_dest {
+            self.charged_dest = max_dest;
+            self.charge.store(max_dest, Ordering::Release);
         }
         self.resolved_from = Some((width, height));
         Ok(())
@@ -2528,6 +2541,38 @@ mod tests {
             0,
             "the workspace holds must be released"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn filter_admission_reserves_destination_and_workspace_maxima_separately()
+    -> Result<(), Box<dyn Error>> {
+        let pool = PixelPool::new(4 * 1024 * 1024);
+        let charge = AtomicUsize::new(0);
+        // Frame A has the large destination and a tiny workspace; frame B has
+        // the reverse. Each worker can retain BOTH maxima, so admission must
+        // reserve their sum rather than the max of the two per-frame totals.
+        let resolve = |width: u32, _height: u32| -> Result<(u32, u32), PipelineError> {
+            if width > 16 {
+                Ok((128, 128))
+            } else {
+                Ok((8, 8))
+            }
+        };
+        let workspace =
+            |src_width: u32, _src_height: u32, _dst_width: u32, _dst_height: u32| -> u64 {
+                if src_width > 16 { 256 } else { 65_536 }
+            };
+        let mut admission = FilterAdmission::active(&pool, 1, &resolve, &workspace, &charge);
+        admission.admit(32, 32)?;
+        let first = admission.admitted_bytes();
+        admission.admit(8, 8)?;
+        let expected = frame_byte_len(128, 128, 4)? + 65_536;
+        assert_eq!(admission.admitted_bytes(), expected);
+        assert!(admission.admitted_bytes() > first);
+        assert_eq!(charge.load(Ordering::Acquire), frame_byte_len(128, 128, 4)?);
+        drop(admission);
+        assert_eq!(pool.external_bytes(), 0);
         Ok(())
     }
 
