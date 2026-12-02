@@ -9,7 +9,10 @@ use fastconv_domain::{
     AudioSpeedMode, ImageDimensions, ImageFilterChain, ResizeAlgorithm as DomainResizeAlgorithm,
     ScaleSpec, VideoCodec, VideoFilterChain, VideoTrackAction, VideoTranscodePlan,
 };
-use fastconv_filters::{PackedPixelFormat, PackedResizer, ResizeAlgorithm, Yuv420Resizer};
+use fastconv_filters::{
+    DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm,
+    Yuv420Resizer,
+};
 use fastconv_pipeline::{
     Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat, PackedSource, PipelineError,
     SpatialFilter, Yuv420Destination, Yuv420Source,
@@ -272,6 +275,26 @@ fn filter_error(err: impl std::fmt::Display) -> PipelineError {
     }
 }
 
+/// Conservative retention factor for the FIR resizer's reused intermediate and
+/// alpha images: a worker that later sees a larger frame may regrow them
+/// without releasing the previous capacity.
+const WORKSPACE_GROWTH_FACTOR: u64 = 2;
+
+/// Saturated RGBA8 upper bound used when the filters crate cannot produce an
+/// estimate; treating an estimate failure as zero would leave a real allocation
+/// uncharged.
+fn rgba_upper_bound(width: u32, height: u32) -> usize {
+    usize::try_from(width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(usize::MAX)
+}
+
 fn packed_format(format: PackedFormat) -> PackedPixelFormat {
     match format {
         PackedFormat::L8 => PackedPixelFormat::L8,
@@ -300,6 +323,40 @@ impl SpatialFilter for ScaleSpatialFilter {
     /// budget is sized — never a silent identity resize.
     fn target_dimensions(&self, width: u32, height: u32) -> Result<(u32, u32), PipelineError> {
         self.resolve_target(width, height)
+    }
+
+    /// The FIR kernels retain an alpha/intermediate image plus coefficient
+    /// tables in the worker's resizer state, outside the pooled destination.
+    /// Charge their upper bound per worker so two 4K scalers cannot silently
+    /// push the extraction past its 256 MiB pixel budget.
+    fn workspace_bytes(
+        &self,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+    ) -> u64 {
+        let bounds = fastconv_filters::resize_workspace_upper_bound(
+            src_width,
+            src_height,
+            dst_width,
+            dst_height,
+            4,
+            true,
+            self.algorithm,
+            DEFAULT_MAX_SCALE_BUFFER_BYTES,
+        );
+        let (retained, tables) = match bounds {
+            Ok(bounds) => bounds,
+            Err(_) => (
+                rgba_upper_bound(src_width, src_height),
+                rgba_upper_bound(dst_width, dst_height),
+            ),
+        };
+        let bytes = u64::try_from(retained)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(tables).unwrap_or(u64::MAX));
+        bytes.saturating_mul(WORKSPACE_GROWTH_FACTOR)
     }
 
     fn filter_packed(
@@ -630,6 +687,29 @@ mod tests {
             u32::MAX,
         );
         assert!(filter.target_dimensions(32, 24).is_err());
+    }
+
+    #[test]
+    fn workspace_bytes_charges_the_resizers_out_of_pool_scratch() {
+        let filter = ScaleSpatialFilter::dynamic(
+            ScaleSpec::Exact {
+                width: nz(1920),
+                height: nz(1080),
+            },
+            ResizeAlgorithm::Lanczos3,
+            1,
+            u32::MAX,
+        );
+        let small = filter.workspace_bytes(32, 24, 16, 12);
+        let large = filter.workspace_bytes(3840, 2160, 1920, 1080);
+        assert!(
+            small > 0,
+            "retained resizer scratch must be charged, not treated as free"
+        );
+        assert!(
+            large >= small,
+            "the charge must not shrink when the geometry grows"
+        );
     }
 
     #[test]

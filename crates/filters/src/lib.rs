@@ -10,7 +10,7 @@ pub mod scale;
 
 pub use scale::{
     DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm, ScaleError,
-    Yuv420Resizer,
+    Yuv420Resizer, resize_workspace_upper_bound,
 };
 
 use std::fmt;

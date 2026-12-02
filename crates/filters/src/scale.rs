@@ -18,6 +18,14 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 /// Default per-resizer byte cap: 512 MiB of scratch buffers.
 pub const DEFAULT_MAX_SCALE_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 
+/// Conservative amortized-growth factor for buffers grown by the backend.
+///
+/// `fast_image_resize` grows its internal `alpha_buffer` and
+/// `convolution_buffer` with `Vec::resize`, which reserves roughly twice the
+/// requested length when it reallocates. A cap that charged only the requested
+/// length could therefore be exceeded after a second resize.
+const BACKEND_GROWTH_FACTOR: usize = 2;
+
 /// An 8-bit packed pixel layout understood by [`PackedResizer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackedPixelFormat {
@@ -258,12 +266,21 @@ fn filter_support(algorithm: ResizeAlgorithm) -> usize {
     }
 }
 
-/// Bytes reserved by `fast_image_resize` for one axis' coefficient tables.
+/// Upper bound on the bytes one axis' coefficient tables occupy at peak.
 ///
 /// `precompute_coefficients` allocates `window_size` `f64` weights and one
 /// `Bound` (two `u32`s) per destination pixel, where
 /// `window_size = ceil(support * max(in/out, 1.0)) * 2 + 1`. The extra radius
 /// absorbs the crate's `f64` rounding, so the result is an upper bound.
+///
+/// The original tables are still live while the convolution normalizer is
+/// built: for 8-bit pixels every convolution calls `Normalizer16::new(coeffs)`,
+/// which keeps the original `Coefficients` alive and allocates one
+/// `CoefficientsI16Chunk` descriptor (`u32` start plus a `Vec<i16>`) and at
+/// most `window_size` `i16` weights per output pixel. A descriptor is at most
+/// `size_of::<[usize; 4]>()` bytes (32 on 64-bit, 16 on 32-bit). The `f32`
+/// path's `CoefficientsChunk` descriptors (`u32` + `&[f64]`) are no larger, and
+/// their weights slice into the original values, so this also bounds them.
 fn coefficients_bytes(
     label: &'static str,
     in_size: usize,
@@ -271,6 +288,9 @@ fn coefficients_bytes(
     support: usize,
     max: usize,
 ) -> Result<usize, ScaleError> {
+    if in_size == 0 || out_size == 0 {
+        return Ok(0);
+    }
     let radius = if in_size >= out_size {
         let scaled = support
             .checked_mul(in_size)
@@ -290,9 +310,22 @@ fn coefficients_bytes(
         .checked_mul(2)
         .and_then(|w| w.checked_add(1))
         .ok_or_else(|| cap_error(label, max))?;
-    let per_pixel = window
+    // Original tables: `window` f64 weights + one `Bound` (two u32s).
+    let original = window
         .checked_mul(size_of::<f64>())
         .and_then(|bytes| bytes.checked_add(2 * size_of::<u32>()))
+        .ok_or_else(|| cap_error(label, max))?;
+    // Normalized tables, live at the same time: a chunk descriptor plus at
+    // most `window` i16 weights (`bound.size` never exceeds the window).
+    let normalized = size_of::<[usize; 4]>()
+        .checked_add(
+            window
+                .checked_mul(size_of::<i16>())
+                .ok_or_else(|| cap_error(label, max))?,
+        )
+        .ok_or_else(|| cap_error(label, max))?;
+    let per_pixel = original
+        .checked_add(normalized)
         .ok_or_else(|| cap_error(label, max))?;
     out_size
         .checked_mul(per_pixel)
@@ -300,20 +333,26 @@ fn coefficients_bytes(
 }
 
 /// Conservative upper bound on the backend workspace used by one convolution
-/// resize, split into (a) the images `fast_image_resize` retains internally
-/// and (b) the coefficient tables it allocates per resize call.
+/// resize, split into the two independently retained images and the
+/// coefficient tables allocated per call:
+/// `(alpha_image_bytes, convolution_temp_bytes, coefficient_tables_bytes)`.
 ///
-/// Keeping the two apart matters: `Resizer::size_of_internal_buffers()` already
-/// reports the retained images' capacity, so a budget must count
-/// `max(estimated_images, retained_capacity) + coefficients`, not the sum of
-/// both estimates (which would double-charge the retained images).
+/// `fast_image_resize::do_convolution` computes
+/// `need_horizontal = dst_width != crop.width` and
+/// `need_vertical = dst_height != crop.height`. It only allocates the
+/// two-pass intermediate image when **both** axes change, and only computes
+/// coefficient tables for the axes that change. Mirror that here so a resize
+/// along a single axis is not overcharged for a table/temp image the backend
+/// never creates. Equal dimensions take the crate's `copy_image` path and need
+/// no workspace at all.
 ///
 /// `get_temp_image_from_buffer` adds one pixel as an alignment gap, so that
 /// gap is included for both images. For 8-bit pixels the crate performs the
 /// vertical pass first and uses a temp image of at most
 /// `src_width * dst_height * bpp`; both pass orders are covered by taking the
-/// larger of the two orientations. Equal dimensions take the crate's
-/// `copy_image` path and need no workspace at all.
+/// larger of the two orientations. The alpha image is the full source image
+/// size and is allocated whenever alpha blending is requested, even for a
+/// single-axis resize.
 #[allow(
     clippy::too_many_arguments,
     reason = "source/destination geometry, pixel size, alpha use and filter support are independent workspace inputs"
@@ -327,9 +366,9 @@ fn convolution_workspace_bytes(
     use_alpha: bool,
     support: usize,
     max: usize,
-) -> Result<(usize, usize), ScaleError> {
+) -> Result<(usize, usize, usize), ScaleError> {
     if src_width == dst_width && src_height == dst_height {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
     let label = "resize workspace";
     let sw = usize::try_from(src_width).map_err(|_| cap_error(label, max))?;
@@ -337,13 +376,20 @@ fn convolution_workspace_bytes(
     let dw = usize::try_from(dst_width).map_err(|_| cap_error(label, max))?;
     let dh = usize::try_from(dst_height).map_err(|_| cap_error(label, max))?;
 
-    let vertical_first = sw.checked_mul(dh).ok_or_else(|| cap_error(label, max))?;
-    let horizontal_first = dw.checked_mul(sh).ok_or_else(|| cap_error(label, max))?;
-    let temp_bytes = vertical_first
-        .max(horizontal_first)
-        .checked_mul(bytes_per_pixel)
-        .and_then(|bytes| bytes.checked_add(bytes_per_pixel))
-        .ok_or_else(|| cap_error(label, max))?;
+    let need_horizontal = sw != dw;
+    let need_vertical = sh != dh;
+
+    let temp_bytes = if need_horizontal && need_vertical {
+        let vertical_first = sw.checked_mul(dh).ok_or_else(|| cap_error(label, max))?;
+        let horizontal_first = dw.checked_mul(sh).ok_or_else(|| cap_error(label, max))?;
+        vertical_first
+            .max(horizontal_first)
+            .checked_mul(bytes_per_pixel)
+            .and_then(|bytes| bytes.checked_add(bytes_per_pixel))
+            .ok_or_else(|| cap_error(label, max))?
+    } else {
+        0
+    };
 
     let alpha_bytes = if use_alpha {
         sw.checked_mul(sh)
@@ -354,15 +400,20 @@ fn convolution_workspace_bytes(
         0
     };
 
-    let horizontal = coefficients_bytes(label, sw, dw, support, max)?;
-    let vertical = coefficients_bytes(label, sh, dh, support, max)?;
-    let images = temp_bytes
-        .checked_add(alpha_bytes)
-        .ok_or_else(|| cap_error(label, max))?;
+    let horizontal = if need_horizontal {
+        coefficients_bytes(label, sw, dw, support, max)?
+    } else {
+        0
+    };
+    let vertical = if need_vertical {
+        coefficients_bytes(label, sh, dh, support, max)?
+    } else {
+        0
+    };
     let coefficients = horizontal
         .checked_add(vertical)
         .ok_or_else(|| cap_error(label, max))?;
-    Ok((images, coefficients))
+    Ok((alpha_bytes, temp_bytes, coefficients))
 }
 
 /// `(retained_images, per_resize_coefficients)` for one convolution plane.
@@ -382,41 +433,150 @@ fn yuv_workspace_bytes(
     support: usize,
     max: usize,
 ) -> Result<(PlaneWorkspace, PlaneWorkspace), ScaleError> {
-    let luma = convolution_workspace_bytes(
-        src_width, src_height, dst_width, dst_height, 1, false, support, max,
-    )?;
-    let chroma = convolution_workspace_bytes(
+    let plane = |sw: u32, sh: u32, dw: u32, dh: u32, bpp: usize| {
+        let (alpha, temp, coeffs) =
+            convolution_workspace_bytes(sw, sh, dw, dh, bpp, false, support, max)?;
+        let images = alpha
+            .checked_add(temp)
+            .ok_or_else(|| cap_error("YUV workspace", max))?;
+        Ok::<PlaneWorkspace, ScaleError>((images, coeffs))
+    };
+    let luma = plane(src_width, src_height, dst_width, dst_height, 1)?;
+    let chroma = plane(
         src_width / 2,
         src_height / 2,
         dst_width / 2,
         dst_height / 2,
         chroma_bytes_per_pixel,
-        false,
-        support,
-        max,
     )?;
     Ok((luma, chroma))
 }
 
-/// Rejects a resize whose simultaneously live buffers exceed the cap.
-///
-/// Callers pass every byte count they own plus the backend estimate; the sum
-/// is checked before any buffer grows.
-fn ensure_budget(label: &'static str, parts: &[usize], max: usize) -> Result<(), ScaleError> {
+/// Checked sum of all byte counts that are live at the same time.
+fn sum_checked(label: &'static str, parts: &[usize], max: usize) -> Result<usize, ScaleError> {
     let mut total = 0_usize;
     for part in parts {
         total = total
             .checked_add(*part)
             .ok_or_else(|| cap_error(label, max))?;
     }
-    if total > max {
-        return Err(ScaleError::MemoryCapExceeded {
-            label,
-            requested: total,
-            max,
+    Ok(total)
+}
+
+/// Upper bounds on the capacities of the two images `fast_image_resize`
+/// retains independently in a `Resizer`.
+///
+/// The backend keeps `alpha_buffer` and `convolution_buffer` as separate
+/// `Vec`s, so charging `max(projected, retained_total)` undercounts whenever
+/// one stays large while the other grows. Tracking them separately lets a
+/// resize charge their **sum**, and lets us reset both when the retained
+/// capacities can no longer be reused within the cap.
+#[derive(Debug, Default, Clone, Copy)]
+struct BackendBufferBudget {
+    alpha: usize,
+    conv: usize,
+}
+
+/// Outcome of checking the backend's retained buffers against a cap.
+#[derive(Debug, Clone, Copy)]
+struct BackendPlan {
+    /// Bytes to charge for the backend's images (including amortized growth).
+    charge: usize,
+    /// Whether `Resizer::reset_internal_buffers()` must be called first.
+    reset: bool,
+    /// Capacity upper bound to record for the alpha image after the resize.
+    alpha_upper: usize,
+    /// Capacity upper bound to record for the convolution image after the resize.
+    conv_upper: usize,
+}
+
+/// Plans the backend image charge for one resize.
+///
+/// For each buffer the post-grow capacity is at most
+/// `max(retained, BACKEND_GROWTH_FACTOR * projected)` (a `Vec::resize` from a
+/// non-empty buffer reserves at most twice the requested length). The two are
+/// summed, never merged with `max`. If that sum cannot fit alongside the
+/// caller's own buffers, the backend buffers are deliberately reset (a cap
+/// enforcement, not a silent fallback) and only the freshly projected sum is
+/// charged; reuse is kept whenever it fits.
+fn plan_backend_buffers(
+    tracked: &BackendBufferBudget,
+    alpha_projected: usize,
+    conv_projected: usize,
+    other_parts: &[usize],
+    max: usize,
+) -> Result<BackendPlan, ScaleError> {
+    let label = "backend buffers";
+    let other = sum_checked(label, other_parts, max)?;
+    let grown_alpha = alpha_projected
+        .checked_mul(BACKEND_GROWTH_FACTOR)
+        .ok_or_else(|| cap_error(label, max))?;
+    let grown_conv = conv_projected
+        .checked_mul(BACKEND_GROWTH_FACTOR)
+        .ok_or_else(|| cap_error(label, max))?;
+    let alpha_upper = grown_alpha.max(tracked.alpha);
+    let conv_upper = grown_conv.max(tracked.conv);
+    let charge = alpha_upper
+        .checked_add(conv_upper)
+        .ok_or_else(|| cap_error(label, max))?;
+    if other.checked_add(charge).is_some_and(|total| total <= max) {
+        return Ok(BackendPlan {
+            charge,
+            reset: false,
+            alpha_upper,
+            conv_upper,
         });
     }
-    Ok(())
+    let fresh_charge = grown_alpha
+        .checked_add(grown_conv)
+        .ok_or_else(|| cap_error(label, max))?;
+    if other
+        .checked_add(fresh_charge)
+        .is_some_and(|total| total <= max)
+    {
+        return Ok(BackendPlan {
+            charge: fresh_charge,
+            reset: true,
+            alpha_upper: grown_alpha,
+            conv_upper: grown_conv,
+        });
+    }
+    Err(ScaleError::MemoryCapExceeded {
+        label: "resize workspace",
+        requested: other.saturating_add(fresh_charge),
+        max,
+    })
+}
+
+/// Enforces a plan's reset decision before the backend allocates anything.
+fn prepare_backend(
+    resizer: &mut Resizer,
+    tracked: &mut BackendBufferBudget,
+    alpha_projected: usize,
+    conv_projected: usize,
+    own: &[usize],
+    max: usize,
+) -> Result<BackendPlan, ScaleError> {
+    let plan = plan_backend_buffers(tracked, alpha_projected, conv_projected, own, max)?;
+    if plan.reset {
+        resizer.reset_internal_buffers();
+        *tracked = BackendBufferBudget::default();
+    }
+    Ok(plan)
+}
+
+/// Records the capacities that the successful resize may have allocated.
+fn commit_backend(tracked: &mut BackendBufferBudget, plan: BackendPlan) {
+    // The recorded bounds must equal what was charged to the cap, otherwise a
+    // later reuse could silently charge more memory than was reserved here.
+    debug_assert_eq!(
+        plan.charge,
+        plan.alpha_upper.saturating_add(plan.conv_upper)
+    );
+    *tracked = BackendBufferBudget {
+        alpha: plan.alpha_upper,
+        conv: plan.conv_upper,
+    };
 }
 
 /// Grows a reusable buffer to exactly `len` bytes.
@@ -424,7 +584,7 @@ fn ensure_budget(label: &'static str, parts: &[usize], max: usize) -> Result<(),
 /// `Vec::resize` uses amortized `reserve`, which can grow capacity to roughly
 /// twice `len`; a budget that charged only `len` would then undercount the
 /// memory actually live. `try_reserve_exact` keeps the post-grow capacity at
-/// `len`, so `ensure_budget` remains an upper bound.
+/// `len`, so the cap check remains an upper bound.
 fn resize_exact(
     label: &'static str,
     buf: &mut Vec<u8>,
@@ -545,6 +705,7 @@ fn scatter_rows(
 pub struct PackedResizer {
     resizer: Resizer,
     max_buffer_bytes: usize,
+    backend: BackendBufferBudget,
 }
 
 impl Default for PackedResizer {
@@ -566,6 +727,7 @@ impl PackedResizer {
         Self {
             resizer: Resizer::new(),
             max_buffer_bytes,
+            backend: BackendBufferBudget::default(),
         }
     }
 
@@ -632,13 +794,11 @@ impl PackedResizer {
             return Ok(());
         }
 
-        // The backend's convolution and alpha buffers are invisible to the
-        // individual checks above; budget them together with our own buffers
-        // before `dst` grows or `resize` allocates internally. The retained
-        // internal images and the freshly allocated coefficient tables are
-        // separate: count `max(estimated_images, retained)` once, then add the
-        // coefficient tables.
-        let (workspace_images, workspace_coefficients) = convolution_workspace_bytes(
+        // The backend's alpha and convolution images are retained separately
+        // across calls and grow with amortized `Vec` capacity. Charge their
+        // summed upper bound alongside our own buffers and this call's
+        // coefficient tables, before `dst` grows or `resize` allocates.
+        let (alpha_image, conv_image, workspace_coefficients) = convolution_workspace_bytes(
             src_width,
             src_height,
             dst_width,
@@ -648,14 +808,18 @@ impl PackedResizer {
             filter_support(algorithm),
             self.max_buffer_bytes,
         )?;
-        ensure_budget(
-            "packed resize",
-            &[
-                src_bytes,
-                dst.capacity().max(dst_bytes),
-                workspace_images.max(self.resizer.size_of_internal_buffers()),
-                workspace_coefficients,
-            ],
+        let own = [
+            src_bytes,
+            dst.capacity().max(dst_bytes),
+            workspace_coefficients,
+        ];
+        // `plan_backend_buffers` already checked `sum(own) + charge <= cap`.
+        let plan = prepare_backend(
+            &mut self.resizer,
+            &mut self.backend,
+            alpha_image,
+            conv_image,
+            &own,
             self.max_buffer_bytes,
         )?;
 
@@ -667,7 +831,9 @@ impl PackedResizer {
         let opts = options(algorithm, format.has_alpha());
         self.resizer
             .resize(&src_image, &mut dst_image, Some(&opts))
-            .map_err(resize_error)
+            .map_err(resize_error)?;
+        commit_backend(&mut self.backend, plan);
+        Ok(())
     }
 }
 
@@ -725,6 +891,7 @@ pub struct Yuv420Resizer {
     uv_in: Vec<u8>,
     y_out: Vec<u8>,
     uv_out: Vec<u8>,
+    backend: BackendBufferBudget,
 }
 
 impl Default for Yuv420Resizer {
@@ -750,6 +917,7 @@ impl Yuv420Resizer {
             uv_in: Vec::new(),
             y_out: Vec::new(),
             uv_out: Vec::new(),
+            backend: BackendBufferBudget::default(),
         }
     }
 
@@ -764,6 +932,18 @@ impl Yuv420Resizer {
         self.max_buffer_bytes = max_buffer_bytes;
     }
 
+    /// Capacities of the four repacking buffers retained from earlier NV12
+    /// calls. They stay live even when the current call takes a tight or
+    /// planar path that does not use them, so every path must charge them.
+    fn repacking_capacities(&self) -> [usize; 4] {
+        [
+            self.y_in.capacity(),
+            self.uv_in.capacity(),
+            self.y_out.capacity(),
+            self.uv_out.capacity(),
+        ]
+    }
+
     /// Resizes planar YUV420 (`Y`, `U`, `V`) into reusable destination planes.
     ///
     /// # Errors
@@ -772,7 +952,8 @@ impl Yuv420Resizer {
     /// arithmetic overflow, or a byte count above the configured cap.
     #[allow(
         clippy::too_many_arguments,
-        reason = "three source planes, three destination planes and two geometries are all required inputs"
+        clippy::too_many_lines,
+        reason = "plane validation, identity copy, one shared budget and three sequential plane resizes form one atomic operation"
     )]
     pub fn resize_yuv420_into(
         &mut self,
@@ -834,22 +1015,29 @@ impl Yuv420Resizer {
         let ((luma_images, luma_coeffs), (chroma_images, chroma_coeffs)) = yuv_workspace_bytes(
             src_width, src_height, dst_width, dst_height, 1, support, cap,
         )?;
-        ensure_budget(
-            "YUV420 resize",
-            &[
-                y_src,
-                u_src,
-                v_src,
-                dst_y.capacity().max(y_dst),
-                dst_u.capacity().max(u_dst),
-                dst_v.capacity().max(v_dst),
-                luma_images
-                    .max(chroma_images)
-                    .max(self.resizer.size_of_internal_buffers()),
-                luma_coeffs
-                    .checked_add(chroma_coeffs)
-                    .ok_or_else(|| cap_error("YUV420 resize", cap))?,
-            ],
+        let coefficients = luma_coeffs
+            .checked_add(chroma_coeffs)
+            .ok_or_else(|| cap_error("YUV420 resize", cap))?;
+        let repacking = sum_checked("repacking scratch", &self.repacking_capacities(), cap)?;
+        let own = [
+            y_src,
+            u_src,
+            v_src,
+            dst_y.capacity().max(y_dst),
+            dst_u.capacity().max(u_dst),
+            dst_v.capacity().max(v_dst),
+            repacking,
+            coefficients,
+        ];
+        // The planes resize sequentially and alpha is disabled, so only the
+        // largest convolution image is retained; the two buffers are still
+        // accounted separately by `plan_backend_buffers`.
+        let plan = prepare_backend(
+            &mut self.resizer,
+            &mut self.backend,
+            0,
+            luma_images.max(chroma_images),
+            &own,
             cap,
         )?;
 
@@ -889,7 +1077,9 @@ impl Yuv420Resizer {
             dh,
             PixelType::U8,
             &opts,
-        )
+        )?;
+        commit_backend(&mut self.backend, plan);
+        Ok(())
     }
 
     /// Resizes interleaved NV12 into reusable, optionally pitch-padded planes.
@@ -1034,12 +1224,13 @@ impl Yuv420Resizer {
             support,
             self.max_buffer_bytes,
         )?;
-        let workspace_images = luma_images
-            .max(chroma_images)
-            .max(self.resizer.size_of_internal_buffers());
         let workspace_coefficients = luma_coeffs
             .checked_add(chroma_coeffs)
             .ok_or_else(|| cap_error("NV12 resize", self.max_buffer_bytes))?;
+        // Planes resize sequentially with alpha disabled; track the largest
+        // convolution image as the backend's retained contribution.
+        let conv_projection = luma_images.max(chroma_images);
+        let repacking = self.repacking_capacities();
         if src_y_pitch == sw
             && src_uv_pitch == src_uv_width * 2
             && dst_y_pitch == dw
@@ -1059,18 +1250,26 @@ impl Yuv420Resizer {
                 2,
                 self.max_buffer_bytes,
             )?;
-            // The tight path works directly on the caller buffers: no
-            // repacking scratch is retained or budgeted here.
-            ensure_budget(
-                "NV12 resize",
-                &[
-                    src_y_bytes,
-                    src_uv_bytes,
-                    dst_y.capacity().max(y_tight),
-                    dst_uv.capacity().max(uv_tight),
-                    workspace_images,
-                    workspace_coefficients,
-                ],
+            // The tight path works directly on the caller buffers, but the
+            // repacking buffers retained by an earlier padded call on this
+            // worker are still live and must stay in the budget.
+            let own = [
+                src_y_bytes,
+                src_uv_bytes,
+                dst_y.capacity().max(y_tight),
+                dst_uv.capacity().max(uv_tight),
+                repacking[0],
+                repacking[1],
+                repacking[2],
+                repacking[3],
+                workspace_coefficients,
+            ];
+            let plan = prepare_backend(
+                &mut self.resizer,
+                &mut self.backend,
+                0,
+                conv_projection,
+                &own,
                 self.max_buffer_bytes,
             )?;
             resize_exact("destination Y", dst_y, y_tight, self.max_buffer_bytes)?;
@@ -1087,7 +1286,7 @@ impl Yuv420Resizer {
                 PixelType::U8,
                 &opts,
             )?;
-            return resize_plane(
+            resize_plane(
                 &mut self.resizer,
                 self.max_buffer_bytes,
                 &src_uv[..src_uv_bytes],
@@ -1098,7 +1297,9 @@ impl Yuv420Resizer {
                 dst_height / 2,
                 PixelType::U8x2,
                 &opts,
-            );
+            )?;
+            commit_backend(&mut self.backend, plan);
+            return Ok(());
         }
 
         // Four repacking buffers stay live until the scatter pass. Budget them
@@ -1132,20 +1333,23 @@ impl Yuv420Resizer {
             2,
             self.max_buffer_bytes,
         )?;
-        ensure_budget(
-            "NV12 repacking scratch",
-            &[
-                src_y_bytes,
-                src_uv_bytes,
-                dst_y.capacity().max(dst_y_bytes),
-                dst_uv.capacity().max(dst_uv_bytes),
-                self.y_in.capacity().max(y_in_need),
-                self.uv_in.capacity().max(uv_in_need),
-                self.y_out.capacity().max(y_out_need),
-                self.uv_out.capacity().max(uv_out_need),
-                workspace_images,
-                workspace_coefficients,
-            ],
+        let own = [
+            src_y_bytes,
+            src_uv_bytes,
+            dst_y.capacity().max(dst_y_bytes),
+            dst_uv.capacity().max(dst_uv_bytes),
+            self.y_in.capacity().max(y_in_need),
+            self.uv_in.capacity().max(uv_in_need),
+            self.y_out.capacity().max(y_out_need),
+            self.uv_out.capacity().max(uv_out_need),
+            workspace_coefficients,
+        ];
+        let plan = prepare_backend(
+            &mut self.resizer,
+            &mut self.backend,
+            0,
+            conv_projection,
+            &own,
             self.max_buffer_bytes,
         )?;
         gather_rows(
@@ -1202,15 +1406,73 @@ impl Yuv420Resizer {
             dst_uv_rows,
             dst_uv,
             dst_uv_pitch,
-        )
+        )?;
+        commit_backend(&mut self.backend, plan);
+        Ok(())
     }
+}
+
+/// Upper bound on the scratch a packed convolution resize needs, for callers
+/// that must reserve a budget before a resizer exists.
+///
+/// Returns `(retained_image_upper_bound_including_growth,
+/// coefficient_tables_upper_bound)`. The image bound includes the amortized
+/// growth of the backend's separately retained alpha and convolution buffers;
+/// the coefficient bound covers both the original `f64`/`Bound` tables and
+/// the normalized tables built while they are still live. Identity resizes
+/// need no workspace and return `(0, 0)`.
+///
+/// # Errors
+///
+/// Returns [`ScaleError::ZeroDimensions`] for a zero axis, or
+/// [`ScaleError::MemoryCapExceeded`] when a computed bound exceeds `max_bytes`
+/// or overflows `usize`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "source/destination geometry, pixel size, alpha use, filter and cap are independent workspace inputs"
+)]
+pub fn resize_workspace_upper_bound(
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    bytes_per_pixel: usize,
+    use_alpha: bool,
+    algorithm: ResizeAlgorithm,
+    max_bytes: usize,
+) -> Result<(usize, usize), ScaleError> {
+    require_non_zero(src_width, src_height)?;
+    require_non_zero(dst_width, dst_height)?;
+    let (alpha_image, conv_image, coefficients) = convolution_workspace_bytes(
+        src_width,
+        src_height,
+        dst_width,
+        dst_height,
+        bytes_per_pixel,
+        use_alpha,
+        filter_support(algorithm),
+        max_bytes,
+    )?;
+    let label = "resize workspace";
+    let grown_alpha = alpha_image
+        .checked_mul(BACKEND_GROWTH_FACTOR)
+        .ok_or_else(|| cap_error(label, max_bytes))?;
+    let grown_conv = conv_image
+        .checked_mul(BACKEND_GROWTH_FACTOR)
+        .ok_or_else(|| cap_error(label, max_bytes))?;
+    let images = grown_alpha
+        .checked_add(grown_conv)
+        .ok_or_else(|| cap_error(label, max_bytes))?;
+    Ok((images, coefficients))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm,
-        ScaleError, Yuv420Resizer, resize_exact,
+        BACKEND_GROWTH_FACTOR, BackendBufferBudget, DEFAULT_MAX_SCALE_BUFFER_BYTES,
+        PackedPixelFormat, PackedResizer, ResizeAlgorithm, ScaleError, Yuv420Resizer,
+        filter_support, plan_backend_buffers, resize_exact, resize_workspace_upper_bound,
+        yuv_workspace_bytes,
     };
 
     fn filled(format: PackedPixelFormat, width: u32, height: u32) -> Vec<u8> {
@@ -1701,10 +1963,11 @@ mod tests {
     fn nv12_padded_scratch_is_budgeted_together() {
         let (y, uv) = nv12(64, 64);
         let (py, puv) = padded_nv12(&y, &uv, 64, 64, 68, 68);
-        let mut resizer = Yuv420Resizer::with_max_buffer_bytes(10 * 1024);
+        let mut resizer = Yuv420Resizer::with_max_buffer_bytes(24 * 1024);
         let (mut dy, mut du) = (Vec::new(), Vec::new());
-        // Every single buffer is under 10 KiB (largest: 4608 bytes), but the
-        // four repacking buffers sum to 12 KiB.
+        // The caller planes alone are 13,440 bytes and fit under 24 KiB, but
+        // adding the four 12,288-byte repacking buffers reaches 25,728 bytes.
+        // A cap of 10 KiB would pass even without the scratch charge.
         assert!(matches!(
             resizer.resize_nv12_into(
                 &py,
@@ -1812,6 +2075,182 @@ mod tests {
                 && resizer.y_out.is_empty()
                 && resizer.uv_out.is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_counts_normalized_coefficient_tables() -> Result<(), ScaleError> {
+        // 1x2 -> 8,500,000x1: the original f64/Bound tables alone are ~680 MB.
+        // While they are live, `Normalizer16::new` adds a chunk descriptor and
+        // i16 weights for every output pixel (~425 MB more).
+        let (images, coefficients) = resize_workspace_upper_bound(
+            1,
+            2,
+            8_500_000,
+            1,
+            1,
+            false,
+            ResizeAlgorithm::Lanczos3,
+            usize::MAX,
+        )?;
+        assert!(
+            coefficients >= 1_100_000_000,
+            "normalized tables missing: {coefficients}"
+        );
+        assert!(images >= 34_000_000, "backend growth missing: {images}");
+
+        // The YUV estimator uses the same coefficient accounting for each
+        // plane. Here only the horizontal axis changes, so no temp image is
+        // needed but both planes' tables are counted.
+        let ((luma_images, luma_coeffs), (chroma_images, chroma_coeffs)) = yuv_workspace_bytes(
+            2,
+            2,
+            1_700_000,
+            2,
+            2,
+            filter_support(ResizeAlgorithm::Lanczos3),
+            usize::MAX,
+        )?;
+        assert!(luma_coeffs >= 220_000_000, "{luma_coeffs}");
+        assert!(chroma_coeffs >= 110_000_000, "{chroma_coeffs}");
+        assert_eq!((luma_images, chroma_images), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn backend_buffers_account_for_growth_and_are_summed() -> Result<(), ScaleError> {
+        let mib = 1024 * 1024;
+        let fresh = plan_backend_buffers(
+            &BackendBufferBudget::default(),
+            4 * mib,
+            2 * mib,
+            &[],
+            256 * mib,
+        )?;
+        assert!(!fresh.reset);
+        assert_eq!(fresh.charge, BACKEND_GROWTH_FACTOR * (4 * mib + 2 * mib));
+        assert_eq!(fresh.alpha_upper, 8 * mib);
+        assert_eq!(fresh.conv_upper, 4 * mib);
+
+        // A retained alpha image stays live while a fresh convolution image
+        // grows; `max(projected, retained_total)` would charge only 8 MiB.
+        let tracked = BackendBufferBudget {
+            alpha: 8 * mib,
+            conv: 0,
+        };
+        let separate = plan_backend_buffers(&tracked, 0, 4 * mib, &[], 256 * mib)?;
+        assert!(!separate.reset);
+        assert_eq!(separate.charge, 16 * mib);
+        assert_eq!(separate.conv_upper, 8 * mib);
+
+        // When retained buffers cannot fit, they are deliberately reset and
+        // only the freshly projected sum is charged.
+        let tight = plan_backend_buffers(&tracked, 0, 4 * mib, &[mib], 10 * mib)?;
+        assert!(tight.reset);
+        assert_eq!(tight.charge, 8 * mib);
+        assert_eq!(tight.alpha_upper, 0);
+        assert_eq!(tight.conv_upper, 8 * mib);
+        Ok(())
+    }
+
+    #[test]
+    fn second_resize_charges_grown_and_retained_buffers() -> Result<(), ScaleError> {
+        let mib = 1024 * 1024;
+        // First call allocates both buffers from empty; amortized growth is
+        // already included in the charge that is recorded for reuse.
+        let first = plan_backend_buffers(
+            &BackendBufferBudget::default(),
+            4 * mib,
+            2 * mib,
+            &[],
+            256 * mib,
+        )?;
+        let tracked = BackendBufferBudget {
+            alpha: first.alpha_upper,
+            conv: first.conv_upper,
+        };
+        let second = plan_backend_buffers(&tracked, 4 * mib, 2 * mib, &[], 256 * mib)?;
+        assert!(!second.reset);
+        assert_eq!(second.charge, first.charge);
+
+        // A bigger alpha image on the second call grows that buffer while the
+        // convolution buffer stays retained: both are charged, not the max.
+        let grown = plan_backend_buffers(&tracked, 8 * mib, 2 * mib, &[], 256 * mib)?;
+        assert_eq!(grown.charge, 20 * mib);
+        assert_eq!(grown.alpha_upper, 16 * mib);
+        assert_eq!(grown.conv_upper, 4 * mib);
+        Ok(())
+    }
+
+    #[test]
+    fn single_axis_resize_is_not_overcharged() -> Result<(), ScaleError> {
+        let src = filled(PackedPixelFormat::L8, 64, 64);
+        let mut dst = Vec::new();
+        let mut resizer = PackedResizer::with_max_buffer_bytes(12_000);
+        // Only the vertical axis changes: the backend builds no intermediate
+        // image and no horizontal coefficient table. The old estimate charged
+        // both and rejected this cap.
+        resizer.resize_into(
+            &src,
+            64,
+            64,
+            PackedPixelFormat::L8,
+            &mut dst,
+            64,
+            32,
+            ResizeAlgorithm::Bilinear,
+        )?;
+        assert_eq!(dst.len(), 64 * 32);
+        Ok(())
+    }
+
+    #[test]
+    fn nv12_tight_path_charges_retained_repacking_scratch() -> Result<(), ScaleError> {
+        let (y, uv) = nv12(128, 128);
+        let (py, puv) = padded_nv12(&y, &uv, 128, 128, 132, 132);
+        let (mut dy, mut du) = (Vec::new(), Vec::new());
+        let mut resizer = Yuv420Resizer::with_max_buffer_bytes(1024 * 1024);
+        resizer.resize_nv12_into(
+            &py,
+            &puv,
+            128,
+            128,
+            132,
+            132,
+            &mut dy,
+            &mut du,
+            128,
+            128,
+            140,
+            140,
+            ResizeAlgorithm::Bilinear,
+        )?;
+        assert!(resizer.y_in.capacity() >= 128 * 128);
+
+        resizer.set_max_buffer_bytes(50_000);
+        let (small_y, small_uv) = nv12(64, 64);
+        let (mut sdy, mut sdu) = (Vec::new(), Vec::new());
+        // The tight call needs ~8 KiB of its own, but the ~48 KiB of repacking
+        // scratch retained by the padded call is still live.
+        assert!(matches!(
+            resizer.resize_nv12_into(
+                &small_y,
+                &small_uv,
+                64,
+                64,
+                64,
+                64,
+                &mut sdy,
+                &mut sdu,
+                32,
+                32,
+                32,
+                32,
+                ResizeAlgorithm::Bilinear
+            ),
+            Err(ScaleError::MemoryCapExceeded { .. })
+        ));
+        assert!(sdy.is_empty() && sdu.is_empty());
         Ok(())
     }
 }

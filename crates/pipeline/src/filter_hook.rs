@@ -131,6 +131,24 @@ pub trait SpatialFilter: Send + Sync {
         Ok((width, height))
     }
 
+    /// Upper bound on scratch memory one worker's filter state may retain
+    /// *outside* the pipeline's reusable destination buffer, in bytes.
+    ///
+    /// Extraction charges this per active worker in addition to the resolved
+    /// destination so every allocation stays inside the single 256 MiB pixel
+    /// budget. Filters that keep all scratch in their destination, and inactive
+    /// filters, keep the zero default. Implementations must saturate rather
+    /// than overflow when the geometry is extreme.
+    fn workspace_bytes(
+        &self,
+        _src_width: u32,
+        _src_height: u32,
+        _dst_width: u32,
+        _dst_height: u32,
+    ) -> u64 {
+        0
+    }
+
     /// Filters packed pixels into `dst` (a reusable worker buffer).
     ///
     /// # Errors
@@ -377,6 +395,10 @@ pub(crate) mod tests {
         };
         assert!(filter.is_active());
         assert_eq!(size_of::<<TargetFilter as SpatialFilter>::State>(), 0);
+        // Neither the no-op filter nor the nearest-neighbour test filter keeps
+        // scratch outside its destination, so both add zero per-worker charge.
+        assert_eq!(filter.workspace_bytes(3840, 2160, 1920, 1080), 0);
+        assert_eq!(NoopSpatialFilter.workspace_bytes(3840, 2160, 1920, 1080), 0);
     }
 
     fn temp_dir(label: &str) -> Result<PathBuf, PipelineError> {

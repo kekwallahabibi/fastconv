@@ -6,9 +6,12 @@
 //! RGB/RGBA frame buffers, and each worker's reusable filter destination) from
 //! one byte-bounded [`PixelPool`] and hands each job to a pool of encoder
 //! workers. Workers return their frame buffer to the pool on drop; a worker's
-//! filter destination is admitted before the first frame is reserved and stays
-//! charged until all workers exit. Aggregate extraction-pipeline pixel bytes
-//! therefore never exceed [`MAX_IN_FLIGHT_BYTES`] (256 MiB). Codec-internal
+//! filter destination and out-of-pool workspace upper bound are admitted
+//! before the first frame is reserved and stay charged until all workers exit.
+//! The number of filter workers is capped so one decoded frame, reserved from
+//! the resolved source dimensions, always fits alongside every admitted
+//! destination. Aggregate extraction-pipeline pixel bytes therefore never
+//! exceed [`MAX_IN_FLIGHT_BYTES`] (256 MiB). Codec-internal
 //! decoder state (such as H.264/HEVC/AV1/VP9 reference DPBs and MJPEG's bounded
 //! RGB scratch) is capped separately by each codec decoder.
 
@@ -426,6 +429,11 @@ impl PixelPool {
     #[cfg(test)]
     fn leased_bytes(&self) -> usize {
         self.lock_state().leased_bytes
+    }
+
+    #[cfg(test)]
+    fn external_bytes(&self) -> usize {
+        self.lock_state().external_bytes
     }
 
     #[cfg(test)]
@@ -974,6 +982,86 @@ fn frame_byte_len(width: u32, height: u32, channels: usize) -> Result<usize, Pip
         })
 }
 
+/// Worst-case pixel bytes for one decoded frame from the resolved source
+/// geometry: the padded RGB output plus the NV12 conversion scratch it
+/// replaces. A filter's admitted workers must always leave this much headroom.
+fn frame_reserve_bytes(width: u32, height: u32) -> Result<usize, PipelineError> {
+    let rgb = frame_byte_len(width, height, 3)?;
+    // NV12 only accepts even axes; round odd geometry up like the decoder does.
+    let even_width = width.saturating_add(width % 2);
+    let even_height = height.saturating_add(height % 2);
+    let pitch =
+        usize::try_from(even_width).map_err(|_| frame_error("NV12 frame pitch overflows usize"))?;
+    let nv12 = nv12_buffer_len(even_width, even_height, pitch)?;
+    rgb.checked_add(nv12)
+        .ok_or_else(|| frame_error("decoded frame reservation overflows usize"))
+}
+
+/// Largest worker count whose filter destinations still leave room for one
+/// decoded frame in the aggregate budget. Even one worker that cannot fit is a
+/// hard error rather than a silent fallback that would write no frames.
+fn filter_worker_limit(
+    limit: usize,
+    src_width: u32,
+    src_height: u32,
+    per_worker: usize,
+) -> Result<usize, PipelineError> {
+    let frame_reserve = frame_reserve_bytes(src_width, src_height)?;
+    let available = limit.checked_sub(frame_reserve).ok_or_else(|| {
+        frame_error(format!(
+            "a decoded frame needs {frame_reserve} bytes, above the {limit}-byte pixel budget"
+        ))
+    })?;
+    let per_worker = per_worker.max(1);
+    let max_workers = available / per_worker;
+    if max_workers == 0 {
+        return Err(frame_error(format!(
+            "a {per_worker}-byte filter destination cannot coexist with a {frame_reserve}-byte decoded frame in the {limit}-byte budget"
+        )));
+    }
+    Ok(max_workers)
+}
+
+/// Headroom for one decoded frame when the source geometry was not probed:
+/// half the aggregate budget, matching the decoder's own canvas caps.
+const UNKNOWN_FRAME_RESERVE_BYTES: usize = MAX_IN_FLIGHT_BYTES / 2;
+
+/// Maximum number of workers an active filter may use. An inactive filter
+/// returns `None`, so the unfiltered path keeps its configured worker count and
+/// its byte charge stays at zero. Without probed source geometry the target is
+/// sized from a nominal source and half the pool is reserved for one frame;
+/// `FilterAdmission` still re-resolves and charges the real geometry later.
+fn filter_budget<F: SpatialFilter>(
+    filter: &F,
+    source: Option<(u32, u32)>,
+) -> Result<Option<usize>, PipelineError> {
+    if !filter.is_active() {
+        return Ok(None);
+    }
+    let nominal = source.unwrap_or((1, 1));
+    let (dst_width, dst_height) = filter.target_dimensions(nominal.0, nominal.1)?;
+    let destination = frame_byte_len(dst_width, dst_height, 4)?;
+    let workspace =
+        usize::try_from(filter.workspace_bytes(nominal.0, nominal.1, dst_width, dst_height))
+            .unwrap_or(usize::MAX);
+    let per_worker = destination
+        .checked_add(workspace)
+        .ok_or_else(|| frame_error("per-worker filter byte budget overflows usize"))?
+        .max(1);
+    let max_workers = if let Some((width, height)) = source {
+        filter_worker_limit(MAX_IN_FLIGHT_BYTES, width, height, per_worker)?
+    } else {
+        let max = UNKNOWN_FRAME_RESERVE_BYTES / per_worker;
+        if max == 0 {
+            return Err(frame_error(format!(
+                "a {per_worker}-byte filter destination cannot coexist with a decoded frame in the {UNKNOWN_FRAME_RESERVE_BYTES}-byte budget"
+            )));
+        }
+        max
+    };
+    Ok(Some(max_workers))
+}
+
 type FillFn<'a> =
     &'a mut (dyn FnMut(&mut PooledBuffer<'_>, u32, u32) -> Result<(), PipelineError> + 'a);
 type ScratchFillFn<'a> = &'a mut (
@@ -983,19 +1071,21 @@ type ScratchFillFn<'a> = &'a mut (
 /// Decode-side admission of one reusable filter destination per worker.
 ///
 /// The filter resolves its target from the first emitted frame's geometry, so
-/// no separate source-dimension preflight is needed. Every worker's packed
-/// destination is at most four bytes per pixel, which gives an exact upper
-/// bound from `SpatialFilter::target_dimensions`. The bytes are charged through
-/// the pool's normal persistent-hold admission *before* the first frame is
-/// leased and stay charged until all workers have exited; a worker can never
-/// keep its reusable `filter_buf` alive outside the aggregate budget.
+/// no separate source-dimension preflight is needed here. Every worker's packed
+/// destination is at most four bytes per pixel; the filter additionally
+/// declares an upper bound for scratch it retains outside the destination.
+/// Both are charged through the pool's normal persistent-hold admission
+/// *before* the first frame is leased and stay charged until all workers have
+/// exited, so no filter allocation can escape the aggregate budget.
 struct FilterAdmission<'ctx, 'pool> {
     pool: &'pool PixelPool,
     workers: usize,
     resolve: &'ctx (dyn Fn(u32, u32) -> Result<(u32, u32), PipelineError> + Sync),
+    workspace: &'ctx (dyn Fn(u32, u32, u32, u32) -> u64 + Sync),
     charge: &'ctx AtomicUsize,
     holds: Vec<ExternalHold<'pool>>,
     admitted: usize,
+    charged_dest: usize,
     resolved_from: Option<(u32, u32)>,
 }
 
@@ -1004,30 +1094,39 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
         pool: &'pool PixelPool,
         workers: usize,
         resolve: &'ctx (dyn Fn(u32, u32) -> Result<(u32, u32), PipelineError> + Sync),
+        workspace: &'ctx (dyn Fn(u32, u32, u32, u32) -> u64 + Sync),
         charge: &'ctx AtomicUsize,
     ) -> Self {
         Self {
             pool,
             workers,
             resolve,
+            workspace,
             charge,
             holds: Vec::new(),
             admitted: 0,
+            charged_dest: 0,
             resolved_from: None,
         }
     }
 
     /// Resolves the destination geometry once per distinct source geometry and
-    /// charges every worker for it. Repeated frames add no charge; a larger
-    /// target adds only the delta, using the same condvar protocol as leases.
+    /// charges every worker for destination plus retained workspace. Repeated
+    /// frames add no charge; a larger footprint adds only the delta, using the
+    /// same condvar protocol as leases.
     fn admit(&mut self, width: u32, height: u32) -> Result<(), PipelineError> {
         if self.resolved_from == Some((width, height)) {
             return Ok(());
         }
         let (out_width, out_height) = (self.resolve)(width, height)?;
-        let needed = frame_byte_len(out_width, out_height, 4)?;
-        if needed > self.admitted {
-            let delta = needed - self.admitted;
+        let dest = frame_byte_len(out_width, out_height, 4)?;
+        let workspace = usize::try_from((self.workspace)(width, height, out_width, out_height))
+            .unwrap_or(usize::MAX);
+        let per_worker = dest
+            .checked_add(workspace)
+            .ok_or_else(|| frame_error("per-worker filter byte budget overflows usize"))?;
+        if per_worker > self.admitted {
+            let delta = per_worker - self.admitted;
             let mut pending = Vec::with_capacity(self.workers);
             for _ in 0..self.workers {
                 // All-or-nothing: `pending` drops the holds reserved so far on
@@ -1035,8 +1134,14 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
                 pending.push(self.pool.reserve_filter_bytes(delta)?);
             }
             self.holds.extend(pending);
-            self.admitted = needed;
-            self.charge.store(needed, Ordering::Release);
+            self.admitted = per_worker;
+        }
+        // The worker grows its reusable destination to this exact byte count.
+        // Keep the published charge monotonic so a smaller later frame cannot
+        // make its retained capacity look over-budget.
+        if dest > self.charged_dest {
+            self.charged_dest = dest;
+            self.charge.store(dest, Ordering::Release);
         }
         self.resolved_from = Some((width, height));
         Ok(())
@@ -1584,20 +1689,31 @@ fn report_worker_error(
     sent
 }
 
-/// Publishes destination geometry only for a successful filtered encode, so a
-/// failed encode can never leave a stale geometry in the extraction report.
-/// Returns `false` if the report receiver disconnected.
+/// Single shared report cell: the highest successfully encoded frame sequence
+/// and its destination geometry. One `Option` keeps report state O(1) no matter
+/// how many frames are emitted, and comparing sequences makes the report
+/// independent of which worker happens to finish first.
+type EncodedDims = Mutex<Option<(u64, (u32, u32))>>;
+
+/// Publishes destination geometry only for a successful filtered encode, and
+/// only when it is the last one so far. A failed encode or a frame without a
+/// filter result can never leave a stale geometry in the extraction report.
 fn publish_encoded_dims(
-    encoded_dims_tx: &channel::Sender<(u32, u32)>,
+    cell: &EncodedDims,
+    sequence: u64,
     result: &Result<u64, PipelineError>,
     encoded_dims: Option<(u32, u32)>,
-) -> bool {
+) {
     if result.is_ok()
         && let Some(dims) = encoded_dims
     {
-        return encoded_dims_tx.send(dims).is_ok();
+        let mut guard = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none_or(|(seq, _)| sequence > seq) {
+            *guard = Some((sequence, dims));
+        }
     }
-    true
 }
 
 struct WorkerContext<'ctx, 'pool, F: SpatialFilter> {
@@ -1612,8 +1728,8 @@ struct WorkerContext<'ctx, 'pool, F: SpatialFilter> {
     /// Published by the decode thread before the first job; zero only when no
     /// filter runs. Ignores uncharged filter allocations by construction.
     filter_charge: &'ctx AtomicUsize,
-    /// Receives output geometry only after an encode succeeds.
-    encoded_dims_tx: &'ctx channel::Sender<(u32, u32)>,
+    /// Last successfully encoded frame's sequence and destination geometry.
+    encoded_dims: &'ctx EncodedDims,
     inner_threads: usize,
     source: &'ctx Path,
     output_dir: &'ctx Path,
@@ -1638,7 +1754,7 @@ fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
     let extension = ctx.extension;
     let filter = ctx.filter;
     let filter_charge = ctx.filter_charge;
-    let encoded_dims_tx = ctx.encoded_dims_tx;
+    let encoded_dims = ctx.encoded_dims;
     let mut filter_state = filter.new_state();
     let mut filter_buf = Vec::new();
     let mut encode_buf = Vec::new();
@@ -1728,7 +1844,7 @@ fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
         };
         // Only a successfully filtered and encoded frame may report the
         // destination geometry; failures above never reach this point.
-        let encoded_dims = filtered
+        let encoded_dims_for_report = filtered
             .as_ref()
             .map(|result| (result.width, result.height));
         let decoded = match filtered {
@@ -1769,16 +1885,7 @@ fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
             inner_threads,
             bmp_write_lock,
         );
-        if !publish_encoded_dims(encoded_dims_tx, &result, encoded_dims)
-            && !report_worker_error(
-                error_tx,
-                failed,
-                pool,
-                frame_error("encoded dimension receiver disconnected"),
-            )
-        {
-            break;
-        }
+        publish_encoded_dims(encoded_dims, job.sequence, &result, encoded_dims_for_report);
         match result {
             Ok(bytes) => {
                 total_bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -1892,9 +1999,11 @@ pub fn execute_frame_extraction(
 /// Each encoder worker owns one filter state and one reusable output buffer,
 /// so scaling a stream of equally sized frames allocates no per-frame pixels.
 /// Before the first frame is reserved, the decode thread charges one resolved
-/// output buffer per worker against the same 256 MiB pool budget; a filter
-/// whose resolved destinations cannot fit is rejected, never given a silent
-/// uncharged allocation.
+/// output buffer plus its retained workspace per worker against the same 256
+/// MiB pool budget. The worker count is capped from the resolved source
+/// dimensions so a decoded frame always fits alongside those charges; a filter
+/// whose destinations cannot fit even one worker is rejected, never given a
+/// silent uncharged allocation.
 ///
 /// # Errors
 ///
@@ -1914,6 +2023,13 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
     }
     let encoder = encoder_for_mode(plan.mode())?;
     let configured = plan.worker_threads().get();
+    let source = plan
+        .source_dimensions()
+        .map(|dims| (dims.width().get(), dims.height().get()));
+    // A filter must be budgeted before any worker is spawned: its destinations
+    // are permanent pool charges. An inactive filter keeps the configured count
+    // and a zero byte charge.
+    let allowed_workers = filter_budget(filter, source)?;
     let (workers, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } | CpuImageEncoder::Heic { .. } => {
             let count = configured.clamp(1, MAX_HEAVY_WORKERS);
@@ -1925,23 +2041,28 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
         }
         _ => (configured.max(1), 1),
     };
+    let workers = allowed_workers.map_or(workers, |allowed| workers.min(allowed));
     // The aggregate byte budget, not a slot count, is the memory limiter: the
     // pool charges every live raw pixel buffer (decoder scratch, animation
-    // canvas, filter destinations, queued jobs, worker-held frames and
-    // recycled buffers).
+    // canvas, filter destinations and workspace, queued jobs, worker-held
+    // frames and recycled buffers).
     let pool = PixelPool::new(MAX_IN_FLIGHT_BYTES);
     let (error_tx, error_rx) = channel::unbounded::<PipelineError>();
-    let (encoded_dims_tx, encoded_dims_rx) = channel::unbounded::<(u32, u32)>();
+    let encoded_dims = EncodedDims::new(None);
     let failed = AtomicBool::new(false);
     let active_workers = AtomicUsize::new(workers);
     let total_bytes = AtomicU64::new(0);
     let filter_charge = AtomicUsize::new(0);
     let resolve_target = |width, height| filter.target_dimensions(width, height);
+    let filter_workspace = |src_width: u32, src_height: u32, dst_width: u32, dst_height: u32| {
+        filter.workspace_bytes(src_width, src_height, dst_width, dst_height)
+    };
     let filter_admission = if filter.is_active() {
         Some(FilterAdmission::active(
             &pool,
             workers,
             &resolve_target,
+            &filter_workspace,
             &filter_charge,
         ))
     } else {
@@ -1970,7 +2091,7 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
                     encoder: &encoder,
                     filter,
                     filter_charge: &filter_charge,
-                    encoded_dims_tx: &encoded_dims_tx,
+                    encoded_dims: &encoded_dims,
                     inner_threads,
                     source: plan.source(),
                     output_dir: plan.output_dir(),
@@ -2039,9 +2160,14 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
     // error from an encoder that never ran.
     let frames = NonZeroU64::new(frame_count)
         .ok_or_else(|| PipelineError::NoFramesSelected(plan.source().to_path_buf()))?;
-    // When a filter runs, only workers that finished an encode publish their
+    // When a filter runs, the last successfully encoded frame publishes its
     // destination geometry. Without one, the report keeps the source geometry.
-    let (width, height) = match encoded_dims_rx.try_iter().next() {
+    let filtered_dims = encoded_dims
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|(_, dims)| *dims);
+    let (width, height) = match filtered_dims {
         Some(dims) => dims,
         None => source_dims
             .ok_or_else(|| PipelineError::NoFramesSelected(plan.source().to_path_buf()))?,
@@ -2067,13 +2193,15 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
 #[cfg(test)]
 mod tests {
     use super::{
-        FilterAdmission, FrameEmitter, FrameExtractionPlan, FrameJob, LeaseReservation,
-        MAX_IN_FLIGHT_BYTES, PipelineError, PixelPool, Selector, WorkerExitGuard,
+        EncodedDims, FilterAdmission, FrameEmitter, FrameExtractionPlan, FrameJob,
+        LeaseReservation, MAX_IN_FLIGHT_BYTES, PipelineError, PixelPool, Selector, WorkerExitGuard,
         compact_cropped_rgb, copy_cropped_rows, decode_animation, decode_video,
-        execute_frame_extraction, execute_frame_extraction_with_filter, frame_byte_len,
-        frame_error, output_dimensions, publish_encoded_dims,
+        execute_frame_extraction, execute_frame_extraction_with_filter, filter_budget,
+        filter_worker_limit, frame_byte_len, frame_error, frame_reserve_bytes, output_dimensions,
+        publish_encoded_dims,
     };
     use crate::decode::DecodedPixelFormat;
+    use crate::filter_hook::NoopSpatialFilter;
     use crate::filter_hook::SpatialFilter;
     use crate::filter_hook::tests::TargetFilter;
     use crate::video_anim::{AnimFrameInfo, encode_animation_stream};
@@ -2263,12 +2391,15 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let pool = PixelPool::new(2048);
         let charge = AtomicUsize::new(0);
+        let no_workspace =
+            |_src_width: u32, _src_height: u32, _dst_width: u32, _dst_height: u32| -> u64 { 0 };
         let small = TargetFilter {
             width: 16,
             height: 12,
         };
         let resolve_small = |width, height| small.target_dimensions(width, height);
-        let mut admission = FilterAdmission::active(&pool, 2, &resolve_small, &charge);
+        let mut admission =
+            FilterAdmission::active(&pool, 2, &resolve_small, &no_workspace, &charge);
         let expected = frame_byte_len(16, 12, 4)?;
         admission.admit(8, 8)?;
         assert_eq!(admission.admitted_bytes(), expected);
@@ -2286,7 +2417,8 @@ mod tests {
         };
         let resolve_huge = |width, height| huge.target_dimensions(width, height);
         let huge_charge = AtomicUsize::new(0);
-        let mut huge_admission = FilterAdmission::active(&pool, 2, &resolve_huge, &huge_charge);
+        let mut huge_admission =
+            FilterAdmission::active(&pool, 2, &resolve_huge, &no_workspace, &huge_charge);
         assert!(matches!(
             huge_admission.admit(8, 8),
             Err(PipelineError::DecodeFailed { .. })
@@ -2303,7 +2435,8 @@ mod tests {
             height: 16,
         };
         let resolve_half = |width, height| half.target_dimensions(width, height);
-        let mut tight_admission = FilterAdmission::active(&tight, 2, &resolve_half, &tight_charge);
+        let mut tight_admission =
+            FilterAdmission::active(&tight, 2, &resolve_half, &no_workspace, &tight_charge);
         assert!(matches!(
             tight_admission.admit(8, 8),
             Err(PipelineError::DecodeFailed { .. })
@@ -2316,16 +2449,112 @@ mod tests {
     }
 
     #[test]
-    fn failed_encode_does_not_publish_report_dimensions() {
-        let (tx, rx) = channel::unbounded::<(u32, u32)>();
-        assert!(publish_encoded_dims(&tx, &Ok(10), Some((32, 24))));
-        assert!(publish_encoded_dims(
-            &tx,
-            &Err(frame_error("encode failed")),
-            Some((64, 48))
+    fn filter_worker_limit_leaves_room_for_one_frame() -> Result<(), Box<dyn Error>> {
+        let (src_width, src_height) = (3840_u32, 2160_u32);
+        let destination = frame_byte_len(1920, 1080, 4)?;
+        let reserve = frame_reserve_bytes(src_width, src_height)?;
+        assert_eq!(reserve, 37_324_800);
+        let max = filter_worker_limit(MAX_IN_FLIGHT_BYTES, src_width, src_height, destination)?;
+        assert!((1..32).contains(&max), "32 workers must be reduced: {max}");
+        assert!(max * destination + reserve <= MAX_IN_FLIGHT_BYTES);
+        assert!((max + 1) * destination + reserve > MAX_IN_FLIGHT_BYTES);
+        // Added workspace shrinks the admitted count rather than failing.
+        let with_workspace =
+            filter_worker_limit(MAX_IN_FLIGHT_BYTES, src_width, src_height, destination * 2)?;
+        assert!(with_workspace < max);
+        // Hard error when even one worker cannot fit, never a silent fallback.
+        assert!(matches!(
+            filter_worker_limit(
+                MAX_IN_FLIGHT_BYTES,
+                src_width,
+                src_height,
+                MAX_IN_FLIGHT_BYTES
+            ),
+            Err(PipelineError::DecodeFailed { .. })
         ));
-        assert!(publish_encoded_dims(&tx, &Ok(10), None));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(32, 24)]);
+        Ok(())
+    }
+
+    #[test]
+    fn filter_admission_charges_workspace_per_worker_and_releases_it() -> Result<(), Box<dyn Error>>
+    {
+        let pool = PixelPool::new(4096);
+        let charge = AtomicUsize::new(0);
+        let target = TargetFilter {
+            width: 8,
+            height: 8,
+        };
+        let resolve = |width, height| target.target_dimensions(width, height);
+        let workspace =
+            |_src_width: u32, _src_height: u32, _dst_width: u32, _dst_height: u32| -> u64 { 512 };
+        let mut admission = FilterAdmission::active(&pool, 2, &resolve, &workspace, &charge);
+        let destination = frame_byte_len(8, 8, 4)?;
+        admission.admit(16, 16)?;
+        assert_eq!(admission.admitted_bytes(), destination + 512);
+        assert_eq!(charge.load(Ordering::Acquire), destination);
+        assert_eq!(pool.live_bytes(), 2 * (destination + 512));
+        // One frame reserved from the source geometry still fits alongside both
+        // admitted destinations and their retained workspace.
+        let reserve = frame_reserve_bytes(16, 16)?;
+        let frame = pool.take(reserve)?;
+        assert_eq!(frame.len(), reserve);
+        drop(frame);
+        assert_eq!(pool.external_bytes(), 2 * (destination + 512));
+        drop(admission);
+        assert_eq!(
+            pool.external_bytes(),
+            0,
+            "the workspace holds must be released"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unfiltered_extraction_has_no_filter_charge() -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            filter_budget(&NoopSpatialFilter, Some((3840, 2160)))?,
+            None,
+            "the unfiltered path keeps its configured workers and charges no filter bytes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn report_cell_tracks_last_successful_sequence_only() {
+        let cell = EncodedDims::new(None);
+        publish_encoded_dims(&cell, 5, &Ok(1), Some((64, 48)));
+        // A worker that finishes later in wall-clock time but encoded an older
+        // frame must not overwrite the last frame's geometry.
+        publish_encoded_dims(&cell, 3, &Ok(1), Some((128, 96)));
+        // Failed encodes and frames without a filter result never publish.
+        publish_encoded_dims(
+            &cell,
+            7,
+            &Err(frame_error("encode failed")),
+            Some((256, 192)),
+        );
+        publish_encoded_dims(&cell, 9, &Ok(1), None);
+        publish_encoded_dims(&cell, 8, &Ok(1), Some((32, 24)));
+        let guard = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(*guard, Some((8, (32, 24))));
+        drop(guard);
+
+        // A thousand successful encodes still leave one O(1) cell holding the
+        // highest sequence instead of a per-frame queue.
+        for sequence in 10_u64..1010 {
+            let dims = if sequence % 2 == 0 {
+                (16, 12)
+            } else {
+                (32, 24)
+            };
+            publish_encoded_dims(&cell, sequence, &Ok(1), Some(dims));
+        }
+        let guard = cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(*guard, Some((1009, (32, 24))));
     }
 
     #[test]
