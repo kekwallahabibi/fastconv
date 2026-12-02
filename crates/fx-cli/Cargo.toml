@@ -1,0 +1,25 @@
+[package]
+name = "fastconv-fx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+nvenc = ["fastconv-pipeline/nvenc"]
+
+[[bin]]
+name = "fastconv-fx"
+path = "src/main.rs"
+
+[dependencies]
+fastconv-domain.workspace = true
+fastconv-filters.workspace = true
+fastconv-probe.workspace = true
+fastconv-pipeline.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+
+[lints]
+workspace = true

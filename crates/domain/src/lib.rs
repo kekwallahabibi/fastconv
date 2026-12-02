@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod filters;
 pub mod frames;
 pub mod hardware;
 pub mod image;
@@ -12,6 +13,10 @@ pub use audio::{
     AudioOptionSampleRate, AudioOutputFormat, AudioQuality, AudioRateControl, AudioSampleFormat,
     AudioStreamInfo, AudioTargetCodec, PcmWavLayout, VideoAudioContainer, aac_frame_capacity_bps,
     fnv1a64,
+};
+pub use filters::{
+    AudioFilterChain, AudioSpeedMode, FilterError, FpsMode, ImageFilterChain, ResizeAlgorithm,
+    ScaleSpec, SpeedFactor, TemporalFilter, VideoFilterChain,
 };
 pub use frames::{
     FrameExtractionPlan, FrameExtractionReport, FrameRange, FrameSelection, TargetFps,

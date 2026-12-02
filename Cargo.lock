@@ -519,6 +519,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastconv-filters"
+version = "0.1.0"
+dependencies = [
+ "fastconv-domain",
+]
+
+[[package]]
+name = "fastconv-fx"
+version = "0.1.0"
+dependencies = [
+ "fastconv-domain",
+ "fastconv-filters",
+ "fastconv-pipeline",
+ "fastconv-probe",
+ "png",
+]
+
+[[package]]
 name = "fastconv-pipeline"
 version = "0.1.0"
 dependencies = [

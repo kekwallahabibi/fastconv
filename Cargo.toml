@@ -5,6 +5,8 @@ members = [
     "crates/probe",
     "crates/pipeline",
     "crates/cli",
+    "crates/filters",
+    "crates/fx-cli",
     "xtask",
 ]
 
@@ -22,6 +24,7 @@ crossbeam-channel = "0.5"
 # Pin cudarc 0.16: nvidia-video-codec-sdk 0.4 exposes cudarc 0.16's Arc<CudaContext> in its public API.
 cudarc = { version = "0.16", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12090"] }
 fastconv-domain = { path = "crates/domain" }
+fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }
 fastconv-pipeline = { path = "crates/pipeline" }
 flacenc = { version = "0.5.1", default-features = false }

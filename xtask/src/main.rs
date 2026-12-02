@@ -69,13 +69,15 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
     if has_nvenc_link_libraries() {
         run_cargo_step(
             root,
-            "cargo clippy -p fastconv-pipeline -p fastconv-cli --all-targets --features nvenc -- -D warnings",
+            "cargo clippy -p fastconv-pipeline -p fastconv-cli -p fastconv-fx --all-targets --features nvenc -- -D warnings",
             &[
                 "clippy",
                 "-p",
                 "fastconv-pipeline",
                 "-p",
                 "fastconv-cli",
+                "-p",
+                "fastconv-fx",
                 "--all-targets",
                 "--features",
                 "nvenc",
@@ -86,13 +88,15 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
         )?;
         run_cargo_step(
             root,
-            "cargo test -p fastconv-pipeline -p fastconv-cli --features nvenc",
+            "cargo test -p fastconv-pipeline -p fastconv-cli -p fastconv-fx --features nvenc",
             &[
                 "test",
                 "-p",
                 "fastconv-pipeline",
                 "-p",
                 "fastconv-cli",
+                "-p",
+                "fastconv-fx",
                 "--features",
                 "nvenc",
             ],
