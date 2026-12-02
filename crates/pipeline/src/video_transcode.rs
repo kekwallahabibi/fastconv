@@ -3599,10 +3599,12 @@ fn frame_yuv_bytes(frame: &Yuv420Frame) -> u64 {
         .saturating_add(u64::try_from(frame.v.len()).unwrap_or(u64::MAX))
 }
 
-/// Resizes every decoded frame in place. During each frame's resize the source
-/// planes and the reusable destination planes are live at the same time, on top
-/// of every frame already resized, so that mixed live set must stay inside the
-/// per-track decoded-byte budget rather than being counted once after the fact.
+/// Resizes every decoded frame in place. The complete live set is admitted
+/// before each resize: frames already resized, source frames still resident
+/// (including those not yet resized), the destination's retained capacity, and
+/// the destination's resolved growth. Charging only the current source and the
+/// destination's pre-resize size lets a near-limit upscale exceed the
+/// per-track budget while the final resize is in flight.
 fn scale_yuv420_frames<F: SpatialFilter>(
     source: &Path,
     frames: &mut [Yuv420Frame],
@@ -3611,12 +3613,19 @@ fn scale_yuv420_frames<F: SpatialFilter>(
 ) -> Result<(), PipelineError> {
     let mut destination = Yuv420Destination::default();
     let mut resized_bytes: u64 = 0;
+    let mut resident_source_bytes = frames.iter().fold(0_u64, |total, frame| {
+        total.saturating_add(frame_yuv_bytes(frame))
+    });
     for frame in frames.iter_mut() {
         let source_bytes = frame_yuv_bytes(frame);
-        let destination_bytes = frame_yuv_bytes_destination(&destination);
+        resident_source_bytes = resident_source_bytes.saturating_sub(source_bytes);
+        let (dst_width, dst_height) = filter.target_dimensions(frame.width, frame.height)?;
+        let destination_growth = estimated_plane_bytes(dst_width, dst_height, 1);
         let live = resized_bytes
+            .saturating_add(resident_source_bytes)
             .saturating_add(source_bytes)
-            .saturating_add(destination_bytes);
+            .saturating_add(frame_yuv_bytes_destination(&destination))
+            .saturating_add(destination_growth);
         enforce_decoded_budget(source, live)?;
         filter.filter_yuv420(
             state,
@@ -3642,13 +3651,14 @@ fn scale_yuv420_frames<F: SpatialFilter>(
     Ok(())
 }
 
-/// Byte length of the reusable destination buffer's currently allocated planes.
+/// Retained capacity of the reusable destination's planes, not their current
+/// lengths: a resize to a smaller target leaves the larger allocation live.
 /// Zero until the first resize has run.
 fn frame_yuv_bytes_destination(dst: &Yuv420Destination) -> u64 {
-    u64::try_from(dst.y.len())
+    u64::try_from(dst.y.capacity())
         .unwrap_or(u64::MAX)
-        .saturating_add(u64::try_from(dst.u.len()).unwrap_or(u64::MAX))
-        .saturating_add(u64::try_from(dst.v.len()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(dst.u.capacity()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(dst.v.capacity()).unwrap_or(u64::MAX))
 }
 
 // Track-by-track dispatch keeps copy/encode decisions explicit per codec.
@@ -9202,6 +9212,75 @@ mod tests {
             "source estimate must be rejected by the decoded-budget preflight: {rejected:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn cpu_resize_admits_destination_growth_before_filtering() {
+        use crate::filter_hook::Yuv420Source;
+
+        struct GrowOnlyFilter {
+            width: u32,
+            height: u32,
+        }
+
+        impl SpatialFilter for GrowOnlyFilter {
+            type State = ();
+
+            fn new_state(&self) -> Self::State {}
+
+            fn is_active(&self) -> bool {
+                true
+            }
+
+            fn target_dimensions(
+                &self,
+                _width: u32,
+                _height: u32,
+            ) -> Result<(u32, u32), PipelineError> {
+                Ok((self.width, self.height))
+            }
+
+            fn filter_yuv420(
+                &self,
+                _state: &mut Self::State,
+                _dst: &mut Yuv420Destination,
+                _src: Yuv420Source<'_>,
+            ) -> Result<(), PipelineError> {
+                Err(PipelineError::SpatialFilterFailed {
+                    reason: "filter must not run above the decoded budget".to_owned(),
+                })
+            }
+        }
+
+        // A 2048x2048 source frame holds 6,291,456 plane bytes; the resolved
+        // 26680x26680 target needs 1,067,733,600. Each fits the 1 GiB budget
+        // alone, but both are live when the filter grows the destination.
+        let (width, height) = (2_048_u32, 2_048_u32);
+        let y_len = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0);
+        let chroma_len = y_len / 4;
+        let mut frames = vec![Yuv420Frame {
+            width,
+            height,
+            y: vec![0_u8; y_len],
+            u: vec![0_u8; chroma_len],
+            v: vec![0_u8; chroma_len],
+            pts_us: 0,
+            duration_us: 20_000,
+            color: YuvColor::default(),
+        }];
+        let filter = GrowOnlyFilter {
+            width: 26_680,
+            height: 26_680,
+        };
+        let rejected = scale_yuv420_frames(Path::new("in.mp4"), &mut frames, &filter, &mut ());
+        assert!(
+            matches!(
+                &rejected,
+                Err(PipelineError::DecodeFailed { reason, .. })
+                    if reason.contains("exceeding the")
+            ),
+            "the pre-resize guard must reject the combined live set: {rejected:?}"
+        );
     }
 
     #[test]
