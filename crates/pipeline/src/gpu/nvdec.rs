@@ -1215,7 +1215,9 @@ mod tests {
     use super::enabled::{annex_b_access_units, au_timing};
     use super::{decode_packets_to_gpu, validate_decode_caps};
     use crate::PipelineError;
-    use crate::gpu::nvenc::{encode_video_nvdec_nvenc_streaming, encode_video_nvenc_streaming};
+    use crate::gpu::nvenc::{
+        encode_video_nvdec_nvenc_streaming, encode_video_nvenc_streaming_with_filter,
+    };
     use crate::video_codecs::{Yuv420Frame, YuvColor, decode_video_track, encode_video_cpu};
 
     fn synthetic_frames(width: u32, height: u32, count: usize) -> Vec<Yuv420Frame> {
@@ -1396,7 +1398,7 @@ mod tests {
             },
             0,
         )?;
-        let (hevc, _, _) = encode_video_nvenc_streaming(
+        let (hevc, _, _) = encode_video_nvenc_streaming_with_filter(
             path,
             &h264.track,
             &h264.packets,
@@ -1404,6 +1406,7 @@ mod tests {
                 rate_control: VideoRateControl::DEFAULT,
             },
             0,
+            &crate::filter_hook::NoopSpatialFilter,
             || Ok(()),
         )?;
         let (stream, encoded, _) = encode_video_nvdec_nvenc_streaming(

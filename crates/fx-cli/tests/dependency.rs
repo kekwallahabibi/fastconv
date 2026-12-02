@@ -1,16 +1,28 @@
 //! The filter layer is opt-in: `fastconv-cli` must not depend on it, while
-//! `fastconv-fx` must depend on it for its validation wiring.
+//! `fastconv-fx` wires both the validation crate and the resize kernel.
 
 use std::process::Command;
 
 const CLI_MANIFEST: &str = include_str!("../../cli/Cargo.toml");
+const FX_MANIFEST: &str = include_str!("../Cargo.toml");
 
-fn dependency_tree(package: &str) -> Result<String, String> {
+fn dependency_tree(package: &str, depth: Option<usize>) -> Result<String, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut args = vec![
+        "tree".to_owned(),
+        "-p".to_owned(),
+        package.to_owned(),
+        "--edges".to_owned(),
+        "normal".to_owned(),
+        "--prefix".to_owned(),
+        "none".to_owned(),
+    ];
+    if let Some(depth) = depth {
+        args.push("--depth".to_owned());
+        args.push(depth.to_string());
+    }
     let output = Command::new(cargo)
-        .args([
-            "tree", "-p", package, "--edges", "normal", "--depth", "1", "--prefix", "none",
-        ])
+        .args(&args)
         .output()
         .map_err(|err| format!("failed to run cargo tree: {err}"))?;
     if !output.status.success() {
@@ -38,15 +50,72 @@ fn fastconv_cli_manifest_has_no_filter_dependency() {
 
 #[test]
 fn dependency_graph_matches_the_filter_layering() -> Result<(), String> {
-    let cli = dependency_tree("fastconv-cli")?;
+    let cli = dependency_tree("fastconv-cli", Some(1))?;
     assert!(
         !cli.contains("fastconv-filters"),
         "fastconv-cli dependency tree contains fastconv-filters: {cli}"
     );
-    let fx = dependency_tree("fastconv-fx")?;
+    let fx = dependency_tree("fastconv-fx", Some(1))?;
     assert!(
         fx.contains("fastconv-filters"),
         "fastconv-fx must wire fastconv-filters: {fx}"
     );
+    Ok(())
+}
+
+#[test]
+fn manifests_keep_resize_out_of_every_non_filter_crate() {
+    for (manifest, package) in [
+        (CLI_MANIFEST, "fastconv-cli"),
+        (include_str!("../../domain/Cargo.toml"), "fastconv-domain"),
+        (include_str!("../../probe/Cargo.toml"), "fastconv-probe"),
+        (
+            include_str!("../../pipeline/Cargo.toml"),
+            "fastconv-pipeline",
+        ),
+    ] {
+        assert!(
+            !manifest.contains("fast_image_resize"),
+            "{package} must not declare fast_image_resize"
+        );
+    }
+    assert!(
+        include_str!("../../filters/Cargo.toml").contains("fast_image_resize"),
+        "fastconv-filters owns the resize kernel"
+    );
+    // `fastconv-fx` reaches the kernel transitively through `fastconv-filters`;
+    // it must never redeclare it locally (one implementation of the bridge).
+    assert!(
+        !FX_MANIFEST.contains("fast_image_resize"),
+        "fastconv-fx must use fastconv-filters' resizers, not the kernel directly"
+    );
+}
+
+#[test]
+fn resize_kernel_is_absent_from_the_default_binary_trees() -> Result<(), String> {
+    for package in [
+        "fastconv-cli",
+        "fastconv-domain",
+        "fastconv-probe",
+        "fastconv-pipeline",
+    ] {
+        let tree = dependency_tree(package, None)?;
+        assert!(
+            !tree.contains("fast_image_resize"),
+            "{package} pulled in fast_image_resize: {tree}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resize_kernel_is_present_only_in_the_filter_and_fx_trees() -> Result<(), String> {
+    for package in ["fastconv-filters", "fastconv-fx"] {
+        let tree = dependency_tree(package, None)?;
+        assert!(
+            tree.contains("fast_image_resize"),
+            "{package} is missing fast_image_resize: {tree}"
+        );
+    }
     Ok(())
 }

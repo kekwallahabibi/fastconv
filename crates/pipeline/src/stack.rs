@@ -19,6 +19,7 @@ use fastconv_domain::{
 
 use crate::PipelineError;
 use crate::decode::{DecodeTargetHint, DecodedPixelFormat, decode_source_image_into};
+use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
 use crate::gpu::nvenc::encode_stack_nvenc_streaming;
 use crate::staging::StagingTarget;
 use crate::video_anim::{AnimFrameInfo, encode_animation_stream_bounded, pixels_to_yuv420};
@@ -384,10 +385,15 @@ fn finish_execution(
 
 /// CPU video stacks: budget every decoded frame up front, then decode and
 /// convert one image at a time into a bounded `Yuv420Frame` list.
-fn execute_cpu_video_sequence(
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget, per-frame normalization and encoding form one bounded stack pipeline"
+)]
+fn execute_cpu_video_sequence<F: SpatialFilter>(
     plan: &FrameSequencePlan,
     container: VideoContainerFormat,
     mode: VideoEncodeMode,
+    filter: &F,
 ) -> Result<FrameSequenceReport, PipelineError> {
     let dimensions = plan.dimensions();
     let width = u64::from(dimensions.width().get());
@@ -423,15 +429,67 @@ fn execute_cpu_video_sequence(
     let mut file_bytes = Vec::new();
     let mut pixel_buf = Vec::new();
     let mut flat = Vec::new();
+    let mut filter_buf = Vec::new();
+    let mut filter_state = filter.new_state();
     for (index, frame) in plan.frames().iter().enumerate() {
+        let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
+        if !filter.is_active() && source_dimensions != dimensions {
+            return Err(PipelineError::DecodeFailed {
+                path: frame.source().to_path_buf(),
+                reason: format!(
+                    "stack frame is {}x{} but the plan target is {}x{}; a spatial filter is required to normalize mixed dimensions",
+                    source_dimensions.width().get(),
+                    source_dimensions.height().get(),
+                    dimensions.width().get(),
+                    dimensions.height().get()
+                ),
+            });
+        }
         let (format, decoded) =
-            decode_stack_frame_into(frame, dimensions, &mut file_bytes, &mut pixel_buf)?;
+            decode_stack_frame_into(frame, source_dimensions, &mut file_bytes, &mut pixel_buf)?;
+        let (format, decoded, width, height) = if filter.is_active() {
+            let result = filter.filter_packed(
+                &mut filter_state,
+                &mut filter_buf,
+                PackedSource {
+                    pixels: decoded,
+                    width: source_dimensions.width().get(),
+                    height: source_dimensions.height().get(),
+                    format,
+                },
+            )?;
+            let out =
+                filter_buf
+                    .get(..result.byte_len)
+                    .ok_or_else(|| PipelineError::DecodeFailed {
+                        path: frame.source().to_path_buf(),
+                        reason: "spatial filter output exceeded its reusable buffer".to_owned(),
+                    })?;
+            (result.format, out, result.width, result.height)
+        } else {
+            (
+                format,
+                decoded,
+                dimensions.width().get(),
+                dimensions.height().get(),
+            )
+        };
+        if width != dimensions.width().get() || height != dimensions.height().get() {
+            return Err(PipelineError::DecodeFailed {
+                path: frame.source().to_path_buf(),
+                reason: format!(
+                    "spatial filter produced {width}x{height}, expected {}x{}",
+                    dimensions.width().get(),
+                    dimensions.height().get()
+                ),
+            });
+        }
         let (pixels, channels) = opaque_video_pixels(frame.source(), format, decoded, &mut flat)?;
         let (pts_us, duration_us) = frame_timing(plan.fps(), u64::try_from(index).unwrap_or(0));
         frames.push(pixels_to_yuv420(
             AnimFrameInfo {
-                width: dimensions.width().get(),
-                height: dimensions.height().get(),
+                width,
+                height,
                 pts_us,
                 duration_us,
                 channels,
@@ -460,12 +518,13 @@ fn execute_cpu_video_sequence(
 /// NVENC video stacks: one image at a time goes straight into the pinned NV12
 /// ring. A missing `nvenc` feature or GPU failure is a hard error from the
 /// backend; there is no CPU path here.
-fn execute_nvenc_video_sequence(
+fn execute_nvenc_video_sequence<F: SpatialFilter>(
     plan: &FrameSequencePlan,
     mode: VideoEncodeMode,
+    filter: &F,
 ) -> Result<FrameSequenceReport, PipelineError> {
     let (stream, frames_encoded, device) =
-        encode_stack_nvenc_streaming(plan.frames(), plan.dimensions(), plan.fps(), mode)?;
+        encode_stack_nvenc_streaming(plan.frames(), plan.dimensions(), plan.fps(), mode, filter)?;
     let expected = plan.frame_count().get();
     if frames_encoded != expected {
         return Err(PipelineError::EncodeFailed {
@@ -505,8 +564,23 @@ fn execute_nvenc_video_sequence(
 pub fn execute_frame_sequence(
     plan: &FrameSequencePlan,
 ) -> Result<FrameSequenceReport, PipelineError> {
+    execute_frame_sequence_with_filter(plan, &NoopSpatialFilter)
+}
+
+/// Same frame-sequence execution with an optional caller-provided spatial
+/// filter. Mixed-resolution frames are decoded at their recorded source size
+/// and normalized to the plan's canonical dimensions before encoding.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_frame_sequence`], plus any error from the filter.
+pub fn execute_frame_sequence_with_filter<F: SpatialFilter>(
+    plan: &FrameSequencePlan,
+    filter: &F,
+) -> Result<FrameSequenceReport, PipelineError> {
     match plan.mode() {
-        StackExecutionMode::Animation { .. } => execute_animation_sequence(plan),
+        StackExecutionMode::Animation { .. } => execute_animation_sequence(plan, filter),
         StackExecutionMode::Video(mode) => {
             verify_no_alias(plan)?;
             let container = mode.container();
@@ -516,10 +590,10 @@ pub fn execute_frame_sequence(
                 | VideoEncodeMode::CpuAv1 { .. }
                 | VideoEncodeMode::CpuVp9 { .. }
                 | VideoEncodeMode::CpuMjpeg { .. } => {
-                    execute_cpu_video_sequence(plan, container, encode_mode)
+                    execute_cpu_video_sequence(plan, container, encode_mode, filter)
                 }
                 VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
-                    execute_nvenc_video_sequence(plan, encode_mode)
+                    execute_nvenc_video_sequence(plan, encode_mode, filter)
                 }
                 VideoEncodeMode::CpuGif { .. }
                 | VideoEncodeMode::CpuWebp { .. }
@@ -541,8 +615,13 @@ pub fn execute_frame_sequence(
 ///
 /// Returns [`PipelineError`] on an execution-time alias, decode failure,
 /// transparent pixels in an opaque stack, encoder failure, or empty output.
-fn execute_animation_sequence(
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget, per-frame normalization and animation encoding form one bounded stack pipeline"
+)]
+fn execute_animation_sequence<F: SpatialFilter>(
     plan: &FrameSequencePlan,
+    filter: &F,
 ) -> Result<FrameSequenceReport, PipelineError> {
     verify_no_alias(plan)?;
 
@@ -567,6 +646,8 @@ fn execute_animation_sequence(
     let mut file_bytes = Vec::new();
     let mut pixel_buf = Vec::new();
     let mut normalized = Vec::new();
+    let mut filter_buf = Vec::new();
+    let mut filter_state = filter.new_state();
 
     let written = {
         let file = staging.file()?;
@@ -582,10 +663,23 @@ fn execute_animation_sequence(
             |push| {
                 for (index, frame) in plan.frames().iter().enumerate() {
                     let index_u64 = u64::try_from(index).unwrap_or(u64::MAX);
+                    let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
+                    if !filter.is_active() && source_dimensions != dimensions {
+                        return Err(PipelineError::DecodeFailed {
+                            path: frame.source().to_path_buf(),
+                            reason: format!(
+                                "stack frame is {}x{} but the plan target is {}x{}; a spatial filter is required to normalize mixed dimensions",
+                                source_dimensions.width().get(),
+                                source_dimensions.height().get(),
+                                dimensions.width().get(),
+                                dimensions.height().get()
+                            ),
+                        });
+                    }
                     let meta = decode_source_image_into(
                         frame.source(),
                         frame.format(),
-                        dimensions,
+                        source_dimensions,
                         DecodeTargetHint::Native,
                         &mut file_bytes,
                         &mut pixel_buf,
@@ -596,10 +690,46 @@ fn execute_animation_sequence(
                             reason: "decoded frame buffer is shorter than reported".to_owned(),
                         }
                     })?;
+                    let (decoded, format) = if filter.is_active() {
+                        let result = filter.filter_packed(
+                            &mut filter_state,
+                            &mut filter_buf,
+                            PackedSource {
+                                pixels: decoded,
+                                width: source_dimensions.width().get(),
+                                height: source_dimensions.height().get(),
+                                format: meta.format,
+                            },
+                        )?;
+                        if result.width != dimensions.width().get()
+                            || result.height != dimensions.height().get()
+                        {
+                            return Err(PipelineError::DecodeFailed {
+                                path: frame.source().to_path_buf(),
+                                reason: format!(
+                                    "spatial filter produced {}x{}, expected {}x{}",
+                                    result.width,
+                                    result.height,
+                                    dimensions.width().get(),
+                                    dimensions.height().get()
+                                ),
+                            });
+                        }
+                        let out = filter_buf.get(..result.byte_len).ok_or_else(|| {
+                            PipelineError::DecodeFailed {
+                                path: frame.source().to_path_buf(),
+                                reason: "spatial filter output exceeded its reusable buffer"
+                                    .to_owned(),
+                            }
+                        })?;
+                        (out, result.format)
+                    } else {
+                        (decoded, meta.format)
+                    };
                     let pixels = normalize_frame(
                         frame.source(),
                         decoded,
-                        meta.format,
+                        format,
                         target_channels,
                         &mut normalized,
                     )?;

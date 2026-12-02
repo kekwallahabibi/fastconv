@@ -29,6 +29,7 @@ use crate::avif_anim::decode_avif_frames_streaming_pixels_ctrl;
 use crate::bmp::BmpFrameScratch;
 use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_frame_pixels};
 use crate::decode::DecodedPixelFormat;
+use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
 use crate::heic_anim::decode_heic_frames_streaming_pixels_ctrl;
 use crate::video_anim::{
     decode_apng_frames_streaming_pixels_ctrl, decode_gif_frames_streaming_pixels_ctrl,
@@ -267,6 +268,10 @@ struct PooledBuffer<'pool> {
 impl PooledBuffer<'_> {
     fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.pixels
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.pixels
     }
 
     fn len(&self) -> usize {
@@ -1462,7 +1467,7 @@ impl Drop for WorkerExitGuard<'_> {
     }
 }
 
-struct WorkerContext<'ctx, 'pool> {
+struct WorkerContext<'ctx, 'pool, F: SpatialFilter> {
     job_rx: &'ctx channel::Receiver<FrameJob<'pool>>,
     pool: &'pool PixelPool,
     error_tx: &'ctx channel::Sender<PipelineError>,
@@ -1470,13 +1475,18 @@ struct WorkerContext<'ctx, 'pool> {
     total_bytes: &'ctx AtomicU64,
     bmp_write_lock: &'ctx Mutex<()>,
     encoder: &'ctx CpuImageEncoder,
+    filter: &'ctx F,
     inner_threads: usize,
     source: &'ctx Path,
     output_dir: &'ctx Path,
     extension: &'ctx str,
 }
 
-fn run_worker(ctx: &WorkerContext<'_, '_>) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "one worker loop owns the filter, encode and error-reporting lifecycle together"
+)]
+fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
     let job_rx = ctx.job_rx;
     let pool = ctx.pool;
     let error_tx = ctx.error_tx;
@@ -1488,6 +1498,9 @@ fn run_worker(ctx: &WorkerContext<'_, '_>) {
     let source = ctx.source;
     let output_dir = ctx.output_dir;
     let extension = ctx.extension;
+    let filter = ctx.filter;
+    let mut filter_state = filter.new_state();
+    let mut filter_buf = Vec::new();
     let mut encode_buf = Vec::new();
     let mut aux = Vec::new();
     let mut bmp_frame = BmpFrameScratch::new();
@@ -1512,13 +1525,53 @@ fn run_worker(ctx: &WorkerContext<'_, '_>) {
             }
             continue;
         }
-        let decoded = crate::decode::DecodedFrameMeta {
-            width: job.width,
-            height: job.height,
-            format: job.format,
-            byte_len: job.pixels.len(),
-            input_file_bytes: 0,
-            has_non_opaque_native_alpha: false,
+        let filtered = if filter.is_active() {
+            match filter.filter_packed(
+                &mut filter_state,
+                &mut filter_buf,
+                PackedSource {
+                    pixels: job.pixels.as_slice(),
+                    width: job.width,
+                    height: job.height,
+                    format: job.format,
+                },
+            ) {
+                Ok(result) => Some(result),
+                Err(err) => {
+                    let sent = error_tx.send(err).is_ok();
+                    failed.store(true, Ordering::Release);
+                    pool.close();
+                    if !sent {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let decoded = match filtered {
+            Some(result) => crate::decode::DecodedFrameMeta {
+                width: result.width,
+                height: result.height,
+                format: result.format,
+                byte_len: result.byte_len,
+                input_file_bytes: 0,
+                has_non_opaque_native_alpha: false,
+            },
+            None => crate::decode::DecodedFrameMeta {
+                width: job.width,
+                height: job.height,
+                format: job.format,
+                byte_len: job.pixels.len(),
+                input_file_bytes: 0,
+                has_non_opaque_native_alpha: false,
+            },
+        };
+        let encode_pixels = if filtered.is_some() {
+            filter_buf.as_mut_slice()
+        } else {
+            job.pixels.as_mut_slice()
         };
         let mut buffers = EncodeBuffers {
             encoded: &mut encode_buf,
@@ -1529,7 +1582,7 @@ fn run_worker(ctx: &WorkerContext<'_, '_>) {
             &target,
             source,
             *encoder,
-            job.pixels.as_mut_slice(),
+            encode_pixels,
             decoded,
             &mut buffers,
             inner_threads,
@@ -1645,6 +1698,23 @@ fn source_is_generated_target(plan: &FrameExtractionPlan) -> Result<bool, Pipeli
 pub fn execute_frame_extraction(
     plan: &FrameExtractionPlan,
 ) -> Result<FrameExtractionReport, PipelineError> {
+    execute_frame_extraction_with_filter(plan, &NoopSpatialFilter)
+}
+
+/// Same frame extraction with an optional caller-provided spatial filter.
+///
+/// Each encoder worker owns one filter state and one reusable output buffer,
+/// so scaling a stream of equally sized frames allocates no per-frame pixels.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_frame_extraction`], plus any error from the filter.
+#[allow(clippy::too_many_lines)]
+pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
+    plan: &FrameExtractionPlan,
+    filter: &F,
+) -> Result<FrameExtractionReport, PipelineError> {
     if source_is_generated_target(plan)? {
         return Err(PipelineError::EncodeFailed {
             path: plan.source().to_path_buf(),
@@ -1694,6 +1764,7 @@ pub fn execute_frame_extraction(
                     total_bytes: &total_bytes,
                     bmp_write_lock: &bmp_write_lock,
                     encoder: &encoder,
+                    filter,
                     inner_threads,
                     source: plan.source(),
                     output_dir: plan.output_dir(),

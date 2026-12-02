@@ -8,6 +8,7 @@ mod avif_anim;
 mod bmp;
 pub mod cpu;
 mod decode;
+pub mod filter_hook;
 mod frames;
 mod gif;
 pub mod gpu;
@@ -30,9 +31,15 @@ mod video_container;
 pub mod video_transcode;
 
 pub use audio::execute_audio_batch;
-pub use frames::execute_frame_extraction;
-pub use stack::execute_frame_sequence;
-pub use video_transcode::execute_video_transcode_batch;
+pub use filter_hook::{
+    DecodedPixelFormat, NoopSpatialFilter, Nv12Destination, Nv12Source, PackedFilterResult,
+    PackedFormat, PackedSource, SpatialFilter, Yuv420Destination, Yuv420Source,
+};
+pub use frames::{execute_frame_extraction, execute_frame_extraction_with_filter};
+pub use stack::{execute_frame_sequence, execute_frame_sequence_with_filter};
+pub use video_transcode::{
+    execute_video_transcode_batch, execute_video_transcode_batch_with_filter,
+};
 
 /// True when this binary was built with NVENC support. The CLI passes this to
 /// the probe boundary so an explicit GPU request fails early instead of being
@@ -93,6 +100,11 @@ pub enum PipelineError {
     NoFramesSelected(PathBuf),
     WorkerPanicked,
     WorkerStartFailed(io::Error),
+    /// A caller-provided spatial filter rejected a frame or is unavailable on
+    /// the selected decode path.
+    SpatialFilterFailed {
+        reason: String,
+    },
 }
 
 impl fmt::Display for PipelineError {
@@ -140,6 +152,9 @@ impl fmt::Display for PipelineError {
             Self::WorkerStartFailed(source) => {
                 write!(f, "failed to start conversion worker: {source}")
             }
+            Self::SpatialFilterFailed { reason } => {
+                write!(f, "spatial filter failed: {reason}")
+            }
         }
     }
 }
@@ -157,7 +172,8 @@ impl Error for PipelineError {
             | Self::UnsupportedSampleDepth { .. }
             | Self::EmptyOutput(_)
             | Self::NoFramesSelected(_)
-            | Self::WorkerPanicked => None,
+            | Self::WorkerPanicked
+            | Self::SpatialFilterFailed { .. } => None,
         }
     }
 }
@@ -183,29 +199,60 @@ pub fn execute(plan: &ExecutionPlan) -> Result<(), PipelineError> {
 ///
 /// Returns [`PipelineError`] if reading, decoding, GPU compute/encode, or writing any image fails.
 pub fn execute_image_batch(plan: &ImageBatchPlan) -> Result<ImageConversionReport, PipelineError> {
+    execute_image_batch_with_filter(plan, &NoopSpatialFilter)
+}
+
+/// Same image-batch execution with an optional caller-provided spatial filter.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as [`execute_image_batch`],
+/// plus any error from the filter.
+pub fn execute_image_batch_with_filter<F: SpatialFilter>(
+    plan: &ImageBatchPlan,
+    filter: &F,
+) -> Result<ImageConversionReport, PipelineError> {
     match plan.mode() {
         ImageExecutionMode::CpuWebp { compression, level } => {
-            cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Webp { compression, level })
+            cpu::execute_cpu_image_batch_with_filter(
+                plan,
+                CpuImageEncoder::Webp { compression, level },
+                filter,
+            )
         }
         ImageExecutionMode::CpuJpeg { quality, chroma } => {
-            cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Jpeg { quality, chroma })
+            cpu::execute_cpu_image_batch_with_filter(
+                plan,
+                CpuImageEncoder::Jpeg { quality, chroma },
+                filter,
+            )
         }
         ImageExecutionMode::CpuPng { level } => {
-            cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Png { level })
+            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Png { level }, filter)
         }
-        ImageExecutionMode::CpuBmp => cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Bmp),
-        ImageExecutionMode::CpuQoi => cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Qoi),
-        ImageExecutionMode::CpuTiff { compression } => {
-            cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Tiff { compression })
+        ImageExecutionMode::CpuBmp => {
+            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Bmp, filter)
         }
+        ImageExecutionMode::CpuQoi => {
+            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Qoi, filter)
+        }
+        ImageExecutionMode::CpuTiff { compression } => cpu::execute_cpu_image_batch_with_filter(
+            plan,
+            CpuImageEncoder::Tiff { compression },
+            filter,
+        ),
         ImageExecutionMode::CpuJxl { compression, level } => {
-            cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Jxl { compression, level })
+            cpu::execute_cpu_image_batch_with_filter(
+                plan,
+                CpuImageEncoder::Jxl { compression, level },
+                filter,
+            )
         }
         ImageExecutionMode::CpuAvif {
             quality,
             level,
             chroma,
-        } => cpu::execute_cpu_image_batch(
+        } => cpu::execute_cpu_image_batch_with_filter(
             plan,
             CpuImageEncoder::Avif {
                 quality,
@@ -213,14 +260,25 @@ pub fn execute_image_batch(plan: &ImageBatchPlan) -> Result<ImageConversionRepor
                 chroma,
                 threads: 1,
             },
+            filter,
         ),
-        ImageExecutionMode::CpuGif => cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Gif),
-        ImageExecutionMode::CpuIco => cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Ico),
-        ImageExecutionMode::CpuPnm => cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Pnm),
-        ImageExecutionMode::CpuHeic { quality } => {
-            cpu::execute_cpu_image_batch(plan, CpuImageEncoder::Heic { quality })
+        ImageExecutionMode::CpuGif => {
+            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Gif, filter)
         }
-        ImageExecutionMode::NvencHeic { quality } => gpu::nvenc::execute_heic_batch(plan, quality),
+        ImageExecutionMode::CpuIco => {
+            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Ico, filter)
+        }
+        ImageExecutionMode::CpuPnm => {
+            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Pnm, filter)
+        }
+        ImageExecutionMode::CpuHeic { quality } => cpu::execute_cpu_image_batch_with_filter(
+            plan,
+            CpuImageEncoder::Heic { quality },
+            filter,
+        ),
+        ImageExecutionMode::NvencHeic { quality } => {
+            gpu::nvenc::execute_heic_batch_with_filter(plan, quality, filter)
+        }
     }
 }
 

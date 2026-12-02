@@ -32,6 +32,7 @@ use crate::decode::{
     DecodeTargetHint, DecodedFrameMeta, DecodedPixelFormat, decode_image_into,
     precreate_target_directories,
 };
+use crate::filter_hook::{PackedSource, SpatialFilter};
 use crate::gif::encode_gif_into;
 use crate::heic::encode_heic_into;
 use crate::ico::encode_ico_into;
@@ -165,6 +166,8 @@ struct WorkerScratch {
     encoded_buf: Vec<u8>,
     aux_buf: Vec<u8>,
     bmp_frame: BmpFrameScratch,
+    /// Reusable destination for an active packed spatial filter.
+    filter_buf: Vec<u8>,
 }
 
 impl WorkerScratch {
@@ -175,20 +178,23 @@ impl WorkerScratch {
             encoded_buf: Vec::new(),
             aux_buf: Vec::new(),
             bmp_frame: BmpFrameScratch::new(),
+            filter_buf: Vec::new(),
         }
     }
 }
 
 /// Converts every validated PNG/JPEG item in `plan` into the selected CPU output format in
-/// parallel across CPU workers using reusable per-thread scratch buffers.
+/// parallel across CPU workers using reusable per-thread scratch buffers, applying the
+/// caller-provided spatial filter to each decoded image.
 ///
 /// # Errors
 ///
-/// Returns [`PipelineError`] if creating output directories, decoding inputs, encoding outputs,
-/// or writing files fails.
-pub(crate) fn execute_cpu_image_batch(
+/// Returns [`PipelineError`] if creating output directories, decoding inputs, filtering,
+/// encoding outputs, or writing files fails.
+pub(crate) fn execute_cpu_image_batch_with_filter<F: SpatialFilter>(
     plan: &ImageBatchPlan,
     encoder: CpuImageEncoder,
+    filter: &F,
 ) -> Result<ImageConversionReport, PipelineError> {
     let items = plan.items();
     let Some(first_item) = items.first() else {
@@ -235,7 +241,7 @@ pub(crate) fn execute_cpu_image_batch(
     // 25 MiB writes thrash the filesystem and erase the gains from parallel decoding.
     let bmp_write_lock = Mutex::new(());
     let (total_input, total_output) = if worker_threads.get() == 1 || items.len() == 1 {
-        execute_sequential(items, encoder, inner_threads, &bmp_write_lock)?
+        execute_sequential(items, encoder, inner_threads, &bmp_write_lock, filter)?
     } else {
         execute_parallel(
             items,
@@ -243,6 +249,7 @@ pub(crate) fn execute_cpu_image_batch(
             worker_threads.get(),
             inner_threads,
             &bmp_write_lock,
+            filter,
         )?
     };
 
@@ -261,13 +268,15 @@ pub(crate) fn execute_cpu_image_batch(
     ))
 }
 
-fn execute_sequential(
+fn execute_sequential<F: SpatialFilter>(
     items: &[ImageBatchItem],
     encoder: CpuImageEncoder,
     jxl_inner_threads: usize,
     bmp_write_lock: &Mutex<()>,
+    filter: &F,
 ) -> Result<(u64, u64), PipelineError> {
     let mut scratch = WorkerScratch::new();
+    let mut filter_state = filter.new_state();
     let mut total_in = 0_u64;
     let mut total_out = 0_u64;
 
@@ -278,6 +287,8 @@ fn execute_sequential(
             &mut scratch,
             jxl_inner_threads,
             bmp_write_lock,
+            filter,
+            &mut filter_state,
         )?;
         total_in = total_in.saturating_add(in_bytes);
         total_out = total_out.saturating_add(out_bytes);
@@ -286,12 +297,13 @@ fn execute_sequential(
     Ok((total_in, total_out))
 }
 
-fn execute_parallel(
+fn execute_parallel<F: SpatialFilter>(
     items: &[ImageBatchItem],
     encoder: CpuImageEncoder,
     worker_count: usize,
     inner_threads: usize,
     bmp_write_lock: &Mutex<()>,
+    filter: &F,
 ) -> Result<(u64, u64), PipelineError> {
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -303,6 +315,7 @@ fn execute_parallel(
         for _ in 0..worker_count {
             handles.push(scope.spawn(|| -> Result<(), PipelineError> {
                 let mut scratch = WorkerScratch::new();
+                let mut filter_state = filter.new_state();
                 while !failed.load(Ordering::Relaxed) {
                     let index = next_index.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(index) else {
@@ -314,6 +327,8 @@ fn execute_parallel(
                         &mut scratch,
                         inner_threads,
                         bmp_write_lock,
+                        filter,
+                        &mut filter_state,
                     ) {
                         Ok((in_bytes, out_bytes)) => {
                             total_in.fetch_add(in_bytes, Ordering::Relaxed);
@@ -477,26 +492,63 @@ fn encode_item_pixels(
     )
 }
 
-fn convert_single_item(
+fn convert_single_item<F: SpatialFilter>(
     item: &ImageBatchItem,
     encoder: CpuImageEncoder,
     scratch: &mut WorkerScratch,
     encode_threads: usize,
     bmp_write_lock: &Mutex<()>,
+    filter: &F,
+    filter_state: &mut F::State,
 ) -> Result<(u64, u64), PipelineError> {
-    let decoded = decode_image_into(
+    let mut decoded = decode_image_into(
         item,
         DecodeTargetHint::Native,
         &mut scratch.file_bytes,
         &mut scratch.pixel_buf,
     )?;
-    let pixels = scratch
-        .pixel_buf
-        .get_mut(..decoded.byte_len)
-        .ok_or_else(|| PipelineError::DecodeFailed {
-            path: item.source().to_path_buf(),
-            reason: "decoded image frame exceeded allocated pixel buffer".to_owned(),
-        })?;
+    let (pixels, decoded) = if filter.is_active() {
+        let source_len = decoded.byte_len;
+        let source =
+            scratch
+                .pixel_buf
+                .get(..source_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
+                    path: item.source().to_path_buf(),
+                    reason: "decoded image frame exceeded allocated pixel buffer".to_owned(),
+                })?;
+        let result = filter.filter_packed(
+            filter_state,
+            &mut scratch.filter_buf,
+            PackedSource {
+                pixels: source,
+                width: decoded.width,
+                height: decoded.height,
+                format: decoded.format,
+            },
+        )?;
+        decoded.width = result.width;
+        decoded.height = result.height;
+        decoded.format = result.format;
+        decoded.byte_len = result.byte_len;
+        let pixels = scratch
+            .filter_buf
+            .get_mut(..result.byte_len)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: item.source().to_path_buf(),
+                reason: "spatial filter output exceeded its reusable pixel buffer".to_owned(),
+            })?;
+        (pixels, decoded)
+    } else {
+        let pixels = scratch
+            .pixel_buf
+            .get_mut(..decoded.byte_len)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: item.source().to_path_buf(),
+                reason: "decoded image frame exceeded allocated pixel buffer".to_owned(),
+            })?;
+        (pixels, decoded)
+    };
 
     let mut buffers = EncodeBuffers {
         encoded: &mut scratch.encoded_buf,

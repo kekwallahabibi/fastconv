@@ -49,6 +49,7 @@ mod enabled {
         DecodeTargetHint, DecodedFrameMeta, DecodedPixelFormat, decode_image_into,
         precreate_target_directories,
     };
+    use crate::filter_hook::{Nv12Destination, Nv12Source, PackedSource, SpatialFilter};
     use crate::gpu::heic::{HeicColorInfo, mux_annex_b_hevc_to_heic};
     use crate::video_bitstream::{
         annex_b_to_avcc_with_keyframe, annex_b_to_hvcc_with_keyframe, extract_avcc_from_annex_b,
@@ -294,9 +295,10 @@ mod enabled {
         qp.clamp(1, 51)
     }
 
-    pub(super) fn execute_heic_batch(
+    pub(super) fn execute_heic_batch_with_filter<S: SpatialFilter>(
         plan: &ImageBatchPlan,
         quality: ImageQuality,
+        filter: &S,
     ) -> Result<ImageConversionReport, PipelineError> {
         let items = plan.items();
         let Some(first_item) = items.first() else {
@@ -314,7 +316,17 @@ mod enabled {
                 reason: format!("failed to query CUDA device name: {err}"),
             })?;
 
-        let first_dims = first_item.dimensions();
+        let (target_w, target_h) = filter.target_dimensions(
+            first_item.dimensions().width().get(),
+            first_item.dimensions().height().get(),
+        );
+        let first_dims = ImageDimensions::new(target_w, target_h).map_err(|err| {
+            PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter produced invalid dimensions {target_w}x{target_h}: {err}"
+                ),
+            }
+        })?;
         let qp = quality_to_hevc_qp(quality);
         // Open and verify the HEVC session up front so unsupported GPUs fail before touching I/O,
         // and reuse this live session directly for the first resolution run.
@@ -331,7 +343,7 @@ mod enabled {
             .ok_or_else(|| PipelineError::EmptyOutput(first_item.target().to_path_buf()))?;
 
         let (total_input, total_output) = if items.len() == 1 || worker_threads.get() == 1 {
-            execute_sequential(&cuda_ctx, items, qp, Some(initial_session))?
+            execute_sequential(&cuda_ctx, items, qp, Some(initial_session), filter)?
         } else {
             execute_overlapped(
                 &cuda_ctx,
@@ -339,6 +351,7 @@ mod enabled {
                 qp,
                 worker_threads.get(),
                 Some(initial_session),
+                filter,
             )?
         };
 
@@ -479,29 +492,36 @@ mod enabled {
         open_hevc_session(cuda_ctx, width, height, qp)
     }
 
-    fn execute_sequential(
+    fn execute_sequential<S: SpatialFilter>(
         cuda_ctx: &Arc<CudaContext>,
         items: &[ImageBatchItem],
         qp: u32,
         mut preopened: Option<ActiveHevcSession>,
+        filter: &S,
     ) -> Result<(u64, u64), PipelineError> {
         let mut file_bytes = Vec::new();
         let mut pixel_buf = Vec::new();
         let mut rgba_buf = Vec::new();
         let mut pitched_buf = Vec::new();
+        let mut filter_buf = Vec::new();
+        let mut filter_state = filter.new_state();
         let mut total_in = 0_u64;
         let mut total_out = 0_u64;
+        let target = |item: &ImageBatchItem| {
+            filter.target_dimensions(
+                item.dimensions().width().get(),
+                item.dimensions().height().get(),
+            )
+        };
 
         let mut idx = 0_usize;
         while let Some(first_item) = items.get(idx) {
-            let first_dims = first_item.dimensions();
-            let width = first_dims.width().get();
-            let height = first_dims.height().get();
+            let (width, height) = target(first_item);
             let active = take_or_open_session(cuda_ctx, &mut preopened, width, height, qp)?;
             let (mut input, mut bitstream, pitch) = allocate_session_buffers(&active.session)?;
 
             while let Some(item) = items.get(idx) {
-                if item.dimensions() != first_dims {
+                if target(item) != (width, height) {
                     break;
                 }
                 let frame = decode_to_rgba_frame(
@@ -510,6 +530,9 @@ mod enabled {
                     &mut file_bytes,
                     &mut pixel_buf,
                     std::mem::take(&mut rgba_buf),
+                    filter,
+                    &mut filter_state,
+                    &mut filter_buf,
                 )?;
                 let out_bytes = encode_into_session(
                     &active,
@@ -530,12 +553,13 @@ mod enabled {
         Ok((total_in, total_out))
     }
 
-    fn execute_overlapped(
+    fn execute_overlapped<S: SpatialFilter>(
         cuda_ctx: &Arc<CudaContext>,
         items: &[ImageBatchItem],
         qp: u32,
         worker_count: usize,
         preopened: Option<ActiveHevcSession>,
+        filter: &S,
     ) -> Result<(u64, u64), PipelineError> {
         let next_decode = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
@@ -555,7 +579,7 @@ mod enabled {
                 let failed_ref = &failed;
                 let pool_ref = &rgba_pool;
                 handles.push(scope.spawn(move || -> Result<(), PipelineError> {
-                    run_decode_worker(items, next_ref, failed_ref, pool_ref, &tx)
+                    run_decode_worker(items, next_ref, failed_ref, pool_ref, &tx, filter)
                 }));
             }
             drop(tx_to_nvenc);
@@ -591,15 +615,18 @@ mod enabled {
         ))
     }
 
-    fn run_decode_worker(
+    fn run_decode_worker<S: SpatialFilter>(
         items: &[ImageBatchItem],
         next_decode: &AtomicUsize,
         failed: &AtomicBool,
         rgba_pool: &Mutex<Vec<Vec<u8>>>,
         tx_to_nvenc: &SyncSender<DecodedRgbaFrame>,
+        filter: &S,
     ) -> Result<(), PipelineError> {
         let mut file_bytes = Vec::new();
         let mut pixel_buf = Vec::new();
+        let mut filter_buf = Vec::new();
+        let mut filter_state = filter.new_state();
 
         while !failed.load(Ordering::Relaxed) {
             let idx = next_decode.fetch_add(1, Ordering::Relaxed);
@@ -613,14 +640,22 @@ mod enabled {
                     return Err(err);
                 }
             };
-            let frame =
-                match decode_to_rgba_frame(idx, item, &mut file_bytes, &mut pixel_buf, rgba_buf) {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        failed.store(true, Ordering::Relaxed);
-                        return Err(err);
-                    }
-                };
+            let frame = match decode_to_rgba_frame(
+                idx,
+                item,
+                &mut file_bytes,
+                &mut pixel_buf,
+                rgba_buf,
+                filter,
+                &mut filter_state,
+                &mut filter_buf,
+            ) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            };
             if tx_to_nvenc.send(frame).is_err() {
                 break;
             }
@@ -750,54 +785,85 @@ mod enabled {
         Ok((input, bitstream, pitch))
     }
 
-    fn decode_to_rgba_frame(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "decode scratch, filter state and packed output buffer are all owned by the caller"
+    )]
+    fn decode_to_rgba_frame<S: SpatialFilter>(
         item_index: usize,
         item: &ImageBatchItem,
         file_bytes: &mut Vec<u8>,
         pixel_buf: &mut Vec<u8>,
         mut rgba_bytes: Vec<u8>,
+        filter: &S,
+        filter_state: &mut S::State,
+        filter_buf: &mut Vec<u8>,
     ) -> Result<DecodedRgbaFrame, PipelineError> {
-        match item.input_format() {
+        let opaque_hint = matches!(
+            item.input_format(),
             ImageInputFormat::Jpeg
-            | ImageInputFormat::Qoi
-            | ImageInputFormat::Bmp
-            | ImageInputFormat::Heic => {
-                let decoded = decode_image_into(
-                    item,
-                    DecodeTargetHint::OpaqueRgba8,
-                    file_bytes,
-                    &mut rgba_bytes,
-                )?;
-                if decoded.format == DecodedPixelFormat::Rgba8 {
-                    rgba_bytes.truncate(decoded.byte_len);
-                    return Ok(DecodedRgbaFrame {
-                        item_index,
-                        width: decoded.width,
-                        height: decoded.height,
-                        rgba_bytes,
-                        input_file_bytes: decoded.input_file_bytes,
-                    });
-                }
-                std::mem::swap(pixel_buf, &mut rgba_bytes);
-                finish_rgba_expansion(item_index, item, decoded, pixel_buf, rgba_bytes)
-            }
-            ImageInputFormat::Tiff => {
-                let decoded =
-                    decode_image_into(item, DecodeTargetHint::OpaqueRgba8, file_bytes, pixel_buf)?;
-                finish_rgba_expansion(item_index, item, decoded, pixel_buf, rgba_bytes)
-            }
-            ImageInputFormat::Png
-            | ImageInputFormat::Webp
-            | ImageInputFormat::Jxl
-            | ImageInputFormat::Avif
-            | ImageInputFormat::Gif
-            | ImageInputFormat::Ico
-            | ImageInputFormat::Pnm => {
-                let decoded =
-                    decode_image_into(item, DecodeTargetHint::Native, file_bytes, pixel_buf)?;
-                finish_rgba_expansion(item_index, item, decoded, pixel_buf, rgba_bytes)
-            }
+                | ImageInputFormat::Qoi
+                | ImageInputFormat::Bmp
+                | ImageInputFormat::Tiff
+                | ImageInputFormat::Heic
+        );
+        let hint = if opaque_hint {
+            DecodeTargetHint::OpaqueRgba8
+        } else {
+            DecodeTargetHint::Native
+        };
+        let mut decoded = decode_image_into(item, hint, file_bytes, pixel_buf)?;
+        let pixels =
+            pixel_buf
+                .get(..decoded.byte_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
+                    path: item.source().to_path_buf(),
+                    reason: "decoded image exceeded allocated pixel buffer".to_owned(),
+                })?;
+        let (decoded, pixels) = if filter.is_active() {
+            let result = filter.filter_packed(
+                filter_state,
+                filter_buf,
+                PackedSource {
+                    pixels,
+                    width: decoded.width,
+                    height: decoded.height,
+                    format: decoded.format,
+                },
+            )?;
+            decoded.width = result.width;
+            decoded.height = result.height;
+            decoded.format = result.format;
+            decoded.byte_len = result.byte_len;
+            let scaled =
+                filter_buf
+                    .get(..result.byte_len)
+                    .ok_or_else(|| PipelineError::DecodeFailed {
+                        path: item.source().to_path_buf(),
+                        reason: "spatial filter output exceeded its reusable buffer".to_owned(),
+                    })?;
+            (decoded, scaled)
+        } else {
+            (decoded, pixels)
+        };
+        if opaque_hint && decoded.format == DecodedPixelFormat::Rgba8 {
+            rgba_bytes.clear();
+            rgba_bytes
+                .try_reserve_exact(decoded.byte_len)
+                .map_err(|_| PipelineError::EncodeFailed {
+                    path: item.target().to_path_buf(),
+                    reason: "cannot allocate filtered RGBA buffer".to_owned(),
+                })?;
+            rgba_bytes.extend_from_slice(pixels);
+            return Ok(DecodedRgbaFrame {
+                item_index,
+                width: decoded.width,
+                height: decoded.height,
+                rgba_bytes,
+                input_file_bytes: decoded.input_file_bytes,
+            });
         }
+        finish_rgba_expansion(item_index, item, decoded, pixels, rgba_bytes)
     }
 
     fn finish_rgba_expansion(
@@ -2642,9 +2708,10 @@ mod enabled {
         fps_den: u32,
         track_index: usize,
         disable_b_adapt: bool,
-        // Stack-only preflight geometry: checked against this adapter's codec
-        // caps before the producer pins any ring slots. Video streams pass
-        // `None` because their geometry is discovery-time data.
+        // Preflight geometry: checked against this adapter's codec caps before
+        // the producer pins any ring slots. Unfiltered video streams pass
+        // `None` (their geometry is discovery-time data), while filtered video
+        // streams pass the spatial filter's resolved `target_dimensions`.
         expected_dimensions: Option<(u32, u32)>,
         producer: P,
         mut on_frame_encoded: F,
@@ -2788,22 +2855,38 @@ mod enabled {
     /// container rate is used for session timing.
     #[allow(
         clippy::too_many_arguments,
-        reason = "Mirrors the shared NVENC streaming signature so video-to-video and stack-to-video use one ring loop"
+        clippy::too_many_lines,
+        reason = "Mirrors the shared NVENC streaming signature and keeps the filter NV12 normalization, memory cap and ring push in one atomic producer"
     )]
-    pub(super) fn encode_video_nvenc_streaming_enabled<F>(
+    pub(super) fn encode_video_nvenc_streaming_enabled<F, S>(
         path: &Path,
         source_track: &ContainerTrack,
         track_packets: &[ContainerPacket],
         mode: VideoEncodeMode,
         track_index: usize,
         disable_b_adapt: bool,
+        filter: &S,
         on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
+        S: SpatialFilter,
     {
         let (codec, rate_control) = NvencVideoCodec::from_mode(mode)?;
         let fps = estimate_video_fps_from_packets(track_packets);
+        // Resolve the filtered geometry up front so the codec-capability
+        // pre-flight runs before the producer pins four NV12 ring slots.
+        // Inactive filters keep the original `None` path untouched.
+        let expected_dimensions = if filter.is_active() {
+            source_track
+                .width
+                .zip(source_track.height)
+                .map(|(width, height)| {
+                    filter.target_dimensions(u32::from(width), u32::from(height))
+                })
+        } else {
+            None
+        };
         run_nvenc_streaming(
             codec,
             rate_control,
@@ -2812,10 +2895,91 @@ mod enabled {
             1,
             track_index,
             disable_b_adapt,
-            None,
+            expected_dimensions,
             |ctx, ring| {
+                // Hard cap on the per-frame source scratch buffer so a
+                // malformed header cannot force an unbounded allocation.
+                const SOURCE_NV12_MAX_BYTES: usize = 512 * 1024 * 1024;
+                let mut filter_state = filter.new_state();
+                let mut source_nv12 = Vec::new();
+                let mut destination = Nv12Destination::default();
                 decode_video_track_streaming(path, source_track, track_packets, |info, pack| {
-                    ring.push(&ctx, info, pack)
+                    if !filter.is_active() {
+                        return ring.push(&ctx, info, pack);
+                    }
+                    let width = usize::try_from(info.width)
+                        .map_err(|_| video_error("NVENC frame width exceeds usize"))?;
+                    let height = usize::try_from(info.height)
+                        .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
+                    let length = nv12_buffer_len(info.width, info.height, width)?;
+                    if length > SOURCE_NV12_MAX_BYTES {
+                        return Err(video_error(format!(
+                            "NVENC source frame needs {length} bytes, exceeding the {SOURCE_NV12_MAX_BYTES} byte cap"
+                        )));
+                    }
+                    source_nv12.resize(length, 0_u8);
+                    pack(&mut source_nv12, width)?;
+                    let y_len = width * height;
+                    filter.filter_nv12(
+                        &mut filter_state,
+                        &mut destination,
+                        Nv12Source {
+                            y: &source_nv12[..y_len],
+                            uv: &source_nv12[y_len..],
+                            width: info.width,
+                            height: info.height,
+                            y_pitch: width,
+                            uv_pitch: width,
+                        },
+                    )?;
+                    let (out_w, out_h) = (destination.width, destination.height);
+                    if out_w == 0
+                        || out_h == 0
+                        || !out_w.is_multiple_of(2)
+                        || !out_h.is_multiple_of(2)
+                    {
+                        return Err(video_error(format!(
+                            "NVENC requires even, non-zero dimensions; got {out_w}x{out_h}"
+                        )));
+                    }
+                    let scaled_info = DecodedFrameInfo {
+                        width: out_w,
+                        height: out_h,
+                        pts_us: info.pts_us,
+                        duration_us: info.duration_us,
+                        color: info.color,
+                    };
+                    // Borrow the already-resized destination planes instead of
+                    // `take`-ing them: `destination` keeps its allocation so
+                    // subsequent frames never reallocate the scratch buffers.
+                    let mut scaled_pack = |dst: &mut [u8], pitch: usize| {
+                        let w = usize::try_from(out_w)
+                            .map_err(|_| video_error("NVENC frame width exceeds usize"))?;
+                        let h = usize::try_from(out_h)
+                            .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
+                        for row in 0..h {
+                            let start = row * pitch;
+                            dst.get_mut(start..start + w)
+                                .ok_or_else(|| video_error("NVENC luma slot too small"))?
+                                .copy_from_slice(
+                                    destination.y.get(row * w..row * w + w).ok_or_else(|| {
+                                        video_error("filtered luma plane too small")
+                                    })?,
+                                );
+                        }
+                        for row in 0..h / 2 {
+                            let start = pitch * h + row * pitch;
+                            dst.get_mut(start..start + w)
+                                .ok_or_else(|| video_error("NVENC chroma slot too small"))?
+                                .copy_from_slice(
+                                    destination.uv.get(row * w..row * w + w).ok_or_else(|| {
+                                        video_error("filtered chroma plane too small")
+                                    })?,
+                                );
+                        }
+                        Ok(())
+                    };
+                    ring.push(&ctx, scaled_info, &mut scaled_pack)
                 })
             },
             on_frame_encoded,
@@ -2825,15 +2989,21 @@ mod enabled {
     /// Still-image stack to NVENC. Decoding and SIMD NV12 packing overlap the
     /// GPU stage through the same four-slot pinned ring as video-to-video, with
     /// only constant-size scratch buffers retained by the producer.
-    pub(super) fn encode_stack_nvenc_streaming_enabled<F>(
+    #[allow(
+        clippy::too_many_lines,
+        reason = "mixed-resolution normalization and the pinned NVENC ring setup form one atomic producer"
+    )]
+    pub(super) fn encode_stack_nvenc_streaming_enabled<F, S>(
         frames: &[StackFrame],
         dimensions: ImageDimensions,
         stack_fps: StackFps,
         mode: VideoEncodeMode,
+        filter: &S,
         on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
+        S: SpatialFilter,
     {
         let (codec, rate_control) = NvencVideoCodec::from_mode(mode)?;
         #[allow(
@@ -2857,13 +3027,64 @@ mod enabled {
                 let mut file_bytes = Vec::new();
                 let mut pixel_buf = Vec::new();
                 let mut flat = Vec::new();
+                let mut filter_buf = Vec::new();
+                let mut filter_state = filter.new_state();
                 for (index, frame) in frames.iter().enumerate() {
+                    let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
+                    if !filter.is_active() && source_dimensions != dimensions {
+                        return Err(PipelineError::DecodeFailed {
+                            path: frame.source().to_path_buf(),
+                            reason: format!(
+                                "stack frame is {}x{} but the NVENC target is {}x{}; a spatial filter is required to normalize mixed dimensions",
+                                source_dimensions.width().get(),
+                                source_dimensions.height().get(),
+                                dimensions.width().get(),
+                                dimensions.height().get()
+                            ),
+                        });
+                    }
                     let (format, decoded) = crate::stack::decode_stack_frame_into(
                         frame,
-                        dimensions,
+                        source_dimensions,
                         &mut file_bytes,
                         &mut pixel_buf,
                     )?;
+                    let (format, decoded) = if filter.is_active() {
+                        let result = filter.filter_packed(
+                            &mut filter_state,
+                            &mut filter_buf,
+                            PackedSource {
+                                pixels: decoded,
+                                width: source_dimensions.width().get(),
+                                height: source_dimensions.height().get(),
+                                format,
+                            },
+                        )?;
+                        if result.width != dimensions.width().get()
+                            || result.height != dimensions.height().get()
+                        {
+                            return Err(PipelineError::DecodeFailed {
+                                path: frame.source().to_path_buf(),
+                                reason: format!(
+                                    "spatial filter produced {}x{}, expected {}x{}",
+                                    result.width,
+                                    result.height,
+                                    dimensions.width().get(),
+                                    dimensions.height().get()
+                                ),
+                            });
+                        }
+                        let out = filter_buf.get(..result.byte_len).ok_or_else(|| {
+                            PipelineError::DecodeFailed {
+                                path: frame.source().to_path_buf(),
+                                reason: "spatial filter output exceeded its reusable buffer"
+                                    .to_owned(),
+                            }
+                        })?;
+                        (result.format, out)
+                    } else {
+                        (format, decoded)
+                    };
                     let (pixels, channels) = crate::stack::opaque_video_pixels(
                         frame.source(),
                         format,
@@ -2945,8 +3166,17 @@ mod enabled {
             )?;
             let mut file_bytes = Vec::new();
             let mut pixel_buf = Vec::new();
-            let frame =
-                decode_to_rgba_frame(0, &item, &mut file_bytes, &mut pixel_buf, Vec::new())?;
+            let mut filter_buf = Vec::new();
+            let frame = decode_to_rgba_frame(
+                0,
+                &item,
+                &mut file_bytes,
+                &mut pixel_buf,
+                Vec::new(),
+                &crate::filter_hook::NoopSpatialFilter,
+                &mut (),
+                &mut filter_buf,
+            )?;
             assert_eq!((frame.width, frame.height), (width, height));
             assert_eq!(frame.rgba_bytes.len(), (width * height * 4) as usize);
 
@@ -2960,7 +3190,16 @@ mod enabled {
                 ImageDimensions::new(width, height)?,
             )?;
             assert!(matches!(
-                decode_to_rgba_frame(0, &item, &mut file_bytes, &mut pixel_buf, Vec::new()),
+                decode_to_rgba_frame(
+                    0,
+                    &item,
+                    &mut file_bytes,
+                    &mut pixel_buf,
+                    Vec::new(),
+                    &crate::filter_hook::NoopSpatialFilter,
+                    &mut (),
+                    &mut filter_buf,
+                ),
                 Err(PipelineError::UnsupportedPixelFormat { .. })
             ));
 
@@ -3224,14 +3463,28 @@ pub fn execute_heic_batch(
     plan: &ImageBatchPlan,
     quality: ImageQuality,
 ) -> Result<ImageConversionReport, PipelineError> {
+    execute_heic_batch_with_filter(plan, quality, &crate::filter_hook::NoopSpatialFilter)
+}
+
+/// Same NVENC HEIC batch with an optional caller-provided spatial filter.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as [`execute_heic_batch`],
+/// plus any error from the filter.
+pub fn execute_heic_batch_with_filter<F: crate::filter_hook::SpatialFilter>(
+    plan: &ImageBatchPlan,
+    quality: ImageQuality,
+    filter: &F,
+) -> Result<ImageConversionReport, PipelineError> {
     #[cfg(feature = "nvenc")]
     {
-        enabled::execute_heic_batch(plan, quality)
+        enabled::execute_heic_batch_with_filter(plan, quality, filter)
     }
 
     #[cfg(not(feature = "nvenc"))]
     {
-        let _ = (plan, quality);
+        let _ = (plan, quality, filter);
         Err(PipelineError::GpuBackendFailed {
             backend: GpuBackend::Nvenc,
             reason: "this fastconv binary was built without the 'nvenc' Cargo feature (rebuild with `--features nvenc` on an NVIDIA host)".to_owned(),
@@ -3239,27 +3492,25 @@ pub fn execute_heic_batch(
     }
 }
 
-/// Streams decoded source packets through CUDA pinned memory into NVENC H.264
-/// or HEVC, reporting progress once per emitted container packet.
-///
-/// Never falls back to CPU: an explicit error is returned if the `nvenc`
-/// feature is missing or if any GPU/NVENC stage fails.
+/// CPU-decode/NVENC streaming with an optional spatial filter on host-uploaded frames.
 ///
 /// # Errors
 ///
-/// Returns [`PipelineError::GpuBackendFailed`] for missing hardware support and
-/// NVENC failures. Source decode errors and errors returned by
-/// `on_frame_encoded` propagate unchanged after the decode thread is joined.
-pub(crate) fn encode_video_nvenc_streaming<F>(
+/// Returns [`PipelineError::GpuBackendFailed`] without NVENC support, or a
+/// pipeline error when decoding, filtering, encoding or staging fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_video_nvenc_streaming_with_filter<F, S>(
     path: &Path,
     source_track: &ContainerTrack,
     track_packets: &[ContainerPacket],
     mode: VideoEncodeMode,
     track_index: usize,
+    filter: &S,
     on_frame_encoded: F,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
     F: FnMut() -> Result<(), PipelineError>,
+    S: crate::filter_hook::SpatialFilter,
 {
     #[cfg(feature = "nvenc")]
     {
@@ -3270,6 +3521,7 @@ where
             mode,
             track_index,
             false,
+            filter,
             on_frame_encoded,
         )
     }
@@ -3282,6 +3534,7 @@ where
             track_packets,
             mode,
             track_index,
+            filter,
             on_frame_encoded,
         );
         Err(PipelineError::GpuBackendFailed {
@@ -3352,11 +3605,12 @@ where
 // Without the `nvenc` feature the stub below hard-errors; the arguments exist
 // only for signature parity with the enabled build and are intentionally unused.
 #[cfg_attr(not(feature = "nvenc"), allow(unused_variables))]
-pub(crate) fn encode_stack_nvenc_streaming(
+pub(crate) fn encode_stack_nvenc_streaming<F: crate::filter_hook::SpatialFilter>(
     frames: &[StackFrame],
     dimensions: ImageDimensions,
     stack_fps: StackFps,
     mode: VideoEncodeMode,
+    filter: &F,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError> {
     #[cfg(feature = "nvenc")]
     {
@@ -3365,12 +3619,14 @@ pub(crate) fn encode_stack_nvenc_streaming(
             dimensions,
             stack_fps,
             mode,
+            filter,
             || Ok(()),
         )
     }
 
     #[cfg(not(feature = "nvenc"))]
     {
+        let _ = filter;
         Err(PipelineError::GpuBackendFailed {
             backend: GpuBackend::Nvenc,
             reason: "NVENC stack encoding requires building with --features nvenc (no silent CPU fallback)".to_owned(),
@@ -3400,6 +3656,7 @@ where
         mode,
         track_index,
         true,
+        &crate::filter_hook::NoopSpatialFilter,
         on_frame_encoded,
     )
 }
@@ -3757,7 +4014,7 @@ mod tests {
 
     use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoRateControl};
 
-    use super::encode_video_nvenc_streaming;
+    use super::encode_video_nvenc_streaming_with_filter;
     use crate::PipelineError;
     use crate::video_codecs::{Yuv420Frame, YuvColor, decode_video_track, encode_video_cpu};
     use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
@@ -3855,12 +4112,13 @@ mod tests {
             ),
         ] {
             let mut callbacks = 0_u32;
-            let (stream, frames_encoded, device) = encode_video_nvenc_streaming(
+            let (stream, frames_encoded, device) = encode_video_nvenc_streaming_with_filter(
                 path,
                 &source.track,
                 &source.packets,
                 mode,
                 0,
+                &crate::filter_hook::NoopSpatialFilter,
                 || {
                     callbacks = callbacks.saturating_add(1);
                     Ok(())
@@ -3916,7 +4174,7 @@ mod tests {
         )?;
         let expected = decode_video_track(path, &source.track, &source.packets)?;
         assert_eq!(expected.len(), 6);
-        let (stream, frames_encoded, _) = encode_video_nvenc_streaming(
+        let (stream, frames_encoded, _) = encode_video_nvenc_streaming_with_filter(
             path,
             &source.track,
             &source.packets,
@@ -3924,6 +4182,7 @@ mod tests {
                 rate_control: VideoRateControl::DEFAULT,
             },
             0,
+            &crate::filter_hook::NoopSpatialFilter,
             || Ok(()),
         )?;
         assert_eq!(frames_encoded, 6);
@@ -3966,7 +4225,7 @@ mod tests {
             keyframe: true,
             data: vec![0xFF, 0xFF, 0xFF, 0xFF],
         }];
-        let result = encode_video_nvenc_streaming(
+        let result = encode_video_nvenc_streaming_with_filter(
             path,
             &track,
             &corrupt,
@@ -3974,6 +4233,7 @@ mod tests {
                 rate_control: VideoRateControl::DEFAULT,
             },
             0,
+            &crate::filter_hook::NoopSpatialFilter,
             || Ok(()),
         );
         assert!(
@@ -4002,7 +4262,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut calls = 0_u32;
-            let result = encode_video_nvenc_streaming(
+            let result = encode_video_nvenc_streaming_with_filter(
                 path,
                 &source_for_thread.track,
                 &source_for_thread.packets,
@@ -4010,6 +4270,7 @@ mod tests {
                     rate_control: VideoRateControl::DEFAULT,
                 },
                 0,
+                &crate::filter_hook::NoopSpatialFilter,
                 || {
                     calls = calls.saturating_add(1);
                     Err(PipelineError::EncodeFailed {
@@ -4057,7 +4318,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut calls = 0_u32;
-            let result = encode_video_nvenc_streaming(
+            let result = encode_video_nvenc_streaming_with_filter(
                 path,
                 &source_for_thread.track,
                 &source_for_thread.packets,
@@ -4065,6 +4326,7 @@ mod tests {
                     rate_control: VideoRateControl::DEFAULT,
                 },
                 0,
+                &crate::filter_hook::NoopSpatialFilter,
                 || {
                     calls = calls.saturating_add(1);
                     Err(PipelineError::EncodeFailed {

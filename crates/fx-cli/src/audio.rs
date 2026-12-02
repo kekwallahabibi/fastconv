@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use crate::{duplicate_flag, flag_value, parse_threads};
+use crate::{duplicate_flag, flag_value, parse_threads, scale_filter::scale_flag_rejection};
 use fastconv_domain::{
     AudioBitDepth, AudioFilterChain, AudioOptionChannels, AudioOptionSampleRate, AudioOutputFormat,
     AudioRateControl, AudioTargetCodec, HardwareBackend, u64_to_f64,
@@ -189,7 +189,12 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
                 backend = Some(crate::parse_backend(flag_value(args, index, "--backend")?)?);
                 index += 2;
             }
-            flag if flag.starts_with('-') => return Err(format!("unknown flag '{flag}'")),
+            flag if flag.starts_with('-') => {
+                if let Some(message) = scale_flag_rejection(flag, "audio") {
+                    return Err(message);
+                }
+                return Err(format!("unknown flag '{flag}'"));
+            }
             value => {
                 positional.push(value);
                 index += 1;
@@ -507,6 +512,22 @@ mod tests {
         assert!(parse_audio_args(&["a", "b", "--track", "-1"]).is_err());
         assert!(parse_audio_args(&["a", "b", "--track", "abc"]).is_err());
         assert!(parse_audio_args(&["a", "b", "--track", "1", "--track", "2"]).is_err());
+    }
+
+    #[test]
+    fn rejects_scale_flags_with_actionable_message() {
+        for args in [
+            vec!["a.wav", "b.flac", "--scale", "16x12"],
+            vec!["a.wav", "b.flac", "--scale=16x12"],
+            vec!["a.wav", "b.flac", "--scale-algo", "bicubic"],
+            vec!["a.wav", "b.flac", "--scale-algo=bicubic"],
+        ] {
+            let message = parse_audio_args(&args).err().unwrap_or_default();
+            assert!(message.contains("--scale"), "{message}");
+            assert!(message.contains("audio"), "{message}");
+        }
+        assert!(!AUDIO_HELP.contains("--scale"));
+        assert!(!AUDIO_HELP.contains("--scale-algo"));
     }
 
     #[test]

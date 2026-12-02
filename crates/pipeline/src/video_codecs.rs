@@ -3389,12 +3389,13 @@ mod tests {
                 rate_control: VideoRateControl::DEFAULT,
             },
         ] {
-            let result = crate::gpu::nvenc::encode_video_nvenc_streaming(
+            let result = crate::gpu::nvenc::encode_video_nvenc_streaming_with_filter(
                 Path::new("nvenc.mp4"),
                 &track,
                 &[],
                 mode,
                 0,
+                &crate::filter_hook::NoopSpatialFilter,
                 || Ok(()),
             );
             assert!(matches!(
@@ -3425,12 +3426,13 @@ mod tests {
             _ => Err(PipelineError::WorkerPanicked),
         };
         let encoded_bytes = |mode| -> Result<u64, PipelineError> {
-            let (stream, _, _) = crate::gpu::nvenc::encode_video_nvenc_streaming(
+            let (stream, _, _) = crate::gpu::nvenc::encode_video_nvenc_streaming_with_filter(
                 path,
                 &source.track,
                 &source.packets,
                 mode,
                 0,
+                &crate::filter_hook::NoopSpatialFilter,
                 || Ok(()),
             )?;
             Ok(stream
@@ -3469,12 +3471,13 @@ mod tests {
             _ => Err(PipelineError::WorkerPanicked),
         };
         let encoded = |bitrate| -> Result<(u64, usize), PipelineError> {
-            let (stream, frames, _) = crate::gpu::nvenc::encode_video_nvenc_streaming(
+            let (stream, frames, _) = crate::gpu::nvenc::encode_video_nvenc_streaming_with_filter(
                 path,
                 &source.track,
                 &source.packets,
                 make_mode(bitrate)?,
                 0,
+                &crate::filter_hook::NoopSpatialFilter,
                 || Ok(()),
             )?;
             let decoded = decode_video_track(path, &stream.track, &stream.packets)?;
@@ -3619,12 +3622,13 @@ mod tests {
             ),
         ] {
             let (stream, frames_encoded, _device) =
-                crate::gpu::nvenc::encode_video_nvenc_streaming(
+                crate::gpu::nvenc::encode_video_nvenc_streaming_with_filter(
                     path,
                     &source.track,
                     &source.packets,
                     mode,
                     0,
+                    &crate::filter_hook::NoopSpatialFilter,
                     || Ok(()),
                 )?;
             assert_eq!(stream.track.codec, codec);

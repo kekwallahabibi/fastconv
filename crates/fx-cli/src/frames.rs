@@ -9,14 +9,18 @@ use fastconv_domain::{
     ImageOutputFormat, u64_to_f64,
 };
 
-use crate::{flag_value_with_next, parse_backend, parse_target_format};
+use crate::{
+    flag_value_with_next, parse_backend, parse_target_format,
+    scale_filter::{ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale},
+};
 
 pub(crate) const FRAMES_HELP: &str = r"fastconv-fx frames - extract still image frames from video
 
 Usage:
   fastconv-fx frames <source> <output-dir> [--to <format>]
                   [--quality <0..=100> | --lossless] [--fps <N> | --every <N>]
-                  [--start <N>] [--end <N>] [--threads <N>] [--backend <auto|cpu>]
+                  [--start <N>] [--end <N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <auto|cpu>]
 
 Arguments:
   <source>              Video or animated GIF/WebP/APNG/JXL/AVIF/HEIC source file
@@ -35,6 +39,14 @@ Options:
                         with --fps
   --start <N>           First zero-based frame index to consider (default 0)
   --end <N>             Last zero-based frame index to consider (inclusive)
+  --scale <WxH|Wx?|?xH|fit:WxH>
+                        Resize each decoded frame before encoding. WxH sets both
+                        axes; Wx? and ?xH derive the missing axis from the
+                        source aspect ratio; fit:WxH fits inside the box.
+                        Post-scale dimensions must respect the output format's
+                        limits (e.g. WebP rejects axes above 16383).
+  --scale-algo <bilinear|bicubic|lanczos3>
+                        Resize kernel (default: lanczos3). Requires --scale.
   --threads <N>         Number of parallel image encoders
   --backend <name>      Only cpu (default) and auto are accepted. GPU backends
                         (nvenc, vaapi, qsv, amf, videotoolbox, vulkan) are
@@ -52,6 +64,7 @@ pub(crate) struct FramesArgs {
     end: Option<u64>,
     threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
+    scale: ScaleArgs,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +86,8 @@ struct FramesParse<'a> {
     end: Option<u64>,
     threads: Option<NonZeroUsize>,
     backend: Option<HardwareBackend>,
+    scale: Option<fastconv_domain::ScaleSpec>,
+    algorithm: Option<fastconv_domain::ResizeAlgorithm>,
 }
 
 fn parse_u64_flag(args: &[&str], index: usize, flag: &str) -> Result<(u64, usize), String> {
@@ -217,6 +232,12 @@ pub(crate) fn parse_frames_args(args: &[&str]) -> Result<FramesCommand, String> 
     let mut state = FramesParse::default();
     let mut i = 0_usize;
     while i < args.len() {
+        if let Some(next) =
+            consume_scale_flag(args[i], args, i, &mut state.scale, &mut state.algorithm)?
+        {
+            i = next;
+            continue;
+        }
         match args[i] {
             "-h" | "--help" => return Ok(FramesCommand::Help),
             "--quality" | "--lossless" | "--fps" | "--every" => {
@@ -268,6 +289,7 @@ pub(crate) fn parse_frames_args(args: &[&str]) -> Result<FramesCommand, String> 
         end: state.end,
         threads: state.threads,
         backend: state.backend.unwrap_or(HardwareBackend::Cpu),
+        scale: finish_scale(state.scale, state.algorithm)?,
     }))
 }
 
@@ -304,9 +326,20 @@ pub(crate) fn run_frames(args: &FramesArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
+    fastconv_filters::validate_frame_extraction_plan(&plan, &args.scale.image_chain())
+        .map_err(|err| err.to_string())?;
+
     let started = Instant::now();
-    let report =
-        fastconv_pipeline::execute_frame_extraction(&plan).map_err(|err| err.to_string())?;
+    let report = if args.scale.is_active() {
+        let Some(scale) = args.scale.scale else {
+            return Err("internal error: active scale has no specification".to_owned());
+        };
+        let filter = ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, 1, u32::MAX);
+        fastconv_pipeline::execute_frame_extraction_with_filter(&plan, &filter)
+            .map_err(|err| err.to_string())?
+    } else {
+        fastconv_pipeline::execute_frame_extraction(&plan).map_err(|err| err.to_string())?
+    };
     print_report(&report, started.elapsed());
     Ok(())
 }
@@ -314,6 +347,7 @@ pub(crate) fn run_frames(args: &FramesArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{FramesArgs, FramesCommand, parse_frames_args};
+    use crate::scale_filter::ScaleArgs;
     use fastconv_domain::{
         FrameSelection, HardwareBackend, ImageCompression, ImageOutputFormat, ImageQuality,
         TargetFps,
@@ -339,6 +373,7 @@ mod tests {
                 end: None,
                 threads: None,
                 backend: HardwareBackend::Cpu,
+                scale: ScaleArgs::default(),
             }
         );
         Ok(())
@@ -417,6 +452,73 @@ mod tests {
         ] {
             assert!(parse_frames_args(args).is_err(), "must reject {args:?}");
         }
+    }
+
+    #[test]
+    fn parses_frames_scale_flags_and_rejects_invalid_forms() -> Result<(), String> {
+        for (form, expected) in [
+            (
+                "16x12",
+                fastconv_domain::ScaleSpec::Exact {
+                    width: nz(16),
+                    height: nz(12),
+                },
+            ),
+            (
+                "16x?",
+                fastconv_domain::ScaleSpec::FitWidth { width: nz(16) },
+            ),
+            (
+                "?x12",
+                fastconv_domain::ScaleSpec::FitHeight { height: nz(12) },
+            ),
+            (
+                "fit:16x12",
+                fastconv_domain::ScaleSpec::FitBox {
+                    max_width: nz(16),
+                    max_height: nz(12),
+                },
+            ),
+        ] {
+            for args in [
+                vec!["in.mp4", "out", "--scale", form],
+                vec!["in.mp4", "out", &format!("--scale={form}")],
+            ] {
+                let FramesCommand::Run(parsed) = parse_frames_args(&args)? else {
+                    return Err("expected Run".to_owned());
+                };
+                assert_eq!(parsed.scale.scale, Some(expected), "{form}");
+            }
+        }
+        let FramesCommand::Run(parsed) =
+            parse_frames_args(&["in.mp4", "out", "--scale=16x12", "--scale-algo=bicubic"])?
+        else {
+            return Err("expected Run".to_owned());
+        };
+        assert_eq!(
+            parsed.scale.algorithm,
+            fastconv_domain::ResizeAlgorithm::Bicubic
+        );
+        for args in [
+            &["in.mp4", "out", "--scale-algo", "bicubic"][..],
+            &["in.mp4", "out", "--scale", "16x12", "--scale", "8x8"][..],
+            &["in.mp4", "out", "--scale=0x0"][..],
+            &[
+                "in.mp4",
+                "out",
+                "--scale",
+                "16x12",
+                "--scale-algo",
+                "nearest",
+            ][..],
+        ] {
+            assert!(parse_frames_args(args).is_err(), "must reject {args:?}");
+        }
+        Ok(())
+    }
+
+    fn nz(value: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(value).unwrap_or(std::num::NonZeroU32::MIN)
     }
 
     #[test]

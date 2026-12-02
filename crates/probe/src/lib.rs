@@ -18,7 +18,7 @@ pub use image::{
 };
 pub use stack::{
     natural_cmp_bytes, natural_cmp_str, prepare_frame_sequence,
-    prepare_frame_sequence_with_hardware,
+    prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_scale,
 };
 pub use video::{
     ExternalAudioRequest, ProbedVideo, RequestedAudioCodec, RequestedVideoCodec,

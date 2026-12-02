@@ -10,7 +10,10 @@ use fastconv_domain::{
     u64_to_f64,
 };
 
-use crate::{duplicate_flag, flag_value_with_next, parse_threads};
+use crate::{
+    duplicate_flag, flag_value_with_next, parse_threads,
+    scale_filter::{ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale},
+};
 
 pub(crate) const STACK_HELP: &str = r"fastconv-fx stack - encode a stack of still images into an animation or video
 
@@ -19,7 +22,8 @@ Usage:
                   [--fps <N>] [--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>]
                   [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]
                   [--quality <0..=100> | --vbitrate <rate>]
-                  [--loop <infinite|N>] [--threads <N>]
+                  [--loop <infinite|N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>]
                   [--backend <auto|cpu|nvenc>]
 
 Arguments:
@@ -54,6 +58,15 @@ Options:
    --loop <infinite|N>   infinite (or 0) loops forever; 1..=65535 plays N times
                          (default: infinite). Animation containers only: a
                          loop count on a video container is rejected
+   --scale <WxH|Wx?|?xH|fit:WxH>
+                         Normalizes every input image to one target size before
+                         encoding. WxH sets both axes; Wx? and ?xH derive the
+                         missing axis from the first image's aspect ratio;
+                         fit:WxH fits inside the box. Required for mixed-
+                         resolution inputs: without it all images must already
+                         share the same dimensions.
+   --scale-algo <bilinear|bicubic|lanczos3>
+                         Resize kernel (default: lanczos3). Requires --scale.
    --threads <N>         Number of parallel animation workers
    --backend <name>      auto: NVENC for h264 when an encode-capable GPU is
                          present, CPU otherwise; HEVC always requires NVENC.
@@ -74,6 +87,7 @@ pub(crate) struct StackArgs {
     pub(crate) loop_count: Option<AnimationLoop>,
     pub(crate) threads: Option<NonZeroUsize>,
     pub(crate) backend: StackBackendRequest,
+    pub(crate) scale: ScaleArgs,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +107,8 @@ struct StackParse<'a> {
     loop_count: Option<AnimationLoop>,
     threads: Option<NonZeroUsize>,
     backend: Option<StackBackendRequest>,
+    scale: Option<fastconv_domain::ScaleSpec>,
+    algorithm: Option<fastconv_domain::ResizeAlgorithm>,
 }
 
 fn parse_backend(value: &str) -> Result<StackBackendRequest, String> {
@@ -126,6 +142,12 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
     let mut state = StackParse::default();
     let mut i = 0_usize;
     while i < args.len() {
+        if let Some(next) =
+            consume_scale_flag(args[i], args, i, &mut state.scale, &mut state.algorithm)?
+        {
+            i = next;
+            continue;
+        }
         match args[i] {
             "-h" | "--help" => return Ok(StackCommand::Help),
             "--fps" => {
@@ -255,6 +277,7 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
         loop_count: state.loop_count,
         threads: state.threads,
         backend: state.backend.unwrap_or(StackBackendRequest::Auto),
+        scale: finish_scale(state.scale, state.algorithm)?,
     }))
 }
 
@@ -288,7 +311,7 @@ fn print_report(report: &fastconv_domain::FrameSequenceReport, elapsed: std::tim
 }
 
 pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
-    let plan = fastconv_probe::prepare_frame_sequence(
+    let plan = fastconv_probe::prepare_frame_sequence_with_scale(
         &args.sources,
         &args.target,
         args.fps,
@@ -299,11 +322,21 @@ pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
         args.threads,
         args.backend,
         fastconv_pipeline::nvenc_compiled_in(),
+        args.scale.scale,
     )
     .map_err(|err| err.to_string())?;
 
+    fastconv_filters::validate_frame_sequence_plan(&plan, &args.scale.image_chain())
+        .map_err(|err| err.to_string())?;
+
     let started = Instant::now();
-    let report = fastconv_pipeline::execute_frame_sequence(&plan).map_err(|err| err.to_string())?;
+    let report = if args.scale.is_active() {
+        let filter = ScaleSpatialFilter::fixed(plan.dimensions(), args.scale.algorithm);
+        fastconv_pipeline::execute_frame_sequence_with_filter(&plan, &filter)
+            .map_err(|err| err.to_string())?
+    } else {
+        fastconv_pipeline::execute_frame_sequence(&plan).map_err(|err| err.to_string())?
+    };
     print_report(&report, started.elapsed());
     Ok(())
 }
@@ -311,6 +344,7 @@ pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{StackCommand, parse_stack_args};
+    use crate::scale_filter::ScaleArgs;
     use fastconv_domain::{
         AnimationLoop, HardwareBackend, StackBackendRequest, StackFps, VideoContainerFormat,
         VideoQuality, VideoRateControl,
@@ -332,6 +366,7 @@ mod tests {
         assert_eq!(defaults.rate_control, VideoRateControl::DEFAULT);
         assert_eq!(defaults.loop_count, None);
         assert_eq!(defaults.backend, StackBackendRequest::Auto);
+        assert_eq!(defaults.scale, ScaleArgs::default());
 
         let StackCommand::Run(flagged) = parse_stack_args(&[
             "b.png",
@@ -386,6 +421,86 @@ mod tests {
             StackBackendRequest::Explicit(HardwareBackend::Gpu(fastconv_domain::GpuBackend::Nvenc))
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_stack_scale_flags_and_rejects_invalid_forms() -> Result<(), String> {
+        for (form, expected) in [
+            (
+                "16x12",
+                fastconv_domain::ScaleSpec::Exact {
+                    width: nz(16),
+                    height: nz(12),
+                },
+            ),
+            (
+                "16x?",
+                fastconv_domain::ScaleSpec::FitWidth { width: nz(16) },
+            ),
+            (
+                "?x12",
+                fastconv_domain::ScaleSpec::FitHeight { height: nz(12) },
+            ),
+            (
+                "fit:16x12",
+                fastconv_domain::ScaleSpec::FitBox {
+                    max_width: nz(16),
+                    max_height: nz(12),
+                },
+            ),
+        ] {
+            for args in [
+                vec!["a.png", "b.png", "out.gif", "--scale", form],
+                vec!["a.png", "b.png", "out.gif", &format!("--scale={form}")],
+            ] {
+                let StackCommand::Run(parsed) = parse_stack_args(&args)? else {
+                    return Err("expected Run".to_owned());
+                };
+                assert_eq!(parsed.scale.scale, Some(expected), "{form}");
+            }
+        }
+        let StackCommand::Run(parsed) = parse_stack_args(&[
+            "a.png",
+            "b.png",
+            "out.gif",
+            "--scale=16x12",
+            "--scale-algo=bilinear",
+        ])?
+        else {
+            return Err("expected Run".to_owned());
+        };
+        assert_eq!(
+            parsed.scale.algorithm,
+            fastconv_domain::ResizeAlgorithm::Bilinear
+        );
+        for args in [
+            &["a.png", "b.png", "out.gif", "--scale-algo", "bicubic"][..],
+            &["a.png", "b.png", "out.gif", "--scale", "0x0"][..],
+            &[
+                "a.png",
+                "b.png",
+                "out.gif",
+                "--scale=16x12",
+                "--scale",
+                "8x8",
+            ][..],
+            &[
+                "a.png",
+                "b.png",
+                "out.gif",
+                "--scale",
+                "16x12",
+                "--scale-algo",
+                "nearest",
+            ][..],
+        ] {
+            assert!(parse_stack_args(args).is_err(), "must reject {args:?}");
+        }
+        Ok(())
+    }
+
+    fn nz(value: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(value).unwrap_or(std::num::NonZeroU32::MIN)
     }
 
     #[test]

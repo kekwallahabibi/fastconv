@@ -6,14 +6,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod scale;
+
+pub use scale::{
+    DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm, ScaleError,
+    Yuv420Resizer,
+};
+
 use std::fmt;
 use std::path::PathBuf;
 
 use fastconv_domain::{
-    AudioBatchPlan, AudioFilterChain, AudioSpeedMode, AudioTrackAction, HardwareDecodeBackend,
-    ImageBatchPlan, ImageFilterChain, ImageOutputFormat, ScaleSpec, TemporalFilter, VideoCodec,
-    VideoDecodeMode, VideoFilterChain, VideoRemuxPlan, VideoStreamInfo, VideoTrackAction,
-    VideoTranscodeItem, VideoTranscodePlan,
+    AudioBatchPlan, AudioFilterChain, AudioSpeedMode, AudioTrackAction, FrameExtractionPlan,
+    FrameSequencePlan, HardwareDecodeBackend, ImageBatchPlan, ImageFilterChain, ImageOutputFormat,
+    ScaleSpec, StackFrame, StackTargetFormat, TemporalFilter, VideoCodec, VideoDecodeMode,
+    VideoFilterChain, VideoRemuxPlan, VideoStreamInfo, VideoTrackAction, VideoTranscodeItem,
+    VideoTranscodePlan,
 };
 
 /// Maximum axis a video track can store (`u16` dimensions).
@@ -432,6 +440,102 @@ pub fn validate_image_batch_plan(
     Ok(())
 }
 
+/// Validates post-filter dimensions of a frame-extraction plan.
+///
+/// Extraction never re-encodes video, so an image scale keeps the still-image
+/// alignment and limit of the chosen output format.
+///
+/// # Errors
+///
+/// Returns [`FilterValidationError::UnknownSourceDimensions`] when a scale is
+/// requested but the source geometry was not probed, or a
+/// [`FilterValidationError::DimensionLimit`] when the scaled frame would exceed
+/// the output format's static limits.
+pub fn validate_frame_extraction_plan(
+    plan: &FrameExtractionPlan,
+    filters: &ImageFilterChain,
+) -> Result<(), FilterValidationError> {
+    let Some(source) = plan.source_dimensions() else {
+        if filters.scale().is_some() {
+            return Err(FilterValidationError::UnknownSourceDimensions {
+                target: plan.output_dir().to_path_buf(),
+            });
+        }
+        return Ok(());
+    };
+    let label = format!("{} frame", plan.output_format().extension());
+    let limits = image_format_limits(plan.output_format());
+    let (width, height) = resolve_dimensions(
+        filters.scale(),
+        (source.width().get(), source.height().get()),
+        1,
+    )?;
+    limits.check(&label, width, height)
+}
+
+/// Validates post-filter dimensions of a frame-sequence (stack) plan.
+///
+/// A video stack requires even axes and obeys the target codec's u16/pixel
+/// limits; an animation stack obeys its container's per-axis limit.
+///
+/// # Errors
+///
+/// Returns [`FilterValidationError::DimensionLimit`] when a scale would push
+/// the canonical frame size outside the target's representable dimensions.
+pub fn validate_frame_sequence_plan(
+    plan: &FrameSequencePlan,
+    filters: &ImageFilterChain,
+) -> Result<(), FilterValidationError> {
+    let animation = plan.animation_format();
+    // Probe may have already written the scaled geometry into `plan.dimensions()`.
+    // Re-resolving from the first frame's source dimensions keeps the check
+    // accurate instead of applying the scale twice.
+    let base = if filters.scale().is_some() {
+        plan.frames()
+            .first()
+            .and_then(StackFrame::source_dimensions)
+            .unwrap_or_else(|| plan.dimensions())
+    } else {
+        plan.dimensions()
+    };
+    let (width, height) = resolve_dimensions(
+        filters.scale(),
+        (base.width().get(), base.height().get()),
+        if animation.is_some() { 1 } else { 2 },
+    )?;
+    if let Some(format) = animation {
+        let (max_width, max_height) = format.max_dimensions();
+        let label = format!("{} animation", format.extension());
+        let error = |detail: String| FilterValidationError::DimensionLimit {
+            label: label.clone(),
+            width,
+            height,
+            detail,
+        };
+        if width > max_width {
+            return Err(error(format!("width must be at most {max_width} pixels")));
+        }
+        if height > max_height {
+            return Err(error(format!("height must be at most {max_height} pixels")));
+        }
+        let limits = DimensionLimits {
+            max_axis: u32::MAX,
+            max_pixels: if format == StackTargetFormat::Heic {
+                HEIC_FRAME_MAX_PIXELS
+            } else {
+                u64::MAX
+            },
+            ..DimensionLimits::UNLIMITED
+        };
+        return limits.check(&label, width, height);
+    }
+    let (label, limits) = (
+        format!("{} video", plan.video_codec().cli_name()),
+        video_codec_limits(plan.video_codec().as_video_codec()),
+    );
+    limits.check(&label, width, height)
+}
+
 /// Validates an audio batch plan against its filter chain.
 ///
 /// Audio batches have no copy path, so timing filters are legal here. The
@@ -464,16 +568,18 @@ mod tests {
         validate_video_remux_filters, validate_video_transcode_item, validate_video_transcode_plan,
         video_codec_limits,
     };
+    use super::{validate_frame_extraction_plan, validate_frame_sequence_plan};
     use fastconv_domain::filters::TargetFps;
     use fastconv_domain::{
-        AudioBatchItem, AudioBatchPlan, AudioExecutionMode, AudioFilterChain, AudioInputFormat,
-        AudioOutputFormat, AudioSpeedMode, AudioStreamInfo, AudioTrackAction, HardwareBackend,
+        AnimationLoop, AudioBatchItem, AudioBatchPlan, AudioExecutionMode, AudioFilterChain,
+        AudioInputFormat, AudioOutputFormat, AudioSpeedMode, AudioStreamInfo, AudioTrackAction,
+        FrameExtractionPlan, FrameRange, FrameSelection, FrameSequencePlan, HardwareBackend,
         HardwareDecodeBackend, ImageBatchItem, ImageBatchPlan, ImageDimensions, ImageExecutionMode,
         ImageFilterChain, ImageInputFormat, ImageOutputFormat, ResizeAlgorithm, ScaleSpec,
-        SpeedFactor, TemporalFilter, VideoCodec, VideoContainerFormat, VideoDecodeMode,
-        VideoEncodeMode, VideoFilterChain, VideoQuality, VideoRateControl, VideoRemuxItem,
-        VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem,
-        VideoTranscodePlan,
+        SpeedFactor, StackExecutionMode, StackFps, StackFrame, StackTargetFormat, TemporalFilter,
+        VideoCodec, VideoContainerFormat, VideoDecodeMode, VideoEncodeMode, VideoFilterChain,
+        VideoQuality, VideoRateControl, VideoRemuxItem, VideoRemuxPlan, VideoStreamInfo,
+        VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
     };
     use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::path::PathBuf;
@@ -881,6 +987,67 @@ mod tests {
             AudioSpeedMode::Resample,
         )?;
         assert!(validate_audio_batch_plan(&plan, &speed).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_extraction_and_sequence_plans_validate_post_filter_limits() -> Result<(), String> {
+        let extraction = FrameExtractionPlan::new(
+            PathBuf::from("in.mp4"),
+            VideoContainerFormat::Mp4,
+            Some(ImageDimensions::new(64, 48).map_err(|e| e.to_string())?),
+            PathBuf::from("frames"),
+            ImageOutputFormat::Ico,
+            ImageExecutionMode::resolve_cpu(ImageOutputFormat::Ico, None)
+                .map_err(|e| e.to_string())?,
+            FrameSelection::All,
+            FrameRange::new(0, None).map_err(|e| e.to_string())?,
+            workers(),
+        )
+        .map_err(|e| e.to_string())?;
+        let no_filter = ImageFilterChain::default();
+        assert!(validate_frame_extraction_plan(&extraction, &no_filter).is_ok());
+        let too_big = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(500),
+                height: nz(500),
+            }),
+            ResizeAlgorithm::Lanczos3,
+        );
+        assert!(matches!(
+            validate_frame_extraction_plan(&extraction, &too_big),
+            Err(FilterValidationError::DimensionLimit { .. })
+        ));
+
+        let frames = vec![
+            StackFrame::new(PathBuf::from("frame.png"), ImageInputFormat::Png, false)
+                .map_err(|e| e.to_string())?,
+        ];
+        let stack = FrameSequencePlan::new(
+            frames,
+            ImageDimensions::new(64, 48).map_err(|e| e.to_string())?,
+            StackFps::DEFAULT,
+            PathBuf::from("out.gif"),
+            StackExecutionMode::animation(
+                StackTargetFormat::Gif,
+                VideoQuality::DEFAULT,
+                AnimationLoop::Infinite,
+            ),
+            workers(),
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(validate_frame_sequence_plan(&stack, &no_filter).is_ok());
+        let too_big_stack = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(70_000),
+                height: nz(70_000),
+            }),
+            ResizeAlgorithm::Lanczos3,
+        );
+        assert!(matches!(
+            validate_frame_sequence_plan(&stack, &too_big_stack),
+            Err(FilterValidationError::DimensionLimit { .. })
+        ));
         Ok(())
     }
 

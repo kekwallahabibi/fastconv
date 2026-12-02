@@ -32,7 +32,7 @@ const MAX_FILE_RESERVE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Decoded 8-bit pixel format supported across CPU and GPU image pipelines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodedPixelFormat {
+pub enum DecodedPixelFormat {
     L8,
     La8,
     Rgb8,

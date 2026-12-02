@@ -1,7 +1,13 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use crate::{duplicate_flag, flag_value, parse_threads};
+use crate::{
+    duplicate_flag, flag_value, parse_threads,
+    scale_filter::{
+        ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale, scale_flag_rejection,
+        video_geometry,
+    },
+};
 use fastconv_domain::{
     AudioBitrate, AudioChannels, AudioEncodeOptions, AudioFilterChain, AudioSampleRate,
     ExternalAudioMode, HardwareBackend, HardwareDecodeBackend, TargetVideoCodec, VideoBitrate,
@@ -98,7 +104,12 @@ pub(crate) fn parse_remux_args(args: &[&str]) -> Result<RemuxCommand, String> {
                 threads = Some(parsed);
                 index = next;
             }
-            flag if flag.starts_with('-') => return Err(format!("unknown flag '{flag}'")),
+            flag if flag.starts_with('-') => {
+                if let Some(message) = scale_flag_rejection(flag, "remux") {
+                    return Err(message);
+                }
+                return Err(format!("unknown flag '{flag}'"));
+            }
             value => {
                 positional.push(value);
                 index += 1;
@@ -178,6 +189,7 @@ pub(crate) struct VideoArgs {
     threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
     decode_backend: HardwareDecodeBackend,
+    scale: ScaleArgs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +205,7 @@ Usage:
                  [--acodec <codec>] [--quality <0..=100> | --vbitrate <rate>]
                  [--abitrate <rate>] [--asample-rate <Hz>] [--achannels <N>]
                  [--add-audio <path>] [--replace-audio]
+                 [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
                  [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
 
 Transcode audio/video tracks while converting between MP4/MOV, MKV, WebM, AVI,
@@ -233,6 +246,18 @@ Options:
   --backend <name>      cpu (default: H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/
                         AVIF/HEIC and copy) or nvenc (H.264/HEVC only).
                         HEVC has no CPU encoder
+  --scale <WxH|Wx?|?xH|fit:WxH>
+                        Resize decoded frames before encoding. WxH sets both
+                        axes; Wx? and ?xH derive the missing axis from the
+                        source aspect ratio; fit:WxH fits inside the box.
+                        Aspect-derived axes are rounded to the encoder's
+                        alignment (even for H.264/HEVC/AV1/VP9/NVENC, odd
+                        allowed for animations and MJPEG).
+  --scale-algo <bilinear|bicubic|lanczos3>
+                        Resize kernel (default: lanczos3). Requires --scale.
+                        --hwdecode nvdec is rejected with --scale: pixel
+                        filters cannot run on the zero-copy path; use
+                        --hwdecode cpu instead.
   --hwdecode <name>     auto (default), cpu, or nvdec (NVDEC + NVENC zero-copy).
                         Aliases: software -> cpu, cuda/gpu -> nvdec. A failed
                         NVDEC setup is a hard error, never a CPU fallback.
@@ -291,9 +316,15 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
     let mut threads = None;
     let mut backend = None;
     let mut decode_backend = None;
+    let mut scale = None;
+    let mut algorithm = None;
     let mut index = 0_usize;
 
     while let Some(&arg) = args.get(index) {
+        if let Some(next) = consume_scale_flag(arg, args, index, &mut scale, &mut algorithm)? {
+            index = next;
+            continue;
+        }
         match arg {
             "-h" | "--help" => return Ok(VideoCommand::Help),
             "--to" => {
@@ -460,6 +491,7 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
         threads,
         backend: backend.unwrap_or(HardwareBackend::Cpu),
         decode_backend: decode_backend.unwrap_or(HardwareDecodeBackend::Auto),
+        scale: finish_scale(scale, algorithm)?,
     }))
 }
 
@@ -470,6 +502,12 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
 /// Returns a diagnostic if probing, planning, decoding, encoding, or muxing fails. Unsupported
 /// codec/container pairs and backend combinations are rejected before any file is written.
 pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
+    // Reject a forced NVDEC + pixel-filter combination before any hardware is
+    // probed, so a host without NVDEC fails with the same deterministic error.
+    let video_chain = args.scale.video_chain();
+    fastconv_filters::validate_forced_nvdec(args.decode_backend, &video_chain, &args.target)
+        .map_err(|err| err.to_string())?;
+
     let rate_control = match (args.quality, args.vbitrate) {
         (Some(quality), _) => Some(VideoRateControl::Quality(quality)),
         (None, Some(bitrate)) => Some(VideoRateControl::Bitrate(bitrate)),
@@ -508,13 +546,22 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
 
     fastconv_filters::validate_video_transcode_plan(
         &plan,
-        &VideoFilterChain::default(),
+        &video_chain,
         &AudioFilterChain::default(),
     )
     .map_err(|err| err.to_string())?;
 
-    let report =
-        fastconv_pipeline::execute_video_transcode_batch(&plan).map_err(|err| err.to_string())?;
+    let report = if args.scale.is_active() {
+        let Some(scale) = args.scale.scale else {
+            return Err("internal error: active scale has no specification".to_owned());
+        };
+        let (alignment, max_dim) = video_geometry(&plan);
+        let filter = ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, alignment, max_dim);
+        fastconv_pipeline::execute_video_transcode_batch_with_filter(&plan, &filter)
+            .map_err(|err| err.to_string())?
+    } else {
+        fastconv_pipeline::execute_video_transcode_batch(&plan).map_err(|err| err.to_string())?
+    };
 
     let backend_desc = match report.hardware_device() {
         Some(device) => format!("{} on {device}", report.decode_path()),
@@ -701,6 +748,7 @@ mod tests {
                 threads: None,
                 backend: HardwareBackend::Cpu,
                 decode_backend: HardwareDecodeBackend::Auto,
+                scale: ScaleArgs::default(),
             })
         );
         Ok(())
@@ -1100,6 +1148,112 @@ mod tests {
         ] {
             assert!(parse_video_args(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn parses_video_scale_flags_in_both_syntaxes() -> Result<(), String> {
+        for (form, expected) in [
+            (
+                "16x12",
+                fastconv_domain::ScaleSpec::Exact {
+                    width: nz(16),
+                    height: nz(12),
+                },
+            ),
+            (
+                "16x?",
+                fastconv_domain::ScaleSpec::FitWidth { width: nz(16) },
+            ),
+            (
+                "?x12",
+                fastconv_domain::ScaleSpec::FitHeight { height: nz(12) },
+            ),
+            (
+                "fit:16x12",
+                fastconv_domain::ScaleSpec::FitBox {
+                    max_width: nz(16),
+                    max_height: nz(12),
+                },
+            ),
+        ] {
+            for args in [
+                vec!["in.mp4", "out.mp4", "--scale", form],
+                vec!["in.mp4", "out.mp4", &format!("--scale={form}")],
+            ] {
+                let VideoCommand::Run(parsed) = parse_video_args(&args)? else {
+                    return Err("expected video run args".to_owned());
+                };
+                assert_eq!(parsed.scale.scale, Some(expected), "{form}");
+            }
+        }
+        for (raw, expected) in [
+            ("bilinear", fastconv_domain::ResizeAlgorithm::Bilinear),
+            ("bicubic", fastconv_domain::ResizeAlgorithm::Bicubic),
+            ("lanczos3", fastconv_domain::ResizeAlgorithm::Lanczos3),
+        ] {
+            for args in [
+                vec!["in.mp4", "out.mp4", "--scale", "16x12", "--scale-algo", raw],
+                vec![
+                    "in.mp4",
+                    "out.mp4",
+                    "--scale=16x12",
+                    &format!("--scale-algo={raw}"),
+                ],
+            ] {
+                let VideoCommand::Run(parsed) = parse_video_args(&args)? else {
+                    return Err("expected video run args".to_owned());
+                };
+                assert_eq!(parsed.scale.algorithm, expected, "--scale-algo {raw}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_video_scale_flags() {
+        for args in [
+            &["in.mp4", "out.mp4", "--scale-algo", "bicubic"][..],
+            &["in.mp4", "out.mp4", "--scale", "0x0"][..],
+            &["in.mp4", "out.mp4", "--scale=16x12", "--scale", "8x8"][..],
+            &[
+                "in.mp4",
+                "out.mp4",
+                "--scale",
+                "16x12",
+                "--scale-algo",
+                "nearest",
+            ][..],
+            &[
+                "in.mp4",
+                "out.mp4",
+                "--scale",
+                "16x12",
+                "--scale-algo",
+                "bicubic",
+                "--scale-algo",
+                "lanczos3",
+            ][..],
+        ] {
+            assert!(parse_video_args(args).is_err(), "must reject {args:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_scale_flags_on_remux_with_actionable_message() {
+        for args in [
+            vec!["in.mp4", "out.mkv", "--scale", "16x12"],
+            vec!["in.mp4", "out.mkv", "--scale=16x12"],
+            vec!["in.mp4", "out.mkv", "--scale-algo", "bicubic"],
+            vec!["in.mp4", "out.mkv", "--scale-algo=bicubic"],
+        ] {
+            let message = parse_remux_args(&args).err().unwrap_or_default();
+            assert!(message.contains("--scale"), "{message}");
+            assert!(message.contains("remux"), "{message}");
+        }
+    }
+
+    fn nz(value: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(value).unwrap_or(std::num::NonZeroU32::MIN)
     }
 
     #[test]

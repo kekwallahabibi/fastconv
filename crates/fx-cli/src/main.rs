@@ -2,6 +2,7 @@
 
 mod audio;
 mod frames;
+mod scale_filter;
 mod stack;
 mod video;
 
@@ -13,15 +14,17 @@ use std::time::Instant;
 
 use fastconv_domain::{
     ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
-    ImageEncodeOptions, ImageFilterChain, ImageOutputFormat, ImageQuality, TiffCompressionKind,
-    u64_to_f64,
+    ImageEncodeOptions, ImageOutputFormat, ImageQuality, ResizeAlgorithm, ScaleSpec,
+    TiffCompressionKind, u64_to_f64,
 };
+use scale_filter::{ScaleArgs, ScaleSpatialFilter};
 
 const GLOBAL_HELP: &str = r"Usage:
   fastconv-fx probe
   fastconv-fx convert <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
                  [--compression-level <fast|balanced|best>] [--tiff-compression <deflate|lzw|packbits|none>]
-                 [--chroma <420|444>] [--threads <N>] [--backend <name>]
+                 [--chroma <420|444>] [--scale <WxH|Wx?|?xH|fit:WxH>]
+                 [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <name>]
   fastconv-fx audio <source> <target> [--to <format>] [--codec <codec>]
                  [--bitrate <rate> | --quality <0..=100>] [--sample-rate <hz>]
                  [--channels <1..=8>] [--bit-depth <8|16|24|32|f32>]
@@ -32,17 +35,20 @@ const GLOBAL_HELP: &str = r"Usage:
            from mp4/mov/mkv/webm/avi/ts (--track <N>, zero-based, default 0).
   fastconv-fx frames <source> <output-dir> [--to <png|jpeg|webp|qoi|bmp|tiff|jxl|avif|gif|ico|pnm|heic|heif>]
                   [--quality <0..=100> | --lossless] [--fps <N> | --every <N>]
-                  [--start <N>] [--end <N>] [--threads <N>] [--backend <auto|cpu>]
+                  [--start <N>] [--end <N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <auto|cpu>]
   fastconv-fx stack <image-dir | img1 img2 ...> <target>
                  [--fps <N>] [--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>]
                  [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]
                  [--quality <0..=100> | --vbitrate <rate>]
-                 [--loop <infinite|N>] [--threads <N>]
+                 [--loop <infinite|N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>]
                  [--backend <auto|cpu|nvenc>]
   fastconv-fx remux <source> <target> [--to <mp4|mkv|webm|mov|avi|ts>] [--threads <N>]
   fastconv-fx video <source> <target> [--to <format>] [--vcodec <codec>]
                  [--acodec <codec>] [--quality <0..=100> | --vbitrate <rate>]
                  [--abitrate <rate>] [--asample-rate <Hz>] [--achannels <N>] [--add-audio <path>] [--replace-audio]
+                 [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
                  [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
   fastconv-fx help [command]
   fastconv-fx -V, --version
@@ -86,7 +92,8 @@ const CONVERT_HELP: &str = r"fastconv-fx convert - convert still images
 Usage:
   fastconv-fx convert <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
                  [--compression-level <fast|balanced|best>] [--tiff-compression <deflate|lzw|packbits|none>]
-                 [--chroma <420|444>] [--threads <N>] [--backend <name>]
+                 [--chroma <420|444>] [--scale <WxH|Wx?|?xH|fit:WxH>]
+                 [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <name>]
 
 Arguments:
   <source>              Source image file or directory
@@ -120,6 +127,13 @@ Options:
                         and avif, 4:4:4 for jpeg quality >=90). Supported only for
                         jpeg and avif on the cpu backend; rejected for webp, png,
                         bmp, qoi, tiff, jxl, gif, ico, pnm and heic.
+  --scale <WxH|Wx?|?xH|fit:WxH>
+                        Resize every source image before encoding. WxH sets both
+                        axes; Wx? and ?xH derive the missing axis from the source
+                        aspect ratio; fit:WxH fits inside the box. Post-scale
+                        dimensions must respect the target format's own limits.
+  --scale-algo <bilinear|bicubic|lanczos3>
+                        Resize kernel (default: lanczos3). Requires --scale.
   --threads <N>         Number of parallel workers
   --backend <name>      cpu (default) uses the pure Rust HEVC-Intra encoder for
                         .heic (and the native encoders for every other format);
@@ -183,6 +197,7 @@ struct ConvertArgs {
     to: Option<ImageOutputFormat>,
     threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
+    scale: ScaleArgs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,6 +302,8 @@ struct ConvertParse<'a> {
     threads: Option<NonZeroUsize>,
     backend: Option<HardwareBackend>,
     options: ImageEncodeOptions,
+    scale: Option<ScaleSpec>,
+    algorithm: Option<ResizeAlgorithm>,
 }
 
 enum FlagStep {
@@ -429,6 +446,11 @@ fn apply_convert_flag<'a>(
     args: &'a [&'a str],
     i: usize,
 ) -> Result<FlagStep, String> {
+    if let Some(next) =
+        scale_filter::consume_scale_flag(args[i], args, i, &mut state.scale, &mut state.algorithm)?
+    {
+        return Ok(FlagStep::Next(next));
+    }
     match args[i] {
         "-h" | "--help" => Ok(FlagStep::Help),
         "--lossless" | "--quality" | "--to" | "--threads" | "--backend" => {
@@ -474,6 +496,7 @@ fn parse_convert_args(args: &[&str]) -> Result<ConvertCommand, String> {
         to: state.to,
         threads: state.threads,
         backend: state.backend.unwrap_or(HardwareBackend::Cpu),
+        scale: scale_filter::finish_scale(state.scale, state.algorithm)?,
     }))
 }
 
@@ -544,14 +567,20 @@ fn run_convert(args: &ConvertArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
-    // The current scaffold has no image-filter flags yet; routing the default
-    // empty chain through `fastconv-filters` keeps the validation path wired
-    // before filter flags are introduced.
-    fastconv_filters::validate_image_batch_plan(&plan, &ImageFilterChain::default())
+    fastconv_filters::validate_image_batch_plan(&plan, &args.scale.image_chain())
         .map_err(|err| err.to_string())?;
 
     let start = Instant::now();
-    let report = fastconv_pipeline::execute_image_batch(&plan).map_err(|err| err.to_string())?;
+    let report = if args.scale.is_active() {
+        let Some(scale) = args.scale.scale else {
+            return Err("internal error: active scale has no specification".to_owned());
+        };
+        let filter = ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, 1, u32::MAX);
+        fastconv_pipeline::execute_image_batch_with_filter(&plan, &filter)
+            .map_err(|err| err.to_string())?
+    } else {
+        fastconv_pipeline::execute_image_batch(&plan).map_err(|err| err.to_string())?
+    };
     let elapsed = start.elapsed();
 
     let secs = elapsed.as_secs_f64().max(1e-9);
@@ -692,9 +721,11 @@ mod tests {
     use super::{
         ConvertArgs, ConvertCommand, ProbeCommand, help_text, parse_convert_args, parse_probe_args,
     };
+    use crate::scale_filter::ScaleArgs;
     use fastconv_domain::{
         ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
-        ImageEncodeOptions, ImageOutputFormat, ImageQuality, TiffCompressionKind,
+        ImageEncodeOptions, ImageOutputFormat, ImageQuality, ResizeAlgorithm, ScaleSpec,
+        TiffCompressionKind,
     };
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
@@ -753,6 +784,7 @@ mod tests {
                 to: None,
                 threads: None,
                 backend: HardwareBackend::Cpu,
+                scale: ScaleArgs::default(),
             })
         );
 
@@ -937,5 +969,96 @@ mod tests {
         ] {
             assert!(parse_convert_args(args).is_err(), "must reject {args:?}");
         }
+    }
+
+    #[test]
+    fn parses_convert_scale_flags_in_both_syntaxes() -> Result<(), String> {
+        for (form, expected) in [
+            (
+                "16x12",
+                ScaleSpec::Exact {
+                    width: nz(16),
+                    height: nz(12),
+                },
+            ),
+            ("16x?", ScaleSpec::FitWidth { width: nz(16) }),
+            ("?x12", ScaleSpec::FitHeight { height: nz(12) }),
+            (
+                "fit:16x12",
+                ScaleSpec::FitBox {
+                    max_width: nz(16),
+                    max_height: nz(12),
+                },
+            ),
+        ] {
+            for args in [
+                vec!["a.png", "b.webp", "--scale", form],
+                vec!["a.png", "b.webp", &format!("--scale={form}")],
+            ] {
+                let ConvertCommand::Run(parsed) = parse_convert_args(&args)? else {
+                    return Err("expected ConvertCommand::Run".to_owned());
+                };
+                assert_eq!(parsed.scale.scale, Some(expected), "{form}");
+                assert_eq!(parsed.scale.algorithm, ResizeAlgorithm::Lanczos3);
+            }
+        }
+        for (raw, expected) in [
+            ("bilinear", ResizeAlgorithm::Bilinear),
+            ("bicubic", ResizeAlgorithm::Bicubic),
+            ("lanczos3", ResizeAlgorithm::Lanczos3),
+            ("LANCZOS", ResizeAlgorithm::Lanczos3),
+        ] {
+            for args in [
+                vec!["a.png", "b.webp", "--scale", "16x12", "--scale-algo", raw],
+                vec![
+                    "a.png",
+                    "b.webp",
+                    "--scale=16x12",
+                    &format!("--scale-algo={raw}"),
+                ],
+            ] {
+                let ConvertCommand::Run(parsed) = parse_convert_args(&args)? else {
+                    return Err("expected ConvertCommand::Run".to_owned());
+                };
+                assert_eq!(parsed.scale.algorithm, expected, "--scale-algo {raw}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_convert_scale_flags() {
+        for args in [
+            &["a.png", "b.webp", "--scale-algo", "bicubic"][..],
+            &["a.png", "b.webp", "--scale=0x0"][..],
+            &["a.png", "b.webp", "--scale=?x?"][..],
+            &["a.png", "b.webp", "--scale", "16x12", "--scale", "8x8"][..],
+            &["a.png", "b.webp", "--scale=16x12", "--scale=8x8"][..],
+            &[
+                "a.png",
+                "b.webp",
+                "--scale",
+                "16x12",
+                "--scale-algo",
+                "nearest",
+            ][..],
+            &[
+                "a.png",
+                "b.webp",
+                "--scale",
+                "16x12",
+                "--scale-algo",
+                "bilinear",
+                "--scale-algo",
+                "bicubic",
+            ][..],
+            &["a.png", "b.webp", "--scale"][..],
+        ] {
+            assert!(parse_convert_args(args).is_err(), "must reject {args:?}");
+        }
+    }
+
+    fn nz(value: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(value).unwrap_or(std::num::NonZeroU32::MIN)
     }
 }

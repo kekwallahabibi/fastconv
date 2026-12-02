@@ -45,6 +45,7 @@ use symphonia::core::packet::PacketRef;
 use symphonia::core::units::{Duration, Timestamp};
 
 use crate::PipelineError;
+use crate::filter_hook::{NoopSpatialFilter, SpatialFilter, Yuv420Destination, Yuv420Source};
 use crate::staging::StagingTarget;
 use crate::video_anim::{self, AnimFrameInfo};
 use crate::video_bitstream::{
@@ -3128,10 +3129,24 @@ fn enforce_live_pcm_budget(
     )
 }
 
-fn estimated_decoded_bytes(track: &ContainerTrack, packet_count: usize) -> u64 {
-    let width = u64::from(track.width.unwrap_or(0));
-    let height = u64::from(track.height.unwrap_or(0));
-    let bytes_per_frame = width.saturating_mul(height).saturating_mul(3) / 2_u64;
+fn estimated_decoded_bytes<F: SpatialFilter>(
+    track: &ContainerTrack,
+    packet_count: usize,
+    filter: &F,
+) -> u64 {
+    let src_width = u32::from(track.width.unwrap_or(0));
+    let src_height = u32::from(track.height.unwrap_or(0));
+    // An active filter may upscale every decoded frame, so budget the raw
+    // pixels at the filtered geometry, not the source geometry.
+    let (width, height) = if filter.is_active() {
+        filter.target_dimensions(src_width, src_height)
+    } else {
+        (src_width, src_height)
+    };
+    let bytes_per_frame = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(3)
+        / 2_u64;
     bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX))
 }
 
@@ -3380,11 +3395,12 @@ fn apply_frame_presentation_edit(
     clippy::too_many_lines,
     reason = "source-container dispatch and frame staging share one decode pass"
 )]
-fn transcode_to_animation(
+fn transcode_to_animation<F: SpatialFilter>(
     item: &VideoTranscodeItem,
     tag: usize,
     frame_workers: usize,
     decoded_video: &mut Vec<VideoDecodeMode>,
+    filter: &F,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
     let source = item.source();
     let target = item.target();
@@ -3436,12 +3452,13 @@ fn transcode_to_animation(
     let loop_count = animation.loop_count();
 
     let staging = StagingTarget::create_with_handle(target, tag)?;
-    let written = video_anim::encode_animation_stream(
+    let written = video_anim::encode_animation_stream_with_filter(
         format,
         quality,
         frame_workers,
         loop_count,
         staging.file()?,
+        filter,
         |sink| match item.input_format() {
             VideoContainerFormat::Gif => {
                 video_anim::decode_gif_frames_streaming_pixels(source, |info, rgb| sink(info, rgb))
@@ -3553,14 +3570,48 @@ fn file_timeline_origin(
     }
 }
 
+/// Applies an active spatial filter to every decoded YUV420 frame, preserving
+/// colour and timing. One reusable destination is shared by the whole stream.
+fn scale_yuv420_frames<F: SpatialFilter>(
+    frames: &mut [Yuv420Frame],
+    filter: &F,
+    state: &mut F::State,
+) -> Result<(), PipelineError> {
+    let mut destination = Yuv420Destination::default();
+    for frame in frames.iter_mut() {
+        filter.filter_yuv420(
+            state,
+            &mut destination,
+            Yuv420Source {
+                y: &frame.y,
+                u: &frame.u,
+                v: &frame.v,
+                width: frame.width,
+                height: frame.height,
+            },
+        )?;
+        // Swap the filtered planes into this frame and reuse its previous
+        // source buffers as the next frame's destination scratch, so the
+        // whole stream never reallocates a plane after the first frame.
+        std::mem::swap(&mut destination.y, &mut frame.y);
+        std::mem::swap(&mut destination.u, &mut frame.u);
+        std::mem::swap(&mut destination.v, &mut frame.v);
+        std::mem::swap(&mut destination.width, &mut frame.width);
+        std::mem::swap(&mut destination.height, &mut frame.height);
+    }
+    Ok(())
+}
+
 // Track-by-track dispatch keeps copy/encode decisions explicit per codec.
 #[allow(clippy::too_many_lines)]
-fn transcode_file(
+fn transcode_file<F: SpatialFilter>(
     item: &VideoTranscodeItem,
     tag: usize,
     frame_workers: usize,
     decoded_video: &mut Vec<VideoDecodeMode>,
+    filter: &F,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
+    let mut filter_state = filter.new_state();
     let source = item.source();
     let target = item.target();
     let format = item.output_format();
@@ -3573,7 +3624,7 @@ fn transcode_file(
             | VideoContainerFormat::Avif
             | VideoContainerFormat::Heic
     ) {
-        return transcode_to_animation(item, tag, frame_workers, decoded_video);
+        return transcode_to_animation(item, tag, frame_workers, decoded_video, filter);
     }
     let media = demux_video(source, item.input_format())?;
     // One file-level origin for every track: copied/NVENC packets carry source
@@ -3833,6 +3884,12 @@ fn transcode_file(
             'video: for job in &video_jobs {
                 match job.mode {
                     VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
+                        if filter.is_active() && job.decode_mode == VideoDecodeMode::Nvdec {
+                            video_error = Some(PipelineError::SpatialFilterFailed {
+                                reason: "spatial filters are incompatible with strict NVDEC zero-copy; use --hwdecode cpu".to_owned(),
+                            });
+                            break 'video;
+                        }
                         let (mut stream, frames, device) = match match job.decode_mode {
                             VideoDecodeMode::Nvdec => {
                                 crate::gpu::nvenc::encode_video_nvdec_nvenc_streaming(
@@ -3852,12 +3909,13 @@ fn transcode_file(
                                 )
                             }
                             VideoDecodeMode::Cpu => {
-                                crate::gpu::nvenc::encode_video_nvenc_streaming(
+                                crate::gpu::nvenc::encode_video_nvenc_streaming_with_filter(
                                     source,
                                     &job.source_track,
                                     &job.track_packets,
                                     job.mode,
                                     job.new_index,
+                                    filter,
                                     || {
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -3930,6 +3988,7 @@ fn transcode_file(
                                     estimated_decoded_bytes(
                                         &job.source_track,
                                         job.track_packets.len(),
+                                        filter,
                                     ),
                                 )?;
                                 let frames = decode_video_track(
@@ -3947,6 +4006,33 @@ fn transcode_file(
                                 break 'video;
                             }
                         };
+                        let mut frames = frames;
+                        if filter.is_active()
+                            && let Err(err) =
+                                scale_yuv420_frames(&mut frames, filter, &mut filter_state)
+                        {
+                            video_error = Some(err);
+                            break 'video;
+                        }
+                        if let Err(err) = enforce_decoded_budget(source, decoded_bytes(&frames)) {
+                            video_error = Some(err);
+                            break 'video;
+                        }
+                        if filter.is_active() {
+                            for frame in &frames {
+                                if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2)
+                                {
+                                    video_error = Some(encode_error(
+                                        source,
+                                        format!(
+                                            "spatial filter produced odd 4:2:0 dimensions {}x{}",
+                                            frame.width, frame.height
+                                        ),
+                                    ));
+                                    break 'video;
+                                }
+                            }
+                        }
                         decoded_video.push(job.decode_mode);
                         // An audio worker failure during decode must stop the job
                         // before the (much longer) CPU encode starts.
@@ -4110,6 +4196,24 @@ impl BatchAdmission {
 pub fn execute_video_transcode_batch(
     plan: &VideoTranscodePlan,
 ) -> Result<VideoTranscodeReport, PipelineError> {
+    execute_video_transcode_batch_with_filter(plan, &NoopSpatialFilter)
+}
+
+/// Same transcode batch with an optional caller-provided spatial filter.
+///
+/// The filter is applied to CPU-decoded video frames before encoding and to
+/// decoded animation frames before animation encoding. NVDEC zero-copy paths
+/// reject an active filter with no silent CPU fallback.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_video_transcode_batch`], plus any error from the filter.
+#[allow(clippy::too_many_lines)]
+pub fn execute_video_transcode_batch_with_filter<F: SpatialFilter>(
+    plan: &VideoTranscodePlan,
+    filter: &F,
+) -> Result<VideoTranscodeReport, PipelineError> {
     let started = Instant::now();
     let items = plan.items();
     let total_input: u64 = items.iter().map(|item| input_size(item.source())).sum();
@@ -4140,7 +4244,8 @@ pub fn execute_video_transcode_batch(
 
     if items.len() == 1 {
         let mut modes = Vec::new();
-        let (processed, _in, _out, hw) = transcode_file(&items[0], 0, frame_workers, &mut modes)?;
+        let (processed, _in, _out, hw) =
+            transcode_file(&items[0], 0, frame_workers, &mut modes, filter)?;
         frames.store(processed, Ordering::Relaxed);
         if let Some(hw) = hw
             && let Ok(mut guard) = device.lock()
@@ -4166,7 +4271,7 @@ pub fn execute_video_transcode_batch(
                             let Some(item) = items.get(index) else { break };
                             let my_tag = tag.fetch_add(1, Ordering::Relaxed);
                             let mut modes = Vec::new();
-                            match transcode_file(item, my_tag, frame_workers, &mut modes) {
+                            match transcode_file(item, my_tag, frame_workers, &mut modes, filter) {
                                 Ok((processed, _in, _out, hw)) => {
                                     frames.fetch_add(processed, Ordering::Relaxed);
                                     if let Some(hw) = hw
@@ -4258,6 +4363,7 @@ mod tests {
     use fastconv_domain::{
         AnimationLoop, AudioBitrate, AudioChannels, AudioEncodeOptions, AudioInputFormat,
         AudioSampleRate, AudioStreamInfo, DomainError, ExternalAudioMode, ExternalAudioTrack,
+        FrameExtractionPlan, FrameRange, FrameSelection, ImageExecutionMode, ImageOutputFormat,
         TargetVideoCodec, VideoAudioContainer, VideoBitrate, VideoContainerFormat, VideoQuality,
         VideoRateControl, VideoStreamKind,
     };
@@ -9001,6 +9107,248 @@ mod tests {
                 "{label}: encoded audio packets must be present"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_filter_scales_cpu_decoded_video_frames() -> Result<(), PipelineError> {
+        use crate::filter_hook::tests::TargetFilter;
+
+        let dir = temp_dir("spatial-cpu-video")?;
+        let source = dir.join("in.mp4");
+        let target = dir.join("out.mp4");
+        let mode = VideoEncodeMode::CpuH264 {
+            rate_control: VideoRateControl::DEFAULT,
+        };
+        make_source(
+            &source,
+            VideoContainerFormat::Mp4,
+            mode,
+            TargetAudioCodec::Aac,
+        )?;
+        let plan = VideoTranscodePlan::new(
+            vec![
+                VideoTranscodeItem::new(
+                    source.clone(),
+                    target.clone(),
+                    VideoContainerFormat::Mp4,
+                    VideoContainerFormat::Mp4,
+                    streams(&source, VideoContainerFormat::Mp4)?,
+                    VideoTrackAction::Encode(mode),
+                    AudioTrackAction::Drop,
+                    VideoDecodeMode::Cpu,
+                )
+                .map_err(|err| PipelineError::EncodeFailed {
+                    path: target.clone(),
+                    reason: err.to_string(),
+                })?,
+            ],
+            NonZeroUsize::MIN,
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: target.clone(),
+            reason: err.to_string(),
+        })?;
+        execute_video_transcode_batch_with_filter(
+            &plan,
+            &TargetFilter {
+                width: 32,
+                height: 24,
+            },
+        )?;
+        let media = demux_video(&target, VideoContainerFormat::Mp4)?;
+        let decoded = decode_video_track(&target, &media.tracks[0], &media.packets)?;
+        assert_ne!(decoded.len(), 0);
+        assert_eq!((decoded[0].width, decoded[0].height), (32, 24));
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_filter_scales_animation_transcode_frames() -> Result<(), PipelineError> {
+        use crate::filter_hook::tests::TargetFilter;
+
+        let dir = temp_dir("spatial-anim")?;
+        let source = dir.join("in.gif");
+        let target = dir.join("out.webp");
+        make_animation_source(&source, VideoContainerFormat::Gif, 64, 48, 4)?;
+        let plan = VideoTranscodePlan::new(
+            vec![
+                VideoTranscodeItem::new(
+                    source.clone(),
+                    target.clone(),
+                    VideoContainerFormat::Gif,
+                    VideoContainerFormat::Webp,
+                    streams(&source, VideoContainerFormat::Gif)?,
+                    VideoTrackAction::Encode(VideoEncodeMode::CpuWebp {
+                        quality: VideoQuality::DEFAULT,
+                    }),
+                    AudioTrackAction::Drop,
+                    VideoDecodeMode::Cpu,
+                )
+                .map_err(|err| PipelineError::EncodeFailed {
+                    path: target.clone(),
+                    reason: err.to_string(),
+                })?,
+            ],
+            NonZeroUsize::MIN,
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: target.clone(),
+            reason: err.to_string(),
+        })?;
+        execute_video_transcode_batch_with_filter(
+            &plan,
+            &TargetFilter {
+                width: 32,
+                height: 24,
+            },
+        )?;
+        let mut dimensions = Vec::new();
+        crate::video_anim::decode_webp_frames_streaming_pixels(&target, |info, _pixels| {
+            dimensions.push((info.width, info.height));
+            Ok(())
+        })?;
+        assert_ne!(dimensions.len(), 0);
+        assert!(dimensions.iter().all(|&(w, h)| (w, h) == (32, 24)));
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_filter_scales_extracted_frames() -> Result<(), PipelineError> {
+        use crate::filter_hook::tests::TargetFilter;
+
+        let dir = temp_dir("spatial-frames")?;
+        let source = dir.join("in.mp4");
+        let out_dir = dir.join("frames");
+        make_source(
+            &source,
+            VideoContainerFormat::Mp4,
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            TargetAudioCodec::Aac,
+        )?;
+        let format = ImageOutputFormat::Png;
+        let plan = FrameExtractionPlan::new(
+            source.clone(),
+            VideoContainerFormat::Mp4,
+            None,
+            out_dir.clone(),
+            format,
+            ImageExecutionMode::resolve_cpu(format, None).map_err(|err| {
+                PipelineError::EncodeFailed {
+                    path: out_dir.clone(),
+                    reason: err.to_string(),
+                }
+            })?,
+            FrameSelection::All,
+            FrameRange::new(0, None).map_err(|err| PipelineError::EncodeFailed {
+                path: out_dir.clone(),
+                reason: err.to_string(),
+            })?,
+            NonZeroUsize::MIN,
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: out_dir.clone(),
+            reason: err.to_string(),
+        })?;
+        let report = crate::execute_frame_extraction_with_filter(
+            &plan,
+            &TargetFilter {
+                width: 32,
+                height: 24,
+            },
+        )?;
+        assert!(
+            report.frames_extracted().get() > 0,
+            "no frames were extracted"
+        );
+        let first = out_dir.join("frame_000001.png");
+        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&first).map_err(
+            |source| PipelineError::Io {
+                path: first.clone(),
+                source,
+            },
+        )?));
+        let reader = decoder
+            .read_info()
+            .map_err(|err| PipelineError::DecodeFailed {
+                path: first.clone(),
+                reason: err.to_string(),
+            })?;
+        assert_eq!((reader.info().width, reader.info().height), (32, 24));
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[cfg(feature = "nvenc")]
+    #[test]
+    fn spatial_filter_is_rejected_on_nvdec_zero_copy() -> Result<(), PipelineError> {
+        use crate::filter_hook::tests::TargetFilter;
+
+        let dir = temp_dir("spatial-nvdec-reject")?;
+        let source = dir.join("in.mp4");
+        let target = dir.join("out.mp4");
+        let mode = VideoEncodeMode::NvencH264 {
+            rate_control: VideoRateControl::DEFAULT,
+        };
+        make_source(
+            &source,
+            VideoContainerFormat::Mp4,
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            TargetAudioCodec::Aac,
+        )?;
+        let plan = VideoTranscodePlan::new(
+            vec![
+                VideoTranscodeItem::new(
+                    source.clone(),
+                    target.clone(),
+                    VideoContainerFormat::Mp4,
+                    VideoContainerFormat::Mp4,
+                    streams(&source, VideoContainerFormat::Mp4)?,
+                    VideoTrackAction::Encode(mode),
+                    AudioTrackAction::Drop,
+                    VideoDecodeMode::Nvdec,
+                )
+                .map_err(|err| PipelineError::EncodeFailed {
+                    path: target.clone(),
+                    reason: err.to_string(),
+                })?,
+            ],
+            NonZeroUsize::MIN,
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: target.clone(),
+            reason: err.to_string(),
+        })?;
+        let result = execute_video_transcode_batch_with_filter(
+            &plan,
+            &TargetFilter {
+                width: 32,
+                height: 24,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(PipelineError::SpatialFilterFailed { .. })
+        ));
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
         Ok(())
     }
 }

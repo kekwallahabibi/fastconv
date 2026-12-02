@@ -319,10 +319,14 @@ pub struct StackFrame {
     source: PathBuf,
     format: ImageInputFormat,
     has_alpha: bool,
+    /// Source geometry recorded at the probe boundary when mixed input
+    /// resolutions are allowed. `None` keeps the historical uniform-stack
+    /// behaviour and means "decode at the plan's canonical dimensions".
+    source_dimensions: Option<ImageDimensions>,
 }
 
 impl StackFrame {
-    /// Creates a validated [`StackFrame`].
+    /// Creates a validated [`StackFrame`] without recorded source dimensions.
     ///
     /// # Errors
     ///
@@ -332,6 +336,33 @@ impl StackFrame {
         format: ImageInputFormat,
         has_alpha: bool,
     ) -> Result<Self, DomainError> {
+        Self::with_optional_dimensions(source, format, has_alpha, None)
+    }
+
+    /// Creates a validated [`StackFrame`] carrying its probed source dimensions.
+    ///
+    /// Recording the geometry lets the pipeline decode a mixed-resolution
+    /// stack at each frame's native size and normalize it to the plan's
+    /// canonical dimensions before encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::EmptyPath`] when `source` is empty.
+    pub fn with_dimensions(
+        source: PathBuf,
+        format: ImageInputFormat,
+        has_alpha: bool,
+        dimensions: ImageDimensions,
+    ) -> Result<Self, DomainError> {
+        Self::with_optional_dimensions(source, format, has_alpha, Some(dimensions))
+    }
+
+    fn with_optional_dimensions(
+        source: PathBuf,
+        format: ImageInputFormat,
+        has_alpha: bool,
+        source_dimensions: Option<ImageDimensions>,
+    ) -> Result<Self, DomainError> {
         if source.as_os_str().is_empty() {
             return Err(DomainError::EmptyPath(PathRole::Source));
         }
@@ -339,6 +370,7 @@ impl StackFrame {
             source,
             format,
             has_alpha,
+            source_dimensions,
         })
     }
 
@@ -355,6 +387,12 @@ impl StackFrame {
     #[must_use]
     pub const fn has_alpha(&self) -> bool {
         self.has_alpha
+    }
+
+    /// Probed source dimensions, when the frame was prepared with scaling.
+    #[must_use]
+    pub const fn source_dimensions(&self) -> Option<ImageDimensions> {
+        self.source_dimensions
     }
 }
 
@@ -993,7 +1031,7 @@ mod tests {
         TargetVideoCodec, VideoContainerFormat, VideoEncodeMode, VideoQuality, VideoRateControl,
     };
     use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn plan() -> Result<FrameSequencePlan, DomainError> {
         let frames = vec![StackFrame::new(
@@ -1029,6 +1067,24 @@ mod tests {
                 "unit test",
             )?],
         ))
+    }
+
+    #[test]
+    fn stack_frames_can_record_source_dimensions() -> Result<(), DomainError> {
+        let plain = StackFrame::new(PathBuf::from("a.png"), ImageInputFormat::Png, false)?;
+        assert_eq!(plain.source_dimensions(), None);
+        let dimensions = ImageDimensions::new(64, 48)?;
+        let scaled = StackFrame::with_dimensions(
+            PathBuf::from("a.png"),
+            ImageInputFormat::Png,
+            false,
+            dimensions,
+        )?;
+        assert_eq!(scaled.source_dimensions(), Some(dimensions));
+        assert_eq!(scaled.source(), Path::new("a.png"));
+        assert_eq!(scaled.format(), ImageInputFormat::Png);
+        assert!(!scaled.has_alpha());
+        Ok(())
     }
 
     #[test]
