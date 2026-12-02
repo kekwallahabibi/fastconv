@@ -25,8 +25,8 @@ use std::thread;
 use crossbeam_channel as channel;
 
 use fastconv_domain::{
-    FrameExtractionPlan, FrameExtractionReport, FrameRange, FrameSelection, ImageExecutionMode,
-    VideoCodec, VideoContainerFormat,
+    FrameExtractionPlan, FrameExtractionReport, FrameRange, FrameSelection, ImageDimensions,
+    ImageExecutionMode, ImageOutputFormat, VideoCodec, VideoContainerFormat,
 };
 
 use crate::PipelineError;
@@ -1734,6 +1734,9 @@ struct WorkerContext<'ctx, 'pool, F: SpatialFilter> {
     source: &'ctx Path,
     output_dir: &'ctx Path,
     extension: &'ctx str,
+    /// Re-checked per frame: a stream that changes size can scale to a frame
+    /// that exceeds the output format's limit even when preflight passed.
+    output_format: ImageOutputFormat,
 }
 
 #[allow(
@@ -1865,6 +1868,24 @@ fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
                 has_non_opaque_native_alpha: false,
             },
         };
+        // Preflight used the probed geometry; a stream that changes size can
+        // still scale a later frame beyond the output format's limit. Re-check
+        // the resolved size of THIS frame before handing it to the encoder.
+        let dimensions = ImageDimensions::new(decoded.width, decoded.height);
+        let result = dimensions.map_err(|err| err.to_string()).and_then(|dims| {
+            fastconv_domain::validate_dimensions(ctx.output_format, dims)
+                .map_err(|err| err.to_string())
+        });
+        if let Err(reason) = result {
+            let err = PipelineError::EncodeFailed {
+                path: target.clone(),
+                reason,
+            };
+            if !report_worker_error(error_tx, failed, pool, err) {
+                break;
+            }
+            continue;
+        }
         let encode_pixels = if filtered.is_some() {
             filter_buf.as_mut_slice()
         } else {
@@ -2096,6 +2117,7 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
                     source: plan.source(),
                     output_dir: plan.output_dir(),
                     extension,
+                    output_format: plan.output_format(),
                 };
                 run_worker(&ctx);
             });

@@ -167,7 +167,17 @@ const WEBP_MAX_AXIS: u32 = 16_383;
 const HEIC_MAX_AXIS: u32 = 256 * 512;
 const HEIC_MAX_PIXELS: u64 = 4_096 * 4_096;
 
-fn validate_dimensions(
+/// Checks one frame's dimensions against the output format's static limits.
+///
+/// Public so pipeline workers can re-check each decoded (and possibly scaled)
+/// frame: a stream that changes size can exceed a limit that the probed
+/// preflight geometry did not.
+///
+/// # Errors
+///
+/// Returns [`DomainError::FrameDimensionLimit`] when a static axis or pixel
+/// limit of `format` is exceeded.
+pub fn validate_dimensions(
     format: ImageOutputFormat,
     dimensions: ImageDimensions,
 ) -> Result<(), DomainError> {
@@ -357,6 +367,21 @@ impl FrameExtractionPlan {
         self.output_format
     }
 
+    /// Validates one decoded (and possibly filtered) frame's dimensions
+    /// against the output format's static limits.
+    ///
+    /// The constructor's preflight check uses the probed geometry. Streams
+    /// that change size mid-stream can produce a frame whose resolved output
+    /// exceeds the limit, so workers re-check each frame before encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::FrameDimensionLimit`] when `width`/`height`
+    /// cannot be represented by the output format.
+    pub fn validate_output_dimensions(&self, width: u32, height: u32) -> Result<(), DomainError> {
+        validate_dimensions(self.output_format, ImageDimensions::new(width, height)?)
+    }
+
     #[must_use]
     pub const fn mode(&self) -> ImageExecutionMode {
         self.mode
@@ -478,6 +503,34 @@ mod tests {
             FrameRange::new(0, None)?,
             NonZeroUsize::new(2).ok_or(DomainError::EmptyBatch)?,
         )
+    }
+
+    #[test]
+    fn per_frame_dimension_validation_rejects_oversized_ico() -> Result<(), DomainError> {
+        // Use native dimensions that fit ICO: a stream may still emit a larger
+        // frame later, which the per-frame check must reject.
+        let mode = ImageExecutionMode::resolve_cpu(ImageOutputFormat::Ico, None)?;
+        let plan = FrameExtractionPlan::new(
+            PathBuf::from("in.mp4"),
+            VideoContainerFormat::Mp4,
+            Some(ImageDimensions::new(128, 96)?),
+            PathBuf::from("frames"),
+            ImageOutputFormat::Ico,
+            mode,
+            FrameSelection::All,
+            FrameRange::new(0, None)?,
+            NonZeroUsize::new(2).ok_or(DomainError::EmptyBatch)?,
+        )?;
+        plan.validate_output_dimensions(128, 96)?;
+        assert!(matches!(
+            plan.validate_output_dimensions(128, 300),
+            Err(DomainError::FrameDimensionLimit { .. })
+        ));
+        assert!(matches!(
+            plan.validate_output_dimensions(300, 96),
+            Err(DomainError::FrameDimensionLimit { .. })
+        ));
+        Ok(())
     }
 
     #[test]
