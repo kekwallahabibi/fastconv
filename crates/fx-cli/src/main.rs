@@ -4,6 +4,7 @@ mod audio;
 mod frames;
 mod scale_filter;
 mod stack;
+mod temporal_filter;
 mod video;
 
 use std::env;
@@ -50,6 +51,7 @@ const GLOBAL_HELP: &str = r"Usage:
                  [--abitrate <rate>] [--asample-rate <Hz>] [--achannels <N>] [--add-audio <path>] [--replace-audio]
                  [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
                  [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
+                    [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
   fastconv-fx help [command]
   fastconv-fx -V, --version
   fastconv-fx -h, --help
@@ -459,7 +461,12 @@ fn apply_convert_flag<'a>(
         "--compression-level" | "--tiff-compression" | "--chroma" => {
             apply_encoder_flag(state, args, i)
         }
-        flag if flag.starts_with('-') => Err(format!("unknown flag '{flag}'")),
+        flag if flag.starts_with('-') => {
+            if let Some(message) = temporal_filter::temporal_flag_rejection(flag, "convert") {
+                return Err(message);
+            }
+            Err(format!("unknown flag '{flag}'"))
+        }
         value => {
             state.positional.push(value);
             Ok(FlagStep::Next(i + 1))

@@ -3210,73 +3210,96 @@ where
 ///
 /// The producer pushes raw RGB frames; worker threads quantise/encode them in
 /// parallel and a dedicated writer emits them in strict display order.
-/// Animation encode with a spatial filter applied to every produced frame.
+/// Animation encode where the producer has already made the temporal decision.
 ///
-/// The filter runs in the producer thread with one reusable output buffer, so
-/// a stream of equally sized frames allocates no per-frame pixels.
+/// The producer passes `Some(Emission)` alongside each kept frame when a
+/// temporal filter is active, or `None` when it is inactive. A dropped frame
+/// never reaches the spatial filter or the encoder; a kept frame is resized
+/// exactly once and emitted `count` times with distinct, drift-free timestamps.
+/// With `None` the source frame is emitted exactly once with its original
+/// presentation time and duration, so VFR source timing is never rewritten by
+/// an inactive temporal filter.
 ///
 /// # Errors
 ///
-/// Returns [`PipelineError`] for the same failures as
-/// [`encode_animation_stream`], plus any error from the filter.
+/// Returns [`PipelineError`] for the same failures as [`encode_animation_stream`].
 #[allow(
     clippy::type_complexity,
     reason = "the animation producer callback type is dictated by the shared encode entry point"
 )]
-pub(crate) fn encode_animation_stream_with_filter<F, P>(
+pub(crate) fn encode_animation_stream_with_filters<F, P>(
     format: VideoContainerFormat,
     quality: VideoQuality,
     worker_threads: usize,
     loop_count: AnimationLoop,
     file: &File,
-    filter: &F,
+    spatial: &F,
     produce: P,
 ) -> Result<u64, PipelineError>
 where
     F: crate::filter_hook::SpatialFilter,
     P: FnOnce(
-        &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+        &mut dyn FnMut(
+            AnimFrameInfo,
+            &[u8],
+            Option<crate::filter_hook::TemporalEmission>,
+        ) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
     use crate::filter_hook::{PackedFormat, PackedSource};
 
-    let mut state = filter.new_state();
+    let mut spatial_state = spatial.new_state();
     let mut filtered = Vec::new();
     let wrapped = move |emit: &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>| {
-        produce(&mut |mut info: AnimFrameInfo, pixels: &[u8]| {
-            if !filter.is_active() {
-                return emit(info, pixels);
+        produce(&mut |info: AnimFrameInfo, pixels: &[u8], emission| {
+            if emission.is_some_and(crate::filter_hook::TemporalEmission::is_dropped) {
+                return Ok(());
             }
-            let packed = if info.channels == 4 {
-                PackedFormat::Rgba8
+            let mut base = info;
+            let mut out_pixels = pixels;
+            if spatial.is_active() {
+                let packed = if info.channels == 4 {
+                    PackedFormat::Rgba8
+                } else {
+                    PackedFormat::Rgb8
+                };
+                let result = spatial.filter_packed(
+                    &mut spatial_state,
+                    &mut filtered,
+                    PackedSource {
+                        pixels,
+                        width: info.width,
+                        height: info.height,
+                        format: packed,
+                    },
+                )?;
+                out_pixels =
+                    filtered
+                        .get(..result.byte_len)
+                        .ok_or_else(|| PipelineError::EncodeFailed {
+                            path: std::path::PathBuf::new(),
+                            reason: "spatial filter output exceeded its reusable buffer".to_owned(),
+                        })?;
+                base.width = result.width;
+                base.height = result.height;
+                base.channels = if result.format == PackedFormat::Rgba8 {
+                    4
+                } else {
+                    3
+                };
+            }
+            if let Some(emission) = emission {
+                for offset in 0..emission.count() {
+                    let timing = emission.timing(offset);
+                    base.pts_us = timing.pts_us;
+                    base.duration_us = timing.duration_us;
+                    emit(base, out_pixels)?;
+                }
             } else {
-                PackedFormat::Rgb8
-            };
-            let result = filter.filter_packed(
-                &mut state,
-                &mut filtered,
-                PackedSource {
-                    pixels,
-                    width: info.width,
-                    height: info.height,
-                    format: packed,
-                },
-            )?;
-            let out =
-                filtered
-                    .get(..result.byte_len)
-                    .ok_or_else(|| PipelineError::EncodeFailed {
-                        path: std::path::PathBuf::new(),
-                        reason: "spatial filter output exceeded its reusable buffer".to_owned(),
-                    })?;
-            info.width = result.width;
-            info.height = result.height;
-            info.channels = if result.format == PackedFormat::Rgba8 {
-                4
-            } else {
-                3
-            };
-            emit(info, out)
+                // Inactive temporal filter: keep the source's exact VFR timing.
+                emit(base, out_pixels)?;
+            }
+            Ok(())
         })
     };
     encode_animation_stream(format, quality, worker_threads, loop_count, file, wrapped)

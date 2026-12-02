@@ -45,7 +45,10 @@ use symphonia::core::packet::PacketRef;
 use symphonia::core::units::{Duration, Timestamp};
 
 use crate::PipelineError;
-use crate::filter_hook::{NoopSpatialFilter, SpatialFilter, Yuv420Destination, Yuv420Source};
+use crate::filter_hook::{
+    NoopSpatialFilter, NoopTemporalFilter, RationalFps, SpatialFilter, TemporalEmission,
+    VideoTemporalFilter, Yuv420Destination, Yuv420Source, estimate_source_rational_fps,
+};
 use crate::staging::StagingTarget;
 use crate::video_anim::{self, AnimFrameInfo};
 use crate::video_bitstream::{
@@ -53,9 +56,12 @@ use crate::video_bitstream::{
     pack_xiph_laced_vorbis_headers, parse_flac_streaminfo, unpack_xiph_laced_vorbis_headers,
     vorbis_ident_info, wrap_adts,
 };
+#[cfg(test)]
+use crate::video_codecs::encode_video_cpu;
 use crate::video_codecs::{
-    DecodedFrameInfo, Yuv420Frame, decode_video_track, decode_video_track_streaming,
-    encode_video_cpu, nv12_buffer_len,
+    DecodedFrameInfo, Yuv420Frame, clone_yuv420_frame, decode_video_track,
+    decode_video_track_streaming, decode_video_track_yuv420_streaming, encode_video_cpu_with_fps,
+    nv12_buffer_len,
 };
 use crate::video_container::{
     ContainerMedia, ContainerPacket, ContainerTrack, TrackPresentation, US_TIMESCALE, demux_video,
@@ -3414,12 +3420,13 @@ fn apply_frame_presentation_edit(
     clippy::too_many_lines,
     reason = "source-container dispatch and frame staging share one decode pass"
 )]
-fn transcode_to_animation<F: SpatialFilter>(
+fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
     item: &VideoTranscodeItem,
     tag: usize,
     frame_workers: usize,
     decoded_video: &mut Vec<VideoDecodeMode>,
     filter: &F,
+    temporal: &T,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
     let source = item.source();
     let target = item.target();
@@ -3471,7 +3478,24 @@ fn transcode_to_animation<F: SpatialFilter>(
     let loop_count = animation.loop_count();
 
     let staging = StagingTarget::create_with_handle(target, tag)?;
-    let written = video_anim::encode_animation_stream_with_filter(
+    let mut temporal_state =
+        temporal.new_state_for_fps(estimate_source_rational_fps(decode_packets))?;
+    // An inactive temporal filter must not rewrite the source's presentation
+    // timing: pass `None` so the animation sink keeps `info.pts_us`/duration.
+    let temporal_active = temporal.is_active();
+    let mut next_emission =
+        |pts_us: i64, duration_us: u64| -> Result<Option<TemporalEmission>, PipelineError> {
+            if temporal_active {
+                Ok(Some(temporal.next_frame(
+                    &mut temporal_state,
+                    pts_us,
+                    duration_us,
+                )?))
+            } else {
+                Ok(None)
+            }
+        };
+    let written = video_anim::encode_animation_stream_with_filters(
         format,
         quality,
         frame_workers,
@@ -3480,25 +3504,39 @@ fn transcode_to_animation<F: SpatialFilter>(
         filter,
         |sink| match item.input_format() {
             VideoContainerFormat::Gif => {
-                video_anim::decode_gif_frames_streaming_pixels(source, |info, rgb| sink(info, rgb))
+                video_anim::decode_gif_frames_streaming_pixels(source, |info, rgb| {
+                    let emission = next_emission(info.pts_us, info.duration_us)?;
+                    sink(info, rgb, emission)
+                })
             }
             VideoContainerFormat::Webp => {
-                video_anim::decode_webp_frames_streaming_pixels(source, |info, rgb| sink(info, rgb))
+                video_anim::decode_webp_frames_streaming_pixels(source, |info, rgb| {
+                    let emission = next_emission(info.pts_us, info.duration_us)?;
+                    sink(info, rgb, emission)
+                })
             }
             VideoContainerFormat::Apng => {
-                video_anim::decode_apng_frames_streaming_pixels(source, |info, rgb| sink(info, rgb))
+                video_anim::decode_apng_frames_streaming_pixels(source, |info, rgb| {
+                    let emission = next_emission(info.pts_us, info.duration_us)?;
+                    sink(info, rgb, emission)
+                })
             }
             VideoContainerFormat::Jxl => {
-                video_anim::decode_jxl_frames_streaming_pixels(source, |info, rgb| sink(info, rgb))
+                video_anim::decode_jxl_frames_streaming_pixels(source, |info, rgb| {
+                    let emission = next_emission(info.pts_us, info.duration_us)?;
+                    sink(info, rgb, emission)
+                })
             }
             VideoContainerFormat::Avif => {
                 crate::avif_anim::decode_avif_frames_streaming_pixels(source, |info, rgb| {
-                    sink(info, rgb)
+                    let emission = next_emission(info.pts_us, info.duration_us)?;
+                    sink(info, rgb, emission)
                 })
             }
             VideoContainerFormat::Heic => {
                 crate::heic_anim::decode_heic_frames_streaming_pixels(source, |info, rgb| {
-                    sink(info, rgb)
+                    let emission = next_emission(info.pts_us, info.duration_us)?;
+                    sink(info, rgb, emission)
                 })
             }
             _ => decode_video_track_streaming(source, track, decode_packets, |info, pack| {
@@ -3506,6 +3544,12 @@ fn transcode_to_animation<F: SpatialFilter>(
                 else {
                     return Ok(());
                 };
+                // Decide before converting NV12 to RGB: a dropped frame never
+                // pays for the pixel round trip or the spatial filter.
+                let emission = next_emission(info.pts_us, info.duration_us)?;
+                if emission.is_some_and(TemporalEmission::is_dropped) {
+                    return Ok(());
+                }
                 let pitch = usize::try_from(info.width)
                     .map_err(|_| decode_error(source, "video frame width overflows usize"))?;
                 let length = nv12_buffer_len(info.width, info.height, pitch)?;
@@ -3522,6 +3566,7 @@ fn transcode_to_animation<F: SpatialFilter>(
                         channels: 3,
                     },
                     &rgb,
+                    emission,
                 )
             }),
         },
@@ -3599,6 +3644,48 @@ fn frame_yuv_bytes(frame: &Yuv420Frame) -> u64 {
         .saturating_add(u64::try_from(frame.v.len()).unwrap_or(u64::MAX))
 }
 
+/// Resizes one decoded frame in place with a caller-owned reusable destination.
+/// Used by the streaming temporal path, where the source frame is cloned only
+/// after the temporal decision has kept it.
+fn scale_single_yuv420_frame<F: SpatialFilter>(
+    source: &Path,
+    frame: &mut Yuv420Frame,
+    filter: &F,
+    state: &mut F::State,
+    destination: &mut Yuv420Destination,
+    retained_bytes: u64,
+    workspace_bytes: u64,
+) -> Result<(), PipelineError> {
+    let (width, height) = filter.target_dimensions(frame.width, frame.height)?;
+    let growth = estimated_plane_bytes(width, height, 1);
+    // Charge the whole live set against the one per-track budget: frames
+    // already retained, this source frame, the reusable destination, the
+    // resolved destination growth and the filter's private scratch.
+    let live = retained_bytes
+        .saturating_add(frame_yuv_bytes(frame))
+        .saturating_add(frame_yuv_bytes_destination(destination))
+        .saturating_add(growth)
+        .saturating_add(workspace_bytes);
+    enforce_decoded_budget(source, live)?;
+    filter.filter_yuv420(
+        state,
+        destination,
+        Yuv420Source {
+            y: &frame.y,
+            u: &frame.u,
+            v: &frame.v,
+            width: frame.width,
+            height: frame.height,
+        },
+    )?;
+    std::mem::swap(&mut destination.y, &mut frame.y);
+    std::mem::swap(&mut destination.u, &mut frame.u);
+    std::mem::swap(&mut destination.v, &mut frame.v);
+    std::mem::swap(&mut destination.width, &mut frame.width);
+    std::mem::swap(&mut destination.height, &mut frame.height);
+    Ok(())
+}
+
 /// Resizes every decoded frame in place. The complete live set is admitted
 /// before each resize: frames already resized, source frames still resident
 /// (including those not yet resized), the destination's retained capacity, and
@@ -3661,14 +3748,132 @@ fn frame_yuv_bytes_destination(dst: &Yuv420Destination) -> u64 {
         .saturating_add(u64::try_from(dst.v.capacity()).unwrap_or(u64::MAX))
 }
 
+/// Decodes a track while the temporal filter decides per frame, so dropped
+/// frames never become owned pixel buffers and are never resized. Every retained
+/// frame is charged against the single per-track decoded budget.
+fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
+    source: &Path,
+    track: &ContainerTrack,
+    packets: &[ContainerPacket],
+    filter: &F,
+    temporal: &T,
+) -> Result<Vec<Yuv420Frame>, PipelineError> {
+    let src_fps = estimate_source_rational_fps(packets);
+    let src_width = u32::from(track.width.unwrap_or(0));
+    let src_height = u32::from(track.height.unwrap_or(0));
+    let (dst_width, dst_height) = if filter.is_active() {
+        filter.target_dimensions(src_width, src_height)?
+    } else {
+        (src_width, src_height)
+    };
+    // Preflight the estimated post-temporal frame count: a speed-up keeps
+    // fewer frames, a slow-down duplicates them, and both must fit the budget.
+    let input_frames = u128::try_from(packets.len()).unwrap_or(u128::MAX);
+    let out_fps = temporal.output_fps(src_fps)?;
+    let effective_speed = temporal.effective_speed(src_fps)?;
+    if !effective_speed.is_finite() || effective_speed <= 0.0 {
+        return Err(PipelineError::TemporalFilterFailed {
+            reason: format!("temporal speed must be finite and positive, got {effective_speed}"),
+        });
+    }
+    // ceil(input_frames * out_fps / (src_fps * effective_speed)): a slow-down
+    // doubles the preflight budget at 0.5x, a speed-up halves it at 2x. The
+    // f64 estimate is rounded up and clamped; exact live bytes are rechecked
+    // below for every emitted frame.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "preflight estimate is rounded up and clamped; exact byte checks run per frame"
+    )]
+    let estimated = {
+        let source_rate = f64::from(src_fps.numerator()) / f64::from(src_fps.denominator());
+        let target_rate = f64::from(out_fps.numerator()) / f64::from(out_fps.denominator());
+        let frames = (input_frames as f64) * target_rate / (source_rate * effective_speed);
+        if frames >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            frames.ceil() as usize
+        }
+    };
+    enforce_decoded_budget(
+        source,
+        estimated_plane_bytes(src_width, src_height, packets.len()),
+    )?;
+    let workspace_bytes = filter.workspace_bytes(src_width, src_height, dst_width, dst_height);
+    let estimated_target =
+        estimated_plane_bytes(dst_width, dst_height, estimated).saturating_add(workspace_bytes);
+    enforce_decoded_budget(source, estimated_target)?;
+
+    let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
+    let mut filter_state = filter.new_state();
+    let mut destination = Yuv420Destination::default();
+    let mut frames = Vec::new();
+    decode_video_track_yuv420_streaming(source, track, packets, |decoded| {
+        let emission =
+            temporal.next_frame(&mut temporal_state, decoded.pts_us, decoded.duration_us)?;
+        if emission.is_dropped() {
+            return Ok(());
+        }
+        // The decoded source frame and its clone are live simultaneously, so
+        // charge the incoming planes together with retained frames, the
+        // reusable destination and the filter scratch before cloning.
+        let retained_bytes = decoded_bytes(&frames);
+        enforce_decoded_budget(
+            source,
+            frame_yuv_bytes(decoded)
+                .saturating_add(retained_bytes)
+                .saturating_add(frame_yuv_bytes_destination(&destination))
+                .saturating_add(workspace_bytes),
+        )?;
+        let mut kept = clone_yuv420_frame(decoded);
+        if filter.is_active() {
+            scale_single_yuv420_frame(
+                source,
+                &mut kept,
+                filter,
+                &mut filter_state,
+                &mut destination,
+                retained_bytes,
+                workspace_bytes,
+            )?;
+        }
+        if !kept.width.is_multiple_of(2) || !kept.height.is_multiple_of(2) {
+            return Err(encode_error(
+                source,
+                format!(
+                    "spatial filter produced odd 4:2:0 dimensions {}x{}",
+                    kept.width, kept.height
+                ),
+            ));
+        }
+        // Admit all duplicated copies at once: every retained frame, the
+        // reusable destination and the filter workspace share the one cap.
+        let projected = retained_bytes
+            .saturating_add(frame_yuv_bytes(&kept).saturating_mul(u64::from(emission.count())))
+            .saturating_add(frame_yuv_bytes_destination(&destination))
+            .saturating_add(workspace_bytes);
+        enforce_decoded_budget(source, projected)?;
+        for offset in 0..emission.count() {
+            let timing = emission.timing(offset);
+            kept.pts_us = timing.pts_us;
+            kept.duration_us = timing.duration_us;
+            frames.push(clone_yuv420_frame(&kept));
+        }
+        Ok(())
+    })?;
+    Ok(frames)
+}
+
 // Track-by-track dispatch keeps copy/encode decisions explicit per codec.
 #[allow(clippy::too_many_lines)]
-fn transcode_file<F: SpatialFilter>(
+fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
     item: &VideoTranscodeItem,
     tag: usize,
     frame_workers: usize,
     decoded_video: &mut Vec<VideoDecodeMode>,
     filter: &F,
+    temporal: &T,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
     let mut filter_state = filter.new_state();
     let source = item.source();
@@ -3683,9 +3888,37 @@ fn transcode_file<F: SpatialFilter>(
             | VideoContainerFormat::Avif
             | VideoContainerFormat::Heic
     ) {
-        return transcode_to_animation(item, tag, frame_workers, decoded_video, filter);
+        return transcode_to_animation(item, tag, frame_workers, decoded_video, filter, temporal);
     }
     let media = demux_video(source, item.input_format())?;
+    let speed_changed = temporal.is_active() && {
+        let src_fps = match media.tracks.iter().position(|track| track.codec.is_video()) {
+            Some(video_index) => {
+                let packets: Vec<ContainerPacket> = media
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.track == video_index)
+                    .cloned()
+                    .collect();
+                estimate_source_rational_fps(&packets)
+            }
+            None => RationalFps::new(30, 1)?,
+        };
+        (temporal.effective_speed(src_fps)? - 1.0).abs() > 1e-6
+    };
+    if speed_changed {
+        // Defense in depth: a speed/conform filter changes the video duration
+        // while encoded audio would keep its own, producing a silent A/V desync.
+        let keeps_audio = item.external_audio().is_some()
+            || media.tracks.iter().any(|track| {
+                track.codec.is_audio() && item.audio_action() != AudioTrackAction::Drop
+            });
+        if keeps_audio {
+            return Err(PipelineError::TemporalFilterFailed {
+                reason: "video speed/fps conform would desynchronise kept audio; drop it with --acodec none".to_owned(),
+            });
+        }
+    }
     // One file-level origin for every track: copied/NVENC packets carry source
     // timestamps, while CPU-encoded video and decoded audio start at zero
     // relative to their own source track. Rebasing both onto this origin keeps
@@ -3951,12 +4184,13 @@ fn transcode_file<F: SpatialFilter>(
                         }
                         let (mut stream, frames, device) = match match job.decode_mode {
                             VideoDecodeMode::Nvdec => {
-                                crate::gpu::nvenc::encode_video_nvdec_nvenc_streaming(
+                                crate::gpu::nvenc::encode_video_nvdec_nvenc_streaming_with_filters(
                                     &job.source_track,
                                     &job.track_packets,
                                     job.source_track.codec,
                                     job.mode,
                                     job.new_index,
+                                    temporal,
                                     || {
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -3968,13 +4202,14 @@ fn transcode_file<F: SpatialFilter>(
                                 )
                             }
                             VideoDecodeMode::Cpu => {
-                                crate::gpu::nvenc::encode_video_nvenc_streaming_with_filter(
+                                crate::gpu::nvenc::encode_video_nvenc_streaming_with_filters(
                                     source,
                                     &job.source_track,
                                     &job.track_packets,
                                     job.mode,
                                     job.new_index,
                                     filter,
+                                    temporal,
                                     || {
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -3995,8 +4230,12 @@ fn transcode_file<F: SpatialFilter>(
                                 break 'video;
                             }
                         };
-                        stream.track.presentation_edit = job.source_track.presentation_edit;
-                        if needs_rebase {
+                        stream.track.presentation_edit = if speed_changed {
+                            None
+                        } else {
+                            job.source_track.presentation_edit
+                        };
+                        if needs_rebase && !speed_changed {
                             rebase_source_packets(&mut stream.packets, origin);
                             stream.track.presentation_edit = stream
                                 .track
@@ -4040,8 +4279,16 @@ fn transcode_file<F: SpatialFilter>(
                             video_error = Some(err);
                             break 'video;
                         }
-                        let decoded =
-                            (|| -> Result<Vec<crate::video_codecs::Yuv420Frame>, PipelineError> {
+                        let decoded = (|| -> Result<Vec<Yuv420Frame>, PipelineError> {
+                            if temporal.is_active() {
+                                decode_temporal_frames(
+                                    source,
+                                    &job.source_track,
+                                    &job.track_packets,
+                                    filter,
+                                    temporal,
+                                )
+                            } else {
                                 let estimates = estimated_decoded_bytes(
                                     &job.source_track,
                                     job.track_packets.len(),
@@ -4059,16 +4306,17 @@ fn transcode_file<F: SpatialFilter>(
                                 )?;
                                 enforce_decoded_budget(source, decoded_bytes(&frames))?;
                                 Ok(frames)
-                            })();
-                        let frames = match decoded {
+                            }
+                        })();
+                        let mut frames = match decoded {
                             Ok(frames) => frames,
                             Err(err) => {
                                 video_error = Some(err);
                                 break 'video;
                             }
                         };
-                        let mut frames = frames;
-                        if filter.is_active()
+                        if !temporal.is_active()
+                            && filter.is_active()
                             && let Err(err) =
                                 scale_yuv420_frames(source, &mut frames, filter, &mut filter_state)
                         {
@@ -4079,7 +4327,7 @@ fn transcode_file<F: SpatialFilter>(
                             video_error = Some(err);
                             break 'video;
                         }
-                        if filter.is_active() {
+                        if !temporal.is_active() && filter.is_active() {
                             for frame in &frames {
                                 if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2)
                                 {
@@ -4107,17 +4355,41 @@ fn transcode_file<F: SpatialFilter>(
                             break 'video;
                         }
                         let count = u64::try_from(frames.len()).unwrap_or(u64::MAX);
-                        let mut stream =
-                            match encode_video_cpu(source, &frames, job.mode, job.new_index) {
-                                Ok(stream) => stream,
+                        let out_fps = if temporal.is_active() {
+                            match temporal
+                                .output_fps(estimate_source_rational_fps(&job.track_packets))
+                            {
+                                Ok(fps) => Some(fps),
                                 Err(err) => {
                                     video_error = Some(err);
                                     break 'video;
                                 }
-                            };
+                            }
+                        } else {
+                            None
+                        };
+                        let mut stream = match encode_video_cpu_with_fps(
+                            source,
+                            &frames,
+                            job.mode,
+                            job.new_index,
+                            out_fps,
+                        ) {
+                            Ok(stream) => stream,
+                            Err(err) => {
+                                video_error = Some(err);
+                                break 'video;
+                            }
+                        };
                         frames_processed = frames_processed.saturating_add(count);
-                        stream.track.presentation_edit = job.source_track.presentation_edit;
-                        if needs_rebase {
+                        stream.track.presentation_edit = if speed_changed {
+                            // A speed filter retimestamps every frame; the
+                            // source edit no longer describes the output.
+                            None
+                        } else {
+                            job.source_track.presentation_edit
+                        };
+                        if needs_rebase && !speed_changed {
                             rebase_encoded_packets(&mut stream.packets, job.track_origin, origin);
                             stream.track.presentation_edit = stream
                                 .track
@@ -4275,6 +4547,23 @@ pub fn execute_video_transcode_batch_with_filter<F: SpatialFilter>(
     plan: &VideoTranscodePlan,
     filter: &F,
 ) -> Result<VideoTranscodeReport, PipelineError> {
+    execute_video_transcode_batch_with_filters(plan, filter, &NoopTemporalFilter)
+}
+
+/// Same transcode batch with optional caller-provided spatial and temporal
+/// filters. Temporal frame dropping runs before any pixel resize on every
+/// backend; kept frames are resized once and emitted with their new timing.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_video_transcode_batch`], plus any error from either filter.
+#[allow(clippy::too_many_lines)]
+pub fn execute_video_transcode_batch_with_filters<F: SpatialFilter, T: VideoTemporalFilter>(
+    plan: &VideoTranscodePlan,
+    filter: &F,
+    temporal: &T,
+) -> Result<VideoTranscodeReport, PipelineError> {
     let started = Instant::now();
     let items = plan.items();
     let total_input: u64 = items.iter().map(|item| input_size(item.source())).sum();
@@ -4306,7 +4595,7 @@ pub fn execute_video_transcode_batch_with_filter<F: SpatialFilter>(
     if items.len() == 1 {
         let mut modes = Vec::new();
         let (processed, _in, _out, hw) =
-            transcode_file(&items[0], 0, frame_workers, &mut modes, filter)?;
+            transcode_file(&items[0], 0, frame_workers, &mut modes, filter, temporal)?;
         frames.store(processed, Ordering::Relaxed);
         if let Some(hw) = hw
             && let Ok(mut guard) = device.lock()
@@ -4332,7 +4621,14 @@ pub fn execute_video_transcode_batch_with_filter<F: SpatialFilter>(
                             let Some(item) = items.get(index) else { break };
                             let my_tag = tag.fetch_add(1, Ordering::Relaxed);
                             let mut modes = Vec::new();
-                            match transcode_file(item, my_tag, frame_workers, &mut modes, filter) {
+                            match transcode_file(
+                                item,
+                                my_tag,
+                                frame_workers,
+                                &mut modes,
+                                filter,
+                                temporal,
+                            ) {
                                 Ok((processed, _in, _out, hw)) => {
                                     frames.fetch_add(processed, Ordering::Relaxed);
                                     if let Some(hw) = hw
@@ -9518,6 +9814,272 @@ mod tests {
             result,
             Err(PipelineError::SpatialFilterFailed { .. })
         ));
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    struct CountingSpatialFilter {
+        width: u32,
+        height: u32,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SpatialFilter for CountingSpatialFilter {
+        type State = ();
+
+        fn new_state(&self) -> Self::State {}
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn target_dimensions(
+            &self,
+            _width: u32,
+            _height: u32,
+        ) -> Result<(u32, u32), PipelineError> {
+            Ok((self.width, self.height))
+        }
+
+        fn filter_yuv420(
+            &self,
+            _state: &mut Self::State,
+            dst: &mut Yuv420Destination,
+            src: Yuv420Source<'_>,
+        ) -> Result<(), PipelineError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let width = usize::try_from(self.width).unwrap_or(0);
+            let height = usize::try_from(self.height).unwrap_or(0);
+            let y_len = width.saturating_mul(height);
+            dst.y.resize(y_len, 0);
+            dst.u.resize(y_len / 4, 0);
+            dst.v.resize(y_len / 4, 0);
+            dst.width = self.width;
+            dst.height = self.height;
+            let _ = src;
+            Ok(())
+        }
+
+        fn filter_packed(
+            &self,
+            _state: &mut Self::State,
+            dst: &mut Vec<u8>,
+            src: crate::filter_hook::PackedSource<'_>,
+        ) -> Result<crate::filter_hook::PackedFilterResult, PipelineError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let channels = match src.format {
+                crate::filter_hook::PackedFormat::L8 => 1,
+                crate::filter_hook::PackedFormat::La8 => 2,
+                crate::filter_hook::PackedFormat::Rgb8 => 3,
+                crate::filter_hook::PackedFormat::Rgba8 => 4,
+            };
+            let len = usize::try_from(self.width)
+                .unwrap_or(0)
+                .saturating_mul(usize::try_from(self.height).unwrap_or(0))
+                .saturating_mul(channels);
+            dst.resize(len, 0);
+            Ok(crate::filter_hook::PackedFilterResult {
+                width: self.width,
+                height: self.height,
+                format: src.format,
+                byte_len: len,
+            })
+        }
+    }
+
+    /// Mock temporal filter: `keep_every` decides how many source frames
+    /// survive, `duplicates` how many output frames each kept frame produces.
+    struct CountingTemporalFilter {
+        keep_every: u32,
+        duplicates: u32,
+        fps: RationalFps,
+    }
+
+    impl VideoTemporalFilter for CountingTemporalFilter {
+        type State = u32;
+
+        fn new_state_for_fps(&self, _src_fps: RationalFps) -> Result<Self::State, PipelineError> {
+            Ok(0)
+        }
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn output_fps(&self, _src_fps: RationalFps) -> Result<RationalFps, PipelineError> {
+            Ok(self.fps)
+        }
+
+        fn next_frame(
+            &self,
+            state: &mut Self::State,
+            pts_us: i64,
+            duration_us: u64,
+        ) -> Result<TemporalEmission, PipelineError> {
+            let index = *state;
+            *state = state.saturating_add(1);
+            let kept = self.keep_every == 0 || index % self.keep_every == 0;
+            let count = if kept { self.duplicates } else { 0 };
+            Ok(TemporalEmission::with_explicit(
+                u64::from(index),
+                count,
+                self.fps,
+                pts_us,
+                duration_us,
+            ))
+        }
+    }
+
+    fn temporal_plan(
+        source: PathBuf,
+        target: PathBuf,
+        input: VideoContainerFormat,
+        output: VideoContainerFormat,
+        mode: VideoEncodeMode,
+    ) -> Result<VideoTranscodePlan, PipelineError> {
+        let stream_infos = streams(&source, input)?;
+        let item = VideoTranscodeItem::new(
+            source,
+            target,
+            input,
+            output,
+            stream_infos,
+            VideoTrackAction::Encode(mode),
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: PathBuf::new(),
+            reason: err.to_string(),
+        })?;
+        VideoTranscodePlan::new(vec![item], NonZeroUsize::MIN).map_err(|err| {
+            PipelineError::EncodeFailed {
+                path: PathBuf::new(),
+                reason: err.to_string(),
+            }
+        })
+    }
+
+    #[test]
+    fn temporal_drop_runs_before_scale_and_duplicates_are_scaled_once() -> Result<(), PipelineError>
+    {
+        let mode = VideoEncodeMode::CpuH264 {
+            rate_control: VideoRateControl::DEFAULT,
+        };
+        let fps = RationalFps::new(30, 1)?;
+
+        // Four source frames, drop every other one: exactly two scalings.
+        let dir = temp_dir("temporal-order-drop")?;
+        let source = dir.join("in.mp4");
+        let target = dir.join("drop.mp4");
+        make_source(
+            &source,
+            VideoContainerFormat::Mp4,
+            mode,
+            TargetAudioCodec::Aac,
+        )?;
+        let plan = temporal_plan(
+            source.clone(),
+            target.clone(),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            mode,
+        )?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spatial = CountingSpatialFilter {
+            width: 32,
+            height: 24,
+            calls: Arc::clone(&calls),
+        };
+        let temporal = CountingTemporalFilter {
+            keep_every: 2,
+            duplicates: 1,
+            fps,
+        };
+        let report = execute_video_transcode_batch_with_filters(&plan, &spatial, &temporal)?;
+        assert_eq!(report.frames_processed(), 2);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "dropped frames were scaled"
+        );
+
+        // Four source frames, every frame duplicated once: still four scalings
+        // but eight output frames with distinct timestamps.
+        let dup_target = dir.join("dup.mp4");
+        let dup_plan = temporal_plan(
+            source.clone(),
+            dup_target.clone(),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            mode,
+        )?;
+        let dup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dup_spatial = CountingSpatialFilter {
+            width: 32,
+            height: 24,
+            calls: Arc::clone(&dup_calls),
+        };
+        let dup_temporal = CountingTemporalFilter {
+            keep_every: 0,
+            duplicates: 2,
+            fps,
+        };
+        let dup_report =
+            execute_video_transcode_batch_with_filters(&dup_plan, &dup_spatial, &dup_temporal)?;
+        assert_eq!(dup_report.frames_processed(), 8);
+        assert_eq!(
+            dup_calls.load(Ordering::Relaxed),
+            4,
+            "duplicated frame was scaled more than once"
+        );
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_filter_applies_to_animation_output() -> Result<(), PipelineError> {
+        let dir = temp_dir("temporal-animation")?;
+        let source = dir.join("in.gif");
+        let target = dir.join("out.webp");
+        make_animation_source(&source, VideoContainerFormat::Gif, 64, 48, 4)?;
+        let mode = VideoEncodeMode::CpuWebp {
+            quality: VideoQuality::DEFAULT,
+        };
+        let plan = temporal_plan(
+            source.clone(),
+            target.clone(),
+            VideoContainerFormat::Gif,
+            VideoContainerFormat::Webp,
+            mode,
+        )?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spatial = CountingSpatialFilter {
+            width: 32,
+            height: 24,
+            calls: Arc::clone(&calls),
+        };
+        let temporal = CountingTemporalFilter {
+            keep_every: 2,
+            duplicates: 1,
+            fps: RationalFps::new(10, 1)?,
+        };
+        let report = execute_video_transcode_batch_with_filters(&plan, &spatial, &temporal)?;
+        assert_eq!(report.frames_processed(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let mut durations = Vec::new();
+        crate::video_anim::decode_webp_frames_streaming_pixels(&target, |info, _| {
+            durations.push(info.duration_us);
+            Ok(())
+        })?;
+        assert_eq!(durations.len(), 2);
+        assert!(durations.iter().all(|&duration| duration == 100_000));
         fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
             path: dir.clone(),
             source,

@@ -34,6 +34,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::PipelineError;
+use crate::filter_hook::RationalFps;
 use crate::video_bitstream::{
     annex_b_to_avcc, annex_b_to_hvcc, avcc_to_annex_b, extract_av1c_from_obu,
     extract_avcc_from_annex_b, extract_hvcc_from_annex_b, hvcc_to_annex_b,
@@ -1057,7 +1058,7 @@ mod streaming {
     /// Kept as a pure helper so the streaming GPU path and CPU path share one
     /// definition of "fps" derived from container timing. Only the optional
     /// NVENC backend consumes it in a non-test build.
-    #[cfg_attr(not(any(feature = "nvenc", test)), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn estimate_video_fps_from_packets(packets: &[ContainerPacket]) -> u32 {
         let duration = median_duration(packets).max(1);
         let fps = 1_000_000_u64.saturating_add(duration / 2) / duration;
@@ -2167,11 +2168,106 @@ fn source_color(track: &ContainerTrack, packets: &[&ContainerPacket]) -> YuvColo
     }
 }
 
-#[cfg(any(feature = "nvenc", test))]
+#[cfg(test)]
 pub(crate) use streaming::estimate_video_fps_from_packets;
 pub(crate) use streaming::{
     decode_video_track_streaming, decode_video_track_streaming_ctrl, nv12_buffer_len,
 };
+
+/// Streams a decoded track into reusable planar YUV 4:2:0 frames.
+///
+/// Exactly one scratch NV12 buffer and one scratch `Yuv420Frame` are reused for
+/// the whole stream. The callback gets a borrow, so a temporal filter can drop
+/// a frame without the caller ever copying its planes; only frames that are
+/// actually kept need to be cloned into the retained frame set.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for unsupported codecs, malformed geometry or a
+/// callback error.
+pub(crate) fn decode_video_track_yuv420_streaming<F>(
+    path: &Path,
+    track: &ContainerTrack,
+    packets: &[ContainerPacket],
+    mut on_frame: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(&Yuv420Frame) -> Result<(), PipelineError>,
+{
+    let mut nv12: Vec<u8> = Vec::new();
+    let mut scratch = Yuv420Frame {
+        width: 0,
+        height: 0,
+        y: Vec::new(),
+        u: Vec::new(),
+        v: Vec::new(),
+        pts_us: 0,
+        duration_us: 0,
+        color: YuvColor::default(),
+    };
+    decode_video_track_streaming(path, track, packets, |info, pack| {
+        let width = usize::try_from(info.width)
+            .map_err(|_| decode_error(path, "video frame width exceeds usize"))?;
+        let height = usize::try_from(info.height)
+            .map_err(|_| decode_error(path, "video frame height exceeds usize"))?;
+        let length = nv12_buffer_len(info.width, info.height, width)?;
+        if nv12.len() < length {
+            nv12.resize(length, 0_u8);
+        } else {
+            nv12[..length].fill(0_u8);
+        }
+        pack(&mut nv12[..length], width)?;
+        let luma_len = width.saturating_mul(height);
+        let chroma_width = width / 2;
+        let chroma_height = height / 2;
+        let chroma_len = chroma_width.saturating_mul(chroma_height);
+        if scratch.y.len() < luma_len {
+            scratch.y.resize(luma_len, 0_u8);
+        }
+        if scratch.u.len() < chroma_len {
+            scratch.u.resize(chroma_len, 0_u8);
+        }
+        if scratch.v.len() < chroma_len {
+            scratch.v.resize(chroma_len, 0_u8);
+        }
+        scratch.y[..luma_len].copy_from_slice(&nv12[..luma_len]);
+        for row in 0..chroma_height {
+            let uv_row = luma_len.saturating_add(row.saturating_mul(width));
+            for col in 0..chroma_width {
+                let at = uv_row.saturating_add(col.saturating_mul(2));
+                if let (Some(u), Some(v), Some(src)) = (
+                    scratch.u.get_mut(row * chroma_width + col),
+                    scratch.v.get_mut(row * chroma_width + col),
+                    nv12.get(at),
+                ) {
+                    *u = *src;
+                    *v = nv12.get(at.saturating_add(1)).copied().unwrap_or(0);
+                }
+            }
+        }
+        scratch.width = info.width;
+        scratch.height = info.height;
+        scratch.pts_us = info.pts_us;
+        scratch.duration_us = info.duration_us;
+        scratch.color = info.color;
+        on_frame(&scratch)
+    })
+}
+
+/// Deep-copies one decoded frame, used only for frames that survive the
+/// temporal filter.
+pub(crate) fn clone_yuv420_frame(frame: &Yuv420Frame) -> Yuv420Frame {
+    Yuv420Frame {
+        width: frame.width,
+        height: frame.height,
+        y: frame.y.clone(),
+        u: frame.u.clone(),
+        v: frame.v.clone(),
+        pts_us: frame.pts_us,
+        duration_us: frame.duration_us,
+        color: frame.color,
+    }
+}
 
 /// Splits an Annex-B byte stream into one packet per coded access unit,
 /// grouping parameter sets and SEI with the VCL NAL that follows them.
@@ -2911,6 +3007,25 @@ pub(crate) fn encode_video_cpu(
     mode: VideoEncodeMode,
     track_index: usize,
 ) -> Result<EncodedVideoStream, PipelineError> {
+    encode_video_cpu_with_fps(path, frames, mode, track_index, None)
+}
+
+/// Same CPU encoder with an explicit output frame rate.
+///
+/// Passing `Some(fps)` makes the encoder and muxer advertise the exact rational
+/// rate produced by a temporal filter instead of deriving one from packet
+/// timestamps; `None` keeps the historical median-duration behaviour.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for geometry, encoder or mux preparation errors.
+pub(crate) fn encode_video_cpu_with_fps(
+    path: &Path,
+    frames: &[Yuv420Frame],
+    mode: VideoEncodeMode,
+    track_index: usize,
+    output_fps: Option<RationalFps>,
+) -> Result<EncodedVideoStream, PipelineError> {
     let first = frames
         .first()
         .ok_or_else(|| encode_error(path, "no video frames to encode"))?;
@@ -2936,8 +3051,13 @@ pub(crate) fn encode_video_cpu(
             })
             .collect::<Vec<_>>(),
     );
-    let fps_num = US_TIMESCALE;
-    let fps_den = u32::try_from(duration.max(1)).unwrap_or(US_TIMESCALE / 30);
+    let (fps_num, fps_den) = match output_fps {
+        Some(fps) => (fps.numerator(), fps.denominator()),
+        None => (
+            US_TIMESCALE,
+            u32::try_from(duration.max(1)).unwrap_or(US_TIMESCALE / 30),
+        ),
+    };
     match mode {
         VideoEncodeMode::CpuH264 { rate_control } => {
             cpu_h264(path, frames, rate_control, track_index, fps_num, fps_den)
