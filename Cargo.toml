@@ -27,6 +27,7 @@ fastconv-domain = { path = "crates/domain" }
 fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }
 fastconv-pipeline = { path = "crates/pipeline" }
+fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
@@ -88,6 +89,10 @@ strip = true
 # use std::panic::catch_unwind to convert a codec panic into PipelineError.
 
 [profile.dev.package.alac-encoder]
+opt-level = 3
+
+# SIMD resize kernels must run at full speed even in debug-profile tests.
+[profile.dev.package.fast_image_resize]
 opt-level = 3
 
 # HEVC intra encoding is CPU-bound; keep debug-profile tests fast without

@@ -1,5 +1,5 @@
-//! Every subcommand carries its own dedicated help text; no filter flag is
-//! advertised before it is implemented.
+//! Every subcommand carries its own dedicated help text. Scale flags are
+//! advertised only by commands that actually implement pixel resizing.
 
 use std::process::Command;
 
@@ -7,8 +7,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_fastconv-fx");
 const COMMANDS: [&str; 7] = [
     "probe", "convert", "frames", "stack", "audio", "remux", "video",
 ];
-const UNIMPLEMENTED_FLAGS: [&str; 8] = [
-    "--scale",
+const UNIMPLEMENTED_FLAGS: [&str; 7] = [
     "--algorithm",
     "--speed",
     "--fps-mode",
@@ -17,6 +16,8 @@ const UNIMPLEMENTED_FLAGS: [&str; 8] = [
     "--resize",
     "--scale-filter",
 ];
+const SCALE_COMMANDS: [&str; 4] = ["convert", "video", "frames", "stack"];
+const NO_SCALE_COMMANDS: [&str; 3] = ["probe", "audio", "remux"];
 
 fn output(args: &[&str]) -> Result<String, String> {
     let result = Command::new(BIN)
@@ -85,6 +86,62 @@ fn every_command_has_dedicated_help() -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn scale_help_tracks_the_implemented_commands() -> Result<(), String> {
+    for command in SCALE_COMMANDS {
+        let help = output(&[command, "--help"])?;
+        assert!(
+            help.contains("--scale <WxH|Wx?|?xH|fit:WxH>"),
+            "{command} help omits --scale forms"
+        );
+        assert!(
+            help.contains("--scale-algo <bilinear|bicubic|lanczos3>"),
+            "{command} help omits --scale-algo values"
+        );
+        assert!(
+            help.contains("lanczos3"),
+            "{command} help omits the default algorithm"
+        );
+    }
+    for command in NO_SCALE_COMMANDS {
+        let help = output(&[command, "--help"])?;
+        assert!(
+            !help.contains("--scale"),
+            "{command} help advertises --scale"
+        );
+        assert!(
+            !help.contains("--scale-algo"),
+            "{command} help advertises --scale-algo"
+        );
+    }
+
+    let global = output(&["--help"])?;
+    for command in SCALE_COMMANDS {
+        let section = global
+            .split(&format!("fastconv-fx {command} "))
+            .nth(1)
+            .unwrap_or("")
+            .split("fastconv-fx ")
+            .next()
+            .unwrap_or("");
+        assert!(
+            section.contains("--scale <WxH|Wx?|?xH|fit:WxH>"),
+            "global help omits --scale for {command}: {section}"
+        );
+    }
+    let video = output(&["video", "--help"])?;
+    assert!(
+        video.contains("--hwdecode cpu"),
+        "video help must point NVDEC users to --hwdecode cpu"
+    );
+    let stack = output(&["stack", "--help"])?;
+    assert!(
+        stack.contains("mixed-") || stack.contains("Mixed-"),
+        "stack help must explain mixed-resolution normalization"
+    );
     Ok(())
 }
 

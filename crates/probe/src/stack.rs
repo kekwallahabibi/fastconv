@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use fastconv_domain::{
     AnimationLoop, DomainError, FrameSequencePlan, GpuBackend, HardwareBackend, HostHardware,
-    ImageDimensions, StackBackendRequest, StackExecutionMode, StackFps, StackFrame,
+    ImageDimensions, ScaleSpec, StackBackendRequest, StackExecutionMode, StackFps, StackFrame,
     TargetVideoCodec, VideoContainerFormat, VideoRateControl,
 };
 
@@ -276,9 +276,72 @@ pub fn prepare_frame_sequence(
     )
 }
 
+/// Same validation as [`prepare_frame_sequence`] but records each source
+/// frame's probed dimensions and resolves one canonical target size from
+/// `scale`, so mixed-resolution inputs become legal.
+///
+/// With `scale == None` the behaviour is byte-for-byte identical to
+/// [`prepare_frame_sequence`] (mixed dimensions are rejected).
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for the same invalid inputs as
+/// [`prepare_frame_sequence`], plus a scale that cannot be resolved from the
+/// first frame's dimensions.
+#[allow(clippy::too_many_arguments)] // Flat boundary input: one argument per validated CLI option.
+pub fn prepare_frame_sequence_with_scale(
+    sources: &[PathBuf],
+    target: &Path,
+    fps: StackFps,
+    target_format: Option<VideoContainerFormat>,
+    rate_control: VideoRateControl,
+    requested_codec: Option<TargetVideoCodec>,
+    explicit_loop: Option<AnimationLoop>,
+    worker_threads: Option<NonZeroUsize>,
+    backend: StackBackendRequest,
+    nvenc_compiled: bool,
+    scale: Option<ScaleSpec>,
+) -> Result<FrameSequencePlan, ProbeError> {
+    if sources.is_empty() {
+        return Err(DomainError::EmptyFrameSequence.into());
+    }
+    if target.as_os_str().is_empty() {
+        return Err(DomainError::EmptyPath(fastconv_domain::PathRole::Target).into());
+    }
+    let resolved_format = resolve_target_format(target, target_format)?;
+    StackExecutionMode::validate_stack_request(
+        resolved_format,
+        requested_codec,
+        rate_control,
+        explicit_loop,
+        backend,
+        nvenc_compiled,
+    )?;
+    let hardware = (nvenc_compiled && hardware_needed(backend, requested_codec, resolved_format))
+        .then(detect_host_hardware);
+    let hardware = match hardware {
+        Some(result) => Some(result?),
+        None => None,
+    };
+    prepare_frame_sequence_with_hardware_and_scale(
+        sources,
+        target,
+        fps,
+        target_format,
+        rate_control,
+        requested_codec,
+        explicit_loop,
+        worker_threads,
+        backend,
+        nvenc_compiled,
+        hardware.as_ref(),
+        scale,
+    )
+}
+
 /// Same validation as [`prepare_frame_sequence`] with an injected host snapshot.
 /// This keeps the domain resolver's hardware decisions unit-testable without
-/// touching real NVIDIA drivers.
+/// touching real NVIDIA drivers. No scale is applied.
 ///
 /// # Errors
 ///
@@ -298,6 +361,48 @@ pub fn prepare_frame_sequence_with_hardware(
     backend: StackBackendRequest,
     nvenc_compiled: bool,
     hardware: Option<&HostHardware>,
+) -> Result<FrameSequencePlan, ProbeError> {
+    prepare_frame_sequence_with_hardware_and_scale(
+        sources,
+        target,
+        fps,
+        target_format,
+        rate_control,
+        requested_codec,
+        explicit_loop,
+        worker_threads,
+        backend,
+        nvenc_compiled,
+        hardware,
+        None,
+    )
+}
+
+/// Same validation as [`prepare_frame_sequence_with_hardware`] with an
+/// optional scale that permits mixed source dimensions.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for the same invalid inputs, plus a scale that cannot
+/// be resolved from the first frame's probed dimensions.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Flat boundary input with one argument per validated CLI option and a single validation sequence"
+)]
+pub fn prepare_frame_sequence_with_hardware_and_scale(
+    sources: &[PathBuf],
+    target: &Path,
+    fps: StackFps,
+    target_format: Option<VideoContainerFormat>,
+    rate_control: VideoRateControl,
+    requested_codec: Option<TargetVideoCodec>,
+    explicit_loop: Option<AnimationLoop>,
+    worker_threads: Option<NonZeroUsize>,
+    backend: StackBackendRequest,
+    nvenc_compiled: bool,
+    hardware: Option<&HostHardware>,
+    scale: Option<ScaleSpec>,
 ) -> Result<FrameSequencePlan, ProbeError> {
     if sources.is_empty() {
         return Err(DomainError::EmptyFrameSequence.into());
@@ -360,26 +465,68 @@ pub fn prepare_frame_sequence_with_hardware(
         (frames, None)
     };
 
-    let expected = probed_frames[0].1;
-    for (frame, actual) in probed_frames.iter().skip(1) {
-        if *actual != expected {
-            return Err(ProbeError::StackFrameDimensionMismatch {
-                path: frame.source().to_path_buf(),
-                expected,
-                actual: *actual,
-            });
+    let source_dimensions = probed_frames[0].1;
+    let Some(scale) = scale else {
+        for (frame, actual) in probed_frames.iter().skip(1) {
+            if *actual != source_dimensions {
+                return Err(ProbeError::StackFrameDimensionMismatch {
+                    path: frame.source().to_path_buf(),
+                    expected: source_dimensions,
+                    actual: *actual,
+                });
+            }
         }
-    }
+        let frames = probed_frames
+            .into_iter()
+            .map(|(frame, _)| frame)
+            .collect::<Vec<_>>();
+        reject_aliases(&frames, source_dir, target)?;
+        return Ok(FrameSequencePlan::new(
+            frames,
+            source_dimensions,
+            fps,
+            target.to_path_buf(),
+            mode,
+            threads,
+        )?);
+    };
+
+    // A scale makes mixed input geometry representable: every frame carries
+    // its probed dimensions so the pipeline can decode natively and normalize
+    // to the single canonical target size below.
+    let alignment = if mode.target_container().is_animation() {
+        1
+    } else {
+        2
+    };
+    let target_dimensions = scale
+        .resolve(
+            source_dimensions.width().get(),
+            source_dimensions.height().get(),
+            alignment,
+            u32::MAX,
+        )
+        .map_err(|err| ProbeError::InvalidImage {
+            path: target.to_path_buf(),
+            reason: err.to_string(),
+        })?;
     let frames = probed_frames
         .into_iter()
-        .map(|(frame, _)| frame)
-        .collect::<Vec<_>>();
+        .map(|(frame, dimensions)| {
+            StackFrame::with_dimensions(
+                frame.source().to_path_buf(),
+                frame.format(),
+                frame.has_alpha(),
+                dimensions,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     reject_aliases(&frames, source_dir, target)?;
 
     Ok(FrameSequencePlan::new(
         frames,
-        expected,
+        target_dimensions,
         fps,
         target.to_path_buf(),
         mode,
@@ -391,14 +538,16 @@ pub fn prepare_frame_sequence_with_hardware(
 mod tests {
     use super::{natural_cmp_bytes, natural_cmp_str};
     use crate::ProbeError;
-    use crate::stack::prepare_frame_sequence_with_hardware;
+    use crate::stack::{
+        prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_hardware_and_scale,
+    };
     use fastconv_domain::{
-        AnimationLoop, DomainError, FrameSequencePlan, HardwareBackend, StackBackendRequest,
-        StackFps, StackTargetFormat, TargetVideoCodec, VideoContainerFormat, VideoQuality,
-        VideoRateControl,
+        AnimationLoop, DomainError, FrameSequencePlan, HardwareBackend, ImageDimensions,
+        StackBackendRequest, StackFps, StackTargetFormat, TargetVideoCodec, VideoContainerFormat,
+        VideoQuality, VideoRateControl,
     };
     use std::fs;
-    use std::num::{NonZeroU16, NonZeroUsize};
+    use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::path::{Path, PathBuf};
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -641,6 +790,70 @@ mod tests {
             conflict,
             Err(ProbeError::ConflictingStackTargetFormat { .. })
         ));
+        fs::remove_dir_all(&root).map_err(|source| ProbeError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn scale_allows_mixed_dimensions_and_records_source_geometry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("scaled-mixed")?;
+        let a = root.join("a.png");
+        let b = root.join("b.png");
+        write_png(&a, 16, 12)?;
+        write_png(&b, 20, 12)?;
+        let target = root.join("out.gif");
+        let no_scale = prepare_frame_sequence_with_hardware_and_scale(
+            &[a.clone(), b.clone()],
+            &target,
+            StackFps::DEFAULT,
+            None,
+            VideoRateControl::DEFAULT,
+            None,
+            Some(AnimationLoop::Infinite),
+            None,
+            StackBackendRequest::Explicit(HardwareBackend::Cpu),
+            true,
+            None,
+            None,
+        );
+        assert!(matches!(
+            no_scale,
+            Err(ProbeError::StackFrameDimensionMismatch { .. })
+        ));
+        let scale = fastconv_domain::ScaleSpec::FitWidth {
+            width: NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
+        };
+        let plan = prepare_frame_sequence_with_hardware_and_scale(
+            &[a.clone(), b.clone()],
+            &target,
+            StackFps::DEFAULT,
+            None,
+            VideoRateControl::DEFAULT,
+            None,
+            Some(AnimationLoop::Infinite),
+            None,
+            StackBackendRequest::Explicit(HardwareBackend::Cpu),
+            true,
+            None,
+            Some(scale),
+        )?;
+        assert_eq!(plan.frames().len(), 2);
+        assert_eq!(
+            plan.frames()[0].source_dimensions(),
+            Some(ImageDimensions::new(16, 12).map_err(|e| e.to_string())?)
+        );
+        assert_eq!(
+            plan.frames()[1].source_dimensions(),
+            Some(ImageDimensions::new(20, 12).map_err(|e| e.to_string())?)
+        );
+        assert_eq!(
+            plan.dimensions(),
+            ImageDimensions::new(10, 8).map_err(|e| e.to_string())?
+        );
         fs::remove_dir_all(&root).map_err(|source| ProbeError::Io {
             path: root.clone(),
             source,

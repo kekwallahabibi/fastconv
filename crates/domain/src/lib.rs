@@ -20,6 +20,7 @@ pub use filters::{
 };
 pub use frames::{
     FrameExtractionPlan, FrameExtractionReport, FrameRange, FrameSelection, TargetFps,
+    validate_dimensions,
 };
 pub use hardware::{
     CpuInfo, DetectedGpuBackend, GpuAdapterInfo, GpuCapability, GpuVendor, HostHardware, SimdLevel,
