@@ -6,7 +6,6 @@
 //! for colour and a monochrome one for alpha, producing length-prefixed NAL
 //! samples that the shared ISOBMFF muxer writes alongside the primary still.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -120,9 +119,11 @@ fn duration_us(seconds: f64) -> u64 {
 /// heifer 0.10 honours finite edit-list repeats in `read_sequence()` and
 /// `decode_sequence*()`, so a 3-frame clip with `loop = 3` presents 9 frames.
 /// fastconv keeps the loop count in `AnimationMeta` and must emit each stored
-/// sample once, so deduplicate by sample index (heifer 0.7's behaviour) instead
-/// of treating repeated presentations as distinct animation frames.
-fn unique_frame_seconds(
+/// sample once, so derive durations from the samples in display order — the
+/// pre-0.10 behaviour — instead of walking the repeat-expanded presentation
+/// list. The work is then bounded by the file's sample count, not its loop
+/// count, even for a metadata-only probe or demux.
+fn one_pass_frame_seconds(
     bytes: &[u8],
     path: &Path,
     track_id: u32,
@@ -134,20 +135,36 @@ fn unique_frame_seconds(
         .find(|track| track.id == track_id)
         .ok_or_else(|| decode_error(path, "HEIC sequence track not found"))?;
     let scale = f64::from(track.timescale.max(1));
-    let mut seen = HashSet::new();
-    Ok(track
-        .presentation()
-        .into_iter()
-        .take_while(|(index, _)| seen.insert(*index))
-        .map(|(_, ticks)| {
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
-            )]
-            let seconds = ticks as f64 / scale;
-            seconds
-        })
-        .collect())
+    let times = track.composition_times();
+    let order = track.display_order();
+    let mut seconds = Vec::with_capacity(order.len());
+    for (rank, &index) in order.iter().enumerate() {
+        let start = *times
+            .get(index)
+            .ok_or_else(|| decode_error(path, "HEIC sample has no composition time"))?;
+        let ticks = match order.get(rank + 1) {
+            Some(&next) => {
+                let end = *times
+                    .get(next)
+                    .ok_or_else(|| decode_error(path, "HEIC sample has no composition time"))?;
+                end - start
+            }
+            None => i64::from(
+                track
+                    .samples
+                    .get(index)
+                    .ok_or_else(|| decode_error(path, "HEIC sample is missing"))?
+                    .duration,
+            ),
+        };
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "composition-time tick counts fit in f64's 53-bit mantissa at practical timescales"
+        )]
+        let sample_seconds = ticks as f64 / scale;
+        seconds.push(sample_seconds);
+    }
+    Ok(seconds)
 }
 
 /// Lightweight metadata scan, without decoding any pixels.
@@ -161,7 +178,7 @@ pub(crate) fn demux_heic_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
             if sequence.width == 0 || sequence.height == 0 {
                 return Err(decode_error(path, "HEIC canvas has a zero width or height"));
             }
-            let seconds = unique_frame_seconds(&bytes, path, sequence.track_id)?;
+            let seconds = one_pass_frame_seconds(&bytes, path, sequence.track_id)?;
             if seconds.is_empty() {
                 return Err(decode_error(
                     path,
@@ -369,7 +386,7 @@ where
     let sequence = heifer::read_sequence(&bytes)
         .map_err(|err| decode_error(path, format!("invalid HEIC sequence: {err}")))?;
     let (width, height, durations, animated) = if let Some(sequence) = sequence {
-        let seconds = unique_frame_seconds(&bytes, path, sequence.track_id)?;
+        let seconds = one_pass_frame_seconds(&bytes, path, sequence.track_id)?;
         if seconds.is_empty() {
             return Err(decode_error(
                 path,

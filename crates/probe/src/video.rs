@@ -2602,8 +2602,10 @@ fn probe_avif_video(
 ///
 /// heifer 0.10 expands finite edit-list repeats in `read_sequence()`, so
 /// summing `sequence.frames` would count each loop's frames again on top of the
-/// separately reported `AnimationMeta::loop_count`. Deduplicate by sample
-/// index to preserve the pre-0.10 one-pass duration.
+/// separately reported `AnimationMeta::loop_count`. Derive the duration from
+/// the samples in display order — the pre-0.10 behaviour — so this boundary
+/// check never walks the repeat-expanded presentation list; its work is bounded
+/// by the file's sample count rather than its declared loop count.
 fn heic_one_pass_duration_ms(bytes: &[u8], path: &Path, track_id: u32) -> Result<u64, ProbeError> {
     let tracks = heifer::heifer_isobmff::track::parse_tracks(bytes)
         .map_err(|err| invalid_video(path, format!("invalid HEIC sequence track: {err}")))?;
@@ -2612,20 +2614,36 @@ fn heic_one_pass_duration_ms(bytes: &[u8], path: &Path, track_id: u32) -> Result
         .find(|track| track.id == track_id)
         .ok_or_else(|| invalid_video(path, "HEIC sequence track not found"))?;
     let scale = f64::from(track.timescale.max(1));
-    let mut seen = HashSet::new();
-    Ok(track
-        .presentation()
-        .into_iter()
-        .take_while(|(index, _)| seen.insert(*index))
-        .map(|(_, ticks)| {
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
-            )]
-            let seconds = ticks as f64 / scale;
-            animation_duration_ms(seconds * 1000.0)
-        })
-        .fold(0_u64, u64::saturating_add))
+    let times = track.composition_times();
+    let order = track.display_order();
+    let mut total = 0_u64;
+    for (rank, &index) in order.iter().enumerate() {
+        let start = *times
+            .get(index)
+            .ok_or_else(|| invalid_video(path, "HEIC sample has no composition time"))?;
+        let ticks = match order.get(rank + 1) {
+            Some(&next) => {
+                let end = *times
+                    .get(next)
+                    .ok_or_else(|| invalid_video(path, "HEIC sample has no composition time"))?;
+                end - start
+            }
+            None => i64::from(
+                track
+                    .samples
+                    .get(index)
+                    .ok_or_else(|| invalid_video(path, "HEIC sample is missing"))?
+                    .duration,
+            ),
+        };
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "composition-time tick counts fit in f64's 53-bit mantissa at practical timescales"
+        )]
+        let seconds = ticks as f64 / scale;
+        total = total.saturating_add(animation_duration_ms(seconds * 1000.0));
+    }
+    Ok(total)
 }
 
 /// Probes HEIC image sequences and still HEIC headers with bounded reads.
