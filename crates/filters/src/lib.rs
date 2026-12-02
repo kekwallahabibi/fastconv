@@ -27,7 +27,12 @@ const WEBP_MAX_AXIS: u32 = 16_383;
 const ICO_MAX_AXIS: u32 = 256;
 /// HEVC-Intra/HEIC axis and luma-sample limits.
 const HEIC_MAX_AXIS: u32 = 256 * 512;
-const HEIC_MAX_PIXELS: u64 = 4_096 * 4_096;
+/// Video-frame HEIC output limit, matching `fastconv-domain::frames`.
+const HEIC_FRAME_MAX_PIXELS: u64 = 4_096 * 4_096;
+/// Still-image HEIC output limit, shared with probe and the CPU pipeline
+/// (half of `heifer`'s 2^28-pixel cap). Applying the smaller frame limit here
+/// would reject an unfiltered image that probe admitted and the encoder accepts.
+const HEIC_STILL_MAX_PIXELS: u64 = 128 * 1024 * 1024;
 
 /// A filter chain is incompatible with a validated execution plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +178,7 @@ pub(crate) fn video_codec_limits(codec: VideoCodec) -> DimensionLimits {
         },
         VideoCodec::Heic => DimensionLimits {
             max_axis: HEIC_MAX_AXIS,
-            max_pixels: HEIC_MAX_PIXELS,
+            max_pixels: HEIC_FRAME_MAX_PIXELS,
             require_even: false,
         },
         VideoCodec::Apng | VideoCodec::Jxl | VideoCodec::Avif => DimensionLimits::UNLIMITED,
@@ -206,7 +211,7 @@ pub(crate) fn image_format_limits(format: ImageOutputFormat) -> DimensionLimits 
         },
         ImageOutputFormat::Heic => DimensionLimits {
             max_axis: HEIC_MAX_AXIS,
-            max_pixels: HEIC_MAX_PIXELS,
+            max_pixels: HEIC_STILL_MAX_PIXELS,
             require_even: false,
         },
         ImageOutputFormat::Png
@@ -854,6 +859,15 @@ mod tests {
         ));
         let png = image_plan(ImageOutputFormat::Png, 1920, 1080)?;
         assert!(validate_image_batch_plan(&png, &too_big).is_ok());
+
+        // Unfiltered still HEIC uses the shared 128 Mi-pixel probe/pipeline
+        // budget, not the smaller video-frame ceiling.
+        assert_eq!(
+            image_format_limits(ImageOutputFormat::Heic).max_pixels,
+            128 * 1024 * 1024
+        );
+        let heic = image_plan(ImageOutputFormat::Heic, 5000, 4000)?;
+        assert!(validate_image_batch_plan(&heic, &ImageFilterChain::default()).is_ok());
         Ok(())
     }
 
