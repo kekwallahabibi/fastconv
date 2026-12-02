@@ -6,6 +6,7 @@
 //! for colour and a monochrome one for alpha, producing length-prefixed NAL
 //! samples that the shared ISOBMFF muxer writes alongside the primary still.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -114,102 +115,77 @@ fn duration_us(seconds: f64) -> u64 {
     }
 }
 
-/// One-pass frame durations in seconds.
+/// One-pass HEIC sequence metadata: canvas, track id and per-frame durations.
 ///
-/// heifer 0.10 honours finite edit-list repeats in `read_sequence()` and
-/// `decode_sequence*()`, so a 3-frame clip with `loop = 3` presents 9 frames.
-/// fastconv keeps the loop count in `AnimationMeta` and must emit each stored
-/// sample once, so derive durations from the samples in display order — the
-/// pre-0.10 behaviour — instead of walking the repeat-expanded presentation
-/// list. The work is then bounded by the file's sample count, not its loop
-/// count, even for a metadata-only probe or demux.
-fn one_pass_frame_seconds(
+/// heifer 0.10's `read_sequence()` expands finite edit-list repeats before
+/// returning. Derive the metadata directly from the parsed track so the frame
+/// ceiling is checked before any repeat-aware sequence API is used. The track's
+/// `presentation()` is heifer's own bounded (`MAX_SAMPLES`) edit-aware order —
+/// the same order in which `decode_sequence*()` yields images — so keeping its
+/// first pass both matches decoded frame timing and preserves the pre-0.10
+/// "one frame per stored sample" rule; the loop count stays in `AnimationMeta`.
+fn one_pass_sequence(
     bytes: &[u8],
     path: &Path,
-    track_id: u32,
-) -> Result<Vec<f64>, PipelineError> {
+) -> Result<Option<(u32, u32, Vec<u64>)>, PipelineError> {
     let tracks = heifer::heifer_isobmff::track::parse_tracks(bytes)
         .map_err(|err| decode_error(path, format!("invalid HEIC sequence track: {err}")))?;
-    let track = tracks
-        .iter()
-        .find(|track| track.id == track_id)
-        .ok_or_else(|| decode_error(path, "HEIC sequence track not found"))?;
+    let Some(track) = tracks.into_iter().find(|track| {
+        matches!(&track.handler.0, b"pict" | b"vide")
+            && !track
+                .references
+                .iter()
+                .any(|(kind, _)| matches!(&kind.0, b"thmb" | b"auxl"))
+    }) else {
+        return Ok(None);
+    };
+    if track.width == 0 || track.height == 0 {
+        return Err(decode_error(path, "HEIC canvas has a zero width or height"));
+    }
     let scale = f64::from(track.timescale.max(1));
-    let times = track.composition_times();
-    let order = track.display_order();
-    let mut seconds = Vec::with_capacity(order.len());
-    for (rank, &index) in order.iter().enumerate() {
-        let start = *times
-            .get(index)
-            .ok_or_else(|| decode_error(path, "HEIC sample has no composition time"))?;
-        let ticks = match order.get(rank + 1) {
-            Some(&next) => {
-                let end = *times
-                    .get(next)
-                    .ok_or_else(|| decode_error(path, "HEIC sample has no composition time"))?;
-                end - start
-            }
-            None => i64::from(
-                track
-                    .samples
-                    .get(index)
-                    .ok_or_else(|| decode_error(path, "HEIC sample is missing"))?
-                    .duration,
-            ),
-        };
+    let mut seen = HashSet::new();
+    let mut durations = Vec::new();
+    for (_, ticks) in track
+        .presentation()
+        .into_iter()
+        .take_while(|(index, _)| seen.insert(*index))
+    {
         #[allow(
             clippy::cast_precision_loss,
-            reason = "composition-time tick counts fit in f64's 53-bit mantissa at practical timescales"
+            reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
         )]
-        let sample_seconds = ticks as f64 / scale;
-        seconds.push(sample_seconds);
+        let seconds = ticks as f64 / scale;
+        durations.push(duration_us(seconds));
     }
-    Ok(seconds)
+    if durations.is_empty() {
+        return Err(decode_error(
+            path,
+            "HEIC sequence has no displayable frames",
+        ));
+    }
+    if durations.len() > MAX_ANIM_FRAMES {
+        return Err(decode_error(
+            path,
+            "HEIC sequence declares too many frames to buffer safely",
+        ));
+    }
+    Ok(Some((track.width, track.height, durations)))
 }
 
 /// Lightweight metadata scan, without decoding any pixels.
 pub(crate) fn demux_heic_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    match heifer::read_sequence(&bytes) {
-        Ok(Some(sequence)) => {
-            if sequence.frames.is_empty() {
-                return Err(decode_error(path, "HEIC sequence has no frames"));
-            }
-            if sequence.width == 0 || sequence.height == 0 {
-                return Err(decode_error(path, "HEIC canvas has a zero width or height"));
-            }
-            let seconds = one_pass_frame_seconds(&bytes, path, sequence.track_id)?;
-            if seconds.is_empty() {
-                return Err(decode_error(
-                    path,
-                    "HEIC sequence has no displayable frames",
-                ));
-            }
-            if seconds.len() > MAX_ANIM_FRAMES {
-                return Err(decode_error(
-                    path,
-                    "HEIC sequence declares too many frames to buffer safely",
-                ));
-            }
-            let durations: Vec<u64> = seconds.into_iter().map(duration_us).collect();
-            Ok(animation_media(
-                sequence.width,
-                sequence.height,
-                VideoCodec::Heic,
-                &durations,
-            ))
-        }
-        Ok(None) => {
-            let (width, height) = primary_display_dimensions(&bytes)
-                .ok_or_else(|| decode_error(path, "still HEIC has no readable image dimensions"))?;
-            Ok(animation_media(
-                width,
-                height,
-                VideoCodec::Heic,
-                &[100_000_u64],
-            ))
-        }
-        Err(err) => Err(decode_error(path, format!("invalid HEIC sequence: {err}"))),
+    if let Some((width, height, durations)) = one_pass_sequence(&bytes, path)? {
+        Ok(animation_media(width, height, VideoCodec::Heic, &durations))
+    } else {
+        let (width, height) = primary_display_dimensions(&bytes)
+            .ok_or_else(|| decode_error(path, "still HEIC has no readable image dimensions"))?;
+        Ok(animation_media(
+            width,
+            height,
+            VideoCodec::Heic,
+            &[100_000_u64],
+        ))
     }
 }
 
@@ -383,29 +359,14 @@ where
     F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
 {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    let sequence = heifer::read_sequence(&bytes)
-        .map_err(|err| decode_error(path, format!("invalid HEIC sequence: {err}")))?;
-    let (width, height, durations, animated) = if let Some(sequence) = sequence {
-        let seconds = one_pass_frame_seconds(&bytes, path, sequence.track_id)?;
-        if seconds.is_empty() {
-            return Err(decode_error(
-                path,
-                "HEIC sequence has no displayable frames",
-            ));
-        }
-        if seconds.len() > MAX_ANIM_FRAMES {
-            return Err(decode_error(
-                path,
-                "animated HEIC frame count exceeds limit",
-            ));
-        }
-        let durations: Vec<u64> = seconds.into_iter().map(duration_us).collect();
-        (sequence.width, sequence.height, durations, true)
-    } else {
-        let (width, height) = primary_display_dimensions(&bytes)
-            .ok_or_else(|| decode_error(path, "still HEIC has no readable image dimensions"))?;
-        (width, height, vec![100_000_u64], false)
-    };
+    let (width, height, durations, animated) =
+        if let Some((width, height, durations)) = one_pass_sequence(&bytes, path)? {
+            (width, height, durations, true)
+        } else {
+            let (width, height) = primary_display_dimensions(&bytes)
+                .ok_or_else(|| decode_error(path, "still HEIC has no readable image dimensions"))?;
+            (width, height, vec![100_000_u64], false)
+        };
     if width == 0 || height == 0 {
         return Err(decode_error(path, "HEIC canvas has a zero width or height"));
     }

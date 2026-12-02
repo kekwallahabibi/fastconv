@@ -2598,52 +2598,56 @@ fn probe_avif_video(
     ])
 }
 
-/// One-pass duration of a HEIC sequence, in milliseconds.
+/// One-pass HEIC sequence metadata: track id, canvas and duration in ms.
 ///
-/// heifer 0.10 expands finite edit-list repeats in `read_sequence()`, so
-/// summing `sequence.frames` would count each loop's frames again on top of the
-/// separately reported `AnimationMeta::loop_count`. Derive the duration from
-/// the samples in display order — the pre-0.10 behaviour — so this boundary
-/// check never walks the repeat-expanded presentation list; its work is bounded
-/// by the file's sample count rather than its declared loop count.
-fn heic_one_pass_duration_ms(bytes: &[u8], path: &Path, track_id: u32) -> Result<u64, ProbeError> {
+/// heifer 0.10's `read_sequence()` expands finite edit-list repeats before
+/// returning; a probe only needs one pass. Derive the metadata directly from
+/// the parsed track and validate it before touching any repeat-aware sequence
+/// API. `presentation()` is heifer's bounded (`MAX_SAMPLES`) edit-aware order,
+/// matching decoder output order; keeping its first pass preserves the
+/// pre-0.10 one-frame-per-sample duration and leaves the loop count separate.
+fn heic_one_pass_video(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<Option<(u32, u32, u32, u64)>, ProbeError> {
     let tracks = heifer::heifer_isobmff::track::parse_tracks(bytes)
         .map_err(|err| invalid_video(path, format!("invalid HEIC sequence track: {err}")))?;
-    let track = tracks
-        .iter()
-        .find(|track| track.id == track_id)
-        .ok_or_else(|| invalid_video(path, "HEIC sequence track not found"))?;
+    let Some(track) = tracks.into_iter().find(|track| {
+        matches!(&track.handler.0, b"pict" | b"vide")
+            && !track
+                .references
+                .iter()
+                .any(|(kind, _)| matches!(&kind.0, b"thmb" | b"auxl"))
+    }) else {
+        return Ok(None);
+    };
+    if track.width == 0 || track.height == 0 {
+        return Err(invalid_video(
+            path,
+            "HEIC sequence has a zero width or height",
+        ));
+    }
     let scale = f64::from(track.timescale.max(1));
-    let times = track.composition_times();
-    let order = track.display_order();
+    let mut seen = HashSet::new();
     let mut total = 0_u64;
-    for (rank, &index) in order.iter().enumerate() {
-        let start = *times
-            .get(index)
-            .ok_or_else(|| invalid_video(path, "HEIC sample has no composition time"))?;
-        let ticks = match order.get(rank + 1) {
-            Some(&next) => {
-                let end = *times
-                    .get(next)
-                    .ok_or_else(|| invalid_video(path, "HEIC sample has no composition time"))?;
-                end - start
-            }
-            None => i64::from(
-                track
-                    .samples
-                    .get(index)
-                    .ok_or_else(|| invalid_video(path, "HEIC sample is missing"))?
-                    .duration,
-            ),
-        };
+    let mut count = 0_usize;
+    for (_, ticks) in track
+        .presentation()
+        .into_iter()
+        .take_while(|(index, _)| seen.insert(*index))
+    {
         #[allow(
             clippy::cast_precision_loss,
-            reason = "composition-time tick counts fit in f64's 53-bit mantissa at practical timescales"
+            reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
         )]
         let seconds = ticks as f64 / scale;
         total = total.saturating_add(animation_duration_ms(seconds * 1000.0));
+        count += 1;
     }
-    Ok(total)
+    if count == 0 {
+        return Err(invalid_video(path, "HEIC sequence has no frames"));
+    }
+    Ok(Some((track.id, track.width, track.height, total)))
 }
 
 /// Probes HEIC image sequences and still HEIC headers with bounded reads.
@@ -2653,57 +2657,48 @@ fn probe_heic_video(
     file_len: u64,
 ) -> Result<Vec<VideoStreamInfo>, ProbeError> {
     let bytes = read_bounded_file(path, file, file_len, "HEIC")?;
-    match heifer::read_sequence(&bytes) {
-        Ok(Some(sequence)) => {
-            if sequence.frames.is_empty() {
-                return Err(invalid_video(path, "HEIC sequence has no frames"));
-            }
-            validate_animation_dimensions(path, "HEIC", sequence.width, sequence.height)?;
-            let total = heic_one_pass_duration_ms(&bytes, path, sequence.track_id)?;
-            let (loop_count, has_alpha) =
-                isobmff_loop_and_alpha(&bytes, None, Some(sequence.track_id));
-            Ok(vec![
-                VideoStreamInfo::new(
-                    VideoCodec::Heic,
-                    VideoStreamKind::Video,
-                    Some(sequence.width),
-                    Some(sequence.height),
-                    None,
-                    None,
-                    1,
-                    1000,
-                    Some(total),
-                    None,
-                )
-                .with_animation(AnimationMeta::new(loop_count, has_alpha)),
-            ])
-        }
-        Ok(None) => {
-            // A still HEIC has no sequence track; reuse the still-image header
-            // probe (which parses the primary item with heifer) for dimensions
-            // and alpha, then describe it as one 100 ms frame.
-            let still = crate::probe_image_with_alpha(path)
-                .map_err(|err| invalid_video(path, format!("invalid still HEIC header: {err}")))?;
-            let width = still.dimensions.width().get();
-            let height = still.dimensions.height().get();
-            validate_animation_dimensions(path, "HEIC", width, height)?;
-            Ok(vec![
-                VideoStreamInfo::new(
-                    VideoCodec::Heic,
-                    VideoStreamKind::Video,
-                    Some(width),
-                    Some(height),
-                    None,
-                    None,
-                    1,
-                    1000,
-                    Some(100),
-                    None,
-                )
-                .with_animation(AnimationMeta::new(AnimationLoop::Infinite, still.has_alpha)),
-            ])
-        }
-        Err(err) => Err(invalid_video(path, format!("invalid HEIC sequence: {err}"))),
+    if let Some((track_id, width, height, total)) = heic_one_pass_video(&bytes, path)? {
+        validate_animation_dimensions(path, "HEIC", width, height)?;
+        let (loop_count, has_alpha) = isobmff_loop_and_alpha(&bytes, None, Some(track_id));
+        Ok(vec![
+            VideoStreamInfo::new(
+                VideoCodec::Heic,
+                VideoStreamKind::Video,
+                Some(width),
+                Some(height),
+                None,
+                None,
+                1,
+                1000,
+                Some(total),
+                None,
+            )
+            .with_animation(AnimationMeta::new(loop_count, has_alpha)),
+        ])
+    } else {
+        // A still HEIC has no sequence track; reuse the still-image header
+        // probe (which parses the primary item with heifer) for dimensions
+        // and alpha, then describe it as one 100 ms frame.
+        let still = crate::probe_image_with_alpha(path)
+            .map_err(|err| invalid_video(path, format!("invalid still HEIC header: {err}")))?;
+        let width = still.dimensions.width().get();
+        let height = still.dimensions.height().get();
+        validate_animation_dimensions(path, "HEIC", width, height)?;
+        Ok(vec![
+            VideoStreamInfo::new(
+                VideoCodec::Heic,
+                VideoStreamKind::Video,
+                Some(width),
+                Some(height),
+                None,
+                None,
+                1,
+                1000,
+                Some(100),
+                None,
+            )
+            .with_animation(AnimationMeta::new(AnimationLoop::Infinite, still.has_alpha)),
+        ])
     }
 }
 
