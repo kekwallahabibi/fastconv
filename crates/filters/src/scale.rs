@@ -1011,6 +1011,12 @@ impl Yuv420Resizer {
                     dst_u.capacity().max(c_len),
                     dst_v.capacity().max(c_len),
                     repacking,
+                    // The backend retains its alpha and convolution images across
+                    // calls; an earlier resize can leave them large while this
+                    // identity copy needs no workspace, so they must count in
+                    // the identity budget too.
+                    self.backend.alpha,
+                    self.backend.conv,
                 ],
                 cap,
             )?;

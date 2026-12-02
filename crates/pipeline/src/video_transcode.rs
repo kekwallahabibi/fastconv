@@ -3591,13 +3591,33 @@ fn file_timeline_origin(
 
 /// Applies an active spatial filter to every decoded YUV420 frame, preserving
 /// colour and timing. One reusable destination is shared by the whole stream.
+/// Sum of one frame's three planar YUV420 buffers.
+fn frame_yuv_bytes(frame: &Yuv420Frame) -> u64 {
+    u64::try_from(frame.y.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(frame.u.len()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(frame.v.len()).unwrap_or(u64::MAX))
+}
+
+/// Resizes every decoded frame in place. During each frame's resize the source
+/// planes and the reusable destination planes are live at the same time, on top
+/// of every frame already resized, so that mixed live set must stay inside the
+/// per-track decoded-byte budget rather than being counted once after the fact.
 fn scale_yuv420_frames<F: SpatialFilter>(
+    source: &Path,
     frames: &mut [Yuv420Frame],
     filter: &F,
     state: &mut F::State,
 ) -> Result<(), PipelineError> {
     let mut destination = Yuv420Destination::default();
+    let mut resized_bytes: u64 = 0;
     for frame in frames.iter_mut() {
+        let source_bytes = frame_yuv_bytes(frame);
+        let destination_bytes = frame_yuv_bytes_destination(&destination);
+        let live = resized_bytes
+            .saturating_add(source_bytes)
+            .saturating_add(destination_bytes);
+        enforce_decoded_budget(source, live)?;
         filter.filter_yuv420(
             state,
             &mut destination,
@@ -3617,8 +3637,18 @@ fn scale_yuv420_frames<F: SpatialFilter>(
         std::mem::swap(&mut destination.v, &mut frame.v);
         std::mem::swap(&mut destination.width, &mut frame.width);
         std::mem::swap(&mut destination.height, &mut frame.height);
+        resized_bytes = resized_bytes.saturating_add(frame_yuv_bytes(frame));
     }
     Ok(())
+}
+
+/// Byte length of the reusable destination buffer's currently allocated planes.
+/// Zero until the first resize has run.
+fn frame_yuv_bytes_destination(dst: &Yuv420Destination) -> u64 {
+    u64::try_from(dst.y.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(dst.u.len()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(dst.v.len()).unwrap_or(u64::MAX))
 }
 
 // Track-by-track dispatch keeps copy/encode decisions explicit per codec.
@@ -4030,7 +4060,7 @@ fn transcode_file<F: SpatialFilter>(
                         let mut frames = frames;
                         if filter.is_active()
                             && let Err(err) =
-                                scale_yuv420_frames(&mut frames, filter, &mut filter_state)
+                                scale_yuv420_frames(source, &mut frames, filter, &mut filter_state)
                         {
                             video_error = Some(err);
                             break 'video;
