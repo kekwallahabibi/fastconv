@@ -50,6 +50,8 @@ pub enum FilterError {
     ConformRequiresFps,
     /// A source FPS was non-finite or not strictly positive.
     InvalidSourceFps { raw: String },
+    /// An audio speed mode was selected without a speed factor to apply to.
+    AudioSpeedModeRequiresSpeed,
 }
 
 impl fmt::Display for FilterError {
@@ -103,6 +105,9 @@ impl fmt::Display for FilterError {
             Self::InvalidSourceFps { raw } => {
                 write!(f, "source fps must be finite and positive, got {raw}")
             }
+            Self::AudioSpeedModeRequiresSpeed => f.write_str(
+                "an audio speed mode requires a speed factor; use preserve-pitch or set --speed",
+            ),
         }
     }
 }
@@ -268,8 +273,9 @@ impl ScaleSpec {
                     });
                 }
                 let width = aligned_within(width, align, max);
-                let height = mul_div_round(u128::from(src_h), width, u128::from(src_w));
-                (width, aligned_within(height, align, max))
+                let height =
+                    mul_div_round_aligned(u128::from(src_h), width, u128::from(src_w), align);
+                (width, clamp_aligned(height, align, max))
             }
             Self::FitHeight { height } => {
                 let requested = height.get();
@@ -282,8 +288,9 @@ impl ScaleSpec {
                     });
                 }
                 let height = aligned_within(height, align, max);
-                let width = mul_div_round(u128::from(src_w), height, u128::from(src_h));
-                (aligned_within(width, align, max), height)
+                let width =
+                    mul_div_round_aligned(u128::from(src_w), height, u128::from(src_h), align);
+                (clamp_aligned(width, align, max), height)
             }
             Self::FitBox {
                 max_width,
@@ -346,21 +353,35 @@ fn resolve_fit_box(
     let box_h = u128::from(max_height.get());
     let bound_w = (box_w.min(max) / align) * align;
     let bound_h = (box_h.min(max) / align) * align;
-    let (width, height) = if mul_div_round(src_h, bound_w, src_w) <= bound_h {
-        (bound_w, mul_div_round(src_h, bound_w, src_w))
+    // Round the aspect-derived axis straight to an aligned multiple before
+    // clamping; rounding to a pixel first can push it past the box by one
+    // alignment step. Compare the unclamped ideal to pick the limiting axis.
+    let ideal_h = mul_div_round_aligned(src_h, bound_w, src_w, align);
+    let (width, height) = if ideal_h <= bound_h {
+        (bound_w, clamp_aligned(ideal_h, align, bound_h))
     } else {
-        (mul_div_round(src_w, bound_h, src_h), bound_h)
+        let ideal_w = mul_div_round_aligned(src_w, bound_h, src_h, align);
+        (clamp_aligned(ideal_w, align, bound_w), bound_h)
     };
-    Ok((
-        aligned_within(width, align, bound_w),
-        aligned_within(height, align, bound_h),
-    ))
+    Ok((width, height))
 }
 
-/// `(a * b / c)` rounded to the nearest integer, using wide arithmetic so
-/// two `u32` axes can never overflow before the division.
-fn mul_div_round(a: u128, b: u128, c: u128) -> u128 {
-    (a * b + c / 2) / c
+/// `(a * b / c)` rounded directly to the nearest multiple of `alignment`,
+/// using wide arithmetic so two `u32` axes and the alignment cannot overflow.
+///
+/// Rounding to a whole pixel first and then aligning would shift the result
+/// by up to half an alignment step (e.g. an ideal height of 562.5 at alignment
+/// 2 would become 564 instead of 562).
+fn mul_div_round_aligned(a: u128, b: u128, c: u128, alignment: u128) -> u128 {
+    let denominator = c * alignment;
+    ((a * b + denominator / 2) / denominator) * alignment
+}
+
+/// Clamps an already-aligned value into `alignment..=max`, never exceeding
+/// the largest aligned multiple at or below `max`.
+fn clamp_aligned(value: u128, alignment: u128, max: u128) -> u128 {
+    let max_aligned = (max / alignment) * alignment;
+    value.clamp(alignment, max_aligned.max(alignment))
 }
 
 /// Rounds `value` to the nearest multiple of `alignment`, clamped into
@@ -373,8 +394,7 @@ fn aligned_within(value: u128, alignment: u128, max: u128) -> u128 {
     } else {
         quotient
     };
-    let max_aligned = (max / alignment) * alignment;
-    (nearest * alignment).clamp(alignment, max_aligned.max(alignment))
+    clamp_aligned(nearest * alignment, alignment, max)
 }
 
 impl fmt::Display for ScaleSpec {
@@ -944,9 +964,21 @@ pub struct AudioFilterChain {
 }
 
 impl AudioFilterChain {
-    #[must_use]
-    pub const fn new(speed: Option<SpeedFactor>, speed_mode: AudioSpeedMode) -> Self {
-        Self { speed, speed_mode }
+    /// Builds a chain, rejecting a speed mode that has no speed factor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::AudioSpeedModeRequiresSpeed`] when `speed_mode`
+    /// is `Resample` but `speed` is `None`; that state has no effect and is
+    /// illegal for both plan validators.
+    pub fn new(
+        speed: Option<SpeedFactor>,
+        speed_mode: AudioSpeedMode,
+    ) -> Result<Self, FilterError> {
+        if speed.is_none() && speed_mode != AudioSpeedMode::PreservePitch {
+            return Err(FilterError::AudioSpeedModeRequiresSpeed);
+        }
+        Ok(Self { speed, speed_mode })
     }
 
     #[must_use]
@@ -1104,6 +1136,28 @@ mod tests {
         assert!(dims.height().get() <= 1000);
         assert_eq!(dims.width().get() % 7, 0);
         assert_eq!(dims.height().get() % 7, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn derived_axis_rounds_directly_to_alignment() -> Result<(), String> {
+        // Ideal height is 562.5: the nearest even multiple is 562, not 564
+        // (what rounding to 563 and then aligning would produce).
+        let dims = ScaleSpec::FitWidth { width: nz(1000)? }
+            .resolve(1920, 1080, 2, 4096)
+            .map_err(|e| e.to_string())?;
+        assert_eq!((dims.width().get(), dims.height().get()), (1000, 562));
+
+        let dims = ScaleSpec::FitHeight { height: nz(562)? }
+            .resolve(1920, 1080, 2, 4096)
+            .map_err(|e| e.to_string())?;
+        assert_eq!((dims.width().get(), dims.height().get()), (1000, 562));
+
+        // Exact aspect cases are unchanged.
+        let dims = ScaleSpec::FitWidth { width: nz(640)? }
+            .resolve(1920, 1080, 2, 4096)
+            .map_err(|e| e.to_string())?;
+        assert_eq!((dims.width().get(), dims.height().get()), (640, 360));
         Ok(())
     }
 
@@ -1347,7 +1401,8 @@ mod tests {
         let audio = AudioFilterChain::default();
         assert!(audio.is_empty());
         let audio =
-            AudioFilterChain::new(Some(SpeedFactor::parse("2x")?), AudioSpeedMode::Resample);
+            AudioFilterChain::new(Some(SpeedFactor::parse("2x")?), AudioSpeedMode::Resample)?;
+        assert!(AudioFilterChain::new(None, AudioSpeedMode::Resample).is_err());
         assert!(!audio.is_empty());
         assert_eq!(audio.speed(), Some(SpeedFactor::parse("2x")?));
         assert_eq!(audio.speed_mode(), AudioSpeedMode::Resample);

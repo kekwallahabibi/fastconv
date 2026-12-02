@@ -343,7 +343,7 @@ fn is_audio_timing_filter(video: &VideoFilterChain, audio: &AudioFilterChain) ->
         video.temporal(),
         Some(TemporalFilter::Speed { .. } | TemporalFilter::ConformFps { .. })
     );
-    video_timing || audio.speed().is_some()
+    video_timing || audio.speed().is_some() || audio.speed_mode() != AudioSpeedMode::PreservePitch
 }
 
 /// Validates one transcode item against the filter chains that would run on it.
@@ -369,6 +369,12 @@ pub fn validate_video_transcode_item(
         });
     }
     validate_nvdec_zero_copy(item.decode_mode(), video, item.target())?;
+
+    // A copied track is never decoded or encoded, so its declared dimensions
+    // pass through untouched; encoder geometry rules do not apply to it.
+    if item.video_action() == VideoTrackAction::Copy {
+        return Ok(());
+    }
 
     if let Some(src) = source_dimensions(item, video.scale())? {
         let (label, limits) = video_limits_for_item(item);
@@ -423,9 +429,9 @@ pub fn validate_image_batch_plan(
 
 /// Validates an audio batch plan against its filter chain.
 ///
-/// Audio batches have no copy path, so timing filters are legal here. A speed
-/// mode without a speed factor does nothing and is rejected as an illegal
-/// combination rather than being silently ignored.
+/// Audio batches have no copy path, so timing filters are legal here. The
+/// chain constructor already rejects a speed mode without a speed factor;
+/// this check stays as defense in depth for any chain that reaches it.
 ///
 /// # Errors
 ///
@@ -608,7 +614,7 @@ mod tests {
         let audio = AudioFilterChain::new(
             Some(SpeedFactor::new(2.0).map_err(|e| e.to_string())?),
             AudioSpeedMode::Resample,
-        );
+        )?;
         assert!(matches!(
             validate_video_remux_filters(&plan, &VideoFilterChain::default(), &audio),
             Err(FilterValidationError::FiltersOnRemux { .. })
@@ -642,7 +648,7 @@ mod tests {
         let audio = AudioFilterChain::new(
             Some(SpeedFactor::new(2.0).map_err(|e| e.to_string())?),
             AudioSpeedMode::PreservePitch,
-        );
+        )?;
         assert!(matches!(
             validate_video_transcode_plan(&plan, &VideoFilterChain::default(), &audio),
             Err(FilterValidationError::AudioTimingFilterOnStreamCopy { .. })
@@ -672,6 +678,33 @@ mod tests {
         );
         assert!(
             validate_video_transcode_plan(&plan, &resample, &AudioFilterChain::default()).is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stream_copy_passes_source_geometry_through_unchanged() -> Result<(), String> {
+        // A copy item is never encoded, so even odd dimensions that would
+        // violate a 4:2:0 encoder are valid pass-through geometry.
+        let item = VideoTranscodeItem::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mkv"),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mkv,
+            vec![stream(VideoCodec::H264, 1921, 1081)],
+            VideoTrackAction::Copy,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )
+        .map_err(|err| err.to_string())?;
+        let plan = VideoTranscodePlan::new(vec![item], workers()).map_err(|err| err.to_string())?;
+        assert!(
+            validate_video_transcode_plan(
+                &plan,
+                &VideoFilterChain::default(),
+                &AudioFilterChain::default()
+            )
+            .is_ok()
         );
         Ok(())
     }
@@ -825,18 +858,14 @@ mod tests {
     }
 
     #[test]
-    fn audio_batch_rejects_orphan_speed_mode() -> Result<(), String> {
+    fn audio_chain_rejects_orphan_speed_mode_at_construction() -> Result<(), String> {
         let plan = audio_plan()?;
         assert!(validate_audio_batch_plan(&plan, &AudioFilterChain::default()).is_ok());
-        let orphan = AudioFilterChain::new(None, AudioSpeedMode::Resample);
-        assert!(matches!(
-            validate_audio_batch_plan(&plan, &orphan),
-            Err(FilterValidationError::InvalidAudioFilter { .. })
-        ));
+        assert!(AudioFilterChain::new(None, AudioSpeedMode::Resample).is_err());
         let speed = AudioFilterChain::new(
             Some(SpeedFactor::new(2.0).map_err(|e| e.to_string())?),
             AudioSpeedMode::Resample,
-        );
+        )?;
         assert!(validate_audio_batch_plan(&plan, &speed).is_ok());
         Ok(())
     }
