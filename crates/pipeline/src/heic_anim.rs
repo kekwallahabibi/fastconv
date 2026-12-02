@@ -6,7 +6,6 @@
 //! for colour and a monochrome one for alpha, producing length-prefixed NAL
 //! samples that the shared ISOBMFF muxer writes alongside the primary still.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -115,15 +114,76 @@ fn duration_us(seconds: f64) -> u64 {
     }
 }
 
+/// One pass through the edit list: the frames heifer presents in a single play,
+/// including duplicates within the pass (e.g. a C029-style [0,1,0,1,2,3]). This
+/// is the same order `decode_sequence*()` decodes, so timing and images stay
+/// paired. A leading empty edit is start delay, not part of the first play's
+/// duration; an empty edit with nothing shown before it contributes nothing.
+fn first_pass_presentation(track: &heifer::heifer_isobmff::track::Track) -> Vec<(usize, u64)> {
+    let times = track.composition_times();
+    let order = track.display_order();
+    let spans: Vec<(usize, i64, i64)> = order
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let start = times[i];
+            let end = order.get(k + 1).map_or_else(
+                || start.saturating_add(i64::from(track.samples[i].duration)),
+                |&next| times[next],
+            );
+            (i, start, end)
+        })
+        .collect();
+    let mut out: Vec<(usize, u64)> = Vec::new();
+    for edit in &track.edits {
+        if edit.media_time < 0 {
+            // Empty edit: holds the previous frame, or is a leading start delay.
+            if let Some(last) = out.last_mut() {
+                last.1 = last.1.saturating_add(edit.duration);
+            }
+            continue;
+        }
+        let start = edit.media_time;
+        let first = spans.partition_point(|&(_, _, e)| e <= start);
+        if edit.dwell {
+            if let Some(&(i, ..)) = spans[first..]
+                .iter()
+                .find(|&&(_, s, e)| s <= start && start < e)
+            {
+                out.push((i, edit.duration));
+            }
+            continue;
+        }
+        let end = start.saturating_add(i64::try_from(edit.duration).unwrap_or(i64::MAX));
+        for &(i, s, e) in &spans[first..] {
+            if s >= end {
+                break;
+            }
+            let (from, to) = (s.max(start), e.min(end));
+            if from < to {
+                out.push((i, from.abs_diff(to)));
+            }
+        }
+    }
+    if out.is_empty() {
+        // No edit, or none that selects a picture: show the media as it is.
+        out = spans
+            .iter()
+            .map(|&(i, s, e)| (i, s.abs_diff(e.max(s))))
+            .collect();
+    }
+    out
+}
+
 /// One-pass HEIC sequence metadata: canvas, track id and per-frame durations.
 ///
 /// heifer 0.10's `read_sequence()` expands finite edit-list repeats before
 /// returning. Derive the metadata directly from the parsed track so the frame
-/// ceiling is checked before any repeat-aware sequence API is used. The track's
-/// `presentation()` is heifer's own bounded (`MAX_SAMPLES`) edit-aware order —
-/// the same order in which `decode_sequence*()` yields images — so keeping its
-/// first pass both matches decoded frame timing and preserves the pre-0.10
-/// "one frame per stored sample" rule; the loop count stays in `AnimationMeta`.
+/// ceiling is checked before any repeat-aware sequence API is used. `first_pass_presentation`
+/// is heifer's edit-aware order for a single play — the same order in which
+/// `decode_sequence*()` yields images — so keeping its first pass both matches
+/// decoded frame timing and preserves the pre-0.10 "one frame per stored sample"
+/// rule; the loop count stays in `AnimationMeta`.
 fn one_pass_sequence(
     bytes: &[u8],
     path: &Path,
@@ -143,13 +203,8 @@ fn one_pass_sequence(
         return Err(decode_error(path, "HEIC canvas has a zero width or height"));
     }
     let scale = f64::from(track.timescale.max(1));
-    let mut seen = HashSet::new();
     let mut durations = Vec::new();
-    for (_, ticks) in track
-        .presentation()
-        .into_iter()
-        .take_while(|(index, _)| seen.insert(*index))
-    {
+    for (_, ticks) in first_pass_presentation(&track) {
         #[allow(
             clippy::cast_precision_loss,
             reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"

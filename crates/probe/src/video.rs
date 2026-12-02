@@ -2598,13 +2598,74 @@ fn probe_avif_video(
     ])
 }
 
+/// One pass through the edit list: the frames heifer presents in a single play,
+/// including duplicates within the pass (e.g. a C029-style [0,1,0,1,2,3]). This
+/// is the same order `decode_sequence*()` decodes, so timing and images stay
+/// paired. A leading empty edit is start delay, not part of the first play's
+/// duration; an empty edit with nothing shown before it contributes nothing.
+fn first_pass_presentation(track: &heifer::heifer_isobmff::track::Track) -> Vec<(usize, u64)> {
+    let times = track.composition_times();
+    let order = track.display_order();
+    let spans: Vec<(usize, i64, i64)> = order
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let start = times[i];
+            let end = order.get(k + 1).map_or_else(
+                || start.saturating_add(i64::from(track.samples[i].duration)),
+                |&next| times[next],
+            );
+            (i, start, end)
+        })
+        .collect();
+    let mut out: Vec<(usize, u64)> = Vec::new();
+    for edit in &track.edits {
+        if edit.media_time < 0 {
+            // Empty edit: holds the previous frame, or is a leading start delay.
+            if let Some(last) = out.last_mut() {
+                last.1 = last.1.saturating_add(edit.duration);
+            }
+            continue;
+        }
+        let start = edit.media_time;
+        let first = spans.partition_point(|&(_, _, e)| e <= start);
+        if edit.dwell {
+            if let Some(&(i, ..)) = spans[first..]
+                .iter()
+                .find(|&&(_, s, e)| s <= start && start < e)
+            {
+                out.push((i, edit.duration));
+            }
+            continue;
+        }
+        let end = start.saturating_add(i64::try_from(edit.duration).unwrap_or(i64::MAX));
+        for &(i, s, e) in &spans[first..] {
+            if s >= end {
+                break;
+            }
+            let (from, to) = (s.max(start), e.min(end));
+            if from < to {
+                out.push((i, from.abs_diff(to)));
+            }
+        }
+    }
+    if out.is_empty() {
+        // No edit, or none that selects a picture: show the media as it is.
+        out = spans
+            .iter()
+            .map(|&(i, s, e)| (i, s.abs_diff(e.max(s))))
+            .collect();
+    }
+    out
+}
+
 /// One-pass HEIC sequence metadata: track id, canvas and duration in ms.
 ///
 /// heifer 0.10's `read_sequence()` expands finite edit-list repeats before
 /// returning; a probe only needs one pass. Derive the metadata directly from
 /// the parsed track and validate it before touching any repeat-aware sequence
-/// API. `presentation()` is heifer's bounded (`MAX_SAMPLES`) edit-aware order,
-/// matching decoder output order; keeping its first pass preserves the
+/// API. `first_pass_presentation` is heifer's edit-aware order for a single
+/// play, matching decoder output order; keeping its first pass preserves the
 /// pre-0.10 one-frame-per-sample duration and leaves the loop count separate.
 fn heic_one_pass_video(
     bytes: &[u8],
@@ -2628,14 +2689,9 @@ fn heic_one_pass_video(
         ));
     }
     let scale = f64::from(track.timescale.max(1));
-    let mut seen = HashSet::new();
     let mut total = 0_u64;
     let mut count = 0_usize;
-    for (_, ticks) in track
-        .presentation()
-        .into_iter()
-        .take_while(|(index, _)| seen.insert(*index))
-    {
+    for (_, ticks) in first_pass_presentation(&track) {
         #[allow(
             clippy::cast_precision_loss,
             reason = "edit-list tick counts fit in f64's 53-bit mantissa at practical timescales"
@@ -6724,6 +6780,287 @@ mod tests {
             assert_eq!(ext.source(), audio.as_path());
             assert_eq!(item.audio_action(), expected_action);
         }
+        Ok(())
+    }
+
+    /// Builds a minimal ISOBMFF file with one `pict` track and a custom edit list,
+    /// so `parse_tracks` (and thus `first_pass_presentation`) can be exercised
+    /// without constructing heifer's non-exhaustive `Edit`/`Sample` types directly.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines,
+        clippy::similar_names
+    )]
+    fn build_test_heic(
+        timescale: u32,
+        width: u32,
+        height: u32,
+        edits: &[(i64, u64, bool)], // (media_time, duration, dwell)
+        sample_durations: &[u32],
+        composition_offsets: &[i32],
+    ) -> Vec<u8> {
+        let full_box = |kind: &[u8; 4], version: u8, flags: u32, payload: &[u8]| -> Vec<u8> {
+            let mut body = Vec::with_capacity(payload.len().saturating_add(4));
+            body.push(version);
+            body.push(u8::try_from((flags >> 16) & 0xFF).unwrap_or(0));
+            body.push(u8::try_from((flags >> 8) & 0xFF).unwrap_or(0));
+            body.push(u8::try_from(flags & 0xFF).unwrap_or(0));
+            body.extend_from_slice(payload);
+            let size = 8_usize.saturating_add(body.len());
+            let mut out = Vec::with_capacity(size);
+            out.extend_from_slice(&(u32::try_from(size).unwrap_or(u32::MAX)).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(&body);
+            out
+        };
+        let box_bytes = |kind: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let size = 8_usize.saturating_add(payload.len());
+            let mut out = Vec::with_capacity(size);
+            out.extend_from_slice(&(u32::try_from(size).unwrap_or(u32::MAX)).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        };
+
+        let total_duration: u32 = sample_durations.iter().sum();
+        let sample_count = sample_durations.len() as u32;
+        let repeat = edits.iter().any(|(_, _, r)| *r);
+
+        // mvhd
+        let mut mvhd_body = Vec::new();
+        mvhd_body.extend_from_slice(&0_u32.to_be_bytes()); // creation
+        mvhd_body.extend_from_slice(&0_u32.to_be_bytes()); // modification
+        mvhd_body.extend_from_slice(&timescale.to_be_bytes()); // timescale
+        mvhd_body.extend_from_slice(&total_duration.to_be_bytes()); // duration
+
+        // tkhd
+        let mut tkhd_body = Vec::new();
+        tkhd_body.extend_from_slice(&0_u32.to_be_bytes()); // creation
+        tkhd_body.extend_from_slice(&0_u32.to_be_bytes()); // modification
+        tkhd_body.extend_from_slice(&1_u32.to_be_bytes()); // id
+        tkhd_body.extend_from_slice(&0_u32.to_be_bytes()); // reserved
+        tkhd_body.extend_from_slice(&total_duration.to_be_bytes()); // duration
+        tkhd_body.extend_from_slice(&[0u8; 52]); // reserved, layer, group, volume, reserved, matrix
+        tkhd_body.extend_from_slice(&(width << 16).to_be_bytes()); // width
+        tkhd_body.extend_from_slice(&(height << 16).to_be_bytes()); // height
+
+        // mdhd
+        let mut mdhd_body = Vec::new();
+        mdhd_body.extend_from_slice(&0_u32.to_be_bytes()); // creation
+        mdhd_body.extend_from_slice(&0_u32.to_be_bytes()); // modification
+        mdhd_body.extend_from_slice(&timescale.to_be_bytes()); // timescale
+
+        // elst
+        let mut elst_body = Vec::new();
+        elst_body.extend_from_slice(&(edits.len() as u32).to_be_bytes()); // entry count
+        for &(media_time, duration, dwell) in edits {
+            elst_body.extend_from_slice(&u32::try_from(duration).unwrap_or(u32::MAX).to_be_bytes());
+            elst_body.extend_from_slice(
+                &u32::try_from(media_time).unwrap_or(u32::MAX).to_be_bytes(), // i64 as u32 bits
+            );
+            let rate = u16::from(!dwell);
+            elst_body.extend_from_slice(&rate.to_be_bytes());
+            elst_body.extend_from_slice(&0_u16.to_be_bytes());
+        }
+
+        // hdlr
+        let mut hdlr_body = Vec::new();
+        hdlr_body.extend_from_slice(&0_u32.to_be_bytes()); // pre_defined
+        hdlr_body.extend_from_slice(b"pict");
+
+        // stsd: one hvc1 entry with exactly 78 bytes of visual sample entry,
+        // so `entry.content.get(78..)` is empty and `child()` finds no hvcc/auxi.
+        let hvc1_entry = [0u8; 78];
+        let stsd_entries = box_bytes(b"hvc1", &hvc1_entry);
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&1_u32.to_be_bytes()); // entry count
+        stsd_body.extend_from_slice(&stsd_entries);
+
+        // stsz
+        let mut stsz_body = Vec::new();
+        stsz_body.extend_from_slice(&0_u32.to_be_bytes()); // uniform = 0
+        stsz_body.extend_from_slice(&sample_count.to_be_bytes()); // sample count
+        for _ in 0..sample_count {
+            stsz_body.extend_from_slice(&100_u32.to_be_bytes());
+        }
+
+        // stco
+        let mut stco_body = Vec::new();
+        stco_body.extend_from_slice(&1_u32.to_be_bytes()); // count
+        stco_body.extend_from_slice(&0_u32.to_be_bytes()); // offset
+
+        // stsc
+        let mut stsc_body = Vec::new();
+        stsc_body.extend_from_slice(&1_u32.to_be_bytes()); // count
+        stsc_body.extend_from_slice(&1_u32.to_be_bytes()); // first chunk
+        stsc_body.extend_from_slice(&sample_count.to_be_bytes()); // samples per chunk
+        stsc_body.extend_from_slice(&1_u32.to_be_bytes()); // sample description index
+
+        // stts
+        let mut stts_body = Vec::new();
+        stts_body.extend_from_slice(&1_u32.to_be_bytes()); // count
+        stts_body.extend_from_slice(&sample_count.to_be_bytes()); // run
+        stts_body.extend_from_slice(&sample_durations[0].to_be_bytes()); // delta
+
+        // ctts
+        let mut ctts_body = Vec::new();
+        ctts_body.extend_from_slice(&1_u32.to_be_bytes()); // count
+        ctts_body.extend_from_slice(&sample_count.to_be_bytes()); // run
+        for &off in composition_offsets {
+            ctts_body.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // stss: all sync samples
+        let mut stss_body = Vec::new();
+        stss_body.extend_from_slice(&sample_count.to_be_bytes()); // count
+        for i in 0..sample_count {
+            stss_body.extend_from_slice(&(i + 1).to_be_bytes());
+        }
+
+        let stbl = box_bytes(
+            b"stbl",
+            &[
+                full_box(b"stsd", 0, 0, &stsd_body),
+                full_box(b"stsz", 0, 0, &stsz_body),
+                full_box(b"stco", 0, 0, &stco_body),
+                full_box(b"stsc", 0, 0, &stsc_body),
+                full_box(b"stts", 0, 0, &stts_body),
+                full_box(b"ctts", 0, 0, &ctts_body),
+                full_box(b"stss", 0, 0, &stss_body),
+            ]
+            .concat(),
+        );
+        let mut mdia = Vec::new();
+        mdia.extend_from_slice(&full_box(b"mdhd", 0, 0, &mdhd_body));
+        mdia.extend_from_slice(&full_box(b"hdlr", 0, 0, &hdlr_body));
+        mdia.extend_from_slice(&box_bytes(b"minf", &stbl));
+
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&full_box(b"tkhd", 0, 0, &tkhd_body));
+        if !edits.is_empty() {
+            // heifer looks for `edts` as a direct child of `trak`, not inside `mdia`.
+            trak.extend_from_slice(&box_bytes(
+                b"edts",
+                &full_box(b"elst", 0, u32::from(repeat), &elst_body),
+            ));
+        }
+        trak.extend_from_slice(&box_bytes(b"mdia", &mdia));
+
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&full_box(b"mvhd", 0, 0, &mvhd_body));
+        moov.extend_from_slice(&box_bytes(b"trak", &trak));
+
+        box_bytes(b"moov", &moov)
+    }
+
+    /// C029-style: one pass presents [0, 1, 0, 1, 2, 3]; duplicates within the
+    /// pass must be kept, not cut at the first repeated sample.
+    #[test]
+    fn first_pass_keeps_duplicates_within_pass() -> Result<(), ProbeError> {
+        let bytes = build_test_heic(
+            100,
+            32,
+            32,
+            &[
+                (0, 1, false),
+                (1, 1, false),
+                (0, 1, false),
+                (1, 1, false),
+                (2, 1, false),
+                (3, 1, false),
+            ],
+            &[1, 1, 1, 1],
+            &[0, 1, 2, 3],
+        );
+        let tracks = heifer::heifer_isobmff::track::parse_tracks(&bytes).map_err(|err| {
+            ProbeError::InvalidVideo {
+                path: PathBuf::from("test"),
+                reason: err.to_string(),
+            }
+        })?;
+        let track = tracks.into_iter().next().ok_or(ProbeError::InvalidVideo {
+            path: PathBuf::from("test"),
+            reason: "no track".to_string(),
+        })?;
+        let pass = first_pass_presentation(&track);
+        let indices: Vec<usize> = pass.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, vec![0, 1, 0, 1, 2, 3]);
+        Ok(())
+    }
+
+    /// A leading empty edit is start delay, not part of the first play's duration.
+    #[test]
+    fn first_pass_leading_empty_edit_is_start_delay() -> Result<(), ProbeError> {
+        let bytes = build_test_heic(
+            100,
+            32,
+            32,
+            &[(-1, 1, false), (0, 1, false), (1, 1, false), (2, 1, false)],
+            &[1, 1, 1],
+            &[0, 1, 2],
+        );
+        let tracks = heifer::heifer_isobmff::track::parse_tracks(&bytes).map_err(|err| {
+            ProbeError::InvalidVideo {
+                path: PathBuf::from("test"),
+                reason: err.to_string(),
+            }
+        })?;
+        let track = tracks.into_iter().next().ok_or(ProbeError::InvalidVideo {
+            path: PathBuf::from("test"),
+            reason: "no track".to_string(),
+        })?;
+        let pass = first_pass_presentation(&track);
+        let indices: Vec<usize> = pass.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, vec![0, 1, 2]);
+        let total_ticks: u64 = pass.iter().map(|(_, t)| t).sum();
+        assert_eq!(total_ticks, 3);
+        Ok(())
+    }
+
+    /// A non-repeating list that dwells on A then plays A,B,C yields [A,A,B,C].
+    #[test]
+    fn first_pass_dwell_then_sequence() -> Result<(), ProbeError> {
+        let bytes = build_test_heic(
+            100,
+            32,
+            32,
+            &[(0, 1, true), (0, 1, false), (1, 1, false), (2, 1, false)],
+            &[1, 1, 1],
+            &[0, 1, 2],
+        );
+        let tracks = heifer::heifer_isobmff::track::parse_tracks(&bytes).map_err(|err| {
+            ProbeError::InvalidVideo {
+                path: PathBuf::from("test"),
+                reason: err.to_string(),
+            }
+        })?;
+        let track = tracks.into_iter().next().ok_or(ProbeError::InvalidVideo {
+            path: PathBuf::from("test"),
+            reason: "no track".to_string(),
+        })?;
+        let pass = first_pass_presentation(&track);
+        let indices: Vec<usize> = pass.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, vec![0, 0, 1, 2]);
+        Ok(())
+    }
+
+    /// Without an edit list, all samples are shown in display order.
+    #[test]
+    fn first_pass_no_edit_shows_all_samples() -> Result<(), ProbeError> {
+        let bytes = build_test_heic(100, 32, 32, &[], &[1, 1, 1], &[0, 1, 2]);
+        let tracks = heifer::heifer_isobmff::track::parse_tracks(&bytes).map_err(|err| {
+            ProbeError::InvalidVideo {
+                path: PathBuf::from("test"),
+                reason: err.to_string(),
+            }
+        })?;
+        let track = tracks.into_iter().next().ok_or(ProbeError::InvalidVideo {
+            path: PathBuf::from("test"),
+            reason: "no track".to_string(),
+        })?;
+        let pass = first_pass_presentation(&track);
+        let indices: Vec<usize> = pass.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, vec![0, 1, 2]);
         Ok(())
     }
 }
