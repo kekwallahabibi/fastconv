@@ -2939,7 +2939,9 @@ where
     // The PCM filter only exists to retime audio against a changed video
     // timeline. With no speed change it must not initialize state, copy PCM,
     // or clamp samples; the decoded stream goes straight to the resampler.
-    let run_filter = speed_changed && audio_filter.is_active();
+    // This is the same predicate used by admission in `transcode_file`, so a
+    // filter admitted for speed sync always receives its speed override here.
+    let run_filter = audio_speed_sync_eligible(audio_filter, speed_changed);
 
     let queue_batch = |batch: &mut Vec<ContainerPacket>| {
         if batch.is_empty() || cancelled.load(Ordering::Acquire) {
@@ -3401,6 +3403,161 @@ pub(crate) fn speed_scaled_shift(
     }
     let scaled = (visible_start.saturating_sub(min_visible_origin)) as f64 / effective_speed;
     scaled.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+}
+
+/// A filtered audio stream can only follow a changed video timeline when the
+/// filter both runs (`is_active`) and retimes PCM itself (`supports_speed_sync`).
+/// Admission and the streaming encoder share this predicate: a filter that
+/// advertises support while reporting inactive would be admitted yet never
+/// receive the override, leaving only the track origin shifted while the PCM
+/// kept its original length.
+fn audio_speed_sync_eligible<A: AudioPcmFilter>(audio_filter: &A, speed_changed: bool) -> bool {
+    speed_changed && audio_filter.supports_speed_sync() && audio_filter.is_active()
+}
+
+/// Validates a kept-audio retiming factor before any worker starts. A conform
+/// ratio can imply a speed outside the audio filter's domain (30 fps conformed
+/// to 1 fps is 1/30x, below `SpeedFactor::MIN`); otherwise the filter fails
+/// only after decoding and after a track header has already been sent.
+fn validate_kept_audio_speed(
+    effective_speed: f64,
+    src_fps: Option<RationalFps>,
+) -> Result<(), PipelineError> {
+    if (SpeedFactor::MIN..=SpeedFactor::MAX).contains(&effective_speed) {
+        return Ok(());
+    }
+    let supported = src_fps.map_or_else(String::new, |fps| {
+        format!(
+            " (supported target rates for this source: {}..={} fps)",
+            fps.as_f64() * SpeedFactor::MIN,
+            fps.as_f64() * SpeedFactor::MAX
+        )
+    });
+    Err(PipelineError::TemporalFilterFailed {
+        reason: format!(
+            "video speed {effective_speed}x is outside the audio retiming range {}..={}x{supported}; choose a closer target frame rate or pass --acodec none",
+            SpeedFactor::MIN,
+            SpeedFactor::MAX
+        ),
+    })
+}
+
+/// Admits a changed timeline only when the surviving audio can actually follow
+/// it. Range and eligibility are checked up front so no worker decodes a file
+/// that cannot be written correctly.
+fn admit_kept_audio_timeline<A: AudioPcmFilter>(
+    audio_filter: &A,
+    effective_speed: f64,
+    src_fps: Option<RationalFps>,
+    keeps_audio: bool,
+    speed_changed: bool,
+) -> Result<(), PipelineError> {
+    if !keeps_audio || !speed_changed {
+        return Ok(());
+    }
+    validate_kept_audio_speed(effective_speed, src_fps)?;
+    if !audio_speed_sync_eligible(audio_filter, speed_changed) {
+        return Err(PipelineError::TemporalFilterFailed {
+            reason: "the selected audio filter cannot sync audio to the video speed; pass --acodec none to drop audio".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Detects non-uniform presentation cadence from consecutive PTS deltas.
+/// Container microsecond rounding is tolerated; a long hold or mixed cadence
+/// is not. A stream like this cannot be described by its median-derived FPS,
+/// so a conform clock's "1 frame per source frame at target rate" timeline
+/// differs from the rate used to retime the audio.
+fn has_non_uniform_frame_durations(packets: &[ContainerPacket]) -> bool {
+    if packets.len() < 3 {
+        return false;
+    }
+    let mut pts: Vec<i64> = packets.iter().map(|packet| packet.pts).collect();
+    pts.sort_unstable();
+    let mut deltas: Vec<u64> = Vec::with_capacity(pts.len() - 1);
+    for pair in pts.windows(2) {
+        let delta = pair[1].saturating_sub(pair[0]);
+        if delta > 0 {
+            deltas.push(u64::try_from(delta).unwrap_or(u64::MAX));
+        }
+    }
+    if deltas.len() < 2 {
+        return false;
+    }
+    deltas.sort_unstable();
+    let median = deltas[deltas.len() / 2];
+    let tolerance = (median / 100).max(2);
+    deltas
+        .iter()
+        .any(|&delta| delta.abs_diff(median) > tolerance)
+}
+
+/// Distinguishes `ConformFps` from a scalar `--speed` filter without changing the
+/// `VideoTemporalFilter` trait: a conform speed is `target / src` and therefore
+/// depends on the measured source rate, while a scalar speed does not.
+/// Resampling keeps unity speed, so no caller needs the distinction for it.
+fn speed_depends_on_source_fps<T: VideoTemporalFilter>(
+    temporal: &T,
+    src_fps: RationalFps,
+) -> Result<bool, PipelineError> {
+    let probe = if (src_fps.as_f64() - 60.0).abs() < f64::EPSILON {
+        RationalFps::new(30, 1)?
+    } else {
+        RationalFps::new(60, 1)?
+    };
+    Ok(
+        (temporal.effective_speed(src_fps)? - temporal.effective_speed(probe)?).abs()
+            > SpeedFactor::UNITY_EPSILON,
+    )
+}
+
+/// Enforces one shared video clock only for files whose audio survives, and
+/// rejects variable-frame-rate conform with kept audio before any worker runs.
+/// With no surviving audio each encoded video track may keep its own clock.
+fn check_video_clocks_for_kept_audio<T: VideoTemporalFilter>(
+    media: &ContainerMedia,
+    temporal: &T,
+    src_fps: RationalFps,
+    keeps_audio: bool,
+) -> Result<(), PipelineError> {
+    if !temporal.is_active() || !keeps_audio {
+        return Ok(());
+    }
+    let mut first_speed: Option<f64> = None;
+    let mut variable_frame_rate = false;
+    for (index, track) in media.tracks.iter().enumerate() {
+        if !track.codec.is_video() {
+            continue;
+        }
+        let packets: Vec<ContainerPacket> = media
+            .packets
+            .iter()
+            .filter(|packet| packet.track == index)
+            .cloned()
+            .collect();
+        let decode_packets =
+            select_packets_for_presentation_edit(track.presentation_edit, &packets);
+        variable_frame_rate |= has_non_uniform_frame_durations(decode_packets);
+        let speed = temporal.effective_speed(estimate_source_rational_fps(decode_packets))?;
+        match first_speed {
+            Some(first) if (speed - first).abs() > SpeedFactor::UNITY_EPSILON => {
+                return Err(PipelineError::TemporalFilterFailed {
+                    reason: format!(
+                        "video tracks resolve different playback speeds ({first} and {speed}); audio cannot follow both"
+                    ),
+                });
+            }
+            Some(_) => {}
+            None => first_speed = Some(speed),
+        }
+    }
+    if variable_frame_rate && speed_depends_on_source_fps(temporal, src_fps)? {
+        return Err(PipelineError::TemporalFilterFailed {
+            reason: "variable-frame-rate conform with kept audio is unsupported; pass --acodec none to drop audio".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Source PTS of the first edit-visible packet, matching the temporal clock's
@@ -4190,8 +4347,8 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
         return transcode_to_animation(item, tag, frame_workers, decoded_video, filter, temporal);
     }
     let media = demux_video(source, item.input_format())?;
-    let effective_speed = if temporal.is_active() {
-        let src_fps = match media.tracks.iter().position(|track| track.codec.is_video()) {
+    let src_fps = if temporal.is_active() {
+        match media.tracks.iter().position(|track| track.codec.is_video()) {
             Some(video_index) => {
                 let packets: Vec<ContainerPacket> = media
                     .packets
@@ -4208,49 +4365,24 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                 estimate_source_rational_fps(decode_packets)
             }
             None => RationalFps::new(30, 1)?,
-        };
+        }
+    } else {
+        RationalFps::new(30, 1)?
+    };
+    let effective_speed = if temporal.is_active() {
         temporal.effective_speed(src_fps)?
     } else {
         1.0
     };
     let speed_changed = !SpeedFactor::is_unity_value(effective_speed);
-    if temporal.is_active() {
-        // Each encoded video track resolves its own source FPS when the clock
-        // runs. A mixed-FPS container with ConformFps would therefore give each
-        // track a different speed, while audio follows only the first one.
-        // Reject that instead of silently writing a desynchronised file.
-        let mut video_speeds = media
+    let keeps_audio = item.external_audio().is_some()
+        || media
             .tracks
             .iter()
-            .enumerate()
-            .filter_map(|(index, track)| {
-                if !track.codec.is_video() {
-                    return None;
-                }
-                let packets: Vec<ContainerPacket> = media
-                    .packets
-                    .iter()
-                    .filter(|packet| packet.track == index)
-                    .cloned()
-                    .collect();
-                let decode_packets =
-                    select_packets_for_presentation_edit(track.presentation_edit, &packets);
-                Some(temporal.effective_speed(estimate_source_rational_fps(decode_packets)))
-            });
-        if let Some(first) = video_speeds.next() {
-            let first = first?;
-            for resolved in video_speeds {
-                let speed = resolved?;
-                if (speed - first).abs() > SpeedFactor::UNITY_EPSILON {
-                    return Err(PipelineError::TemporalFilterFailed {
-                        reason: format!(
-                            "video tracks resolve different playback speeds ({first} and {speed}); audio cannot follow both"
-                        ),
-                    });
-                }
-            }
-        }
-    }
+            .any(|track| track.codec.is_audio() && item.audio_action() != AudioTrackAction::Drop);
+    // Only a file whose audio survives needs one shared video clock; without
+    // audio each encoded video track may keep its own source-derived rate.
+    check_video_clocks_for_kept_audio(&media, temporal, src_fps, keeps_audio)?;
     if speed_changed {
         // Copied timed-text packets keep their cue times and durations; only
         // the track origin moves, so cues would drift against the sped-up
@@ -4274,15 +4406,13 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                 reason: "audio stream copy cannot follow a video speed change; re-encode the audio or pass --acodec none".to_owned(),
             });
         }
-        let keeps_audio = item.external_audio().is_some()
-            || media.tracks.iter().any(|track| {
-                track.codec.is_audio() && item.audio_action() != AudioTrackAction::Drop
-            });
-        if keeps_audio && !audio_filter.supports_speed_sync() {
-            return Err(PipelineError::TemporalFilterFailed {
-                reason: "the selected audio filter cannot sync audio to the video speed; pass --acodec none to drop audio".to_owned(),
-            });
-        }
+        admit_kept_audio_timeline(
+            audio_filter,
+            effective_speed,
+            temporal.is_active().then_some(src_fps),
+            keeps_audio,
+            speed_changed,
+        )?;
     }
     // One file-level origin for every track: copied/NVENC packets carry source
     // timestamps, while CPU-encoded video and decoded audio start at zero
@@ -4449,25 +4579,24 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
     }
 
     // A speed change rescales each track's lead-in independently, so every
-    // track is measured from the earliest *visible* start. An external track
-    // defines zero by itself; with no external track the surviving video and
-    // encoded audio tracks share the minimum visible origin.
-    let min_visible_origin = if has_external_audio {
-        0
-    } else {
-        let video_starts = video_jobs.iter().map(|job| {
-            temporal_first_visible_pts(
-                job.source_track.presentation_edit,
-                &job.track_packets,
-                job.track_origin,
-            )
-        });
-        let audio_starts = audio_jobs.iter().filter_map(|job| match job {
-            AudioJob::Source(job) => Some(audio_visible_start(&job.source_track, job.track_origin)),
-            AudioJob::External(_) => None,
-        });
-        video_starts.chain(audio_starts).min().unwrap_or(0)
-    };
+    // track is measured from the earliest *visible* start among surviving
+    // source tracks. Replacement audio already starts at zero; measuring from
+    // the same source-defined origin rebases the surviving video (and any
+    // retained source audio) onto that zero instead of leaving a scaled lead-in
+    // gap against the replacement track. The earliest source start maps to
+    // zero, so the external track needs no further shift.
+    let video_starts = video_jobs.iter().map(|job| {
+        temporal_first_visible_pts(
+            job.source_track.presentation_edit,
+            &job.track_packets,
+            job.track_origin,
+        )
+    });
+    let audio_starts = audio_jobs.iter().filter_map(|job| match job {
+        AudioJob::Source(job) => Some(audio_visible_start(&job.source_track, job.track_origin)),
+        AudioJob::External(_) => None,
+    });
+    let min_visible_origin = video_starts.chain(audio_starts).min().unwrap_or(0);
     let scaled_shift =
         |visible_start: i64| speed_scaled_shift(visible_start, min_visible_origin, effective_speed);
 
@@ -4538,8 +4667,9 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                             &ext.stream(),
                                         ) {
                                             Ok((pcm, rate, channels)) => {
-                                                // The external track starts at zero; copied source
-                                                // tracks are rebased onto that same zero origin.
+                                                // Replacement audio starts at zero on the shared
+                                                // scaled timeline; surviving source tracks are
+                                                // rebased onto that zero via `min_visible_origin`.
                                                 let ctx = AudioStreamContext {
                                                     new_index: job.new_index,
                                                     rebase: None,
@@ -5302,6 +5432,209 @@ mod tests {
         assert_eq!(speed_scaled_shift(1_000_000, 0, -1.0), 0);
         assert_eq!(speed_scaled_shift(i64::MAX, 0, 0.5), i64::MAX);
         assert_eq!(speed_scaled_shift(i64::MIN, 0, 0.5), i64::MIN);
+    }
+
+    /// Synthetic filter whose two eligibility flags are independently set.
+    struct SyncAudioFilter {
+        supports: bool,
+        active: bool,
+    }
+
+    impl AudioPcmFilter for SyncAudioFilter {
+        type State = ();
+
+        fn is_active(&self) -> bool {
+            self.active
+        }
+
+        fn supports_speed_sync(&self) -> bool {
+            self.supports
+        }
+
+        fn new_state(
+            &self,
+            _sample_rate: u32,
+            _channels: u16,
+            _speed_override: Option<f64>,
+        ) -> Result<Self::State, PipelineError> {
+            Ok(())
+        }
+
+        fn push(
+            &self,
+            _state: &mut Self::State,
+            _pcm: &[f32],
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            _state: &mut Self::State,
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+    }
+
+    /// Conform-like temporal filter: speed is `target / source`, so it changes
+    /// with the measured source rate.
+    struct RateDependentTemporal {
+        target: RationalFps,
+    }
+
+    impl VideoTemporalFilter for RateDependentTemporal {
+        type State = ();
+
+        fn new_state_for_fps(&self, _src_fps: RationalFps) -> Result<Self::State, PipelineError> {
+            Ok(())
+        }
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn output_fps(&self, _src_fps: RationalFps) -> Result<RationalFps, PipelineError> {
+            Ok(self.target)
+        }
+
+        fn effective_speed(&self, src_fps: RationalFps) -> Result<f64, PipelineError> {
+            Ok(self.target.as_f64() / src_fps.as_f64())
+        }
+
+        fn next_frame(
+            &self,
+            _state: &mut Self::State,
+            _pts_us: i64,
+            _duration_us: u64,
+        ) -> Result<TemporalEmission, PipelineError> {
+            Ok(TemporalEmission::new(0, 1, self.target))
+        }
+    }
+
+    #[test]
+    fn kept_audio_rejects_out_of_range_retiming_speed() -> Result<(), PipelineError> {
+        let src = RationalFps::new(30, 1)?;
+        let eligible = SyncAudioFilter {
+            supports: true,
+            active: true,
+        };
+        // Conforming 30 fps to 1 fps implies 1/30x, below the filter's minimum.
+        assert!(matches!(
+            admit_kept_audio_timeline(&eligible, 1.0 / 30.0, Some(src), true, true),
+            Err(PipelineError::TemporalFilterFailed { reason })
+                if reason.contains("0.0625") && reason.contains("fps")
+        ));
+        // A conform job that drops all audio must not be restricted.
+        admit_kept_audio_timeline(&eligible, 1.0 / 30.0, Some(src), false, true)?;
+        admit_kept_audio_timeline(&eligible, SpeedFactor::MIN, Some(src), true, true)?;
+        admit_kept_audio_timeline(&eligible, SpeedFactor::MAX, Some(src), true, true)?;
+        admit_kept_audio_timeline(&eligible, 2.0, Some(src), true, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn admission_requires_active_and_speed_sync_filter() -> Result<(), PipelineError> {
+        let src = RationalFps::new(30, 1)?;
+        let inactive = SyncAudioFilter {
+            supports: true,
+            active: false,
+        };
+        assert!(matches!(
+            admit_kept_audio_timeline(&inactive, 2.0, Some(src), true, true),
+            Err(PipelineError::TemporalFilterFailed { .. })
+        ));
+        let unsupported = SyncAudioFilter {
+            supports: false,
+            active: true,
+        };
+        assert!(matches!(
+            admit_kept_audio_timeline(&unsupported, 2.0, Some(src), true, true),
+            Err(PipelineError::TemporalFilterFailed { .. })
+        ));
+        let eligible = SyncAudioFilter {
+            supports: true,
+            active: true,
+        };
+        assert!(audio_speed_sync_eligible(&eligible, true));
+        assert!(!audio_speed_sync_eligible(&eligible, false));
+        admit_kept_audio_timeline(&eligible, 2.0, Some(src), true, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_video_speeds_are_rejected_only_when_audio_survives() -> Result<(), PipelineError> {
+        let temporal = RateDependentTemporal {
+            target: RationalFps::new(30, 1)?,
+        };
+        let track = ContainerTrack {
+            codec: VideoCodec::H264,
+            width: None,
+            height: None,
+            channels: None,
+            sample_rate: None,
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            presentation_edit: None,
+            pcm_format: None,
+        };
+        let mut media = ContainerMedia::default();
+        media.tracks.push(track.clone());
+        media.tracks.push(track);
+        for (index, step) in [33_333_i64, 50_000_i64].into_iter().enumerate() {
+            for frame in 0..4_i64 {
+                let pts = frame.saturating_mul(step);
+                media.packets.push(ContainerPacket {
+                    track: index,
+                    pts,
+                    dts: pts,
+                    duration: u64::try_from(step).unwrap_or(u64::MAX),
+                    keyframe: frame == 0,
+                    data: Vec::new(),
+                });
+            }
+        }
+        let src = RationalFps::new(30, 1)?;
+        assert!(check_video_clocks_for_kept_audio(&media, &temporal, src, false).is_ok());
+        assert!(matches!(
+            check_video_clocks_for_kept_audio(&media, &temporal, src, true),
+            Err(PipelineError::TemporalFilterFailed { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn variable_frame_durations_and_rate_dependence_are_detected() -> Result<(), PipelineError> {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 1,
+            keyframe: false,
+            data: Vec::new(),
+        };
+        let uniform: Vec<ContainerPacket> = (0..4_i64)
+            .map(|frame| packet(frame.saturating_mul(33_333)))
+            .collect();
+        assert!(!has_non_uniform_frame_durations(&uniform));
+        let variable = vec![packet(0), packet(33_333), packet(233_333), packet(266_666)];
+        assert!(has_non_uniform_frame_durations(&variable));
+        assert!(speed_depends_on_source_fps(
+            &RateDependentTemporal {
+                target: RationalFps::new(30, 1)?,
+            },
+            RationalFps::new(30, 1)?
+        )?);
+        assert!(!speed_depends_on_source_fps(
+            &CountingTemporalFilter {
+                keep_every: 1,
+                duplicates: 1,
+                fps: RationalFps::new(30, 1)?,
+            },
+            RationalFps::new(30, 1)?
+        )?);
+        Ok(())
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::{duplicate_flag, flag_value};
 use fastconv_domain::{AudioSpeedMode, SpeedFactor};
-use fastconv_filters::AudioSpeedProcessor;
+use fastconv_filters::{AudioSpeedProcessor, DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES};
 use fastconv_pipeline::{AudioPcmFilter, PipelineError};
 
 /// Consumes `--audio-speed value` or `--audio-speed=value` in either command.
@@ -132,8 +132,33 @@ impl AudioPcmFilter for AudioSpeedFilterAdapter {
     }
 
     fn scratch_bytes_upper_bound(&self, sample_rate: u32, channels: u16) -> usize {
-        AudioSpeedProcessor::new(sample_rate, channels, self.speed_factor(), self.mode)
-            .map_or(0, |processor| processor.scratch_bytes())
+        // A dynamic video adapter gets its real speed later as a clock
+        // override in `new_state`; `speed_factor()` is the idle 1.0 and would
+        // report zero scratch, undercounting the batch admission budget.
+        // Budget the worst speed the domain actually permits instead.
+        let speeds = [
+            self.fixed_speed.unwrap_or(SpeedFactor::MIN),
+            SpeedFactor::MIN,
+            0.5,
+            2.0,
+            SpeedFactor::MAX,
+        ];
+        let candidates = if self.fixed_speed.is_some() {
+            &speeds[..1]
+        } else {
+            &speeds[1..]
+        };
+        candidates
+            .iter()
+            .filter_map(|&speed| {
+                AudioSpeedProcessor::new(sample_rate, channels, speed, self.mode)
+                    .ok()
+                    .map(|processor| processor.scratch_bytes())
+            })
+            .max()
+            // A constructor failure must never undercount the budget: no
+            // constructible processor can exceed the processor's byte cap.
+            .unwrap_or(DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES)
     }
 
     fn new_state(

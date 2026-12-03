@@ -24,7 +24,12 @@ use crate::fixtures::{self, VIDEO_FPS, audio_batch_inputs, audio_wav_path, video
 
 const REPETITIONS: usize = 3;
 const EXPECTED_DURATION_TOLERANCE: f64 = 0.2;
+/// Slack for both stream agreement and expected retimed durations: one 60 fps frame is ~16.7 ms
+/// and one AAC frame ~21 ms, so 0.3 s absorbs frame/codec boundary rounding without hiding a
+/// missed retime (e.g. a 5 s clip left untouched instead of 3.33 s at `--speed 1.5`).
 const AV_SYNC_TOLERANCE: f64 = 0.3;
+/// Length of the lossless clip used by the A/V-sync rows (see `derive_av_sync_clip`).
+const AV_SYNC_CLIP_SECS: u32 = 5;
 const SPEED_FACTORS: [f64; 3] = [0.5, 1.5, 2.0];
 
 #[derive(Clone, Debug, Serialize)]
@@ -870,7 +875,7 @@ fn build_fastconv(root: &Path) -> Result<PathBuf, String> {
 
 fn build_fastconv_fx(root: &Path) -> Result<PathBuf, String> {
     println!("==> cargo build --release --bin fastconv-fx -p fastconv-fx");
-    let status = Command::new(crate::cargo_bin())
+    let output = Command::new(crate::cargo_bin())
         .current_dir(root)
         .args([
             "build",
@@ -879,22 +884,45 @@ fn build_fastconv_fx(root: &Path) -> Result<PathBuf, String> {
             "fastconv-fx",
             "-p",
             "fastconv-fx",
+            "--message-format=json",
         ])
-        .status()
+        .output()
         .map_err(|err| format!("failed to build fastconv-fx release binary: {err}"))?;
-    if !status.success() {
-        return Err(format!("fastconv-fx release build failed with {status}"));
-    }
-    let binary = root
-        .join("target/release")
-        .join(format!("fastconv-fx{}", std::env::consts::EXE_SUFFIX));
-    if !binary.is_file() {
+    if !output.status.success() {
         return Err(format!(
-            "expected fastconv-fx release binary not found at '{}'",
-            binary.display()
+            "fastconv-fx release build failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(binary)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        if message
+            .get("target")
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            != Some("fastconv-fx")
+        {
+            continue;
+        }
+        if let Some(executable) = message.get("executable").and_then(|v| v.as_str()) {
+            let binary = PathBuf::from(executable);
+            if !binary.is_file() {
+                return Err(format!(
+                    "fastconv-fx executable reported by cargo not found at '{}'",
+                    binary.display()
+                ));
+            }
+            return Ok(binary);
+        }
+    }
+    Err("cargo did not report a fastconv-fx executable artifact".to_owned())
 }
 
 fn file_size(path: &Path) -> Result<NonZeroU64, String> {
@@ -1333,8 +1361,14 @@ fn sync_stream_duration(
 }
 
 /// Decodes the whole output with `FFmpeg` and checks that `ffprobe` sees both a video and an audio
-/// stream whose durations agree within [`AV_SYNC_TOLERANCE`].
-fn validate_av_sync(output: &Path, workload: &str, tool: &str) -> Result<AvSyncValidation, String> {
+/// stream whose durations agree with each other, and whose durations both match the expected
+/// retimed duration, within [`AV_SYNC_TOLERANCE`].
+fn validate_av_sync(
+    output: &Path,
+    workload: &str,
+    tool: &str,
+    expected_duration: f64,
+) -> Result<AvSyncValidation, String> {
     let decode = Command::new("ffmpeg")
         .stdin(Stdio::null())
         .args([
@@ -1395,6 +1429,18 @@ fn validate_av_sync(output: &Path, workload: &str, tool: &str) -> Result<AvSyncV
     if delta > AV_SYNC_TOLERANCE {
         return Err(format!(
             "A/V duration mismatch in '{}': video {video_duration:.3}s vs audio {audio_duration:.3}s (delta {delta:.3}s > {AV_SYNC_TOLERANCE}s)",
+            output.display()
+        ));
+    }
+    if (video_duration - expected_duration).abs() > AV_SYNC_TOLERANCE {
+        return Err(format!(
+            "unexpected retimed video duration {video_duration:.3}s in '{}' (expected {expected_duration:.3}s)",
+            output.display()
+        ));
+    }
+    if (audio_duration - expected_duration).abs() > AV_SYNC_TOLERANCE {
+        return Err(format!(
+            "unexpected retimed audio duration {audio_duration:.3}s in '{}' (expected {expected_duration:.3}s)",
             output.display()
         ));
     }
@@ -1535,12 +1581,13 @@ fn run_av_sync_rows(
 ) -> Result<(), String> {
     let speed_workload = "av_sync_video_speed_1_5";
     let speed_out = env.tmp.join("video_speed_1_5.mp4");
+    let speed_factor = 1.5_f64;
     let speed_args = vec![
         "video".to_owned(),
         path_str(&env.video)?,
         path_str(&speed_out)?,
         "--speed".to_owned(),
-        "1.5".to_owned(),
+        speed_factor.to_string(),
     ];
     results.push(measure_workload_kind(
         speed_workload,
@@ -1555,6 +1602,7 @@ fn run_av_sync_rows(
         &speed_out,
         speed_workload,
         "fastconv-fx (video --speed 1.5)",
+        f64::from(AV_SYNC_CLIP_SECS) / speed_factor,
     )?);
 
     let conform_workload = "av_sync_video_conform";
@@ -1577,10 +1625,14 @@ fn run_av_sync_rows(
         &conform_out,
         MediaKind::Video,
     )?);
+    // Conform keeps every frame and retimes it to the target rate. The fixture and the target are
+    // both VIDEO_FPS, so clip_frames / VIDEO_FPS == AV_SYNC_CLIP_SECS.
+    let conform_expected = f64::from(AV_SYNC_CLIP_SECS);
     sync_validation.push(validate_av_sync(
         &conform_out,
         conform_workload,
         "fastconv-fx (video --fps-mode conform)",
+        conform_expected,
     )?);
     Ok(())
 }
@@ -1590,8 +1642,9 @@ fn run_av_sync_rows(
 /// so both the speed and conform rows receive the same streams the fixture provides.
 fn derive_av_sync_clip(source: &Path, tmp: &Path) -> Result<PathBuf, String> {
     let clip = tmp.join("video_av_sync_5s.mp4");
+    let clip_secs = AV_SYNC_CLIP_SECS.to_string();
     let status = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-t", "5"])
+        .args(["-v", "error", "-y", "-t", clip_secs.as_str()])
         .arg("-i")
         .arg(source)
         .args(["-c", "copy"])

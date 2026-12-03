@@ -430,6 +430,22 @@ pub fn validate_video_transcode_item(
             target: item.target().to_path_buf(),
         });
     }
+    // A standalone audio speed chain has no execution path here: the video
+    // worker supplies the audio speed from its temporal clock, so without a
+    // timing change the chain would be silently ignored and the track encoded
+    // at its original speed. Reject instead of writing a mis-timed file.
+    if audio.speed().is_some()
+        && !video_changes_timing(video)
+        && (item.external_audio().is_some()
+            || (matches!(item.audio_action(), AudioTrackAction::Encode(_))
+                && item_has_source_audio(item)))
+    {
+        return Err(FilterValidationError::UnsupportedAudioTiming {
+            target: item.target().to_path_buf(),
+            reason: "audio speed needs a video speed or conform filter to drive the timing clock"
+                .to_owned(),
+        });
+    }
     validate_nvdec_zero_copy(item.decode_mode(), video, item.target())?;
 
     // A copied track is never decoded or encoded, so its declared dimensions
@@ -989,7 +1005,24 @@ mod tests {
             Some(SpeedFactor::new(2.0).map_err(|err| err.to_string())?),
             AudioSpeedMode::Resample,
         )?;
-        assert!(validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed).is_ok());
+        // Without a video timing change the chain has no clock to consume:
+        // reject it rather than silently encoding the track at 1x.
+        assert!(matches!(
+            validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed),
+            Err(FilterValidationError::UnsupportedAudioTiming { .. })
+        ));
+        // With a temporal clock the same chain is driven by the video speed.
+        assert!(
+            validate_video_transcode_plan(
+                &plan,
+                &video_chain(Some(TemporalFilter::Speed {
+                    speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
+                    output_fps: None,
+                })),
+                &audio_speed
+            )
+            .is_ok()
+        );
 
         // Copying a source track, on the other hand, is still rejected: there
         // is no PCM stage that could follow the new timeline.
@@ -1002,6 +1035,45 @@ mod tests {
             validate_video_transcode_plan(&copied, &speed, &AudioFilterChain::default()),
             Err(FilterValidationError::AudioTimingFilterOnStreamCopy { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_audio_speed_without_video_timing_is_rejected() -> Result<(), String> {
+        let encoded = AudioTrackAction::Encode(
+            AudioEncodeConfig::new(TargetAudioCodec::Aac, AudioEncodeOptions::default())
+                .map_err(|err| err.to_string())?,
+        );
+        let plan = transcode_plan_with_audio(encode_h264()?, encoded)?;
+        let audio_speed = AudioFilterChain::new(
+            Some(SpeedFactor::new(2.0).map_err(|err| err.to_string())?),
+            AudioSpeedMode::Resample,
+        )?;
+        // No video temporal filter: `execute_video_transcode_batch` has no
+        // clock override to pass to `new_state`, so this chain cannot run.
+        assert!(matches!(
+            validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed),
+            Err(FilterValidationError::UnsupportedAudioTiming { .. })
+        ));
+        // Both time-changing video filters supply the override the chain needs.
+        for temporal in [
+            TemporalFilter::Speed {
+                speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
+                output_fps: None,
+            },
+            TemporalFilter::ConformFps {
+                fps: TargetFps::new(24.0).map_err(|err| err.to_string())?,
+            },
+        ] {
+            assert!(
+                validate_video_transcode_plan(&plan, &video_chain(Some(temporal)), &audio_speed)
+                    .is_ok()
+            );
+        }
+        // With no kept audio track there is nothing to retime, so the chain is
+        // inert and harmless.
+        let dropped = transcode_plan_with_audio(encode_h264()?, AudioTrackAction::Drop)?;
+        assert!(validate_video_transcode_plan(&dropped, &video_chain(None), &audio_speed).is_ok());
         Ok(())
     }
 

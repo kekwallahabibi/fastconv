@@ -170,6 +170,22 @@ impl AudioSpeedProcessor {
             ProcessorInner::Passthrough
         } else {
             let stages = stage_factors(speed);
+            // Reject the combined reservation before any stage allocates:
+            // per-stage checks alone pass when several small stages together
+            // exceed the cap (e.g. 0.0625x on 8 channels).
+            let per_stage = match mode {
+                AudioSpeedMode::PreservePitch => WsolaStage::upper_bound(channels_usize),
+                AudioSpeedMode::Resample => ResampleStage::upper_bound(channels_usize),
+            };
+            let combined = stages
+                .iter()
+                .fold(CHAIN_SCRATCH_BYTES, |sum, _| sum.saturating_add(per_stage));
+            if combined > max_buffer_bytes {
+                return Err(AudioSpeedError::BufferCapExceeded {
+                    needed_bytes: combined,
+                    max_bytes: max_buffer_bytes,
+                });
+            }
             match mode {
                 AudioSpeedMode::PreservePitch => ProcessorInner::Wsola(
                     stages
@@ -248,6 +264,7 @@ impl AudioSpeedProcessor {
     ///
     /// Returns [`AudioSpeedError`] on a buffer-cap violation.
     pub fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), AudioSpeedError> {
+        let chunk_samples = CHUNK_FRAMES * usize::from(self.channels);
         let mut buffer_a = Vec::new();
         let mut buffer_b = Vec::new();
         let mut current: Option<Vec<f32>> = None;
@@ -260,7 +277,12 @@ impl AudioSpeedProcessor {
                     target.clear();
                     if index > 0 {
                         let source: &[f32] = current.as_deref().unwrap_or(&[]);
-                        stage.push(source, target)?;
+                        push_stage_output(
+                            |part, dst| stage.push(part, dst),
+                            source,
+                            chunk_samples,
+                            target,
+                        )?;
                     }
                     stage.finish(target)?;
                     current = Some(std::mem::take(target));
@@ -273,7 +295,12 @@ impl AudioSpeedProcessor {
                     target.clear();
                     if index > 0 {
                         let source: &[f32] = current.as_deref().unwrap_or(&[]);
-                        stage.push(source, target)?;
+                        push_stage_output(
+                            |part, dst| stage.push(part, dst),
+                            source,
+                            chunk_samples,
+                            target,
+                        )?;
                     }
                     stage.finish(target)?;
                     current = Some(std::mem::take(target));
@@ -330,6 +357,7 @@ impl AudioSpeedProcessor {
     }
 
     fn push_chunk(&mut self, chunk: &[f32], out: &mut Vec<f32>) -> Result<(), AudioSpeedError> {
+        let chunk_samples = CHUNK_FRAMES * usize::from(self.channels);
         let mut buffer_a = Vec::new();
         let mut buffer_b = Vec::new();
         let mut current: Option<Vec<f32>> = None;
@@ -341,7 +369,12 @@ impl AudioSpeedProcessor {
                     let target = if use_a { &mut buffer_a } else { &mut buffer_b };
                     target.clear();
                     let source: &[f32] = current.as_deref().unwrap_or(chunk);
-                    stage.push(source, target)?;
+                    push_stage_output(
+                        |part, dst| stage.push(part, dst),
+                        source,
+                        chunk_samples,
+                        target,
+                    )?;
                     current = Some(std::mem::take(target));
                     use_a = !use_a;
                 }
@@ -351,7 +384,12 @@ impl AudioSpeedProcessor {
                     let target = if use_a { &mut buffer_a } else { &mut buffer_b };
                     target.clear();
                     let source: &[f32] = current.as_deref().unwrap_or(chunk);
-                    stage.push(source, target)?;
+                    push_stage_output(
+                        |part, dst| stage.push(part, dst),
+                        source,
+                        chunk_samples,
+                        target,
+                    )?;
                     current = Some(std::mem::take(target));
                     use_a = !use_a;
                 }
@@ -431,6 +469,26 @@ fn reserve(out: &mut Vec<f32>, extra: usize, cap_bytes: usize) -> Result<(), Aud
             needed_bytes,
             max_bytes: cap_bytes,
         })
+}
+
+/// Forwards one stage's output to the next stage in bounded, frame-aligned
+/// pieces. A single large push could otherwise make a downstream stage append
+/// far more frames than its retention bound before it drains any old frames.
+/// The stage keeps its streaming state across pieces, so splitting does not
+/// change the produced samples.
+fn push_stage_output<E>(
+    mut push: impl FnMut(&[f32], &mut Vec<f32>) -> Result<(), E>,
+    source: &[f32],
+    chunk_samples: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), E> {
+    if source.is_empty() {
+        return push(source, out);
+    }
+    for part in source.chunks(chunk_samples) {
+        push(part, out)?;
+    }
+    Ok(())
 }
 
 #[allow(
@@ -572,31 +630,57 @@ impl WsolaStage {
         self.trim_to_target(out)
     }
 
+    /// Pitch-preserving time-scale modification for clips shorter than one
+    /// WSOLA window. The full 2048-frame window cannot be built from these
+    /// clips, so smaller Hann grains with 50 % overlap are overlap-added at
+    /// `hop * speed` analysis positions. Hann overlap-add preserves the input
+    /// pitch while changing its duration; the analysis cursor wraps around the
+    /// clip so any target length can be produced. The previous decimating path
+    /// was a resampler and shifted the pitch by `speed`.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::cast_sign_loss,
-        reason = "Target frames are non-negative and bounded by the byte cap; indices and interpolation weights stay in range"
+        reason = "Grain geometry comes from bounded short-clip frame counts; phases, weights and indices stay in range"
     )]
     fn finish_short(&mut self, out: &mut Vec<f32>) -> Result<(), AudioSpeedError> {
-        let target = self.target_frames();
         let channels = self.channels;
         let frames = self.samples.len() / channels;
-        let needed = (target as usize).saturating_mul(channels);
+        let target = as_usize(self.target_frames());
+        if frames == 0 || target == 0 {
+            return Ok(());
+        }
+        let needed = target.saturating_mul(channels);
         reserve(out, needed, self.max_buffer_bytes)?;
-        for index in 0..target as usize {
-            let position = (index as f64 * self.speed).min(frames.saturating_sub(1) as f64);
-            let low = position as usize;
-            let high = low.saturating_add(1).min(frames.saturating_sub(1));
-            let weight = (position - low as f64) as f32;
-            for channel in 0..channels {
-                let a = f64::from(self.samples[low * channels + channel]);
-                let b = f64::from(self.samples[high * channels + channel]);
-                let value = (a + (b - a) * f64::from(weight)) as f32;
-                out.push(sanitize(value));
+
+        let hop = (frames / 8).clamp(1, HOP_FRAMES);
+        let win = hop.saturating_mul(2);
+        let analysis_step = ((hop as f64 * self.speed).round() as usize).clamp(1, frames);
+        let max_start = frames.saturating_sub(win).max(1);
+        let hops = target.saturating_add(hop.saturating_sub(1)) / hop;
+        let mut acc = vec![0.0_f32; needed];
+
+        for index in 0..hops {
+            let out_start = index.saturating_mul(hop);
+            let start = index.saturating_mul(analysis_step) % max_start;
+            for offset in 0..win {
+                let frame = out_start.saturating_add(offset);
+                if frame >= target {
+                    break;
+                }
+                let source = start.saturating_add(offset) % frames;
+                let phase = 2.0 * PI * offset as f64 / win as f64;
+                let weight = (0.5 * (1.0 - phase.cos())) as f32;
+                for channel in 0..channels {
+                    let slot = frame * channels + channel;
+                    acc[slot] += self.samples[source * channels + channel] * weight;
+                }
             }
         }
-        self.emitted = target;
+        for &value in &acc {
+            out.push(sanitize(value));
+        }
+        self.emitted = target as u64;
         Ok(())
     }
 
@@ -942,11 +1026,33 @@ impl ResampleStage {
     }
 
     fn upper_bound(channels: usize) -> usize {
-        let chunk = RESAMPLE_CHUNK_FRAMES.saturating_mul(3);
-        chunk
+        // rubato 5.1.0, `Async<f32>` with `FixedAsync::Input`, a max relative
+        // ratio of 1 and the default Cubic sinc (sinc_len 256, oversampling
+        // 128):
+        //   pending + in_storage: 2 * input_frames_next() = 2 * 4096 frames
+        //   out_storage: output_frames_max() <= 2 * 4096 + 10 frames, the worst
+        //     case being ratio 2.0 (speed 0.5)
+        //   Async::buffer: chunk_size + 2 * sinc_len = 4096 + 512 frames/ch
+        //   channel_mask: 1 byte/ch
+        //   sinc table: 128 * 256 * sizeof(f32), fixed per stage
+        // Using the 2x ratio for every stage is a documented overestimate that
+        // also absorbs small version-to-version changes in rubato's sizing.
+        const SINC_LEN: usize = 256;
+        const OVERSAMPLING: usize = 128;
+        const OUTPUT_HEADROOM: usize = 10;
+        let frames = RESAMPLE_CHUNK_FRAMES
+            .saturating_mul(5)
+            .saturating_add(OUTPUT_HEADROOM)
+            .saturating_add(2 * SINC_LEN);
+        frames
             .saturating_mul(channels)
-            .saturating_mul(4)
-            .saturating_add(512_usize.saturating_mul(channels).saturating_mul(4))
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(channels)
+            .saturating_add(
+                SINC_LEN
+                    .saturating_mul(OVERSAMPLING)
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
     }
 
     #[allow(
@@ -1164,6 +1270,23 @@ mod tests {
             assert!(
                 wanted > shifted * 3.0,
                 "speed {speed}: {wanted} vs {shifted}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_and_full_windows_preserve_pitch_at_two_x() {
+        // 1,920 frames need the short-clip path; 2,048/2,049 use the normal
+        // WSOLA path. A 1 kHz tone must stay at 1 kHz on both sides of the
+        // cutoff instead of being decimated into a 2 kHz resample.
+        for frames in [1_920_usize, 2_048, 2_049] {
+            let input = tone(frames, 1_000.0, 1);
+            let out = run(2.0, AudioSpeedMode::PreservePitch, 1, &input);
+            let original = magnitude(&out, 1_000.0);
+            let shifted = magnitude(&out, 2_000.0);
+            assert!(
+                original > shifted * 3.0,
+                "frames {frames}: 1 kHz {original} vs 2 kHz {shifted}"
             );
         }
     }
