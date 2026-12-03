@@ -2194,7 +2194,14 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
             (count, (configured / count).clamp(1, heavy_cap))
         }
         _ => {
-            let count = configured.clamp(1, heavy_cap);
+            // Light formats keep the full worker set on desktop; only a
+            // performance-core budget caps them. Heavy formats above are
+            // always capped by the caller's budget.
+            let count = if ctx.budget.prefer_performance_cores() {
+                configured.clamp(1, heavy_cap)
+            } else {
+                configured.max(1)
+            };
             (count, 1)
         }
     };

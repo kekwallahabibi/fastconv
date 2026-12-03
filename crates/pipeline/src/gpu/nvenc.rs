@@ -3,7 +3,7 @@ mod enabled {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::ffi::{CStr, c_int, c_void};
-    use std::fs;
+    use std::io::Write;
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::path::{Path, PathBuf};
     use std::ptr;
@@ -1299,13 +1299,16 @@ mod enabled {
         }
 
         // Publish through the shared staging gate: a cancellation observed here
-        // must leave the destination untouched instead of overwriting it.
-        let staging = StagingTarget::create_path_only(item.target())?;
-        fs::write(staging.path(), &heic_bytes).map_err(|source| PipelineError::Io {
-            path: item.target().to_path_buf(),
-            source,
-        })?;
-        staging.commit_if(observer)?;
+        // must leave the destination untouched. Preserve an existing target's
+        // permissions just like the CPU image paths do.
+        let (staging, mut file) = StagingTarget::create_for_image(item.target())?;
+        file.write_all(&heic_bytes)
+            .and_then(|()| file.flush())
+            .map_err(|source| PipelineError::Io {
+                path: item.target().to_path_buf(),
+                source,
+            })?;
+        staging.commit_with_permissions_if(file, observer)?;
 
         Ok(u64::try_from(heic_bytes.len()).unwrap_or(u64::MAX))
     }

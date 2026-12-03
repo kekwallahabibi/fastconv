@@ -246,9 +246,11 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
     // worker count, so a small batch of heavy images still uses idle cores.
     let configured_workers = plan.worker_threads().get();
     let budget_cap = ctx.budget.max_heavy_image_workers().get();
-    // A caller-supplied heavy-image cap applies on every preset: a desktop
+    // A caller-supplied heavy-format cap applies on every preset: a desktop
     // budget tightened via `with_max_heavy_image_workers` must not fall back to
     // the historical 8-worker literal. The desktop default itself is 8.
+    // Lightweight formats stay uncapped on desktop so throughput matches the
+    // pre-budget path; only a performance-core budget caps their pool.
     let heavy_cap = budget_cap;
     let inner_cap = budget_cap;
     let (worker_count, inner_threads) = match encoder {
@@ -273,7 +275,11 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
             (count, inner)
         }
         _ => {
-            let count = effective_workers.min(budget_cap).max(1);
+            let count = if ctx.budget.prefer_performance_cores() {
+                effective_workers.min(budget_cap).max(1)
+            } else {
+                effective_workers
+            };
             (count, 1)
         }
     };

@@ -887,7 +887,18 @@ fn remux_with_staging<O: ExecutionObserver>(
 /// Returns [`PipelineError`] if any container read/write fails. First failure
 /// latches and stops remaining workers.
 pub fn execute_video_batch(plan: &VideoRemuxPlan) -> Result<VideoRemuxReport, PipelineError> {
-    execute_video_batch_with_context(plan, &ExecutionContext::desktop_default())
+    let observer = crate::observer::NoopObserver;
+    execute_video_batch_with_context(plan, &desktop_remux_context(&observer))
+}
+
+/// Legacy desktop remux concurrency: stream copy is I/O-bound and historically
+/// used the plan's full effective worker set. Caller-supplied budgets still cap
+/// file workers through [`execute_video_batch_with_context`].
+fn desktop_remux_context<O: ExecutionObserver>(observer: &O) -> ExecutionContext<'_, O> {
+    let budget = fastconv_domain::ResourceBudget::desktop_default()
+        .with_max_cpu_video_file_workers(1024)
+        .unwrap_or_else(|_| fastconv_domain::ResourceBudget::desktop_default());
+    ExecutionContext::new(budget, observer)
 }
 
 /// Same remux batch with a caller-provided progress/cancellation observer.
@@ -900,8 +911,7 @@ pub fn execute_video_batch_with_observer<O: ExecutionObserver>(
     plan: &VideoRemuxPlan,
     observer: &O,
 ) -> Result<VideoRemuxReport, PipelineError> {
-    let ctx = ExecutionContext::new(fastconv_domain::ResourceBudget::desktop_default(), observer);
-    execute_video_batch_with_context(plan, &ctx)
+    execute_video_batch_with_context(plan, &desktop_remux_context(observer))
 }
 
 /// Budget- and observer-aware remux batch execution.
