@@ -2186,28 +2186,15 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
     let (workers, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } | CpuImageEncoder::Heic { .. } => {
             let count = configured.clamp(1, heavy_cap);
-            let inner = if ctx.budget.prefer_performance_cores() {
-                (configured / count).clamp(1, heavy_cap)
-            } else {
-                (configured / count).max(1)
-            };
+            let inner = (configured / count).clamp(1, heavy_cap);
             (count, inner)
         }
         CpuImageEncoder::Avif { .. } => {
             let count = configured.clamp(1, heavy_cap);
-            let inner_cap = if ctx.budget.prefer_performance_cores() {
-                heavy_cap
-            } else {
-                8
-            };
-            (count, (configured / count).clamp(1, inner_cap))
+            (count, (configured / count).clamp(1, heavy_cap))
         }
         _ => {
-            let count = if ctx.budget.prefer_performance_cores() {
-                configured.clamp(1, heavy_cap)
-            } else {
-                configured.max(1)
-            };
+            let count = configured.clamp(1, heavy_cap);
             (count, 1)
         }
     };

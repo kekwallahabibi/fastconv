@@ -515,9 +515,9 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
         fps_den,
         external_working_bytes,
     );
-    if ctx.budget.prefer_performance_cores() {
-        encoder = encoder.with_worker_cap(ctx.budget.max_heavy_image_workers().get());
-    }
+    // The cap is a hard ceiling on every preset; prefer_performance_cores only
+    // steals scheduling, it never grants extra workers.
+    encoder = encoder.with_worker_cap(ctx.budget.max_heavy_image_workers().get());
     let mut file_bytes = Vec::new();
     let mut pixel_buf = Vec::new();
     let mut flat = Vec::new();

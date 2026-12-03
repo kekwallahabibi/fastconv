@@ -3374,6 +3374,19 @@ where
             let mut base = info;
             let mut out_pixels = pixels;
             if spatial.is_active() {
+                // The frame-pool preflight bounds raw pixels, not the filter's
+                // private workspace; charge that against the scratch ceiling
+                // before creating or growing state for this geometry.
+                let (dst_w, dst_h) = spatial.target_dimensions(info.width, info.height)?;
+                let workspace = spatial.workspace_bytes(info.width, info.height, dst_w, dst_h);
+                let scratch_cap = budget.max_scratch_bytes().get();
+                if workspace > scratch_cap {
+                    return Err(PipelineError::SpatialFilterFailed {
+                        reason: format!(
+                            "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                        ),
+                    });
+                }
                 let packed = if info.channels == 4 {
                     PackedFormat::Rgba8
                 } else {

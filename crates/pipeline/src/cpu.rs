@@ -254,11 +254,7 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
     let (worker_count, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } => {
             let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
-            let inner = if ctx.budget.prefer_performance_cores() {
-                (configured_workers / count).clamp(1, inner_cap)
-            } else {
-                (configured_workers / count).max(1)
-            };
+            let inner = (configured_workers / count).clamp(1, inner_cap);
             (count, inner)
         }
         CpuImageEncoder::Avif { .. } => {
@@ -277,11 +273,7 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
             (count, inner)
         }
         _ => {
-            let count = if ctx.budget.prefer_performance_cores() {
-                effective_workers.min(budget_cap).max(1)
-            } else {
-                effective_workers
-            };
+            let count = effective_workers.min(budget_cap).max(1);
             (count, 1)
         }
     };

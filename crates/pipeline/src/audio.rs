@@ -4393,14 +4393,11 @@ pub fn execute_audio_batch_with_context<F: AudioPcmFilter, O: ExecutionObserver>
         observer: ctx.observer,
         reporter: &reporter,
     };
-    let requested = plan.effective_workers().get();
-    let requested = if ctx.budget.prefer_performance_cores() {
-        requested
-            .min(ctx.budget.max_heavy_image_workers().get())
-            .max(1)
-    } else {
-        requested
-    };
+    let requested = plan
+        .effective_workers()
+        .get()
+        .min(ctx.budget.max_heavy_image_workers().get())
+        .max(1);
     let worker_count = resolve_worker_count_with_filter(
         items,
         requested,

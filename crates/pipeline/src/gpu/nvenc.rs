@@ -379,12 +379,12 @@ mod enabled {
         )?;
         precreate_target_directories(items)?;
 
+        // A caller-supplied cap is a hard ceiling, not a performance-core
+        // preference: the desktop default itself resolves to 8 workers.
         let mut worker_threads = plan.effective_workers();
-        if ctx.budget.prefer_performance_cores() {
-            let cap = ctx.budget.max_heavy_image_workers().get();
-            if worker_threads.get() > cap {
-                worker_threads = NonZeroUsize::new(cap).unwrap_or(worker_threads);
-            }
+        let cap = ctx.budget.max_heavy_image_workers().get();
+        if worker_threads.get() > cap {
+            worker_threads = NonZeroUsize::new(cap).unwrap_or(worker_threads);
         }
         let files_converted = NonZeroUsize::new(items.len())
             .ok_or_else(|| PipelineError::EmptyOutput(first_item.target().to_path_buf()))?;
@@ -3226,6 +3226,7 @@ mod enabled {
         filter: &S,
         temporal: &T,
         max_scratch_bytes: usize,
+        frame_pool_cap: u64,
         on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
@@ -3297,6 +3298,10 @@ mod enabled {
                 let mut destination = Nv12Destination::default();
                 // One bounded NV12 sizing helper for both packing branches: a
                 // malformed header must never drive an unbounded scratch resize.
+                let frame_cap = u64::try_from(SOURCE_NV12_MAX_BYTES)
+                    .unwrap_or(u64::MAX)
+                    .min(frame_pool_cap);
+                let scratch_cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
                 let checked_nv12_len =
                     |info: &DecodedFrameInfo| -> Result<(usize, usize, usize), PipelineError> {
                         let width = usize::try_from(info.width)
@@ -3304,10 +3309,23 @@ mod enabled {
                         let height = usize::try_from(info.height)
                             .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
                         let length = nv12_buffer_len(info.width, info.height, width)?;
-                        if length > SOURCE_NV12_MAX_BYTES {
+                        if u64::try_from(length).unwrap_or(u64::MAX) > frame_cap {
                             return Err(video_error(format!(
-                                "NVENC source frame needs {length} bytes, exceeding the {SOURCE_NV12_MAX_BYTES} byte cap"
+                                "NVENC source frame needs {length} bytes, exceeding the {frame_cap} byte budget"
                             )));
+                        }
+                        // The filter's own scratch is charged against the same
+                        // ceiling before its state writes into the destination.
+                        if filter.is_active() {
+                            let (dst_w, dst_h) =
+                                filter.target_dimensions(info.width, info.height)?;
+                            let workspace =
+                                filter.workspace_bytes(info.width, info.height, dst_w, dst_h);
+                            if workspace > scratch_cap {
+                                return Err(video_error(format!(
+                                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                                )));
+                            }
                         }
                         Ok((width, height, length))
                     };
@@ -3508,6 +3526,26 @@ mod enabled {
                                 "stack frame needs {decoded_bytes} decoded bytes, exceeding the {frame_pool_cap}-byte decoded frame budget"
                             ),
                         });
+                    }
+                    if filter.is_active() {
+                        let (dst_w, dst_h) = filter.target_dimensions(
+                            source_dimensions.width().get(),
+                            source_dimensions.height().get(),
+                        )?;
+                        let workspace = filter.workspace_bytes(
+                            source_dimensions.width().get(),
+                            source_dimensions.height().get(),
+                            dst_w,
+                            dst_h,
+                        );
+                        let scratch_cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
+                        if workspace > scratch_cap {
+                            return Err(PipelineError::SpatialFilterFailed {
+                                reason: format!(
+                                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                                ),
+                            });
+                        }
                     }
                     if !filter.is_active() && source_dimensions != dimensions {
                         return Err(PipelineError::DecodeFailed {
@@ -4038,6 +4076,9 @@ where
         filter,
         &crate::filter_hook::NoopTemporalFilter,
         fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
+        fastconv_domain::ResourceBudget::desktop_default()
+            .max_decoded_video_frame_pool_bytes()
+            .get(),
         on_frame_encoded,
     )
 }
@@ -4063,6 +4104,7 @@ pub(crate) fn encode_video_nvenc_streaming_with_filters<F, S, T>(
     filter: &S,
     temporal: &T,
     max_scratch_bytes: usize,
+    frame_pool_cap: u64,
     on_frame_encoded: F,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
@@ -4083,6 +4125,7 @@ where
             filter,
             temporal,
             max_scratch_bytes,
+            frame_pool_cap,
             on_frame_encoded,
         )
     }
@@ -4099,6 +4142,7 @@ where
             filter,
             temporal,
             max_scratch_bytes,
+            frame_pool_cap,
             on_frame_encoded,
         );
         Err(PipelineError::GpuBackendFailed {
@@ -4276,6 +4320,9 @@ where
         &crate::filter_hook::NoopSpatialFilter,
         &crate::filter_hook::NoopTemporalFilter,
         fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
+        fastconv_domain::ResourceBudget::desktop_default()
+            .max_decoded_video_frame_pool_bytes()
+            .get(),
         on_frame_encoded,
     )
 }

@@ -83,7 +83,6 @@ const MP3_RATES: [u32; 9] = [
 ];
 /// CPU video encoding is memory hungry (especially AV1/VP9), so at most two
 /// files are transcoded in parallel regardless of the requested worker count.
-const MAX_CPU_FILE_WORKERS: usize = 2;
 /// Non-streaming paths (animation, PCM and full-clip helpers) still retain
 /// decoded bytes per track, so cap them explicitly instead of exhausting RAM.
 /// The CPU video transcode path streams through a bounded recycled frame pool
@@ -5348,6 +5347,7 @@ fn transcode_file<
                                     filter,
                                     temporal,
                                     budget.max_scratch_bytes_usize(),
+                                    memory_cap,
                                     || {
                                         // Frame-boundary hook: stop GPU work on
                                         // cancellation instead of encoding the
@@ -6094,25 +6094,22 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
         )
     });
     let configured_threads = plan.worker_threads().get();
-    let file_cap = if ctx.budget.prefer_performance_cores() {
-        ctx.budget.max_cpu_video_file_workers().get()
-    } else {
-        MAX_CPU_FILE_WORKERS
-    };
+    // Hard ceilings apply to every preset; prefer_performance_cores only
+    // steals scheduling, it never grants extra workers or files.
+    let file_cap = ctx.budget.max_cpu_video_file_workers().get();
     let workers = if uses_nvenc {
         1
     } else {
         plan.effective_workers().get().min(file_cap).max(1)
     };
-    let frame_workers = if ctx.budget.prefer_performance_cores() {
+    let heavy_cap = ctx.budget.max_heavy_image_workers().get();
+    let frame_workers = if items.len() == 1 {
+        configured_threads.min(heavy_cap).max(1)
+    } else {
         configured_threads
             .div_ceil(workers.max(1))
-            .min(ctx.budget.max_heavy_image_workers().get())
+            .min(heavy_cap)
             .max(1)
-    } else if items.len() == 1 {
-        configured_threads
-    } else {
-        configured_threads.div_ceil(workers.max(1)).max(1)
     };
     let admission = Mutex::new(BatchAdmission::default());
     let frames = AtomicU64::new(0);
@@ -6127,10 +6124,7 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
         .min(ctx.budget.max_decoded_video_frame_pool_bytes().get())
         .min(crate::video_anim::animation_memory_limit(&ctx.budget));
     let anim_worker_cap = crate::video_anim::animation_worker_limit(&ctx.budget);
-    let worker_cap = ctx
-        .budget
-        .prefer_performance_cores()
-        .then(|| ctx.budget.max_heavy_image_workers().get());
+    let worker_cap = Some(ctx.budget.max_heavy_image_workers().get());
     let reporter = ProgressReporter::from_context(ctx);
     let total_items = u64::try_from(items.len()).unwrap_or(u64::MAX);
 
@@ -6161,12 +6155,14 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
             guard.extend(modes);
         }
     } else {
+        let completed_files = AtomicUsize::new(0);
         thread::scope(|scope| -> Result<(), PipelineError> {
             let mut handles = Vec::with_capacity(workers);
             let mut startup_error = None;
             for worker in 0..workers {
                 let (admission, frames, device, tag, decoded_video) =
                     (&admission, &frames, &device, &tag, &decoded_video);
+                let completed_files = &completed_files;
                 let reporter = &reporter;
                 let worker = thread::Builder::new()
                     .name(format!("fastconv-video-{worker}"))
@@ -6199,8 +6195,14 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
                             ) {
                                 Ok((processed, _in, _out, hw)) => {
                                     frames.fetch_add(processed, Ordering::Relaxed);
+                                    // `index` is a claim position: a later file
+                                    // can finish first, so report actual
+                                    // completions instead of the queue index.
+                                    let done = completed_files
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        .saturating_add(1);
                                     reporter.report(
-                                        u64::try_from(index + 1).unwrap_or(u64::MAX),
+                                        u64::try_from(done).unwrap_or(u64::MAX),
                                         Some(total_items),
                                     );
                                     if let Some(hw) = hw
