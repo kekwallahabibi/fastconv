@@ -6,6 +6,9 @@ mod avi;
 mod avif;
 mod avif_anim;
 mod bmp;
+#[cfg(test)]
+#[path = "budget_observer_test.rs"]
+mod budget_observer_test;
 pub mod cpu;
 mod decode;
 pub mod filter_hook;
@@ -18,6 +21,7 @@ mod ico;
 mod isobmff_seq;
 mod m4a;
 mod mpegts;
+pub mod observer;
 mod ogg_flac;
 mod pnm;
 mod qoi;
@@ -31,7 +35,10 @@ mod video_container;
 pub mod video_transcode;
 
 pub use audio::execute_audio_batch;
+pub use audio::execute_audio_batch_with_context;
 pub use audio::execute_audio_batch_with_filter;
+pub use audio::execute_audio_batch_with_filter_and_observer;
+pub use audio::execute_audio_batch_with_observer;
 pub use filter_hook::{
     AudioPcmFilter, DecodedPixelFormat, NoopAudioPcmFilter, NoopSpatialFilter, NoopTemporalFilter,
     Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat, PackedSource, RationalFps,
@@ -39,10 +46,18 @@ pub use filter_hook::{
     Yuv420Destination, Yuv420Source,
 };
 pub use frames::{execute_frame_extraction, execute_frame_extraction_with_filter};
-pub use stack::{execute_frame_sequence, execute_frame_sequence_with_filter};
+pub use observer::{ExecutionContext, ExecutionObserver, NoopObserver};
+pub use stack::{
+    execute_frame_sequence, execute_frame_sequence_with_context,
+    execute_frame_sequence_with_filter, execute_frame_sequence_with_filter_and_observer,
+    execute_frame_sequence_with_observer,
+};
 pub use video_transcode::{
     execute_video_transcode_batch, execute_video_transcode_batch_with_all_filters,
+    execute_video_transcode_batch_with_all_filters_and_context,
+    execute_video_transcode_batch_with_all_filters_and_observer,
     execute_video_transcode_batch_with_filter, execute_video_transcode_batch_with_filters,
+    execute_video_transcode_batch_with_observer,
 };
 
 /// True when this binary was built with NVENC support. The CLI passes this to
@@ -62,9 +77,14 @@ use cpu::CpuImageEncoder;
 
 use fastconv_domain::{
     ExecutionPlan, GpuBackend, HardwareBackend, ImageBatchPlan, ImageConversionReport,
-    ImageExecutionMode,
+    ImageExecutionMode, ResourceBudget,
+};
+pub use frames::{
+    execute_frame_extraction_with_context, execute_frame_extraction_with_filter_and_observer,
+    execute_frame_extraction_with_observer,
 };
 pub use remux::execute_video_batch;
+pub use remux::{execute_video_batch_with_context, execute_video_batch_with_observer};
 
 /// Errors raised while executing a concrete media conversion pipeline.
 #[derive(Debug)]
@@ -117,6 +137,8 @@ pub enum PipelineError {
     AudioFilterFailed {
         reason: String,
     },
+    /// The caller's observer requested cancellation at an item/frame boundary.
+    Cancelled,
 }
 
 impl fmt::Display for PipelineError {
@@ -173,6 +195,7 @@ impl fmt::Display for PipelineError {
             Self::AudioFilterFailed { reason } => {
                 write!(f, "audio filter failed: {reason}")
             }
+            Self::Cancelled => f.write_str("conversion cancelled"),
         }
     }
 }
@@ -193,7 +216,8 @@ impl Error for PipelineError {
             | Self::WorkerPanicked
             | Self::SpatialFilterFailed { .. }
             | Self::TemporalFilterFailed { .. }
-            | Self::AudioFilterFailed { .. } => None,
+            | Self::AudioFilterFailed { .. }
+            | Self::Cancelled => None,
         }
     }
 }
@@ -232,47 +256,103 @@ pub fn execute_image_batch_with_filter<F: SpatialFilter>(
     plan: &ImageBatchPlan,
     filter: &F,
 ) -> Result<ImageConversionReport, PipelineError> {
+    execute_image_batch_with_context(plan, filter, &ExecutionContext::desktop_default())
+}
+
+/// Same image-batch execution with a caller-provided progress/cancellation observer.
+///
+/// Runs with the exact desktop budget; use [`execute_image_batch_with_context`]
+/// to supply a tighter [`ResourceBudget`].
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] when the observer requests cancellation,
+/// or the same errors as [`execute_image_batch`] otherwise.
+pub fn execute_image_batch_with_observer<O: ExecutionObserver>(
+    plan: &ImageBatchPlan,
+    observer: &O,
+) -> Result<ImageConversionReport, PipelineError> {
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), observer);
+    execute_image_batch_with_context(plan, &NoopSpatialFilter, &ctx)
+}
+
+/// Image-batch execution with both a spatial filter and an observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as [`execute_image_batch_with_observer`],
+/// plus any filter error.
+pub fn execute_image_batch_with_filter_and_observer<F: SpatialFilter, O: ExecutionObserver>(
+    plan: &ImageBatchPlan,
+    filter: &F,
+    observer: &O,
+) -> Result<ImageConversionReport, PipelineError> {
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), observer);
+    execute_image_batch_with_context(plan, filter, &ctx)
+}
+
+/// Image-batch execution under an explicit [`ExecutionContext`].
+///
+/// This is the single funnel for the historical, observer and mobile-budget
+/// entry points, so every caller obeys the same resource limits.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if any stage fails or the observer cancels the run.
+pub fn execute_image_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
+    plan: &ImageBatchPlan,
+    filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<ImageConversionReport, PipelineError> {
+    ctx.check_cancelled()?;
     match plan.mode() {
         ImageExecutionMode::CpuWebp { compression, level } => {
-            cpu::execute_cpu_image_batch_with_filter(
+            cpu::execute_cpu_image_batch_with_context(
                 plan,
                 CpuImageEncoder::Webp { compression, level },
                 filter,
+                ctx,
             )
         }
         ImageExecutionMode::CpuJpeg { quality, chroma } => {
-            cpu::execute_cpu_image_batch_with_filter(
+            cpu::execute_cpu_image_batch_with_context(
                 plan,
                 CpuImageEncoder::Jpeg { quality, chroma },
                 filter,
+                ctx,
             )
         }
-        ImageExecutionMode::CpuPng { level } => {
-            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Png { level }, filter)
-        }
+        ImageExecutionMode::CpuPng { level } => cpu::execute_cpu_image_batch_with_context(
+            plan,
+            CpuImageEncoder::Png { level },
+            filter,
+            ctx,
+        ),
         ImageExecutionMode::CpuBmp => {
-            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Bmp, filter)
+            cpu::execute_cpu_image_batch_with_context(plan, CpuImageEncoder::Bmp, filter, ctx)
         }
         ImageExecutionMode::CpuQoi => {
-            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Qoi, filter)
+            cpu::execute_cpu_image_batch_with_context(plan, CpuImageEncoder::Qoi, filter, ctx)
         }
-        ImageExecutionMode::CpuTiff { compression } => cpu::execute_cpu_image_batch_with_filter(
+        ImageExecutionMode::CpuTiff { compression } => cpu::execute_cpu_image_batch_with_context(
             plan,
             CpuImageEncoder::Tiff { compression },
             filter,
+            ctx,
         ),
         ImageExecutionMode::CpuJxl { compression, level } => {
-            cpu::execute_cpu_image_batch_with_filter(
+            cpu::execute_cpu_image_batch_with_context(
                 plan,
                 CpuImageEncoder::Jxl { compression, level },
                 filter,
+                ctx,
             )
         }
         ImageExecutionMode::CpuAvif {
             quality,
             level,
             chroma,
-        } => cpu::execute_cpu_image_batch_with_filter(
+        } => cpu::execute_cpu_image_batch_with_context(
             plan,
             CpuImageEncoder::Avif {
                 quality,
@@ -281,23 +361,25 @@ pub fn execute_image_batch_with_filter<F: SpatialFilter>(
                 threads: 1,
             },
             filter,
+            ctx,
         ),
         ImageExecutionMode::CpuGif => {
-            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Gif, filter)
+            cpu::execute_cpu_image_batch_with_context(plan, CpuImageEncoder::Gif, filter, ctx)
         }
         ImageExecutionMode::CpuIco => {
-            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Ico, filter)
+            cpu::execute_cpu_image_batch_with_context(plan, CpuImageEncoder::Ico, filter, ctx)
         }
         ImageExecutionMode::CpuPnm => {
-            cpu::execute_cpu_image_batch_with_filter(plan, CpuImageEncoder::Pnm, filter)
+            cpu::execute_cpu_image_batch_with_context(plan, CpuImageEncoder::Pnm, filter, ctx)
         }
-        ImageExecutionMode::CpuHeic { quality } => cpu::execute_cpu_image_batch_with_filter(
+        ImageExecutionMode::CpuHeic { quality } => cpu::execute_cpu_image_batch_with_context(
             plan,
             CpuImageEncoder::Heic { quality },
             filter,
+            ctx,
         ),
         ImageExecutionMode::NvencHeic { quality } => {
-            gpu::nvenc::execute_heic_batch_with_filter(plan, quality, filter)
+            gpu::nvenc::execute_heic_batch_with_context(plan, quality, filter, ctx)
         }
     }
 }

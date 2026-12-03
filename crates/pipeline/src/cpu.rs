@@ -36,6 +36,7 @@ use crate::filter_hook::{PackedSource, SpatialFilter};
 use crate::gif::encode_gif_into;
 use crate::heic::encode_heic_into;
 use crate::ico::encode_ico_into;
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::pnm::encode_pnm_to_writer;
 use crate::qoi::encode_qoi_into;
 use crate::staging::StagingTarget;
@@ -183,6 +184,33 @@ impl WorkerScratch {
     }
 }
 
+/// Rejects an active filter whose private scratch cannot fit the caller's
+/// budget before any target directory is created. An inactive filter keeps the
+/// historical zero-cost path.
+fn enforce_spatial_workspace_budget<F: SpatialFilter>(
+    items: &[ImageBatchItem],
+    filter: &F,
+    scratch_cap: u64,
+) -> Result<(), PipelineError> {
+    if !filter.is_active() {
+        return Ok(());
+    }
+    for item in items {
+        let src_width = item.dimensions().width().get();
+        let src_height = item.dimensions().height().get();
+        let (dst_width, dst_height) = filter.target_dimensions(src_width, src_height)?;
+        let workspace = filter.workspace_bytes(src_width, src_height, dst_width, dst_height);
+        if workspace > scratch_cap {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Converts every validated PNG/JPEG item in `plan` into the selected CPU output format in
 /// parallel across CPU workers using reusable per-thread scratch buffers, applying the
 /// caller-provided spatial filter to each decoded image.
@@ -191,57 +219,97 @@ impl WorkerScratch {
 ///
 /// Returns [`PipelineError`] if creating output directories, decoding inputs, filtering,
 /// encoding outputs, or writing files fails.
-pub(crate) fn execute_cpu_image_batch_with_filter<F: SpatialFilter>(
+/// Budget- and observer-aware image batch execution.
+///
+/// Desktop budgets reproduce the historical 8-worker heavy cap exactly; a
+/// mobile budget also caps light formats and inner encoder threads so no
+/// secondary hard-coded cap can exceed the caller's limit.
+pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
     plan: &ImageBatchPlan,
     encoder: CpuImageEncoder,
     filter: &F,
+    ctx: &ExecutionContext<'_, O>,
 ) -> Result<ImageConversionReport, PipelineError> {
+    ctx.check_cancelled()?;
     let items = plan.items();
     let Some(first_item) = items.first() else {
         return Err(PipelineError::EmptyOutput(PathBuf::new()));
     };
+    enforce_spatial_workspace_budget(items, filter, ctx.budget.max_scratch_bytes().get())?;
     precreate_target_directories(items)?;
 
     // Heavy 4K encoders can otherwise allocate several gigabytes of working
     // state across all worker threads. Keep lightweight formats on the full
-    // worker set, and cap JXL/AVIF image concurrency (8/6) while assigning
-    // remaining logical cores to per-encoder internal threading.
+    // worker set on desktop; a performance-core budget caps every pool.
     let effective_workers = plan.effective_workers().get();
     // Inner threading draws from the configured budget, not the item-capped
     // worker count, so a small batch of heavy images still uses idle cores.
     let configured_workers = plan.worker_threads().get();
+    let budget_cap = ctx.budget.max_heavy_image_workers().get();
+    let heavy_cap = if ctx.budget.prefer_performance_cores() {
+        budget_cap
+    } else {
+        8
+    };
+    let inner_cap = if ctx.budget.prefer_performance_cores() {
+        budget_cap
+    } else {
+        8
+    };
     let (worker_count, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } => {
-            let count = configured_workers.min(items.len()).clamp(1, 8);
-            (count, (configured_workers / count).max(1))
+            let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
+            let inner = if ctx.budget.prefer_performance_cores() {
+                (configured_workers / count).clamp(1, inner_cap)
+            } else {
+                (configured_workers / count).max(1)
+            };
+            (count, inner)
         }
         CpuImageEncoder::Avif { .. } => {
-            // Prefer image-level parallelism up to 8 workers so rav1e avoids
+            // Prefer image-level parallelism up to the cap so rav1e avoids
             // per-image Rayon pool creation and tile-sync overhead on batches,
             // while small batches assign remaining cores to inner tile threads.
-            let count = configured_workers.min(items.len()).clamp(1, 8);
-            let inner = (configured_workers / count).clamp(1, 8);
+            let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
+            let inner = (configured_workers / count).clamp(1, inner_cap);
             (count, inner)
         }
         CpuImageEncoder::Heic { .. } => {
             // Cap concurrent image workers so HEVC tile state plus the RGB/RGBA
-            // scratch buffers of a 4K batch stay well below 3 GiB. A single large
-            // image still gets every configured core via heifer's tile threading.
-            let count = configured_workers.min(items.len()).clamp(1, 8);
+            // scratch buffers of a 4K batch stay below the unified limit.
+            let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
             let inner = (configured_workers / count).max(1);
             (count, inner)
         }
-        _ => (effective_workers, 1),
+        _ => {
+            let count = if ctx.budget.prefer_performance_cores() {
+                effective_workers.min(budget_cap).max(1)
+            } else {
+                effective_workers
+            };
+            (count, 1)
+        }
     };
     let worker_threads = NonZeroUsize::new(worker_count).unwrap_or(NonZeroUsize::MIN);
     let files_converted = NonZeroUsize::new(items.len())
         .ok_or_else(|| PipelineError::EmptyOutput(first_item.target().to_path_buf()))?;
 
+    let reporter = ProgressReporter::from_context(ctx);
+    let total = u64::try_from(items.len()).unwrap_or(u64::MAX);
     // BMP frames are prepared in parallel but committed one at a time: concurrent
     // 25 MiB writes thrash the filesystem and erase the gains from parallel decoding.
     let bmp_write_lock = Mutex::new(());
     let (total_input, total_output) = if worker_threads.get() == 1 || items.len() == 1 {
-        execute_sequential(items, encoder, inner_threads, &bmp_write_lock, filter)?
+        execute_sequential(
+            items,
+            encoder,
+            inner_threads,
+            &bmp_write_lock,
+            filter,
+            ctx,
+            &reporter,
+            total,
+        )?
     } else {
         execute_parallel(
             items,
@@ -250,6 +318,9 @@ pub(crate) fn execute_cpu_image_batch_with_filter<F: SpatialFilter>(
             inner_threads,
             &bmp_write_lock,
             filter,
+            ctx,
+            &reporter,
+            total,
         )?
     };
 
@@ -268,19 +339,27 @@ pub(crate) fn execute_cpu_image_batch_with_filter<F: SpatialFilter>(
     ))
 }
 
-fn execute_sequential<F: SpatialFilter>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the worker loop needs the plan items, encoder, thread budgets, filter state, observer and progress gate together"
+)]
+fn execute_sequential<F: SpatialFilter, O: ExecutionObserver>(
     items: &[ImageBatchItem],
     encoder: CpuImageEncoder,
     jxl_inner_threads: usize,
     bmp_write_lock: &Mutex<()>,
     filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+    reporter: &ProgressReporter<'_, O>,
+    total: u64,
 ) -> Result<(u64, u64), PipelineError> {
     let mut scratch = WorkerScratch::new();
-    let mut filter_state = filter.new_state();
+    let mut filter_state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
     let mut total_in = 0_u64;
     let mut total_out = 0_u64;
 
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        ctx.check_cancelled()?;
         let (in_bytes, out_bytes) = convert_single_item(
             item,
             encoder,
@@ -289,21 +368,30 @@ fn execute_sequential<F: SpatialFilter>(
             bmp_write_lock,
             filter,
             &mut filter_state,
+            ctx,
         )?;
         total_in = total_in.saturating_add(in_bytes);
         total_out = total_out.saturating_add(out_bytes);
+        reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), Some(total));
     }
 
     Ok((total_in, total_out))
 }
 
-fn execute_parallel<F: SpatialFilter>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parallel loop needs items, worker budgets, filter state, observer and progress gate together"
+)]
+fn execute_parallel<F: SpatialFilter, O: ExecutionObserver>(
     items: &[ImageBatchItem],
     encoder: CpuImageEncoder,
     worker_count: usize,
     inner_threads: usize,
     bmp_write_lock: &Mutex<()>,
     filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+    reporter: &ProgressReporter<'_, O>,
+    total: u64,
 ) -> Result<(u64, u64), PipelineError> {
     let next_index = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -315,8 +403,10 @@ fn execute_parallel<F: SpatialFilter>(
         for _ in 0..worker_count {
             handles.push(scope.spawn(|| -> Result<(), PipelineError> {
                 let mut scratch = WorkerScratch::new();
-                let mut filter_state = filter.new_state();
+                let mut filter_state =
+                    filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
                 while !failed.load(Ordering::Relaxed) {
+                    ctx.check_cancelled()?;
                     let index = next_index.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = items.get(index) else {
                         break;
@@ -329,10 +419,13 @@ fn execute_parallel<F: SpatialFilter>(
                         bmp_write_lock,
                         filter,
                         &mut filter_state,
+                        ctx,
                     ) {
                         Ok((in_bytes, out_bytes)) => {
                             total_in.fetch_add(in_bytes, Ordering::Relaxed);
                             total_out.fetch_add(out_bytes, Ordering::Relaxed);
+                            reporter
+                                .report(u64::try_from(index + 1).unwrap_or(u64::MAX), Some(total));
                         }
                         Err(err) => {
                             failed.store(true, Ordering::Relaxed);
@@ -373,7 +466,7 @@ pub(crate) struct EncodeBuffers<'a> {
 // metadata, reusable buffers, inner thread count, and the BMP write lock: all
 // eight are required by at least one of the twelve encoder backends.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_frame_pixels(
+pub(crate) fn encode_frame_pixels<O: ExecutionObserver>(
     target: &Path,
     source: &Path,
     encoder: CpuImageEncoder,
@@ -382,12 +475,18 @@ pub(crate) fn encode_frame_pixels(
     buffers: &mut EncodeBuffers<'_>,
     encode_threads: usize,
     bmp_write_lock: &Mutex<()>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
+    // Step 1 of the publish protocol: never start an encode the caller has
+    // already cancelled. Step 2 is the check immediately before each commit.
+    if observer.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
     match encoder {
         CpuImageEncoder::Webp { compression, level } => {
             buffers.encoded.clear();
             encode_webp_into(target, compression, level, pixels, decoded, buffers.encoded)?;
-            write_encoded_buffer(target, buffers.encoded)
+            write_encoded_buffer(target, observer, buffers.encoded)
         }
         CpuImageEncoder::Jpeg { quality, chroma } => {
             buffers.encoded.clear();
@@ -401,14 +500,16 @@ pub(crate) fn encode_frame_pixels(
                 buffers.aux,
                 buffers.encoded,
             )?;
-            write_encoded_buffer(target, buffers.encoded)
+            write_encoded_buffer(target, observer, buffers.encoded)
         }
         CpuImageEncoder::Qoi => {
             buffers.encoded.clear();
             encode_qoi_into(target, pixels, decoded, buffers.encoded)?;
-            write_encoded_buffer(target, buffers.encoded)
+            write_encoded_buffer(target, observer, buffers.encoded)
         }
-        CpuImageEncoder::Png { level } => encode_png_streaming(target, pixels, decoded, level),
+        CpuImageEncoder::Png { level } => {
+            encode_png_streaming(target, pixels, decoded, level, observer)
+        }
         CpuImageEncoder::Bmp => encode_bmp_streaming(
             target,
             pixels,
@@ -416,6 +517,7 @@ pub(crate) fn encode_frame_pixels(
             buffers.bmp_frame,
             buffers.aux,
             bmp_write_lock,
+            observer,
         ),
         CpuImageEncoder::Tiff { compression } => encode_tiff_streaming(
             target,
@@ -424,11 +526,12 @@ pub(crate) fn encode_frame_pixels(
             decoded,
             buffers.aux,
             buffers.encoded,
+            observer,
         ),
         CpuImageEncoder::Jxl { compression, level } => {
             let jxl_output =
                 encode_jxl_into(target, compression, level, pixels, decoded, encode_threads)?;
-            write_encoded_buffer(target, &jxl_output)
+            write_encoded_buffer(target, observer, &jxl_output)
         }
         CpuImageEncoder::Avif {
             quality,
@@ -447,19 +550,21 @@ pub(crate) fn encode_frame_pixels(
                 decoded,
                 encoded_buf: buffers.encoded,
             })?;
-            write_encoded_buffer(target, buffers.encoded)
+            write_encoded_buffer(target, observer, buffers.encoded)
         }
         CpuImageEncoder::Gif => {
             buffers.encoded.clear();
             encode_gif_into(target, pixels, decoded, buffers.aux, buffers.encoded)?;
-            write_encoded_buffer(target, buffers.encoded)
+            write_encoded_buffer(target, observer, buffers.encoded)
         }
         CpuImageEncoder::Ico => {
             buffers.encoded.clear();
             encode_ico_into(target, pixels, decoded, buffers.encoded)?;
-            write_encoded_buffer(target, buffers.encoded)
+            write_encoded_buffer(target, observer, buffers.encoded)
         }
-        CpuImageEncoder::Pnm => encode_pnm_streaming(target, pixels, decoded, buffers.aux),
+        CpuImageEncoder::Pnm => {
+            encode_pnm_streaming(target, pixels, decoded, buffers.aux, observer)
+        }
         CpuImageEncoder::Heic { quality } => encode_heic_streaming(
             target,
             quality,
@@ -467,11 +572,16 @@ pub(crate) fn encode_frame_pixels(
             pixels,
             decoded,
             buffers.aux,
+            observer,
         ),
     }
 }
 
-fn encode_item_pixels(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "encoder dispatch needs the item, decoded pixels, all reusable buffers and the cancellation observer"
+)]
+fn encode_item_pixels<O: ExecutionObserver>(
     item: &ImageBatchItem,
     encoder: CpuImageEncoder,
     pixels: &mut [u8],
@@ -479,6 +589,7 @@ fn encode_item_pixels(
     buffers: &mut EncodeBuffers<'_>,
     encode_threads: usize,
     bmp_write_lock: &Mutex<()>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     encode_frame_pixels(
         item.target(),
@@ -489,10 +600,15 @@ fn encode_item_pixels(
         buffers,
         encode_threads,
         bmp_write_lock,
+        observer,
     )
 }
 
-fn convert_single_item<F: SpatialFilter>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one item needs its encoder mode, reusable scratch, filter state and execution context together"
+)]
+fn convert_single_item<F: SpatialFilter, O: ExecutionObserver>(
     item: &ImageBatchItem,
     encoder: CpuImageEncoder,
     scratch: &mut WorkerScratch,
@@ -500,7 +616,9 @@ fn convert_single_item<F: SpatialFilter>(
     bmp_write_lock: &Mutex<()>,
     filter: &F,
     filter_state: &mut F::State,
+    ctx: &ExecutionContext<'_, O>,
 ) -> Result<(u64, u64), PipelineError> {
+    ctx.check_cancelled()?;
     let mut decoded = decode_image_into(
         item,
         DecodeTargetHint::Native,
@@ -563,12 +681,17 @@ fn convert_single_item<F: SpatialFilter>(
         &mut buffers,
         encode_threads,
         bmp_write_lock,
+        ctx.observer,
     )?;
 
     Ok((decoded.input_file_bytes, output_bytes))
 }
 
-fn write_encoded_buffer(target: &Path, encoded_buf: &[u8]) -> Result<u64, PipelineError> {
+fn write_encoded_buffer<O: ExecutionObserver>(
+    target: &Path,
+    observer: &O,
+    encoded_buf: &[u8],
+) -> Result<u64, PipelineError> {
     if encoded_buf.is_empty() {
         return Err(PipelineError::EmptyOutput(target.to_path_buf()));
     }
@@ -584,7 +707,9 @@ fn write_encoded_buffer(target: &Path, encoded_buf: &[u8]) -> Result<u64, Pipeli
         path: target.to_path_buf(),
         source,
     })?;
-    staging.commit_with_permissions(file)?;
+    // The final gate lives in `StagingTarget`: a cancelled frame drops the
+    // staging file through `Drop` and never appears at the destination.
+    staging.commit_with_permissions_if(file, observer)?;
     Ok(u64::try_from(encoded_buf.len()).unwrap_or(u64::MAX))
 }
 
@@ -671,11 +796,12 @@ fn encode_png_to_writer<W: Write>(
     Ok(writer.bytes_written)
 }
 
-fn encode_png_streaming(
+fn encode_png_streaming<O: ExecutionObserver>(
     target: &Path,
     pixels: &[u8],
     decoded: DecodedFrameMeta,
     level: CompressionLevel,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     let (staging, file) = StagingTarget::create_for_image(target)?;
     let mut buf_writer = BufWriter::with_capacity(STREAM_IO_BUF_BYTES, file);
@@ -684,15 +810,16 @@ fn encode_png_streaming(
         path: target.to_path_buf(),
         source: err.into_error(),
     })?;
-    staging.commit_with_permissions(file)?;
+    staging.commit_with_permissions_if(file, observer)?;
     Ok(bytes)
 }
 
-fn encode_pnm_streaming(
+fn encode_pnm_streaming<O: ExecutionObserver>(
     target: &Path,
     pixels: &[u8],
     decoded: DecodedFrameMeta,
     aux_buf: &mut Vec<u8>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     let (staging, file) = StagingTarget::create_for_image(target)?;
     let mut buf_writer = BufWriter::with_capacity(STREAM_IO_BUF_BYTES, file);
@@ -704,17 +831,18 @@ fn encode_pnm_streaming(
     if bytes == 0 {
         return Err(PipelineError::EmptyOutput(target.to_path_buf()));
     }
-    staging.commit_with_permissions(file)?;
+    staging.commit_with_permissions_if(file, observer)?;
     Ok(bytes)
 }
 
-fn encode_heic_streaming(
+fn encode_heic_streaming<O: ExecutionObserver>(
     target: &Path,
     quality: ImageQuality,
     threads: usize,
     pixels: &[u8],
     decoded: DecodedFrameMeta,
     aux_buf: &mut Vec<u8>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     let encoded = encode_heic_into(target, quality, threads, pixels, decoded, aux_buf)?;
     if encoded.is_empty() {
@@ -734,7 +862,7 @@ fn encode_heic_streaming(
         path: target.to_path_buf(),
         source,
     })?;
-    staging.commit_with_permissions(file)?;
+    staging.commit_with_permissions_if(file, observer)?;
     Ok(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
 }
 
@@ -742,13 +870,14 @@ fn encode_heic_streaming(
 /// are flipped and swizzled in place (one auxiliary row), so no 25 MiB full-frame
 /// scratch allocation or zero-fill is needed. Other formats take the existing
 /// full-frame path before the serialized write.
-fn encode_bmp_streaming(
+fn encode_bmp_streaming<O: ExecutionObserver>(
     target: &Path,
     pixels: &mut [u8],
     decoded: DecodedFrameMeta,
     frame: &mut BmpFrameScratch,
     aux_buf: &mut Vec<u8>,
     write_lock: &Mutex<()>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     let in_place = prepare_bmp_in_place(target, pixels, decoded, aux_buf)?;
     let bytes = match &in_place {
@@ -791,7 +920,7 @@ fn encode_bmp_streaming(
         path: target.to_path_buf(),
         source,
     })?;
-    staging.commit_with_permissions(file)?;
+    staging.commit_with_permissions_if(file, observer)?;
     drop(guard);
     Ok(bytes)
 }
@@ -1175,13 +1304,14 @@ fn write_tiff_image<W: Write + Seek>(
     Ok(())
 }
 
-fn encode_tiff_streaming(
+fn encode_tiff_streaming<O: ExecutionObserver>(
     target: &Path,
     compression: TiffCompression,
     pixels: &[u8],
     decoded: DecodedFrameMeta,
     aux_buf: &mut Vec<u8>,
     encoded_buf: &mut Vec<u8>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     // TIFF needs a seekable sink. Ordinary images use the worker's reusable
     // buffer (one contiguous write to the staging file); images whose worst
@@ -1206,7 +1336,7 @@ fn encode_tiff_streaming(
             path: target.to_path_buf(),
             source,
         })?;
-        staging.commit_with_permissions(file)?;
+        staging.commit_with_permissions_if(file, observer)?;
         return Ok(u64::try_from(encoded_buf.len()).unwrap_or(u64::MAX));
     }
 
@@ -1233,7 +1363,7 @@ fn encode_tiff_streaming(
     if bytes == 0 {
         return Err(PipelineError::EmptyOutput(target.to_path_buf()));
     }
-    staging.commit_with_permissions(file)?;
+    staging.commit_with_permissions_if(file, observer)?;
     Ok(bytes)
 }
 
@@ -1289,6 +1419,7 @@ mod tests {
     use crate::PipelineError;
     use crate::bmp::BmpFrameScratch;
     use crate::decode::{DecodedFrameMeta, DecodedPixelFormat};
+    use crate::observer::NoopObserver;
     use fastconv_domain::{CompressionLevel, ImageQuality, TiffCompression};
     use std::env;
     use std::fs;
@@ -1436,7 +1567,13 @@ mod tests {
         fs::set_permissions(&png_target, fs::Permissions::from_mode(0o600))?;
         fs::set_permissions(&bmp_target, fs::Permissions::from_mode(0o600))?;
 
-        encode_png_streaming(&png_target, &pixels, meta, CompressionLevel::Fast)?;
+        encode_png_streaming(
+            &png_target,
+            &pixels,
+            meta,
+            CompressionLevel::Fast,
+            &NoopObserver,
+        )?;
         let mut scratch = BmpFrameScratch::new();
         encode_bmp_streaming(
             &bmp_target,
@@ -1445,6 +1582,7 @@ mod tests {
             &mut scratch,
             &mut Vec::new(),
             &Mutex::new(()),
+            &NoopObserver,
         )?;
 
         assert_eq!(
@@ -1484,7 +1622,14 @@ mod tests {
             has_non_opaque_native_alpha: false,
         };
         assert!(
-            encode_png_streaming(&png_target, &bad_pixels, meta, CompressionLevel::Fast).is_err()
+            encode_png_streaming(
+                &png_target,
+                &bad_pixels,
+                meta,
+                CompressionLevel::Fast,
+                &NoopObserver
+            )
+            .is_err()
         );
         let mut scratch = BmpFrameScratch::new();
         assert!(
@@ -1494,7 +1639,8 @@ mod tests {
                 meta,
                 &mut scratch,
                 &mut Vec::new(),
-                &Mutex::new(())
+                &Mutex::new(()),
+                &NoopObserver,
             )
             .is_err()
         );
@@ -1554,6 +1700,7 @@ mod tests {
                 meta,
                 &mut aux_buf,
                 &mut Vec::new(),
+                &NoopObserver,
             )?;
 
             let item = ImageBatchItem::new(
@@ -1592,6 +1739,7 @@ mod tests {
             la_meta,
             &mut aux_buf,
             &mut Vec::new(),
+            &NoopObserver,
         )?;
         let la_item = ImageBatchItem::new(
             la_target,
@@ -1648,6 +1796,7 @@ mod tests {
                 meta,
                 &mut Vec::new(),
                 &mut Vec::new(),
+                &NoopObserver,
             ),
             Err(PipelineError::DecodeFailed { .. })
         ));
@@ -1718,6 +1867,7 @@ mod tests {
                 meta,
                 &mut aux_buf,
                 &mut Vec::new(),
+                &NoopObserver,
             )?;
             assert_eq!(written, fs::metadata(&target)?.len());
             let mut decoder = Decoder::new(std::io::BufReader::new(File::open(&target)?))?;

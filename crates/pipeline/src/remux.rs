@@ -25,6 +25,7 @@ use fastconv_domain::{
 };
 
 use crate::PipelineError;
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::staging::StagingTarget;
 use crate::video_container::{demux_video, mux_video};
 
@@ -869,10 +870,14 @@ fn mkv_to_mkv(
     Ok(())
 }
 
-fn remux_with_staging(item: &VideoRemuxItem, tag: usize) -> Result<(), PipelineError> {
+fn remux_with_staging<O: ExecutionObserver>(
+    item: &VideoRemuxItem,
+    tag: usize,
+    observer: &O,
+) -> Result<(), PipelineError> {
     let staging = StagingTarget::create_with_handle(item.target(), tag)?;
     remux_file(item, staging.file()?)?;
-    staging.commit()
+    staging.commit_if(observer)
 }
 
 /// Executes a validated [`VideoRemuxPlan`] with parallel file-level workers.
@@ -882,22 +887,58 @@ fn remux_with_staging(item: &VideoRemuxItem, tag: usize) -> Result<(), PipelineE
 /// Returns [`PipelineError`] if any container read/write fails. First failure
 /// latches and stops remaining workers.
 pub fn execute_video_batch(plan: &VideoRemuxPlan) -> Result<VideoRemuxReport, PipelineError> {
+    execute_video_batch_with_context(plan, &ExecutionContext::desktop_default())
+}
+
+/// Same remux batch with a caller-provided progress/cancellation observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] when requested, otherwise the same
+/// errors as [`execute_video_batch`].
+pub fn execute_video_batch_with_observer<O: ExecutionObserver>(
+    plan: &VideoRemuxPlan,
+    observer: &O,
+) -> Result<VideoRemuxReport, PipelineError> {
+    let ctx = ExecutionContext::new(fastconv_domain::ResourceBudget::desktop_default(), observer);
+    execute_video_batch_with_context(plan, &ctx)
+}
+
+/// Budget- and observer-aware remux batch execution.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if a container fails or the observer cancels.
+pub fn execute_video_batch_with_context<O: ExecutionObserver>(
+    plan: &VideoRemuxPlan,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<VideoRemuxReport, PipelineError> {
+    ctx.check_cancelled()?;
     let started = Instant::now();
-    let workers = plan.effective_workers().get();
+    let mut workers = plan.effective_workers().get();
+    if ctx.budget.prefer_performance_cores() {
+        workers = workers
+            .min(ctx.budget.max_cpu_video_file_workers().get())
+            .max(1);
+    }
     let total_input: u64 = plan.items().iter().map(|i| input_size(i.source())).sum();
 
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<PipelineError>> = Mutex::new(None);
     let tag = AtomicUsize::new(0);
+    let reporter = ProgressReporter::from_context(ctx);
+    let total = u64::try_from(plan.items().len()).unwrap_or(u64::MAX);
 
     // A single item does not benefit from a scoped worker: it avoids a thread
     // spawn and keeps the I/O window and packet buffer on the calling stack.
     if plan.items().len() == 1 {
+        ctx.check_cancelled()?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            remux_with_staging(&plan.items()[0], 0)
+            remux_with_staging(&plan.items()[0], 0, ctx.observer)
         }))
         .map_err(|_| PipelineError::WorkerPanicked)?;
         result?;
+        reporter.report(total, Some(total));
     } else {
         thread::scope(|scope| -> Result<(), PipelineError> {
             let mut handles = Vec::with_capacity(workers);
@@ -905,9 +946,18 @@ pub fn execute_video_batch(plan: &VideoRemuxPlan) -> Result<VideoRemuxReport, Pi
                 let next = &next;
                 let failure = &failure;
                 let tag = &tag;
+                let reporter = &reporter;
                 let items = plan.items();
                 handles.push(scope.spawn(move || {
                     loop {
+                        if ctx.observer.is_cancelled() {
+                            if let Ok(mut guard) = failure.lock()
+                                && guard.is_none()
+                            {
+                                *guard = Some(PipelineError::Cancelled);
+                            }
+                            break;
+                        }
                         if failure.lock().map_or(true, |guard| guard.is_some()) {
                             break;
                         }
@@ -916,7 +966,7 @@ pub fn execute_video_batch(plan: &VideoRemuxPlan) -> Result<VideoRemuxReport, Pi
                             break;
                         }
                         let my_tag = tag.fetch_add(1, Ordering::Relaxed);
-                        if let Err(err) = remux_with_staging(&items[index], my_tag) {
+                        if let Err(err) = remux_with_staging(&items[index], my_tag, ctx.observer) {
                             if let Ok(mut guard) = failure.lock()
                                 && guard.is_none()
                             {
@@ -924,6 +974,7 @@ pub fn execute_video_batch(plan: &VideoRemuxPlan) -> Result<VideoRemuxReport, Pi
                             }
                             break;
                         }
+                        reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), Some(total));
                     }
                 }));
             }
@@ -954,7 +1005,7 @@ pub fn execute_video_batch(plan: &VideoRemuxPlan) -> Result<VideoRemuxReport, Pi
         input_bytes,
         output_bytes,
         duration,
-        plan.effective_workers(),
+        std::num::NonZeroUsize::new(workers).unwrap_or(std::num::NonZeroUsize::MIN),
         HardwareBackend::Cpu,
     ))
 }

@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use fastconv_domain::{AnimationLoop, VideoContainerFormat, VideoQuality};
+use fastconv_domain::{AnimationLoop, ResourceBudget, VideoContainerFormat, VideoQuality};
 use jxl::api::{
     Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat,
@@ -38,6 +38,9 @@ use yuv::{
 
 use crate::PipelineError;
 use crate::filter_hook::{RationalFps, TemporalEmission, TemporalFrameTiming};
+use crate::observer::ExecutionObserver;
+#[cfg(test)]
+use crate::observer::NoopObserver;
 use crate::video_codecs::{Yuv420Frame, YuvColor, YuvMatrix, YuvRange};
 use crate::video_container::{ContainerMedia, ContainerPacket, ContainerTrack, US_TIMESCALE};
 
@@ -47,6 +50,47 @@ pub(crate) const ANIM_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 pub(crate) const ANIM_DECODED_BUDGET: u64 = 1_073_741_824;
 /// Upper bound on parallel per-frame quantisation/encoding workers.
 pub(crate) const MAX_ANIM_WORKERS: usize = 8;
+
+/// Animation worker ceiling derived from the caller's validated budget.
+///
+/// The historical 8-worker constant is only an upper bound; a mobile budget
+/// always wins so no animation encoder can spin up more workers than allowed.
+#[must_use]
+pub(crate) fn animation_worker_limit(budget: &ResourceBudget) -> usize {
+    MAX_ANIM_WORKERS.min(budget.max_animation_workers().get())
+}
+
+/// Animation decoder scratch ceiling derived from the caller's budget.
+#[must_use]
+pub(crate) fn animation_memory_limit(budget: &ResourceBudget) -> u64 {
+    ANIM_MEMORY_LIMIT.min(budget.max_scratch_bytes().get())
+}
+
+/// Decoded-frame ceiling derived from the caller's budget. Two scratch sets
+/// (source planes plus a filter destination) can be live at once, so the
+/// historical 1 GiB decoded budget is the absolute upper bound. Mobile budgets
+/// never exceed either configured cap; desktop/default budgets keep the exact
+/// 1 GiB parity while custom tight frame-pool caps stay strictly bounded.
+#[must_use]
+pub(crate) fn animation_decoded_budget(budget: &ResourceBudget) -> u64 {
+    if budget.prefer_performance_cores() {
+        ANIM_DECODED_BUDGET.min(
+            budget
+                .max_decoded_video_frame_pool_bytes()
+                .get()
+                .min(budget.max_scratch_bytes().get()),
+        )
+    } else {
+        ANIM_DECODED_BUDGET
+            .min(budget.max_scratch_bytes().get().saturating_mul(2))
+            .min(
+                budget
+                    .max_decoded_video_frame_pool_bytes()
+                    .get()
+                    .saturating_mul(4),
+            )
+    }
+}
 /// Upper bound on buffered animation frames. Attacker-declared frame counts must
 /// never drive unbounded `Vec<u64>`/`Vec<EncodedFrame>` allocations: one million
 /// eight-byte durations is still only 8 MiB.
@@ -3087,12 +3131,18 @@ fn jxl_animation_distance(quality: u8) -> f32 {
     clippy::too_many_lines,
     reason = "frame collection, budget accounting and encode setup share one pass"
 )]
-fn encode_jxl_animation_stream<P>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "JXL collects the whole animation, so quality, timing, worker cap, budgets, observer and writer are all explicit"
+)]
+fn encode_jxl_animation_stream<P, O: ExecutionObserver>(
     quality: VideoQuality,
     worker_threads: usize,
     loop_count: AnimationLoop,
     file: &File,
     max_inflight_bytes: u64,
+    decoded_budget: u64,
+    observer: &O,
     produce: P,
 ) -> Result<u64, PipelineError>
 where
@@ -3101,13 +3151,20 @@ where
     ) -> Result<(), PipelineError>,
 {
     let path = Path::new("animation-jxl-encoder");
-    let budget = ANIM_DECODED_BUDGET.min(ANIM_MEMORY_LIMIT);
+    // The caller derives this from its validated ResourceBudget; no private
+    // constant may grant a larger working set than the run's budget.
+    let budget = decoded_budget;
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut durations: Vec<u32> = Vec::new();
     let mut dimensions: Option<(u32, u32, u8)> = None;
     let mut used = 0_u64;
     {
         let mut push = |info: AnimFrameInfo, pixels: &[u8]| -> Result<(), PipelineError> {
+            // Mid-animation cancellation must abort before another frame is
+            // buffered; the caller's StagingTarget drops the temp file.
+            if observer.is_cancelled() {
+                return Err(PipelineError::Cancelled);
+            }
             let dims = (info.width, info.height, info.channels);
             match dimensions {
                 Some(expected) if expected != dims => {
@@ -3185,7 +3242,9 @@ where
             duration: *duration,
         })
         .collect();
-    let threads = worker_threads.clamp(1, MAX_ANIM_WORKERS);
+    // `worker_threads` is already clamped to `animation_worker_limit` by the
+    // budget-aware caller; only guarding against zero remains here.
+    let threads = worker_threads.max(1);
     let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if quality.get() == 100 {
             JxlLosslessConfig::new()
@@ -3284,16 +3343,19 @@ fn container_timing(emission: TemporalEmission, offset: u32) -> TemporalFrameTim
 ///
 /// Returns [`PipelineError`] for the same failures as [`encode_animation_stream`].
 #[allow(
+    clippy::too_many_arguments,
     clippy::type_complexity,
-    reason = "the animation producer callback type is dictated by the shared encode entry point"
+    reason = "the filter entry point carries the callback type, container/quality/timing, writer, budget and observer explicitly"
 )]
-pub(crate) fn encode_animation_stream_with_filters<F, P>(
+pub(crate) fn encode_animation_stream_with_filters<F, P, O: ExecutionObserver>(
     format: VideoContainerFormat,
     quality: VideoQuality,
     worker_threads: usize,
     loop_count: AnimationLoop,
     file: &File,
     spatial: &F,
+    budget: &ResourceBudget,
+    observer: &O,
     produce: P,
 ) -> Result<u64, PipelineError>
 where
@@ -3308,7 +3370,7 @@ where
 {
     use crate::filter_hook::{PackedFormat, PackedSource};
 
-    let mut spatial_state = spatial.new_state();
+    let mut spatial_state = spatial.new_state_with_max_bytes(budget.max_scratch_bytes_usize());
     let mut filtered = Vec::new();
     let wrapped = move |emit: &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>| {
         produce(&mut |info: AnimFrameInfo, pixels: &[u8], emission| {
@@ -3362,9 +3424,25 @@ where
             Ok(())
         })
     };
-    encode_animation_stream(format, quality, worker_threads, loop_count, file, wrapped)
+    // Every working-set ceiling comes from the run's validated budget, and the
+    // observer is checked again after each frame is admitted to the encoder.
+    encode_animation_stream_bounded(
+        format,
+        quality,
+        worker_threads,
+        loop_count,
+        file,
+        animation_memory_limit(budget),
+        1,
+        animation_decoded_budget(budget),
+        animation_worker_limit(budget),
+        observer,
+        wrapped,
+    )
 }
 
+/// Historical unobserved entry point, retained for synthetic fixtures.
+#[cfg(test)]
 pub(crate) fn encode_animation_stream<P>(
     format: VideoContainerFormat,
     quality: VideoQuality,
@@ -3378,6 +3456,10 @@ where
         &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
+    // Historical unobserved entry point: the desktop budget reproduces the old
+    // constants exactly, so fixture and test callers keep their prior limits.
+    let desktop = ResourceBudget::desktop_default();
+    let observer = NoopObserver;
     encode_animation_stream_bounded(
         format,
         quality,
@@ -3386,6 +3468,9 @@ where
         file,
         u64::MAX,
         1,
+        animation_decoded_budget(&desktop),
+        animation_worker_limit(&desktop),
+        &observer,
         produce,
     )
 }
@@ -3403,7 +3488,7 @@ where
     clippy::too_many_lines,
     reason = "flat budget knobs and per-format single-shot branches share one admission protocol"
 )]
-pub(crate) fn encode_animation_stream_bounded<P>(
+pub(crate) fn encode_animation_stream_bounded<P, O: ExecutionObserver>(
     format: VideoContainerFormat,
     quality: VideoQuality,
     worker_threads: usize,
@@ -3411,6 +3496,9 @@ pub(crate) fn encode_animation_stream_bounded<P>(
     file: &File,
     max_inflight_bytes: u64,
     bytes_per_frame: u64,
+    decoded_budget: u64,
+    worker_cap: usize,
+    observer: &O,
     produce: P,
 ) -> Result<u64, PipelineError>
 where
@@ -3441,14 +3529,16 @@ where
     if format == VideoContainerFormat::Jxl {
         return encode_jxl_animation_stream(
             quality,
-            worker_threads,
+            worker_threads.clamp(1, worker_cap),
             loop_count,
             file,
             max_inflight_bytes,
+            decoded_budget,
+            observer,
             produce,
         );
     }
-    let workers = worker_threads.clamp(1, MAX_ANIM_WORKERS);
+    let workers = worker_threads.clamp(1, worker_cap);
     // Two admission slots per worker (one queued, one being prepared) plus one
     // reserved for the ordered writer. Every slot costs one raw frame.
     let mut capacity = workers.saturating_mul(2).max(1);
@@ -3486,6 +3576,11 @@ where
         let mut index = 0_usize;
         let produced = {
             let mut push = |info: AnimFrameInfo, rgb: &[u8]| -> Result<(), PipelineError> {
+                // Check before admission: a cancelled run stops after the
+                // current frame instead of filling the bounded queue.
+                if observer.is_cancelled() {
+                    return Err(PipelineError::Cancelled);
+                }
                 push_animation_frame(
                     format,
                     info,
@@ -5717,6 +5812,8 @@ mod tests {
         );
         assert!(matches!(empty, Err(PipelineError::EncodeFailed { .. })));
 
+        let desktop = ResourceBudget::desktop_default();
+        let observer = NoopObserver;
         let result = encode_animation_stream_bounded(
             VideoContainerFormat::Jxl,
             quality,
@@ -5725,6 +5822,9 @@ mod tests {
             &file,
             32,
             1,
+            animation_decoded_budget(&desktop),
+            animation_worker_limit(&desktop),
+            &observer,
             |sink| {
                 sink(
                     anim_info(8, 8, 100_000, 3),

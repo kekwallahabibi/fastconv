@@ -36,6 +36,7 @@ use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_frame_pixels};
 use crate::decode::DecodedPixelFormat;
 use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
 use crate::heic_anim::decode_heic_frames_streaming_pixels_ctrl;
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::video_anim::{
     decode_apng_frames_streaming_pixels_ctrl, decode_gif_frames_streaming_pixels_ctrl,
     decode_jxl_frames_streaming_pixels_ctrl, decode_webp_frames_streaming_pixels_ctrl,
@@ -1022,18 +1023,17 @@ fn filter_worker_limit(
     Ok(max_workers)
 }
 
-/// Headroom for one decoded frame when the source geometry was not probed:
-/// half the aggregate budget, matching the decoder's own canvas caps.
-const UNKNOWN_FRAME_RESERVE_BYTES: usize = MAX_IN_FLIGHT_BYTES / 2;
-
 /// Maximum number of workers an active filter may use. An inactive filter
 /// returns `None`, so the unfiltered path keeps its configured worker count and
 /// its byte charge stays at zero. Without probed source geometry the target is
-/// sized from a nominal source and half the pool is reserved for one frame;
-/// `FilterAdmission` still re-resolves and charges the real geometry later.
+/// sized from a nominal source and half the caller's pool is reserved for one
+/// frame; `FilterAdmission` still re-resolves and charges the real geometry
+/// later. `in_flight_budget` is already capped by the caller's budget, so a
+/// tight custom frame pool cannot be bypassed by a hard-coded desktop cap.
 fn filter_budget<F: SpatialFilter>(
     filter: &F,
     source: Option<(u32, u32)>,
+    in_flight_budget: usize,
 ) -> Result<Option<usize>, PipelineError> {
     if !filter.is_active() {
         return Ok(None);
@@ -1049,12 +1049,13 @@ fn filter_budget<F: SpatialFilter>(
         .ok_or_else(|| frame_error("per-worker filter byte budget overflows usize"))?
         .max(1);
     let max_workers = if let Some((width, height)) = source {
-        filter_worker_limit(MAX_IN_FLIGHT_BYTES, width, height, per_worker)?
+        filter_worker_limit(in_flight_budget, width, height, per_worker)?
     } else {
-        let max = UNKNOWN_FRAME_RESERVE_BYTES / per_worker;
+        let unknown_reserve = (in_flight_budget / 2).max(1);
+        let max = unknown_reserve / per_worker;
         if max == 0 {
             return Err(frame_error(format!(
-                "a {per_worker}-byte filter destination cannot coexist with a decoded frame in the {UNKNOWN_FRAME_RESERVE_BYTES}-byte budget"
+                "a {per_worker}-byte filter destination cannot coexist with a decoded frame in the {unknown_reserve}-byte budget"
             )));
         }
         max
@@ -1167,7 +1168,7 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
 }
 
 /// Decode-side state: selection, byte budget, and job production.
-struct FrameEmitter<'ctx, 'pool> {
+struct FrameEmitter<'ctx, 'pool, O: ExecutionObserver> {
     selector: Selector,
     range: FrameRange,
     expected: Option<(u32, u32)>,
@@ -1175,14 +1176,19 @@ struct FrameEmitter<'ctx, 'pool> {
     job_tx: channel::Sender<FrameJob<'pool>>,
     error_rx: &'ctx channel::Receiver<PipelineError>,
     failed: &'ctx AtomicBool,
+    /// Cancellation sink shared with encoder workers; checked per frame.
+    observer: &'ctx O,
     sequence: u64,
     last_dims: Option<(u32, u32)>,
     /// `None` on the no-filter path; no bytes are charged there.
     filter_admission: Option<FilterAdmission<'ctx, 'pool>>,
 }
 
-impl<'pool> FrameEmitter<'_, 'pool> {
+impl<'pool, O: ExecutionObserver> FrameEmitter<'_, 'pool, O> {
     fn check_worker_health(&self) -> Result<(), PipelineError> {
+        if self.observer.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
         if self.failed.load(Ordering::Acquire) {
             return Err(self
                 .error_rx
@@ -1335,10 +1341,10 @@ fn ensure_canvas_hold<'pool>(
 // The four animation containers share one emitter and one canvas budget; a
 // split would duplicate that state without making the seeks easier to audit.
 #[allow(clippy::too_many_lines)]
-fn decode_animation(
+fn decode_animation<O: ExecutionObserver>(
     source: &Path,
     container: VideoContainerFormat,
-    emitter: &mut FrameEmitter<'_, '_>,
+    emitter: &mut FrameEmitter<'_, '_, O>,
 ) -> Result<ControlFlow<()>, PipelineError> {
     let pool = emitter.pool;
     // Reject canvases that cannot coexist with an emitted frame before
@@ -1553,10 +1559,10 @@ fn decode_animation(
     }
 }
 
-fn decode_video(
+fn decode_video<O: ExecutionObserver>(
     source: &Path,
     container: VideoContainerFormat,
-    emitter: &mut FrameEmitter<'_, '_>,
+    emitter: &mut FrameEmitter<'_, '_, O>,
 ) -> Result<ControlFlow<()>, PipelineError> {
     let mut media = demux_video(source, container)?;
     let track_index = media
@@ -1646,9 +1652,9 @@ fn decode_video(
     })
 }
 
-fn run_decode(
+fn run_decode<O: ExecutionObserver>(
     plan: &FrameExtractionPlan,
-    emitter: &mut FrameEmitter<'_, '_>,
+    emitter: &mut FrameEmitter<'_, '_, O>,
 ) -> Result<(), PipelineError> {
     let flow = match plan.source_container() {
         VideoContainerFormat::Gif
@@ -1729,15 +1735,19 @@ fn publish_encoded_dims(
     }
 }
 
-struct WorkerContext<'ctx, 'pool, F: SpatialFilter> {
+struct WorkerContext<'ctx, 'pool, F: SpatialFilter, O: ExecutionObserver> {
     job_rx: &'ctx channel::Receiver<FrameJob<'pool>>,
     pool: &'pool PixelPool,
     error_tx: &'ctx channel::Sender<PipelineError>,
     failed: &'ctx AtomicBool,
+    observer: &'ctx O,
+    reporter: &'ctx ProgressReporter<'ctx, O>,
     total_bytes: &'ctx AtomicU64,
     bmp_write_lock: &'ctx Mutex<()>,
     encoder: &'ctx CpuImageEncoder,
     filter: &'ctx F,
+    /// Per-worker filter scratch ceiling from the active resource budget.
+    max_scratch_bytes: usize,
     /// Published by the decode thread before the first job; zero only when no
     /// filter runs. Ignores uncharged filter allocations by construction.
     filter_charge: &'ctx AtomicUsize,
@@ -1756,7 +1766,7 @@ struct WorkerContext<'ctx, 'pool, F: SpatialFilter> {
     clippy::too_many_lines,
     reason = "one worker loop owns the filter, encode and error-reporting lifecycle together"
 )]
-fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
+fn run_worker<F: SpatialFilter, O: ExecutionObserver>(ctx: &WorkerContext<'_, '_, F, O>) {
     let job_rx = ctx.job_rx;
     let pool = ctx.pool;
     let error_tx = ctx.error_tx;
@@ -1771,12 +1781,16 @@ fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
     let filter = ctx.filter;
     let filter_charge = ctx.filter_charge;
     let encoded_dims = ctx.encoded_dims;
-    let mut filter_state = filter.new_state();
+    let mut filter_state = filter.new_state_with_max_bytes(ctx.max_scratch_bytes);
     let mut filter_buf = Vec::new();
     let mut encode_buf = Vec::new();
     let mut aux = Vec::new();
     let mut bmp_frame = BmpFrameScratch::new();
     while let Ok(mut job) = job_rx.recv() {
+        if ctx.observer.is_cancelled() {
+            report_worker_error(error_tx, failed, pool, PipelineError::Cancelled);
+            break;
+        }
         if failed.load(Ordering::Acquire) {
             // Dropping `job` returns its `PooledBuffer` immediately.
             continue;
@@ -1918,11 +1932,13 @@ fn run_worker<F: SpatialFilter>(ctx: &WorkerContext<'_, '_, F>) {
             &mut buffers,
             inner_threads,
             bmp_write_lock,
+            ctx.observer,
         );
         publish_encoded_dims(encoded_dims, job.sequence, &result, encoded_dims_for_report);
         match result {
             Ok(bytes) => {
                 total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                ctx.reporter.report(job.sequence, None);
             }
             Err(err) => {
                 if !report_worker_error(error_tx, failed, pool, err) {
@@ -2028,6 +2044,34 @@ pub fn execute_frame_extraction(
     execute_frame_extraction_with_filter(plan, &NoopSpatialFilter)
 }
 
+/// Same frame extraction with a caller-provided progress/cancellation observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] at frame boundaries when requested,
+/// otherwise the same errors as [`execute_frame_extraction`].
+pub fn execute_frame_extraction_with_observer<O: ExecutionObserver>(
+    plan: &FrameExtractionPlan,
+    observer: &O,
+) -> Result<FrameExtractionReport, PipelineError> {
+    execute_frame_extraction_with_filter_and_observer(plan, &NoopSpatialFilter, observer)
+}
+
+/// Same frame extraction with both a spatial filter and an observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_frame_extraction_with_observer`], plus any filter error.
+pub fn execute_frame_extraction_with_filter_and_observer<F: SpatialFilter, O: ExecutionObserver>(
+    plan: &FrameExtractionPlan,
+    filter: &F,
+    observer: &O,
+) -> Result<FrameExtractionReport, PipelineError> {
+    let ctx = ExecutionContext::new(fastconv_domain::ResourceBudget::desktop_default(), observer);
+    execute_frame_extraction_with_context(plan, filter, &ctx)
+}
+
 /// Same frame extraction with an optional caller-provided spatial filter.
 ///
 /// Each encoder worker owns one filter state and one reusable output buffer,
@@ -2048,6 +2092,28 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
     plan: &FrameExtractionPlan,
     filter: &F,
 ) -> Result<FrameExtractionReport, PipelineError> {
+    execute_frame_extraction_with_context(plan, filter, &ExecutionContext::desktop_default())
+}
+
+/// Budget- and observer-aware frame extraction.
+///
+/// Both the aggregate raw-pixel pool and every worker cap are derived from the
+/// context's budget, so a mobile limit can never be bypassed by the historical
+/// 256 MiB / 8 worker constants.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if a stage fails or the observer cancels the run.
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget admission, decode/encode worker setup and cleanup form one frame-extraction lifecycle"
+)]
+pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObserver>(
+    plan: &FrameExtractionPlan,
+    filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<FrameExtractionReport, PipelineError> {
+    ctx.check_cancelled()?;
     if source_is_generated_target(plan)? {
         return Err(PipelineError::EncodeFailed {
             path: plan.source().to_path_buf(),
@@ -2060,27 +2126,61 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
     let source = plan
         .source_dimensions()
         .map(|dims| (dims.width().get(), dims.height().get()));
-    // A filter must be budgeted before any worker is spawned: its destinations
-    // are permanent pool charges. An inactive filter keeps the configured count
-    // and a zero byte charge.
-    let allowed_workers = filter_budget(filter, source)?;
-    let (workers, inner_threads) = match encoder {
-        CpuImageEncoder::Jxl { .. } | CpuImageEncoder::Heic { .. } => {
-            let count = configured.clamp(1, MAX_HEAVY_WORKERS);
-            (count, (configured / count).max(1))
-        }
-        CpuImageEncoder::Avif { .. } => {
-            let count = configured.clamp(1, MAX_HEAVY_WORKERS);
-            (count, (configured / count).clamp(1, 8))
-        }
-        _ => (configured.max(1), 1),
-    };
-    let workers = allowed_workers.map_or(workers, |allowed| workers.min(allowed));
     // The aggregate byte budget, not a slot count, is the memory limiter: the
     // pool charges every live raw pixel buffer (decoder scratch, animation
     // canvas, filter destinations and workspace, queued jobs, worker-held
-    // frames and recycled buffers).
-    let pool = PixelPool::new(MAX_IN_FLIGHT_BYTES);
+    // frames and recycled buffers). A tighter mobile/custom frame-pool cap wins
+    // over the historical 256 MiB constant.
+    let pool_bytes = MAX_IN_FLIGHT_BYTES.min(ctx.budget.max_decoded_video_frame_pool_bytes_usize());
+    // A filter must be budgeted before any worker is spawned: its destinations
+    // are permanent pool charges. An inactive filter keeps the configured count
+    // and a zero byte charge. Its private workspace must also fit the scratch
+    // ceiling, independently of the decoded-frame pool.
+    if filter.is_active() {
+        let (src_width, src_height) = source.unwrap_or((1, 1));
+        let (dst_width, dst_height) = filter.target_dimensions(src_width, src_height)?;
+        let workspace = filter.workspace_bytes(src_width, src_height, dst_width, dst_height);
+        if workspace > ctx.budget.max_scratch_bytes().get() {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace} scratch bytes, exceeding the {}-byte budget",
+                    ctx.budget.max_scratch_bytes().get()
+                ),
+            });
+        }
+    }
+    let allowed_workers = filter_budget(filter, source, pool_bytes)?;
+    let heavy_cap = MAX_HEAVY_WORKERS.min(ctx.budget.max_heavy_image_workers().get());
+    let (workers, inner_threads) = match encoder {
+        CpuImageEncoder::Jxl { .. } | CpuImageEncoder::Heic { .. } => {
+            let count = configured.clamp(1, heavy_cap);
+            let inner = if ctx.budget.prefer_performance_cores() {
+                (configured / count).clamp(1, heavy_cap)
+            } else {
+                (configured / count).max(1)
+            };
+            (count, inner)
+        }
+        CpuImageEncoder::Avif { .. } => {
+            let count = configured.clamp(1, heavy_cap);
+            let inner_cap = if ctx.budget.prefer_performance_cores() {
+                heavy_cap
+            } else {
+                8
+            };
+            (count, (configured / count).clamp(1, inner_cap))
+        }
+        _ => {
+            let count = if ctx.budget.prefer_performance_cores() {
+                configured.clamp(1, heavy_cap)
+            } else {
+                configured.max(1)
+            };
+            (count, 1)
+        }
+    };
+    let workers = allowed_workers.map_or(workers, |allowed| workers.min(allowed));
+    let pool = PixelPool::new(pool_bytes);
     let (error_tx, error_rx) = channel::unbounded::<PipelineError>();
     let encoded_dims = EncodedDims::new(None);
     let failed = AtomicBool::new(false);
@@ -2105,6 +2205,7 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
     let bmp_write_lock = Mutex::new(());
     let extension = plan.output_format().extension();
     let (job_tx, job_rx) = channel::unbounded::<FrameJob<'_>>();
+    let reporter = ProgressReporter::from_context(ctx);
 
     let decode_result = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -2120,10 +2221,13 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
                     pool: &pool,
                     error_tx: &error_tx,
                     failed: &failed,
+                    observer: ctx.observer,
+                    reporter: &reporter,
                     total_bytes: &total_bytes,
                     bmp_write_lock: &bmp_write_lock,
                     encoder: &encoder,
                     filter,
+                    max_scratch_bytes: ctx.budget.max_scratch_bytes_usize(),
                     filter_charge: &filter_charge,
                     encoded_dims: &encoded_dims,
                     inner_threads,
@@ -2155,6 +2259,7 @@ pub fn execute_frame_extraction_with_filter<F: SpatialFilter>(
             job_tx,
             error_rx: &error_rx,
             failed: &failed,
+            observer: ctx.observer,
             sequence: 0,
             last_dims: None,
             filter_admission,
@@ -2239,6 +2344,7 @@ mod tests {
     use crate::filter_hook::NoopSpatialFilter;
     use crate::filter_hook::SpatialFilter;
     use crate::filter_hook::tests::TargetFilter;
+    use crate::observer::NoopObserver;
     use crate::video_anim::{AnimFrameInfo, encode_animation_stream};
     use crate::video_codecs::{
         Yuv420Frame, YuvColor, decode_video_track_streaming_ctrl, encode_video_cpu, nv12_buffer_len,
@@ -2579,7 +2685,7 @@ mod tests {
     #[test]
     fn unfiltered_extraction_has_no_filter_charge() -> Result<(), Box<dyn Error>> {
         assert_eq!(
-            filter_budget(&NoopSpatialFilter, Some((3840, 2160)))?,
+            filter_budget(&NoopSpatialFilter, Some((3840, 2160)), MAX_IN_FLIGHT_BYTES)?,
             None,
             "the unfiltered path keeps its configured workers and charges no filter bytes"
         );
@@ -2905,6 +3011,7 @@ mod tests {
                 job_tx,
                 error_rx: &error_rx,
                 failed: &failed,
+                observer: &NoopObserver,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3425,6 +3532,7 @@ mod tests {
                 job_tx,
                 error_rx: &error_rx,
                 failed: &failed,
+                observer: &NoopObserver,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3450,6 +3558,7 @@ mod tests {
             job_tx,
             error_rx: &error_rx,
             failed: &failed,
+            observer: &NoopObserver,
             sequence: 0,
             last_dims: None,
             filter_admission: None,
@@ -3503,6 +3612,7 @@ mod tests {
                 job_tx,
                 error_rx: &error_rx,
                 failed: &failed,
+                observer: &NoopObserver,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3579,6 +3689,7 @@ mod tests {
                 job_tx,
                 error_rx: &error_rx,
                 failed: &failed,
+                observer: &NoopObserver,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3603,6 +3714,7 @@ mod tests {
             job_tx,
             error_rx: &error_rx,
             failed: &failed,
+            observer: &NoopObserver,
             sequence: 0,
             last_dims: None,
             filter_admission: None,
@@ -3653,6 +3765,7 @@ mod tests {
                 job_tx,
                 error_rx: &error_rx,
                 failed: &failed,
+                observer: &NoopObserver,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3678,6 +3791,7 @@ mod tests {
             job_tx,
             error_rx: &error_rx,
             failed: &failed,
+            observer: &NoopObserver,
             sequence: 0,
             last_dims: None,
             filter_admission: None,
@@ -3725,6 +3839,7 @@ mod tests {
                 job_tx,
                 error_rx: &error_rx,
                 failed: &failed,
+                observer: &NoopObserver,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3751,6 +3866,7 @@ mod tests {
             job_tx,
             error_rx: &error_rx,
             failed: &failed,
+            observer: &NoopObserver,
             sequence: 0,
             last_dims: None,
             filter_admission: None,

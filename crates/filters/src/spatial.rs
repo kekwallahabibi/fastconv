@@ -10,8 +10,8 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use fastconv_domain::{
-    CropSpec, FlipAxis, ImageFilterChain, PadRect, ResizeAlgorithm, RgbColor, RotateAngle,
-    YuvColor, YuvRange,
+    CropSpec, FlipAxis, ImageFilterChain, PadRect, ResizeAlgorithm, ResourceBudget, RgbColor,
+    RotateAngle, YuvColor, YuvRange,
 };
 
 use crate::scale::{
@@ -341,6 +341,12 @@ impl SpatialProcessor {
     #[must_use]
     pub fn new(chain: ImageFilterChain) -> Self {
         Self::with_max_bytes(chain, DEFAULT_MAX_SPATIAL_BUFFER_BYTES)
+    }
+
+    /// Builds a processor whose scratch cap comes from a validated [`ResourceBudget`].
+    #[must_use]
+    pub fn with_budget(chain: ImageFilterChain, budget: &ResourceBudget) -> Self {
+        Self::with_max_bytes(chain, budget.max_scratch_bytes_usize())
     }
 
     /// Builds a processor with an explicit byte cap (used by tests).
@@ -1824,10 +1830,34 @@ mod tests {
         rotate_packed,
     };
     use fastconv_domain::{
-        CropSpec, FlipAxis, ImageFilterChain, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle,
-        ScaleSpec, YuvColor, YuvMatrix, YuvRange,
+        CropSpec, DomainError, FlipAxis, ImageFilterChain, PadSpec, ResizeAlgorithm,
+        ResourceBudget, RgbColor, RotateAngle, ScaleSpec, YuvColor, YuvMatrix, YuvRange,
     };
     use std::num::NonZeroU32;
+
+    #[test]
+    fn with_budget_caps_all_scratch_canvases() -> Result<(), DomainError> {
+        let budget = ResourceBudget::new(8, 8, 2, 1024 * 1024, 1024 * 1024, true)?;
+        let processor = SpatialProcessor::with_budget(ImageFilterChain::default(), &budget);
+        assert_eq!(processor.max_bytes(), 1024 * 1024);
+        assert_eq!(
+            processor.packed_resizer.max_buffer_bytes(),
+            budget.max_scratch_bytes_usize()
+        );
+        assert_eq!(
+            processor.yuv_resizer.max_buffer_bytes(),
+            budget.max_scratch_bytes_usize()
+        );
+        assert_eq!(
+            SpatialProcessor::with_budget(
+                ImageFilterChain::default(),
+                &ResourceBudget::mobile_preset(None, None)
+            )
+            .max_bytes(),
+            64 * 1024 * 1024
+        );
+        Ok(())
+    }
 
     fn nz(value: u32) -> NonZeroU32 {
         NonZeroU32::new(value).unwrap_or(NonZeroU32::MIN)

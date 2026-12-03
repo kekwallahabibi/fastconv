@@ -21,6 +21,7 @@ use crate::PipelineError;
 use crate::decode::{DecodeTargetHint, DecodedPixelFormat, decode_source_image_into};
 use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
 use crate::gpu::nvenc::encode_stack_nvenc_streaming;
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::staging::StagingTarget;
 use crate::video_anim::{AnimFrameInfo, encode_animation_stream_bounded, pixels_to_yuv420};
 use crate::video_codecs::STREAMING_VIDEO_MEMORY_CAP_BYTES;
@@ -353,11 +354,12 @@ fn frame_timing(fps: fastconv_domain::StackFps, index: u64) -> (i64, u64) {
     )
 }
 
-fn finish_execution(
+fn finish_execution<O: ExecutionObserver>(
     plan: &FrameSequencePlan,
     staging: StagingTarget,
     workers: Option<NonZeroUsize>,
     hardware_device: Option<String>,
+    observer: &O,
 ) -> Result<FrameSequenceReport, PipelineError> {
     let output_bytes = staging
         .file()?
@@ -371,7 +373,7 @@ fn finish_execution(
     // Re-check immediately before atomic rename so a symlink planted during
     // encoding cannot overwrite a source image.
     verify_no_alias(plan)?;
-    staging.commit()?;
+    staging.commit_if(observer)?;
     Ok(FrameSequenceReport::new(
         plan.frame_count(),
         plan.dimensions(),
@@ -395,6 +397,7 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
     container: VideoContainerFormat,
     mode: VideoEncodeMode,
     filter: &F,
+    ctx: &ExecutionContext<'_, impl ExecutionObserver>,
 ) -> Result<FrameSequenceReport, PipelineError> {
     let dimensions = plan.dimensions();
     let width = u64::from(dimensions.width().get());
@@ -411,6 +414,17 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
     // is opened. The streaming path never retains a whole clip, so the live
     // working set is one frame plus its decode/filter scratch.
     enforce_decoded_budget(plan.target_path(), plane_bytes)?;
+    let frame_pool_cap =
+        RAW_PIXEL_BUDGET.min(ctx.budget.max_decoded_video_frame_pool_bytes().get());
+    if plane_bytes > frame_pool_cap {
+        return Err(PipelineError::DecodeFailed {
+            path: plan.target_path().to_path_buf(),
+            reason: format!(
+                "video stack frame needs {plane_bytes} bytes, exceeding the {frame_pool_cap}-byte budget"
+            ),
+        });
+    }
+    let reporter = ProgressReporter::from_context(ctx);
 
     // Charge the stack's reusable decode/filter buffers to the same per-track
     // cap as the streaming encoder's pool, so a packed upscale cannot allocate
@@ -444,12 +458,21 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
             reason: "video flatten scratch size overflow".to_owned(),
         })?;
     let filter_workspace = if filter.is_active() {
-        filter.workspace_bytes(
+        let workspace = filter.workspace_bytes(
             max_source_width,
             max_source_height,
             dimensions.width().get(),
             dimensions.height().get(),
-        )
+        );
+        let scratch_cap = ctx.budget.max_scratch_bytes().get();
+        if workspace > scratch_cap {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                ),
+            });
+        }
+        workspace
     } else {
         0
     };
@@ -474,11 +497,12 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
         .saturating_add(filter_destination);
     // Reject before opening any source file: a later, larger frame must not
     // be able to allocate scratch past the per-track budget.
-    if external_working_bytes > STREAMING_VIDEO_MEMORY_CAP_BYTES {
+    let memory_cap = u64::min(STREAMING_VIDEO_MEMORY_CAP_BYTES, frame_pool_cap);
+    if external_working_bytes > memory_cap {
         return Err(PipelineError::DecodeFailed {
             path: plan.target_path().to_path_buf(),
             reason: format!(
-                "video stack needs {external_working_bytes} bytes, exceeding the {STREAMING_VIDEO_MEMORY_CAP_BYTES}-byte per-track budget"
+                "video stack needs {external_working_bytes} bytes, exceeding the {memory_cap}-byte per-track budget"
             ),
         });
     }
@@ -491,12 +515,16 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
         fps_den,
         external_working_bytes,
     );
+    if ctx.budget.prefer_performance_cores() {
+        encoder = encoder.with_worker_cap(ctx.budget.max_heavy_image_workers().get());
+    }
     let mut file_bytes = Vec::new();
     let mut pixel_buf = Vec::new();
     let mut flat = Vec::new();
     let mut filter_buf = Vec::new();
-    let mut filter_state = filter.new_state();
+    let mut filter_state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
     for (index, frame) in plan.frames().iter().enumerate() {
+        ctx.check_cancelled()?;
         let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
         if !filter.is_active() && source_dimensions != dimensions {
             return Err(PipelineError::DecodeFailed {
@@ -563,6 +591,7 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
             usize::from(channels),
         )?;
         encoder.push_frame(frame.as_ref())?;
+        reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), None);
     }
 
     let stream = encoder.finish()?;
@@ -578,7 +607,7 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
     )?;
     // The CPU encoder owns private GOP workers and does not expose a count;
     // do not misreport the requested `--threads` as execution threads.
-    finish_execution(plan, staging, None, None)
+    finish_execution(plan, staging, None, None, ctx.observer)
 }
 
 /// NVENC video stacks: one image at a time goes straight into the pinned NV12
@@ -588,9 +617,17 @@ fn execute_nvenc_video_sequence<F: SpatialFilter>(
     plan: &FrameSequencePlan,
     mode: VideoEncodeMode,
     filter: &F,
+    ctx: &ExecutionContext<'_, impl ExecutionObserver>,
 ) -> Result<FrameSequenceReport, PipelineError> {
-    let (stream, frames_encoded, device) =
-        encode_stack_nvenc_streaming(plan.frames(), plan.dimensions(), plan.fps(), mode, filter)?;
+    ctx.check_cancelled()?;
+    let (stream, frames_encoded, device) = encode_stack_nvenc_streaming(
+        plan.frames(),
+        plan.dimensions(),
+        plan.fps(),
+        mode,
+        filter,
+        ctx.budget.max_scratch_bytes_usize(),
+    )?;
     let expected = plan.frame_count().get();
     if frames_encoded != expected {
         return Err(PipelineError::EncodeFailed {
@@ -618,7 +655,13 @@ fn execute_nvenc_video_sequence<F: SpatialFilter>(
         },
     )?;
     // One image decode worker plus encoding on the calling thread.
-    finish_execution(plan, staging, Some(NonZeroUsize::MIN), Some(device))
+    finish_execution(
+        plan,
+        staging,
+        Some(NonZeroUsize::MIN),
+        Some(device),
+        ctx.observer,
+    )
 }
 
 /// Executes a validated frame sequence into its target.
@@ -645,8 +688,50 @@ pub fn execute_frame_sequence_with_filter<F: SpatialFilter>(
     plan: &FrameSequencePlan,
     filter: &F,
 ) -> Result<FrameSequenceReport, PipelineError> {
+    execute_frame_sequence_with_context(plan, filter, &ExecutionContext::desktop_default())
+}
+
+/// Same frame sequence with a caller-provided progress/cancellation observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] when requested, otherwise the same
+/// errors as [`execute_frame_sequence`].
+pub fn execute_frame_sequence_with_observer<O: ExecutionObserver>(
+    plan: &FrameSequencePlan,
+    observer: &O,
+) -> Result<FrameSequenceReport, PipelineError> {
+    execute_frame_sequence_with_filter_and_observer(plan, &NoopSpatialFilter, observer)
+}
+
+/// Same frame sequence with both a spatial filter and an observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_frame_sequence_with_observer`], plus any filter error.
+pub fn execute_frame_sequence_with_filter_and_observer<F: SpatialFilter, O: ExecutionObserver>(
+    plan: &FrameSequencePlan,
+    filter: &F,
+    observer: &O,
+) -> Result<FrameSequenceReport, PipelineError> {
+    let ctx = ExecutionContext::new(fastconv_domain::ResourceBudget::desktop_default(), observer);
+    execute_frame_sequence_with_context(plan, filter, &ctx)
+}
+
+/// Budget- and observer-aware frame-sequence execution.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if a stage fails or the observer cancels.
+pub fn execute_frame_sequence_with_context<F: SpatialFilter, O: ExecutionObserver>(
+    plan: &FrameSequencePlan,
+    filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<FrameSequenceReport, PipelineError> {
+    ctx.check_cancelled()?;
     match plan.mode() {
-        StackExecutionMode::Animation { .. } => execute_animation_sequence(plan, filter),
+        StackExecutionMode::Animation { .. } => execute_animation_sequence(plan, filter, ctx),
         StackExecutionMode::Video(mode) => {
             verify_no_alias(plan)?;
             let container = mode.container();
@@ -656,10 +741,10 @@ pub fn execute_frame_sequence_with_filter<F: SpatialFilter>(
                 | VideoEncodeMode::CpuAv1 { .. }
                 | VideoEncodeMode::CpuVp9 { .. }
                 | VideoEncodeMode::CpuMjpeg { .. } => {
-                    execute_cpu_video_sequence(plan, container, encode_mode, filter)
+                    execute_cpu_video_sequence(plan, container, encode_mode, filter, ctx)
                 }
                 VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
-                    execute_nvenc_video_sequence(plan, encode_mode, filter)
+                    execute_nvenc_video_sequence(plan, encode_mode, filter, ctx)
                 }
                 VideoEncodeMode::CpuGif { .. }
                 | VideoEncodeMode::CpuWebp { .. }
@@ -688,7 +773,9 @@ pub fn execute_frame_sequence_with_filter<F: SpatialFilter>(
 fn execute_animation_sequence<F: SpatialFilter>(
     plan: &FrameSequencePlan,
     filter: &F,
+    ctx: &ExecutionContext<'_, impl ExecutionObserver>,
 ) -> Result<FrameSequenceReport, PipelineError> {
+    ctx.check_cancelled()?;
     verify_no_alias(plan)?;
 
     let dimensions = plan.dimensions();
@@ -700,20 +787,43 @@ fn execute_animation_sequence<F: SpatialFilter>(
     let frame_bytes = u64::try_from(raw_len(dimensions, target_channels)?).unwrap_or(u64::MAX);
     // Each in-flight frame occupies two slots (queued + prepared/pending), so
     // the byte budget is charged twice per worker.
-    let by_memory = RAW_PIXEL_BUDGET / frame_bytes.saturating_mul(2).max(1);
+    let raw_pixel_budget =
+        RAW_PIXEL_BUDGET.min(ctx.budget.max_decoded_video_frame_pool_bytes().get());
+    let by_memory = raw_pixel_budget / frame_bytes.saturating_mul(2).max(1);
     let memory_workers = usize::try_from(by_memory).unwrap_or(usize::MAX).max(1);
+    let anim_cap = crate::video_anim::animation_worker_limit(&ctx.budget);
     let workers = plan
         .worker_threads()
         .get()
         .min(memory_workers)
-        .clamp(1, crate::video_anim::MAX_ANIM_WORKERS);
+        .clamp(1, anim_cap);
+    let reporter = ProgressReporter::from_context(ctx);
 
     let staging = StagingTarget::create_with_handle(plan.target_path(), 0)?;
     let mut file_bytes = Vec::new();
     let mut pixel_buf = Vec::new();
     let mut normalized = Vec::new();
     let mut filter_buf = Vec::new();
-    let mut filter_state = filter.new_state();
+    if filter.is_active() {
+        let scratch_cap = ctx.budget.max_scratch_bytes().get();
+        for frame in plan.frames() {
+            let source = frame.source_dimensions().unwrap_or(dimensions);
+            let workspace = filter.workspace_bytes(
+                source.width().get(),
+                source.height().get(),
+                dimensions.width().get(),
+                dimensions.height().get(),
+            );
+            if workspace > scratch_cap {
+                return Err(PipelineError::SpatialFilterFailed {
+                    reason: format!(
+                        "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                    ),
+                });
+            }
+        }
+    }
+    let mut filter_state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
 
     let written = {
         let file = staging.file()?;
@@ -724,10 +834,14 @@ fn execute_animation_sequence<F: SpatialFilter>(
             workers,
             plan.loop_count().unwrap_or(AnimationLoop::Infinite),
             file,
-            RAW_PIXEL_BUDGET,
+            raw_pixel_budget,
             frame_bytes,
+            crate::video_anim::animation_decoded_budget(&ctx.budget),
+            anim_cap,
+            ctx.observer,
             |push| {
                 for (index, frame) in plan.frames().iter().enumerate() {
+                    ctx.check_cancelled()?;
                     let index_u64 = u64::try_from(index).unwrap_or(u64::MAX);
                     let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
                     if !filter.is_active() && source_dimensions != dimensions {
@@ -809,6 +923,7 @@ fn execute_animation_sequence<F: SpatialFilter>(
                         channels: target_channels,
                     };
                     push(info, pixels)?;
+                    reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), None);
                 }
                 Ok(())
             },
@@ -822,7 +937,13 @@ fn execute_animation_sequence<F: SpatialFilter>(
             reason: format!("encoder wrote {written} frames for {expected} sources"),
         });
     }
-    finish_execution(plan, staging, NonZeroUsize::new(workers), None)
+    finish_execution(
+        plan,
+        staging,
+        NonZeroUsize::new(workers),
+        None,
+        ctx.observer,
+    )
 }
 
 #[cfg(test)]

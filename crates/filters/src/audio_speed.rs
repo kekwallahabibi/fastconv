@@ -15,7 +15,7 @@ use std::f64::consts::PI;
 use std::fmt;
 
 pub use fastconv_domain::AudioSpeedMode;
-use fastconv_domain::SpeedFactor;
+use fastconv_domain::{ResourceBudget, SpeedFactor};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
 
@@ -159,6 +159,28 @@ impl AudioSpeedProcessor {
             speed,
             mode,
             DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES,
+        )
+    }
+
+    /// Creates a processor whose byte cap comes from a validated [`ResourceBudget`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioSpeedError`] for an invalid sample rate, channel count,
+    /// speed factor, or when the configured buffers exceed the budget's scratch cap.
+    pub fn with_budget(
+        sample_rate: u32,
+        channels: u16,
+        speed: f64,
+        mode: AudioSpeedMode,
+        budget: &ResourceBudget,
+    ) -> Result<Self, AudioSpeedError> {
+        Self::with_max_buffer_bytes(
+            sample_rate,
+            channels,
+            speed,
+            mode,
+            budget.max_scratch_bytes_usize(),
         )
     }
 
@@ -1343,6 +1365,28 @@ mod tests {
     )]
 
     use super::*;
+    use fastconv_domain::{DomainError, ResourceBudget};
+
+    #[test]
+    fn with_budget_enforces_the_scratch_cap() -> Result<(), DomainError> {
+        let desktop = ResourceBudget::desktop_default();
+        let passthrough =
+            AudioSpeedProcessor::with_budget(RATE, 2, 1.0, AudioSpeedMode::PreservePitch, &desktop);
+        assert!(passthrough.is_ok());
+        // A mobile budget's 64 MiB cap still admits a small passthrough state,
+        // while a cap below the minimum required workspace is rejected.
+        let mobile = ResourceBudget::mobile_preset(None, None);
+        assert!(
+            AudioSpeedProcessor::with_budget(RATE, 2, 1.0, AudioSpeedMode::PreservePitch, &mobile,)
+                .is_ok()
+        );
+        let tiny = ResourceBudget::new(8, 8, 2, 1024, 1024, true)?;
+        assert!(
+            AudioSpeedProcessor::with_budget(RATE, 8, 1.5, AudioSpeedMode::PreservePitch, &tiny,)
+                .is_err()
+        );
+        Ok(())
+    }
 
     const RATE: u32 = 48_000;
 

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::os::unix::fs::OpenOptionsExt;
 
 use crate::PipelineError;
+use crate::observer::ExecutionObserver;
 
 /// Process-wide serial; combined with the PID it keeps concurrent invocations
 /// from colliding even when several workers target the same directory.
@@ -118,6 +119,36 @@ impl StagingTarget {
     pub(crate) fn commit(mut self) -> Result<(), PipelineError> {
         drop(self.file.take());
         self.publish()
+    }
+
+    /// Single pre-commit cancellation gate for every publish site.
+    ///
+    /// Checking here (rather than at each caller) guarantees that a cancelled
+    /// run never publishes a temp file: returning early drops `self`, and
+    /// [`Drop`] removes the exclusively reserved file.
+    #[inline]
+    pub(crate) fn commit_if<O: ExecutionObserver>(self, observer: &O) -> Result<(), PipelineError> {
+        if observer.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        self.commit()
+    }
+
+    /// Same gate for encoders that preserve the destination's permissions.
+    ///
+    /// The `File` is the staged output the encoder wrote through; it is moved
+    /// into the underlying `commit_with_permissions` only after cancellation
+    /// has been ruled out.
+    #[inline]
+    pub(crate) fn commit_with_permissions_if<O: ExecutionObserver>(
+        self,
+        file: File,
+        observer: &O,
+    ) -> Result<(), PipelineError> {
+        if observer.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        self.commit_with_permissions(file)
     }
 
     fn publish(mut self) -> Result<(), PipelineError> {
