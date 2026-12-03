@@ -37,6 +37,7 @@ use yuv::{
 };
 
 use crate::PipelineError;
+use crate::filter_hook::{RationalFps, TemporalEmission, TemporalFrameTiming};
 use crate::video_codecs::{Yuv420Frame, YuvColor, YuvMatrix, YuvRange};
 use crate::video_container::{ContainerMedia, ContainerPacket, ContainerTrack, US_TIMESCALE};
 
@@ -3206,6 +3207,61 @@ where
     Ok(u64::try_from(frames.len()).unwrap_or(u64::MAX))
 }
 
+/// Rounds `index * scale / fps` with exact `u128` arithmetic, so a long stream
+/// never accumulates the per-frame error of a floating-point clock.
+fn rational_boundary_ticks(index: u64, scale: u128, fps: RationalFps) -> u128 {
+    let numerator = u128::from(fps.numerator()).max(1);
+    u128::from(index)
+        .checked_mul(u128::from(fps.denominator()))
+        .and_then(|ticks| ticks.checked_mul(scale))
+        .and_then(|ticks| ticks.checked_add(numerator / 2))
+        .unwrap_or(u128::MAX)
+        / numerator
+}
+
+fn clock_pts_us(index: u64, fps: RationalFps) -> i64 {
+    i64::try_from(rational_boundary_ticks(index, 1_000_000, fps)).unwrap_or(i64::MAX)
+}
+
+fn clock_duration_us(index: u64, fps: RationalFps) -> u64 {
+    let start = clock_pts_us(index, fps);
+    let end = clock_pts_us(index.saturating_add(1), fps);
+    u64::try_from(end.saturating_sub(start))
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// APNG's delay rational, JXL's 1000 Hz ticks and AVIF/HEIC's millisecond
+/// samples all quantise one frame's duration to whole milliseconds. Quantise
+/// *cumulative boundaries* in that shared time base and derive each frame's
+/// duration from adjacent boundaries, otherwise 24 fps emits `41_666/41_667` µs
+/// that every container rounds up to 42 ms: 240 frames would play for 10.08 s.
+fn container_boundary_ms(index: u64, fps: RationalFps) -> u64 {
+    u64::try_from(rational_boundary_ticks(index, 1_000, fps)).unwrap_or(u64::MAX)
+}
+
+/// Emission timing rewritten onto the container's exact time base.
+///
+/// An emission with explicit timing carries the source's exact VFR timestamps
+/// and must be passed through untouched. A clock-driven emission reproduces
+/// its `pts_us` and `duration_us` exactly from `fps`, so that comparison safely
+/// distinguishes the two without changing the public emission API.
+fn container_timing(emission: TemporalEmission, offset: u32) -> TemporalFrameTiming {
+    let timing = emission.timing(offset);
+    let fps = emission.output_fps();
+    if timing.pts_us != clock_pts_us(timing.index, fps)
+        || timing.duration_us != clock_duration_us(timing.index, fps)
+    {
+        return timing;
+    }
+    let start = container_boundary_ms(timing.index, fps);
+    let end = container_boundary_ms(timing.index.saturating_add(1), fps);
+    TemporalFrameTiming {
+        duration_us: end.saturating_sub(start).saturating_mul(1_000).max(1),
+        ..timing
+    }
+}
+
 /// Drives a bounded, ordered animation encode from a frame producer.
 ///
 /// The producer pushes raw RGB frames; worker threads quantise/encode them in
@@ -3290,7 +3346,7 @@ where
             }
             if let Some(emission) = emission {
                 for offset in 0..emission.count() {
-                    let timing = emission.timing(offset);
+                    let timing = container_timing(emission, offset);
                     base.pts_us = timing.pts_us;
                     base.duration_us = timing.duration_us;
                     emit(base, out_pixels)?;
@@ -4915,6 +4971,43 @@ mod tests {
             duration_us,
             channels,
         }
+    }
+
+    #[test]
+    fn temporal_clock_24fps_240_frames_preserves_container_duration() -> Result<(), PipelineError> {
+        let path = Path::new("animation-temporal-test");
+        let fps = RationalFps::new(24, 1)
+            .map_err(|_| encode_error(path, "24 fps must be representable"))?;
+        let mut raw_ms = 0_u64;
+        let mut apng_ms = 0_u64;
+        let mut jxl_ms = 0_u64;
+        for index in 0..240_u64 {
+            let emission = TemporalEmission::new(index, 1, fps);
+            let raw = emission.timing(0);
+            let quantized = container_timing(emission, 0);
+            assert_eq!(
+                quantized.pts_us, raw.pts_us,
+                "cumulative timing must not move presentation times"
+            );
+            let (num, den) = apng_delay_rational(raw.duration_us);
+            raw_ms += u64::from(num).saturating_mul(1_000) / u64::from(den);
+            let (num, den) = apng_delay_rational(quantized.duration_us);
+            apng_ms += u64::from(num).saturating_mul(1_000) / u64::from(den);
+            jxl_ms += u64::from(jxl_duration_ticks(quantized.duration_us));
+        }
+        assert_eq!(
+            raw_ms, 10_080,
+            "per-frame rounding is the drift being fixed"
+        );
+        assert_eq!(apng_ms, 10_000, "APNG: 240 frames at 24 fps must last 10 s");
+        assert_eq!(jxl_ms, 10_000, "JXL: 240 frames at 24 fps must last 10 s");
+
+        // Explicit (unfiltered/VFR) timing is not a clock emission and must
+        // pass through byte-for-byte.
+        let explicit = TemporalEmission::with_explicit(0, 1, fps, 7_777, 33_333);
+        let preserved = container_timing(explicit, 0);
+        assert_eq!((preserved.pts_us, preserved.duration_us), (7_777, 33_333));
+        Ok(())
     }
 
     fn solid_frame(width: u32, height: u32, channels: u8, color: [u8; 4]) -> Vec<u8> {

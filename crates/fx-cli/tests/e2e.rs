@@ -988,7 +988,8 @@ fn temporal_video_speed_rejects_kept_audio_and_accepts_dropped_audio() -> Result
         );
         assert!(!target.exists(), "rejected request wrote {name}");
     }
-    let target = dir.path().join("silent.mp4");
+    let target = dir.path().join("dropped-audio.mp4");
+    assert!(!target.exists(), "success target must be fresh: {target:?}");
     run(&[
         "video",
         as_str(&source)?,
@@ -1110,8 +1111,28 @@ fn temporal_anim_to_video_speed_two_reduces_frames_and_duration() -> Result<(), 
 }
 
 #[cfg(feature = "nvenc")]
+/// NVIDIA link libraries can be installed without a usable GPU (e.g. a CI
+/// container); the nvenc feature guard only checks libraries, not devices.
+/// Skip when no CUDA device node is exposed; every conversion error below
+/// stays fatal once a device is present.
+fn cuda_device_available() -> bool {
+    let Ok(entries) = fs::read_dir("/dev") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.strip_prefix("nvidia")
+            .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+#[cfg(feature = "nvenc")]
 #[test]
 fn temporal_video_nvenc_nvdec_zero_copy_speed_e2e() -> Result<(), String> {
+    if !cuda_device_available() {
+        return Ok(());
+    }
     let dir = TempDir::new("temporal-nvenc")?;
     // NVENC rejects tiny frames; 320x240 is above the hardware minimum.
     let source = generate_video_at_fps(&dir, "source.mp4", 320, 240, "30", 40)?;

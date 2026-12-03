@@ -3152,6 +3152,13 @@ fn estimated_plane_bytes(width: u32, height: u32, packet_count: usize) -> u64 {
     bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX))
 }
 
+/// Live source buffers of the YUV420 streaming decoder: one NV12 packing
+/// buffer plus one planar source frame. Both are reused for every frame, so
+/// source *duration* must never be charged to the per-track budget.
+fn streaming_source_working_bytes(width: u32, height: u32) -> u64 {
+    estimated_plane_bytes(width, height, 2)
+}
+
 fn estimated_decoded_bytes<F: SpatialFilter>(
     track: &ContainerTrack,
     packet_count: usize,
@@ -3343,7 +3350,7 @@ fn presentation_edit_end(edit: TrackPresentation) -> Option<i64> {
 /// Selects the decode-ordered packet span needed to decode every visible frame
 /// in `edit`, including preceding reference frames back to the governing
 /// keyframe so inter-frame decoders (H.264/HEVC/AV1/VP9) never start mid-GOP.
-fn select_packets_for_presentation_edit(
+pub(crate) fn select_packets_for_presentation_edit(
     edit: Option<TrackPresentation>,
     packets: &[ContainerPacket],
 ) -> &[ContainerPacket] {
@@ -3383,30 +3390,40 @@ fn select_packets_for_presentation_edit(
     &packets[decode_start..=last_visible]
 }
 
+/// Trims one decoded frame time to `edit`'s visible interval and rebases PTS
+/// to that interval's start. Shared by every temporal backend so a hidden
+/// pre-edit reference frame can never reach the temporal clock.
+pub(crate) fn presentation_edit_frame_time(
+    edit: Option<TrackPresentation>,
+    pts_us: i64,
+    duration: u64,
+) -> Option<(i64, u64)> {
+    let Some(edit) = edit else {
+        return Some((pts_us, duration));
+    };
+    let end_us = presentation_edit_end(edit);
+    if pts_us < edit.start_us || end_us.is_some_and(|end| pts_us >= end) {
+        return None;
+    }
+    let mut duration_us = duration;
+    if let Some(end) = end_us {
+        let frame_end = pts_us.saturating_add(i64::try_from(duration_us).unwrap_or(i64::MAX));
+        if frame_end > end {
+            duration_us = u64::try_from(end.saturating_sub(pts_us)).unwrap_or(0);
+        }
+    }
+    Some((pts_us.saturating_sub(edit.start_us), duration_us))
+}
+
 /// Filters one decoded frame against `edit`, clips its duration to a bounded
 /// edit end, and rebases PTS to the edit interval start.
 fn apply_frame_presentation_edit(
     edit: Option<TrackPresentation>,
     info: DecodedFrameInfo,
 ) -> Option<DecodedFrameInfo> {
-    let Some(edit) = edit else {
-        return Some(info);
-    };
-    let end_us = presentation_edit_end(edit);
-    if info.pts_us < edit.start_us || end_us.is_some_and(|end| info.pts_us >= end) {
-        return None;
-    }
-    let mut duration_us = info.duration_us;
-    if let Some(end) = end_us {
-        let frame_end = info
-            .pts_us
-            .saturating_add(i64::try_from(duration_us).unwrap_or(i64::MAX));
-        if frame_end > end {
-            duration_us = u64::try_from(end.saturating_sub(info.pts_us)).unwrap_or(0);
-        }
-    }
+    let (pts_us, duration_us) = presentation_edit_frame_time(edit, info.pts_us, info.duration_us)?;
     Some(DecodedFrameInfo {
-        pts_us: info.pts_us.saturating_sub(edit.start_us),
+        pts_us,
         duration_us,
         ..info
     })
@@ -3478,11 +3495,16 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
     let loop_count = animation.loop_count();
 
     let staging = StagingTarget::create_with_handle(target, tag)?;
-    let mut temporal_state =
-        temporal.new_state_for_fps(estimate_source_rational_fps(decode_packets))?;
     // An inactive temporal filter must not rewrite the source's presentation
-    // timing: pass `None` so the animation sink keeps `info.pts_us`/duration.
+    // timing: pass `None` so the animation sink keeps `info.pts_us`/duration,
+    // and skip the rate estimate's duration allocation/sort entirely.
     let temporal_active = temporal.is_active();
+    let src_fps = if temporal_active {
+        estimate_source_rational_fps(decode_packets)
+    } else {
+        RationalFps::new(30, 1)?
+    };
+    let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
     let mut next_emission =
         |pts_us: i64, duration_us: u64| -> Result<Option<TemporalEmission>, PipelineError> {
             if temporal_active {
@@ -3553,6 +3575,17 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
                 let pitch = usize::try_from(info.width)
                     .map_err(|_| decode_error(source, "video frame width overflows usize"))?;
                 let length = nv12_buffer_len(info.width, info.height, pitch)?;
+                // Both the NV12 staging buffer and the RGB conversion output
+                // are live at once; admit them before either allocation.
+                let rgb_len = u64::from(info.width)
+                    .saturating_mul(u64::from(info.height))
+                    .saturating_mul(3);
+                enforce_decoded_budget(
+                    source,
+                    u64::try_from(length)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(rgb_len),
+                )?;
                 let mut nv12 = vec![0_u8; length];
                 pack(&mut nv12, pitch)?;
                 let rgb =
@@ -3658,11 +3691,13 @@ fn scale_single_yuv420_frame<F: SpatialFilter>(
 ) -> Result<(), PipelineError> {
     let (width, height) = filter.target_dimensions(frame.width, frame.height)?;
     let growth = estimated_plane_bytes(width, height, 1);
-    // Charge the whole live set against the one per-track budget: frames
-    // already retained, this source frame, the reusable destination, the
-    // resolved destination growth and the filter's private scratch.
+    // Charge the whole live set before any destination plane can grow: frames
+    // already retained, this frame, the streaming decoder's NV12 + planar
+    // scratch, the reusable destination, the resolved destination growth and
+    // the filter's private scratch.
     let live = retained_bytes
         .saturating_add(frame_yuv_bytes(frame))
+        .saturating_add(streaming_source_working_bytes(frame.width, frame.height))
         .saturating_add(frame_yuv_bytes_destination(destination))
         .saturating_add(growth)
         .saturating_add(workspace_bytes);
@@ -3751,6 +3786,10 @@ fn frame_yuv_bytes_destination(dst: &Yuv420Destination) -> u64 {
 /// Decodes a track while the temporal filter decides per frame, so dropped
 /// frames never become owned pixel buffers and are never resized. Every retained
 /// frame is charged against the single per-track decoded budget.
+#[allow(
+    clippy::too_many_lines,
+    reason = "edit trimming, streaming memory budgeting and per-emission admission share one decode loop"
+)]
 fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     source: &Path,
     track: &ContainerTrack,
@@ -3758,7 +3797,12 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     filter: &F,
     temporal: &T,
 ) -> Result<Vec<Yuv420Frame>, PipelineError> {
-    let src_fps = estimate_source_rational_fps(packets);
+    // Decode the visible span only, but keep pre-edit reference packets so
+    // inter-frame codecs never start mid-GOP. Every decoded frame is trimmed
+    // against the edit *before* it reaches the temporal clock, otherwise a
+    // speed change would expose pictures hidden by the source edit.
+    let decode_packets = select_packets_for_presentation_edit(track.presentation_edit, packets);
+    let src_fps = estimate_source_rational_fps(decode_packets);
     let src_width = u32::from(track.width.unwrap_or(0));
     let src_height = u32::from(track.height.unwrap_or(0));
     let (dst_width, dst_height) = if filter.is_active() {
@@ -3768,7 +3812,7 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     };
     // Preflight the estimated post-temporal frame count: a speed-up keeps
     // fewer frames, a slow-down duplicates them, and both must fit the budget.
-    let input_frames = u128::try_from(packets.len()).unwrap_or(u128::MAX);
+    let input_frames = u128::try_from(decode_packets.len()).unwrap_or(u128::MAX);
     let out_fps = temporal.output_fps(src_fps)?;
     let effective_speed = temporal.effective_speed(src_fps)?;
     if !effective_speed.is_finite() || effective_speed <= 0.0 {
@@ -3796,36 +3840,44 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
             frames.ceil() as usize
         }
     };
-    enforce_decoded_budget(
-        source,
-        estimated_plane_bytes(src_width, src_height, packets.len()),
-    )?;
+    // The streaming decoder reuses one NV12 buffer and one planar frame for
+    // every source packet; only those live buffers, not the whole source
+    // duration, belong in the budget.
+    let source_working_bytes = streaming_source_working_bytes(src_width, src_height);
+    enforce_decoded_budget(source, source_working_bytes)?;
     let workspace_bytes = filter.workspace_bytes(src_width, src_height, dst_width, dst_height);
-    let estimated_target =
-        estimated_plane_bytes(dst_width, dst_height, estimated).saturating_add(workspace_bytes);
+    let estimated_target = estimated_plane_bytes(dst_width, dst_height, estimated)
+        .saturating_add(source_working_bytes)
+        .saturating_add(workspace_bytes);
     enforce_decoded_budget(source, estimated_target)?;
 
     let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
     let mut filter_state = filter.new_state();
     let mut destination = Yuv420Destination::default();
     let mut frames = Vec::new();
-    decode_video_track_yuv420_streaming(source, track, packets, |decoded| {
-        let emission =
-            temporal.next_frame(&mut temporal_state, decoded.pts_us, decoded.duration_us)?;
+    let mut retained_bytes = 0_u64;
+    decode_video_track_yuv420_streaming(source, track, decode_packets, |decoded| {
+        let Some((pts_us, duration_us)) = presentation_edit_frame_time(
+            track.presentation_edit,
+            decoded.pts_us,
+            decoded.duration_us,
+        ) else {
+            return Ok(());
+        };
+        let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
         if emission.is_dropped() {
             return Ok(());
         }
-        // The decoded source frame and its clone are live simultaneously, so
-        // charge the incoming planes together with retained frames, the
-        // reusable destination and the filter scratch before cloning.
-        let retained_bytes = decoded_bytes(&frames);
-        enforce_decoded_budget(
-            source,
-            frame_yuv_bytes(decoded)
-                .saturating_add(retained_bytes)
-                .saturating_add(frame_yuv_bytes_destination(&destination))
-                .saturating_add(workspace_bytes),
-        )?;
+        // The decoder's NV12 + planar scratch, the retained frames and the
+        // clone about to be made stay live together; admit all of them before
+        // any plane is cloned or resized.
+        let incoming_bytes = frame_yuv_bytes(decoded).max(source_working_bytes);
+        let preclone = retained_bytes
+            .saturating_add(incoming_bytes)
+            .saturating_add(frame_yuv_bytes(decoded))
+            .saturating_add(frame_yuv_bytes_destination(&destination))
+            .saturating_add(workspace_bytes);
+        enforce_decoded_budget(source, preclone)?;
         let mut kept = clone_yuv420_frame(decoded);
         if filter.is_active() {
             scale_single_yuv420_frame(
@@ -3847,10 +3899,16 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
                 ),
             ));
         }
-        // Admit all duplicated copies at once: every retained frame, the
-        // reusable destination and the filter workspace share the one cap.
+        // Admit all duplicated copies at once: retained frames, the `kept`
+        // frame still alive during the final clone, the decoder's NV12 and
+        // planar scratch, the reusable destination and filter scratch all
+        // share the one cap.
+        let kept_bytes = frame_yuv_bytes(&kept);
         let projected = retained_bytes
-            .saturating_add(frame_yuv_bytes(&kept).saturating_mul(u64::from(emission.count())))
+            .saturating_add(
+                kept_bytes.saturating_mul(u64::from(emission.count()).saturating_add(1)),
+            )
+            .saturating_add(source_working_bytes)
             .saturating_add(frame_yuv_bytes_destination(&destination))
             .saturating_add(workspace_bytes);
         enforce_decoded_budget(source, projected)?;
@@ -3860,6 +3918,10 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
             kept.duration_us = timing.duration_us;
             frames.push(clone_yuv420_frame(&kept));
         }
+        // Running total: rescanning every previously retained frame here would
+        // turn a long clip into O(n^2) work.
+        retained_bytes =
+            retained_bytes.saturating_add(kept_bytes.saturating_mul(u64::from(emission.count())));
         Ok(())
     })?;
     Ok(frames)
@@ -4013,6 +4075,14 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
         let track_origin = track_origins[index];
         match (source_track.codec.is_video(), source_track.codec.is_audio()) {
             (true, _) => match item.video_action() {
+                // Defense in depth for direct callers: the batch entry point
+                // rejects this before any worker starts, but a copied track
+                // must never silently ignore an active temporal filter.
+                VideoTrackAction::Copy if temporal.is_active() => {
+                    return Err(PipelineError::TemporalFilterFailed {
+                        reason: "video stream copy cannot apply a temporal filter; re-encode the video or disable the temporal filter".to_owned(),
+                    });
+                }
                 VideoTrackAction::Copy => copy_track(
                     source_track,
                     track_packets,
@@ -4230,7 +4300,10 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                                 break 'video;
                             }
                         };
-                        stream.track.presentation_edit = if speed_changed {
+                        // The temporal decoder already trimmed and rebased
+                        // frames to the visible edit interval; keeping the
+                        // source edit would apply it twice and start late.
+                        stream.track.presentation_edit = if temporal.is_active() {
                             None
                         } else {
                             job.source_track.presentation_edit
@@ -4382,8 +4455,9 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                             }
                         };
                         frames_processed = frames_processed.saturating_add(count);
-                        stream.track.presentation_edit = if speed_changed {
-                            // A speed filter retimestamps every frame; the
+                        stream.track.presentation_edit = if temporal.is_active() {
+                            // The temporal decoder retimestamped every kept
+                            // frame to the visible edit interval, so the
                             // source edit no longer describes the output.
                             None
                         } else {
@@ -4566,6 +4640,18 @@ pub fn execute_video_transcode_batch_with_filters<F: SpatialFilter, T: VideoTemp
 ) -> Result<VideoTranscodeReport, PipelineError> {
     let started = Instant::now();
     let items = plan.items();
+    // Stream copy keeps source frames and their timing verbatim, so an active
+    // temporal filter's FPS/speed request would be silently ignored. Reject it
+    // before any batch item starts, including --acodec none with --speed.
+    if temporal.is_active()
+        && items
+            .iter()
+            .any(|item| matches!(item.video_action(), VideoTrackAction::Copy))
+    {
+        return Err(PipelineError::TemporalFilterFailed {
+            reason: "video stream copy cannot apply a temporal filter; re-encode the video or disable the temporal filter".to_owned(),
+        });
+    }
     let total_input: u64 = items.iter().map(|item| input_size(item.source())).sum();
     let uses_nvenc = items.iter().any(|item| {
         matches!(
@@ -10084,6 +10170,120 @@ mod tests {
             path: dir.clone(),
             source,
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_filter_rejects_video_stream_copy() -> Result<(), PipelineError> {
+        let dir = temp_dir("temporal-copy-reject")?;
+        let source = dir.join("in.mp4");
+        let mode = VideoEncodeMode::CpuH264 {
+            rate_control: VideoRateControl::DEFAULT,
+        };
+        make_source(
+            &source,
+            VideoContainerFormat::Mp4,
+            mode,
+            TargetAudioCodec::Aac,
+        )?;
+        let item = VideoTranscodeItem::new(
+            source.clone(),
+            dir.join("out.mp4"),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            streams(&source, VideoContainerFormat::Mp4)?,
+            VideoTrackAction::Copy,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: source.clone(),
+            reason: err.to_string(),
+        })?;
+        let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::MIN).map_err(|err| {
+            PipelineError::EncodeFailed {
+                path: source.clone(),
+                reason: err.to_string(),
+            }
+        })?;
+        let temporal = CountingTemporalFilter {
+            keep_every: 0,
+            duplicates: 1,
+            fps: RationalFps::new(30, 1)?,
+        };
+        let rejected =
+            execute_video_transcode_batch_with_filters(&plan, &NoopSpatialFilter, &temporal);
+        assert!(
+            matches!(rejected, Err(PipelineError::TemporalFilterFailed { .. })),
+            "stream copy must not silently ignore an active temporal filter"
+        );
+        // The same copy is legal with the default (inactive) temporal filter.
+        let copied = execute_video_transcode_batch(&plan)?;
+        assert_eq!(copied.frames_processed(), 0);
+        let copied_output_exists =
+            dir.join("out.mp4")
+                .try_exists()
+                .map_err(|source_err| PipelineError::Io {
+                    path: dir.clone(),
+                    source: source_err,
+                })?;
+        assert!(
+            copied_output_exists,
+            "copy must still be legal when no filter is active"
+        );
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_speed_trims_edit_hidden_frames_before_clock() -> Result<(), PipelineError> {
+        let path = Path::new("h264-edit-temporal.mp4");
+        let frames: Vec<Yuv420Frame> = (0..4_u8)
+            .map(|idx| Yuv420Frame {
+                width: 32,
+                height: 32,
+                y: vec![40_u8.saturating_add(idx * 40); 32 * 32],
+                u: vec![128; 16 * 16],
+                v: vec![128; 16 * 16],
+                pts_us: i64::from(idx) * 40_000,
+                duration_us: 40_000,
+                color: YuvColor::default(),
+            })
+            .collect();
+        let stream = encode_video_cpu(
+            path,
+            &frames,
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            0,
+        )?;
+        let mut track = stream.track.clone();
+        // The first reference picture at 0 ms is hidden; visible span starts
+        // at 40 ms and clips the last frame to 10 ms.
+        track.presentation_edit = Some(TrackPresentation {
+            start_us: 40_000,
+            duration_us: Some(50_000),
+        });
+        let temporal = CountingTemporalFilter {
+            keep_every: 0,
+            duplicates: 1,
+            fps: RationalFps::new(25, 1)?,
+        };
+        let kept =
+            decode_temporal_frames(path, &track, &stream.packets, &NoopSpatialFilter, &temporal)?;
+        assert_eq!(
+            kept.len(),
+            2,
+            "the hidden reference frame must not reach the temporal clock"
+        );
+        assert_eq!(kept[0].pts_us, 0);
+        assert_eq!(kept[0].duration_us, 40_000);
+        assert_eq!(kept[1].pts_us, 40_000);
+        assert_eq!(kept[1].duration_us, 10_000);
         Ok(())
     }
 }

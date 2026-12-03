@@ -50,7 +50,7 @@ mod enabled {
         precreate_target_directories,
     };
     use crate::filter_hook::{
-        Nv12Destination, Nv12Source, PackedSource, SpatialFilter, VideoTemporalFilter,
+        Nv12Destination, Nv12Source, PackedSource, RationalFps, SpatialFilter, VideoTemporalFilter,
         estimate_source_rational_fps,
     };
     use crate::gpu::heic::{HeicColorInfo, mux_annex_b_hevc_to_heic};
@@ -63,10 +63,39 @@ mod enabled {
         nv12_buffer_len,
     };
     use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
+    use crate::video_transcode::{
+        presentation_edit_frame_time, select_packets_for_presentation_edit,
+    };
 
     const DECODE_QUEUE_CAPACITY: usize = 2;
     /// Pinned host slots shared between the decode thread and the NVENC thread.
     const VIDEO_RING_SLOTS: usize = 4;
+
+    /// Historical integer FPS used by every no-filter NVENC session: the
+    /// median packet duration rounded to the nearest whole frame rate. The
+    /// rational estimate is reserved for active temporal filters, so a
+    /// `NoopTemporalFilter` cannot change 30/1 into 30000/1001.
+    fn historical_video_fps(packets: &[ContainerPacket]) -> u32 {
+        let mut durations: Vec<u64> = packets
+            .iter()
+            .filter(|packet| packet.duration > 0)
+            .map(|packet| packet.duration)
+            .collect();
+        let duration = if durations.is_empty() {
+            1_000_000 / 30
+        } else {
+            durations.sort_unstable();
+            let mid = durations.len() / 2;
+            if durations.len().is_multiple_of(2) {
+                durations[mid.saturating_sub(1)].saturating_add(durations[mid]) / 2
+            } else {
+                durations[mid]
+            }
+        }
+        .max(1);
+        let fps = 1_000_000_u64.saturating_add(duration / 2) / duration;
+        u32::try_from(fps.clamp(1, 240)).unwrap_or(30)
+    }
 
     type PackNv12Fn<'a> = dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError> + 'a;
 
@@ -2394,10 +2423,25 @@ mod enabled {
             ));
         }
         let caps = encoder.query_codec_caps(guid)?;
-        let src_fps = estimate_source_rational_fps(track_packets);
-        let out_fps = temporal.output_fps(src_fps)?;
-        let plan =
-            NvencVideoPlan::from_caps_rational(out_fps.numerator(), out_fps.denominator(), caps);
+        // The default (no temporal filter) path keeps the historical integer
+        // rate: a NoopTemporalFilter must not turn 30/1 into 30000/1001 and
+        // change the container timing of otherwise unchanged conversions.
+        // Skip the rate estimate entirely on that path (it allocates and
+        // sorts packet durations) so the no-op filter stays zero-cost; the
+        // unused state below gets a cheap placeholder instead.
+        let temporal_active = temporal.is_active();
+        let src_fps = if temporal_active {
+            estimate_source_rational_fps(track_packets)
+        } else {
+            RationalFps::new(30, 1)?
+        };
+        let (fps_num, fps_den) = if temporal_active {
+            let out_fps = temporal.output_fps(src_fps)?;
+            (out_fps.numerator(), out_fps.denominator())
+        } else {
+            (historical_video_fps(track_packets), 1)
+        };
+        let plan = NvencVideoPlan::from_caps_rational(fps_num, fps_den, caps);
         let mut preset_cfg = encoder.get_preset_config(
             guid,
             NV_ENC_PRESET_P4_GUID,
@@ -2500,13 +2544,36 @@ mod enabled {
         let mut eos_flushed = false;
 
         let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
+        let temporal_active = temporal.is_active();
+        // With an active temporal filter decode only the visible edit span;
+        // pre-edit reference packets remain available to the hardware decoder.
+        // The no-filter path keeps decoding the full track unchanged.
+        let decode_packets = if temporal_active {
+            select_packets_for_presentation_edit(source_track.presentation_edit, track_packets)
+        } else {
+            track_packets
+        };
         let decode_result = crate::gpu::nvdec::decode_packets_to_gpu(
             &cuda_ctx,
             &cuda_stream,
             source_codec,
             &source_track.config,
-            track_packets,
+            decode_packets,
             |frame, pts_us, duration_us| {
+                // Trim hidden edit frames before the clock advances, otherwise
+                // a speed change would expose pre-edit reference pictures.
+                let (pts_us, duration_us) = if temporal_active {
+                    let Some(trimmed) = presentation_edit_frame_time(
+                        source_track.presentation_edit,
+                        pts_us,
+                        duration_us,
+                    ) else {
+                        return Ok(());
+                    };
+                    trimmed
+                } else {
+                    (pts_us, duration_us)
+                };
                 let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
                 if emission.is_dropped() {
                     // `frame` drops here and unmaps immediately in VRAM: no
@@ -2995,17 +3062,31 @@ mod enabled {
         T: VideoTemporalFilter,
     {
         let (codec, rate_control) = NvencVideoCodec::from_mode(mode)?;
-        let src_fps = estimate_source_rational_fps(track_packets);
-        let out_fps = temporal.output_fps(src_fps)?;
-        let (fps_num, fps_den) = (out_fps.numerator(), out_fps.denominator());
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "output fps is bounded by the validated target range and clamped below"
-        )]
-        let fps = u32::try_from(out_fps.as_f64().round() as u64)
-            .unwrap_or(240)
-            .clamp(1, 240);
+        // Keep the historical integer rate on the no-filter path: an inactive
+        // temporal filter must not change the container's advertised timing.
+        // Only an active filter pays for the duration allocation/sort; the
+        // inactive path uses a cheap placeholder for the unused state below.
+        let temporal_active = temporal.is_active();
+        let src_fps = if temporal_active {
+            estimate_source_rational_fps(track_packets)
+        } else {
+            RationalFps::new(30, 1)?
+        };
+        let (fps_num, fps_den, fps) = if temporal_active {
+            let out_fps = temporal.output_fps(src_fps)?;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "output fps is bounded by the validated target range and clamped below"
+            )]
+            let fps = u32::try_from(out_fps.as_f64().round() as u64)
+                .unwrap_or(240)
+                .clamp(1, 240);
+            (out_fps.numerator(), out_fps.denominator(), fps)
+        } else {
+            let fps = historical_video_fps(track_packets);
+            (fps, 1, fps)
+        };
         // Resolve the filtered geometry up front so the codec-capability
         // pre-flight runs before the producer pins four NV12 ring slots.
         // Inactive filters keep the original `None` path untouched.
@@ -3053,7 +3134,18 @@ mod enabled {
                         }
                         Ok((width, height, length))
                     };
-                decode_video_track_streaming(path, source_track, track_packets, |info, pack| {
+                // Only the active temporal path trims the decoded span; the
+                // no-filter path decodes the whole track as before. Pre-edit
+                // reference packets stay available for inter-frame decoding.
+                let decode_packets = if temporal.is_active() {
+                    select_packets_for_presentation_edit(
+                        source_track.presentation_edit,
+                        track_packets,
+                    )
+                } else {
+                    track_packets
+                };
+                decode_video_track_streaming(path, source_track, decode_packets, |info, pack| {
                     if !temporal.is_active() {
                         if !filter.is_active() {
                             return ring.push(&ctx, info, pack);
@@ -3085,10 +3177,19 @@ mod enabled {
                         return push_nvenc_filtered(&ctx, ring, scaled_info, &destination);
                     }
 
+                    // Trim to the visible edit interval BEFORE the temporal
+                    // clock advances: a hidden pre-edit reference frame must
+                    // never consume a clock tick or leak into the output.
+                    let Some((pts_us, duration_us)) = presentation_edit_frame_time(
+                        source_track.presentation_edit,
+                        info.pts_us,
+                        info.duration_us,
+                    ) else {
+                        return Ok(());
+                    };
                     // Temporal decision FIRST: a dropped frame is never packed,
                     // filtered, uploaded or submitted to NVENC.
-                    let emission =
-                        temporal.next_frame(&mut temporal_state, info.pts_us, info.duration_us)?;
+                    let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
                     if emission.is_dropped() {
                         return Ok(());
                     }

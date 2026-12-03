@@ -96,7 +96,7 @@ impl fmt::Display for FilterValidationError {
             ),
             Self::AudioSpeedRequiresDrop { target } => write!(
                 f,
-                "video speed/fps conform changes timeline duration, but audio timing filters are not implemented yet: {}; pass --acodec none to drop audio",
+                "video speed/fps conform changes timeline duration, but audio timing filters are not implemented yet: {}; pass --acodec none to drop audio; if the external track is the problem, remove --add-audio/--replace-audio",
                 target.display()
             ),
             Self::UnsupportedAudioTiming { target, reason } => write!(
@@ -422,8 +422,8 @@ pub fn validate_video_transcode_item(
     // encoded audio would keep its original duration. Until audio timing
     // filters land, reject that A/V desync explicitly instead of writing it.
     if video_changes_timing(video)
-        && matches!(item.audio_action(), AudioTrackAction::Encode(_))
-        && item_has_audio(item)
+        && (item.external_audio().is_some()
+            || (matches!(item.audio_action(), AudioTrackAction::Encode(_)) && item_has_audio(item)))
     {
         return Err(FilterValidationError::AudioSpeedRequiresDrop {
             target: item.target().to_path_buf(),
@@ -630,14 +630,14 @@ mod tests {
     use fastconv_domain::{
         AnimationLoop, AudioBatchItem, AudioBatchPlan, AudioEncodeConfig, AudioEncodeOptions,
         AudioExecutionMode, AudioFilterChain, AudioInputFormat, AudioOutputFormat, AudioSpeedMode,
-        AudioStreamInfo, AudioTrackAction, FrameExtractionPlan, FrameRange, FrameSelection,
-        FrameSequencePlan, HardwareBackend, HardwareDecodeBackend, ImageBatchItem, ImageBatchPlan,
-        ImageDimensions, ImageExecutionMode, ImageFilterChain, ImageInputFormat, ImageOutputFormat,
-        ResizeAlgorithm, ScaleSpec, SpeedFactor, StackExecutionMode, StackFps, StackFrame,
-        StackTargetFormat, TargetAudioCodec, TemporalFilter, VideoCodec, VideoContainerFormat,
-        VideoDecodeMode, VideoEncodeMode, VideoFilterChain, VideoQuality, VideoRateControl,
-        VideoRemuxItem, VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction,
-        VideoTranscodeItem, VideoTranscodePlan,
+        AudioStreamInfo, AudioTrackAction, ExternalAudioMode, ExternalAudioTrack,
+        FrameExtractionPlan, FrameRange, FrameSelection, FrameSequencePlan, HardwareBackend,
+        HardwareDecodeBackend, ImageBatchItem, ImageBatchPlan, ImageDimensions, ImageExecutionMode,
+        ImageFilterChain, ImageInputFormat, ImageOutputFormat, ResizeAlgorithm, ScaleSpec,
+        SpeedFactor, StackExecutionMode, StackFps, StackFrame, StackTargetFormat, TargetAudioCodec,
+        TemporalFilter, VideoCodec, VideoContainerFormat, VideoDecodeMode, VideoEncodeMode,
+        VideoFilterChain, VideoQuality, VideoRateControl, VideoRemuxItem, VideoRemuxPlan,
+        VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
     };
     use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::path::PathBuf;
@@ -949,6 +949,64 @@ mod tests {
                 &AudioFilterChain::default()
             )
             .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn speed_filter_rejects_external_audio_with_dropped_source_tracks() -> Result<(), String> {
+        // `--add-audio song.wav --replace-audio` drops every source audio
+        // track, but the external track is still present and must be guarded.
+        let external_stream = AudioStreamInfo::new(
+            NonZeroU16::new(2).unwrap_or(NonZeroU16::MIN),
+            nz(48_000),
+            None,
+            Some(1_920),
+        )
+        .map_err(|err| err.to_string())?;
+        let external = ExternalAudioTrack::new(
+            PathBuf::from("song.wav"),
+            AudioInputFormat::Wav,
+            external_stream,
+            AudioEncodeConfig::default_for(TargetAudioCodec::Aac),
+            ExternalAudioMode::Replace,
+            VideoContainerFormat::Mp4,
+        )
+        .map_err(|err| err.to_string())?;
+        let item = VideoTranscodeItem::with_external_audio(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            vec![stream(VideoCodec::H264, 1920, 1080)],
+            encode_h264()?,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+            Some(external),
+        )
+        .map_err(|err| err.to_string())?;
+        let plan = VideoTranscodePlan::new(vec![item], workers()).map_err(|err| err.to_string())?;
+        for temporal in [
+            TemporalFilter::Speed {
+                speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
+                output_fps: None,
+            },
+            TemporalFilter::ConformFps {
+                fps: TargetFps::new(24.0).map_err(|err| err.to_string())?,
+            },
+        ] {
+            assert!(matches!(
+                validate_video_transcode_plan(
+                    &plan,
+                    &video_chain(Some(temporal)),
+                    &AudioFilterChain::default()
+                ),
+                Err(FilterValidationError::AudioSpeedRequiresDrop { .. })
+            ));
+        }
+        assert!(
+            validate_video_transcode_plan(&plan, &video_chain(None), &AudioFilterChain::default())
+                .is_ok()
         );
         Ok(())
     }

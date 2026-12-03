@@ -2174,6 +2174,29 @@ pub(crate) use streaming::{
     decode_video_track_streaming, decode_video_track_streaming_ctrl, nv12_buffer_len,
 };
 
+/// Keeps the reusable scratch planes exactly sized to the current frame. A
+/// stream can change dimensions mid-decode (e.g. MJPEG); stale bytes from a
+/// larger frame would violate the `Yuv420Source` plane-length contract and get
+/// copied by `clone_yuv420_frame`. `truncate` shrinks without dropping the
+/// allocation, so the next larger frame reuses it.
+fn resize_yuv420_scratch_planes(scratch: &mut Yuv420Frame, luma_len: usize, chroma_len: usize) {
+    if scratch.y.len() < luma_len {
+        scratch.y.resize(luma_len, 0_u8);
+    } else {
+        scratch.y.truncate(luma_len);
+    }
+    if scratch.u.len() < chroma_len {
+        scratch.u.resize(chroma_len, 0_u8);
+    } else {
+        scratch.u.truncate(chroma_len);
+    }
+    if scratch.v.len() < chroma_len {
+        scratch.v.resize(chroma_len, 0_u8);
+    } else {
+        scratch.v.truncate(chroma_len);
+    }
+}
+
 /// Streams a decoded track into reusable planar YUV 4:2:0 frames.
 ///
 /// Exactly one scratch NV12 buffer and one scratch `Yuv420Frame` are reused for
@@ -2221,15 +2244,7 @@ where
         let chroma_width = width / 2;
         let chroma_height = height / 2;
         let chroma_len = chroma_width.saturating_mul(chroma_height);
-        if scratch.y.len() < luma_len {
-            scratch.y.resize(luma_len, 0_u8);
-        }
-        if scratch.u.len() < chroma_len {
-            scratch.u.resize(chroma_len, 0_u8);
-        }
-        if scratch.v.len() < chroma_len {
-            scratch.v.resize(chroma_len, 0_u8);
-        }
+        resize_yuv420_scratch_planes(&mut scratch, luma_len, chroma_len);
         scratch.y[..luma_len].copy_from_slice(&nv12[..luma_len]);
         for row in 0..chroma_height {
             let uv_row = luma_len.saturating_add(row.saturating_mul(width));
@@ -3112,6 +3127,51 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn yuv420_scratch_planes_track_stream_dimension_changes() {
+        let mut scratch = Yuv420Frame {
+            width: 640,
+            height: 480,
+            y: vec![64_u8; 640 * 480],
+            u: vec![128_u8; 320 * 240],
+            v: vec![120_u8; 320 * 240],
+            pts_us: 0,
+            duration_us: 40_000,
+            color: YuvColor::default(),
+        };
+        resize_yuv420_scratch_planes(&mut scratch, 640 * 480, 320 * 240);
+        let y_capacity = scratch.y.capacity();
+        let u_capacity = scratch.u.capacity();
+        let v_capacity = scratch.v.capacity();
+        assert_eq!(
+            (scratch.y.len(), scratch.u.len(), scratch.v.len()),
+            (307_200, 76_800, 76_800)
+        );
+
+        // MJPEG-style 640x480 -> 320x240 change: every plane must shrink.
+        resize_yuv420_scratch_planes(&mut scratch, 320 * 240, 160 * 120);
+        assert_eq!(
+            (scratch.y.len(), scratch.u.len(), scratch.v.len()),
+            (76_800, 19_200, 19_200)
+        );
+        assert!(scratch.y.capacity() >= y_capacity);
+        assert!(scratch.u.capacity() >= u_capacity);
+        assert!(scratch.v.capacity() >= v_capacity);
+        let cloned = clone_yuv420_frame(&scratch);
+        assert_eq!(
+            (cloned.y.len(), cloned.u.len(), cloned.v.len()),
+            (76_800, 19_200, 19_200)
+        );
+
+        // Growing again reuses the retained allocations and still fixes lengths.
+        resize_yuv420_scratch_planes(&mut scratch, 640 * 480, 320 * 240);
+        assert_eq!(
+            (scratch.y.len(), scratch.u.len(), scratch.v.len()),
+            (307_200, 76_800, 76_800)
+        );
+        assert!(scratch.y.capacity() >= y_capacity);
     }
 
     // Non-empty plane assertions document decoded-frame validity directly.

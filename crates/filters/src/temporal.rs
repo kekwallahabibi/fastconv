@@ -172,6 +172,17 @@ impl RationalFps {
                 break;
             };
             if h > max_num || k > max_den {
+                // The next convergent is out of bounds, but an intermediate
+                // fraction from this term may still represent `value` better
+                // than anything seen so far (e.g. 1000001/1000000 for
+                // 1 + 2^-20, whose next convergent is 1048577/1048576).
+                if let Some((num, den)) = bounded_intermediate(
+                    term, h_prev, h_prevprev, k_prev, k_prevprev, max_num, max_den,
+                ) && is_closer_to(num, den, value, best_num, best_den)
+                {
+                    best_num = num;
+                    best_den = den;
+                }
                 break;
             }
             best_num = h;
@@ -261,6 +272,11 @@ impl RationalFps {
             .ok_or_else(|| TemporalError::Overflow {
                 reason: "rate division denominator".to_owned(),
             })?;
+        // Reduce before narrowing: e.g. (100001/100000)/(100001/100000)
+        // has both products above u32::MAX but is exactly 1/1.
+        let divisor = gcd_u128(num, den);
+        let num = num / divisor;
+        let den = den / divisor;
         let num = u32::try_from(num).map_err(|_| TemporalError::OutOfRange {
             value: format!("{num}"),
         })?;
@@ -286,6 +302,12 @@ impl RationalFps {
             .ok_or_else(|| TemporalError::Overflow {
                 reason: "rate multiplication denominator".to_owned(),
             })?;
+        // A product of two reduced rates can exceed u32 while their ratio
+        // stays representable; reduce first and only then reject a component
+        // that still does not fit.
+        let divisor = gcd_u128(num, den);
+        let num = num / divisor;
+        let den = den / divisor;
         let num = u32::try_from(num).map_err(|_| TemporalError::OutOfRange {
             value: format!("{num}"),
         })?;
@@ -327,7 +349,67 @@ fn f64_to_u128(value: f64) -> u128 {
     value as u128
 }
 
+/// Largest bounded intermediate fraction `m*h_prev + h_prevprev` /
+/// `m*k_prev + k_prevprev` for `1 <= m <= term`, when the full convergent
+/// overshoots `max_num`/`max_den`. Saturation keeps the search bounded even if
+/// a preceding component were already at the limit.
+fn bounded_intermediate(
+    term: u128,
+    h_prev: u128,
+    h_prevprev: u128,
+    k_prev: u128,
+    k_prevprev: u128,
+    max_num: u128,
+    max_den: u128,
+) -> Option<(u128, u128)> {
+    let mut limit = term;
+    if let Some(room) = max_num.saturating_sub(h_prevprev).checked_div(h_prev) {
+        limit = limit.min(room);
+    }
+    if let Some(room) = max_den.saturating_sub(k_prevprev).checked_div(k_prev) {
+        limit = limit.min(room);
+    }
+    if limit == 0 {
+        return None;
+    }
+    let num = h_prev.checked_mul(limit)?.checked_add(h_prevprev)?;
+    let den = k_prev.checked_mul(limit)?.checked_add(k_prevprev)?;
+    (num > 0 && den > 0 && num <= max_num && den <= max_den).then_some((num, den))
+}
+
+/// True when `num/den` is strictly closer to `value` than `best_num/best_den`.
+/// Both bounds fit in `u32`, so comparing `f64::from(u32)` values avoids
+/// lossy integer-to-float casts.
+fn is_closer_to(num: u128, den: u128, value: f64, best_num: u128, best_den: u128) -> bool {
+    let (Some(num), Some(den)) = (u32::try_from(num).ok(), u32::try_from(den).ok()) else {
+        return false;
+    };
+    let (Some(best_num), Some(best_den)) =
+        (u32::try_from(best_num).ok(), u32::try_from(best_den).ok())
+    else {
+        return false;
+    };
+    if num == 0 || den == 0 || best_den == 0 {
+        return false;
+    }
+    let error = (f64::from(num) / f64::from(den) - value).abs();
+    let best_error = (f64::from(best_num) / f64::from(best_den) - value).abs();
+    error < best_error
+}
+
 fn gcd(a: u32, b: u32) -> u32 {
+    let mut a = a;
+    let mut b = b;
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a.max(1)
+}
+
+/// Same reduction as [`gcd`], on the wide products of two rational rates.
+fn gcd_u128(a: u128, b: u128) -> u128 {
     let mut a = a;
     let mut b = b;
     while b != 0 {
@@ -730,6 +812,32 @@ mod tests {
     }
 
     #[test]
+    fn bounded_fraction_keeps_tiny_offset_from_unity() -> Result<(), TemporalError> {
+        assert_eq!(
+            RationalFps::from_f64(1.0 + 2f64.powi(-20))?,
+            RationalFps::new(1_000_001, 1_000_000)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rate_products_are_reduced_before_u32_conversion() -> Result<(), TemporalError> {
+        let rate = RationalFps::new(100_001, 100_000)?;
+        let unity = RationalFps::new(1, 1)?;
+        assert_eq!(rate.divided_by(rate)?, unity);
+        assert_eq!(
+            rate.multiplied_by(RationalFps::new(100_000, 100_001)?)?,
+            unity
+        );
+        // An irreducible product still exceeds u32 and must be rejected.
+        assert!(matches!(
+            rate.multiplied_by(rate),
+            Err(TemporalError::OutOfRange { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn resample_drops_frames_and_keeps_duration() -> Result<(), TemporalError> {
         let mut clock = clock(TemporalFilter::ResampleFps { fps: fps("24")? }, "30")?;
         assert_eq!(clock.effective_speed(), 1.0);
@@ -818,15 +926,20 @@ mod tests {
 
     #[test]
     fn quantized_cfr_has_no_phase_slip() -> Result<(), TemporalError> {
-        // 33_333/33_334 µs alternation must behave like exact 30 fps.
+        // Timestamps follow the rounded 30 fps grid; each duration is the gap
+        // to the next rounded timestamp, so a duplicate cannot cancel a drop.
         let mut clock = clock(TemporalFilter::ResampleFps { fps: fps("30")? }, "30")?;
-        let mut produced = 0_u32;
+        let pts = |index: u64| -> i64 {
+            let rounded = index.saturating_mul(1_000_000).saturating_add(15) / 30;
+            i64::try_from(rounded).unwrap_or(i64::MAX)
+        };
         for index in 0..100_u64 {
-            let step = if index % 2 == 0 { 33_333 } else { 33_334 };
-            let pts = i64::try_from(index * 33_333).unwrap_or(i64::MAX);
-            produced = produced.saturating_add(clock.next_frame(pts, step)?.count());
+            let start = pts(index);
+            let duration = u64::try_from(pts(index + 1).saturating_sub(start)).unwrap_or(u64::MAX);
+            let emission = clock.next_frame(start, duration)?;
+            assert_eq!(emission.count(), 1, "frame {index} dropped or duplicated");
+            assert_eq!(emission.first_index(), index, "frame {index} shifted phase");
         }
-        assert_eq!(produced, 100, "quantized CFR slipped");
         Ok(())
     }
 

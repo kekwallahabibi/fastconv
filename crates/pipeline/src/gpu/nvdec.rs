@@ -5,8 +5,9 @@
 //! fails loudly instead of silently falling back to CPU decode.
 //!
 //! RAII drop order is parser -> decoder -> context lock -> CUDA context, and a
-//! mapped surface is always released by [`MappedCuvidFrame::drop`], including
-//! on error paths. No panic may unwind across an `extern "C"` callback.
+//! mapped surface is released by [`MappedCuvidFrame::drop`] or the deferred
+//! unmap tracker, except when a host sync failed: then it stays quarantined
+//! until decoder teardown. No panic may unwind across an `extern "C"` callback.
 
 #[allow(unsafe_code)]
 mod enabled {
@@ -363,9 +364,10 @@ mod enabled {
         }
     }
 
-    /// One decode surface mapped for the duration of this guard. `Drop` always
-    /// releases it, either immediately (before a copy could be queued) or via
-    /// the [`UnmapTracker`] once the queued device-to-device copy has completed.
+    /// One decode surface mapped for the duration of this guard. `Drop`
+    /// releases it immediately (before a copy could be queued) or the
+    /// [`UnmapTracker`] does so once the queued copy has completed; a failed
+    /// fallback sync leaves it quarantined until decoder teardown instead.
     pub(crate) struct MappedCuvidFrame<'a> {
         decoder: &'a CuvidDecoder,
         tracker: &'a RefCell<UnmapTracker>,
@@ -373,9 +375,22 @@ mod enabled {
         pitch: u32,
         geometry: Geometry,
         deferred: Cell<bool>,
+        /// Set when a fallback host sync failed and the queued copy's
+        /// completion is unproven. `Drop` must then keep the surface mapped;
+        /// the decoder reclaims it at teardown, like `UnmapTracker::finish_one`
+        /// on a failed event wait.
+        quarantined: Cell<bool>,
     }
 
     impl MappedCuvidFrame<'_> {
+        /// Records that a fallback `cuStreamSynchronize` failed. An error such
+        /// as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_INVALID_HANDLE` does
+        /// not prove the queued copy finished, so the source surface must stay
+        /// mapped: unmapping it would race with the device still reading it.
+        fn quarantine_after_failed_sync(&self) {
+            self.quarantined.set(true);
+        }
+
         /// Device-to-device copy of the NV12 surface into a registered NVENC
         /// slot. When the row pitch and geometry match and the width is even,
         /// luma and chroma are contiguous with identical strides in both
@@ -478,6 +493,12 @@ mod enabled {
                             ))
                         });
                         if let Err(sync_err) = drained {
+                            // A failed sync does not prove the queued copy
+                            // finished; keep the surface mapped rather than
+                            // letting `Drop` unmap a source the GPU may still
+                            // read. The sync error is reported alongside the
+                            // submission error that caused this drain.
+                            self.quarantine_after_failed_sync();
                             return Err(nvdec_error(format!("{err}; {sync_err}")));
                         }
                     }
@@ -506,13 +527,20 @@ mod enabled {
                 drop(tracker);
                 // Copies may already be queued on this stream; drain them so
                 // `Drop`'s immediate unmap cannot race with an in-flight copy.
+                // If the drain itself fails the surface is quarantined below.
                 let drained = stream.synchronize().map_err(|sync| {
                     nvdec_error(format!(
                         "CUDA stream synchronize after failed NVDEC surface handoff: {sync}"
                     ))
                 });
                 return Err(match drained {
-                    Err(sync_err) => nvdec_error(format!("{err}; {sync_err}")),
+                    Err(sync_err) => {
+                        // Without a successful sync the queued copy may still
+                        // read this surface, so quarantine it instead of
+                        // letting `Drop` unmap it. Both errors are preserved.
+                        self.quarantine_after_failed_sync();
+                        nvdec_error(format!("{err}; {sync_err}"))
+                    }
                     Ok(()) => err,
                 });
             }
@@ -524,7 +552,9 @@ mod enabled {
     impl Drop for MappedCuvidFrame<'_> {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
-            if self.deferred.get() {
+            // A deferred surface belongs to the tracker; a quarantined one must
+            // stay mapped because its copy's completion was never proven.
+            if self.deferred.get() || self.quarantined.get() {
                 return;
             }
             // SAFETY: the decoder outlives this guard by construction and the
@@ -805,6 +835,7 @@ mod enabled {
                     pitch,
                     geometry,
                     deferred: Cell::new(false),
+                    quarantined: Cell::new(false),
                 };
                 let pts = display.timestamp;
                 let duration = state.durations.get(&pts).copied().unwrap_or(1).max(1);
@@ -1233,7 +1264,7 @@ mod tests {
     use super::{decode_packets_to_gpu, validate_decode_caps};
     use crate::PipelineError;
     use crate::filter_hook::{
-        NoopSpatialFilter, RationalFps, TemporalEmission, VideoTemporalFilter,
+        NoopSpatialFilter, RationalFps, TemporalEmission, TemporalStreamState, VideoTemporalFilter,
     };
     use crate::gpu::nvenc::{
         encode_video_nvdec_nvenc_streaming, encode_video_nvdec_nvenc_streaming_with_filters,
@@ -1536,11 +1567,19 @@ mod tests {
         fps: RationalFps,
     }
 
+    struct ZeroCopyTemporalState {
+        input_index: u32,
+        output: TemporalStreamState,
+    }
+
     impl VideoTemporalFilter for ZeroCopyTemporalFilter {
-        type State = u32;
+        type State = ZeroCopyTemporalState;
 
         fn new_state_for_fps(&self, _src_fps: RationalFps) -> Result<Self::State, PipelineError> {
-            Ok(0)
+            Ok(ZeroCopyTemporalState {
+                input_index: 0,
+                output: TemporalStreamState::new(),
+            })
         }
 
         fn is_active(&self) -> bool {
@@ -1557,11 +1596,15 @@ mod tests {
             _pts_us: i64,
             _duration_us: u64,
         ) -> Result<TemporalEmission, PipelineError> {
-            let index = *state;
-            *state = state.saturating_add(1);
+            let index = state.input_index;
+            state.input_index = state.input_index.saturating_add(1);
             let kept = self.keep_every == 0 || index % self.keep_every == 0;
             let count = if kept { self.duplicates } else { 0 };
-            Ok(TemporalEmission::new(u64::from(index), count, self.fps))
+            // Output indices are a separate clock from the input index: a
+            // source frame emitting `count` frames must reserve `count` dense
+            // slots, otherwise its duplicates reuse the previous frame's PTS.
+            let first_index = state.output.reserve(count);
+            Ok(TemporalEmission::new(first_index, count, self.fps))
         }
     }
 
@@ -1628,6 +1671,22 @@ mod tests {
                 decoded.len() as u64,
                 expected,
                 "{label}: output must decode"
+            );
+            // `decode_video_track` returns presentation order, so every output
+            // frame must land on the next dense output-rate timestamp. Checking
+            // only DTS/duration would hide duplicated PTS from multi-frame
+            // emissions in the filter above.
+            let expected_pts: Vec<i64> = (0..expected)
+                .map(|index| {
+                    i64::try_from(index)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(i64::try_from(duration).unwrap_or(i64::MAX))
+                })
+                .collect();
+            let actual_pts: Vec<i64> = decoded.iter().map(|frame| frame.pts_us).collect();
+            assert_eq!(
+                actual_pts, expected_pts,
+                "{label}: decoded PTS must be dense in presentation order"
             );
         }
         Ok(())
