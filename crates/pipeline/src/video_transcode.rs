@@ -3534,6 +3534,25 @@ fn speed_scaled_video_lead_in(
     }
 }
 
+/// The CPU encoder normalises its first packet to zero by subtracting
+/// `frames[0].pts_us` (see `make_stream`). A trim clock already carries the
+/// trim-relative, speed-scaled first-frame offset on that frame, so the
+/// rebase must restore exactly what the encoder removed. NVENC keeps the
+/// timing PTS directly and never needs this correction.
+fn cpu_video_speed_lead_in(
+    first_frame_pts: Option<i64>,
+    trim_active: bool,
+    scaled_lead_in: i64,
+) -> i64 {
+    if trim_active {
+        first_frame_pts
+            .filter(|pts| *pts > i64::from(i32::MIN))
+            .unwrap_or(0)
+    } else {
+        scaled_lead_in
+    }
+}
+
 /// A filtered audio stream can only follow a changed video timeline when the
 /// filter both runs (`is_active`) and retimes PCM itself (`supports_speed_sync`).
 /// Admission and the streaming encoder share this predicate: a filter that
@@ -5472,7 +5491,11 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                         } else if speed_changed {
                             rebase_encoded_packets(
                                 &mut stream.packets,
-                                video_scaled_lead_in(job),
+                                cpu_video_speed_lead_in(
+                                    frames.first().map(|frame| frame.pts_us),
+                                    trim.is_some(),
+                                    video_scaled_lead_in(job),
+                                ),
                                 0,
                             );
                         }
@@ -5917,6 +5940,25 @@ mod tests {
             speed_scaled_video_lead_in(1_000_000, 0, false, 1.0),
             1_000_000
         );
+    }
+
+    #[test]
+    fn cpu_trim_speed_keeps_the_first_frame_lead_in() {
+        // Trim + speed: the CPU encoder zeroes its first packet, so the trim
+        // clock's scaled first-frame offset must be restored on the rebase.
+        assert_eq!(cpu_video_speed_lead_in(Some(500_000), true, 0), 500_000);
+        // Non-trim + speed: the shared-origin scaled lead-in is unchanged,
+        // even though the encoder also zeroes its first packet there.
+        assert_eq!(
+            cpu_video_speed_lead_in(Some(1_250_000), false, 250_000),
+            250_000
+        );
+        // Sentinel PTS are not normalised by make_stream, so nothing is added.
+        assert_eq!(
+            cpu_video_speed_lead_in(Some(i64::from(i32::MIN)), true, 0),
+            0
+        );
+        assert_eq!(cpu_video_speed_lead_in(None, true, 0), 0);
     }
 
     /// Synthetic filter whose two eligibility flags are independently set.
