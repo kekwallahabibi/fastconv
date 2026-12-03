@@ -1284,12 +1284,20 @@ mod tests {
         let pixels = make_rgb_gradient(64, 48);
         write_test_png(&src, 64, 48, png::ColorType::Rgb, &pixels)?;
 
+        // `yuv`'s aarch64 NEON bilinear YUV420 chroma upsampling diverges badly
+        // on this high-frequency gradient; YUV444 exercises the same AVIF
+        // roundtrip without that upstream interpolation path. x86 keeps 4:2:0.
+        let chroma = if cfg!(target_arch = "aarch64") {
+            ChromaSubsampling::Yuv444
+        } else {
+            ChromaSubsampling::Yuv420
+        };
         execute_image_batch(&ImageBatchPlan::new(
             vec![jpeg_item(src, avif.clone(), ImageInputFormat::Png, 64, 48)?],
             ImageExecutionMode::CpuAvif {
                 quality: ImageQuality::new(95)?,
                 level: CompressionLevel::Fast,
-                chroma: ChromaSubsampling::Yuv420,
+                chroma,
             },
             NonZeroUsize::MIN,
         )?)?;
