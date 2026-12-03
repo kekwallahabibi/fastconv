@@ -3515,18 +3515,19 @@ mod enabled {
                 let mut filter_state = filter.new_state_with_max_bytes(max_scratch_bytes);
                 for (index, frame) in frames.iter().enumerate() {
                     let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
-                    // The decoder allocates a full NV12 frame before the encoder
-                    // can charge it to its pool, so reject oversized sources
-                    // here instead of relying on the output-side cap alone.
+                    // `decode_stack_frame_into` asks for the source's native
+                    // format, which can be packed RGB8 (3 B/px) or RGBA8
+                    // (4 B/px), not only NV12 (1.5 B/px). Bound the allocation
+                    // with the worst-case native pixel size before decoding;
+                    // an exact check after decode catches any larger buffer.
                     let decoded_bytes = u64::from(source_dimensions.width().get())
                         .saturating_mul(u64::from(source_dimensions.height().get()))
-                        .saturating_mul(3)
-                        .saturating_div(2);
+                        .saturating_mul(4);
                     if decoded_bytes > frame_pool_cap {
                         return Err(PipelineError::DecodeFailed {
                             path: frame.source().to_path_buf(),
                             reason: format!(
-                                "stack frame needs {decoded_bytes} decoded bytes, exceeding the {frame_pool_cap}-byte decoded frame budget"
+                                "stack frame needs up to {decoded_bytes} native decoded bytes, exceeding the {frame_pool_cap}-byte decoded frame budget"
                             ),
                         });
                     }
@@ -3568,6 +3569,15 @@ mod enabled {
                         &mut file_bytes,
                         &mut pixel_buf,
                     )?;
+                    let native_bytes = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+                    if native_bytes > frame_pool_cap {
+                        return Err(PipelineError::DecodeFailed {
+                            path: frame.source().to_path_buf(),
+                            reason: format!(
+                                "stack frame decoded to {native_bytes} bytes, exceeding the {frame_pool_cap}-byte decoded frame budget"
+                            ),
+                        });
+                    }
                     let (format, decoded) = if filter.is_active() {
                         let result = filter.filter_packed(
                             &mut filter_state,
