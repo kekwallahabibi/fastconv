@@ -836,7 +836,11 @@ fn tight_decoded_frame_pool_budget_is_enforced_everywhere() -> Result<(), Box<dy
     // A tight frame pool with generous scratch must still cap both streaming
     // video and frame extraction, and bound animation decoded memory.
     let tight = ResourceBudget::new(8, 8, 2, 512 * MIB, 1024, false)?;
-    assert!(crate::video_anim::animation_decoded_budget(&tight) <= 4 * 1024);
+    assert!(
+        crate::video_anim::animation_decoded_budget(&tight)
+            <= tight.max_decoded_video_frame_pool_bytes().get(),
+        "custom budgets must not exceed their configured decoded-frame cap"
+    );
     let observer = Probe::new(None);
     let ctx = ExecutionContext::new(tight, &observer);
 

@@ -246,16 +246,11 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
     // worker count, so a small batch of heavy images still uses idle cores.
     let configured_workers = plan.worker_threads().get();
     let budget_cap = ctx.budget.max_heavy_image_workers().get();
-    let heavy_cap = if ctx.budget.prefer_performance_cores() {
-        budget_cap
-    } else {
-        8
-    };
-    let inner_cap = if ctx.budget.prefer_performance_cores() {
-        budget_cap
-    } else {
-        8
-    };
+    // A caller-supplied heavy-image cap applies on every preset: a desktop
+    // budget tightened via `with_max_heavy_image_workers` must not fall back to
+    // the historical 8-worker literal. The desktop default itself is 8.
+    let heavy_cap = budget_cap;
+    let inner_cap = budget_cap;
     let (worker_count, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } => {
             let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
@@ -278,7 +273,7 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
             // Cap concurrent image workers so HEVC tile state plus the RGB/RGBA
             // scratch buffers of a 4K batch stay below the unified limit.
             let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
-            let inner = (configured_workers / count).max(1);
+            let inner = (configured_workers / count).clamp(1, inner_cap);
             (count, inner)
         }
         _ => {
@@ -397,6 +392,7 @@ fn execute_parallel<F: SpatialFilter, O: ExecutionObserver>(
     let failed = AtomicBool::new(false);
     let total_in = AtomicU64::new(0);
     let total_out = AtomicU64::new(0);
+    let completed = AtomicU64::new(0);
 
     let results: Vec<Result<(), PipelineError>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
@@ -424,8 +420,11 @@ fn execute_parallel<F: SpatialFilter, O: ExecutionObserver>(
                         Ok((in_bytes, out_bytes)) => {
                             total_in.fetch_add(in_bytes, Ordering::Relaxed);
                             total_out.fetch_add(out_bytes, Ordering::Relaxed);
-                            reporter
-                                .report(u64::try_from(index + 1).unwrap_or(u64::MAX), Some(total));
+                            // Report actual completions, not the claimed queue
+                            // position: a later image can finish first and the
+                            // observer must not see the total prematurely.
+                            let done = completed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                            reporter.report(done, Some(total));
                         }
                         Err(err) => {
                             failed.store(true, Ordering::Relaxed);

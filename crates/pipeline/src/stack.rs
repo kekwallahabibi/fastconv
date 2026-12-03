@@ -620,6 +620,8 @@ fn execute_nvenc_video_sequence<F: SpatialFilter>(
     ctx: &ExecutionContext<'_, impl ExecutionObserver>,
 ) -> Result<FrameSequenceReport, PipelineError> {
     ctx.check_cancelled()?;
+    let frame_pool_cap =
+        RAW_PIXEL_BUDGET.min(ctx.budget.max_decoded_video_frame_pool_bytes().get());
     let (stream, frames_encoded, device) = encode_stack_nvenc_streaming(
         plan.frames(),
         plan.dimensions(),
@@ -627,6 +629,8 @@ fn execute_nvenc_video_sequence<F: SpatialFilter>(
         mode,
         filter,
         ctx.budget.max_scratch_bytes_usize(),
+        frame_pool_cap,
+        || ctx.check_cancelled(),
     )?;
     let expected = plan.frame_count().get();
     if frames_encoded != expected {

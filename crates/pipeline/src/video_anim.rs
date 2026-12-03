@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoContainerFormat, VideoQuality};
@@ -68,28 +68,22 @@ pub(crate) fn animation_memory_limit(budget: &ResourceBudget) -> u64 {
 
 /// Decoded-frame ceiling derived from the caller's budget. Two scratch sets
 /// (source planes plus a filter destination) can be live at once, so the
-/// historical 1 GiB decoded budget is the absolute upper bound. Mobile budgets
-/// never exceed either configured cap; desktop/default budgets keep the exact
-/// 1 GiB parity while custom tight frame-pool caps stay strictly bounded.
+/// historical 1 GiB decoded budget is the absolute upper bound. Only the exact
+/// desktop default keeps its legacy 4x frame-pool allowance (which reaches
+/// that 1 GiB ceiling); every mobile or custom budget is bounded by the frame
+/// pool it actually configured, still capped by the 1 GiB ceiling and twice
+/// the scratch allowance.
 #[must_use]
 pub(crate) fn animation_decoded_budget(budget: &ResourceBudget) -> u64 {
-    if budget.prefer_performance_cores() {
-        ANIM_DECODED_BUDGET.min(
-            budget
-                .max_decoded_video_frame_pool_bytes()
-                .get()
-                .min(budget.max_scratch_bytes().get()),
-        )
+    let frame_pool = budget.max_decoded_video_frame_pool_bytes().get();
+    let frame_cap = if *budget == ResourceBudget::desktop_default() {
+        frame_pool.saturating_mul(4)
     } else {
-        ANIM_DECODED_BUDGET
-            .min(budget.max_scratch_bytes().get().saturating_mul(2))
-            .min(
-                budget
-                    .max_decoded_video_frame_pool_bytes()
-                    .get()
-                    .saturating_mul(4),
-            )
-    }
+        frame_pool
+    };
+    ANIM_DECODED_BUDGET
+        .min(budget.max_scratch_bytes().get().saturating_mul(2))
+        .min(frame_cap)
 }
 /// Upper bound on buffered animation frames. Attacker-declared frame counts must
 /// never drive unbounded `Vec<u64>`/`Vec<EncodedFrame>` allocations: one million
@@ -3475,12 +3469,84 @@ where
     )
 }
 
+/// Byte-weighted admission window for the ordered animation encoder.
+///
+/// `sync_channel` capacities count frames, so a two-slot-per-worker window can
+/// still retain gigabytes once a filtered frame is large. This gate charges
+/// the real pixel length of each admitted frame and releases it only after the
+/// writer has committed that frame in display order. A frame larger than the
+/// ceiling is admitted alone, so a single-frame animation stays encodable.
+struct ByteAdmission {
+    limit: u64,
+    outstanding: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl ByteAdmission {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            outstanding: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn acquire<O: ExecutionObserver>(&self, bytes: u64, observer: &O) -> Result<(), PipelineError> {
+        if self.limit == u64::MAX {
+            return Ok(());
+        }
+        let mut used = self
+            .outstanding
+            .lock()
+            .map_err(|_| PipelineError::WorkerPanicked)?;
+        loop {
+            if observer.is_cancelled() {
+                return Err(PipelineError::Cancelled);
+            }
+            let next_used = used.saturating_add(bytes);
+            if *used == 0 || next_used <= self.limit {
+                *used = next_used;
+                return Ok(());
+            }
+            // A failed writer aborts the gate and wakes us; the timeout also
+            // keeps a cancellation request responsive while workers drain.
+            let (next, _) = self
+                .changed
+                .wait_timeout(used, std::time::Duration::from_millis(50))
+                .map_err(|_| PipelineError::WorkerPanicked)?;
+            used = next;
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut used = self
+            .outstanding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *used = used.saturating_sub(bytes);
+        drop(used);
+        self.changed.notify_all();
+    }
+
+    fn abort(&self) {
+        let mut used = self
+            .outstanding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *used = 0;
+        drop(used);
+        self.changed.notify_all();
+    }
+}
+
 /// Bounded variant used by frame stacks. `max_inflight_bytes` caps the total
 /// raw pixels held by the admission queue, prepared jobs and pending writes;
 /// `bytes_per_frame` scales that budget to the plan's actual frame size so an
 /// 8K stack cannot multiply a small worker count into gigabytes of RAM. A
 /// single frame larger than the budget is still encoded through one worker,
-/// with memory bounded to that one frame.
+/// with memory bounded to that one frame. Slot counts alone cannot enforce the
+/// ceiling when a filter changes frame size, so admission also charges every
+/// frame's real pixel length until the writer commits it.
 // The format branches, worker setup and ordered writer share one bounded
 // admission protocol; splitting them would duplicate the slot accounting.
 #[allow(
@@ -3549,24 +3615,37 @@ where
         capacity = capacity.min(slot_budget);
     }
     let workers = workers.min(capacity).max(1);
+    let admission = Arc::new(ByteAdmission::new(max_inflight_bytes));
     thread::scope(|scope| -> Result<u64, PipelineError> {
         let (job_tx, job_rx) = mpsc::sync_channel::<AnimJob>(capacity);
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<(usize, AnimFrameInfo, PreparedFrame)>(capacity);
-        // One admission token per outstanding frame. Tokens are consumed only
-        // after an ordered write, so out-of-order arrivals cannot accumulate
-        // an unbounded pending map. Dropping the writer closes this channel
-        // and immediately wakes a blocked producer.
-        let (slot_tx, slot_rx) = mpsc::sync_channel::<()>(capacity);
+        // One admission token per outstanding frame, carrying its real byte
+        // length. Tokens are consumed only after an ordered write, so
+        // out-of-order arrivals cannot accumulate an unbounded pending map and
+        // the byte gate cannot overcount frames still in flight. Dropping the
+        // writer closes this channel and immediately wakes a blocked producer.
+        let (slot_tx, slot_rx) = mpsc::sync_channel::<usize>(capacity);
         let job_rx = Arc::new(Mutex::new(job_rx));
 
         let workers_handles =
             spawn_animation_workers(scope, workers, format, quality, job_rx, ready_tx)?;
 
+        let writer_admission = Arc::clone(&admission);
         let writer = thread::Builder::new()
             .name("fastconv-anim-writer".to_owned())
             .spawn_scoped(scope, move || -> Result<u64, PipelineError> {
-                write_animation_frames(format, loop_count, file, ready_rx, slot_rx)
+                let result = write_animation_frames(
+                    format,
+                    loop_count,
+                    file,
+                    ready_rx,
+                    slot_rx,
+                    &writer_admission,
+                );
+                // A failed writer must wake a producer blocked on the byte gate.
+                writer_admission.abort();
+                result
             })
             .map_err(PipelineError::WorkerStartFailed)?;
 
@@ -3591,6 +3670,8 @@ where
                     index,
                     &job_tx,
                     &slot_tx,
+                    admission.as_ref(),
+                    observer,
                 )?;
                 index = index.saturating_add(1);
                 Ok(())
@@ -3637,9 +3718,9 @@ where
 // producer closure itself stays tiny.
 #[allow(
     clippy::too_many_arguments,
-    reason = "format, timing state, pixel data, two queues and index are one explicit hand-off"
+    reason = "format, timing, pixel data, both admission gates and index are one explicit hand-off"
 )]
-fn push_animation_frame(
+fn push_animation_frame<O: ExecutionObserver>(
     format: VideoContainerFormat,
     info: AnimFrameInfo,
     rgb: &[u8],
@@ -3648,7 +3729,9 @@ fn push_animation_frame(
     expected_dims: &mut Option<(u32, u32, u8)>,
     index: usize,
     job_tx: &mpsc::SyncSender<AnimJob>,
-    slot_tx: &mpsc::SyncSender<()>,
+    slot_tx: &mpsc::SyncSender<usize>,
+    admission: &ByteAdmission,
+    observer: &O,
 ) -> Result<(), PipelineError> {
     let path = Path::new("animation-encoder");
     let dims = (info.width, info.height, info.channels);
@@ -3697,10 +3780,14 @@ fn push_animation_frame(
             "animation frame has the wrong pixel buffer length",
         ));
     }
-    // Wait for a free admission slot before queueing; a failed writer closes
-    // the channel so this send fails instead of deadlocking.
+    // Charge the real frame length, then wait for a frame slot. The writer
+    // releases the charged bytes only after committing this frame in order.
+    let frame_bytes = u64::try_from(rgb.len()).unwrap_or(u64::MAX);
+    admission.acquire(frame_bytes, observer)?;
+    // A failed writer closes the channel (and aborts the byte gate) so this
+    // send fails instead of deadlocking.
     slot_tx
-        .send(())
+        .send(rgb.len())
         .map_err(|_| PipelineError::WorkerPanicked)?;
     *cumulative_us = cumulative_us.saturating_add(info.duration_us);
     let target = if format == VideoContainerFormat::Gif {
@@ -3999,7 +4086,8 @@ fn write_animation_frames(
     loop_count: AnimationLoop,
     file: &File,
     ready_rx: mpsc::Receiver<(usize, AnimFrameInfo, PreparedFrame)>,
-    slot_rx: mpsc::Receiver<()>,
+    slot_rx: mpsc::Receiver<usize>,
+    admission: &ByteAdmission,
 ) -> Result<u64, PipelineError> {
     let path = Path::new("animation-encoder");
     let mut pending: HashMap<usize, (AnimFrameInfo, PreparedFrame)> = HashMap::new();
@@ -4065,7 +4153,9 @@ fn write_animation_frames(
             written = written.saturating_add(1);
             // Release the slot only after the frame has been written in order;
             // receiving alone would let the pending map grow without bound.
-            slot_rx.recv().map_err(|_| PipelineError::WorkerPanicked)?;
+            // The token also carries the bytes charged at admission.
+            let frame_bytes = slot_rx.recv().map_err(|_| PipelineError::WorkerPanicked)?;
+            admission.release(u64::try_from(frame_bytes).unwrap_or(u64::MAX));
         }
     }
     finish_animation_writer(writers, file)?;
@@ -4725,7 +4815,9 @@ mod tests {
     #[test]
     fn capped_gif_delay_advances_only_by_written_delay() -> Result<(), PipelineError> {
         let (job_tx, job_rx) = mpsc::sync_channel::<AnimJob>(4);
-        let (slot_tx, _slot_rx) = mpsc::sync_channel::<()>(4);
+        let (slot_tx, _slot_rx) = mpsc::sync_channel::<usize>(4);
+        let admission = ByteAdmission::new(u64::MAX);
+        let observer = NoopObserver;
         let mut cumulative = 0_u64;
         let mut emitted = 0_u64;
         let mut dims = None;
@@ -4739,6 +4831,8 @@ mod tests {
             0,
             &job_tx,
             &slot_tx,
+            &admission,
+            &observer,
         )?;
         let mut long = info(2, 2);
         long.duration_us = 700_000_000; // 700 s exceeds GIF's 65535 cs limit
@@ -4752,6 +4846,8 @@ mod tests {
             1,
             &job_tx,
             &slot_tx,
+            &admission,
+            &observer,
         )?;
         let first = job_rx.recv().map_err(|_| PipelineError::WorkerPanicked)?;
         assert_eq!(first.delay, 10);
@@ -4767,6 +4863,8 @@ mod tests {
             2,
             &job_tx,
             &slot_tx,
+            &admission,
+            &observer,
         )?;
         let third = job_rx.recv().map_err(|_| PipelineError::WorkerPanicked)?;
         assert!(
@@ -4783,22 +4881,24 @@ mod tests {
         let path = dir.join("slots.gif");
         let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(8);
-        let (slot_tx, slot_rx) = mpsc::sync_channel::<()>(2);
+        let (slot_tx, slot_rx) = mpsc::sync_channel::<usize>(2);
         // Two tokens for four frames: receiving frames must not free slots.
         slot_tx
-            .send(())
+            .send(12)
             .map_err(|_| PipelineError::WorkerPanicked)?;
         slot_tx
-            .send(())
+            .send(12)
             .map_err(|_| PipelineError::WorkerPanicked)?;
         let (done_tx, done_rx) = mpsc::channel();
         let handle = thread::spawn(move || {
+            let admission = ByteAdmission::new(u64::MAX);
             let result = write_animation_frames(
                 VideoContainerFormat::Gif,
                 AnimationLoop::Infinite,
                 &file,
                 ready_rx,
                 slot_rx,
+                &admission,
             );
             done_tx.send(result).ok();
         });
@@ -4816,10 +4916,10 @@ mod tests {
             "writer must block once the admission window is exhausted"
         );
         slot_tx
-            .send(())
+            .send(12)
             .map_err(|_| PipelineError::WorkerPanicked)?;
         slot_tx
-            .send(())
+            .send(12)
             .map_err(|_| PipelineError::WorkerPanicked)?;
         let written = done_rx
             .recv_timeout(std::time::Duration::from_secs(5))

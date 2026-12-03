@@ -123,9 +123,11 @@ impl StagingTarget {
 
     /// Single pre-commit cancellation gate for every publish site.
     ///
-    /// Checking here (rather than at each caller) guarantees that a cancelled
-    /// run never publishes a temp file: returning early drops `self`, and
-    /// [`Drop`] removes the exclusively reserved file.
+    /// Checking here (rather than at each caller) lets a run already cancelled
+    /// at this observation boundary skip publication: returning early drops
+    /// `self`, and [`Drop`] removes the exclusively reserved file. A cancel
+    /// request arriving after this check races with the rename, as cancellation
+    /// is only observed at defined boundaries.
     #[inline]
     pub(crate) fn commit_if<O: ExecutionObserver>(self, observer: &O) -> Result<(), PipelineError> {
         if observer.is_cancelled() {

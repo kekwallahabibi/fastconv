@@ -1092,6 +1092,10 @@ struct FilterAdmission<'ctx, 'pool> {
     /// geometries, so admission must reserve their sum.
     max_dest: usize,
     max_workspace: usize,
+    /// Per-worker scratch ceiling from the active resource budget. `admit`
+    /// re-resolves the geometry from each emitted frame, so this must be checked
+    /// against the real dimensions rather than the unknown-source preflight.
+    max_scratch_bytes: u64,
     resolved_from: Option<(u32, u32)>,
 }
 
@@ -1114,8 +1118,17 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
             charged_dest: 0,
             max_dest: 0,
             max_workspace: 0,
+            max_scratch_bytes: u64::MAX,
             resolved_from: None,
         }
+    }
+
+    /// Binds the scratch ceiling from the active resource budget. The default
+    /// is unbounded; the extraction path always installs its real budget before
+    /// admitting any geometry.
+    fn with_scratch_ceiling(mut self, max_scratch_bytes: u64) -> Self {
+        self.max_scratch_bytes = max_scratch_bytes;
+        self
     }
 
     /// Resolves the destination geometry once per distinct source geometry and
@@ -1130,8 +1143,19 @@ impl<'ctx, 'pool> FilterAdmission<'ctx, 'pool> {
         }
         let (out_width, out_height) = (self.resolve)(width, height)?;
         let dest = frame_byte_len(out_width, out_height, 4)?;
-        let workspace = usize::try_from((self.workspace)(width, height, out_width, out_height))
-            .unwrap_or(usize::MAX);
+        // Check the scratch ceiling against the resolved geometry of THIS frame:
+        // the unknown-source preflight used a 1x1 estimate and the frame-pool
+        // charge is a separate limit, so neither can bound real filter scratch.
+        let workspace_bytes = (self.workspace)(width, height, out_width, out_height);
+        if workspace_bytes > self.max_scratch_bytes {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace_bytes} scratch bytes, exceeding the {}-byte budget",
+                    self.max_scratch_bytes
+                ),
+            });
+        }
+        let workspace = usize::try_from(workspace_bytes).unwrap_or(usize::MAX);
         let max_dest = dest.max(self.max_dest);
         let max_workspace = workspace.max(self.max_workspace);
         let per_worker = max_dest
@@ -1743,6 +1767,8 @@ struct WorkerContext<'ctx, 'pool, F: SpatialFilter, O: ExecutionObserver> {
     observer: &'ctx O,
     reporter: &'ctx ProgressReporter<'ctx, O>,
     total_bytes: &'ctx AtomicU64,
+    /// Number of successfully encoded frames, independent of queue order.
+    completed: &'ctx AtomicU64,
     bmp_write_lock: &'ctx Mutex<()>,
     encoder: &'ctx CpuImageEncoder,
     filter: &'ctx F,
@@ -1772,6 +1798,7 @@ fn run_worker<F: SpatialFilter, O: ExecutionObserver>(ctx: &WorkerContext<'_, '_
     let error_tx = ctx.error_tx;
     let failed = ctx.failed;
     let total_bytes = ctx.total_bytes;
+    let completed = ctx.completed;
     let bmp_write_lock = ctx.bmp_write_lock;
     let encoder = ctx.encoder;
     let inner_threads = ctx.inner_threads;
@@ -1938,7 +1965,12 @@ fn run_worker<F: SpatialFilter, O: ExecutionObserver>(ctx: &WorkerContext<'_, '_
         match result {
             Ok(bytes) => {
                 total_bytes.fetch_add(bytes, Ordering::Relaxed);
-                ctx.reporter.report(job.sequence, None);
+                // Report the running completion count, not the frame's sequence:
+                // parallel workers can finish out of order, and the reporter's
+                // high-water gate would otherwise stall on a later frame's
+                // larger sequence number.
+                let finished = completed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                ctx.reporter.report(finished, None);
             }
             Err(err) => {
                 if !report_worker_error(error_tx, failed, pool, err) {
@@ -2186,19 +2218,23 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
     let failed = AtomicBool::new(false);
     let active_workers = AtomicUsize::new(workers);
     let total_bytes = AtomicU64::new(0);
+    let completed = AtomicU64::new(0);
     let filter_charge = AtomicUsize::new(0);
     let resolve_target = |width, height| filter.target_dimensions(width, height);
     let filter_workspace = |src_width: u32, src_height: u32, dst_width: u32, dst_height: u32| {
         filter.workspace_bytes(src_width, src_height, dst_width, dst_height)
     };
     let filter_admission = if filter.is_active() {
-        Some(FilterAdmission::active(
-            &pool,
-            workers,
-            &resolve_target,
-            &filter_workspace,
-            &filter_charge,
-        ))
+        Some(
+            FilterAdmission::active(
+                &pool,
+                workers,
+                &resolve_target,
+                &filter_workspace,
+                &filter_charge,
+            )
+            .with_scratch_ceiling(ctx.budget.max_scratch_bytes().get()),
+        )
     } else {
         None
     };
@@ -2224,6 +2260,7 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
                     observer: ctx.observer,
                     reporter: &reporter,
                     total_bytes: &total_bytes,
+                    completed: &completed,
                     bmp_write_lock: &bmp_write_lock,
                     encoder: &encoder,
                     filter,

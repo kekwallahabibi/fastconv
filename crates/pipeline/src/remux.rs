@@ -915,15 +915,17 @@ pub fn execute_video_batch_with_context<O: ExecutionObserver>(
 ) -> Result<VideoRemuxReport, PipelineError> {
     ctx.check_cancelled()?;
     let started = Instant::now();
-    let mut workers = plan.effective_workers().get();
-    if ctx.budget.prefer_performance_cores() {
-        workers = workers
-            .min(ctx.budget.max_cpu_video_file_workers().get())
-            .max(1);
-    }
+    // The file-worker cap is a hard resource ceiling even when the caller does
+    // not prefer performance cores; that flag only steers scheduling.
+    let workers = plan
+        .effective_workers()
+        .get()
+        .min(ctx.budget.max_cpu_video_file_workers().get())
+        .max(1);
     let total_input: u64 = plan.items().iter().map(|i| input_size(i.source())).sum();
 
     let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
     let failure: Mutex<Option<PipelineError>> = Mutex::new(None);
     let tag = AtomicUsize::new(0);
     let reporter = ProgressReporter::from_context(ctx);
@@ -944,6 +946,7 @@ pub fn execute_video_batch_with_context<O: ExecutionObserver>(
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let next = &next;
+                let completed = &completed;
                 let failure = &failure;
                 let tag = &tag;
                 let reporter = &reporter;
@@ -974,7 +977,10 @@ pub fn execute_video_batch_with_context<O: ExecutionObserver>(
                             }
                             break;
                         }
-                        reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), Some(total));
+                        // Report files that actually finished, not the claimed
+                        // work-item index: a later item may complete first.
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        reporter.report(u64::try_from(done).unwrap_or(u64::MAX), Some(total));
                     }
                 }));
             }

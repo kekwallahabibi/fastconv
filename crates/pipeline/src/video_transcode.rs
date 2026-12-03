@@ -2916,7 +2916,7 @@ impl StreamingAudioEncoder {
 }
 
 /// Per-track handoff state shared by the worker and the muxing thread.
-struct AudioStreamContext<'a> {
+struct AudioStreamContext<'a, O: ExecutionObserver> {
     new_index: usize,
     rebase: Option<(i64, i64)>,
     /// AVI stores one constant sample count per Opus stream; its muxer rejects
@@ -2924,6 +2924,9 @@ struct AudioStreamContext<'a> {
     constant_opus_tail: bool,
     cancelled: &'a AtomicBool,
     audio_tx: &'a SyncSender<AudioWorkerEvent>,
+    /// Caller cancellation, checked at PCM chunk boundaries so a copy-only
+    /// video job cannot leave a long audio encode running unnoticed.
+    observer: &'a O,
 }
 
 /// Shared streaming audio encoder core. `feed` supplies normalized `f32`
@@ -2938,12 +2941,12 @@ struct AudioStreamContext<'a> {
     clippy::too_many_arguments,
     reason = "The shared encode core owns the decoder, resampler, mixer and queue handshake so their bounded lifecycle stays explicit"
 )]
-fn transcode_pcm_audio_stream<F, A: AudioPcmFilter>(
+fn transcode_pcm_audio_stream<F, A: AudioPcmFilter, O: ExecutionObserver>(
     path: &Path,
     target: TargetAudioCodec,
     config: AudioEncodeConfig,
     presentation_edit: Option<TrackPresentation>,
-    ctx: &AudioStreamContext<'_>,
+    ctx: &AudioStreamContext<'_, O>,
     feed: F,
     audio_filter: &A,
     max_scratch_bytes: usize,
@@ -2976,6 +2979,9 @@ where
     let mut trim_kept_frames = 0_u64;
 
     let queue_batch = |batch: &mut Vec<ContainerPacket>| {
+        if ctx.observer.is_cancelled() {
+            cancelled.store(true, Ordering::Release);
+        }
         if batch.is_empty() || cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -3001,6 +3007,9 @@ where
                        channels: u16,
                        first_frame_index: u64|
      -> Result<(), PipelineError> {
+        if ctx.observer.is_cancelled() {
+            cancelled.store(true, Ordering::Release);
+        }
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -3240,13 +3249,13 @@ where
     clippy::too_many_arguments,
     reason = "The source-track path forwards the same explicit codec, timing and filter context as the shared encode core"
 )]
-fn transcode_audio_track_streaming<A: AudioPcmFilter>(
+fn transcode_audio_track_streaming<A: AudioPcmFilter, O: ExecutionObserver>(
     path: &Path,
     source_track: &ContainerTrack,
     track_packets: &[ContainerPacket],
     target: TargetAudioCodec,
     config: AudioEncodeConfig,
-    ctx: &AudioStreamContext<'_>,
+    ctx: &AudioStreamContext<'_, O>,
     track_origin: i64,
     timeline_origin: i64,
     audio_filter: &A,
@@ -3358,14 +3367,14 @@ fn transcode_audio_track_streaming<A: AudioPcmFilter>(
     clippy::too_many_arguments,
     reason = "The external-audio path forwards the same explicit codec, timing and filter context as the shared encode core"
 )]
-fn transcode_external_audio_stream<A: AudioPcmFilter>(
+fn transcode_external_audio_stream<A: AudioPcmFilter, O: ExecutionObserver>(
     path: &Path,
     pcm: &[f32],
     rate: u32,
     channels: u16,
     target: TargetAudioCodec,
     config: AudioEncodeConfig,
-    ctx: &AudioStreamContext<'_>,
+    ctx: &AudioStreamContext<'_, O>,
     audio_filter: &A,
     max_scratch_bytes: usize,
     effective_speed: f64,
@@ -5216,6 +5225,7 @@ fn transcode_file<
                                             constant_opus_tail,
                                             cancelled,
                                             audio_tx: &audio_tx,
+                                            observer,
                                         };
                                         transcode_audio_track_streaming(
                                             source,
@@ -5249,6 +5259,7 @@ fn transcode_file<
                                                     constant_opus_tail,
                                                     cancelled,
                                                     audio_tx: &audio_tx,
+                                                    observer,
                                                 };
                                                 transcode_external_audio_stream(
                                                     ext.source(),
@@ -5310,6 +5321,13 @@ fn transcode_file<
                                     origin,
                                     temporal,
                                     || {
+                                        // Frame-boundary hook: stop GPU work on
+                                        // cancellation instead of encoding the
+                                        // rest of the clip before the final
+                                        // commit gate can reject the output.
+                                        if observer.is_cancelled() {
+                                            return Err(PipelineError::Cancelled);
+                                        }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
                                             &audio_failed,
@@ -5331,6 +5349,13 @@ fn transcode_file<
                                     temporal,
                                     budget.max_scratch_bytes_usize(),
                                     || {
+                                        // Frame-boundary hook: stop GPU work on
+                                        // cancellation instead of encoding the
+                                        // rest of the clip before the final
+                                        // commit gate can reject the output.
+                                        if observer.is_cancelled() {
+                                            return Err(PipelineError::Cancelled);
+                                        }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
                                             &audio_failed,
@@ -8193,12 +8218,14 @@ mod tests {
         })?;
         let cancelled = AtomicBool::new(true);
         let (audio_tx, _audio_rx) = mpsc::sync_channel::<AudioWorkerEvent>(4);
+        let noop = crate::observer::NoopObserver;
         let ctx = AudioStreamContext {
             new_index: 0,
             rebase: None,
             constant_opus_tail: false,
             cancelled: &cancelled,
             audio_tx: &audio_tx,
+            observer: &noop,
         };
         let result = transcode_pcm_audio_stream(
             &path,
