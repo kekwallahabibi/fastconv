@@ -5,8 +5,9 @@
 //! fails loudly instead of silently falling back to CPU decode.
 //!
 //! RAII drop order is parser -> decoder -> context lock -> CUDA context, and a
-//! mapped surface is always released by [`MappedCuvidFrame::drop`], including
-//! on error paths. No panic may unwind across an `extern "C"` callback.
+//! mapped surface is released by [`MappedCuvidFrame::drop`] or the deferred
+//! unmap tracker, except when a host sync failed: then it stays quarantined
+//! until decoder teardown. No panic may unwind across an `extern "C"` callback.
 
 #[allow(unsafe_code)]
 mod enabled {
@@ -363,9 +364,10 @@ mod enabled {
         }
     }
 
-    /// One decode surface mapped for the duration of this guard. `Drop` always
-    /// releases it, either immediately (before a copy could be queued) or via
-    /// the [`UnmapTracker`] once the queued device-to-device copy has completed.
+    /// One decode surface mapped for the duration of this guard. `Drop`
+    /// releases it immediately (before a copy could be queued) or the
+    /// [`UnmapTracker`] does so once the queued copy has completed; a failed
+    /// fallback sync leaves it quarantined until decoder teardown instead.
     pub(crate) struct MappedCuvidFrame<'a> {
         decoder: &'a CuvidDecoder,
         tracker: &'a RefCell<UnmapTracker>,
@@ -373,9 +375,28 @@ mod enabled {
         pitch: u32,
         geometry: Geometry,
         deferred: Cell<bool>,
+        /// Set when a fallback host sync failed and the queued copy's
+        /// completion is unproven. `Drop` must then keep the surface mapped;
+        /// the decoder reclaims it at teardown, like `UnmapTracker::finish_one`
+        /// on a failed event wait.
+        quarantined: Cell<bool>,
     }
 
     impl MappedCuvidFrame<'_> {
+        /// Records that a fallback `cuStreamSynchronize` failed. An error such
+        /// as `CUDA_ERROR_INVALID_CONTEXT` or `CUDA_ERROR_INVALID_HANDLE` does
+        /// not prove the queued copy finished, so the source surface must stay
+        /// mapped: unmapping it would race with the device still reading it.
+        fn quarantine_after_failed_sync(&self) {
+            self.quarantined.set(true);
+        }
+
+        /// Keeps this surface mapped when a caller-level drain fails: the
+        /// queued copy's completion is then unproven, so `Drop` must not unmap.
+        pub(crate) fn quarantine(&self) {
+            self.quarantine_after_failed_sync();
+        }
+
         /// Device-to-device copy of the NV12 surface into a registered NVENC
         /// slot. When the row pitch and geometry match and the width is even,
         /// luma and chroma are contiguous with identical strides in both
@@ -388,8 +409,11 @@ mod enabled {
         /// source surface is handed to the tracker. NVENC reads the destination
         /// on the same stream (bound via `NvEncSetIOCudaStreams`), so no
         /// per-frame host synchronize is required.
+        /// Device-to-device copy that does *not* defer the surface release.
+        /// Used when one NVDEC frame feeds several NVENC slots; the caller
+        /// defers exactly once after the final copy.
         #[allow(unsafe_code)]
-        pub(crate) fn copy_to_nvenc_slot(
+        pub(crate) fn copy_to_nvenc_slot_no_defer(
             &self,
             stream: &CudaStream,
             dst: sys::CUdeviceptr,
@@ -475,6 +499,12 @@ mod enabled {
                             ))
                         });
                         if let Err(sync_err) = drained {
+                            // A failed sync does not prove the queued copy
+                            // finished; keep the surface mapped rather than
+                            // letting `Drop` unmap a source the GPU may still
+                            // read. The sync error is reported alongside the
+                            // submission error that caused this drain.
+                            self.quarantine_after_failed_sync();
                             return Err(nvdec_error(format!("{err}; {sync_err}")));
                         }
                     }
@@ -485,26 +515,43 @@ mod enabled {
             if !copy_accepted {
                 return Err(nvdec_error("NVDEC produced an empty copy rectangle"));
             }
-            // Record after every queued copy and defer the surface release;
-            // the tracker synchronises the event before unmapping.
-            {
-                let mut tracker = self.tracker.try_borrow_mut().map_err(|_| {
-                    nvdec_error("NVDEC unmap tracker was already borrowed during frame handoff")
-                })?;
-                if let Err(err) = tracker.defer(self.ptr, stream) {
-                    drop(tracker);
-                    // The copy is still queued on this stream; drain it so the
-                    // guard's immediate unmap cannot race with the device read.
-                    let drained = stream.synchronize().map_err(|sync| {
-                        nvdec_error(format!(
-                            "CUDA stream synchronize after failed NVDEC surface handoff: {sync}"
-                        ))
-                    });
-                    return Err(match drained {
-                        Err(sync_err) => nvdec_error(format!("{err}; {sync_err}")),
-                        Ok(()) => err,
-                    });
-                }
+            Ok(())
+        }
+
+        /// Defers the surface release once, after all queued copies from this
+        /// frame have been submitted. Called exactly once per NVDEC frame even
+        /// when it was duplicated into several NVENC slots, so no double-unmap
+        /// and no redundant event synchronisation can occur.
+        pub(crate) fn defer_release(&self, stream: &CudaStream) -> Result<(), PipelineError> {
+            if self.deferred.get() {
+                return Ok(());
+            }
+            let mut tracker = self.tracker.try_borrow_mut().map_err(|_| {
+                // A nested borrow means a handoff is already in progress; keep
+                // the surface mapped rather than racing an in-flight copy.
+                self.quarantine_after_failed_sync();
+                nvdec_error("NVDEC unmap tracker was already borrowed during frame handoff")
+            })?;
+            if let Err(err) = tracker.defer(self.ptr, stream) {
+                drop(tracker);
+                // Copies may already be queued on this stream; drain them so
+                // `Drop`'s immediate unmap cannot race with an in-flight copy.
+                // If the drain itself fails the surface is quarantined below.
+                let drained = stream.synchronize().map_err(|sync| {
+                    nvdec_error(format!(
+                        "CUDA stream synchronize after failed NVDEC surface handoff: {sync}"
+                    ))
+                });
+                return Err(match drained {
+                    Err(sync_err) => {
+                        // Without a successful sync the queued copy may still
+                        // read this surface, so quarantine it instead of
+                        // letting `Drop` unmap it. Both errors are preserved.
+                        self.quarantine_after_failed_sync();
+                        nvdec_error(format!("{err}; {sync_err}"))
+                    }
+                    Ok(()) => err,
+                });
             }
             self.deferred.set(true);
             Ok(())
@@ -514,7 +561,9 @@ mod enabled {
     impl Drop for MappedCuvidFrame<'_> {
         #[allow(unsafe_code)]
         fn drop(&mut self) {
-            if self.deferred.get() {
+            // A deferred surface belongs to the tracker; a quarantined one must
+            // stay mapped because its copy's completion was never proven.
+            if self.deferred.get() || self.quarantined.get() {
                 return;
             }
             // SAFETY: the decoder outlives this guard by construction and the
@@ -795,6 +844,7 @@ mod enabled {
                     pitch,
                     geometry,
                     deferred: Cell::new(false),
+                    quarantined: Cell::new(false),
                 };
                 let pts = display.timestamp;
                 let duration = state.durations.get(&pts).copied().unwrap_or(1).max(1);
@@ -1207,18 +1257,30 @@ pub(crate) use enabled::{decode_packets_to_gpu, validate_decode_caps};
 
 #[cfg(all(test, feature = "nvenc"))]
 mod tests {
+    use std::fs;
+    use std::num::NonZeroUsize;
     use std::path::Path;
 
     use cudarc::driver::CudaContext;
-    use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoRateControl};
+    use fastconv_domain::video::VideoDecodePaths;
+    use fastconv_domain::{
+        AudioTrackAction, VideoCodec, VideoContainerFormat, VideoDecodeMode, VideoEncodeMode,
+        VideoRateControl, VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem,
+        VideoTranscodePlan,
+    };
 
     use super::enabled::{annex_b_access_units, au_timing};
     use super::{decode_packets_to_gpu, validate_decode_caps};
     use crate::PipelineError;
+    use crate::filter_hook::{
+        NoopSpatialFilter, RationalFps, TemporalEmission, TemporalStreamState, VideoTemporalFilter,
+    };
     use crate::gpu::nvenc::{
-        encode_video_nvdec_nvenc_streaming, encode_video_nvenc_streaming_with_filter,
+        encode_video_nvdec_nvenc_streaming, encode_video_nvdec_nvenc_streaming_with_filters,
+        encode_video_nvenc_streaming_with_filter,
     };
     use crate::video_codecs::{Yuv420Frame, YuvColor, decode_video_track, encode_video_cpu};
+    use crate::video_container::{ContainerMedia, mux_video};
 
     fn synthetic_frames(width: u32, height: u32, count: usize) -> Vec<Yuv420Frame> {
         let w = usize::try_from(width).unwrap_or(0);
@@ -1503,6 +1565,232 @@ mod tests {
             }
             previous = Some(packet.dts);
         }
+        Ok(())
+    }
+
+    /// Temporal filter used to prove VRAM-only drops and duplicates: it keeps
+    /// every `keep_every`-th source frame and emits `duplicates` copies of it.
+    struct ZeroCopyTemporalFilter {
+        keep_every: u32,
+        duplicates: u32,
+        fps: RationalFps,
+    }
+
+    struct ZeroCopyTemporalState {
+        input_index: u32,
+        output: TemporalStreamState,
+    }
+
+    impl VideoTemporalFilter for ZeroCopyTemporalFilter {
+        type State = ZeroCopyTemporalState;
+
+        fn new_state_for_fps(&self, _src_fps: RationalFps) -> Result<Self::State, PipelineError> {
+            Ok(ZeroCopyTemporalState {
+                input_index: 0,
+                output: TemporalStreamState::new(),
+            })
+        }
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn output_fps(&self, _src_fps: RationalFps) -> Result<RationalFps, PipelineError> {
+            Ok(self.fps)
+        }
+
+        fn next_frame(
+            &self,
+            state: &mut Self::State,
+            _pts_us: i64,
+            _duration_us: u64,
+        ) -> Result<TemporalEmission, PipelineError> {
+            let index = state.input_index;
+            state.input_index = state.input_index.saturating_add(1);
+            let kept = self.keep_every == 0 || index % self.keep_every == 0;
+            let count = if kept { self.duplicates } else { 0 };
+            // Output indices are a separate clock from the input index: a
+            // source frame emitting `count` frames must reserve `count` dense
+            // slots, otherwise its duplicates reuse the previous frame's PTS.
+            let first_index = state.output.reserve(count);
+            Ok(TemporalEmission::new(first_index, count, self.fps))
+        }
+    }
+
+    #[test]
+    fn nvdec_nvenc_temporal_zero_copy_drop_and_duplicate() -> Result<(), PipelineError> {
+        if CudaContext::new(0).is_err() {
+            return Ok(());
+        }
+        let path = Path::new("nvdec-nvenc-temporal-zero-copy-test");
+        let frames = synthetic_frames(320, 240, 10); // 25 fps, 40_000 µs each
+        let source = encode_video_cpu(
+            path,
+            &frames,
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            0,
+        )?;
+
+        for (label, keep_every, duplicates, out_fps, expected, duration) in [
+            ("drop", 2, 1, RationalFps::new(25, 1)?, 5_u64, 40_000_u64),
+            ("duplicate", 0, 2, RationalFps::new(50, 1)?, 20, 20_000),
+        ] {
+            let temporal = ZeroCopyTemporalFilter {
+                keep_every,
+                duplicates,
+                fps: out_fps,
+            };
+            let (stream, encoded, device) = encode_video_nvdec_nvenc_streaming_with_filters(
+                &source.track,
+                &source.packets,
+                VideoCodec::H264,
+                VideoEncodeMode::NvencH264 {
+                    rate_control: VideoRateControl::DEFAULT,
+                },
+                0,
+                &temporal,
+                || Ok(()),
+            )?;
+            assert_eq!(encoded, expected, "{label}: wrong encoded frame count");
+            assert_eq!(
+                stream.packets.len() as u64,
+                expected,
+                "{label}: wrong packets"
+            );
+            assert!(!device.is_empty(), "{label}: real device must be reported");
+            assert!(
+                stream
+                    .packets
+                    .iter()
+                    .all(|packet| packet.duration == duration),
+                "{label}: packets must carry the exact {duration} µs output duration"
+            );
+            let mut previous = None;
+            for packet in &stream.packets {
+                assert!(packet.dts <= packet.pts, "{label}: DTS must not exceed PTS");
+                if let Some(prev) = previous {
+                    assert!(packet.dts > prev, "{label}: DTS must increase");
+                }
+                previous = Some(packet.dts);
+            }
+            let decoded = decode_video_track(path, &stream.track, &stream.packets)?;
+            assert_eq!(
+                decoded.len() as u64,
+                expected,
+                "{label}: output must decode"
+            );
+            // `decode_video_track` returns presentation order, so every output
+            // frame must land on the next dense output-rate timestamp. Checking
+            // only DTS/duration would hide duplicated PTS from multi-frame
+            // emissions in the filter above.
+            let expected_pts: Vec<i64> = (0..expected)
+                .map(|index| {
+                    i64::try_from(index)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(i64::try_from(duration).unwrap_or(i64::MAX))
+                })
+                .collect();
+            let actual_pts: Vec<i64> = decoded.iter().map(|frame| frame.pts_us).collect();
+            assert_eq!(
+                actual_pts, expected_pts,
+                "{label}: decoded PTS must be dense in presentation order"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nvdec_temporal_plan_keeps_zero_copy_decode_mode() -> Result<(), PipelineError> {
+        if CudaContext::new(0).is_err() {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "fastconv-nvdec-temporal-plan-{}-{}",
+            std::process::id(),
+            u8::from(CudaContext::new(0).is_ok())
+        ));
+        fs::create_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let source = dir.join("in.mp4");
+        let target = dir.join("out.mp4");
+        let frames = synthetic_frames(320, 240, 8);
+        let encoded = encode_video_cpu(
+            &source,
+            &frames,
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            0,
+        )?;
+        let file = fs::File::create(&source).map_err(|error| PipelineError::Io {
+            path: source.clone(),
+            source: error,
+        })?;
+        mux_video(
+            &file,
+            &source,
+            VideoContainerFormat::Mp4,
+            &ContainerMedia {
+                tracks: vec![encoded.track],
+                packets: encoded.packets,
+            },
+        )?;
+        drop(file);
+        let stream_info = VideoStreamInfo::new(
+            VideoCodec::H264,
+            VideoStreamKind::Video,
+            Some(320),
+            Some(240),
+            None,
+            None,
+            1,
+            25,
+            None,
+            None,
+        );
+        let mode = VideoEncodeMode::NvencH264 {
+            rate_control: VideoRateControl::DEFAULT,
+        };
+        let item = VideoTranscodeItem::new(
+            source.clone(),
+            target.clone(),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            vec![stream_info],
+            VideoTrackAction::Encode(mode),
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Nvdec,
+        )
+        .map_err(|err| PipelineError::DecodeFailed {
+            path: source.clone(),
+            reason: err.to_string(),
+        })?;
+        let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::MIN).map_err(|err| {
+            PipelineError::DecodeFailed {
+                path: source.clone(),
+                reason: err.to_string(),
+            }
+        })?;
+        let temporal = ZeroCopyTemporalFilter {
+            keep_every: 2,
+            duplicates: 1,
+            fps: RationalFps::new(25, 1)?,
+        };
+        let report = crate::execute_video_transcode_batch_with_filters(
+            &plan,
+            &NoopSpatialFilter,
+            &temporal,
+        )?;
+        assert_eq!(report.decode_paths(), VideoDecodePaths::Nvdec);
+        assert_eq!(report.frames_processed(), 4);
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
         Ok(())
     }
 }

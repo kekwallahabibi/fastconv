@@ -7,6 +7,9 @@ use crate::{
         ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale, scale_flag_rejection,
         video_geometry,
     },
+    temporal_filter::{
+        TemporalArgs, TemporalFilterAdapter, consume_temporal_flag, finish_temporal,
+    },
 };
 use fastconv_domain::{
     AudioBitrate, AudioChannels, AudioEncodeOptions, AudioFilterChain, AudioSampleRate,
@@ -108,6 +111,11 @@ pub(crate) fn parse_remux_args(args: &[&str]) -> Result<RemuxCommand, String> {
                 if let Some(message) = scale_flag_rejection(flag, "remux") {
                     return Err(message);
                 }
+                if let Some(message) =
+                    crate::temporal_filter::temporal_flag_rejection(flag, "remux")
+                {
+                    return Err(message);
+                }
                 return Err(format!("unknown flag '{flag}'"));
             }
             value => {
@@ -170,7 +178,7 @@ pub(crate) fn run_remux(args: &RemuxArgs) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VideoArgs {
     source: PathBuf,
     target: PathBuf,
@@ -190,9 +198,10 @@ pub(crate) struct VideoArgs {
     backend: HardwareBackend,
     decode_backend: HardwareDecodeBackend,
     scale: ScaleArgs,
+    temporal: TemporalArgs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum VideoCommand {
     Help,
     Run(VideoArgs),
@@ -206,7 +215,8 @@ Usage:
                  [--abitrate <rate>] [--asample-rate <Hz>] [--achannels <N>]
                  [--add-audio <path>] [--replace-audio]
                  [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
-                 [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
+                 [--threads <N>] [--backend <name>] [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
+                 [--hwdecode <auto|cpu|nvdec>]
 
 Transcode audio/video tracks while converting between MP4/MOV, MKV, WebM, AVI,
 TS, GIF, WebP, APNG, JXL, AVIF, and HEIC containers.
@@ -261,10 +271,32 @@ Options:
                         nvenc resolves to NVDEC for H.264/HEVC/VP9 sources.
                         Pass --hwdecode cpu to use --scale with NVENC
                         encoding.
+  --speed <factor>      Playback speed multiplier, e.g. 2x or 0.5 (range
+                        0.0625x..=64x). By default the source FPS is kept and
+                        frames are dropped/duplicated to shorten/lengthen the
+                        clip. Combine with --fps to pin the output rate.
+  --fps <rate>          Target frame rate as a decimal (29.97) or rational
+                        (30000/1001). With --fps-mode resample (default) the
+                        duration is unchanged and frames are dropped/duplicated;
+                        with conform every frame is kept and playback speed
+                        becomes target/source FPS.
+  --fps-mode <name>     resample (default) or conform. conform requires --fps
+                        and cannot be combined with --speed.
   --hwdecode <name>     auto (default), cpu, or nvdec (NVDEC + NVENC zero-copy).
                         Aliases: software -> cpu, cuda/gpu -> nvdec. A failed
                         NVDEC setup is a hard error, never a CPU fallback.
+                        Temporal-only filters keep NVDEC VRAM zero-copy; pixel
+                        filters still require --hwdecode cpu.
   -h, --help            Print this help
+
+Filter order: temporal frame dropping/duplication runs before --scale, so
+              dropped frames are never resized. Kept frames are scaled once and
+              emitted with their new timestamps. NVDEC -> NVENC zero-copy keeps
+              VRAM-only drops/duplicates without a host download.
+Audio safety: --speed and --fps-mode conform change the video duration but not
+              audio timing. Pass --acodec none to drop audio; --acodec copy and
+              encoded audio with a source audio track are rejected. --fps
+              resample and 1x speed keep audio legal.
 
 Backends: cpu encodes H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/AVIF/HEIC and
           --vcodec copy; nvenc encodes H.264/HEVC only. HEVC requires nvenc;
@@ -321,10 +353,19 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
     let mut decode_backend = None;
     let mut scale = None;
     let mut algorithm = None;
+    let mut speed = None;
+    let mut fps = None;
+    let mut fps_mode = None;
     let mut index = 0_usize;
 
     while let Some(&arg) = args.get(index) {
         if let Some(next) = consume_scale_flag(arg, args, index, &mut scale, &mut algorithm)? {
+            index = next;
+            continue;
+        }
+        if let Some(next) =
+            consume_temporal_flag(arg, args, index, &mut speed, &mut fps, &mut fps_mode)?
+        {
             index = next;
             continue;
         }
@@ -495,6 +536,7 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
         backend: backend.unwrap_or(HardwareBackend::Cpu),
         decode_backend: decode_backend.unwrap_or(HardwareDecodeBackend::Auto),
         scale: finish_scale(scale, algorithm)?,
+        temporal: finish_temporal(speed, fps, fps_mode)?,
     }))
 }
 
@@ -504,10 +546,17 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
 ///
 /// Returns a diagnostic if probing, planning, decoding, encoding, or muxing fails. Unsupported
 /// codec/container pairs and backend combinations are rejected before any file is written.
+#[allow(
+    clippy::too_many_lines,
+    reason = "probe options, filter wiring and the throughput report share one orchestration path"
+)]
 pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
     // Reject a forced NVDEC + pixel-filter combination before any hardware is
     // probed, so a host without NVDEC fails with the same deterministic error.
-    let video_chain = args.scale.video_chain();
+    let video_chain = args
+        .temporal
+        .video_chain(args.scale.video_chain())
+        .map_err(|err| err.to_string())?;
     fastconv_filters::validate_forced_nvdec(args.decode_backend, &video_chain, &args.target)
         .map_err(|err| err.to_string())?;
 
@@ -554,7 +603,23 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
-    let report = if args.scale.is_active() {
+    let report = if args.temporal.is_active() {
+        let (alignment, max_dim) = video_geometry(&plan);
+        let temporal = TemporalFilterAdapter::new(args.temporal).map_err(|err| err.to_string())?;
+        if args.scale.is_active() {
+            let Some(scale) = args.scale.scale else {
+                return Err("internal error: active scale has no specification".to_owned());
+            };
+            let filter =
+                ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, alignment, max_dim);
+            fastconv_pipeline::execute_video_transcode_batch_with_filters(&plan, &filter, &temporal)
+                .map_err(|err| err.to_string())?
+        } else {
+            let filter = fastconv_pipeline::NoopSpatialFilter;
+            fastconv_pipeline::execute_video_transcode_batch_with_filters(&plan, &filter, &temporal)
+                .map_err(|err| err.to_string())?
+        }
+    } else if args.scale.is_active() {
         let Some(scale) = args.scale.scale else {
             return Err("internal error: active scale has no specification".to_owned());
         };
@@ -612,7 +677,7 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastconv_domain::GpuBackend;
+    use fastconv_domain::{FpsMode, GpuBackend, SpeedFactor};
 
     #[test]
     fn remux_and_video_help_use_uniform_layout() {
@@ -776,6 +841,7 @@ mod tests {
                 backend: HardwareBackend::Cpu,
                 decode_backend: HardwareDecodeBackend::Auto,
                 scale: ScaleArgs::default(),
+                temporal: TemporalArgs::default(),
             })
         );
         Ok(())
@@ -1307,6 +1373,96 @@ mod tests {
             vec!["a", "b", "--achannels", "1", "--achannels", "2"],
         ] {
             assert!(parse_video_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn parses_temporal_flags_in_both_syntaxes() -> Result<(), String> {
+        let VideoCommand::Run(parsed) = parse_video_args(&[
+            "in.mp4",
+            "out.mp4",
+            "--speed",
+            "2x",
+            "--fps",
+            "30000/1001",
+            "--fps-mode",
+            "resample",
+        ])?
+        else {
+            return Err("expected video run args".to_owned());
+        };
+        assert_eq!(parsed.temporal.speed.map(SpeedFactor::get), Some(2.0));
+        assert_eq!(
+            parsed
+                .temporal
+                .fps
+                .map(fastconv_domain::filters::TargetFps::get),
+            Some(30_000.0 / 1_001.0)
+        );
+        assert_eq!(parsed.temporal.mode, FpsMode::Resample);
+
+        for args in [
+            vec!["in.mp4", "out.mp4", "--speed=0.5", "--fps=60"],
+            vec![
+                "in.mp4",
+                "out.mp4",
+                "--speed=0.5",
+                "--fps=60",
+                "--fps-mode=resample",
+            ],
+        ] {
+            let VideoCommand::Run(parsed) = parse_video_args(&args)? else {
+                return Err("expected video run args".to_owned());
+            };
+            assert_eq!(parsed.temporal.speed.map(SpeedFactor::get), Some(0.5));
+            assert_eq!(
+                parsed
+                    .temporal
+                    .fps
+                    .map(fastconv_domain::filters::TargetFps::get),
+                Some(60.0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_temporal_flag_combinations() {
+        for args in [
+            vec!["a", "b", "--fps-mode", "conform"],
+            vec!["a", "b", "--fps-mode=conform"],
+            vec![
+                "a",
+                "b",
+                "--fps",
+                "30",
+                "--fps-mode",
+                "conform",
+                "--speed",
+                "2",
+            ],
+            vec!["a", "b", "--speed", "2", "--speed", "3"],
+            vec!["a", "b", "--fps", "30", "--fps", "60"],
+            vec!["a", "b", "--fps-mode", "resample", "--fps-mode", "conform"],
+            vec!["a", "b", "--fps"],
+            vec!["a", "b", "--speed"],
+            vec!["a", "b", "--speed", "100"],
+            vec!["a", "b", "--fps", "0"],
+            vec!["a", "b", "--fps-mode", "magic"],
+        ] {
+            assert!(parse_video_args(&args).is_err(), "must reject {args:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_temporal_flags_on_remux_with_actionable_message() {
+        for args in [
+            vec!["in.mp4", "out.mkv", "--speed", "2"],
+            vec!["in.mp4", "out.mkv", "--fps=30"],
+            vec!["in.mp4", "out.mkv", "--fps-mode", "conform"],
+        ] {
+            let message = parse_remux_args(&args).err().unwrap_or_default();
+            assert!(message.contains("fastconv-fx video"), "{message}");
         }
     }
 }

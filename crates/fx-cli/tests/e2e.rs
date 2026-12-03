@@ -647,6 +647,527 @@ fn frames_webp_dimension_limit_leaves_no_output_directory() -> Result<(), String
     Ok(())
 }
 
+/// Minimal valid 16-bit mono PCM WAV with `frames` samples. Audio fixtures are
+/// generated locally so the E2E suite never needs an external encoder.
+fn write_wav(path: &Path, sample_rate: u32, frames: usize) -> Result<(), String> {
+    let data_len =
+        u32::try_from(frames.saturating_mul(2)).map_err(|_| "WAV data is too large".to_owned())?;
+    let mut bytes = Vec::with_capacity(44 + frames * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36_u32.saturating_add(data_len)).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.saturating_mul(2).to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for index in 0..frames {
+        let value = i16::try_from(index % 1_001).unwrap_or(0).wrapping_sub(500);
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    fs::write(path, bytes).map_err(|err| format!("cannot write WAV: {err}"))
+}
+
+fn generate_video_at_fps(
+    dir: &TempDir,
+    name: &str,
+    width: u32,
+    height: u32,
+    fps: &str,
+    count: usize,
+) -> Result<PathBuf, String> {
+    let mut sources = Vec::with_capacity(count);
+    for index in 0..count {
+        let path = dir.path().join(format!("{name}-frame-{index:03}.png"));
+        write_png(&path, width, height, false)?;
+        sources.push(path);
+    }
+    let target = dir.path().join(name);
+    let mut args = vec!["stack"];
+    for path in &sources {
+        args.push(as_str(path)?);
+    }
+    args.extend_from_slice(&[as_str(&target)?, "--fps", fps, "--backend", "cpu"]);
+    run(&args)?;
+    Ok(target)
+}
+
+fn generate_video_with_audio(
+    dir: &TempDir,
+    name: &str,
+    fps: &str,
+    count: usize,
+) -> Result<PathBuf, String> {
+    let silent = generate_video_at_fps(dir, "silent.mp4", 64, 48, fps, count)?;
+    let wav = dir.path().join("tone.wav");
+    write_wav(&wav, 48_000, 48_000)?;
+    let target = dir.path().join(name);
+    run(&[
+        "video",
+        as_str(&silent)?,
+        as_str(&target)?,
+        "--vcodec",
+        "copy",
+        "--add-audio",
+        as_str(&wav)?,
+    ])?;
+    Ok(target)
+}
+
+/// Counts decoded frames through the CLI's own extraction path, with no
+/// `ffmpeg`/`ffprobe` and no dependence on container sample-table details.
+fn count_frames(path: &Path) -> Result<usize, String> {
+    let dir = TempDir::new("frame-count")?;
+    run(&["frames", as_str(path)?, as_str(dir.path())?, "--to", "png"])?;
+    let mut frames = 0;
+    for entry in fs::read_dir(dir.path()).map_err(|err| format!("cannot list frames: {err}"))? {
+        let entry = entry.map_err(|err| format!("cannot read frame entry: {err}"))?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("png") {
+            frames += 1;
+        }
+    }
+    Ok(frames)
+}
+
+/// Presentation duration in microseconds. Every probed stream's timebase is
+/// `num/den` seconds per tick, which covers both microsecond video tracks and
+/// the centisecond/millisecond animation tracks.
+fn video_duration_us(path: &Path) -> Result<u64, String> {
+    let probed = fastconv_probe::probe_video(path).map_err(|err| err.to_string())?;
+    let stream = probed
+        .streams
+        .iter()
+        .find(|stream| stream.codec().is_video())
+        .ok_or_else(|| format!("no video stream in {}", path.display()))?;
+    let ticks = stream.duration().unwrap_or(0);
+    let (num, den) = stream.timebase();
+    let micros = u128::from(ticks)
+        .checked_mul(u128::from(num))
+        .and_then(|value| value.checked_mul(1_000_000))
+        .map_or(u128::from(u64::MAX), |value| value / u128::from(den).max(1));
+    u64::try_from(micros).map_err(|_| "video duration overflows u64".to_owned())
+}
+
+fn has_audio(path: &Path) -> Result<bool, String> {
+    let probed = fastconv_probe::probe_video(path).map_err(|err| err.to_string())?;
+    Ok(probed
+        .streams
+        .iter()
+        .any(|stream| stream.codec().is_audio()))
+}
+
+fn assert_near(actual: u64, expected: u64, tolerance: u64, label: &str) {
+    let difference = actual.abs_diff(expected);
+    assert!(
+        difference <= tolerance,
+        "{label}: got {actual}, expected {expected} (+-{tolerance})"
+    );
+}
+
+#[test]
+fn temporal_video_fps_resample_preserves_duration_and_audio() -> Result<(), String> {
+    let dir = TempDir::new("temporal-resample")?;
+    let source = generate_video_with_audio(&dir, "source.mp4", "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let source_duration = video_duration_us(&source)?;
+    assert!(
+        source_frames >= 30,
+        "source has too few frames: {source_frames}"
+    );
+    assert!(has_audio(&source)?, "fixture has no audio track");
+    for (name, extra) in [
+        ("encoded-audio.mp4", Vec::new()),
+        ("copied-audio.mp4", vec!["--acodec", "copy"]),
+    ] {
+        let target = dir.path().join(name);
+        let mut args = vec!["video", as_str(&source)?, as_str(&target)?, "--fps", "24"];
+        args.extend(extra);
+        run(&args)?;
+        let frames = count_frames(&target)?;
+        assert_near(
+            frames as u64,
+            source_frames as u64 * 24 / 30,
+            2,
+            "resampled frame count",
+        );
+        assert_near(
+            video_duration_us(&target)?,
+            source_duration,
+            100_000,
+            "resampled duration",
+        );
+        assert!(has_audio(&target)?, "resample lost the audio track: {name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn temporal_video_conform_keeps_every_frame_and_doubles_duration() -> Result<(), String> {
+    let dir = TempDir::new("temporal-conform")?;
+    let source = generate_video_at_fps(&dir, "source.mp4", 64, 48, "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let source_duration = video_duration_us(&source)?;
+    let target = dir.path().join("conform.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--fps",
+        "15",
+        "--fps-mode",
+        "conform",
+        "--acodec",
+        "none",
+    ])?;
+    assert_eq!(
+        count_frames(&target)?,
+        source_frames,
+        "conform must keep every source frame"
+    );
+    assert_near(
+        video_duration_us(&target)?,
+        source_duration.saturating_mul(2),
+        100_000,
+        "conform duration",
+    );
+    Ok(())
+}
+
+#[test]
+fn temporal_video_speed_two_halves_frame_count_duration_and_keeps_source_fps() -> Result<(), String>
+{
+    let dir = TempDir::new("temporal-speed")?;
+    let source = generate_video_at_fps(&dir, "source.mp4", 64, 48, "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let source_duration = video_duration_us(&source)?;
+    let target = dir.path().join("speed.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--speed",
+        "2",
+        "--acodec",
+        "none",
+    ])?;
+    let frames = count_frames(&target)?;
+    let duration = video_duration_us(&target)?;
+    assert_near(
+        frames as u64,
+        source_frames as u64 / 2,
+        2,
+        "speed 2 frame count",
+    );
+    assert_near(duration, source_duration / 2, 100_000, "speed 2 duration");
+    let source_fps = fastconv_domain::u64_to_f64(u64::try_from(source_frames).unwrap_or(u64::MAX))
+        / (fastconv_domain::u64_to_f64(source_duration) / 1_000_000.0);
+    let output_fps = fastconv_domain::u64_to_f64(u64::try_from(frames).unwrap_or(u64::MAX))
+        / (fastconv_domain::u64_to_f64(duration) / 1_000_000.0);
+    assert!(
+        (output_fps - source_fps).abs() <= 1.0,
+        "source fps {source_fps}, output fps {output_fps}"
+    );
+    Ok(())
+}
+
+#[test]
+fn temporal_video_speed_with_fps_pins_output_rate_in_both_directions() -> Result<(), String> {
+    let dir = TempDir::new("temporal-speed-fps")?;
+    let source = generate_video_at_fps(&dir, "source.mp4", 64, 48, "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let source_duration = video_duration_us(&source)?;
+
+    let up = dir.path().join("up.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&up)?,
+        "--speed",
+        "2",
+        "--fps",
+        "60",
+        "--acodec",
+        "none",
+    ])?;
+    assert_eq!(
+        count_frames(&up)?,
+        source_frames,
+        "speed 2 at 60 fps keeps every source frame"
+    );
+    assert_near(
+        video_duration_us(&up)?,
+        source_duration / 2,
+        100_000,
+        "speed 2 at 60 fps duration",
+    );
+
+    let down = dir.path().join("down.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&down)?,
+        "--speed",
+        "2",
+        "--fps",
+        "15",
+        "--acodec",
+        "none",
+    ])?;
+    assert_near(
+        count_frames(&down)? as u64,
+        source_frames as u64 / 4,
+        2,
+        "speed 2 at 15 fps frame count",
+    );
+    assert_near(
+        video_duration_us(&down)?,
+        source_duration / 2,
+        100_000,
+        "speed 2 at 15 fps duration",
+    );
+    Ok(())
+}
+
+#[test]
+fn video_speed_and_scale_apply_temporal_then_spatial_filters() -> Result<(), String> {
+    let dir = TempDir::new("temporal-scale")?;
+    let source = generate_video_at_fps(&dir, "source.mp4", 320, 240, "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let source_duration = video_duration_us(&source)?;
+    let target = dir.path().join("scaled.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--speed",
+        "2",
+        "--scale",
+        "160x90",
+        "--acodec",
+        "none",
+    ])?;
+    assert_near(
+        count_frames(&target)? as u64,
+        source_frames as u64 / 2,
+        2,
+        "speed 2 with scale frame count",
+    );
+    assert_near(
+        video_duration_us(&target)?,
+        source_duration / 2,
+        100_000,
+        "speed 2 with scale duration",
+    );
+    assert_eq!(
+        probe_video_dimensions(&target)?,
+        (160, 90),
+        "spatial filter did not resize"
+    );
+    Ok(())
+}
+
+#[test]
+fn temporal_video_speed_rejects_kept_audio_and_accepts_dropped_audio() -> Result<(), String> {
+    let dir = TempDir::new("temporal-audio-safety")?;
+    let source = generate_video_with_audio(&dir, "source.mp4", "30", 20)?;
+    for (name, extra) in [
+        ("default.mp4", Vec::new()),
+        ("copy.mp4", vec!["--acodec", "copy"]),
+    ] {
+        let target = dir.path().join(name);
+        let mut args = vec!["video", as_str(&source)?, as_str(&target)?, "--speed", "2"];
+        args.extend(extra);
+        let message = run_failure(&args)?;
+        assert!(
+            message.contains("--acodec none"),
+            "{name} diagnostic lacks the fix hint: {message}"
+        );
+        assert!(!target.exists(), "rejected request wrote {name}");
+    }
+    let target = dir.path().join("dropped-audio.mp4");
+    assert!(!target.exists(), "success target must be fresh: {target:?}");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--speed",
+        "2",
+        "--acodec",
+        "none",
+    ])?;
+    assert!(target.is_file(), "--acodec none did not write the output");
+    assert!(!has_audio(&target)?, "--acodec none kept the audio track");
+    Ok(())
+}
+
+#[test]
+fn convert_and_remux_reject_temporal_flags() -> Result<(), String> {
+    let dir = TempDir::new("temporal-reject")?;
+    let video = generate_video_at_fps(&dir, "source.mp4", 32, 24, "30", 2)?;
+    for command in ["convert", "remux"] {
+        for (flag, value) in [
+            ("--speed", "2"),
+            ("--fps", "30"),
+            ("--fps-mode", "resample"),
+            ("--fps-mode", "conform"),
+        ] {
+            let target = dir.path().join(format!(
+                "{command}-{}-{value}.out",
+                flag.trim_start_matches('-')
+            ));
+            let message = run_failure(&[command, as_str(&video)?, as_str(&target)?, flag, value])?;
+            assert!(
+                message.contains("fastconv-fx video"),
+                "{command} {flag} {value} diagnostic: {message}"
+            );
+            assert!(
+                !target.exists(),
+                "{command} {flag} {value} wrote an output file"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn temporal_video_speed_to_gif_reduces_frames_and_duration() -> Result<(), String> {
+    let dir = TempDir::new("temporal-animation")?;
+    let source = generate_video_at_fps(&dir, "source.mp4", 64, 48, "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let source_duration = video_duration_us(&source)?;
+    let target = dir.path().join("out.gif");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--speed",
+        "2",
+        "--acodec",
+        "none",
+    ])?;
+    assert_eq!(gif_dimensions(&target)?, (64, 48));
+    assert_near(
+        count_frames(&target)? as u64,
+        source_frames as u64 / 2,
+        2,
+        "animated frame count",
+    );
+    assert_near(
+        video_duration_us(&target)?,
+        source_duration / 2,
+        100_000,
+        "animated duration",
+    );
+    Ok(())
+}
+
+#[test]
+fn temporal_anim_to_video_speed_two_reduces_frames_and_duration() -> Result<(), String> {
+    let dir = TempDir::new("temporal-anim-to-video")?;
+    let mut sources = Vec::new();
+    for index in 0..12 {
+        let path = dir.path().join(format!("frame-{index:03}.png"));
+        write_png(&path, 64, 48, false)?;
+        sources.push(path);
+    }
+    let gif = dir.path().join("source.gif");
+    let mut args = vec!["stack"];
+    for path in &sources {
+        args.push(as_str(path)?);
+    }
+    args.extend_from_slice(&[as_str(&gif)?, "--fps", "30", "--backend", "cpu"]);
+    run(&args)?;
+    let source_frames = count_frames(&gif)?;
+    let source_duration = video_duration_us(&gif)?;
+
+    let target = dir.path().join("speed.mp4");
+    run(&[
+        "video",
+        as_str(&gif)?,
+        as_str(&target)?,
+        "--speed",
+        "2",
+        "--acodec",
+        "none",
+    ])?;
+    assert_eq!(probe_video_dimensions(&target)?, (64, 48));
+    assert_near(
+        count_frames(&target)? as u64,
+        source_frames as u64 / 2,
+        2,
+        "anim->video speed 2 frame count",
+    );
+    assert_near(
+        video_duration_us(&target)?,
+        source_duration / 2,
+        100_000,
+        "anim->video speed 2 duration",
+    );
+    Ok(())
+}
+
+#[cfg(feature = "nvenc")]
+/// NVIDIA link libraries can be installed without a usable GPU (e.g. a CI
+/// container); the nvenc feature guard only checks libraries, not devices.
+/// Skip when no CUDA device node is exposed; every conversion error below
+/// stays fatal once a device is present.
+fn cuda_device_available() -> bool {
+    let Ok(entries) = fs::read_dir("/dev") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.strip_prefix("nvidia")
+            .is_some_and(|index| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+#[cfg(feature = "nvenc")]
+#[test]
+fn temporal_video_nvenc_nvdec_zero_copy_speed_e2e() -> Result<(), String> {
+    if !cuda_device_available() {
+        return Ok(());
+    }
+    let dir = TempDir::new("temporal-nvenc")?;
+    // NVENC rejects tiny frames; 320x240 is above the hardware minimum.
+    let source = generate_video_at_fps(&dir, "source.mp4", 320, 240, "30", 40)?;
+    let source_frames = count_frames(&source)?;
+    let target = dir.path().join("nvenc.mp4");
+    let output = run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--backend",
+        "nvenc",
+        "--hwdecode",
+        "nvdec",
+        "--speed",
+        "2",
+        "--acodec",
+        "none",
+    ])?;
+    assert!(
+        output.contains("nvdec"),
+        "CLI did not report the NVDEC decode path: {output}"
+    );
+    assert!(
+        output.contains("nvenc"),
+        "CLI did not report the NVENC encode path: {output}"
+    );
+    assert_near(
+        count_frames(&target)? as u64,
+        source_frames as u64 / 2,
+        2,
+        "NVENC temporal frame count",
+    );
+    Ok(())
+}
+
 #[test]
 fn remux_and_audio_reject_scale_flags_e2e() -> Result<(), String> {
     let dir = TempDir::new("no-scale")?;

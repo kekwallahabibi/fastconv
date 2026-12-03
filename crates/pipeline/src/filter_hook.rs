@@ -1,12 +1,19 @@
-//! Zero-cost spatial filter abstraction for the concrete pipeline backends.
+//! Zero-cost spatial and temporal filter abstractions for pipeline backends.
 //!
 //! The pipeline never depends on a resize crate or on `fastconv-filters`:
-//! callers (for example `fastconv-fx`) implement [`SpatialFilter`] and pass it
-//! to a `*_with_filter` entry point. The historical `execute_*` functions pass
-//! [`NoopSpatialFilter`], which is a zero-sized type and whose hooks are all
-//! guarded by `is_active()`, so the default path pays no runtime cost.
+//! callers (for example `fastconv-fx`) implement [`SpatialFilter`] and
+//! [`VideoTemporalFilter`] and pass them to a `*_with_filters` entry point.
+//! The historical `execute_*` functions pass the zero-sized no-op filters,
+//! whose hooks are all guarded by `is_active()`, so the default path pays no
+//! runtime cost. Callers gate source-rate estimation and temporal-state
+//! initialization on `is_active()` as well: an inactive temporal filter keeps
+//! the source's exact presentation timing and never allocates or sorts a
+//! duration vector.
+
+use std::fmt;
 
 use crate::PipelineError;
+use crate::video_container::ContainerPacket;
 
 pub use crate::decode::DecodedPixelFormat;
 
@@ -215,13 +222,440 @@ impl SpatialFilter for NoopSpatialFilter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Temporal filter hook
+// ---------------------------------------------------------------------------
+
+/// A validated, GCD-reduced positive rational frame rate, mirrored here so
+/// `fastconv-pipeline` keeps its strict dependency on `fastconv-domain` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RationalFps {
+    num: u32,
+    den: u32,
+}
+
+impl RationalFps {
+    /// Builds a reduced rational, rejecting zero components.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::TemporalFilterFailed`] for invalid input.
+    pub fn new(num: u32, den: u32) -> Result<Self, PipelineError> {
+        if num == 0 || den == 0 {
+            return Err(temporal_error(
+                "frame rate needs a positive numerator and denominator",
+            ));
+        }
+        let divisor = gcd_u32(num, den).max(1);
+        Ok(Self {
+            num: num / divisor,
+            den: den / divisor,
+        })
+    }
+
+    #[must_use]
+    pub const fn numerator(self) -> u32 {
+        self.num
+    }
+
+    #[must_use]
+    pub const fn denominator(self) -> u32 {
+        self.den
+    }
+
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.num) / f64::from(self.den)
+    }
+
+    /// Source frame duration implied by this rate, in microseconds.
+    #[must_use]
+    pub fn frame_duration_us(self) -> u64 {
+        let numerator = u64::from(self.den).saturating_mul(1_000_000);
+        (numerator / u64::from(self.num).max(1)).max(1)
+    }
+}
+
+impl fmt::Display for RationalFps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.den == 1 {
+            write!(f, "{}", self.num)
+        } else {
+            write!(f, "{}/{}", self.num, self.den)
+        }
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
+fn temporal_error(reason: impl Into<String>) -> PipelineError {
+    PipelineError::TemporalFilterFailed {
+        reason: reason.into(),
+    }
+}
+
+/// Exact presentation timing of one output frame produced by a temporal filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemporalFrameTiming {
+    /// Dense output-frame index.
+    pub index: u64,
+    /// Presentation time in microseconds.
+    pub pts_us: i64,
+    /// Presentation duration in microseconds (never zero).
+    pub duration_us: u64,
+}
+
+/// O(1) description of the output frames one decoded source frame produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemporalEmission {
+    first_index: u64,
+    count: u32,
+    output_fps: RationalFps,
+    /// Explicit timing of the first frame. The no-op filter uses it to preserve
+    /// source timestamps exactly; duplicates are spaced from this same origin
+    /// instead of switching to the absolute output clock.
+    explicit_first: Option<(i64, u64)>,
+}
+
+impl TemporalEmission {
+    /// Builds an emission whose timings are derived from `output_fps`.
+    #[must_use]
+    pub const fn new(first_index: u64, count: u32, output_fps: RationalFps) -> Self {
+        Self {
+            first_index,
+            count,
+            output_fps,
+            explicit_first: None,
+        }
+    }
+
+    /// Builds an emission anchored to one source frame's exact timing. Used by
+    /// the no-op filter so unfiltered paths never retimestamp anything. When
+    /// `count > 1`, later frames keep the same origin and are spaced by the
+    /// output rate's frame interval, preserving presentation order.
+    #[must_use]
+    pub const fn with_explicit(
+        first_index: u64,
+        count: u32,
+        output_fps: RationalFps,
+        pts_us: i64,
+        duration_us: u64,
+    ) -> Self {
+        Self {
+            first_index,
+            count,
+            output_fps,
+            explicit_first: Some((pts_us, duration_us)),
+        }
+    }
+
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn is_dropped(self) -> bool {
+        self.count == 0
+    }
+
+    #[must_use]
+    pub const fn first_index(self) -> u64 {
+        self.first_index
+    }
+
+    #[must_use]
+    pub const fn output_fps(self) -> RationalFps {
+        self.output_fps
+    }
+
+    /// Timing of output frame `offset` within this emission.
+    #[must_use]
+    pub fn timing(self, offset: u32) -> TemporalFrameTiming {
+        let index = self.first_index.saturating_add(u64::from(offset));
+        if let Some((first_pts_us, explicit_duration_us)) = self.explicit_first {
+            // All duplicates share the explicit source PTS as their origin.
+            // Deriving later offsets from the absolute output clock would use
+            // a different origin and emit them out of presentation order.
+            let interval_us = u64::try_from(output_pts_us(1, self.output_fps))
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let delta = u128::from(interval_us).saturating_mul(u128::from(offset));
+            let pts_us = first_pts_us.saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
+            let duration_us = if self.count == 1 {
+                explicit_duration_us.max(1)
+            } else {
+                interval_us
+            };
+            return TemporalFrameTiming {
+                index,
+                pts_us,
+                duration_us,
+            };
+        }
+        let pts_us = output_pts_us(index, self.output_fps);
+        let next_pts = output_pts_us(index.saturating_add(1), self.output_fps);
+        let duration_us = u64::try_from(next_pts.saturating_sub(pts_us))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        TemporalFrameTiming {
+            index,
+            pts_us,
+            duration_us,
+        }
+    }
+
+    /// Iterates over every emitted frame in presentation order.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = TemporalFrameTiming> {
+        (0..self.count).map(move |offset| self.timing(offset))
+    }
+}
+
+fn output_pts_us(index: u64, fps: RationalFps) -> i64 {
+    let numerator = u128::from(index)
+        .checked_mul(u128::from(fps.denominator()))
+        .and_then(|v| v.checked_mul(1_000_000))
+        .and_then(|v| v.checked_add(u128::from(fps.numerator()) / 2))
+        .unwrap_or(u128::MAX);
+    let ticks = numerator / u128::from(fps.numerator()).max(1);
+    i64::try_from(ticks).unwrap_or(i64::MAX)
+}
+
+/// Per-stream temporal cursor. Implementors may use it to hand out dense
+/// output indices when their own clock only reports a per-frame count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TemporalStreamState {
+    next_index: u64,
+}
+
+impl TemporalStreamState {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { next_index: 0 }
+    }
+
+    /// Reserves `count` dense indices and returns the first one.
+    pub fn reserve(&mut self, count: u32) -> u64 {
+        let first = self.next_index;
+        self.next_index = self.next_index.saturating_add(u64::from(count));
+        first
+    }
+
+    #[must_use]
+    pub const fn next_index(self) -> u64 {
+        self.next_index
+    }
+}
+
+/// A zero-cost temporal filter hook implemented by the caller (`fastconv-fx`)
+/// and consumed by every video/animation backend.
+pub trait VideoTemporalFilter: Send + Sync {
+    /// Mutable state owned by one worker for the whole stream.
+    type State: Send;
+
+    /// Creates fully initialised state for a resolved source rate.
+    ///
+    /// There is deliberately no rate-free constructor: a temporal clock cannot
+    /// exist before the source FPS is known, so no backend can accidentally run
+    /// with an uninitialised clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::TemporalFilterFailed`] when the source rate
+    /// cannot be represented by this filter.
+    fn new_state_for_fps(&self, src_fps: RationalFps) -> Result<Self::State, PipelineError>;
+
+    /// Whether this filter actually changes the timeline. Inactive filters let
+    /// every backend keep its original, allocation-free path.
+    fn is_active(&self) -> bool;
+
+    /// Output frame rate the encoder and muxer must advertise for a source at
+    /// `src_fps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::TemporalFilterFailed`] when the rate cannot be
+    /// resolved.
+    fn output_fps(&self, src_fps: RationalFps) -> Result<RationalFps, PipelineError>;
+
+    /// Playback-speed multiplier for a source at `src_fps` (`1.0` keeps
+    /// audio/video alignment).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::TemporalFilterFailed`] when the source rate is
+    /// not usable by this filter.
+    fn effective_speed(&self, _src_fps: RationalFps) -> Result<f64, PipelineError> {
+        Ok(1.0)
+    }
+
+    /// Decides how many output frames the source frame at `pts_us` produces.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::TemporalFilterFailed`] on overflow or cap
+    /// violations in the caller's clock.
+    fn next_frame(
+        &self,
+        state: &mut Self::State,
+        pts_us: i64,
+        duration_us: u64,
+    ) -> Result<TemporalEmission, PipelineError>;
+}
+
+/// Default, zero-sized temporal filter used by every historical entry point.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopTemporalFilter;
+
+impl VideoTemporalFilter for NoopTemporalFilter {
+    type State = ();
+
+    fn new_state_for_fps(&self, _src_fps: RationalFps) -> Result<Self::State, PipelineError> {
+        Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        false
+    }
+
+    fn output_fps(&self, src_fps: RationalFps) -> Result<RationalFps, PipelineError> {
+        Ok(src_fps)
+    }
+
+    fn next_frame(
+        &self,
+        _state: &mut Self::State,
+        pts_us: i64,
+        duration_us: u64,
+    ) -> Result<TemporalEmission, PipelineError> {
+        Ok(TemporalEmission::with_explicit(
+            0,
+            1,
+            RationalFps::new(1, 1)?,
+            pts_us,
+            duration_us,
+        ))
+    }
+}
+
+/// Computes the exact rational frame rate from a track's packets.
+///
+/// Packet durations are µs-quantized, so `33_333` and `16_667` are snapped to
+/// the standard CFR rate they belong to when the whole span agrees. A source
+/// that does not match any standard rate falls back to the exact reduced
+/// `1_000_000 / median_duration` rational.
+#[must_use]
+pub(crate) fn estimate_source_rational_fps(packets: &[ContainerPacket]) -> RationalFps {
+    let standard: [(u32, u32); 11] = [
+        (24, 1),
+        (25, 1),
+        (30, 1),
+        (48, 1),
+        (50, 1),
+        (60, 1),
+        (120, 1),
+        (24_000, 1_001),
+        (30_000, 1_001),
+        (48_000, 1_001),
+        (60_000, 1_001),
+    ];
+    let mut durations: Vec<u64> = packets
+        .iter()
+        .filter(|packet| packet.duration > 0)
+        .map(|packet| packet.duration)
+        .collect();
+    let default_rate = 30;
+    if durations.is_empty() {
+        return RationalFps::new(default_rate, 1)
+            .unwrap_or(RationalFps::new(30, 1).unwrap_or(RationalFps { num: 30, den: 1 }));
+    }
+    durations.sort_unstable();
+    let median = durations[durations.len() / 2];
+    let count = u64::try_from(packets.len()).unwrap_or(u64::MAX).max(1);
+    let span = packets
+        .iter()
+        .map(|packet| packet.pts)
+        .min()
+        .and_then(|min| {
+            packets
+                .iter()
+                .map(|packet| packet.pts)
+                .max()
+                .map(|max| (min, max))
+        })
+        .map_or(0, |(min, max)| {
+            u64::try_from(max.saturating_sub(min)).unwrap_or(0)
+        });
+    for (num, den) in standard {
+        let expected = u128::from(den)
+            .saturating_mul(1_000_000)
+            .saturating_add(u128::from(num) / 2)
+            / u128::from(num).max(1);
+        if median.abs_diff(u64::try_from(expected).unwrap_or(u64::MAX)) <= 1 {
+            // The aggregate span is the tie-breaker against a misleading
+            // median (for example a VFR stream with one long hold). Compute it
+            // from the exact rate ratio and round once on the total: rounding
+            // each frame first drifts (9 * 33_367 = 300_303 for a genuine
+            // 30000/1001 span of 300_300).
+            let exact_span = u128::from(count.saturating_sub(1))
+                .saturating_mul(u128::from(den))
+                .saturating_mul(1_000_000)
+                .saturating_add(u128::from(num) / 2)
+                / u128::from(num).max(1);
+            if span == 0 || span.abs_diff(u64::try_from(exact_span).unwrap_or(u64::MAX)) <= 2 {
+                return RationalFps::new(num, den).unwrap_or(RationalFps { num: 30, den: 1 });
+            }
+        }
+    }
+    // No standard rate matched. Keep the exact 1_000_000/median ratio as a
+    // reduced rational instead of rounding it to an integer (a 7.5 FPS source
+    // must not become 8 FPS for `--speed`).
+    let raw_den = u128::from(median.max(1));
+    let divisor = gcd_u128(1_000_000, raw_den).max(1);
+    let num = 1_000_000_u128 / divisor;
+    let den = raw_den / divisor;
+    if let (Ok(num_u32), Ok(den_u32)) = (u32::try_from(num), u32::try_from(den)) {
+        return RationalFps::new(num_u32, den_u32).unwrap_or(RationalFps { num: 30, den: 1 });
+    }
+    // Pathological durations (> u32::MAX µs) cannot hold both components.
+    // Documented bound: keep the largest representable denominator and round
+    // the matching numerator from the exact ratio, rather than collapsing to
+    // an integer rate.
+    let bounded_den = u128::from(u32::MAX);
+    let bounded_num = (bounded_den
+        .saturating_mul(1_000_000)
+        .saturating_add(raw_den / 2)
+        / raw_den)
+        .clamp(1, u128::from(u32::MAX));
+    RationalFps::new(u32::try_from(bounded_num).unwrap_or(u32::MAX), u32::MAX)
+        .unwrap_or(RationalFps { num: 30, den: 1 })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
         NoopSpatialFilter, Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat,
-        PackedSource, SpatialFilter, Yuv420Destination, Yuv420Source,
+        PackedSource, RationalFps, SpatialFilter, TemporalEmission, TemporalFrameTiming,
+        Yuv420Destination, Yuv420Source, estimate_source_rational_fps, output_pts_us,
     };
     use crate::PipelineError;
+    use crate::video_container::ContainerPacket;
     use fastconv_domain::{
         AnimationLoop, CompressionLevel, FrameSequencePlan, ImageBatchItem, ImageBatchPlan,
         ImageDimensions, ImageExecutionMode, ImageInputFormat, StackExecutionMode, StackFps,
@@ -562,5 +996,69 @@ pub(crate) mod tests {
             source,
         })?;
         Ok(())
+    }
+
+    #[test]
+    fn explicit_emission_keeps_duplicates_in_presentation_order() {
+        let fps = RationalFps::new(25, 1).unwrap_or(RationalFps { num: 25, den: 1 });
+        let emission = TemporalEmission::with_explicit(0, 2, fps, 1_000_000, 40_000);
+        let timings: Vec<TemporalFrameTiming> = emission.iter().collect();
+        assert_eq!(timings.len(), 2);
+        assert_eq!(timings[0].pts_us, 1_000_000);
+        assert_eq!(timings[1].pts_us, 1_040_000);
+        assert!(timings[0].pts_us < timings[1].pts_us);
+        assert!(timings.iter().all(|timing| timing.duration_us > 0));
+
+        // One explicit frame is the no-op path: source timing stays exact.
+        let single = TemporalEmission::with_explicit(7, 1, fps, 123_456, 78_900);
+        assert_eq!(
+            single.timing(0),
+            TemporalFrameTiming {
+                index: 7,
+                pts_us: 123_456,
+                duration_us: 78_900,
+            }
+        );
+    }
+
+    #[test]
+    fn estimates_exact_30000_over_1001_from_cfr_span() {
+        let fps = RationalFps::new(30_000, 1_001).unwrap_or(RationalFps { num: 30, den: 1 });
+        let packets: Vec<ContainerPacket> = (0..10_u64)
+            .map(|index| ContainerPacket {
+                track: 0,
+                pts: output_pts_us(index, fps),
+                dts: 0,
+                duration: 33_367,
+                keyframe: index == 0,
+                data: Vec::new(),
+            })
+            .collect();
+        let estimated = estimate_source_rational_fps(&packets);
+        assert_eq!(
+            (estimated.numerator(), estimated.denominator()),
+            (30_000, 1_001)
+        );
+    }
+
+    #[test]
+    fn fallback_keeps_fractional_source_rate() {
+        let packets: Vec<ContainerPacket> = (0..4_u64)
+            .map(|index| ContainerPacket {
+                track: 0,
+                pts: i64::try_from(index * 133_333).unwrap_or(i64::MAX),
+                dts: 0,
+                duration: 133_333,
+                keyframe: index == 0,
+                data: Vec::new(),
+            })
+            .collect();
+        let estimated = estimate_source_rational_fps(&packets);
+        assert_eq!(
+            (estimated.numerator(), estimated.denominator()),
+            (1_000_000, 133_333)
+        );
+        assert!((estimated.as_f64() - 7.5).abs() < 0.001);
+        assert_ne!((estimated.numerator(), estimated.denominator()), (8, 1));
     }
 }

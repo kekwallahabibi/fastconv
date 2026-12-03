@@ -7,15 +7,15 @@ const BIN: &str = env!("CARGO_BIN_EXE_fastconv-fx");
 const COMMANDS: [&str; 7] = [
     "probe", "convert", "frames", "stack", "audio", "remux", "video",
 ];
-const UNIMPLEMENTED_FLAGS: [&str; 7] = [
+const UNIMPLEMENTED_FLAGS: [&str; 5] = [
     "--algorithm",
-    "--speed",
-    "--fps-mode",
     "--audio-speed",
     "--filter",
     "--resize",
     "--scale-filter",
 ];
+/// Temporal flags belong to `video` only; other commands must not advertise them.
+const TEMPORAL_FLAGS: [&str; 3] = ["--speed", "--fps", "--fps-mode"];
 const SCALE_COMMANDS: [&str; 4] = ["convert", "video", "frames", "stack"];
 const NO_SCALE_COMMANDS: [&str; 3] = ["probe", "audio", "remux"];
 
@@ -142,6 +142,74 @@ fn scale_help_tracks_the_implemented_commands() -> Result<(), String> {
         stack.contains("mixed-") || stack.contains("Mixed-"),
         "stack help must explain mixed-resolution normalization"
     );
+    Ok(())
+}
+
+#[test]
+fn temporal_help_tracks_the_video_command_only() -> Result<(), String> {
+    let video = output(&["video", "--help"])?;
+    for flag in TEMPORAL_FLAGS {
+        assert!(
+            video.contains(flag),
+            "video help omits implemented flag {flag}"
+        );
+    }
+    for expected in [
+        "Filter order: temporal frame dropping",
+        "NVDEC -> NVENC zero-copy",
+        "--acodec none",
+    ] {
+        assert!(video.contains(expected), "video help omits '{expected}'");
+    }
+    for command in ["convert", "remux", "audio", "probe"] {
+        let help = output(&[command, "--help"])?;
+        for flag in TEMPORAL_FLAGS {
+            assert!(
+                !help.contains(flag),
+                "{command} help advertises video-only flag {flag}"
+            );
+        }
+    }
+    let global = output(&["--help"])?;
+    let video_section = global
+        .split("fastconv-fx video ")
+        .nth(1)
+        .unwrap_or("")
+        .split("fastconv-fx ")
+        .next()
+        .unwrap_or("");
+    for flag in TEMPORAL_FLAGS {
+        assert!(
+            video_section.contains(flag),
+            "global help omits {flag} for video"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn temporal_flags_are_rejected_outside_video() -> Result<(), String> {
+    for command in ["convert", "remux"] {
+        for args in [
+            vec![command, "--speed", "2"],
+            vec![command, "--speed=2"],
+            vec![command, "--fps", "30"],
+            vec![command, "--fps=30"],
+            vec![command, "--fps-mode", "conform"],
+            vec![command, "--fps-mode=conform"],
+        ] {
+            let result = Command::new(BIN)
+                .args(&args)
+                .output()
+                .map_err(|err| format!("failed to run fastconv-fx: {err}"))?;
+            assert!(!result.status.success(), "{args:?} must fail");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("fastconv-fx video"),
+                "{args:?} lacks actionable hint: {stderr}"
+            );
+        }
+    }
     Ok(())
 }
 

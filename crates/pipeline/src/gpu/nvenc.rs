@@ -49,7 +49,10 @@ mod enabled {
         DecodeTargetHint, DecodedFrameMeta, DecodedPixelFormat, decode_image_into,
         precreate_target_directories,
     };
-    use crate::filter_hook::{Nv12Destination, Nv12Source, PackedSource, SpatialFilter};
+    use crate::filter_hook::{
+        Nv12Destination, Nv12Source, PackedSource, RationalFps, SpatialFilter, VideoTemporalFilter,
+        estimate_source_rational_fps,
+    };
     use crate::gpu::heic::{HeicColorInfo, mux_annex_b_hevc_to_heic};
     use crate::video_bitstream::{
         annex_b_to_avcc_with_keyframe, annex_b_to_hvcc_with_keyframe, extract_avcc_from_annex_b,
@@ -57,13 +60,42 @@ mod enabled {
     };
     use crate::video_codecs::{
         DecodedFrameInfo, EncodedVideoStream, YuvColor, decode_video_track_streaming,
-        estimate_video_fps_from_packets, nv12_buffer_len,
+        nv12_buffer_len,
     };
     use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
+    use crate::video_transcode::{
+        presentation_edit_frame_time, select_packets_for_presentation_edit,
+    };
 
     const DECODE_QUEUE_CAPACITY: usize = 2;
     /// Pinned host slots shared between the decode thread and the NVENC thread.
     const VIDEO_RING_SLOTS: usize = 4;
+
+    /// Historical integer FPS used by every no-filter NVENC session: the
+    /// median packet duration rounded to the nearest whole frame rate. The
+    /// rational estimate is reserved for active temporal filters, so a
+    /// `NoopTemporalFilter` cannot change 30/1 into 30000/1001.
+    fn historical_video_fps(packets: &[ContainerPacket]) -> u32 {
+        let mut durations: Vec<u64> = packets
+            .iter()
+            .filter(|packet| packet.duration > 0)
+            .map(|packet| packet.duration)
+            .collect();
+        let duration = if durations.is_empty() {
+            1_000_000 / 30
+        } else {
+            durations.sort_unstable();
+            let mid = durations.len() / 2;
+            if durations.len().is_multiple_of(2) {
+                durations[mid.saturating_sub(1)].saturating_add(durations[mid]) / 2
+            } else {
+                durations[mid]
+            }
+        }
+        .max(1);
+        let fps = 1_000_000_u64.saturating_add(duration / 2) / duration;
+        u32::try_from(fps.clamp(1, 240)).unwrap_or(30)
+    }
 
     type PackNv12Fn<'a> = dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError> + 'a;
 
@@ -2319,16 +2351,18 @@ mod enabled {
     /// share the original NVDEC surface. Any NVDEC setup or caps failure is a
     /// hard error (no CPU fallback).
     #[allow(clippy::too_many_lines)]
-    pub(super) fn encode_video_nvdec_nvenc_streaming_enabled<F>(
+    pub(super) fn encode_video_nvdec_nvenc_streaming_enabled<F, T>(
         source_track: &ContainerTrack,
         track_packets: &[ContainerPacket],
         source_codec: VideoCodec,
         mode: VideoEncodeMode,
         track_index: usize,
+        temporal: &T,
         mut on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
+        T: VideoTemporalFilter,
     {
         if !source_codec.nvdec_decodable() {
             return Err(video_error(format!(
@@ -2389,8 +2423,29 @@ mod enabled {
             ));
         }
         let caps = encoder.query_codec_caps(guid)?;
-        let fps = estimate_video_fps_from_packets(track_packets);
-        let plan = NvencVideoPlan::from_caps(fps, caps);
+        // The default (no temporal filter) path keeps the historical integer
+        // rate: a NoopTemporalFilter must not turn 30/1 into 30000/1001 and
+        // change the container timing of otherwise unchanged conversions.
+        // Skip the rate estimate entirely on that path (it allocates and
+        // sorts packet durations) so the no-op filter stays zero-cost; the
+        // unused state below gets a cheap placeholder instead.
+        let temporal_active = temporal.is_active();
+        let src_fps = if temporal_active {
+            // Only the edit-selected span is visible, so the rate must match
+            // the CPU path's estimate over that same span.
+            let decode_packets =
+                select_packets_for_presentation_edit(source_track.presentation_edit, track_packets);
+            estimate_source_rational_fps(decode_packets)
+        } else {
+            RationalFps::new(30, 1)?
+        };
+        let (fps_num, fps_den) = if temporal_active {
+            let out_fps = temporal.output_fps(src_fps)?;
+            (out_fps.numerator(), out_fps.denominator())
+        } else {
+            (historical_video_fps(track_packets), 1)
+        };
+        let plan = NvencVideoPlan::from_caps_rational(fps_num, fps_den, caps);
         let mut preset_cfg = encoder.get_preset_config(
             guid,
             NV_ENC_PRESET_P4_GUID,
@@ -2418,8 +2473,8 @@ mod enabled {
             encodeHeight: height,
             darWidth: width,
             darHeight: height,
-            frameRateNum: fps,
-            frameRateDen: 1,
+            frameRateNum: plan.fps_num,
+            frameRateDen: plan.fps_den,
             enablePTD: 1,
             encodeConfig: &raw mut preset_cfg.presetCfg,
             tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY,
@@ -2492,84 +2547,148 @@ mod enabled {
         let mut frames_encoded = 0_u64;
         let mut eos_flushed = false;
 
+        let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
+        let temporal_active = temporal.is_active();
+        // With an active temporal filter decode only the visible edit span;
+        // pre-edit reference packets remain available to the hardware decoder.
+        // The no-filter path keeps decoding the full track unchanged.
+        let decode_packets = if temporal_active {
+            select_packets_for_presentation_edit(source_track.presentation_edit, track_packets)
+        } else {
+            track_packets
+        };
         let decode_result = crate::gpu::nvdec::decode_packets_to_gpu(
             &cuda_ctx,
             &cuda_stream,
             source_codec,
             &source_track.config,
-            track_packets,
+            decode_packets,
             |frame, pts_us, duration_us| {
-                if free_inputs.is_empty() {
-                    // Recycle whatever the encoder has already produced before
-                    // refusing a new surface; never overwrite a mapped slot.
-                    while pending_bitstreams.len() > output_delay {
-                        if let Some(bs) = pending_bitstreams.pop_front() {
-                            ready_bitstreams.push_back(bs);
-                        }
-                    }
-                    drain_ready_bitstreams(
-                        &session,
-                        codec,
-                        &mut bitstreams,
-                        &mut bitstream_scratch,
-                        &mut mapped,
-                        &mut ready_bitstreams,
-                        &mut pending_bitstreams,
-                        &mut free_bitstreams,
-                        &mut free_inputs,
-                        &mut frame_to_input_slot,
-                        &mut track,
-                        &mut encoded_units,
-                        &mut on_frame_encoded,
-                    )?;
+                // Trim hidden edit frames before the clock advances, otherwise
+                // a speed change would expose pre-edit reference pictures.
+                let (pts_us, duration_us) = if temporal_active {
+                    let Some(trimmed) = presentation_edit_frame_time(
+                        source_track.presentation_edit,
+                        pts_us,
+                        duration_us,
+                    ) else {
+                        return Ok(());
+                    };
+                    trimmed
+                } else {
+                    (pts_us, duration_us)
+                };
+                let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
+                if emission.is_dropped() {
+                    // `frame` drops here and unmaps immediately in VRAM: no
+                    // D2D copy, no host download, no NVENC submission.
+                    return Ok(());
                 }
-                let in_slot = free_inputs.pop_front().ok_or_else(|| {
-                    video_error("NVDEC -> NVENC input ring exhausted while awaiting encoder output")
-                })?;
-                let bs_slot = free_bitstreams.pop_front().ok_or_else(|| {
-                    video_error("NVENC bitstream ring exhausted while awaiting encoder output")
-                })?;
-                frame.copy_to_nvenc_slot(
-                    &cuda_stream,
-                    slot_ptrs[in_slot],
-                    pitch_usize,
-                    width,
-                    height,
-                )?;
-                mapped[in_slot] = Some(session.map_cuda_resource(&reg_resources[in_slot], pitch)?);
-                let resource = mapped[in_slot]
-                    .as_ref()
-                    .ok_or_else(|| video_error("NVENC input slot was not mapped"))?;
-                let frame_idx = frame_timings.len();
-                let frame_idx_u64 =
-                    u64::try_from(frame_idx).map_err(|_| video_error("frame index exceeds u64"))?;
-                frame_timings.push((pts_us, duration_us.max(1)));
-                frame_to_input_slot.push(Some(in_slot));
-                let outcome =
-                    session.encode_picture(resource, &mut bitstreams[bs_slot], frame_idx_u64)?;
-                pending_bitstreams.push_back(bs_slot);
-                frames_encoded = frames_encoded.saturating_add(1);
-                if outcome == SubmitOutcome::Ready {
-                    while pending_bitstreams.len() > output_delay {
-                        if let Some(bs) = pending_bitstreams.pop_front() {
-                            ready_bitstreams.push_back(bs);
+                let mut queued_copies = false;
+                let result = (|| -> Result<(), PipelineError> {
+                    for offset in 0..emission.count() {
+                        while free_inputs.is_empty() || free_bitstreams.is_empty() {
+                            while pending_bitstreams.len() > output_delay {
+                                if let Some(bs) = pending_bitstreams.pop_front() {
+                                    ready_bitstreams.push_back(bs);
+                                }
+                            }
+                            drain_ready_bitstreams(
+                                &session,
+                                codec,
+                                &mut bitstreams,
+                                &mut bitstream_scratch,
+                                &mut mapped,
+                                &mut ready_bitstreams,
+                                &mut pending_bitstreams,
+                                &mut free_bitstreams,
+                                &mut free_inputs,
+                                &mut frame_to_input_slot,
+                                &mut track,
+                                &mut encoded_units,
+                                &mut on_frame_encoded,
+                            )?;
+                            if free_inputs.is_empty() || free_bitstreams.is_empty() {
+                                return Err(video_error(
+                                    "NVDEC -> NVENC input/bitstream ring exhausted",
+                                ));
+                            }
+                        }
+                        let in_slot = free_inputs
+                            .pop_front()
+                            .ok_or_else(|| video_error("NVDEC -> NVENC input ring exhausted"))?;
+                        let bs_slot = free_bitstreams
+                            .pop_front()
+                            .ok_or_else(|| video_error("NVENC bitstream ring exhausted"))?;
+                        // Asynchronous D2D copy only; the surface release is
+                        // deferred once below, after this frame's final copy.
+                        frame.copy_to_nvenc_slot_no_defer(
+                            &cuda_stream,
+                            slot_ptrs[in_slot],
+                            pitch_usize,
+                            width,
+                            height,
+                        )?;
+                        queued_copies = true;
+                        mapped[in_slot] =
+                            Some(session.map_cuda_resource(&reg_resources[in_slot], pitch)?);
+                        let resource = mapped[in_slot]
+                            .as_ref()
+                            .ok_or_else(|| video_error("NVENC input slot was not mapped"))?;
+                        let frame_idx = frame_timings.len();
+                        let frame_idx_u64 = u64::try_from(frame_idx)
+                            .map_err(|_| video_error("frame index exceeds u64"))?;
+                        let timing = emission.timing(offset);
+                        frame_timings.push((timing.pts_us, timing.duration_us.max(1)));
+                        frame_to_input_slot.push(Some(in_slot));
+                        let outcome = session.encode_picture(
+                            resource,
+                            &mut bitstreams[bs_slot],
+                            frame_idx_u64,
+                        )?;
+                        pending_bitstreams.push_back(bs_slot);
+                        frames_encoded = frames_encoded.saturating_add(1);
+                        if outcome == SubmitOutcome::Ready {
+                            while pending_bitstreams.len() > output_delay {
+                                if let Some(bs) = pending_bitstreams.pop_front() {
+                                    ready_bitstreams.push_back(bs);
+                                }
+                            }
+                            drain_ready_bitstreams(
+                                &session,
+                                codec,
+                                &mut bitstreams,
+                                &mut bitstream_scratch,
+                                &mut mapped,
+                                &mut ready_bitstreams,
+                                &mut pending_bitstreams,
+                                &mut free_bitstreams,
+                                &mut free_inputs,
+                                &mut frame_to_input_slot,
+                                &mut track,
+                                &mut encoded_units,
+                                &mut on_frame_encoded,
+                            )?;
                         }
                     }
-                    drain_ready_bitstreams(
-                        &session,
-                        codec,
-                        &mut bitstreams,
-                        &mut bitstream_scratch,
-                        &mut mapped,
-                        &mut ready_bitstreams,
-                        &mut pending_bitstreams,
-                        &mut free_bitstreams,
-                        &mut free_inputs,
-                        &mut frame_to_input_slot,
-                        &mut track,
-                        &mut encoded_units,
-                        &mut on_frame_encoded,
-                    )?;
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    if queued_copies {
+                        // A copy is already in flight on this stream; `Drop`
+                        // must not unmap the source until it has completed.
+                        if let Err(sync_err) = cuda_stream.synchronize() {
+                            // The drain failed, so the queued D2D copy may still
+                            // read the NVDEC surface. Keep it mapped until
+                            // decoder teardown instead of letting `drop` unmap.
+                            frame.quarantine();
+                            return Err(video_error(format!("{err}; {sync_err}")));
+                        }
+                    }
+                    return Err(err);
+                }
+                if queued_copies {
+                    frame.defer_release(&cuda_stream)?;
                 }
                 Ok(())
             },
@@ -2850,6 +2969,82 @@ mod enabled {
         })
     }
 
+    /// Copies tight-pitch NV12 rows into an NVENC ring slot.
+    fn copy_nv12_rows(
+        source: &[u8],
+        dst: &mut [u8],
+        pitch: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(), PipelineError> {
+        let w =
+            usize::try_from(width).map_err(|_| video_error("NVENC frame width exceeds usize"))?;
+        let h =
+            usize::try_from(height).map_err(|_| video_error("NVENC frame height exceeds usize"))?;
+        let y_len = w * h;
+        for row in 0..h {
+            let start = row * pitch;
+            dst.get_mut(start..start + w)
+                .ok_or_else(|| video_error("NVENC luma slot too small"))?
+                .copy_from_slice(
+                    source
+                        .get(row * w..row * w + w)
+                        .ok_or_else(|| video_error("source luma plane too small"))?,
+                );
+        }
+        for row in 0..h / 2 {
+            let start = pitch * h + row * pitch;
+            dst.get_mut(start..start + w)
+                .ok_or_else(|| video_error("NVENC chroma slot too small"))?
+                .copy_from_slice(
+                    source
+                        .get(y_len + row * w..y_len + row * w + w)
+                        .ok_or_else(|| video_error("source chroma plane too small"))?,
+                );
+        }
+        Ok(())
+    }
+
+    /// Pushes one filtered NV12 frame into the ring without consuming the
+    /// reusable destination's allocations.
+    fn push_nvenc_filtered(
+        ctx: &Arc<CudaContext>,
+        ring: &mut FrameRing,
+        info: DecodedFrameInfo,
+        destination: &Nv12Destination,
+    ) -> Result<(), PipelineError> {
+        let mut pack = |dst: &mut [u8], pitch: usize| {
+            let w = usize::try_from(info.width)
+                .map_err(|_| video_error("NVENC frame width exceeds usize"))?;
+            let h = usize::try_from(info.height)
+                .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
+            for row in 0..h {
+                let start = row * pitch;
+                dst.get_mut(start..start + w)
+                    .ok_or_else(|| video_error("NVENC luma slot too small"))?
+                    .copy_from_slice(
+                        destination
+                            .y
+                            .get(row * w..row * w + w)
+                            .ok_or_else(|| video_error("filtered luma plane too small"))?,
+                    );
+            }
+            for row in 0..h / 2 {
+                let start = pitch * h + row * pitch;
+                dst.get_mut(start..start + w)
+                    .ok_or_else(|| video_error("NVENC chroma slot too small"))?
+                    .copy_from_slice(
+                        destination
+                            .uv
+                            .get(row * w..row * w + w)
+                            .ok_or_else(|| video_error("filtered chroma plane too small"))?,
+                    );
+            }
+            Ok(())
+        };
+        ring.push(ctx, info, &mut pack)
+    }
+
     /// Video-to-video CPU-decode/NVENC-encode path. The integer FPS keeps the
     /// existing video plan and GOP cadence byte-for-byte identical; only the
     /// container rate is used for session timing.
@@ -2858,7 +3053,7 @@ mod enabled {
         clippy::too_many_lines,
         reason = "Mirrors the shared NVENC streaming signature and keeps the filter NV12 normalization, memory cap and ring push in one atomic producer"
     )]
-    pub(super) fn encode_video_nvenc_streaming_enabled<F, S>(
+    pub(super) fn encode_video_nvenc_streaming_enabled<F, S, T>(
         path: &Path,
         source_track: &ContainerTrack,
         track_packets: &[ContainerPacket],
@@ -2866,14 +3061,44 @@ mod enabled {
         track_index: usize,
         disable_b_adapt: bool,
         filter: &S,
+        temporal: &T,
         on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
         S: SpatialFilter,
+        T: VideoTemporalFilter,
     {
         let (codec, rate_control) = NvencVideoCodec::from_mode(mode)?;
-        let fps = estimate_video_fps_from_packets(track_packets);
+        // Keep the historical integer rate on the no-filter path: an inactive
+        // temporal filter must not change the container's advertised timing.
+        // Only an active filter pays for the duration allocation/sort; the
+        // inactive path uses a cheap placeholder for the unused state below.
+        let temporal_active = temporal.is_active();
+        let src_fps = if temporal_active {
+            // Only the edit-selected span is visible, so the rate must match
+            // the CPU path's estimate over that same span.
+            let decode_packets =
+                select_packets_for_presentation_edit(source_track.presentation_edit, track_packets);
+            estimate_source_rational_fps(decode_packets)
+        } else {
+            RationalFps::new(30, 1)?
+        };
+        let (fps_num, fps_den, fps) = if temporal_active {
+            let out_fps = temporal.output_fps(src_fps)?;
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "output fps is bounded by the validated target range and clamped below"
+            )]
+            let fps = u32::try_from(out_fps.as_f64().round() as u64)
+                .unwrap_or(240)
+                .clamp(1, 240);
+            (out_fps.numerator(), out_fps.denominator(), fps)
+        } else {
+            let fps = historical_video_fps(track_packets);
+            (fps, 1, fps)
+        };
         // Resolve the filtered geometry up front so the codec-capability
         // pre-flight runs before the producer pins four NV12 ring slots.
         // Inactive filters keep the original `None` path untouched.
@@ -2892,8 +3117,8 @@ mod enabled {
             codec,
             rate_control,
             fps,
-            fps,
-            1,
+            fps_num,
+            fps_den,
             track_index,
             disable_b_adapt,
             expected_dimensions,
@@ -2902,38 +3127,106 @@ mod enabled {
                 // malformed header cannot force an unbounded allocation.
                 const SOURCE_NV12_MAX_BYTES: usize = 512 * 1024 * 1024;
                 let mut filter_state = filter.new_state();
+                let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
                 let mut source_nv12 = Vec::new();
                 let mut destination = Nv12Destination::default();
-                decode_video_track_streaming(path, source_track, track_packets, |info, pack| {
-                    if !filter.is_active() {
-                        return ring.push(&ctx, info, pack);
+                // One bounded NV12 sizing helper for both packing branches: a
+                // malformed header must never drive an unbounded scratch resize.
+                let checked_nv12_len =
+                    |info: &DecodedFrameInfo| -> Result<(usize, usize, usize), PipelineError> {
+                        let width = usize::try_from(info.width)
+                            .map_err(|_| video_error("NVENC frame width exceeds usize"))?;
+                        let height = usize::try_from(info.height)
+                            .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
+                        let length = nv12_buffer_len(info.width, info.height, width)?;
+                        if length > SOURCE_NV12_MAX_BYTES {
+                            return Err(video_error(format!(
+                                "NVENC source frame needs {length} bytes, exceeding the {SOURCE_NV12_MAX_BYTES} byte cap"
+                            )));
+                        }
+                        Ok((width, height, length))
+                    };
+                // Only the active temporal path trims the decoded span; the
+                // no-filter path decodes the whole track as before. Pre-edit
+                // reference packets stay available for inter-frame decoding.
+                let decode_packets = if temporal.is_active() {
+                    select_packets_for_presentation_edit(
+                        source_track.presentation_edit,
+                        track_packets,
+                    )
+                } else {
+                    track_packets
+                };
+                decode_video_track_streaming(path, source_track, decode_packets, |info, pack| {
+                    if !temporal.is_active() {
+                        if !filter.is_active() {
+                            return ring.push(&ctx, info, pack);
+                        }
+                        // Filter-only path: pack once, resize once, then emit.
+                        let (width, height, length) = checked_nv12_len(&info)?;
+                        source_nv12.resize(length, 0_u8);
+                        pack(&mut source_nv12, width)?;
+                        filter.filter_nv12(
+                            &mut filter_state,
+                            &mut destination,
+                            Nv12Source {
+                                y: &source_nv12[..width * height],
+                                uv: &source_nv12[width * height..],
+                                width: info.width,
+                                height: info.height,
+                                y_pitch: width,
+                                uv_pitch: width,
+                            },
+                        )?;
+                        let (out_w, out_h) = (destination.width, destination.height);
+                        let scaled_info = DecodedFrameInfo {
+                            width: out_w,
+                            height: out_h,
+                            pts_us: info.pts_us,
+                            duration_us: info.duration_us,
+                            color: info.color,
+                        };
+                        return push_nvenc_filtered(&ctx, ring, scaled_info, &destination);
                     }
-                    let width = usize::try_from(info.width)
-                        .map_err(|_| video_error("NVENC frame width exceeds usize"))?;
-                    let height = usize::try_from(info.height)
-                        .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
-                    let length = nv12_buffer_len(info.width, info.height, width)?;
-                    if length > SOURCE_NV12_MAX_BYTES {
-                        return Err(video_error(format!(
-                            "NVENC source frame needs {length} bytes, exceeding the {SOURCE_NV12_MAX_BYTES} byte cap"
-                        )));
+
+                    // Trim to the visible edit interval BEFORE the temporal
+                    // clock advances: a hidden pre-edit reference frame must
+                    // never consume a clock tick or leak into the output.
+                    let Some((pts_us, duration_us)) = presentation_edit_frame_time(
+                        source_track.presentation_edit,
+                        info.pts_us,
+                        info.duration_us,
+                    ) else {
+                        return Ok(());
+                    };
+                    // Temporal decision FIRST: a dropped frame is never packed,
+                    // filtered, uploaded or submitted to NVENC.
+                    let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
+                    if emission.is_dropped() {
+                        return Ok(());
                     }
+                    let (width, height, length) = checked_nv12_len(&info)?;
                     source_nv12.resize(length, 0_u8);
                     pack(&mut source_nv12, width)?;
-                    let y_len = width * height;
-                    filter.filter_nv12(
-                        &mut filter_state,
-                        &mut destination,
-                        Nv12Source {
-                            y: &source_nv12[..y_len],
-                            uv: &source_nv12[y_len..],
-                            width: info.width,
-                            height: info.height,
-                            y_pitch: width,
-                            uv_pitch: width,
-                        },
-                    )?;
-                    let (out_w, out_h) = (destination.width, destination.height);
+                    if filter.is_active() {
+                        filter.filter_nv12(
+                            &mut filter_state,
+                            &mut destination,
+                            Nv12Source {
+                                y: &source_nv12[..width * height],
+                                uv: &source_nv12[width * height..],
+                                width: info.width,
+                                height: info.height,
+                                y_pitch: width,
+                                uv_pitch: width,
+                            },
+                        )?;
+                    }
+                    let (out_w, out_h) = if filter.is_active() {
+                        (destination.width, destination.height)
+                    } else {
+                        (info.width, info.height)
+                    };
                     if out_w == 0
                         || out_h == 0
                         || !out_w.is_multiple_of(2)
@@ -2943,44 +3236,25 @@ mod enabled {
                             "NVENC requires even, non-zero dimensions; got {out_w}x{out_h}"
                         )));
                     }
-                    let scaled_info = DecodedFrameInfo {
-                        width: out_w,
-                        height: out_h,
-                        pts_us: info.pts_us,
-                        duration_us: info.duration_us,
-                        color: info.color,
-                    };
-                    // Borrow the already-resized destination planes instead of
-                    // `take`-ing them: `destination` keeps its allocation so
-                    // subsequent frames never reallocate the scratch buffers.
-                    let mut scaled_pack = |dst: &mut [u8], pitch: usize| {
-                        let w = usize::try_from(out_w)
-                            .map_err(|_| video_error("NVENC frame width exceeds usize"))?;
-                        let h = usize::try_from(out_h)
-                            .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
-                        for row in 0..h {
-                            let start = row * pitch;
-                            dst.get_mut(start..start + w)
-                                .ok_or_else(|| video_error("NVENC luma slot too small"))?
-                                .copy_from_slice(
-                                    destination.y.get(row * w..row * w + w).ok_or_else(|| {
-                                        video_error("filtered luma plane too small")
-                                    })?,
-                                );
+                    for offset in 0..emission.count() {
+                        let timing = emission.timing(offset);
+                        let frame_info = DecodedFrameInfo {
+                            width: out_w,
+                            height: out_h,
+                            pts_us: timing.pts_us,
+                            duration_us: timing.duration_us,
+                            color: info.color,
+                        };
+                        if filter.is_active() {
+                            push_nvenc_filtered(&ctx, ring, frame_info, &destination)?;
+                        } else {
+                            let mut copy_pack = |dst: &mut [u8], pitch: usize| {
+                                copy_nv12_rows(&source_nv12, dst, pitch, out_w, out_h)
+                            };
+                            ring.push(&ctx, frame_info, &mut copy_pack)?;
                         }
-                        for row in 0..h / 2 {
-                            let start = pitch * h + row * pitch;
-                            dst.get_mut(start..start + w)
-                                .ok_or_else(|| video_error("NVENC chroma slot too small"))?
-                                .copy_from_slice(
-                                    destination.uv.get(row * w..row * w + w).ok_or_else(|| {
-                                        video_error("filtered chroma plane too small")
-                                    })?,
-                                );
-                        }
-                        Ok(())
-                    };
-                    ring.push(&ctx, scaled_info, &mut scaled_pack)
+                    }
+                    Ok(())
                 })
             },
             on_frame_encoded,
@@ -3259,11 +3533,21 @@ struct NvencVideoPlan {
     use_middle_b_ref: bool,
     lookahead_depth: u16,
     temporal_aq: bool,
+    fps_num: u32,
+    fps_den: u32,
 }
 
 #[cfg(any(feature = "nvenc", test))]
 impl NvencVideoPlan {
     fn from_caps(fps: u32, caps: NvencCodecCaps) -> Self {
+        Self::from_caps_rational(fps, 1, caps)
+    }
+
+    /// Builds a plan whose GOP cadence and advertised rate come from an exact
+    /// rational output FPS (for example `30000/1001` after temporal filtering).
+    fn from_caps_rational(fps_num: u32, fps_den: u32, caps: NvencCodecCaps) -> Self {
+        let fps = u64::from(fps_num.max(1)).saturating_mul(1_000_000) / u64::from(fps_den.max(1));
+        let fps = u32::try_from(fps.saturating_add(500_000) / 1_000_000).unwrap_or(30);
         let gop_length = fps.saturating_mul(2).clamp(30, 300);
         let b_frames = u32::try_from(caps.max_b_frames.clamp(0, NVENC_B_FRAMES)).unwrap_or(0);
         let use_middle_b_ref = b_frames >= 2 && caps.bframe_ref_mode > 0;
@@ -3278,6 +3562,8 @@ impl NvencVideoPlan {
             use_middle_b_ref,
             lookahead_depth,
             temporal_aq: caps.temporal_aq_supported,
+            fps_num: fps_num.max(1),
+            fps_den: fps_den.max(1),
         }
     }
 
@@ -3500,6 +3786,7 @@ pub fn execute_heic_batch_with_filter<F: crate::filter_hook::SpatialFilter>(
 /// Returns [`PipelineError::GpuBackendFailed`] without NVENC support, or a
 /// pipeline error when decoding, filtering, encoding or staging fails.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn encode_video_nvenc_streaming_with_filter<F, S>(
     path: &Path,
     source_track: &ContainerTrack,
@@ -3513,6 +3800,44 @@ where
     F: FnMut() -> Result<(), PipelineError>,
     S: crate::filter_hook::SpatialFilter,
 {
+    encode_video_nvenc_streaming_with_filters(
+        path,
+        source_track,
+        track_packets,
+        mode,
+        track_index,
+        filter,
+        &crate::filter_hook::NoopTemporalFilter,
+        on_frame_encoded,
+    )
+}
+
+/// CPU-decode/NVENC encode with both a spatial and a temporal filter.
+///
+/// The temporal decision runs before NV12 packing, filtering, upload or encode;
+/// dropped frames never reach the GPU. Kept frames are packed and filtered once
+/// then submitted `count` times with drift-free timestamps.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::GpuBackendFailed`] without NVENC support, or a
+/// pipeline error when decoding, filtering, encoding or staging fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_video_nvenc_streaming_with_filters<F, S, T>(
+    path: &Path,
+    source_track: &ContainerTrack,
+    track_packets: &[ContainerPacket],
+    mode: VideoEncodeMode,
+    track_index: usize,
+    filter: &S,
+    temporal: &T,
+    on_frame_encoded: F,
+) -> Result<(EncodedVideoStream, u64, String), PipelineError>
+where
+    F: FnMut() -> Result<(), PipelineError>,
+    S: crate::filter_hook::SpatialFilter,
+    T: crate::filter_hook::VideoTemporalFilter,
+{
     #[cfg(feature = "nvenc")]
     {
         enabled::encode_video_nvenc_streaming_enabled(
@@ -3523,6 +3848,7 @@ where
             track_index,
             false,
             filter,
+            temporal,
             on_frame_encoded,
         )
     }
@@ -3536,6 +3862,7 @@ where
             mode,
             track_index,
             filter,
+            temporal,
             on_frame_encoded,
         );
         Err(PipelineError::GpuBackendFailed {
@@ -3556,6 +3883,7 @@ where
 /// Returns [`PipelineError::DecodeFailed`] / [`PipelineError::GpuBackendFailed`]
 /// when the `nvenc` feature is missing, NVDEC setup fails, caps reject the
 /// source, or NVENC fails.
+#[cfg(all(test, feature = "nvenc"))]
 pub(crate) fn encode_video_nvdec_nvenc_streaming<F>(
     source_track: &crate::video_container::ContainerTrack,
     track_packets: &[crate::video_container::ContainerPacket],
@@ -3567,6 +3895,42 @@ pub(crate) fn encode_video_nvdec_nvenc_streaming<F>(
 where
     F: FnMut() -> Result<(), PipelineError>,
 {
+    encode_video_nvdec_nvenc_streaming_with_filters(
+        source_track,
+        track_packets,
+        source_codec,
+        mode,
+        track_index,
+        &crate::filter_hook::NoopTemporalFilter,
+        on_frame_encoded,
+    )
+}
+
+/// NVDEC -> NVENC VRAM zero-copy with an optional temporal filter.
+///
+/// A temporal-only filter keeps the zero-copy path intact: dropped frames are
+/// never copied, uploaded or synchronised; duplicated frames reuse the one
+/// mapped NVDEC surface for several device-to-device copies with a single
+/// deferred unmap.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for missing NVENC support, NVDEC setup failures or
+/// temporal/encoder errors. No silent CPU fallback is ever performed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_video_nvdec_nvenc_streaming_with_filters<F, T>(
+    source_track: &crate::video_container::ContainerTrack,
+    track_packets: &[crate::video_container::ContainerPacket],
+    source_codec: fastconv_domain::VideoCodec,
+    mode: VideoEncodeMode,
+    track_index: usize,
+    temporal: &T,
+    on_frame_encoded: F,
+) -> Result<(EncodedVideoStream, u64, String), PipelineError>
+where
+    F: FnMut() -> Result<(), PipelineError>,
+    T: crate::filter_hook::VideoTemporalFilter,
+{
     #[cfg(feature = "nvenc")]
     {
         enabled::encode_video_nvdec_nvenc_streaming_enabled(
@@ -3575,6 +3939,7 @@ where
             source_codec,
             mode,
             track_index,
+            temporal,
             on_frame_encoded,
         )
     }
@@ -3587,6 +3952,7 @@ where
             source_codec,
             mode,
             track_index,
+            temporal,
             on_frame_encoded,
         );
         Err(PipelineError::GpuBackendFailed {
@@ -3658,6 +4024,7 @@ where
         track_index,
         true,
         &crate::filter_hook::NoopSpatialFilter,
+        &crate::filter_hook::NoopTemporalFilter,
         on_frame_encoded,
     )
 }

@@ -32,13 +32,15 @@ pub mod video_transcode;
 
 pub use audio::execute_audio_batch;
 pub use filter_hook::{
-    DecodedPixelFormat, NoopSpatialFilter, Nv12Destination, Nv12Source, PackedFilterResult,
-    PackedFormat, PackedSource, SpatialFilter, Yuv420Destination, Yuv420Source,
+    DecodedPixelFormat, NoopSpatialFilter, NoopTemporalFilter, Nv12Destination, Nv12Source,
+    PackedFilterResult, PackedFormat, PackedSource, RationalFps, SpatialFilter, TemporalEmission,
+    TemporalFrameTiming, TemporalStreamState, VideoTemporalFilter, Yuv420Destination, Yuv420Source,
 };
 pub use frames::{execute_frame_extraction, execute_frame_extraction_with_filter};
 pub use stack::{execute_frame_sequence, execute_frame_sequence_with_filter};
 pub use video_transcode::{
     execute_video_transcode_batch, execute_video_transcode_batch_with_filter,
+    execute_video_transcode_batch_with_filters,
 };
 
 /// True when this binary was built with NVENC support. The CLI passes this to
@@ -105,6 +107,10 @@ pub enum PipelineError {
     SpatialFilterFailed {
         reason: String,
     },
+    /// A caller-provided temporal filter failed or produced an invalid rate.
+    TemporalFilterFailed {
+        reason: String,
+    },
 }
 
 impl fmt::Display for PipelineError {
@@ -155,6 +161,9 @@ impl fmt::Display for PipelineError {
             Self::SpatialFilterFailed { reason } => {
                 write!(f, "spatial filter failed: {reason}")
             }
+            Self::TemporalFilterFailed { reason } => {
+                write!(f, "temporal filter failed: {reason}")
+            }
         }
     }
 }
@@ -173,7 +182,8 @@ impl Error for PipelineError {
             | Self::EmptyOutput(_)
             | Self::NoFramesSelected(_)
             | Self::WorkerPanicked
-            | Self::SpatialFilterFailed { .. } => None,
+            | Self::SpatialFilterFailed { .. }
+            | Self::TemporalFilterFailed { .. } => None,
         }
     }
 }
