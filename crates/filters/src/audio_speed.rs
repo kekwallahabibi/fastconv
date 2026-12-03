@@ -635,8 +635,11 @@ impl WsolaStage {
     /// clips, so smaller Hann grains with 50 % overlap are overlap-added at
     /// `hop * speed` analysis positions. Hann overlap-add preserves the input
     /// pitch while changing its duration; the analysis cursor wraps around the
-    /// clip so any target length can be produced. The previous decimating path
-    /// was a resampler and shifted the pitch by `speed`.
+    /// clip so any target length can be produced. For every grain after the
+    /// first, a small normalized-cross-correlation search picks the source
+    /// position whose first half best matches the previous grain's second
+    /// half, so the 50 % overlap region always combines in phase. The previous
+    /// decimating path was a resampler and shifted the pitch by `speed`.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
@@ -660,9 +663,18 @@ impl WsolaStage {
         let hops = target.saturating_add(hop.saturating_sub(1)) / hop;
         let mut acc = vec![0.0_f32; needed];
 
+        let mut previous_start = 0_usize;
         for index in 0..hops {
             let out_start = index.saturating_mul(hop);
-            let start = index.saturating_mul(analysis_step) % max_start;
+            let nominal = index.saturating_mul(analysis_step) % max_start;
+            // Grain 0 has no predecessor. Later grains are phase-aligned to
+            // the grain whose second half overlaps this one in the output;
+            // the nominal `hop * speed` position stays the timing anchor.
+            let start = if index == 0 {
+                nominal
+            } else {
+                self.best_short_start(nominal, previous_start, hop, frames, max_start)
+            };
             for offset in 0..win {
                 let frame = out_start.saturating_add(offset);
                 if frame >= target {
@@ -676,12 +688,127 @@ impl WsolaStage {
                     acc[slot] += self.samples[source * channels + channel] * weight;
                 }
             }
+            previous_start = start;
         }
         for &value in &acc {
             out.push(sanitize(value));
         }
         self.emitted = target as u64;
         Ok(())
+    }
+
+    /// Normalized cross-correlation between the previous grain's second half
+    /// and a candidate grain's first half. Both halves are `hop` frames long
+    /// and taken as mono mixdowns of wrapped source positions, using the same
+    /// statistic as [`Self::score_at`]. Returns `None` when either half is
+    /// flat or the correlation is degenerate, so silence keeps the nominal
+    /// placement. Reads only existing samples: no allocation and no change to
+    /// the byte cap.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Frame and channel counts are small bounded integers; the f64 round-trip only rescales a scale-invariant correlation"
+    )]
+    fn short_grain_correlation(
+        &self,
+        previous_start: usize,
+        candidate_start: usize,
+        hop: usize,
+        frames: usize,
+    ) -> Option<f64> {
+        let channels = self.channels;
+        let scale = 1.0 / channels as f64;
+        let length = hop as f64;
+        let mut sum_previous = 0.0_f64;
+        let mut sum_previous_sq = 0.0_f64;
+        let mut sum_candidate = 0.0_f64;
+        let mut sum_candidate_sq = 0.0_f64;
+        let mut cross = 0.0_f64;
+        for offset in 0..hop {
+            let previous_frame =
+                (previous_start.saturating_add(hop).saturating_add(offset)) % frames;
+            let candidate_frame = (candidate_start.saturating_add(offset)) % frames;
+            let previous_base = previous_frame.saturating_mul(channels);
+            let candidate_base = candidate_frame.saturating_mul(channels);
+            let mut previous = 0.0_f64;
+            let mut candidate = 0.0_f64;
+            for channel in 0..channels {
+                previous += f64::from(
+                    self.samples
+                        .get(previous_base.saturating_add(channel))
+                        .copied()
+                        .map_or(0.0, sanitize),
+                );
+                candidate += f64::from(
+                    self.samples
+                        .get(candidate_base.saturating_add(channel))
+                        .copied()
+                        .map_or(0.0, sanitize),
+                );
+            }
+            previous *= scale;
+            candidate *= scale;
+            sum_previous += previous;
+            sum_previous_sq += previous * previous;
+            sum_candidate += candidate;
+            sum_candidate_sq += candidate * candidate;
+            cross += previous * candidate;
+        }
+        let var_previous = sum_previous_sq - sum_previous * sum_previous / length;
+        let var_candidate = sum_candidate_sq - sum_candidate * sum_candidate / length;
+        if var_previous <= 1e-9 || var_candidate <= 1e-9 {
+            return None;
+        }
+        let covariance = cross - sum_previous * sum_candidate / length;
+        let denominator = (var_previous * var_candidate).sqrt();
+        if denominator <= 1e-9 {
+            return None;
+        }
+        Some(covariance / denominator)
+    }
+
+    /// Coarse-to-fine search for the phase-aligned grain start, mirroring
+    /// [`Self::find_best_start`] but over absolute positions inside the short
+    /// clip. The radius is one short hop so a full local period can be
+    /// reached; the nominal `hop * speed` step still sets the output timing.
+    fn best_short_start(
+        &self,
+        nominal: usize,
+        previous_start: usize,
+        hop: usize,
+        frames: usize,
+        max_start: usize,
+    ) -> usize {
+        let lo = nominal.saturating_sub(hop);
+        let hi = nominal.saturating_add(hop).min(max_start);
+        let mut best = nominal;
+        let mut best_score = f64::NEG_INFINITY;
+
+        let mut candidate = lo;
+        loop {
+            if let Some(score) =
+                self.short_grain_correlation(previous_start, candidate, hop, frames)
+                && score > best_score
+            {
+                best_score = score;
+                best = candidate;
+            }
+            if candidate >= hi {
+                break;
+            }
+            candidate = candidate.saturating_add(COARSE_STRIDE).min(hi);
+        }
+        let refine_lo = best.saturating_sub(COARSE_STRIDE).max(lo);
+        let refine_hi = best.saturating_add(COARSE_STRIDE).min(hi);
+        for refine in refine_lo..=refine_hi {
+            if let Some(score) = self.short_grain_correlation(previous_start, refine, hop, frames)
+                && score > best_score
+            {
+                best_score = score;
+                best = refine;
+            }
+        }
+        best
     }
 
     #[allow(
@@ -1289,6 +1416,22 @@ mod tests {
                 "frames {frames}: 1 kHz {original} vs 2 kHz {shifted}"
             );
         }
+    }
+
+    #[test]
+    fn short_clip_preserves_hundred_hertz_at_two_x() {
+        // 100 Hz at 48 kHz has a 480-frame period. At speed 2 the nominal
+        // grain step is also 480 frames, but grains overlap every 240 frames;
+        // without phase alignment the overlap adds opposite half-periods and
+        // produces a spurious 200 Hz component.
+        let input = tone(1_920, 100.0, 1);
+        let out = run(2.0, AudioSpeedMode::PreservePitch, 1, &input);
+        let original = magnitude(&out, 100.0);
+        let shifted = magnitude(&out, 200.0);
+        assert!(
+            original > shifted * 3.0,
+            "100 Hz {original} vs 200 Hz {shifted}"
+        );
     }
 
     #[test]

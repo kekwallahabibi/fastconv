@@ -387,6 +387,20 @@ fn video_changes_timing(video: &VideoFilterChain) -> bool {
     }
 }
 
+/// True only when the video chain applies an actual tempo change that execution
+/// can derive a non-unity audio speed from.
+///
+/// `ConformFps` is deliberately excluded: the derived speed is 1x when the
+/// target fps matches the source, so a kept audio track's explicit speed would
+/// be silently ignored. Validation has no source fps to *prove* a conform
+/// changes tempo, so only an explicit non-unity `Speed` qualifies.
+fn video_changes_audio_tempo(video: &VideoFilterChain) -> bool {
+    matches!(
+        video.temporal(),
+        Some(TemporalFilter::Speed { speed, .. }) if !speed.is_unity()
+    )
+}
+
 /// Whether the item has at least one source audio track.
 fn item_has_source_audio(item: &VideoTranscodeItem) -> bool {
     item.streams()
@@ -432,17 +446,20 @@ pub fn validate_video_transcode_item(
     }
     // A standalone audio speed chain has no execution path here: the video
     // worker supplies the audio speed from its temporal clock, so without a
-    // timing change the chain would be silently ignored and the track encoded
-    // at its original speed. Reject instead of writing a mis-timed file.
+    // proven tempo change the chain would be silently ignored and the track
+    // encoded at its original speed. A ConformFps alone cannot prove a
+    // non-unity tempo (25 -> 25 yields 1x), so reject rather than write a
+    // mis-timed file.
     if audio.speed().is_some()
-        && !video_changes_timing(video)
+        && !video_changes_audio_tempo(video)
         && (item.external_audio().is_some()
             || (matches!(item.audio_action(), AudioTrackAction::Encode(_))
                 && item_has_source_audio(item)))
     {
         return Err(FilterValidationError::UnsupportedAudioTiming {
             target: item.target().to_path_buf(),
-            reason: "audio speed needs a video speed or conform filter to drive the timing clock"
+            reason: "audio speed needs a non-unity video speed filter to drive the timing clock; \
+                     a conform filter cannot prove a tempo change"
                 .to_owned(),
         });
     }
@@ -1055,25 +1072,62 @@ mod tests {
             validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed),
             Err(FilterValidationError::UnsupportedAudioTiming { .. })
         ));
-        // Both time-changing video filters supply the override the chain needs.
-        for temporal in [
-            TemporalFilter::Speed {
-                speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
-                output_fps: None,
-            },
-            TemporalFilter::ConformFps {
-                fps: TargetFps::new(24.0).map_err(|err| err.to_string())?,
-            },
-        ] {
-            assert!(
-                validate_video_transcode_plan(&plan, &video_chain(Some(temporal)), &audio_speed)
-                    .is_ok()
-            );
-        }
+        // Only a real tempo change supplies the override the chain needs; a
+        // conform filter cannot prove one at validation time.
+        let speed = video_chain(Some(TemporalFilter::Speed {
+            speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
+            output_fps: None,
+        }));
+        assert!(validate_video_transcode_plan(&plan, &speed, &audio_speed).is_ok());
+        assert!(matches!(
+            validate_video_transcode_plan(
+                &plan,
+                &video_chain(Some(TemporalFilter::ConformFps {
+                    fps: TargetFps::new(24.0).map_err(|err| err.to_string())?,
+                })),
+                &audio_speed
+            ),
+            Err(FilterValidationError::UnsupportedAudioTiming { .. })
+        ));
         // With no kept audio track there is nothing to retime, so the chain is
         // inert and harmless.
         let dropped = transcode_plan_with_audio(encode_h264()?, AudioTrackAction::Drop)?;
         assert!(validate_video_transcode_plan(&dropped, &video_chain(None), &audio_speed).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn conform_only_cannot_drive_explicit_audio_speed() -> Result<(), String> {
+        let encoded = AudioTrackAction::Encode(
+            AudioEncodeConfig::new(TargetAudioCodec::Aac, AudioEncodeOptions::default())
+                .map_err(|err| err.to_string())?,
+        );
+        // A 25 fps source conformed to 25 fps derives a 1x speed at execution,
+        // so the requested 2x audio speed would be silently ignored. Validation
+        // has no source fps, so it must conservatively reject any conform-only
+        // chain carrying an explicit audio speed on a kept track.
+        let kept = transcode_plan_with_audio(encode_h264()?, encoded)?;
+        let audio_speed = AudioFilterChain::new(
+            Some(SpeedFactor::new(2.0).map_err(|err| err.to_string())?),
+            AudioSpeedMode::Resample,
+        )?;
+        let conform_25 = video_chain(Some(TemporalFilter::ConformFps {
+            fps: TargetFps::new(25.0).map_err(|err| err.to_string())?,
+        }));
+        assert!(matches!(
+            validate_video_transcode_plan(&kept, &conform_25, &audio_speed),
+            Err(FilterValidationError::UnsupportedAudioTiming { .. })
+        ));
+        // A real tempo change still drives the same explicit speed.
+        let speed = video_chain(Some(TemporalFilter::Speed {
+            speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
+            output_fps: None,
+        }));
+        assert!(validate_video_transcode_plan(&kept, &speed, &audio_speed).is_ok());
+        // Dropped audio leaves nothing to retime, so the conform-only chain is
+        // legal again.
+        let dropped = transcode_plan_with_audio(encode_h264()?, AudioTrackAction::Drop)?;
+        assert!(validate_video_transcode_plan(&dropped, &conform_25, &audio_speed).is_ok());
         Ok(())
     }
 

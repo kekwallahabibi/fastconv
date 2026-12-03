@@ -94,6 +94,25 @@ fn i32_sample_to_f32(value: i32) -> f32 {
     (f64::from(value) / 2_147_483_648.0) as f32
 }
 
+/// Checks the expected filter output against the decoded input that is still
+/// live when the output is reserved. Sizing each buffer separately can admit a
+/// file that then pins both allocations past the per-file budget.
+fn check_filtered_reserve_capacity(
+    decoded_len: usize,
+    expected_out: usize,
+    target: &Path,
+) -> Result<(), PipelineError> {
+    if decoded_len.saturating_add(expected_out) > MAX_F32_SAMPLES_PER_FILE {
+        return Err(PipelineError::DecodeFailed {
+            path: target.to_path_buf(),
+            reason: format!(
+                "filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn check_filtered_capacity(buf: &AudioWorkerBuffer, target: &Path) -> Result<(), PipelineError> {
     let cap_error = || PipelineError::DecodeFailed {
         path: target.to_path_buf(),
@@ -3549,6 +3568,13 @@ fn convert_item<F: AudioPcmFilter>(
             .min(u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX)),
         )
         .unwrap_or(MAX_F32_SAMPLES_PER_FILE);
+        // The decoded input stays live while the reserve pins the expected
+        // output, so reject their combined footprint before allocating.
+        check_filtered_reserve_capacity(
+            buf.samples_f32.len(),
+            expected_out_samples,
+            item.target(),
+        )?;
         buf.resampled_f32
             .try_reserve_exact(expected_out_samples)
             .map_err(|_| PipelineError::DecodeFailed {
@@ -3605,6 +3631,10 @@ fn convert_item<F: AudioPcmFilter>(
     }
     // Upmix last: extra planes are generated at the final sample rate.
     if wanted_channels > current_channels {
+        // A post-filter/resample swap left the decoded buffer's allocation in
+        // `resampled_f32`, and `clear()` retains it. Release it before the upmix
+        // allocates its larger output so both do not stay live at once.
+        buf.resampled_f32 = Vec::new();
         remix_channels_f32(current_channels, wanted_channels, buf, item.source())?;
     }
     let output_bytes = encode_audio(
@@ -3702,8 +3732,9 @@ fn retained_buffer_bytes(
 
 /// Largest pair of `f32` buffers that coexist while a filter is active. Filtering
 /// holds the decoded input and its output; resampling holds filtered input and
-/// resampled output; an upmix holds resampled input and final output. Admission
-/// and worker budgeting call this so they charge the same coexisting buffers.
+/// resampled output; an upmix holds its input and final output because the stale
+/// post-swap buffer is released first. Admission and worker budgeting call this
+/// so they charge the same coexisting buffers.
 fn filtered_f32_peak_bytes(
     source_bytes: u64,
     filtered_bytes: u64,
@@ -3802,8 +3833,10 @@ fn retained_buffer_bytes_with_filter<F: AudioPcmFilter>(
         && !video_track
         && explicit.is_none_or(|depth| depth == AudioBitDepth::Int32);
     let f32_cap = if filter.is_active() {
-        // Swapping keeps both f32 worker vectors allocated, so the retained set
-        // is the largest pair that coexisted in any filtering/resampling phase.
+        // Swapping keeps both f32 worker vectors allocated through filtering and
+        // resampling, so the retained set is their largest coexisting pair. The
+        // stale one is released before the upmix, which then holds only its input
+        // and final output.
         filtered_f32_peak_bytes(
             source_bytes,
             filtered_bytes,
@@ -5852,6 +5885,115 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn filtered_reserve_check_rejects_combined_decoded_and_expected_output() {
+        let path = Path::new("slow.wav");
+        let reason =
+            format!("filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit");
+        // 50M mono frames at 0.5x: each buffer fits on its own (50M and 100M
+        // samples), but their combined 150M must be rejected before the reserve.
+        let err = check_filtered_reserve_capacity(50_000_000, 100_000_000, path)
+            .err()
+            .unwrap_or_else(|| unreachable!("combined reserve must be rejected"));
+        match err {
+            PipelineError::DecodeFailed {
+                path: failed,
+                reason: message,
+            } => {
+                assert_eq!(failed, path);
+                assert_eq!(message, reason);
+            }
+            other => unreachable!("expected DecodeFailed, got {other:?}"),
+        }
+        assert!(check_filtered_reserve_capacity(50_000_000, 78_000_000, path).is_ok());
+        assert!(check_filtered_reserve_capacity(MAX_F32_SAMPLES_PER_FILE, 1, path).is_err());
+        assert!(
+            check_filtered_reserve_capacity(usize::MAX, usize::MAX, path).is_err(),
+            "saturating addition must not admit an overflowed reservation"
+        );
+    }
+
+    #[test]
+    fn upmix_releases_stale_post_swap_buffer() -> Result<(), PipelineError> {
+        struct CopyFilter;
+
+        impl AudioPcmFilter for CopyFilter {
+            type State = ();
+
+            fn is_active(&self) -> bool {
+                true
+            }
+
+            fn new_state(
+                &self,
+                _sample_rate: u32,
+                _channels: u16,
+                _speed_override: Option<f64>,
+            ) -> Result<Self::State, PipelineError> {
+                Ok(())
+            }
+
+            fn push(
+                &self,
+                _state: &mut Self::State,
+                pcm: &[f32],
+                out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                out.extend_from_slice(pcm);
+                Ok(())
+            }
+
+            fn finish(
+                &self,
+                _state: &mut Self::State,
+                _out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("filter-upmix");
+        let wav = dir.join("in.wav");
+        let out = dir.join("out.wav");
+        let data: Vec<u8> = (0..64_u16).flat_map(u16::to_le_bytes).collect();
+        let bytes = wav_bytes(&fmt_pcm(1, 48_000, 16), &data, &[]);
+        write_raw_wav(&wav, &bytes)?;
+        let item = item_direct_wav(wav, out.clone(), &bytes, 1, 48_000, 16);
+        let options = options_with(
+            AudioOutputFormat::Wav,
+            None,
+            Some(2),
+            AudioRateControl::Default,
+        );
+        let mut buf = AudioWorkerBuffer::new();
+        convert_item(
+            &item,
+            fastconv_domain::AudioExecutionMode::CpuWav,
+            &mut buf,
+            1,
+            &options,
+            &CopyFilter,
+        )?;
+        assert_eq!(wav_spec(&out)?.channels, 2);
+        assert!(
+            fs::metadata(&out)
+                .map_err(|source| PipelineError::Io {
+                    path: out.clone(),
+                    source,
+                })?
+                .len()
+                > 44,
+            "the upmixed WAV must carry samples, not just a header"
+        );
+        assert_eq!(
+            buf.resampled_f32.capacity(),
+            0,
+            "the post-swap decoded buffer must be released before the upmix"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

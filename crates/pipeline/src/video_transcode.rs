@@ -5,7 +5,7 @@
 //! then the tracks are interleaved and muxed through a crash-safe staging
 //! file. NVENC modes are routed to the GPU backend with no silent CPU fallback.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::fs;
 #[cfg(test)]
 use std::fs::{File, OpenOptions};
@@ -90,6 +90,9 @@ const MAX_DECODED_BYTES_PER_TRACK: u64 = 1_073_741_824;
 /// ~32 KB per stereo `f32` chunk: the decoded PCM working set stays bounded
 /// regardless of the source duration.
 const AUDIO_PCM_CHUNK_FRAMES: usize = 4_096;
+/// PTS differences below this are microsecond round-off, not a real hole in a
+/// PCM track's presentation timeline.
+const PCM_PTS_GAP_TOLERANCE_US: u64 = 1_000;
 /// `MAX_PCM_BYTES_PER_FILE / size_of::<f32>()` for filtered audio scratch.
 const AUDIO_FILTER_MAX_SAMPLES: usize = 128 * 1024 * 1024;
 const AUDIO_PACKET_BATCH_SIZE: usize = 32;
@@ -131,8 +134,17 @@ fn encode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
-fn decode_order(packets: &[ContainerPacket]) -> Vec<&ContainerPacket> {
-    let mut ordered: Vec<&ContainerPacket> = packets.iter().collect();
+/// Typed view of a borrowed-or-owned packet; the return type disambiguates
+/// `Borrow` from the blanket `Borrow<P> for P` implementation.
+fn borrowed_packet<P: Borrow<ContainerPacket>>(packet: &P) -> &ContainerPacket {
+    packet.borrow()
+}
+
+fn decode_order<P>(packets: &[P]) -> Vec<&ContainerPacket>
+where
+    P: Borrow<ContainerPacket>,
+{
+    let mut ordered: Vec<&ContainerPacket> = packets.iter().map(borrowed_packet).collect();
     ordered.sort_by_key(|packet| (packet.dts, packet.pts));
     ordered
 }
@@ -3464,16 +3476,97 @@ fn admit_kept_audio_timeline<A: AudioPcmFilter>(
     Ok(())
 }
 
+/// Microseconds of audio one PCM packet carries. Prefer the container duration;
+/// fall back to the payload length when a demuxer leaves `duration` unset so a
+/// real hole in the presentation timeline is still detected.
+fn pcm_packet_covered_us(packet: &ContainerPacket, track: &ContainerTrack) -> i64 {
+    if packet.duration > 0 {
+        return i64::try_from(packet.duration).unwrap_or(i64::MAX);
+    }
+    let Some(rate) = track.sample_rate.filter(|&rate| rate > 0) else {
+        return 0;
+    };
+    let Some(format) = track.pcm_format else {
+        return 0;
+    };
+    let bytes_per_frame = usize::from(format.bytes_per_sample())
+        .saturating_mul(usize::from(track.channels.unwrap_or(2).max(1)));
+    if bytes_per_frame == 0 {
+        return 0;
+    }
+    let frames = u64::try_from(packet.data.len() / bytes_per_frame).unwrap_or(u64::MAX);
+    i64::try_from(
+        frames
+            .saturating_mul(1_000_000)
+            .saturating_div(u64::from(rate)),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// Detects a hole between adjacent PCM packets on the demux timeline. The PCM
+/// decoder concatenates payloads without reproducing such holes, so stamping a
+/// presentation edit onto consecutive decoded frames would misplace (or drop)
+/// every segment after the hole.
+fn pcm_track_has_pts_gap(track: &ContainerTrack, packets: &[&ContainerPacket]) -> bool {
+    let tolerance = i64::try_from(PCM_PTS_GAP_TOLERANCE_US).unwrap_or(i64::MAX);
+    let mut previous_end: Option<i64> = None;
+    for packet in decode_order(packets) {
+        if previous_end.is_some_and(|end| packet.pts.saturating_sub(end) > tolerance) {
+            return true;
+        }
+        previous_end = Some(
+            packet
+                .pts
+                .saturating_add(pcm_packet_covered_us(packet, track))
+                .max(packet.pts),
+        );
+    }
+    false
+}
+
+/// Rejects a speed change combined with a PCM presentation edit when the source
+/// has PTS gaps. `transcode_audio_track_streaming` locates the edit window by
+/// numbering decoded frames from a continuous `frame_index`; a gapped source
+/// cannot be located that way, so writing it would silently produce a
+/// mis-timed or truncated audio track. The check runs before any worker starts.
+fn reject_gapped_pcm_edit_with_speed(
+    media: &ContainerMedia,
+    audio_action: AudioTrackAction,
+) -> Result<(), PipelineError> {
+    if audio_action == AudioTrackAction::Drop {
+        return Ok(());
+    }
+    for (index, track) in media.tracks.iter().enumerate() {
+        if track.codec != VideoCodec::Pcm || track.presentation_edit.is_none() {
+            continue;
+        }
+        let packets: Vec<&ContainerPacket> = media
+            .packets
+            .iter()
+            .filter(|packet| packet.track == index)
+            .collect();
+        if pcm_track_has_pts_gap(track, &packets) {
+            return Err(PipelineError::TemporalFilterFailed {
+                reason: "video speed change with a presentation edit cannot be applied to a gapped PCM source: decoded PCM has no PTS gaps, so audio would be mis-timed or dropped; use a gapless source or remove the edit (or pass --acodec none)".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Detects non-uniform presentation cadence from consecutive PTS deltas.
 /// Container microsecond rounding is tolerated; a long hold or mixed cadence
 /// is not. A stream like this cannot be described by its median-derived FPS,
 /// so a conform clock's "1 frame per source frame at target rate" timeline
 /// differs from the rate used to retime the audio.
-fn has_non_uniform_frame_durations(packets: &[ContainerPacket]) -> bool {
+fn has_non_uniform_frame_durations<P: Borrow<ContainerPacket>>(packets: &[P]) -> bool {
     if packets.len() < 3 {
         return false;
     }
-    let mut pts: Vec<i64> = packets.iter().map(|packet| packet.pts).collect();
+    let mut pts: Vec<i64> = packets
+        .iter()
+        .map(|packet| borrowed_packet(packet).pts)
+        .collect();
     pts.sort_unstable();
     let mut deltas: Vec<u64> = Vec::with_capacity(pts.len() - 1);
     for pair in pts.windows(2) {
@@ -3512,6 +3605,25 @@ fn speed_depends_on_source_fps<T: VideoTemporalFilter>(
     )
 }
 
+/// Timing-only view of borrowed packets for the shared FPS estimator. That
+/// estimator lives in `filter_hook` and takes an owned slice, so copy just the
+/// timing fields rather than duplicating each packet's payload before workers
+/// are dispatched.
+fn estimate_fps_from_packet_refs(packets: &[&ContainerPacket]) -> RationalFps {
+    let timing_only: Vec<ContainerPacket> = packets
+        .iter()
+        .map(|packet| ContainerPacket {
+            track: packet.track,
+            pts: packet.pts,
+            dts: packet.dts,
+            duration: packet.duration,
+            keyframe: packet.keyframe,
+            data: Vec::new(),
+        })
+        .collect();
+    estimate_source_rational_fps(&timing_only)
+}
+
 /// Enforces one shared video clock only for files whose audio survives, and
 /// rejects variable-frame-rate conform with kept audio before any worker runs.
 /// With no surviving audio each encoded video track may keep its own clock.
@@ -3530,16 +3642,29 @@ fn check_video_clocks_for_kept_audio<T: VideoTemporalFilter>(
         if !track.codec.is_video() {
             continue;
         }
-        let packets: Vec<ContainerPacket> = media
+        let packets: Vec<&ContainerPacket> = media
             .packets
             .iter()
             .filter(|packet| packet.track == index)
-            .cloned()
             .collect();
         let decode_packets =
             select_packets_for_presentation_edit(track.presentation_edit, &packets);
-        variable_frame_rate |= has_non_uniform_frame_durations(decode_packets);
-        let speed = temporal.effective_speed(estimate_source_rational_fps(decode_packets))?;
+        // Cadence is a property of visible frames only: a decode preroll
+        // keyframe retained for inter-frame decoding would otherwise look like
+        // a long first interval in an otherwise uniform track.
+        let is_visible = |packet: &ContainerPacket| {
+            track.presentation_edit.is_none_or(|edit| {
+                packet.pts >= edit.start_us
+                    && presentation_edit_end(edit).is_none_or(|end| packet.pts < end)
+            })
+        };
+        let visible: Vec<&ContainerPacket> = decode_packets
+            .iter()
+            .copied()
+            .filter(|packet| is_visible(packet))
+            .collect();
+        variable_frame_rate |= has_non_uniform_frame_durations(&visible);
+        let speed = temporal.effective_speed(estimate_fps_from_packet_refs(decode_packets))?;
         match first_speed {
             Some(first) if (speed - first).abs() > SpeedFactor::UNITY_EPSILON => {
                 return Err(PipelineError::TemporalFilterFailed {
@@ -3743,15 +3868,19 @@ fn presentation_edit_end(edit: TrackPresentation) -> Option<i64> {
 /// Selects the decode-ordered packet span needed to decode every visible frame
 /// in `edit`, including preceding reference frames back to the governing
 /// keyframe so inter-frame decoders (H.264/HEVC/AV1/VP9) never start mid-GOP.
-pub(crate) fn select_packets_for_presentation_edit(
+pub(crate) fn select_packets_for_presentation_edit<P>(
     edit: Option<TrackPresentation>,
-    packets: &[ContainerPacket],
-) -> &[ContainerPacket] {
+    packets: &[P],
+) -> &[P]
+where
+    P: Borrow<ContainerPacket>,
+{
     let Some(edit) = edit else {
         return packets;
     };
     let end_us = presentation_edit_end(edit);
-    let is_visible = |packet: &ContainerPacket| {
+    let is_visible = |packet: &P| {
+        let packet = borrowed_packet(packet);
         packet.pts >= edit.start_us && end_us.is_none_or(|end| packet.pts < end)
     };
     let Some(first_visible) = packets.iter().position(is_visible) else {
@@ -3763,20 +3892,20 @@ pub(crate) fn select_packets_for_presentation_edit(
         .unwrap_or(first_visible);
     let mut decode_start = packets[..=first_visible]
         .iter()
-        .rposition(|packet| packet.keyframe)
+        .rposition(|packet| borrowed_packet(packet).keyframe)
         .unwrap_or(0);
     // Open GOP: if a later B-frame in the visible window displays earlier than
     // the chosen keyframe, back up to the preceding keyframe too.
     if let Some(min_visible_pts) = packets[first_visible..=last_visible]
         .iter()
         .filter(|packet| is_visible(packet))
-        .map(|packet| packet.pts)
+        .map(|packet| borrowed_packet(packet).pts)
         .min()
     {
-        while decode_start > 0 && packets[decode_start].pts > min_visible_pts {
+        while decode_start > 0 && borrowed_packet(&packets[decode_start]).pts > min_visible_pts {
             decode_start = packets[..decode_start]
                 .iter()
-                .rposition(|packet| packet.keyframe)
+                .rposition(|packet| borrowed_packet(packet).keyframe)
                 .unwrap_or(0);
         }
     }
@@ -4413,6 +4542,10 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
             keeps_audio,
             speed_changed,
         )?;
+        // A gapped PCM source with an edit cannot be located by the decoded
+        // frame index used to apply a speed change; refuse before any worker
+        // starts instead of silently mis-timing the audio.
+        reject_gapped_pcm_edit_with_speed(&media, item.audio_action())?;
     }
     // One file-level origin for every track: copied/NVENC packets carry source
     // timestamps, while CPU-encoded video and decoded audio start at zero
@@ -5602,6 +5735,103 @@ mod tests {
             Err(PipelineError::TemporalFilterFailed { .. })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn edit_preroll_keyframe_does_not_break_visible_cadence() -> Result<(), PipelineError> {
+        let edit = TrackPresentation {
+            start_us: 200_000,
+            duration_us: None,
+        };
+        let mut media = ContainerMedia::default();
+        media.tracks.push(ContainerTrack {
+            codec: VideoCodec::H264,
+            width: None,
+            height: None,
+            channels: None,
+            sample_rate: None,
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            presentation_edit: Some(edit),
+            pcm_format: None,
+        });
+        // A preroll keyframe at 0 ms, then four uniform 25 fps visible frames.
+        for pts in [0_i64, 200_000, 240_000, 280_000, 320_000] {
+            media.packets.push(ContainerPacket {
+                track: 0,
+                pts,
+                dts: pts,
+                duration: 40_000,
+                keyframe: pts == 0,
+                data: Vec::new(),
+            });
+        }
+        let packets: Vec<&ContainerPacket> = media.packets.iter().collect();
+        let decode = select_packets_for_presentation_edit(Some(edit), &packets);
+        assert_eq!(decode.len(), 5, "the preroll keyframe must stay decodable");
+        let visible: Vec<&ContainerPacket> = decode
+            .iter()
+            .copied()
+            .filter(|packet| packet.pts >= edit.start_us)
+            .collect();
+        assert_eq!(visible.len(), 4);
+        assert!(!has_non_uniform_frame_durations(&visible));
+        check_video_clocks_for_kept_audio(
+            &media,
+            &RateDependentTemporal {
+                target: RationalFps::new(30, 1)?,
+            },
+            RationalFps::new(25, 1)?,
+            true,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn gapped_pcm_edit_with_speed_change_is_rejected_before_workers() {
+        let edit = TrackPresentation {
+            start_us: 500_000,
+            duration_us: Some(40_000),
+        };
+        let audio = AudioTrackAction::Encode(default_config(TargetAudioCodec::Opus));
+        // 40 ms of mono S16 PCM: the second packet starts at 1 s, leaving the
+        // edit window (0.50-0.54 s) entirely inside the hole.
+        let data = vec![0_u8; 1_920 * 2];
+        let mut media = ContainerMedia::default();
+        media.tracks.push(ContainerTrack {
+            codec: VideoCodec::Pcm,
+            width: None,
+            height: None,
+            channels: Some(1),
+            sample_rate: Some(48_000),
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            presentation_edit: Some(edit),
+            pcm_format: Some(PcmFormat::S16Le),
+        });
+        for pts in [0_i64, 1_000_000] {
+            media.packets.push(ContainerPacket {
+                track: 0,
+                pts,
+                dts: pts,
+                duration: 40_000,
+                keyframe: true,
+                data: data.clone(),
+            });
+        }
+        assert!(matches!(
+            reject_gapped_pcm_edit_with_speed(&media, audio),
+            Err(PipelineError::TemporalFilterFailed { reason })
+                if reason.contains("gapped PCM")
+        ));
+        // Gapless sources, edits absent, and dropped audio keep the old path.
+        media.tracks[0].presentation_edit = None;
+        assert!(reject_gapped_pcm_edit_with_speed(&media, audio).is_ok());
+        media.tracks[0].presentation_edit = Some(edit);
+        assert!(reject_gapped_pcm_edit_with_speed(&media, AudioTrackAction::Drop).is_ok());
+        media.packets[1].pts = 40_000;
+        media.packets[1].dts = 40_000;
+        assert!(reject_gapped_pcm_edit_with_speed(&media, audio).is_ok());
     }
 
     #[test]
