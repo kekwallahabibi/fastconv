@@ -433,11 +433,11 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
         })?;
     // `opaque_video_pixels` flattens grayscale, alpha and translucent RGBA
     // into a third live RGB buffer while `pixel_buf` still holds the decoded
-    // pixels. The decoded format and alpha are only known after decode, so
-    // charge the flatten buffer conservatively at admission time; the opaque
-    // path simply uses a smaller share of the reserved headroom.
-    let flatten_scratch = u64::from(max_source_width)
-        .checked_mul(u64::from(max_source_height))
+    // pixels. Every frame is rejected unless it already matches the plan target
+    // before this step, so the flatten buffer is target-sized; using source
+    // dimensions would falsely reject stacks that downscale large sources.
+    let flatten_scratch = u64::from(dimensions.width().get())
+        .checked_mul(u64::from(dimensions.height().get()))
         .and_then(|pixels| pixels.checked_mul(3))
         .ok_or_else(|| PipelineError::EncodeFailed {
             path: plan.target_path().to_path_buf(),
@@ -453,10 +453,25 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
     } else {
         0
     };
+    // An active spatial filter writes into its own reusable packed destination;
+    // `workspace_bytes` excludes that destination by contract, so charge it
+    // here at a 4-byte-per-pixel upper bound.
+    let filter_destination = if filter.is_active() {
+        u64::from(dimensions.width().get())
+            .checked_mul(u64::from(dimensions.height().get()))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| PipelineError::EncodeFailed {
+                path: plan.target_path().to_path_buf(),
+                reason: "video filter destination size overflow".to_owned(),
+            })?
+    } else {
+        0
+    };
     let external_working_bytes = plane_bytes
         .saturating_add(packed_scratch)
         .saturating_add(flatten_scratch)
-        .saturating_add(filter_workspace);
+        .saturating_add(filter_workspace)
+        .saturating_add(filter_destination);
     // Reject before opening any source file: a later, larger frame must not
     // be able to allocate scratch past the per-track budget.
     if external_working_bytes > STREAMING_VIDEO_MEMORY_CAP_BYTES {

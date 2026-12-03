@@ -5452,14 +5452,31 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             source_packets,
                             |decoded| {
                                 // Track metadata can undercharge a packet whose
-                                // coded dimensions differ (e.g. MJPEG). Re-admit
-                                // the decoder's live scratch at the real geometry
-                                // against the same per-track cap before the
-                                // frame reaches the encoder's fixed pool.
-                                encoder.charge_external_bytes(streaming_source_working_bytes(
-                                    decoded.width,
-                                    decoded.height,
-                                ))?;
+                                // coded dimensions differ (e.g. MJPEG). Charge
+                                // the decoder scratch together with the retained
+                                // filter destination and live workspace BEFORE
+                                // the temporal gate, so a dropped frame cannot
+                                // bypass the combined per-track reservation.
+                                let (target_width, target_height) = if filter.is_active() {
+                                    filter.target_dimensions(decoded.width, decoded.height)?
+                                } else {
+                                    (decoded.width, decoded.height)
+                                };
+                                let combined_working_bytes =
+                                    streaming_source_working_bytes(decoded.width, decoded.height)
+                                        .saturating_add(estimated_plane_bytes(
+                                            target_width,
+                                            target_height,
+                                            1,
+                                        ))
+                                        .saturating_add(frame_yuv_bytes_destination(&destination))
+                                        .saturating_add(filter.workspace_bytes(
+                                            decoded.width,
+                                            decoded.height,
+                                            target_width,
+                                            target_height,
+                                        ));
+                                encoder.charge_external_bytes(combined_working_bytes)?;
                                 decoded_frames = decoded_frames.saturating_add(1);
                                 if decoded_frames.is_multiple_of(16) {
                                     drain_audio_nonblocking(
@@ -5504,8 +5521,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                     None
                                 };
                                 let (out_width, out_height, y, u, v) = if filter.is_active() {
-                                    let (width, height) =
-                                        filter.target_dimensions(decoded.width, decoded.height)?;
+                                    let (width, height) = (target_width, target_height);
                                     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
                                         return Err(encode_error(
                                             source,
@@ -5514,28 +5530,10 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                             ),
                                         ));
                                     }
-                                    // A hostile upscale must not allocate past
-                                    // the cap. Charge source scratch, the
-                                    // destination planes and filter scratch
-                                    // together before the resize runs.
-                                    let live_working_bytes = streaming_source_working_bytes(
-                                        decoded.width,
-                                        decoded.height,
-                                    )
-                                    .saturating_add(estimated_plane_bytes(width, height, 1))
-                                    .saturating_add(frame_yuv_bytes_destination(&destination))
-                                    .saturating_add(filter.workspace_bytes(
-                                        decoded.width,
-                                        decoded.height,
-                                        width,
-                                        height,
-                                    ));
-                                    enforce_decoded_budget(source, live_working_bytes)?;
-                                    // The filter destination and private scratch
-                                    // are charged to the same streaming cap as
-                                    // the decoder bytes, not just the 1 GiB
-                                    // full-clip guard.
-                                    encoder.charge_external_bytes(live_working_bytes)?;
+                                    // The combined live set was already admitted
+                                    // before the temporal gate, including for
+                                    // dropped frames. It also bounds this resize.
+                                    enforce_decoded_budget(source, combined_working_bytes)?;
                                     filter.filter_yuv420(
                                         &mut filter_state,
                                         &mut destination,

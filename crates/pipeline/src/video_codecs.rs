@@ -2427,6 +2427,7 @@ pub(crate) fn encode_video_cpu_with_fps(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
 
@@ -3859,39 +3860,50 @@ mod tests {
 
     #[test]
     fn streaming_encoder_drop_after_mid_stream_error_never_hangs() -> Result<(), PipelineError> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<Result<(), PipelineError>>();
         thread::spawn(move || {
-            let frames = smooth_frames(64, 48, 8);
-            let mut encoder = CpuVideoStreamEncoder::with_default_memory_cap(
-                Path::new("drop-abort"),
-                VideoEncodeMode::CpuH264 {
-                    rate_control: VideoRateControl::DEFAULT,
-                },
-                0,
-                25,
-                1,
-                0,
-            );
-            for frame in &frames {
-                encoder.push_frame(frame.as_ref())?;
-            }
-            // Actually exercise the mid-stream failure path: a dimension
-            // change must be reported before the encoder is torn down.
-            let mut resized = smooth_frames(66, 48, 1);
-            resized[0].pts_us = 8 * 20_000;
-            if !matches!(
-                encoder.push_frame(resized[0].as_ref()),
-                Err(PipelineError::EncodeFailed { ref reason, .. })
-                    if reason.contains("dimensions change mid-stream")
-            ) {
-                return Err(PipelineError::WorkerPanicked);
-            }
-            // Drop without `finish`: workers must be aborted and joined.
-            drop(encoder);
-            tx.send(()).map_err(|_| PipelineError::WorkerPanicked)
+            let outcome = (|| -> Result<(), PipelineError> {
+                let frames = smooth_frames(64, 48, 8);
+                let mut encoder = CpuVideoStreamEncoder::with_default_memory_cap(
+                    Path::new("drop-abort"),
+                    VideoEncodeMode::CpuH264 {
+                        rate_control: VideoRateControl::DEFAULT,
+                    },
+                    0,
+                    25,
+                    1,
+                    0,
+                );
+                for frame in &frames {
+                    encoder.push_frame(frame.as_ref())?;
+                }
+                // Actually exercise the mid-stream failure path: a dimension
+                // change must be reported before the encoder is torn down.
+                let mut resized = smooth_frames(66, 48, 1);
+                resized[0].pts_us = 8 * 20_000;
+                if !matches!(
+                    encoder.push_frame(resized[0].as_ref()),
+                    Err(PipelineError::EncodeFailed { ref reason, .. })
+                        if reason.contains("dimensions change mid-stream")
+                ) {
+                    return Err(PipelineError::DecodeFailed {
+                        path: PathBuf::from("drop-abort"),
+                        reason: "dimension-change error was not reported".to_owned(),
+                    });
+                }
+                // Drop without `finish`: workers must be aborted and joined.
+                drop(encoder);
+                Ok(())
+            })();
+            let _ = tx.send(outcome);
         });
-        rx.recv_timeout(std::time::Duration::from_secs(20))
-            .map_err(|_| PipelineError::WorkerPanicked)
+        match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(outcome) => outcome,
+            Err(_) => Err(PipelineError::DecodeFailed {
+                path: PathBuf::from("drop-abort"),
+                reason: "teardown test worker timed out".to_owned(),
+            }),
+        }
     }
 
     #[test]

@@ -44,9 +44,10 @@ const CODEC_WORKING_HEADROOM_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Compressed GOP output scratch charged per H.264 parallel worker on top of
 /// `EncoderConfig::memory_estimate().total`, which already covers reference
-/// frames, picture planes, MB arrays and coder state. Two megabytes covers the
-/// Annex-B access units a worker holds while handing a GOP back.
-const H264_WORKER_OUTPUT_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
+/// frames, picture planes, MB arrays and coder state. A 60-frame 1080p60
+/// Quality GOP is ~4 MiB at quality 80; 8 MiB bounds the live access units a
+/// worker holds while handing a GOP back without rejecting ordinary streams.
+const H264_WORKER_OUTPUT_HEADROOM_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A borrowed view of one decoded 8-bit planar 4:2:0 frame. No allocation and
 /// no ownership transfer: a producer may keep the frame elsewhere while the
