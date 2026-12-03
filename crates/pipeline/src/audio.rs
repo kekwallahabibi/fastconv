@@ -171,6 +171,11 @@ impl AudioWorkerBuffer {
         self.samples_f32.clear();
         self.samples_i16.clear();
         self.samples_i32.clear();
+        // After a filtered item the swap leaves the previous decoded allocation
+        // in `resampled_f32`; `clear()` would keep it across every later item,
+        // so two large items in one worker could pin both buffers at once.
+        // Per-item admission already reserves this scratch, so drop it here.
+        self.resampled_f32 = Vec::new();
     }
 
     /// Drops every retained PCM allocation. `clear()` keeps capacity, so a
@@ -4442,6 +4447,21 @@ mod tests {
         assert_eq!(buffer.decoded_len(), 0);
         assert_eq!(buffer.samples_i16.len(), 0);
         assert!(buffer.capacity_of_samples() >= capacity);
+    }
+
+    #[test]
+    fn reset_releases_filtered_scratch_between_items() {
+        let mut buffer = AudioWorkerBuffer::new();
+        buffer.resampled_f32.extend_from_slice(&vec![0.5_f32; 1024]);
+        assert!(buffer.resampled_f32.capacity() >= 1024);
+        // Decoded input capacity is reused across items, but the filtered
+        // scratch must not pin the previous item's allocation.
+        buffer.samples_f32.extend_from_slice(&vec![0.25_f32; 1024]);
+        let decoded_capacity = buffer.samples_f32.capacity();
+        buffer.reset();
+        assert_eq!(buffer.resampled_f32.capacity(), 0);
+        assert!(buffer.samples_f32.capacity() >= decoded_capacity);
+        assert_eq!(buffer.samples_f32.len(), 0);
     }
 
     #[test]
