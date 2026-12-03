@@ -23,6 +23,7 @@ use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
 use crate::gpu::nvenc::encode_stack_nvenc_streaming;
 use crate::staging::StagingTarget;
 use crate::video_anim::{AnimFrameInfo, encode_animation_stream_bounded, pixels_to_yuv420};
+use crate::video_codecs::STREAMING_VIDEO_MEMORY_CAP_BYTES;
 use crate::video_container::{ContainerMedia, mux_video};
 use crate::video_transcode::enforce_decoded_budget;
 
@@ -383,8 +384,8 @@ fn finish_execution(
     ))
 }
 
-/// CPU video stacks: budget every decoded frame up front, then decode and
-/// convert one image at a time into a bounded `Yuv420Frame` list.
+/// CPU video stacks: budget the live single-frame working set up front, then
+/// decode, filter and push one image at a time into the streaming encoder.
 #[allow(
     clippy::too_many_lines,
     reason = "budget, per-frame normalization and encoding form one bounded stack pipeline"
@@ -406,26 +407,62 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
             path: plan.target_path().to_path_buf(),
             reason: "video frame size overflow".to_owned(),
         })?;
-    let total_bytes = plane_bytes
-        .checked_mul(plan.frame_count().get())
+    // A hostile 40k x 40k single frame must be rejected before any source file
+    // is opened. The streaming path never retains a whole clip, so the live
+    // working set is one frame plus its decode/filter scratch.
+    enforce_decoded_budget(plan.target_path(), plane_bytes)?;
+
+    // Charge the stack's reusable decode/filter buffers to the same per-track
+    // cap as the streaming encoder's pool, so a packed upscale cannot allocate
+    // past the ceiling that the encoder itself enforces. Scan every frame's
+    // declared source geometry here: using only the first frame would let a
+    // later, larger source undercharge its packed and filter scratch.
+    let mut max_source_width = dimensions.width().get();
+    let mut max_source_height = dimensions.height().get();
+    for frame in plan.frames() {
+        let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
+        max_source_width = max_source_width.max(source_dimensions.width().get());
+        max_source_height = max_source_height.max(source_dimensions.height().get());
+    }
+    let packed_scratch = u64::from(max_source_width)
+        .checked_mul(u64::from(max_source_height))
+        .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| PipelineError::EncodeFailed {
             path: plan.target_path().to_path_buf(),
-            reason: "decoded stack size overflow".to_owned(),
+            reason: "video packed scratch size overflow".to_owned(),
         })?;
-    enforce_decoded_budget(plan.target_path(), total_bytes)?;
-
-    let capacity =
-        usize::try_from(plan.frame_count().get()).map_err(|_| PipelineError::EncodeFailed {
+    let filter_workspace = if filter.is_active() {
+        filter.workspace_bytes(
+            max_source_width,
+            max_source_height,
+            dimensions.width().get(),
+            dimensions.height().get(),
+        )
+    } else {
+        0
+    };
+    let external_working_bytes = plane_bytes
+        .saturating_add(packed_scratch)
+        .saturating_add(filter_workspace);
+    // Reject before opening any source file: a later, larger frame must not
+    // be able to allocate scratch past the per-track budget.
+    if external_working_bytes > STREAMING_VIDEO_MEMORY_CAP_BYTES {
+        return Err(PipelineError::DecodeFailed {
             path: plan.target_path().to_path_buf(),
-            reason: "stack frame count exceeds addressable memory".to_owned(),
-        })?;
-    let mut frames = Vec::new();
-    frames
-        .try_reserve_exact(capacity)
-        .map_err(|_| PipelineError::EncodeFailed {
-            path: plan.target_path().to_path_buf(),
-            reason: "cannot allocate decoded stack frame list".to_owned(),
-        })?;
+            reason: format!(
+                "video stack needs {external_working_bytes} bytes, exceeding the {STREAMING_VIDEO_MEMORY_CAP_BYTES}-byte per-track budget"
+            ),
+        });
+    }
+    let (fps_num, fps_den) = plan.fps().rational();
+    let mut encoder = crate::video_codecs::CpuVideoStreamEncoder::with_default_memory_cap(
+        plan.target_path(),
+        mode,
+        0,
+        fps_num,
+        fps_den,
+        external_working_bytes,
+    );
     let mut file_bytes = Vec::new();
     let mut pixel_buf = Vec::new();
     let mut flat = Vec::new();
@@ -486,7 +523,7 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
         }
         let (pixels, channels) = opaque_video_pixels(frame.source(), format, decoded, &mut flat)?;
         let (pts_us, duration_us) = frame_timing(plan.fps(), u64::try_from(index).unwrap_or(0));
-        frames.push(pixels_to_yuv420(
+        let frame = pixels_to_yuv420(
             AnimFrameInfo {
                 width,
                 height,
@@ -496,10 +533,11 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
             },
             pixels,
             usize::from(channels),
-        )?);
+        )?;
+        encoder.push_frame(frame.as_ref())?;
     }
 
-    let stream = crate::video_codecs::encode_video_cpu(plan.target_path(), &frames, mode, 0)?;
+    let stream = encoder.finish()?;
     let staging = StagingTarget::create_with_handle(plan.target_path(), 0)?;
     mux_video(
         staging.file()?,

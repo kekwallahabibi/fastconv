@@ -7,40 +7,41 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::thread;
 
-use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoQuality, VideoRateControl};
-use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
+use fastconv_domain::{VideoCodec, VideoQuality};
+#[cfg(test)]
+use fastconv_domain::{VideoEncodeMode, VideoRateControl};
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
-use rav1e::color::ChromaSampling;
-use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
-use rusty_h264::{
-    Decoder as H264Decoder, Encoder as H264Encoder, EncoderConfig as H264EncoderConfig,
-    Preset as H264Preset, YuvFrame as H264YuvFrame, YuvPlanes as H264YuvPlanes,
-};
+use rusty_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 use rusty_h265::Decoder as HevcDecoder;
-use rusty_vp9::{
-    DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder, Vp9Encoder, Vp9EncoderConfig,
-};
-use yuv::{YuvPlanarImage, YuvRange as SimdYuvRange, YuvStandardMatrix};
+use rusty_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
+use yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::PipelineError;
+#[cfg(test)]
 use crate::filter_hook::RationalFps;
 use crate::video_bitstream::{
-    annex_b_to_avcc, annex_b_to_hvcc, avcc_to_annex_b, extract_av1c_from_obu,
-    extract_avcc_from_annex_b, extract_hvcc_from_annex_b, hvcc_to_annex_b,
-    is_h264_keyframe_annex_b,
+    avcc_to_annex_b, extract_av1c_from_obu, extract_avcc_from_annex_b, extract_hvcc_from_annex_b,
+    hvcc_to_annex_b, is_h264_keyframe_annex_b,
 };
-use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
+#[cfg(test)]
+use crate::video_container::US_TIMESCALE;
+use crate::video_container::{ContainerPacket, ContainerTrack};
+
+// Streaming CPU encoding lives in its own file but every public item is
+// re-exported here so the historical `video_codecs::*` paths stay valid.
+#[path = "video_streaming.rs"]
+pub(crate) mod video_streaming_enc;
+
+pub(crate) use video_streaming_enc::{
+    CpuVideoStreamEncoder, STREAMING_VIDEO_MEMORY_CAP_BYTES, Yuv420FrameRef,
+};
 
 /// Uniform decoded video frame: 8-bit planar YUV 4:2:0 with exact timestamps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +133,7 @@ fn require_even(path: &Path, width: u32, height: u32) -> Result<(), PipelineErro
 /// Copies a strided plane into a tightly packed 8-bit plane, narrowing
 /// higher bit depths with a plain MSB shift as required by 4:2:0 8-bit output.
 // Every plane's geometry is passed explicitly so extraction needs no wrapper type.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn copy_plane_u16(
     src: &[u16],
@@ -167,6 +169,7 @@ fn copy_plane_u16(
 
 /// Copies a strided byte plane into a tightly packed 8-bit plane.
 // Every plane's geometry is passed explicitly so extraction needs no wrapper type.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn copy_plane_u8(
     src: &[u8],
@@ -430,6 +433,7 @@ fn mjpeg_decode_rgb(
     Ok((info.width, info.height))
 }
 
+#[cfg(test)]
 fn h264_frame(frame: H264YuvFrame, pts_us: i64, duration_us: u64) -> Yuv420Frame {
     Yuv420Frame {
         width: u32::try_from(frame.width).unwrap_or(u32::MAX),
@@ -443,6 +447,7 @@ fn h264_frame(frame: H264YuvFrame, pts_us: i64, duration_us: u64) -> Yuv420Frame
     }
 }
 
+#[cfg(test)]
 fn hevc_frame(
     frame: &rusty_h265::Frame,
     pts_us: i64,
@@ -547,6 +552,7 @@ fn hevc_picture_duration(
         .map_or(fallback, |packet| packet.duration)
 }
 
+#[cfg(test)]
 fn av1_frame(
     frame: &rav1d_safe::src::managed::Frame,
     pts_us: i64,
@@ -647,6 +653,7 @@ fn av1_frame(
     })
 }
 
+#[cfg(test)]
 fn vp9_plane(
     src: &[u8],
     stride: usize,
@@ -678,6 +685,7 @@ fn vp9_plane(
     Ok(out)
 }
 
+#[cfg(test)]
 fn vp9_frame(
     frame: &Vp9DecodedFrame,
     duration_us: u64,
@@ -737,6 +745,7 @@ fn suffix_min_pts(ordered: &[&ContainerPacket]) -> Vec<i64> {
 /// any remaining decode-order packet. At the 16-frame DPB cap an unproven
 /// order is rejected explicitly instead of emitting a frame a later picture
 /// could still precede.
+#[cfg(test)]
 fn drain_ready_h264_reorder_vec(
     path: &Path,
     reorder: &mut Vec<Yuv420Frame>,
@@ -766,6 +775,7 @@ fn drain_ready_h264_reorder_vec(
 }
 
 /// Emits remaining buffered H.264 frames in presentation order at EOF.
+#[cfg(test)]
 fn flush_h264_reorder_vec(reorder: &mut Vec<Yuv420Frame>, frames: &mut Vec<Yuv420Frame>) {
     reorder.sort_by_key(|frame| frame.pts_us);
     frames.append(reorder);
@@ -779,6 +789,7 @@ fn has_b_frame_reordering(ordered: &[&ContainerPacket]) -> bool {
 /// frames. Every failure is explicit; unsupported codecs are rejected.
 // One branch per codec keeps decode-order and timestamp handling explicit.
 #[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn decode_video_track(
     path: &Path,
     track: &ContainerTrack,
@@ -2236,6 +2247,7 @@ where
 
 /// Deep-copies one decoded frame, used only for frames that survive the
 /// temporal filter.
+#[cfg(test)]
 pub(crate) fn clone_yuv420_frame(frame: &Yuv420Frame) -> Yuv420Frame {
     Yuv420Frame {
         width: frame.width,
@@ -2306,112 +2318,6 @@ fn split_annex_b_access_units(data: &[u8], hevc: bool) -> Vec<Vec<u8>> {
     units
 }
 
-fn frame_pts(frame: &Yuv420Frame, index: usize, fps_num: u32, fps_den: u32) -> i64 {
-    if frame.pts_us > i64::from(i32::MIN) {
-        return frame.pts_us;
-    }
-    let ticks = u64::try_from(index)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(u64::from(fps_den))
-        .saturating_mul(u64::from(US_TIMESCALE))
-        / u64::from(fps_num.max(1));
-    i64::try_from(ticks).unwrap_or(i64::MAX)
-}
-
-// All packet metadata is passed explicitly to avoid an extra builder type.
-#[allow(clippy::too_many_arguments)]
-fn make_stream(
-    path: &Path,
-    track_index: usize,
-    codec: VideoCodec,
-    width: u32,
-    height: u32,
-    config: Vec<u8>,
-    units: Vec<(Vec<u8>, bool)>,
-    frames: &[Yuv420Frame],
-    fps_num: u32,
-    fps_den: u32,
-) -> Result<EncodedVideoStream, PipelineError> {
-    let mut track = ContainerTrack {
-        codec,
-        width: u16::try_from(width).ok(),
-        height: u16::try_from(height).ok(),
-        channels: None,
-        sample_rate: None,
-        config,
-        timescale: US_TIMESCALE,
-        presentation_edit: None,
-        pcm_format: None,
-    };
-    let mut packets = Vec::with_capacity(units.len());
-    let base_pts = frames
-        .first()
-        .filter(|frame| frame.pts_us > i64::from(i32::MIN))
-        .map_or(0, |frame| frame.pts_us);
-    let mut prev_pts: Option<i64> = None;
-    for (index, (data, keyframe)) in units.into_iter().enumerate() {
-        let frame = frames.get(index).or_else(|| frames.last());
-        let (frame_pts_us, duration_us) = frame.map_or(
-            (
-                0,
-                u64::from(fps_den).saturating_mul(1_000_000) / u64::from(fps_num.max(1)),
-            ),
-            |frame| {
-                (
-                    frame_pts(frame, index, fps_num, fps_den),
-                    frame.duration_us.max(1),
-                )
-            },
-        );
-        let raw_pts = frame_pts_us.saturating_sub(base_pts).max(0);
-        // Packets are sorted by DTS before muxing; strictly increasing times
-        // keep decoded TS/HEVC frames from being reordered out of encode order.
-        let min_step = i64::try_from(duration_us).unwrap_or(1).max(1);
-        let pts_us = match prev_pts {
-            None => 0,
-            Some(prev) => {
-                if raw_pts > prev {
-                    raw_pts
-                } else {
-                    prev.saturating_add(min_step)
-                }
-            }
-        };
-        prev_pts = Some(pts_us);
-        if track.config.is_empty()
-            && keyframe
-            && let Some(config) = match codec {
-                VideoCodec::H264 => extract_avcc_from_annex_b(&data),
-                VideoCodec::Hevc => extract_hvcc_from_annex_b(&data),
-                VideoCodec::Av1 => extract_av1c_from_obu(&data),
-                _ => None,
-            }
-        {
-            track.config = config;
-        }
-        let payload = match codec {
-            VideoCodec::H264 => annex_b_to_avcc(&data),
-            VideoCodec::Hevc => annex_b_to_hvcc(&data),
-            _ => data,
-        };
-        if payload.is_empty() {
-            return Err(encode_error(path, "encoder produced an empty access unit"));
-        }
-        packets.push(ContainerPacket {
-            track: track_index,
-            pts: pts_us,
-            dts: pts_us,
-            duration: duration_us.max(1),
-            keyframe,
-            data: payload,
-        });
-    }
-    if packets.is_empty() {
-        return Err(encode_error(path, "encoder produced no video packets"));
-    }
-    Ok(EncodedVideoStream { track, packets })
-}
-
 fn quality_to_h264_qp(quality: VideoQuality) -> u8 {
     let inv = u32::from(100_u8.saturating_sub(quality.get()));
     // Higher quality must mean a lower QP, matching the NVENC curve.
@@ -2439,407 +2345,11 @@ fn h264_access_units(annex_b: &[u8]) -> H264Units {
         .collect()
 }
 
-/// Encodes independent GOPs concurrently. Every worker owns its encoder but
-/// only borrows the source frames, so no plane data is cloned. GOPs are
-/// collected back into display order before muxing. The scoped worker body,
-/// error collection and ordered reassembly belong together: splitting them
-/// would obscure the zero-copy borrow and the join-before-drain lifecycle.
-#[allow(clippy::too_many_lines)]
-fn cpu_h264_parallel_gops(
-    path: &Path,
-    frames: &[Yuv420Frame],
-    w: usize,
-    h: usize,
-    gop_size: usize,
-    config: &H264EncoderConfig,
-) -> Result<Vec<(Vec<u8>, bool)>, PipelineError> {
-    let gop_count = frames.len().div_ceil(gop_size);
-    let workers = thread::available_parallelism()
-        .unwrap_or(NonZeroUsize::MIN)
-        .get()
-        .min(gop_count)
-        .min(8);
-    let (tx, rx) = mpsc::channel::<(usize, H264Units)>();
-    let next_gop = AtomicUsize::new(0);
-
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let tx = tx.clone();
-            let next_gop = &next_gop;
-            let worker_config = config.clone();
-            handles.push(
-                thread::Builder::new()
-                    .name("fastconv-h264-gop".to_owned())
-                    .spawn_scoped(scope, move || -> Result<(), PipelineError> {
-                        loop {
-                            let gop = next_gop.fetch_add(1, Ordering::Relaxed);
-                            if gop >= gop_count {
-                                return Ok(());
-                            }
-                            let start = gop.saturating_mul(gop_size);
-                            let end = start.saturating_add(gop_size).min(frames.len());
-                            let slice = &frames[start..end];
-                            let mut encoder = H264Encoder::new(worker_config.clone())
-                                .map_err(|err| encode_error(path, format!("{err}")))?;
-                            let mut annex_b = Vec::new();
-                            for frame in slice {
-                                let planes =
-                                    H264YuvPlanes::tight(w, h, &frame.y, &frame.u, &frame.v)
-                                        .ok_or_else(|| {
-                                            encode_error(
-                                                path,
-                                                "invalid H.264 source frame geometry",
-                                            )
-                                        })?;
-                                annex_b.extend_from_slice(
-                                    &encoder.encode_planes(&planes).map_err(|err| {
-                                        encode_error(path, format!("H.264 encode failed: {err}"))
-                                    })?,
-                                );
-                            }
-                            annex_b.extend_from_slice(&encoder.flush());
-                            let units = h264_access_units(&annex_b);
-                            if units.len() != slice.len() {
-                                return Err(encode_error(
-                                    path,
-                                    format!(
-                                        "H.264 GOP {gop} produced {} access units for {} frames",
-                                        units.len(),
-                                        slice.len()
-                                    ),
-                                ));
-                            }
-                            if !units.first().is_some_and(|(_, keyframe)| *keyframe) {
-                                return Err(encode_error(
-                                    path,
-                                    format!("H.264 GOP {gop} did not start with an IDR keyframe"),
-                                ));
-                            }
-                            tx.send((gop, units))
-                                .map_err(|_| PipelineError::WorkerPanicked)?;
-                        }
-                    })
-                    .map_err(PipelineError::WorkerStartFailed)?,
-            );
-        }
-        drop(tx);
-
-        let mut worker_error = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if worker_error.is_none() {
-                        worker_error = Some(err);
-                    }
-                }
-                Err(_) => {
-                    if worker_error.is_none() {
-                        worker_error = Some(PipelineError::WorkerPanicked);
-                    }
-                }
-            }
-        }
-        if let Some(err) = worker_error {
-            return Err(err);
-        }
-
-        let mut ordered: Vec<Option<H264Units>> = (0..gop_count).map(|_| None).collect();
-        for (gop, units) in rx {
-            if gop < gop_count {
-                ordered[gop] = Some(units);
-            }
-        }
-        let mut result = Vec::with_capacity(frames.len());
-        for (gop, units) in ordered.into_iter().enumerate() {
-            let units = units
-                .ok_or_else(|| encode_error(path, format!("H.264 GOP {gop} produced no output")))?;
-            result.extend(units);
-        }
-        if result.len() != frames.len() {
-            return Err(encode_error(
-                path,
-                format!(
-                    "H.264 produced {} access units for {} frames",
-                    result.len(),
-                    frames.len()
-                ),
-            ));
-        }
-        Ok(result)
-    })
-}
-
-fn cpu_h264(
-    path: &Path,
-    frames: &[Yuv420Frame],
-    rate_control: VideoRateControl,
-    track_index: usize,
-    fps_num: u32,
-    fps_den: u32,
-) -> Result<EncodedVideoStream, PipelineError> {
-    let (width, height) = (frames[0].width, frames[0].height);
-    require_even(path, width, height)?;
-    let w = usize::try_from(width).map_err(|_| encode_error(path, "H.264 width overflow"))?;
-    let h = usize::try_from(height).map_err(|_| encode_error(path, "H.264 height overflow"))?;
-    // In bitrate mode rusty_h264 drives QP from `bitrate`/`framerate` and uses
-    // `qp` only as the controller's base/fallback. Rate-control state spans the
-    // whole clip, so parallel GOP encoders would each restart the controller.
-    let (qp, bitrate, parallel_gops) = match rate_control {
-        VideoRateControl::Quality(quality) => (quality_to_h264_qp(quality), 0, true),
-        VideoRateControl::Bitrate(bitrate) => (
-            quality_to_h264_qp(VideoQuality::DEFAULT),
-            bitrate.bps(),
-            false,
-        ),
-    };
-    let mut config = H264EncoderConfig::new(w, h);
-    config.qp = qp;
-    config.preset = H264Preset::Fast;
-    // One-second keyframe interval, bounded so low/high frame rates stay sane.
-    let fps_rounded = fps_num.div_ceil(fps_den.max(1));
-    let gop_size = fps_rounded.clamp(15, 60);
-    config.gop_size = gop_size;
-    // Frame rates from packet durations are small; f32 is the encoder's field type.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let framerate = (f64::from(fps_num) / f64::from(fps_den.max(1))) as f32;
-    config.framerate = framerate;
-    config.bitrate = bitrate;
-    config.lookahead = 0;
-    config.scenecut = 0;
-    config.mbtree = false;
-
-    let gop_len = usize::try_from(gop_size).unwrap_or(usize::MAX);
-    let units = if parallel_gops && frames.len() > gop_len {
-        cpu_h264_parallel_gops(path, frames, w, h, gop_len, &config)?
-    } else {
-        let mut encoder =
-            H264Encoder::new(config).map_err(|err| encode_error(path, format!("{err}")))?;
-        let mut annex_b = Vec::new();
-        for frame in frames {
-            let planes = H264YuvPlanes::tight(w, h, &frame.y, &frame.u, &frame.v)
-                .ok_or_else(|| encode_error(path, "invalid H.264 source frame geometry"))?;
-            annex_b.extend_from_slice(
-                &encoder
-                    .encode_planes(&planes)
-                    .map_err(|err| encode_error(path, format!("H.264 encode failed: {err}")))?,
-            );
-        }
-        annex_b.extend_from_slice(&encoder.flush());
-        h264_access_units(&annex_b)
-    };
-    make_stream(
-        path,
-        track_index,
-        VideoCodec::H264,
-        width,
-        height,
-        Vec::new(),
-        units,
-        frames,
-        fps_num,
-        fps_den,
-    )
-}
-
 fn quality_to_av1_quantizer(quality: VideoQuality) -> usize {
     usize::from(
         (100_u8.saturating_sub(quality.get()))
             .saturating_mul(2)
             .clamp(20, 200),
-    )
-}
-
-fn cpu_av1(
-    path: &Path,
-    frames: &[Yuv420Frame],
-    rate_control: VideoRateControl,
-    track_index: usize,
-    fps_num: u32,
-    fps_den: u32,
-) -> Result<EncodedVideoStream, PipelineError> {
-    let (width, height) = (frames[0].width, frames[0].height);
-    require_even(path, width, height)?;
-    let w = usize::try_from(width).map_err(|_| encode_error(path, "AV1 width overflow"))?;
-    let h = usize::try_from(height).map_err(|_| encode_error(path, "AV1 height overflow"))?;
-    // rav1e's `select_qi` ignores `quantizer` whenever `bitrate > 0`, and
-    // `min_quantizer` defaults to 0, so rate control can reach any quantizer
-    // needed to hit the target. Keep a sane base quantizer for either path.
-    let (quantizer, bitrate) = match rate_control {
-        VideoRateControl::Quality(quality) => (quality_to_av1_quantizer(quality), 0),
-        VideoRateControl::Bitrate(bitrate) => (
-            quality_to_av1_quantizer(VideoQuality::DEFAULT),
-            i32::try_from(bitrate.bps())
-                .map_err(|_| encode_error(path, "AV1 bitrate exceeds i32"))?,
-        ),
-    };
-    let mut config = EncoderConfig::with_speed_preset(8);
-    config.width = w;
-    config.height = h;
-    config.bit_depth = 8;
-    config.chroma_sampling = ChromaSampling::Cs420;
-    config.time_base = Rational::new(u64::from(fps_den), u64::from(fps_num));
-    config.quantizer = quantizer;
-    config.bitrate = bitrate;
-    config.min_key_frame_interval = 12;
-    config.max_key_frame_interval = 120;
-    config.speed_settings = SpeedSettings::from_preset(8);
-    config.low_latency = true;
-    let threads = std::thread::available_parallelism()
-        .unwrap_or(NonZeroUsize::MIN)
-        .get()
-        .min(4);
-    let ctx = Config::new()
-        .with_encoder_config(config)
-        .with_threads(threads)
-        .new_context::<u8>()
-        .map_err(|err| encode_error(path, format!("AV1 encoder init failed: {err}")))?;
-    let mut ctx = ctx;
-    let mut units = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let mut av1_frame = ctx.new_frame();
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-        let [y_plane, u_plane, v_plane] = &mut av1_frame.planes;
-        for (plane, source, pw, ph) in [
-            (y_plane, frame.y.as_slice(), w, h),
-            (u_plane, frame.u.as_slice(), cw, ch),
-            (v_plane, frame.v.as_slice(), cw, ch),
-        ] {
-            for (row, out) in plane.rows_iter_mut().take(ph).enumerate() {
-                let start = row.saturating_mul(pw);
-                let Some(src) = source.get(start..start.saturating_add(pw)) else {
-                    return Err(encode_error(path, "AV1 source plane is too small"));
-                };
-                let dest = out
-                    .get_mut(..pw)
-                    .ok_or_else(|| encode_error(path, "AV1 encoder plane is too small"))?;
-                dest.copy_from_slice(src);
-            }
-        }
-        ctx.send_frame(av1_frame)
-            .map_err(|err| encode_error(path, format!("AV1 send failed: {err:?}")))?;
-        loop {
-            match ctx.receive_packet() {
-                Ok(packet) => {
-                    let keyframe = packet.frame_type == FrameType::KEY;
-                    units.push((packet.data, keyframe));
-                }
-                Err(rav1e::EncoderStatus::Encoded) => {}
-                Err(rav1e::EncoderStatus::NeedMoreData | rav1e::EncoderStatus::LimitReached) => {
-                    break;
-                }
-                Err(err) => return Err(encode_error(path, format!("AV1 receive failed: {err:?}"))),
-            }
-        }
-    }
-    ctx.flush();
-    loop {
-        match ctx.receive_packet() {
-            Ok(packet) => {
-                let keyframe = packet.frame_type == FrameType::KEY;
-                units.push((packet.data, keyframe));
-            }
-            Err(rav1e::EncoderStatus::Encoded) => {}
-            Err(rav1e::EncoderStatus::NeedMoreData | rav1e::EncoderStatus::LimitReached) => break,
-            Err(err) => return Err(encode_error(path, format!("AV1 drain failed: {err:?}"))),
-        }
-    }
-    make_stream(
-        path,
-        track_index,
-        VideoCodec::Av1,
-        width,
-        height,
-        Vec::new(),
-        units,
-        frames,
-        fps_num,
-        fps_den,
-    )
-}
-
-fn cpu_vp9(
-    path: &Path,
-    frames: &[Yuv420Frame],
-    rate_control: VideoRateControl,
-    track_index: usize,
-    fps_num: u32,
-    fps_den: u32,
-) -> Result<EncodedVideoStream, PipelineError> {
-    let (width, height) = (frames[0].width, frames[0].height);
-    require_even(path, width, height)?;
-    let mut encoder = Vp9Encoder::default();
-    let fps = f64::from(fps_num) / f64::from(fps_den.max(1));
-    // rusty_vp9 overrides `qindex` with its per-frame rate controller once
-    // `bitrate_bps` is set; the configured qindex remains its starting point.
-    let (qindex, bitrate_bps) = match rate_control {
-        VideoRateControl::Quality(quality) => (quality_to_vp9_qindex(quality), None),
-        VideoRateControl::Bitrate(bitrate) => (
-            quality_to_vp9_qindex(VideoQuality::DEFAULT),
-            Some(f64::from(bitrate.bps())),
-        ),
-    };
-    let config = Vp9EncoderConfig {
-        qindex: Some(qindex),
-        bitrate_bps,
-        fps: Some(fps),
-        speed: Some(6),
-        keyframe_interval: Some(60),
-        lag: Some(0),
-        chain: Some(true),
-        ..Vp9EncoderConfig::default()
-    };
-    encoder
-        .configure(&config)
-        .map_err(|err| encode_error(path, format!("VP9 encoder config failed: {err}")))?;
-    let mut units = Vec::with_capacity(frames.len());
-    for frame in frames {
-        encoder
-            .push_frame(
-                [frame.y.as_slice(), frame.u.as_slice(), frame.v.as_slice()],
-                [
-                    usize::try_from(width).unwrap_or(0),
-                    usize::try_from(width.div_ceil(2)).unwrap_or(0),
-                    usize::try_from(width.div_ceil(2)).unwrap_or(0),
-                ],
-                width,
-                height,
-            )
-            .map_err(|err| encode_error(path, format!("VP9 push failed: {err}")))?;
-        loop {
-            match encoder.next_packet() {
-                Ok(packet) => units.push((packet.data, packet.keyframe)),
-                Err(Vp9Error::Again | Vp9Error::Eof) => break,
-                Err(err) => {
-                    return Err(encode_error(
-                        path,
-                        format!("VP9 packet drain failed: {err}"),
-                    ));
-                }
-            }
-        }
-    }
-    encoder.flush();
-    loop {
-        match encoder.next_packet() {
-            Ok(packet) => units.push((packet.data, packet.keyframe)),
-            Err(Vp9Error::Again | Vp9Error::Eof) => break,
-            Err(err) => return Err(encode_error(path, format!("VP9 flush failed: {err}"))),
-        }
-    }
-    make_stream(
-        path,
-        track_index,
-        VideoCodec::Vp9,
-        width,
-        height,
-        Vec::new(),
-        units,
-        frames,
-        fps_num,
-        fps_den,
     )
 }
 
@@ -2868,119 +2378,8 @@ fn mjpeg_color(
     Ok((range, matrix))
 }
 
-/// Encodes one independent baseline JPEG per frame. `rgb` is a reusable
-/// scratch buffer, so a clip of equally sized frames allocates it only once.
-fn cpu_mjpeg(
-    path: &Path,
-    frames: &[Yuv420Frame],
-    quality: VideoQuality,
-    track_index: usize,
-    fps_num: u32,
-    fps_den: u32,
-) -> Result<EncodedVideoStream, PipelineError> {
-    let (width, height) = (frames[0].width, frames[0].height);
-    let w = usize::try_from(width).map_err(|_| encode_error(path, "MJPEG width overflow"))?;
-    let h = usize::try_from(height).map_err(|_| encode_error(path, "MJPEG height overflow"))?;
-    let w16 = u16::try_from(width).map_err(|_| encode_error(path, "MJPEG width exceeds 65535"))?;
-    let h16 =
-        u16::try_from(height).map_err(|_| encode_error(path, "MJPEG height exceeds 65535"))?;
-    if width > MJPEG_MAX_DIMENSION || height > MJPEG_MAX_DIMENSION {
-        return Err(encode_error(
-            path,
-            format!(
-                "MJPEG dimensions {width}x{height} exceed the {MJPEG_MAX_DIMENSION}-pixel per-axis cap"
-            ),
-        ));
-    }
-    let pixels = u64::from(width).saturating_mul(u64::from(height));
-    if pixels > MJPEG_MAX_PIXELS {
-        return Err(encode_error(
-            path,
-            format!("MJPEG frame of {pixels} pixels exceeds the {MJPEG_MAX_PIXELS}-pixel cap"),
-        ));
-    }
-    let cw = w / 2;
-    let ch = h / 2;
-    let rgb_len = w
-        .checked_mul(h)
-        .and_then(|count| count.checked_mul(3))
-        .ok_or_else(|| encode_error(path, "MJPEG RGB buffer length overflow"))?;
-    // Validate every plane before calling the SIMD converter, which assumes
-    // correctly sized slices.
-    for frame in frames {
-        if frame.y.len() < w.saturating_mul(h)
-            || frame.u.len() < cw.saturating_mul(ch)
-            || frame.v.len() < cw.saturating_mul(ch)
-        {
-            return Err(encode_error(path, "MJPEG source plane is too small"));
-        }
-    }
-    let mut rgb = Vec::with_capacity(rgb_len);
-    let mut units = Vec::with_capacity(frames.len());
-    for (index, frame) in frames.iter().enumerate() {
-        let image = YuvPlanarImage {
-            y_plane: frame.y.as_slice(),
-            y_stride: u32::try_from(w)
-                .map_err(|_| encode_error(path, "MJPEG luma stride exceeds u32"))?,
-            u_plane: frame.u.as_slice(),
-            u_stride: u32::try_from(cw)
-                .map_err(|_| encode_error(path, "MJPEG chroma stride exceeds u32"))?,
-            v_plane: frame.v.as_slice(),
-            v_stride: u32::try_from(cw)
-                .map_err(|_| encode_error(path, "MJPEG chroma stride exceeds u32"))?,
-            width,
-            height,
-        };
-        rgb.resize(rgb_len, 0);
-        // Use the signalled source colour instead of a fixed matrix: H.264/HEVC
-        // sources routinely signal BT.709, and decoding those planes as BT.601
-        // would shift the colours of every MJPEG frame.
-        let (range, matrix) = mjpeg_color(path, frame.color)?;
-        yuv::yuv420_to_rgb(
-            &image,
-            &mut rgb,
-            u32::try_from(w.saturating_mul(3))
-                .map_err(|_| encode_error(path, "MJPEG RGB stride exceeds u32"))?,
-            range,
-            matrix,
-        )
-        .map_err(|err| encode_error(path, format!("MJPEG YUV→RGB conversion failed: {err}")))?;
-        let mut jpeg = Vec::new();
-        let mut encoder = JpegEncoder::new(&mut jpeg, quality.get().max(1));
-        encoder.set_sampling_factor(SamplingFactor::F_2_2);
-        encoder
-            .encode(&rgb, w16, h16, JpegColorType::Rgb)
-            .map_err(|err| encode_error(path, format!("MJPEG encode failed: {err}")))?;
-        // The decode side caps packets at MJPEG_PACKET_CAP; never emit a frame
-        // that fastconv itself would reject.
-        if jpeg.len() > MJPEG_PACKET_CAP {
-            return Err(encode_error(
-                path,
-                format!(
-                    "MJPEG frame {index} encoded to {} bytes, above the {MJPEG_PACKET_CAP}-byte cap",
-                    jpeg.len()
-                ),
-            ));
-        }
-        // Every JPEG frame is independently decodable: keyframe = true, and
-        // make_stream sets dts = pts for all packets.
-        units.push((jpeg, true));
-    }
-    make_stream(
-        path,
-        track_index,
-        VideoCodec::Mjpeg,
-        width,
-        height,
-        Vec::new(),
-        units,
-        frames,
-        fps_num,
-        fps_den,
-    )
-}
-
 /// Encodes decoded frames on the CPU into canonical container packets.
+#[cfg(test)]
 pub(crate) fn encode_video_cpu(
     path: &Path,
     frames: &[Yuv420Frame],
@@ -2999,6 +2398,7 @@ pub(crate) fn encode_video_cpu(
 /// # Errors
 ///
 /// Returns [`PipelineError`] for geometry, encoder or mux preparation errors.
+#[cfg(test)]
 pub(crate) fn encode_video_cpu_with_fps(
     path: &Path,
     frames: &[Yuv420Frame],
@@ -3006,70 +2406,69 @@ pub(crate) fn encode_video_cpu_with_fps(
     track_index: usize,
     output_fps: Option<RationalFps>,
 ) -> Result<EncodedVideoStream, PipelineError> {
-    let first = frames
-        .first()
-        .ok_or_else(|| encode_error(path, "no video frames to encode"))?;
-    require_even(path, first.width, first.height)?;
-    for frame in frames {
-        if frame.width != first.width || frame.height != first.height {
-            return Err(encode_error(
-                path,
-                "video frame dimensions change mid-stream",
-            ));
-        }
-    }
-    let duration = median_duration(
-        &frames
-            .iter()
-            .map(|frame| ContainerPacket {
-                track: track_index,
-                pts: frame.pts_us,
-                dts: frame.pts_us,
-                duration: frame.duration_us,
-                keyframe: false,
-                data: Vec::new(),
-            })
-            .collect::<Vec<_>>(),
-    );
     let (fps_num, fps_den) = match output_fps {
         Some(fps) => (fps.numerator(), fps.denominator()),
-        None => (
-            US_TIMESCALE,
-            u32::try_from(duration.max(1)).unwrap_or(US_TIMESCALE / 30),
+        None => CpuVideoStreamEncoder::fps_from_packets(
+            &frames
+                .iter()
+                .map(|frame| ContainerPacket {
+                    track: track_index,
+                    pts: frame.pts_us,
+                    dts: frame.pts_us,
+                    duration: frame.duration_us,
+                    keyframe: false,
+                    data: Vec::new(),
+                })
+                .collect::<Vec<_>>(),
         ),
     };
-    match mode {
-        VideoEncodeMode::CpuH264 { rate_control } => {
-            cpu_h264(path, frames, rate_control, track_index, fps_num, fps_den)
-        }
-        VideoEncodeMode::CpuAv1 { rate_control } => {
-            cpu_av1(path, frames, rate_control, track_index, fps_num, fps_den)
-        }
-        VideoEncodeMode::CpuVp9 { rate_control } => {
-            cpu_vp9(path, frames, rate_control, track_index, fps_num, fps_den)
-        }
-        VideoEncodeMode::CpuMjpeg { quality } => {
-            cpu_mjpeg(path, frames, quality, track_index, fps_num, fps_den)
-        }
-        VideoEncodeMode::CpuGif { .. }
-        | VideoEncodeMode::CpuWebp { .. }
-        | VideoEncodeMode::CpuApng { .. }
-        | VideoEncodeMode::CpuJxl { .. }
-        | VideoEncodeMode::CpuAvif { .. }
-        | VideoEncodeMode::CpuHeic { .. } => Err(encode_error(
-            path,
-            "animation frames must be encoded by the animation path, not the frame encoder",
-        )),
-        VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => Err(encode_error(
-            path,
-            "NVENC modes must be encoded on the NVENC backend",
-        )),
-    }
+    video_streaming_enc::encode_frames_cpu(path, frames, mode, track_index, fps_num, fps_den)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
     use super::*;
+
+    // Legacy helpers retained only for the historical unit tests. They now
+    // exercise the streaming encoder rather than a separate full-clip path.
+    fn cpu_h264(
+        path: &Path,
+        frames: &[Yuv420Frame],
+        rate_control: VideoRateControl,
+        track_index: usize,
+        fps_num: u32,
+        fps_den: u32,
+    ) -> Result<EncodedVideoStream, PipelineError> {
+        video_streaming_enc::encode_frames_cpu(
+            path,
+            frames,
+            VideoEncodeMode::CpuH264 { rate_control },
+            track_index,
+            fps_num,
+            fps_den,
+        )
+    }
+
+    fn cpu_mjpeg(
+        path: &Path,
+        frames: &[Yuv420Frame],
+        quality: VideoQuality,
+        track_index: usize,
+        fps_num: u32,
+        fps_den: u32,
+    ) -> Result<EncodedVideoStream, PipelineError> {
+        video_streaming_enc::encode_frames_cpu(
+            path,
+            frames,
+            VideoEncodeMode::CpuMjpeg { quality },
+            track_index,
+            fps_num,
+            fps_den,
+        )
+    }
 
     pub(super) fn synthetic_frames(width: u32, height: u32, count: usize) -> Vec<Yuv420Frame> {
         (0..count)
@@ -4222,5 +3621,285 @@ mod tests {
             streaming::av1_color(Mc::BT709, YuvRange::Full),
             YuvColor::specified(YuvMatrix::Bt709, YuvRange::Full)
         );
+    }
+
+    fn smooth_frames(width: u32, height: u32, count: usize) -> Vec<Yuv420Frame> {
+        let w = usize::try_from(width).unwrap_or(0);
+        let h = usize::try_from(height).unwrap_or(0);
+        (0..count)
+            .map(|index| {
+                let y = (0..w.saturating_mul(h))
+                    .map(|i| {
+                        let value = i
+                            .saturating_add(i / w.max(1))
+                            .saturating_add(index.saturating_mul(3));
+                        u8::try_from(value % 256).unwrap_or(0)
+                    })
+                    .collect();
+                let chroma = (w / 2).saturating_mul(h / 2);
+                Yuv420Frame {
+                    width,
+                    height,
+                    y,
+                    u: vec![128_u8; chroma],
+                    v: vec![120_u8; chroma],
+                    pts_us: i64::try_from(index).unwrap_or(0).saturating_mul(40_000),
+                    duration_us: 40_000,
+                    color: YuvColor::default(),
+                }
+            })
+            .collect()
+    }
+
+    fn encode_stream(
+        frames: &[Yuv420Frame],
+        mode: VideoEncodeMode,
+    ) -> Result<(EncodedVideoStream, u64, usize), PipelineError> {
+        let mut encoder = CpuVideoStreamEncoder::with_default_memory_cap(
+            Path::new("streaming-encoder-test"),
+            mode,
+            0,
+            25,
+            1,
+            0,
+        );
+        for frame in frames {
+            encoder.push_frame(frame.as_ref())?;
+        }
+        let peak_bytes = encoder.peak_pool_bytes();
+        let peak_frames = encoder.peak_pool_frames();
+        let stream = encoder.finish()?;
+        Ok((stream, peak_bytes, peak_frames))
+    }
+
+    fn psnr(reference: &[u8], actual: &[u8]) -> f64 {
+        let mut squared_error = 0_f64;
+        for (left, right) in reference.iter().zip(actual) {
+            let delta = f64::from(left.abs_diff(*right));
+            squared_error += delta * delta;
+        }
+        let sample_count = u32::try_from(reference.len().max(1)).unwrap_or(u32::MAX);
+        let mse = squared_error / f64::from(sample_count);
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0_f64 * 255.0 / mse).log10()
+        }
+    }
+
+    #[test]
+    fn streaming_encoder_handles_hundreds_of_frames_for_every_cpu_codec()
+    -> Result<(), PipelineError> {
+        let modes = [
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::Quality(VideoQuality::DEFAULT),
+            },
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::Bitrate(
+                    fastconv_domain::VideoBitrate::new(200_000)
+                        .map_err(|err| encode_error(Path::new("bitrate"), err.to_string()))?,
+                ),
+            },
+            VideoEncodeMode::CpuVp9 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            VideoEncodeMode::CpuMjpeg {
+                quality: VideoQuality::DEFAULT,
+            },
+            VideoEncodeMode::CpuAv1 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+        ];
+        let frames = smooth_frames(64, 48, 260);
+        for mode in modes {
+            // Parallel H.264 Quality admits two full GOPs, so its ring may hold
+            // far more than eight tiny frames; serial codecs stay at 1..=8.
+            let parallel = matches!(
+                mode,
+                VideoEncodeMode::CpuH264 {
+                    rate_control: VideoRateControl::Quality(_)
+                }
+            );
+            let (stream, peak_bytes, peak_frames) = encode_stream(&frames, mode)?;
+            assert_eq!(stream.packets.len(), frames.len());
+            let decoded = decode_video_track(
+                Path::new("streaming-encoder-test"),
+                &stream.track,
+                &stream.packets,
+            )?;
+            assert_eq!(decoded.len(), frames.len());
+            assert!(
+                peak_bytes <= STREAMING_VIDEO_MEMORY_CAP_BYTES,
+                "pool exceeded the byte cap: {peak_bytes} bytes"
+            );
+            if parallel {
+                assert!(
+                    peak_frames >= 1,
+                    "parallel H.264 must admit at least one frame"
+                );
+            } else {
+                assert!(
+                    (1..=8).contains(&peak_frames),
+                    "serial pool: {peak_frames} frames"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_encoder_bounded_pool_proves_raw_frames_would_exceed_cap()
+    -> Result<(), PipelineError> {
+        let frames = smooth_frames(640, 480, 600);
+        let raw_total = u64::try_from(frames.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(frames[0].y.len() as u64)
+            .saturating_mul(3_u64)
+            / 2_u64;
+        assert!(raw_total > STREAMING_VIDEO_MEMORY_CAP_BYTES);
+        let (stream, peak_bytes, peak_frames) = encode_stream(
+            &frames,
+            VideoEncodeMode::CpuMjpeg {
+                quality: VideoQuality::DEFAULT,
+            },
+        )?;
+        assert_eq!(stream.packets.len(), frames.len());
+        assert!(peak_bytes <= STREAMING_VIDEO_MEMORY_CAP_BYTES);
+        assert!(peak_frames <= 8);
+        let raw_per_frame = (frames[0].y.len() * 3 / 2) as u64;
+        assert_eq!(peak_bytes, raw_per_frame.saturating_mul(peak_frames as u64));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_encoder_quality_mode_retains_psnr() -> Result<(), PipelineError> {
+        let frames = smooth_frames(96, 72, 60);
+        let (stream, _, _) = encode_stream(
+            &frames,
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::Quality(
+                    VideoQuality::new(95)
+                        .map_err(|err| encode_error(Path::new("psnr"), err.to_string()))?,
+                ),
+            },
+        )?;
+        let decoded = decode_video_track(Path::new("psnr"), &stream.track, &stream.packets)?;
+        assert_eq!(decoded.len(), frames.len());
+        let mut lowest = f64::INFINITY;
+        for (source, output) in frames.iter().zip(&decoded) {
+            assert_eq!((output.width, output.height), (96, 72));
+            lowest = lowest.min(psnr(&source.y, &output.y));
+        }
+        assert!(lowest > 32.0, "PSNR {lowest:.2} is too low");
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_encoder_rejects_tight_budget_before_allocation() {
+        let frames = smooth_frames(64, 48, 2);
+        let mut encoder = CpuVideoStreamEncoder::new(
+            Path::new("tight-budget"),
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            0,
+            25,
+            1,
+            0,
+            1024,
+        );
+        assert!(matches!(
+            encoder.push_frame(frames[0].as_ref()),
+            Err(PipelineError::DecodeFailed { ref reason, .. })
+                if reason.contains("per-track budget")
+        ));
+        assert_eq!(encoder.peak_pool_bytes(), 0);
+    }
+
+    #[test]
+    fn streaming_encoder_rejects_dimension_change_and_empty_stream() {
+        let frames = smooth_frames(64, 48, 1);
+        let mut resized = smooth_frames(66, 48, 1);
+        resized[0].pts_us = 40_000;
+        let mut encoder = CpuVideoStreamEncoder::with_default_memory_cap(
+            Path::new("dimension-change"),
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            0,
+            25,
+            1,
+            0,
+        );
+        assert!(encoder.push_frame(frames[0].as_ref()).is_ok());
+        assert!(matches!(
+            encoder.push_frame(resized[0].as_ref()),
+            Err(PipelineError::EncodeFailed { ref reason, .. })
+                if reason.contains("dimensions change mid-stream")
+        ));
+        // The failure is sticky: a later push must not start new workers.
+        assert!(encoder.push_frame(frames[0].as_ref()).is_err());
+
+        let empty = CpuVideoStreamEncoder::with_default_memory_cap(
+            Path::new("empty-stream"),
+            VideoEncodeMode::CpuH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            },
+            0,
+            25,
+            1,
+            0,
+        );
+        assert!(matches!(
+            empty.finish(),
+            Err(PipelineError::EncodeFailed { ref reason, .. })
+                if reason.contains("no video frames to encode")
+        ));
+    }
+
+    #[test]
+    fn streaming_encoder_drop_after_mid_stream_error_never_hangs() -> Result<(), PipelineError> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let frames = smooth_frames(64, 48, 8);
+            let mut encoder = CpuVideoStreamEncoder::with_default_memory_cap(
+                Path::new("drop-abort"),
+                VideoEncodeMode::CpuH264 {
+                    rate_control: VideoRateControl::DEFAULT,
+                },
+                0,
+                25,
+                1,
+                0,
+            );
+            for frame in &frames {
+                if encoder.push_frame(frame.as_ref()).is_err() {
+                    break;
+                }
+            }
+            // Drop without `finish`: workers must be aborted and joined.
+            drop(encoder);
+            tx.send(()).map_err(|_| PipelineError::WorkerPanicked)
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .map_err(|_| PipelineError::WorkerPanicked)
+    }
+
+    #[test]
+    fn frame_pool_recycles_without_growing_after_warmup() -> Result<(), PipelineError> {
+        use crate::video_codecs::video_streaming_enc::Yuv420FramePool;
+        let geometry = super::video_streaming_enc::test_geometry(Path::new("pool"), 64, 48)?;
+        let pool = Yuv420FramePool::new(Path::new("pool"), geometry, 3)?;
+        for _ in 0..100 {
+            let frame = pool.acquire()?;
+            assert!(frame.frame().is_some());
+            drop(frame);
+        }
+        assert_eq!(pool.peak_allocated_frames(), 1);
+        assert_eq!(
+            pool.peak_allocated_bytes(),
+            u64::try_from(geometry.y_len + 2 * geometry.chroma_len).unwrap_or(u64::MAX)
+        );
+        Ok(())
     }
 }

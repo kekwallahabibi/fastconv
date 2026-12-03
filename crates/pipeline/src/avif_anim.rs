@@ -38,6 +38,7 @@ use crate::video_anim::{
     animation_media, byte_len, even_dim, read_bounded_animation_file, rgb_to_rgba, rgba_to_rgb,
     write_pixels_nv12,
 };
+#[cfg(test)]
 use crate::video_codecs::Yuv420Frame;
 use crate::video_container::ContainerMedia;
 
@@ -985,6 +986,7 @@ where
     )
 }
 
+#[cfg(test)]
 pub(crate) fn decode_avif_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
