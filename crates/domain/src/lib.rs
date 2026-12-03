@@ -15,8 +15,9 @@ pub use audio::{
     fnv1a64,
 };
 pub use filters::{
-    AudioFilterChain, AudioSpeedMode, FilterError, FpsMode, ImageFilterChain, ResizeAlgorithm,
-    ScaleSpec, SpeedFactor, TemporalFilter, VideoFilterChain,
+    AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FlipAxis, FpsMode, ImageFilterChain,
+    PadRect, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle, ScaleSpec, SpeedFactor,
+    TemporalFilter, TrimRange, VideoFilterChain, VolumeGain, YuvColor, YuvMatrix, YuvRange,
 };
 pub use frames::{
     FrameExtractionPlan, FrameExtractionReport, FrameRange, FrameSelection, TargetFps,

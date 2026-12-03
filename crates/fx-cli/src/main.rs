@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod audio_extra;
 mod audio_filter;
 mod frames;
 mod scale_filter;
+mod spatial_filter;
 mod stack;
 mod temporal_filter;
 mod video;
@@ -15,23 +17,26 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use fastconv_domain::{
-    ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
-    ImageEncodeOptions, ImageOutputFormat, ImageQuality, ResizeAlgorithm, ScaleSpec,
-    TiffCompressionKind, u64_to_f64,
+    ChromaSubsampling, CompressionLevel, CropSpec, FlipAxis, GpuBackend, HardwareBackend,
+    ImageCompression, ImageEncodeOptions, ImageOutputFormat, ImageQuality, PadSpec,
+    ResizeAlgorithm, RotateAngle, ScaleSpec, TiffCompressionKind, u64_to_f64,
 };
-use scale_filter::{ScaleArgs, ScaleSpatialFilter};
+use spatial_filter::{ExtraSpatialFilter, SpatialArgs};
 
 const GLOBAL_HELP: &str = r"Usage:
   fastconv-fx probe
   fastconv-fx convert <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
                  [--compression-level <fast|balanced|best>] [--tiff-compression <deflate|lzw|packbits|none>]
                  [--chroma <420|444>] [--scale <WxH|Wx?|?xH|fit:WxH>]
-                 [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <name>]
+                 [--scale-algo <bilinear|bicubic|lanczos3>] [--crop <WxH+X+Y>]
+                 [--pad <WxH[:X:Y][:color]>] [--rotate <90|180|270>] [--flip <h|v>]
+                 [--threads <N>] [--backend <name>]
   fastconv-fx audio <source> <target> [--to <format>] [--codec <codec>]
                  [--bitrate <rate> | --quality <0..=100>] [--sample-rate <hz>]
                  [--channels <1..=8>] [--bit-depth <8|16|24|32|f32>]
                  [--track <N>] [--threads <N>] [--backend <name>]
                  [--speed <factor>] [--audio-speed <preserve-pitch|resample>]
+                 [--trim <start..end>] [--volume <factor|+/-XdB>]
   --codec: vorbis, opus, flac, aac, alac, pcm, mp3; ogg defaults to vorbis
            (also accepts opus/flac), m4a defaults to aac (also accepts alac).
   audio sources: wav/flac/mp3/ogg/opus/aac/m4a/alac/aiff, or an audio track
@@ -39,22 +44,28 @@ const GLOBAL_HELP: &str = r"Usage:
   fastconv-fx frames <source> <output-dir> [--to <png|jpeg|webp|qoi|bmp|tiff|jxl|avif|gif|ico|pnm|heic|heif>]
                   [--quality <0..=100> | --lossless] [--fps <N> | --every <N>]
                   [--start <N>] [--end <N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
-                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <auto|cpu>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--crop <WxH+X+Y>]
+                  [--pad <WxH[:X:Y][:color]>] [--rotate <90|180|270>] [--flip <h|v>]
+                  [--threads <N>] [--backend <auto|cpu>]
   fastconv-fx stack <image-dir | img1 img2 ...> <target>
                  [--fps <N>] [--to <gif|webp|apng|png|jxl|avif|heic|heif|mp4|mkv|webm|mov|avi|ts>]
                  [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]
                  [--quality <0..=100> | --vbitrate <rate>]
                  [--loop <infinite|N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
-                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>]
-                 [--backend <auto|cpu|nvenc>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--crop <WxH+X+Y>]
+                  [--pad <WxH[:X:Y][:color]>] [--rotate <90|180|270>] [--flip <h|v>]
+                 [--threads <N>] [--backend <auto|cpu|nvenc>]
   fastconv-fx remux <source> <target> [--to <mp4|mkv|webm|mov|avi|ts>] [--threads <N>]
   fastconv-fx video <source> <target> [--to <format>] [--vcodec <codec>]
                  [--acodec <codec>] [--quality <0..=100> | --vbitrate <rate>]
                  [--abitrate <rate>] [--asample-rate <Hz>] [--achannels <N>] [--add-audio <path>] [--replace-audio]
                  [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
+                 [--crop <WxH+X+Y>] [--pad <WxH[:X:Y][:color]>]
+                 [--rotate <90|180|270>] [--flip <h|v>]
                  [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
                     [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
                      [--audio-speed <preserve-pitch|resample>]
+                     [--trim <start..end>] [--volume <factor|+/-XdB>]
   fastconv-fx help [command]
   fastconv-fx -V, --version
   fastconv-fx -h, --help
@@ -98,7 +109,9 @@ Usage:
   fastconv-fx convert <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
                  [--compression-level <fast|balanced|best>] [--tiff-compression <deflate|lzw|packbits|none>]
                  [--chroma <420|444>] [--scale <WxH|Wx?|?xH|fit:WxH>]
-                 [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <name>]
+                 [--scale-algo <bilinear|bicubic|lanczos3>] [--crop <WxH+X+Y>]
+                 [--pad <WxH[:X:Y][:color]>] [--rotate <90|180|270>] [--flip <h|v>]
+                 [--threads <N>] [--backend <name>]
 
 Arguments:
   <source>              Source image file or directory
@@ -139,7 +152,15 @@ Options:
                         dimensions must respect the target format's own limits.
   --scale-algo <bilinear|bicubic|lanczos3>
                         Resize kernel (default: lanczos3). Requires --scale.
-  --threads <N>         Number of parallel workers
+  --crop <WxH+X+Y>      Crop a rectangle before any other spatial stage.
+                         All components must fit the source; YUV420 offsets and
+                         sizes must be even.
+   --pad <WxH[:X:Y][:color]>
+                         Pad to a larger canvas after scaling, centred unless
+                         X:Y is given. Colours: black, white, or #RRGGBB.
+   --rotate <90|180|270> Rotate by a quarter turn multiple; 90/270 swap axes.
+   --flip <h|v>          Mirror horizontally or vertically.
+   --threads <N>         Number of parallel workers
   --backend <name>      cpu (default) uses the pure Rust HEVC-Intra encoder for
                         .heic (and the native encoders for every other format);
                         nvenc is GPU-accelerated HEIC only and requires NVIDIA
@@ -202,7 +223,7 @@ struct ConvertArgs {
     to: Option<ImageOutputFormat>,
     threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
-    scale: ScaleArgs,
+    spatial: SpatialArgs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +250,8 @@ pub(crate) fn parse_probe_args(args: &[&str]) -> Result<ProbeCommand, String> {
         ["-h" | "--help", ..] => Err("expected `fastconv-fx probe`".to_owned()),
         [flag, ..] if flag.starts_with('-') => {
             Err(audio_filter::audio_speed_flag_rejection(flag, "probe")
+                .or_else(|| audio_extra::extra_audio_flag_rejection(flag, "probe"))
+                .or_else(|| spatial_filter::spatial_flag_rejection(flag, "probe"))
                 .unwrap_or_else(|| format!("unknown flag '{flag}'")))
         }
         _ => Err("expected `fastconv-fx probe`".to_owned()),
@@ -312,6 +335,10 @@ struct ConvertParse<'a> {
     options: ImageEncodeOptions,
     scale: Option<ScaleSpec>,
     algorithm: Option<ResizeAlgorithm>,
+    crop: Option<CropSpec>,
+    pad: Option<PadSpec>,
+    rotate: Option<RotateAngle>,
+    flip: Option<FlipAxis>,
 }
 
 enum FlagStep {
@@ -454,9 +481,17 @@ fn apply_convert_flag<'a>(
     args: &'a [&'a str],
     i: usize,
 ) -> Result<FlagStep, String> {
-    if let Some(next) =
-        scale_filter::consume_scale_flag(args[i], args, i, &mut state.scale, &mut state.algorithm)?
-    {
+    if let Some(next) = spatial_filter::consume_spatial_flag(
+        args[i],
+        args,
+        i,
+        &mut state.scale,
+        &mut state.algorithm,
+        &mut state.crop,
+        &mut state.pad,
+        &mut state.rotate,
+        &mut state.flip,
+    )? {
         return Ok(FlagStep::Next(next));
     }
     match args[i] {
@@ -472,6 +507,12 @@ fn apply_convert_flag<'a>(
                 return Err(message);
             }
             if let Some(message) = audio_filter::audio_speed_flag_rejection(flag, "convert") {
+                return Err(message);
+            }
+            if let Some(message) = audio_extra::extra_audio_flag_rejection(flag, "convert") {
+                return Err(message);
+            }
+            if let Some(message) = spatial_filter::spatial_flag_rejection(flag, "convert") {
                 return Err(message);
             }
             Err(format!("unknown flag '{flag}'"))
@@ -512,7 +553,14 @@ fn parse_convert_args(args: &[&str]) -> Result<ConvertCommand, String> {
         to: state.to,
         threads: state.threads,
         backend: state.backend.unwrap_or(HardwareBackend::Cpu),
-        scale: scale_filter::finish_scale(state.scale, state.algorithm)?,
+        spatial: spatial_filter::finish_spatial(
+            state.scale,
+            state.algorithm,
+            state.crop,
+            state.pad,
+            state.rotate,
+            state.flip,
+        )?,
     }))
 }
 
@@ -583,15 +631,12 @@ fn run_convert(args: &ConvertArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
-    fastconv_filters::validate_image_batch_plan(&plan, &args.scale.image_chain())
+    fastconv_filters::validate_image_batch_plan(&plan, &args.spatial.image_chain())
         .map_err(|err| err.to_string())?;
 
     let start = Instant::now();
-    let report = if args.scale.is_active() {
-        let Some(scale) = args.scale.scale else {
-            return Err("internal error: active scale has no specification".to_owned());
-        };
-        let filter = ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, 1, u32::MAX);
+    let report = if args.spatial.is_active() {
+        let filter = ExtraSpatialFilter::dynamic(args.spatial, 1);
         fastconv_pipeline::execute_image_batch_with_filter(&plan, &filter)
             .map_err(|err| err.to_string())?
     } else {
@@ -737,7 +782,7 @@ mod tests {
     use super::{
         ConvertArgs, ConvertCommand, ProbeCommand, help_text, parse_convert_args, parse_probe_args,
     };
-    use crate::scale_filter::ScaleArgs;
+    use crate::spatial_filter::SpatialArgs;
     use fastconv_domain::{
         ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
         ImageEncodeOptions, ImageOutputFormat, ImageQuality, ResizeAlgorithm, ScaleSpec,
@@ -800,7 +845,7 @@ mod tests {
                 to: None,
                 threads: None,
                 backend: HardwareBackend::Cpu,
-                scale: ScaleArgs::default(),
+                spatial: SpatialArgs::default(),
             })
         );
 
@@ -1014,8 +1059,8 @@ mod tests {
                 let ConvertCommand::Run(parsed) = parse_convert_args(&args)? else {
                     return Err("expected ConvertCommand::Run".to_owned());
                 };
-                assert_eq!(parsed.scale.scale, Some(expected), "{form}");
-                assert_eq!(parsed.scale.algorithm, ResizeAlgorithm::Lanczos3);
+                assert_eq!(parsed.spatial.scale, Some(expected), "{form}");
+                assert_eq!(parsed.spatial.algorithm, ResizeAlgorithm::Lanczos3);
             }
         }
         for (raw, expected) in [
@@ -1036,7 +1081,7 @@ mod tests {
                 let ConvertCommand::Run(parsed) = parse_convert_args(&args)? else {
                     return Err("expected ConvertCommand::Run".to_owned());
                 };
-                assert_eq!(parsed.scale.algorithm, expected, "--scale-algo {raw}");
+                assert_eq!(parsed.spatial.algorithm, expected, "--scale-algo {raw}");
             }
         }
         Ok(())

@@ -46,6 +46,26 @@ const RESAMPLE_CHUNK_FRAMES: usize = 4096;
 /// Maximum zeros pumped while flushing one sinc stage.
 const RESAMPLE_FLUSH_LIMIT: usize = 16;
 
+/// Allocation-free upper bound on the scratch retained by one speed processor.
+///
+/// Mirrors the combined reservation checked by
+/// [`AudioSpeedProcessor::with_max_buffer_bytes`] so admission can charge the
+/// exact same memory before any DSP stage is created.
+#[must_use]
+pub fn audio_speed_workspace_upper_bound(channels: u16, speed: f64, mode: AudioSpeedMode) -> usize {
+    if SpeedFactor::is_unity_value(speed) {
+        return 0;
+    }
+    let channels = usize::from(channels.min(MAX_AUDIO_CHANNELS));
+    let per_stage = match mode {
+        AudioSpeedMode::PreservePitch => WsolaStage::upper_bound(channels),
+        AudioSpeedMode::Resample => ResampleStage::upper_bound(channels),
+    };
+    stage_factors(speed)
+        .iter()
+        .fold(CHAIN_SCRATCH_BYTES, |sum, _| sum.saturating_add(per_stage))
+}
+
 /// Explicit, non-swallowing failure reasons for [`AudioSpeedProcessor`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioSpeedError {

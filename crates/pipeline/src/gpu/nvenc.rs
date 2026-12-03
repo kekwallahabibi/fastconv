@@ -64,7 +64,7 @@ mod enabled {
     };
     use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
     use crate::video_transcode::{
-        presentation_edit_frame_time, select_packets_for_presentation_edit,
+        presentation_edit_frame_time, select_packets_for_presentation_edit, temporal_clock_pts,
     };
 
     const DECODE_QUEUE_CAPACITY: usize = 2;
@@ -2350,13 +2350,18 @@ mod enabled {
     /// This avoids CPU readback and pinned host staging but does not directly
     /// share the original NVDEC surface. Any NVDEC setup or caps failure is a
     /// hard error (no CPU fallback).
-    #[allow(clippy::too_many_lines)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the GPU-resident decode/encode path carries the source, timeline origin, temporal clock and callback in one atomic producer"
+    )]
     pub(super) fn encode_video_nvdec_nvenc_streaming_enabled<F, T>(
         source_track: &ContainerTrack,
         track_packets: &[ContainerPacket],
         source_codec: VideoCodec,
         mode: VideoEncodeMode,
         track_index: usize,
+        timeline_origin_us: i64,
         temporal: &T,
         mut on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
@@ -2564,9 +2569,13 @@ mod enabled {
             &source_track.config,
             decode_packets,
             |frame, pts_us, duration_us| {
+                // The clock needs the raw decoded PTS: the edit only gates
+                // visibility (and clips duration), it must not rebase the
+                // trim comparison onto its own start.
+                let source_pts_us = pts_us;
                 // Trim hidden edit frames before the clock advances, otherwise
                 // a speed change would expose pre-edit reference pictures.
-                let (pts_us, duration_us) = if temporal_active {
+                let duration_us = if temporal_active {
                     let Some(trimmed) = presentation_edit_frame_time(
                         source_track.presentation_edit,
                         pts_us,
@@ -2574,11 +2583,20 @@ mod enabled {
                     ) else {
                         return Ok(());
                     };
-                    trimmed
+                    trimmed.1
                 } else {
-                    (pts_us, duration_us)
+                    duration_us
                 };
-                let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
+                // `--trim` addresses the shared file timeline, so the temporal
+                // clock must see the same file-relative position as the CPU
+                // decode path (video_transcode.rs::decode_temporal_frames).
+                // On the inactive path keep the raw PTS: the no-op filter
+                // preserves it verbatim and the caller's rebase applies the
+                // file origin exactly once.
+                let timeline_pts_us =
+                    temporal_clock_pts(source_pts_us, timeline_origin_us, temporal_active);
+                let emission =
+                    temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
                 if emission.is_dropped() {
                     // `frame` drops here and unmaps immediately in VRAM: no
                     // D2D copy, no host download, no NVENC submission.
@@ -2741,6 +2759,14 @@ mod enabled {
             std::mem::forget(output_cuda_stream);
         }
         stage_result?;
+
+        if frames_encoded == 0
+            && let Some(trim) = temporal.trim()
+        {
+            return Err(PipelineError::TemporalFilterFailed {
+                reason: format!("trim {trim} selects no video frames from this track"),
+            });
+        }
 
         if encoded_units.len() != frame_timings.len() {
             return Err(video_error(format!(
@@ -3059,6 +3085,7 @@ mod enabled {
         track_packets: &[ContainerPacket],
         mode: VideoEncodeMode,
         track_index: usize,
+        timeline_origin_us: i64,
         disable_b_adapt: bool,
         filter: &S,
         temporal: &T,
@@ -3128,6 +3155,7 @@ mod enabled {
                 const SOURCE_NV12_MAX_BYTES: usize = 512 * 1024 * 1024;
                 let mut filter_state = filter.new_state();
                 let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
+                let mut emitted_frames = 0_u64;
                 let mut source_nv12 = Vec::new();
                 let mut destination = Nv12Destination::default();
                 // One bounded NV12 sizing helper for both packing branches: a
@@ -3176,6 +3204,7 @@ mod enabled {
                                 height: info.height,
                                 y_pitch: width,
                                 uv_pitch: width,
+                                color: info.color,
                             },
                         )?;
                         let (out_w, out_h) = (destination.width, destination.height);
@@ -3191,8 +3220,11 @@ mod enabled {
 
                     // Trim to the visible edit interval BEFORE the temporal
                     // clock advances: a hidden pre-edit reference frame must
-                    // never consume a clock tick or leak into the output.
-                    let Some((pts_us, duration_us)) = presentation_edit_frame_time(
+                    // never consume a clock tick or leak into the output. The
+                    // edit only gates visibility and clips duration; the clock
+                    // compares raw source PTS minus the one file origin, just
+                    // like the CPU decode path.
+                    let Some((_, duration_us)) = presentation_edit_frame_time(
                         source_track.presentation_edit,
                         info.pts_us,
                         info.duration_us,
@@ -3200,11 +3232,15 @@ mod enabled {
                         return Ok(());
                     };
                     // Temporal decision FIRST: a dropped frame is never packed,
-                    // filtered, uploaded or submitted to NVENC.
-                    let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
+                    // filtered, uploaded or submitted to NVENC. The clock sees
+                    // file-relative PTS exactly like the CPU decode path.
+                    let timeline_pts_us = temporal_clock_pts(info.pts_us, timeline_origin_us, true);
+                    let emission =
+                        temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
                     if emission.is_dropped() {
                         return Ok(());
                     }
+                    emitted_frames = emitted_frames.saturating_add(u64::from(emission.count()));
                     let (width, height, length) = checked_nv12_len(&info)?;
                     source_nv12.resize(length, 0_u8);
                     pack(&mut source_nv12, width)?;
@@ -3219,6 +3255,7 @@ mod enabled {
                                 height: info.height,
                                 y_pitch: width,
                                 uv_pitch: width,
+                                color: info.color,
                             },
                         )?;
                     }
@@ -3255,7 +3292,15 @@ mod enabled {
                         }
                     }
                     Ok(())
-                })
+                })?;
+                if emitted_frames == 0
+                    && let Some(trim) = temporal.trim()
+                {
+                    return Err(PipelineError::TemporalFilterFailed {
+                        reason: format!("trim {trim} selects no video frames from this track"),
+                    });
+                }
+                Ok(())
             },
             on_frame_encoded,
         )
@@ -3806,6 +3851,7 @@ where
         track_packets,
         mode,
         track_index,
+        0,
         filter,
         &crate::filter_hook::NoopTemporalFilter,
         on_frame_encoded,
@@ -3829,6 +3875,7 @@ pub(crate) fn encode_video_nvenc_streaming_with_filters<F, S, T>(
     track_packets: &[ContainerPacket],
     mode: VideoEncodeMode,
     track_index: usize,
+    timeline_origin_us: i64,
     filter: &S,
     temporal: &T,
     on_frame_encoded: F,
@@ -3846,6 +3893,7 @@ where
             track_packets,
             mode,
             track_index,
+            timeline_origin_us,
             false,
             filter,
             temporal,
@@ -3861,6 +3909,7 @@ where
             track_packets,
             mode,
             track_index,
+            timeline_origin_us,
             filter,
             temporal,
             on_frame_encoded,
@@ -3901,6 +3950,7 @@ where
         source_codec,
         mode,
         track_index,
+        0,
         &crate::filter_hook::NoopTemporalFilter,
         on_frame_encoded,
     )
@@ -3924,6 +3974,7 @@ pub(crate) fn encode_video_nvdec_nvenc_streaming_with_filters<F, T>(
     source_codec: fastconv_domain::VideoCodec,
     mode: VideoEncodeMode,
     track_index: usize,
+    timeline_origin_us: i64,
     temporal: &T,
     on_frame_encoded: F,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
@@ -3939,6 +3990,7 @@ where
             source_codec,
             mode,
             track_index,
+            timeline_origin_us,
             temporal,
             on_frame_encoded,
         )
@@ -3952,6 +4004,7 @@ where
             source_codec,
             mode,
             track_index,
+            timeline_origin_us,
             temporal,
             on_frame_encoded,
         );
@@ -4022,6 +4075,7 @@ where
         track_packets,
         mode,
         track_index,
+        0,
         true,
         &crate::filter_hook::NoopSpatialFilter,
         &crate::filter_hook::NoopTemporalFilter,

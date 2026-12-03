@@ -153,7 +153,10 @@ fn temporal_help_tracks_the_video_command_only() -> Result<(), String> {
         "audio help omits its implemented --speed flag"
     );
     for expected in [
-        "Filter order: temporal frame dropping",
+        "Filter order: --trim selects the time range; speed/FPS drops or duplicates",
+        "crop -> rotate/flip -> scale -> pad; audio runs",
+        "--trim -> speed -> --volume",
+        "--trim and --volume apply to audio as well",
         "NVDEC -> NVENC zero-copy",
         "--acodec none",
     ] {
@@ -287,5 +290,35 @@ fn unknown_help_topic_is_rejected() -> Result<(), String> {
         String::from_utf8_lossy(&result.stderr).contains("unknown help topic"),
         "missing diagnostic for unknown topic"
     );
+    Ok(())
+}
+
+#[test]
+fn extra_filter_help_tracks_the_implemented_commands() -> Result<(), String> {
+    let spatial = ["--crop", "--pad", "--rotate", "--flip"];
+    let audio_extra = ["--trim", "--volume"];
+    let global = output(&["--help"])?;
+    for command in COMMANDS {
+        let text = output(&[command, "--help"])?;
+        let wants_spatial = matches!(command, "convert" | "frames" | "stack" | "video");
+        let wants_audio = matches!(command, "audio" | "video");
+        for flag in spatial {
+            assert_eq!(
+                text.contains(flag),
+                wants_spatial,
+                "{command} help spatial flag {flag}"
+            );
+            assert!(global.contains(flag), "global help omitted {flag}");
+        }
+        for flag in audio_extra {
+            assert_eq!(
+                text.contains(flag),
+                wants_audio,
+                "{command} help audio flag {flag}"
+            );
+        }
+    }
+    let video = output(&["video", "--help"])?;
+    assert!(video.contains("crop -> rotate/flip -> scale -> pad"));
     Ok(())
 }

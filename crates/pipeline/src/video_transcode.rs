@@ -47,8 +47,8 @@ use symphonia::core::units::{Duration, Timestamp};
 use crate::PipelineError;
 use crate::filter_hook::{
     AudioPcmFilter, NoopAudioPcmFilter, NoopSpatialFilter, NoopTemporalFilter, RationalFps,
-    SpatialFilter, TemporalEmission, VideoTemporalFilter, Yuv420Destination, Yuv420Source,
-    estimate_source_rational_fps,
+    SpatialFilter, TemporalEmission, TrimRange, VideoTemporalFilter, Yuv420Destination,
+    Yuv420Source, estimate_source_rational_fps,
 };
 use crate::staging::StagingTarget;
 use crate::video_anim::{self, AnimFrameInfo};
@@ -118,6 +118,19 @@ fn sample_pts_us(sample_offset: u64, sample_rate: u32) -> i64 {
         1,
         sample_rate,
     )
+}
+
+/// File-relative timestamp of decoded sample `index` on the trim selector's
+/// floor-rounded grid. The edit filter uses the same floor computation, so the
+/// lead-in helper and the selector agree on where a sample lands.
+fn audio_trim_sample_pts(index: u64, rate: u32, origin_us: i64) -> i64 {
+    let offset = u128::from(index)
+        .saturating_mul(1_000_000)
+        .checked_div(u128::from(rate))
+        .unwrap_or(0);
+    i64::try_from(offset)
+        .unwrap_or(i64::MAX)
+        .saturating_add(origin_us)
 }
 
 fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
@@ -2932,11 +2945,11 @@ fn transcode_pcm_audio_stream<F, A: AudioPcmFilter>(
     feed: F,
     audio_filter: &A,
     effective_speed: f64,
-    speed_changed: bool,
+    trim_origin_us: i64,
 ) -> Result<(), PipelineError>
 where
     F: FnOnce(
-        &mut dyn FnMut(&[f32], u32, u16) -> Result<(), PipelineError>,
+        &mut dyn FnMut(&[f32], u32, u16, u64) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
     let mut encoder: Option<StreamingAudioEncoder> = None;
@@ -2946,14 +2959,18 @@ where
     let mut source_rate: Option<u32> = None;
     let mut filter_state: Option<A::State> = None;
     let mut filter_scratch: Vec<f32> = Vec::new();
+    // Reused across every PCM chunk: a trim must not allocate a fresh buffer
+    // per chunk on a long track.
+    let mut trim_scratch: Vec<f32> = Vec::new();
     let mut batch = Vec::with_capacity(AUDIO_PACKET_BATCH_SIZE);
     let cancelled = ctx.cancelled;
-    // The PCM filter only exists to retime audio against a changed video
-    // timeline. With no speed change it must not initialize state, copy PCM,
-    // or clamp samples; the decoded stream goes straight to the resampler.
-    // This is the same predicate used by admission in `transcode_file`, so a
-    // filter admitted for speed sync always receives its speed override here.
-    let run_filter = audio_speed_sync_eligible(audio_filter, speed_changed);
+    // Any active PCM filter must run: trim, speed and volume are all real
+    // sample transformations. Speed sync still uses the dedicated eligibility
+    // predicate for timeline admission; it is a subset of `is_active()`.
+    let run_filter = audio_filter.is_active();
+    let trim = audio_filter.trim();
+    let mut pcm_frame_index = 0_u64;
+    let mut trim_kept_frames = 0_u64;
 
     let queue_batch = |batch: &mut Vec<ContainerPacket>| {
         if batch.is_empty() || cancelled.load(Ordering::Acquire) {
@@ -2976,10 +2993,19 @@ where
         }
     };
 
-    let mut process = |pcm: &[f32], rate: u32, channels: u16| -> Result<(), PipelineError> {
+    let mut process = |pcm: &[f32],
+                       rate: u32,
+                       channels: u16,
+                       first_frame_index: u64|
+     -> Result<(), PipelineError> {
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
+        // `first_frame_index` numbers the first sample of this chunk on the
+        // original decoded grid. Edit filtering may have removed earlier
+        // samples, so counting only the frames handed to this callback would
+        // restart the trim clock at the wrong grid point.
+        pcm_frame_index = first_frame_index;
         if encoder.is_none() {
             if channels == 0 || rate == 0 {
                 return Err(encode_error(
@@ -3045,6 +3071,30 @@ where
         let resampler = resampler
             .as_mut()
             .ok_or_else(|| encode_error(path, "resampler was not initialized"))?;
+        // A trim addresses the shared file timeline, so select frames by their
+        // absolute presentation time before speed/volume are applied.
+        let pcm = if let Some(trim) = trim {
+            let channels_usize = usize::from(channels);
+            let frames = pcm.len().checked_div(channels_usize).unwrap_or(0);
+            trim_scratch.clear();
+            for frame in 0..frames {
+                let index = pcm_frame_index.saturating_add(frame as u64);
+                let pts_us = audio_trim_sample_pts(index, rate, trim_origin_us);
+                if trim.contains(pts_us) {
+                    let start = frame.saturating_mul(channels_usize);
+                    if let Some(samples) = pcm.get(start..start.saturating_add(channels_usize)) {
+                        trim_scratch.extend_from_slice(samples);
+                        trim_kept_frames = trim_kept_frames.saturating_add(1);
+                    }
+                }
+            }
+            if trim_scratch.is_empty() {
+                return Ok(());
+            }
+            trim_scratch.as_slice()
+        } else {
+            pcm
+        };
         let filtered;
         let input = if run_filter {
             let state = filter_state
@@ -3103,8 +3153,20 @@ where
 
     feed(&mut process)?;
 
+    // Cancellation wins over an empty selection: a sibling video failure stops
+    // the decoder before it reaches the trim window, so zero retained samples
+    // there are a consequence of the abort, not a bad trim. Reporting the
+    // trim error first would replace the original video error at `join`.
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
+    }
+    if let Some(trim) = trim
+        && trim_kept_frames == 0
+    {
+        return Err(encode_error(
+            path,
+            format!("trim {trim} selects no audio samples from this track"),
+        ));
     }
     let encoder = encoder
         .as_mut()
@@ -3170,14 +3232,16 @@ fn transcode_audio_track_streaming<A: AudioPcmFilter>(
     config: AudioEncodeConfig,
     ctx: &AudioStreamContext<'_>,
     track_origin: i64,
+    timeline_origin: i64,
     audio_filter: &A,
     effective_speed: f64,
     speed_changed: bool,
 ) -> Result<(), PipelineError> {
     let cancelled = ctx.cancelled;
-    // With a speed change the edit is applied to the PCM itself below, so the
-    // output track must not carry a second, redundant presentation edit.
-    let header_edit = if speed_changed {
+    // Speed and trim both rewrite the PCM itself, so a source edit must not be
+    // applied a second time by the muxer on the output track.
+    let trim = audio_filter.trim();
+    let header_edit = if speed_changed || trim.is_some() {
         None
     } else {
         source_track.presentation_edit
@@ -3198,20 +3262,39 @@ fn transcode_audio_track_streaming<A: AudioPcmFilter>(
                 track_packets,
                 cancelled,
                 |pcm, rate, channels| {
-                    if !speed_changed || edit.is_none() || rate == 0 {
-                        return emit(pcm, rate, channels);
+                    // Both speed and trim rewrite the PCM itself, so the source
+                    // edit must be applied here whenever either runs. Leaving
+                    // edit-hidden samples in the stream would let the trim
+                    // select raw samples outside the edit (the header edit is
+                    // removed below), and the origin handed to the encoder
+                    // would still describe the first *audible* sample.
+                    let frame_count = |samples: &[f32]| {
+                        u64::try_from(
+                            samples
+                                .len()
+                                .checked_div(usize::from(channels))
+                                .unwrap_or(0),
+                        )
+                        .unwrap_or(u64::MAX)
+                    };
+                    if (!speed_changed && trim.is_none()) || edit.is_none() || rate == 0 {
+                        let first = frame_index;
+                        frame_index = frame_index.saturating_add(frame_count(pcm));
+                        return emit(pcm, rate, channels, first);
                     }
                     let Some(edit) = edit else {
-                        return emit(pcm, rate, channels);
+                        let first = frame_index;
+                        frame_index = frame_index.saturating_add(frame_count(pcm));
+                        return emit(pcm, rate, channels, first);
                     };
                     let end_us = presentation_edit_end(edit);
-                    let frames = pcm.len() / usize::from(channels);
+                    let frames = usize::try_from(frame_count(pcm)).unwrap_or(usize::MAX);
                     let mut kept = Vec::with_capacity(pcm.len());
-                    let mut kept_frames = 0_u64;
+                    let mut first_kept_frame = None;
                     for frame in 0..frames {
-                        let offset_us = u128::from(frame_index.saturating_add(frame as u64))
-                            .saturating_mul(1_000_000)
-                            / u128::from(rate);
+                        let original = frame_index.saturating_add(frame as u64);
+                        let offset_us =
+                            u128::from(original).saturating_mul(1_000_000) / u128::from(rate);
                         let pts_us = i64::try_from(offset_us)
                             .unwrap_or(i64::MAX)
                             .saturating_add(decoded_origin);
@@ -3222,21 +3305,31 @@ fn transcode_audio_track_streaming<A: AudioPcmFilter>(
                             let stop = start.saturating_add(usize::from(channels));
                             if let Some(samples) = pcm.get(start..stop) {
                                 kept.extend_from_slice(samples);
+                                if first_kept_frame.is_none() {
+                                    first_kept_frame = Some(original);
+                                }
                             }
-                            kept_frames = kept_frames.saturating_add(1);
                         }
                     }
-                    frame_index = frame_index.saturating_add(frames as u64);
-                    if kept_frames == 0 {
+                    frame_index =
+                        frame_index.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
+                    let Some(first) = first_kept_frame else {
                         return Ok(());
-                    }
-                    emit(&kept, rate, channels)
+                    };
+                    emit(&kept, rate, channels, first)
                 },
             )
         },
         audio_filter,
         effective_speed,
-        speed_changed,
+        if trim.is_some() {
+            // The trim selector uses the original decoded grid: sample `n`
+            // carries `n * 1_000_000 / rate` from the decoded origin. An edit
+            // only gates visibility, it must not restart that grid.
+            decoded_origin.saturating_sub(timeline_origin)
+        } else {
+            decoded_origin.saturating_sub(ctx.rebase.map_or(0, |(_, origin)| origin))
+        },
     )
 }
 
@@ -3257,7 +3350,6 @@ fn transcode_external_audio_stream<A: AudioPcmFilter>(
     ctx: &AudioStreamContext<'_>,
     audio_filter: &A,
     effective_speed: f64,
-    speed_changed: bool,
 ) -> Result<(), PipelineError> {
     let channels_usize = usize::from(channels);
     if channels_usize == 0 || rate == 0 || pcm.is_empty() {
@@ -3274,17 +3366,22 @@ fn transcode_external_audio_stream<A: AudioPcmFilter>(
         None,
         ctx,
         |emit| {
+            let mut frame_index = 0_u64;
             for chunk in pcm.chunks(chunk_samples.max(1)) {
                 if ctx.cancelled.load(Ordering::Acquire) {
                     break;
                 }
-                emit(chunk, rate, channels)?;
+                emit(chunk, rate, channels, frame_index)?;
+                frame_index = frame_index.saturating_add(
+                    u64::try_from(chunk.len().checked_div(channels_usize).unwrap_or(0))
+                        .unwrap_or(u64::MAX),
+                );
             }
             Ok(())
         },
         audio_filter,
         effective_speed,
-        speed_changed,
+        0,
     )
 }
 
@@ -3417,6 +3514,45 @@ pub(crate) fn speed_scaled_shift(
     scaled.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
 }
 
+/// Video lead-in applied after a speed change.
+///
+/// A trim clock already rebases kept frames onto the trim start and offsets
+/// them by their scaled distance from it, so the rebase here must be zero:
+/// adding the gap a second time shifts video against unshifted audio. Without
+/// a trim the first visible frame's source position is scaled from the shared
+/// earliest visible origin.
+fn speed_scaled_video_lead_in(
+    lead_in: i64,
+    min_visible_origin: i64,
+    trim_active: bool,
+    effective_speed: f64,
+) -> i64 {
+    if trim_active {
+        0
+    } else {
+        speed_scaled_shift(lead_in, min_visible_origin, effective_speed)
+    }
+}
+
+/// The CPU encoder normalises its first packet to zero by subtracting
+/// `frames[0].pts_us` (see `make_stream`). A trim clock already carries the
+/// trim-relative, speed-scaled first-frame offset on that frame, so the
+/// rebase must restore exactly what the encoder removed. NVENC keeps the
+/// timing PTS directly and never needs this correction.
+fn cpu_video_speed_lead_in(
+    first_frame_pts: Option<i64>,
+    trim_active: bool,
+    scaled_lead_in: i64,
+) -> i64 {
+    if trim_active {
+        first_frame_pts
+            .filter(|pts| *pts > i64::from(i32::MIN))
+            .unwrap_or(0)
+    } else {
+        scaled_lead_in
+    }
+}
+
 /// A filtered audio stream can only follow a changed video timeline when the
 /// filter both runs (`is_active`) and retimes PCM itself (`supports_speed_sync`).
 /// Admission and the streaming encoder share this predicate: a filter that
@@ -3503,41 +3639,63 @@ fn pcm_packet_covered_us(packet: &ContainerPacket, track: &ContainerTrack) -> i6
     .unwrap_or(i64::MAX)
 }
 
-/// Detects a hole between adjacent PCM packets on the demux timeline. The PCM
-/// decoder concatenates payloads without reproducing such holes, so stamping a
-/// presentation edit onto consecutive decoded frames would misplace (or drop)
+/// Detects a hole between adjacent audio packets on the demux timeline. Every
+/// decoder (PCM and encoded alike) concatenates decoded samples without
+/// reproducing packet PTS gaps, so a speed/edit path or a trim selector that
+/// numbers decoded frames from a continuous index would misplace (or drop)
 /// every segment after the hole.
-fn pcm_track_has_pts_gap(track: &ContainerTrack, packets: &[&ContainerPacket]) -> bool {
+fn audio_track_has_pts_gap(track: &ContainerTrack, packets: &[&ContainerPacket]) -> bool {
     let tolerance = i64::try_from(PCM_PTS_GAP_TOLERANCE_US).unwrap_or(i64::MAX);
     let mut previous_end: Option<i64> = None;
     for packet in decode_order(packets) {
+        let covered = pcm_packet_covered_us(packet, track);
+        // An encoded packet with no duration gives no reliable end: do not
+        // infer a gap from an unknown coverage, or normal VBR audio is rejected.
+        if covered <= 0 {
+            previous_end = None;
+            continue;
+        }
         if previous_end.is_some_and(|end| packet.pts.saturating_sub(end) > tolerance) {
             return true;
         }
-        previous_end = Some(
-            packet
-                .pts
-                .saturating_add(pcm_packet_covered_us(packet, track))
-                .max(packet.pts),
-        );
+        previous_end = Some(packet.pts.saturating_add(covered).max(packet.pts));
     }
     false
 }
 
-/// Rejects a speed change combined with a PCM presentation edit when the source
-/// has PTS gaps. `transcode_audio_track_streaming` locates the edit window by
-/// numbering decoded frames from a continuous `frame_index`; a gapped source
-/// cannot be located that way, so writing it would silently produce a
-/// mis-timed or truncated audio track. The check runs before any worker starts.
-fn reject_gapped_pcm_edit_with_speed(
+/// Rejects an audio timeline rewrite when the source has PTS gaps.
+///
+/// `decode_audio_track_chunks` concatenates packet payloads without retaining
+/// their PTS gaps, and both the speed/edit path and the trim selector locate a
+/// sample by numbering decoded frames from a continuous `frame_index`. A gapped
+/// source cannot be located that way: two 1-second packets at PTS 0 and 3 s
+/// would be treated as one continuous 2-second stream. Encoded tracks are
+/// decoded and concatenated through the same path, so a trim on a gapped FLAC
+/// or AAC stream must be rejected too. Rather than write a silently mis-timed
+/// or wrong-length track, refuse before any worker starts.
+fn reject_gapped_audio_rewrite(
     media: &ContainerMedia,
     audio_action: AudioTrackAction,
+    speed_changed: bool,
+    trim_active: bool,
 ) -> Result<(), PipelineError> {
-    if audio_action == AudioTrackAction::Drop {
+    // Dropped audio is never rewritten, and copied packets keep their own PTS
+    // gaps (only the track origin moves), so neither can be mis-timed here.
+    if audio_action == AudioTrackAction::Drop
+        || (trim_active && audio_action == AudioTrackAction::Copy)
+        || !(speed_changed || trim_active)
+    {
         return Ok(());
     }
     for (index, track) in media.tracks.iter().enumerate() {
-        if track.codec != VideoCodec::Pcm || track.presentation_edit.is_none() {
+        if !track.codec.is_audio() {
+            continue;
+        }
+        // A speed change only rewrites audio through the edit path when there
+        // is an edit to apply. A trim always rewrites audio by frame index,
+        // including encoded tracks whose decoded samples lose their packet
+        // timestamps.
+        if !trim_active && track.presentation_edit.is_none() {
             continue;
         }
         let packets: Vec<&ContainerPacket> = media
@@ -3545,9 +3703,9 @@ fn reject_gapped_pcm_edit_with_speed(
             .iter()
             .filter(|packet| packet.track == index)
             .collect();
-        if pcm_track_has_pts_gap(track, &packets) {
+        if audio_track_has_pts_gap(track, &packets) {
             return Err(PipelineError::TemporalFilterFailed {
-                reason: "video speed change with a presentation edit cannot be applied to a gapped PCM source: decoded PCM has no PTS gaps, so audio would be mis-timed or dropped; use a gapless source or remove the edit (or pass --acodec none)".to_owned(),
+                reason: "speed/trim editing cannot be applied to a gapped audio source: decoded audio has no PTS gaps, so samples would be mis-timed or dropped; use a gapless source or pass --acodec none".to_owned(),
             });
         }
     }
@@ -3685,15 +3843,41 @@ fn check_video_clocks_for_kept_audio<T: VideoTemporalFilter>(
     Ok(())
 }
 
+/// Presentation time handed to every temporal clock.
+///
+/// The shared file origin is the *only* origin a clock may subtract. A
+/// presentation edit gates visibility and clips duration, but must never
+/// rebase the clock: `--trim` compares the decoded frame against a window on
+/// the file timeline, so an edit-relative PTS would select the wrong frames.
+/// An inactive clock keeps the raw source PTS; its caller then applies the
+/// file origin exactly once in the rebase (a no-op filter preserves the input
+/// PTS verbatim).
+pub(crate) fn temporal_clock_pts(
+    source_pts_us: i64,
+    file_origin: i64,
+    temporal_active: bool,
+) -> i64 {
+    if temporal_active {
+        source_pts_us.saturating_sub(file_origin)
+    } else {
+        source_pts_us
+    }
+}
+
+/// Source-timeline position of a trim window's first instant.
+fn trim_start_source(trim: TrimRange, file_origin: i64) -> i64 {
+    i64::try_from(trim.start_us())
+        .unwrap_or(i64::MAX)
+        .saturating_add(file_origin)
+}
+
 /// Source PTS of the first edit-visible packet, matching the temporal clock's
 /// origin.
 ///
-/// `presentation_edit_frame_time` subtracts `edit.start_us` from every kept
-/// frame before it reaches the clock, so the clock's origin is the first
-/// edit-visible frame minus the edit start. Restoring that offset here carries
-/// the first visible frame's position through the rebase onto the file-level
-/// origin, so a leading gap (video starting after `edit.start_us`) is not
-/// collapsed onto the copied/encoded audio track.
+/// The clock is fed file-relative source PTS, so the rebase of its dense output
+/// must start from the first visible frame's absolute source position (not
+/// `edit.start_us`): a leading gap (video starting after `edit.start_us`) then
+/// survives instead of collapsing onto the copied/encoded audio track.
 ///
 /// Returns `fallback` when no packet survives the edit. Uses the earliest
 /// presentation time in the edit window: decoders emit frames in presentation
@@ -3715,6 +3899,29 @@ fn temporal_first_visible_pts(
         .map(|packet| packet.pts)
         .min()
         .unwrap_or(fallback)
+}
+
+/// Lead-in of the first visible video frame relative to the trim window.
+///
+/// Without a trim the clock starts at the first visible frame, so its absolute
+/// source position is the lead-in that must be added back. With a trim the
+/// clock already rebases kept frames onto the trim start, so the only lead-in
+/// left is the distance from the trim start to the first visible frame; a
+/// frame before the trim window is dropped and contributes zero.
+fn temporal_video_origin(
+    edit: Option<TrackPresentation>,
+    packets: &[ContainerPacket],
+    fallback: i64,
+    trim: Option<TrimRange>,
+    file_origin: i64,
+) -> i64 {
+    let first_visible = temporal_first_visible_pts(edit, packets, fallback);
+    match trim {
+        None => first_visible,
+        Some(trim) => first_visible
+            .saturating_sub(trim_start_source(trim, file_origin))
+            .max(0),
+    }
 }
 
 /// For Opus tracks decoded from MP4 with an `elst` priming edit, the decoder
@@ -3745,6 +3952,55 @@ pub(crate) fn audio_visible_start(track: &ContainerTrack, track_origin: i64) -> 
     track
         .presentation_edit
         .map_or(decoded_origin, |edit| edit.start_us.max(decoded_origin))
+}
+
+/// File-relative timestamp of the first decoded sample that survives a
+/// presentation edit.
+///
+/// The sample grid is anchored at the decoded origin: a sub-sample edit start
+/// (10 µs at 48 kHz) hides the sample at 0 while the first audible one lands at
+/// 20 µs. The output lead-in must describe that sample, not the edit boundary,
+/// or a trim window starting before the edit shifts the kept audio.
+fn audio_first_visible_sample_pts(
+    track: &ContainerTrack,
+    track_origin: i64,
+    timeline_origin: i64,
+) -> i64 {
+    let decoded_origin = audio_decoded_origin(track, track_origin);
+    let Some(edit) = track.presentation_edit else {
+        return decoded_origin.saturating_sub(timeline_origin);
+    };
+    let edit_start = edit.start_us;
+    let elapsed = edit_start.saturating_sub(decoded_origin).max(0);
+    let Some(rate) = track.sample_rate.filter(|&rate| rate > 0) else {
+        return decoded_origin
+            .saturating_add(elapsed)
+            .saturating_sub(timeline_origin);
+    };
+    // Same floor(index * 1_000_000 / rate) grid the edit filter uses: the
+    // smallest index whose timestamp reaches `edit_start`.
+    let elapsed = u128::try_from(elapsed).unwrap_or(u128::MAX);
+    let first_index = elapsed
+        .saturating_mul(u128::from(rate))
+        .saturating_add(999_999)
+        / 1_000_000;
+    let offset = first_index.saturating_mul(1_000_000) / u128::from(rate);
+    decoded_origin
+        .saturating_add(i64::try_from(offset).unwrap_or(i64::MAX))
+        .saturating_sub(timeline_origin)
+}
+
+/// Offset the audio encoder's zero-based packets must carry after a trim.
+///
+/// The encoder always starts its PCM at zero, so a track whose first retained
+/// sample lies after the trim start would otherwise play that much too early.
+/// The lead-in is measured on the file timeline (the same timeline the trim
+/// selects on) and scaled by playback speed exactly like the video clock.
+fn audio_trim_lead_in(first_audible_file_relative: i64, trim: TrimRange, speed: f64) -> i64 {
+    let lead_in = first_audible_file_relative
+        .saturating_sub(i64::try_from(trim.start_us()).unwrap_or(i64::MAX))
+        .max(0);
+    speed_scaled_shift(lead_in, 0, speed)
 }
 
 /// The packet-copy path shared by video, audio and timed-text tracks.
@@ -3956,8 +4212,9 @@ fn apply_frame_presentation_edit(
 // Every source container is dispatched in one place so loop/alpha metadata is
 // carried unchanged from the probe into the animation encoder.
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "source-container dispatch and frame staging share one decode pass"
+    reason = "source-container dispatch, shared file timeline and frame staging share one decode pass"
 )]
 fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
     item: &VideoTranscodeItem,
@@ -3966,6 +4223,8 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
     decoded_video: &mut Vec<VideoDecodeMode>,
     filter: &F,
     temporal: &T,
+    media: &ContainerMedia,
+    timeline_origin: i64,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
     let source = item.source();
     let target = item.target();
@@ -3991,7 +4250,6 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
         ));
     }
     let quality = mode.quality();
-    let media = demux_video(source, item.input_format())?;
     let video_index = media
         .tracks
         .iter()
@@ -4027,14 +4285,23 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
         RationalFps::new(30, 1)?
     };
     let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
+    let emitted_frames = std::cell::Cell::new(0_u64);
     let mut next_emission =
-        |pts_us: i64, duration_us: u64| -> Result<Option<TemporalEmission>, PipelineError> {
+        |source_pts_us: i64, duration_us: u64| -> Result<Option<TemporalEmission>, PipelineError> {
             if temporal_active {
-                Ok(Some(temporal.next_frame(
-                    &mut temporal_state,
-                    pts_us,
-                    duration_us,
-                )?))
+                // `--trim` compares against the shared file timeline, so feed
+                // the clock the raw source PTS minus that one file origin.
+                let timeline_pts_us = temporal_clock_pts(source_pts_us, timeline_origin, true);
+                let emission =
+                    temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
+                if !emission.is_dropped() {
+                    emitted_frames.set(
+                        emitted_frames
+                            .get()
+                            .saturating_add(u64::from(emission.count())),
+                    );
+                }
+                Ok(Some(emission))
             } else {
                 Ok(None)
             }
@@ -4084,13 +4351,17 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
                 })
             }
             _ => decode_video_track_streaming(source, track, decode_packets, |info, pack| {
+                // The edit only gates visibility and clips duration; the clock
+                // must see the raw source PTS minus the file origin (see
+                // `temporal_clock_pts`), never the edit-relative timestamp.
+                let source_pts_us = info.pts_us;
                 let Some(info) = apply_frame_presentation_edit(track.presentation_edit, info)
                 else {
                     return Ok(());
                 };
                 // Decide before converting NV12 to RGB: a dropped frame never
                 // pays for the pixel round trip or the spatial filter.
-                let emission = next_emission(info.pts_us, info.duration_us)?;
+                let emission = next_emission(source_pts_us, info.duration_us)?;
                 if emission.is_some_and(TemporalEmission::is_dropped) {
                     return Ok(());
                 }
@@ -4126,6 +4397,13 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
             }),
         },
     )?;
+    if emitted_frames.get() == 0
+        && let Some(trim) = temporal.trim()
+    {
+        return Err(PipelineError::TemporalFilterFailed {
+            reason: format!("trim {trim} selects no animation frames from this source"),
+        });
+    }
     staging.commit()?;
     // Animation output decodes frames even though it has no video encode job.
     decoded_video.push(item.decode_mode());
@@ -4233,6 +4511,7 @@ fn scale_single_yuv420_frame<F: SpatialFilter>(
             v: &frame.v,
             width: frame.width,
             height: frame.height,
+            color: frame.color,
         },
     )?;
     std::mem::swap(&mut destination.y, &mut frame.y);
@@ -4280,6 +4559,7 @@ fn scale_yuv420_frames<F: SpatialFilter>(
                 v: &frame.v,
                 width: frame.width,
                 height: frame.height,
+                color: frame.color,
             },
         )?;
         // Swap the filtered planes into this frame and reuse its previous
@@ -4318,6 +4598,7 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     packets: &[ContainerPacket],
     filter: &F,
     temporal: &T,
+    timeline_origin: i64,
 ) -> Result<Vec<Yuv420Frame>, PipelineError> {
     // Decode the visible span only, but keep pre-edit reference packets so
     // inter-frame codecs never start mid-GOP. Every decoded frame is trimmed
@@ -4379,14 +4660,19 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     let mut frames = Vec::new();
     let mut retained_bytes = 0_u64;
     decode_video_track_yuv420_streaming(source, track, decode_packets, |decoded| {
-        let Some((pts_us, duration_us)) = presentation_edit_frame_time(
+        let Some((_, duration_us)) = presentation_edit_frame_time(
             track.presentation_edit,
             decoded.pts_us,
             decoded.duration_us,
         ) else {
             return Ok(());
         };
-        let emission = temporal.next_frame(&mut temporal_state, pts_us, duration_us)?;
+        // `--trim` addresses the shared file timeline: the edit only hid this
+        // frame and clipped its duration, it must not rebase the clock. Both
+        // video and audio therefore compare raw source PTS minus the one file
+        // origin against the same trim window.
+        let timeline_pts_us = temporal_clock_pts(decoded.pts_us, timeline_origin, true);
+        let emission = temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
         if emission.is_dropped() {
             return Ok(());
         }
@@ -4446,6 +4732,14 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
             retained_bytes.saturating_add(kept_bytes.saturating_mul(u64::from(emission.count())));
         Ok(())
     })?;
+    if frames.is_empty()
+        && let Some(trim) = temporal.trim()
+    {
+        return Err(decode_error(
+            source,
+            format!("trim {trim} selects no video frames from this track"),
+        ));
+    }
     Ok(frames)
 }
 
@@ -4464,6 +4758,11 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
     let source = item.source();
     let target = item.target();
     let format = item.output_format();
+    let media = demux_video(source, item.input_format())?;
+    // One file-level origin for every track: a temporal clock must see the
+    // same file-relative position on the animation path as on the video path.
+    let has_external_audio = item.external_audio().is_some();
+    let origin = file_timeline_origin(&media, item, has_external_audio);
     if matches!(
         format,
         VideoContainerFormat::Gif
@@ -4473,9 +4772,17 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
             | VideoContainerFormat::Avif
             | VideoContainerFormat::Heic
     ) {
-        return transcode_to_animation(item, tag, frame_workers, decoded_video, filter, temporal);
+        return transcode_to_animation(
+            item,
+            tag,
+            frame_workers,
+            decoded_video,
+            filter,
+            temporal,
+            &media,
+            origin,
+        );
     }
-    let media = demux_video(source, item.input_format())?;
     let src_fps = if temporal.is_active() {
         match media.tracks.iter().position(|track| track.codec.is_video()) {
             Some(video_index) => {
@@ -4542,23 +4849,26 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
             keeps_audio,
             speed_changed,
         )?;
-        // A gapped PCM source with an edit cannot be located by the decoded
-        // frame index used to apply a speed change; refuse before any worker
-        // starts instead of silently mis-timing the audio.
-        reject_gapped_pcm_edit_with_speed(&media, item.audio_action())?;
     }
+    // Both speed edits and trims locate audio samples by decoded frame index.
+    // A gapped source cannot be located that way (its packet PTS gaps are lost
+    // when decoded samples are concatenated), so refuse before any worker starts.
+    reject_gapped_audio_rewrite(
+        &media,
+        item.audio_action(),
+        speed_changed,
+        temporal.trim().is_some(),
+    )?;
     // One file-level origin for every track: copied/NVENC packets carry source
     // timestamps, while CPU-encoded video and decoded audio start at zero
     // relative to their own source track. Rebasing both onto this origin keeps
     // the input's inter-track spacing instead of zeroing each track separately.
-    let has_external_audio = item.external_audio().is_some();
     let needs_rebase = has_external_audio
         || media.tracks.iter().any(|track| {
             (track.codec.is_video() && matches!(item.video_action(), VideoTrackAction::Encode(_)))
                 || (track.codec.is_audio()
                     && matches!(item.audio_action(), AudioTrackAction::Encode(_)))
         });
-    let origin = file_timeline_origin(&media, item, has_external_audio);
     let rebase = needs_rebase.then_some(origin);
     let unsupported = |codec: VideoCodec| PipelineError::RemuxFailed {
         path: target.to_path_buf(),
@@ -4732,6 +5042,32 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
     let min_visible_origin = video_starts.chain(audio_starts).min().unwrap_or(0);
     let scaled_shift =
         |visible_start: i64| speed_scaled_shift(visible_start, min_visible_origin, effective_speed);
+    let trim = temporal.trim();
+    // Visible video lead-in. A trim clock already rebases kept frames to the
+    // trim start, so its lead-in is measured from that start rather than from
+    // the absolute source timestamp; without a trim it is the first visible
+    // frame's source position.
+    let video_lead_in = |job: &VideoEncodeJob| {
+        temporal_video_origin(
+            job.source_track.presentation_edit,
+            &job.track_packets,
+            job.track_origin,
+            trim,
+            origin,
+        )
+    };
+    // Scaled lead-in for sped-up video. A trim clock already offsets kept
+    // frames by their distance from the trim start (scaled by speed), so adding
+    // that gap again here would shift video against the unshifted audio. Only
+    // the non-trim path needs the shared-origin lead-in adjustment.
+    let video_scaled_lead_in = |job: &VideoEncodeJob| {
+        speed_scaled_video_lead_in(
+            video_lead_in(job),
+            min_visible_origin,
+            trim.is_some(),
+            effective_speed,
+        )
+    };
 
     let cancelled = AtomicBool::new(false);
     let audio_failed = AtomicBool::new(false);
@@ -4767,7 +5103,28 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                             &job.source_track,
                                             job.track_origin,
                                         );
-                                        let rebase = if speed_changed {
+                                        // The encoder emits its first packet at
+                                        // zero. After trimming, that sample is
+                                        // the first *retained* one, which may
+                                        // start after the trim window: shift by
+                                        // its file-relative lead-in (scaled by
+                                        // playback speed) so it stays aligned
+                                        // with the trimmed video. A track that
+                                        // starts at the trim start gets zero.
+                                        let rebase = if let Some(trim) = audio_filter.trim() {
+                                            Some((
+                                                audio_trim_lead_in(
+                                                    audio_first_visible_sample_pts(
+                                                        &job.source_track,
+                                                        job.track_origin,
+                                                        origin,
+                                                    ),
+                                                    trim,
+                                                    effective_speed,
+                                                ),
+                                                0,
+                                            ))
+                                        } else if speed_changed {
                                             Some((scaled_shift(visible_start), 0))
                                         } else {
                                             needs_rebase.then_some((decoded_origin, origin))
@@ -4787,6 +5144,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                             job.config,
                                             &ctx,
                                             job.track_origin,
+                                            origin,
                                             audio_filter,
                                             effective_speed,
                                             speed_changed,
@@ -4820,7 +5178,6 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                                     &ctx,
                                                     audio_filter,
                                                     effective_speed,
-                                                    speed_changed,
                                                 )
                                             }
                                             Err(err) => Err(err),
@@ -4863,6 +5220,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                     job.source_track.codec,
                                     job.mode,
                                     job.new_index,
+                                    origin,
                                     temporal,
                                     || {
                                         drain_audio_nonblocking(
@@ -4881,6 +5239,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                     &job.track_packets,
                                     job.mode,
                                     job.new_index,
+                                    origin,
                                     filter,
                                     temporal,
                                     || {
@@ -4919,15 +5278,19 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             // frame's source position so a leading gap stays
                             // aligned with the other tracks.
                             if temporal.is_active() {
-                                rebase_encoded_packets(
-                                    &mut stream.packets,
-                                    temporal_first_visible_pts(
-                                        job.source_track.presentation_edit,
-                                        &job.track_packets,
-                                        job.track_origin,
-                                    ),
-                                    origin,
-                                );
+                                // A trim clock already emits trim-relative PTS,
+                                // so adding a second lead-in would shift the
+                                // video away from trimmed audio. Without a trim
+                                // the first visible frame's source position is
+                                // the lead-in that keeps a genuine gap.
+                                let (lead_in, base) = if trim.is_some() {
+                                    (0, 0)
+                                } else {
+                                    // The clock emits file-relative PTS, so
+                                    // subtract the shared origin exactly once.
+                                    (video_lead_in(job), origin)
+                                };
+                                rebase_encoded_packets(&mut stream.packets, lead_in, base);
                             } else {
                                 rebase_source_packets(&mut stream.packets, origin);
                             }
@@ -4939,14 +5302,9 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             // Scale the lead-in by the same factor the temporal
                             // clock applies to video frames so audio that is
                             // retimed by `effective_speed` stays in sync.
-                            let visible_start = temporal_first_visible_pts(
-                                job.source_track.presentation_edit,
-                                &job.track_packets,
-                                job.track_origin,
-                            );
                             rebase_encoded_packets(
                                 &mut stream.packets,
-                                scaled_shift(visible_start),
+                                video_scaled_lead_in(job),
                                 0,
                             );
                         }
@@ -4995,6 +5353,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                     &job.track_packets,
                                     filter,
                                     temporal,
+                                    origin,
                                 )
                             } else {
                                 let estimates = estimated_decoded_bytes(
@@ -5105,39 +5464,38 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             job.source_track.presentation_edit
                         };
                         if needs_rebase && !speed_changed {
-                            // The temporal clock rebases kept frames to zero
-                            // relative to the first kept frame, so absolute
-                            // start is that frame's source position. Rebase
-                            // from the first visible frame's source position
-                            // (not edit.start_us): otherwise a leading gap
-                            // (video starting after edit.start_us) collapses
-                            // the encoded video onto the other tracks instead
-                            // of preserving its offset. Keep the shared
-                            // file-level origin so the offset is the genuine
-                            // lead over audio, never the absolute timestamp.
-                            let encoded_origin = if temporal.is_active() {
-                                temporal_first_visible_pts(
-                                    job.source_track.presentation_edit,
-                                    &job.track_packets,
-                                    job.track_origin,
-                                )
+                            // Rebase from the first visible frame's source
+                            // position (not edit.start_us) so a leading gap is
+                            // preserved. A trim clock already emits
+                            // trim-relative PTS, so its only valid lead-in is
+                            // zero; adding the absolute source start would
+                            // shift a trimmed track by that start time.
+                            let temporal_active = temporal.is_active();
+                            let (encoded_origin, base) = if temporal_active {
+                                if trim.is_some() {
+                                    (0, 0)
+                                } else {
+                                    // Clock output is file-relative: remove
+                                    // the shared origin from the absolute
+                                    // first-visible position exactly once.
+                                    (video_lead_in(job), origin)
+                                }
                             } else {
-                                job.track_origin
+                                (job.track_origin, origin)
                             };
-                            rebase_encoded_packets(&mut stream.packets, encoded_origin, origin);
+                            rebase_encoded_packets(&mut stream.packets, encoded_origin, base);
                             stream.track.presentation_edit = stream
                                 .track
                                 .presentation_edit
                                 .map(|edit| edit.shifted(origin.saturating_neg()));
                         } else if speed_changed {
-                            let visible_start = temporal_first_visible_pts(
-                                job.source_track.presentation_edit,
-                                &job.track_packets,
-                                job.track_origin,
-                            );
                             rebase_encoded_packets(
                                 &mut stream.packets,
-                                scaled_shift(visible_start),
+                                cpu_video_speed_lead_in(
+                                    frames.first().map(|frame| frame.pts_us),
+                                    trim.is_some(),
+                                    video_scaled_lead_in(job),
+                                ),
                                 0,
                             );
                         }
@@ -5567,6 +5925,42 @@ mod tests {
         assert_eq!(speed_scaled_shift(i64::MIN, 0, 0.5), i64::MIN);
     }
 
+    #[test]
+    fn speed_scaled_video_lead_in_is_zero_only_with_a_trim() {
+        // Trim + speed: the clock already rebases kept frames by their scaled
+        // distance from the trim start, so the rebase here must stay zero.
+        assert_eq!(speed_scaled_video_lead_in(1_000_000, 0, true, 2.0), 0);
+        // Non-trim + speed: keep the shared-origin scaling unchanged.
+        assert_eq!(
+            speed_scaled_video_lead_in(2_000_000, 500_000, false, 2.0),
+            750_000
+        );
+        // A trim-only path never reaches this helper; speed 1.0 is a no-op.
+        assert_eq!(
+            speed_scaled_video_lead_in(1_000_000, 0, false, 1.0),
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn cpu_trim_speed_keeps_the_first_frame_lead_in() {
+        // Trim + speed: the CPU encoder zeroes its first packet, so the trim
+        // clock's scaled first-frame offset must be restored on the rebase.
+        assert_eq!(cpu_video_speed_lead_in(Some(500_000), true, 0), 500_000);
+        // Non-trim + speed: the shared-origin scaled lead-in is unchanged,
+        // even though the encoder also zeroes its first packet there.
+        assert_eq!(
+            cpu_video_speed_lead_in(Some(1_250_000), false, 250_000),
+            250_000
+        );
+        // Sentinel PTS are not normalised by make_stream, so nothing is added.
+        assert_eq!(
+            cpu_video_speed_lead_in(Some(i64::from(i32::MIN)), true, 0),
+            0
+        );
+        assert_eq!(cpu_video_speed_lead_in(None, true, 0), 0);
+    }
+
     /// Synthetic filter whose two eligibility flags are independently set.
     struct SyncAudioFilter {
         supports: bool,
@@ -5788,7 +6182,7 @@ mod tests {
     }
 
     #[test]
-    fn gapped_pcm_edit_with_speed_change_is_rejected_before_workers() {
+    fn gapped_pcm_timeline_rewrite_is_rejected_before_workers() {
         let edit = TrackPresentation {
             start_us: 500_000,
             duration_us: Some(40_000),
@@ -5820,18 +6214,68 @@ mod tests {
             });
         }
         assert!(matches!(
-            reject_gapped_pcm_edit_with_speed(&media, audio),
+            reject_gapped_audio_rewrite(&media, audio, true, false),
             Err(PipelineError::TemporalFilterFailed { reason })
-                if reason.contains("gapped PCM")
+                if reason.contains("gapped audio")
         ));
-        // Gapless sources, edits absent, and dropped audio keep the old path.
+        // A trim rewrites PCM by decoded frame index even without a speed
+        // change or a presentation edit: the second packet at PTS 1 s would
+        // otherwise be placed at 40 ms and the trim window would miss it.
         media.tracks[0].presentation_edit = None;
-        assert!(reject_gapped_pcm_edit_with_speed(&media, audio).is_ok());
+        assert!(matches!(
+            reject_gapped_audio_rewrite(&media, audio, false, true),
+            Err(PipelineError::TemporalFilterFailed { reason })
+                if reason.contains("gapped audio")
+        ));
+        // Gapless sources, no rewrite, and dropped audio keep the old path.
+        assert!(reject_gapped_audio_rewrite(&media, audio, true, false).is_ok());
+        assert!(reject_gapped_audio_rewrite(&media, audio, false, false).is_ok());
         media.tracks[0].presentation_edit = Some(edit);
-        assert!(reject_gapped_pcm_edit_with_speed(&media, AudioTrackAction::Drop).is_ok());
+        assert!(reject_gapped_audio_rewrite(&media, AudioTrackAction::Drop, true, true).is_ok());
         media.packets[1].pts = 40_000;
         media.packets[1].dts = 40_000;
-        assert!(reject_gapped_pcm_edit_with_speed(&media, audio).is_ok());
+        assert!(reject_gapped_audio_rewrite(&media, audio, true, true).is_ok());
+    }
+
+    #[test]
+    fn gapped_encoded_audio_trim_is_rejected_before_workers() {
+        let audio = AudioTrackAction::Encode(default_config(TargetAudioCodec::Flac));
+        let mut media = ContainerMedia::default();
+        media.tracks.push(ContainerTrack {
+            codec: VideoCodec::Flac,
+            width: None,
+            height: None,
+            channels: Some(2),
+            sample_rate: Some(48_000),
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            presentation_edit: None,
+            pcm_format: None,
+        });
+        // Two 1-second FLAC packets at PTS 0 and 3 s: a --trim 3..4 selects the
+        // second packet, but the decoder concatenates it at 1-2 s and the trim
+        // finds nothing. Encoded tracks need the same preflight as PCM.
+        for pts in [0_i64, 3_000_000] {
+            media.packets.push(ContainerPacket {
+                track: 0,
+                pts,
+                dts: pts,
+                duration: 1_000_000,
+                keyframe: true,
+                data: vec![0_u8; 16],
+            });
+        }
+        assert!(matches!(
+            reject_gapped_audio_rewrite(&media, audio, false, true),
+            Err(PipelineError::TemporalFilterFailed { reason })
+                if reason.contains("gapped audio")
+        ));
+        // Without a rewrite the same track is legal.
+        assert!(reject_gapped_audio_rewrite(&media, audio, false, false).is_ok());
+        // Gapless encoded packets keep the old path.
+        media.packets[1].pts = 1_000_000;
+        media.packets[1].dts = 1_000_000;
+        assert!(reject_gapped_audio_rewrite(&media, audio, false, true).is_ok());
     }
 
     #[test]
@@ -7025,9 +7469,9 @@ mod tests {
 
     #[test]
     fn temporal_edit_start_rebases_from_the_shared_origin() {
-        // The temporal clock rebases visible frames to zero relative to the
-        // edit; the file-level origin stays absolute. The genuine 40 ms edit
-        // lead must survive, without adding the absolute edit timestamp.
+        // The clock sees file-relative source PTS and the edit only gates
+        // visibility, so a 40 ms edit lead survives the file-origin rebase
+        // without adding the absolute edit timestamp twice.
         let packet = |pts: i64| ContainerPacket {
             track: 0,
             pts,
@@ -7048,6 +7492,30 @@ mod tests {
         let mut plain_video = vec![packet(0)];
         rebase_encoded_packets(&mut plain_video, video_start, origin);
         assert_eq!(plain_video[0].pts, 0);
+    }
+
+    #[test]
+    fn temporal_unity_speed_rebase_removes_only_the_shared_origin() {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 20_000,
+            keyframe: true,
+            data: Vec::new(),
+        };
+        let origin = 1_000_000_i64;
+        let first_visible_absolute = 1_250_000_i64;
+        // The clock emits dense file-relative PTS, so the absolute lead-in
+        // minus the shared origin is the only offset applied to the packets.
+        let mut packets = vec![packet(0), packet(20_000)];
+        rebase_encoded_packets(&mut packets, first_visible_absolute, origin);
+        assert_eq!(packets[0].pts, 250_000);
+        assert_eq!(packets[1].pts, 270_000);
+        // A trim clock is already trim-relative and needs no offset at all.
+        let mut trimmed = vec![packet(0)];
+        rebase_encoded_packets(&mut trimmed, 0, 0);
+        assert_eq!(trimmed[0].pts, 0);
     }
 
     #[test]
@@ -7167,6 +7635,198 @@ mod tests {
         rebase_encoded_packets(&mut temporal_video, encoded_origin, origin);
         assert_eq!(temporal_video[0].pts, 800_000);
         assert_eq!(temporal_video[0].dts, 800_000);
+    }
+
+    #[test]
+    fn temporal_clock_pts_uses_only_the_file_origin() {
+        let source_pts = 1_000_000_i64;
+        let origin = 600_000_i64;
+        // Inactive clocks keep raw source PTS: the caller's single rebase
+        // applies the origin exactly once.
+        assert_eq!(temporal_clock_pts(source_pts, origin, false), source_pts);
+        // Active clocks compare raw source PTS minus the shared file origin,
+        // never an edit-relative timestamp.
+        assert_eq!(temporal_clock_pts(source_pts, origin, true), 400_000);
+        // First visible frame of an edit at the file origin reaches the clock
+        // at zero rather than at minus the origin.
+        assert_eq!(temporal_clock_pts(1_000_000, 1_000_000, true), 0);
+    }
+
+    #[test]
+    fn trimmed_video_lead_in_is_relative_to_trim_start() -> Result<(), PipelineError> {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 20_000,
+            keyframe: true,
+            data: Vec::new(),
+        };
+        let trim = TrimRange::parse("1..4").map_err(|err| PipelineError::TemporalFilterFailed {
+            reason: err.to_string(),
+        })?;
+        // Source at 5 s, file origin 5 s, trim start 1 s (source 6 s): the
+        // clock already rebases these frames to the trim start, so adding the
+        // absolute track start would shift the trimmed video by 5 s.
+        let packets = vec![packet(5_000_000), packet(6_000_000), packet(7_000_000)];
+        assert_eq!(
+            temporal_video_origin(None, &packets, 5_000_000, Some(trim), 5_000_000),
+            0
+        );
+        // A genuine lead-in after the trim start is retained.
+        let late = vec![packet(7_000_000), packet(7_020_000)];
+        assert_eq!(
+            temporal_video_origin(None, &late, 7_000_000, Some(trim), 5_000_000),
+            1_000_000
+        );
+        // Non-trimmed video still rebases from the first visible source PTS.
+        assert_eq!(
+            temporal_video_origin(None, &late, 7_000_000, None, 5_000_000),
+            7_000_000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn audio_trim_lead_in_keeps_retained_samples_in_place() -> Result<(), PipelineError> {
+        let trim = TrimRange::parse("1..4").map_err(|err| PipelineError::TemporalFilterFailed {
+            reason: err.to_string(),
+        })?;
+        // A track starting at the trim start needs no shift.
+        assert_eq!(audio_trim_lead_in(1_000_000, trim, 1.0), 0);
+        // A track whose first retained sample is 1 s after the trim start must
+        // be shifted by that second, and by half a second at 2x playback.
+        assert_eq!(audio_trim_lead_in(2_000_000, trim, 1.0), 1_000_000);
+        assert_eq!(audio_trim_lead_in(2_000_000, trim, 2.0), 500_000);
+        // Audio before the trim start contributes no lead-in.
+        assert_eq!(audio_trim_lead_in(0, trim, 1.0), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sub_sample_edit_start_uses_the_first_surviving_sample_grid() -> Result<(), PipelineError> {
+        let track = ContainerTrack {
+            codec: VideoCodec::Pcm,
+            width: None,
+            height: None,
+            channels: Some(1),
+            sample_rate: Some(48_000),
+            config: Vec::new(),
+            timescale: US_TIMESCALE,
+            // A 10 µs edit hides sample 0 (0 µs); the first survivor is
+            // sample 1 at 20 µs on the floor-rounded grid.
+            presentation_edit: Some(TrackPresentation {
+                start_us: 10,
+                duration_us: None,
+            }),
+            pcm_format: Some(PcmFormat::S16Le),
+        };
+        assert_eq!(audio_first_visible_sample_pts(&track, 0, 0), 20);
+        assert_eq!(audio_trim_sample_pts(1, 48_000, 0), 20);
+        assert_eq!(audio_trim_sample_pts(2, 48_000, 0), 41);
+        assert_eq!(audio_trim_sample_pts(3, 48_000, 0), 62);
+        // The trim must select the 41 µs sample, not the 62 µs one it would
+        // pick if the selector restarted its clock at the 10 µs edit start.
+        let trim = TrimRange::parse("0.000035..0.000060").map_err(|err| {
+            PipelineError::TemporalFilterFailed {
+                reason: err.to_string(),
+            }
+        })?;
+        assert!(!trim.contains(audio_trim_sample_pts(1, 48_000, 0)));
+        assert!(trim.contains(audio_trim_sample_pts(2, 48_000, 0)));
+        assert!(!trim.contains(audio_trim_sample_pts(3, 48_000, 0)));
+        // A trim starting before the edit leads with the surviving sample,
+        // not with the sub-sample edit boundary.
+        let early =
+            TrimRange::parse("0..1").map_err(|err| PipelineError::TemporalFilterFailed {
+                reason: err.to_string(),
+            })?;
+        assert_eq!(
+            audio_trim_lead_in(audio_first_visible_sample_pts(&track, 0, 0), early, 1.0),
+            20
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_wins_over_an_empty_audio_trim() -> Result<(), PipelineError> {
+        struct TrimPassthrough {
+            trim: TrimRange,
+        }
+        impl AudioPcmFilter for TrimPassthrough {
+            type State = ();
+
+            fn is_active(&self) -> bool {
+                true
+            }
+
+            fn trim(&self) -> Option<TrimRange> {
+                Some(self.trim)
+            }
+
+            fn new_state(
+                &self,
+                _sample_rate: u32,
+                _channels: u16,
+                _speed_override: Option<f64>,
+            ) -> Result<Self::State, PipelineError> {
+                Ok(())
+            }
+
+            fn push(
+                &self,
+                _state: &mut Self::State,
+                pcm: &[f32],
+                out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                out.extend_from_slice(pcm);
+                Ok(())
+            }
+
+            fn finish(
+                &self,
+                _state: &mut Self::State,
+                _out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("cancelled-audio-trim")?;
+        let path = dir.join("x");
+        let trim = TrimRange::parse("1..2").map_err(|err| PipelineError::TemporalFilterFailed {
+            reason: err.to_string(),
+        })?;
+        let cancelled = AtomicBool::new(true);
+        let (audio_tx, _audio_rx) = mpsc::sync_channel::<AudioWorkerEvent>(4);
+        let ctx = AudioStreamContext {
+            new_index: 0,
+            rebase: None,
+            constant_opus_tail: false,
+            cancelled: &cancelled,
+            audio_tx: &audio_tx,
+        };
+        let result = transcode_pcm_audio_stream(
+            &path,
+            TargetAudioCodec::Opus,
+            default_config(TargetAudioCodec::Opus),
+            None,
+            &ctx,
+            |emit| emit(&sine(64, 48_000, 1), 48_000, 1, 0),
+            &TrimPassthrough { trim },
+            1.0,
+            0,
+        );
+        assert!(
+            result.is_ok(),
+            "a cancelled worker must not replace the original video error with an empty-trim error"
+        );
+        drop(audio_tx);
+        fs::remove_dir_all(&dir).map_err(|source| PipelineError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        Ok(())
     }
 
     #[test]
@@ -11469,16 +12129,23 @@ mod tests {
             duplicates: 1,
             fps: RationalFps::new(25, 1)?,
         };
-        let kept =
-            decode_temporal_frames(path, &track, &stream.packets, &NoopSpatialFilter, &temporal)?;
+        let kept = decode_temporal_frames(
+            path,
+            &track,
+            &stream.packets,
+            &NoopSpatialFilter,
+            &temporal,
+            0,
+        )?;
         assert_eq!(
             kept.len(),
             2,
             "the hidden reference frame must not reach the temporal clock"
         );
-        assert_eq!(kept[0].pts_us, 0);
+        // The edit only gates visibility; the clock sees file-relative PTS.
+        assert_eq!(kept[0].pts_us, 40_000);
         assert_eq!(kept[0].duration_us, 40_000);
-        assert_eq!(kept[1].pts_us, 40_000);
+        assert_eq!(kept[1].pts_us, 80_000);
         assert_eq!(kept[1].duration_us, 10_000);
         Ok(())
     }

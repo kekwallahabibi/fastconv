@@ -1650,6 +1650,7 @@ mod tests {
                     rate_control: VideoRateControl::DEFAULT,
                 },
                 0,
+                0,
                 &temporal,
                 || Ok(()),
             )?;

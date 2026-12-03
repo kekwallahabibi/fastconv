@@ -56,45 +56,10 @@ pub(crate) struct Yuv420Frame {
     pub(crate) color: YuvColor,
 }
 
-/// YUV→RGB matrix signalled by the source bitstream. BT.601 is the explicit
-/// default only for sources that signal no usable matrix. `Bt2020` covers
-/// non-constant luminance (H.273 coefficient 9); signalled matrices without an
-/// RGB converter are carried as `Unsupported` and rejected only where RGB is
-/// actually produced, so NV12 video-to-video paths stay unaffected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum YuvMatrix {
-    #[default]
-    Bt601,
-    Bt709,
-    Bt2020,
-    Unsupported(u8),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum YuvRange {
-    #[default]
-    Limited,
-    Full,
-}
-
-/// Signalled source colour description carried with each decoded frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct YuvColor {
-    pub(crate) matrix: YuvMatrix,
-    pub(crate) range: YuvRange,
-    /// False only when the source bitstream does not signal colour at all.
-    pub(crate) signalled: bool,
-}
-
-impl YuvColor {
-    pub(crate) const fn specified(matrix: YuvMatrix, range: YuvRange) -> Self {
-        Self {
-            matrix,
-            range,
-            signalled: true,
-        }
-    }
-}
+// Colour descriptions are pure domain values: filter layers need them to
+// convert a pad colour with the source matrix/range. Re-export here so every
+// historical `video_codecs::YuvColor` path stays unchanged.
+pub(crate) use fastconv_domain::{YuvColor, YuvMatrix, YuvRange};
 
 /// Geometry, timing and colour metadata for one decoded 8-bit 4:2:0 frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
