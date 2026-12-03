@@ -32,30 +32,53 @@ fn detect_cpu() -> Result<CpuInfo, ProbeError> {
     let simd_level = detect_simd_level();
     let architecture = std::env::consts::ARCH.to_owned();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let (model_name, physical_cores, total_memory_bytes) = {
         let cpuinfo_path = Path::new("/proc/cpuinfo");
-        let cpuinfo = fs::read_to_string(cpuinfo_path).map_err(|source| ProbeError::Io {
-            path: cpuinfo_path.to_path_buf(),
-            source,
-        })?;
+        let cpuinfo = match fs::read_to_string(cpuinfo_path) {
+            Ok(content) => content,
+            Err(err) if is_optional_sysfs_error(&err) => String::new(),
+            Err(source) => {
+                return Err(ProbeError::Io {
+                    path: cpuinfo_path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let (model_name, physical_cores) = parse_linux_cpuinfo(&cpuinfo, logical_threads);
 
         let meminfo_path = Path::new("/proc/meminfo");
-        let meminfo = fs::read_to_string(meminfo_path).map_err(|source| ProbeError::Io {
-            path: meminfo_path.to_path_buf(),
-            source,
-        })?;
+        let meminfo = match fs::read_to_string(meminfo_path) {
+            Ok(content) => content,
+            Err(err) if is_optional_sysfs_error(&err) => String::new(),
+            Err(source) => {
+                return Err(ProbeError::Io {
+                    path: meminfo_path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let total_memory_bytes = parse_linux_meminfo_bytes(&meminfo);
         (model_name, physical_cores, total_memory_bytes)
     };
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let (model_name, physical_cores, total_memory_bytes) = (
         format!("{architecture} CPU"),
         logical_threads,
         None::<NonZeroU64>,
     );
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "aarch64"
+    ))]
+    let performance_cores = classify_performance_cores(&read_cpu_core_values(), physical_cores);
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "aarch64"
+    )))]
+    let performance_cores = None;
 
     Ok(CpuInfo::new(
         &model_name,
@@ -64,7 +87,8 @@ fn detect_cpu() -> Result<CpuInfo, ProbeError> {
         logical_threads,
         simd_level,
         total_memory_bytes,
-    )?)
+    )?
+    .with_performance_cores(performance_cores))
 }
 
 fn detect_simd_level() -> SimdLevel {
@@ -91,7 +115,15 @@ fn detect_simd_level() -> SimdLevel {
 
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("neon") {
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            SimdLevel::ArmSve2
+        } else if std::arch::is_aarch64_feature_detected!("sve") {
+            SimdLevel::ArmSve
+        } else if std::arch::is_aarch64_feature_detected!("i8mm") {
+            SimdLevel::ArmNeonI8mm
+        } else if std::arch::is_aarch64_feature_detected!("dotprod") {
+            SimdLevel::ArmNeonDotProd
+        } else if std::arch::is_aarch64_feature_detected!("neon") {
             SimdLevel::ArmNeon
         } else {
             SimdLevel::Scalar
@@ -104,8 +136,127 @@ fn detect_simd_level() -> SimdLevel {
     }
 }
 
+/// `/proc` and sysfs may be hidden by `SELinux` or absent on a minimal Android image.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn is_optional_sysfs_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    )
+}
+
+// `cpu_capacity` is an ARM big.LITTLE signal. On x86 the only fallback is
+// `cpuinfo_max_freq`, where SMT threads would be miscounted as physical cores.
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn is_cpu_dir_name(name: &str) -> bool {
+    name.strip_prefix("cpu")
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn read_sysfs_u64(path: &Path) -> Option<u64> {
+    // Capacity and frequency files are optional and may be restricted by `SELinux`.
+    let Ok(content) = fs::read_to_string(path) else {
+        return None;
+    };
+    content.trim().parse::<u64>().ok()
+}
+
+/// Reads one value per CPU from `cpu_capacity`, falling back to `cpuinfo_max_freq`.
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn read_cpu_core_values() -> Vec<u64> {
+    let cpu_root = Path::new("/sys/devices/system/cpu");
+    let Ok(entries) = fs::read_dir(cpu_root) else {
+        return Vec::new();
+    };
+
+    let mut capacities = Vec::new();
+    let mut max_freqs = Vec::new();
+    for entry_result in entries {
+        // A partial CPU set can misclassify cores, so report unknown topology.
+        let Ok(entry) = entry_result else {
+            return Vec::new();
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_cpu_dir_name(name) {
+            continue;
+        }
+        let cpu_dir = entry.path();
+        let capacity = read_sysfs_u64(&cpu_dir.join("cpu_capacity"));
+        let max_freq = read_sysfs_u64(&cpu_dir.join("cpufreq/cpuinfo_max_freq"));
+        if capacity.is_none() && max_freq.is_none() {
+            return Vec::new();
+        }
+        if let Some(value) = capacity {
+            capacities.push(value);
+        }
+        if let Some(value) = max_freq {
+            max_freqs.push(value);
+        }
+    }
+    resolve_cpu_core_values(&capacities, &max_freqs)
+}
+
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    test
+))]
+fn resolve_cpu_core_values(capacities: &[u64], max_freqs: &[u64]) -> Vec<u64> {
+    let capacities_differ = capacities.windows(2).any(|pair| pair[0] != pair[1]);
+    if capacities.len() >= 2 && capacities.len() >= max_freqs.len() && capacities_differ {
+        capacities.to_vec()
+    } else if !max_freqs.is_empty() {
+        max_freqs.to_vec()
+    } else {
+        capacities.to_vec()
+    }
+}
+
+/// Counts cores above the lowest cluster. Homogeneous or partial hosts report `None`.
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    test
+))]
+fn classify_performance_cores(
+    values: &[u64],
+    physical_cores: NonZeroUsize,
+) -> Option<NonZeroUsize> {
+    // A partial reading would compare the wrong set of CPUs.
+    if values.len() < physical_cores.get() {
+        return None;
+    }
+    let min_value = *values.iter().min()?;
+    if values.len() < 2 || values.iter().all(|&value| value == min_value) {
+        return None;
+    }
+    let performance = values.iter().filter(|&&value| value > min_value).count();
+    NonZeroUsize::new(performance.clamp(1, physical_cores.get()))
+}
+
 fn parse_linux_cpuinfo(content: &str, logical_threads: NonZeroUsize) -> (String, NonZeroUsize) {
     let mut model_name: Option<String> = None;
+    let mut hardware: Option<String> = None;
+    let mut processor: Option<String> = None;
+    let mut cpu_implementer: Option<String> = None;
+    let mut cpu_part: Option<String> = None;
     let mut core_pairs = BTreeSet::new();
     let mut max_cpu_cores: Option<usize> = None;
 
@@ -137,10 +288,22 @@ fn parse_linux_cpuinfo(content: &str, logical_threads: NonZeroUsize) -> (String,
                 current_physical_id = None;
                 current_core_id = None;
             }
-            "model name" | "Hardware" | "Processor"
-                if model_name.is_none() && !value.is_empty() =>
-            {
+            // `Hardware` commonly trails the per-CPU blocks on ARM, so it is
+            // ranked separately instead of overwriting an explicit model name.
+            "model name" if model_name.is_none() && !value.is_empty() => {
                 model_name = Some(value.to_owned());
+            }
+            "Hardware" if hardware.is_none() && !value.is_empty() => {
+                hardware = Some(value.to_owned());
+            }
+            "Processor" if processor.is_none() && !value.is_empty() => {
+                processor = Some(value.to_owned());
+            }
+            "CPU implementer" if cpu_implementer.is_none() && !value.is_empty() => {
+                cpu_implementer = Some(value.to_owned());
+            }
+            "CPU part" if cpu_part.is_none() && !value.is_empty() => {
+                cpu_part = Some(value.to_owned());
             }
             "physical id" => {
                 if let Ok(id) = value.parse::<u32>() {
@@ -178,9 +341,48 @@ fn parse_linux_cpuinfo(content: &str, logical_threads: NonZeroUsize) -> (String,
     // Clamp to logical_threads so cgroup/affinity limits never violate logical_threads >= physical_cores.
     let clamped = raw_physical.clamp(1, logical_threads.get());
     let physical_cores = NonZeroUsize::new(clamped).unwrap_or(logical_threads);
-    let resolved_model = model_name.unwrap_or_else(|| format!("{} CPU", std::env::consts::ARCH));
+    let resolved_model = model_name
+        .or(hardware)
+        .or(processor)
+        .or_else(|| synthesize_arm_cpu_name(cpu_implementer.as_deref(), cpu_part.as_deref()))
+        .unwrap_or_else(|| format!("{} CPU", std::env::consts::ARCH));
 
     (resolved_model, physical_cores)
+}
+
+fn parse_hex_id(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn synthesize_arm_cpu_name(implementer: Option<&str>, part: Option<&str>) -> Option<String> {
+    let (implementer_raw, part_raw) = (implementer?, part?);
+    let implementer_id = parse_hex_id(implementer_raw)?;
+    let part_id = parse_hex_id(part_raw)?;
+    let vendor = match implementer_id {
+        0x51 => "Qualcomm",
+        0x61 => "Apple",
+        0x42 => "Broadcom",
+        _ => "ARM",
+    };
+    let core = match (implementer_id, part_id) {
+        (0x41, 0xd03) => "Cortex-A53",
+        (0x41, 0xd05) => "Cortex-A55",
+        (0x41, 0xd07) => "Cortex-A57",
+        (0x41, 0xd08) => "Cortex-A72",
+        (0x41, 0xd09) => "Cortex-A73",
+        (0x41, 0xd0a) => "Cortex-A75",
+        (0x41, 0xd0b) => "Cortex-A76",
+        (0x41, 0xd0c) => "Neoverse-N1",
+        (0x41, 0xd0d) => "Cortex-A77",
+        (0x41, 0xd41) => "Cortex-A78",
+        _ => return Some(format!("{vendor} CPU ({implementer_raw}:{part_raw})")),
+    };
+    Some(format!("{vendor} {core}"))
 }
 
 fn parse_linux_meminfo_bytes(content: &str) -> Option<NonZeroU64> {
@@ -195,7 +397,7 @@ fn parse_linux_meminfo_bytes(content: &str) -> Option<NonZeroU64> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct NvidiaGpuInfo {
     slot: String,
     model: String,
@@ -203,12 +405,12 @@ struct NvidiaGpuInfo {
 }
 
 /// Enumerates DRM card adapters once; vendor facts for backend classification reuse this scan.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
     let drm_dir = Path::new("/sys/class/drm");
     let entries = match fs::read_dir(drm_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if is_optional_sysfs_error(&err) => return Ok(Vec::new()),
         Err(source) => {
             return Err(ProbeError::Io {
                 path: drm_dir.to_path_buf(),
@@ -220,10 +422,16 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
     let nvidia_info = read_nvidia_gpu_information();
     let mut adapters = Vec::new();
     for entry_result in entries {
-        let entry = entry_result.map_err(|source| ProbeError::Io {
-            path: drm_dir.to_path_buf(),
-            source,
-        })?;
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(err) if is_optional_sysfs_error(&err) => continue,
+            Err(source) => {
+                return Err(ProbeError::Io {
+                    path: drm_dir.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let file_name = entry.file_name();
         let Some(card) = file_name.to_str() else {
             continue;
@@ -233,11 +441,12 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
         }
 
         let device_dir = entry.path().join("device");
-        let Some(vendor_id) = read_pci_id(&device_dir.join("vendor")) else {
+        let driver = read_kernel_driver(&device_dir.join("uevent"));
+        let Some(vendor) = identify_gpu_vendor(read_pci_id(&device_dir.join("vendor")), &driver)
+        else {
             continue;
         };
         let device_id = read_pci_id(&device_dir.join("device")).unwrap_or(0);
-        let vendor = GpuVendor::from_pci_id(vendor_id);
         let slot = device_dir.canonicalize().ok().and_then(|resolved| {
             resolved
                 .file_name()
@@ -249,7 +458,6 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
         } else {
             (vendor_fallback_name(vendor, device_id), String::new())
         };
-        let driver = read_kernel_driver(&device_dir.join("uevent"));
 
         adapters.push(GpuAdapterInfo::new(
             &name,
@@ -263,12 +471,12 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
     Ok(adapters)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
     Ok(Vec::new())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_pci_id(path: &Path) -> Option<u32> {
     let content = fs::read_to_string(path).ok()?;
     let trimmed = content.trim();
@@ -279,7 +487,7 @@ fn read_pci_id(path: &Path) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_kernel_driver(uevent_path: &Path) -> String {
     let Ok(content) = fs::read_to_string(uevent_path) else {
         return String::new();
@@ -292,7 +500,20 @@ fn read_kernel_driver(uevent_path: &Path) -> String {
     String::new()
 }
 
-#[cfg(target_os = "linux")]
+/// Resolves a DRM adapter from its PCI vendor ID, falling back to the bound
+/// driver when the vendor file is absent or unknown (common for `SoC` GPUs).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn identify_gpu_vendor(vendor_id: Option<u32>, driver: &str) -> Option<GpuVendor> {
+    match vendor_id.map(GpuVendor::from_pci_id) {
+        Some(GpuVendor::Other(id)) => {
+            Some(GpuVendor::from_kernel_driver(driver).unwrap_or(GpuVendor::Other(id)))
+        }
+        Some(known) => Some(known),
+        None => GpuVendor::from_kernel_driver(driver),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_nvidia_gpu_information() -> Vec<NvidiaGpuInfo> {
     let Ok(entries) = fs::read_dir(Path::new("/proc/driver/nvidia/gpus")) else {
         return Vec::new();
@@ -328,7 +549,7 @@ fn read_nvidia_gpu_information() -> Vec<NvidiaGpuInfo> {
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn nvidia_adapter_details(
     info: &[NvidiaGpuInfo],
     slot: Option<&str>,
@@ -359,33 +580,37 @@ fn nvidia_adapter_details(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn vendor_fallback_name(vendor: GpuVendor, device_id: u32) -> String {
     let label = match vendor {
         GpuVendor::Nvidia => "NVIDIA GPU",
         GpuVendor::Amd => "AMD GPU",
         GpuVendor::Intel => "Intel GPU",
         GpuVendor::Apple => "Apple GPU",
+        GpuVendor::Qualcomm => "Qualcomm GPU",
+        GpuVendor::Arm => "Arm GPU",
+        GpuVendor::Broadcom => "Broadcom GPU",
+        GpuVendor::ImgTec => "Imagination GPU",
         GpuVendor::Other(_) => "GPU",
     };
     format!("{label} (PCI 0x{device_id:04x})")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn detect_gpu_backends(adapters: &[GpuAdapterInfo]) -> Result<Vec<DetectedGpuBackend>, ProbeError> {
     let facts = gather_linux_probe_facts(adapters)?;
     Ok(classify_linux_gpu_backends(&facts, adapters)?)
 }
 
 // Off Linux there is no DRM sysfs to scan, so no backend can be confirmed without guessing.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn detect_gpu_backends(
     _adapters: &[GpuAdapterInfo],
 ) -> Result<Vec<DetectedGpuBackend>, ProbeError> {
     Ok(Vec::new())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Debug, Default)]
 struct LinuxProbeFacts {
     drm_vendors: Vec<GpuVendor>,
@@ -401,7 +626,7 @@ struct LinuxProbeFacts {
     nvidia_vaapi_driver: Option<PathBuf>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn gather_linux_probe_facts(adapters: &[GpuAdapterInfo]) -> Result<LinuxProbeFacts, ProbeError> {
     let mut drm_vendors = Vec::new();
     for adapter in adapters {
@@ -431,11 +656,11 @@ fn gather_linux_probe_facts(adapters: &[GpuAdapterInfo]) -> Result<LinuxProbeFac
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn has_drm_render_node(dri_dir: &Path) -> Result<bool, ProbeError> {
     let entries = match fs::read_dir(dri_dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if is_optional_sysfs_error(&err) => return Ok(false),
         Err(source) => {
             return Err(ProbeError::Io {
                 path: dri_dir.to_path_buf(),
@@ -445,10 +670,16 @@ fn has_drm_render_node(dri_dir: &Path) -> Result<bool, ProbeError> {
     };
 
     for entry_result in entries {
-        let entry = entry_result.map_err(|source| ProbeError::Io {
-            path: dri_dir.to_path_buf(),
-            source,
-        })?;
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(err) if is_optional_sysfs_error(&err) => continue,
+            Err(source) => {
+                return Err(ProbeError::Io {
+                    path: dri_dir.to_path_buf(),
+                    source,
+                });
+            }
+        };
         if entry
             .file_name()
             .to_str()
@@ -461,7 +692,7 @@ fn has_drm_render_node(dri_dir: &Path) -> Result<bool, ProbeError> {
     Ok(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn library_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(ld_paths) = env::var_os("LD_LIBRARY_PATH") {
@@ -483,7 +714,7 @@ fn library_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn vaapi_driver_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(env_paths) = env::var_os("LIBVA_DRIVERS_PATH") {
@@ -502,7 +733,7 @@ fn vaapi_driver_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn find_first_file(dirs: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
     for dir in dirs {
         for candidate in candidates {
@@ -515,7 +746,7 @@ fn find_first_file(dirs: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn classify_linux_gpu_backends(
     facts: &LinuxProbeFacts,
     adapters: &[GpuAdapterInfo],
@@ -583,7 +814,7 @@ fn classify_linux_gpu_backends(
     Ok(backends)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn device_name_for(adapters: &[GpuAdapterInfo], target: GpuVendor, fallback: &str) -> String {
     adapters
         .iter()
@@ -591,7 +822,7 @@ fn device_name_for(adapters: &[GpuAdapterInfo], target: GpuVendor, fallback: &st
         .map_or_else(|| fallback.to_owned(), |adapter| adapter.name().to_owned())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn push_vaapi_backends(
     facts: &LinuxProbeFacts,
     adapters: &[GpuAdapterInfo],
@@ -649,11 +880,13 @@ fn push_vaapi_backends(
 #[cfg(test)]
 mod tests {
     use super::{
-        LinuxProbeFacts, classify_linux_gpu_backends, detect_host_hardware, parse_linux_cpuinfo,
-        parse_linux_meminfo_bytes,
+        LinuxProbeFacts, classify_linux_gpu_backends, classify_performance_cores,
+        detect_host_hardware, identify_gpu_vendor, is_optional_sysfs_error, parse_linux_cpuinfo,
+        parse_linux_meminfo_bytes, resolve_cpu_core_values,
     };
     use crate::ProbeError;
     use fastconv_domain::{DomainError, GpuAdapterInfo, GpuBackend, GpuCapability, GpuVendor};
+    use std::io;
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::path::PathBuf;
 
@@ -865,7 +1098,7 @@ core id\t\t: 3
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn resolves_nvidia_adapter_details_by_pci_slot() {
         use super::{NvidiaGpuInfo, nvidia_adapter_details, vendor_fallback_name};
@@ -883,5 +1116,186 @@ core id\t\t: 3
         assert_eq!(fallback, vendor_fallback_name(GpuVendor::Nvidia, 0x1e89));
         assert_eq!(firmware, "");
         assert!(fallback.contains("0x1e89"));
+    }
+
+    #[test]
+    fn parses_snapdragon_cpuinfo_without_overwriting_model_name() -> Result<(), DomainError> {
+        let sample = "\
+processor\t: 0
+model name\t: Snapdragon 8 Gen 2
+CPU implementer\t: 0x51
+CPU part\t: 0x04d
+
+processor\t: 7
+CPU implementer\t: 0x51
+CPU part\t: 0x04d
+
+Hardware\t: Qualcomm SM8550-AB Snapdragon 8 Gen 2
+";
+        let threads = NonZeroUsize::new(8).ok_or(DomainError::EmptyField("test"))?;
+        let (model, physical) = parse_linux_cpuinfo(sample, threads);
+        assert_eq!(model, "Snapdragon 8 Gen 2");
+        assert_eq!(physical, threads);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_google_tensor_cpuinfo_preferring_hardware() -> Result<(), DomainError> {
+        let sample = "\
+processor\t: 0
+model name\t: Google Tensor G3
+Hardware\t: Google Tensor G3
+CPU implementer\t: 0x41
+CPU part\t: 0xd0e
+";
+        let threads = NonZeroUsize::new(8).ok_or(DomainError::EmptyField("test"))?;
+        let (model, physical) = parse_linux_cpuinfo(sample, threads);
+        assert_eq!(model, "Google Tensor G3");
+        assert_eq!(physical, threads);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_raspberry_pi_cpuinfo_preferring_hardware_over_processor() -> Result<(), DomainError> {
+        let sample = "\
+processor\t: 0
+Hardware\t: BCM2835
+Processor\t: ARMv7 Processor rev 4 (v7l)
+CPU implementer\t: 0x41
+CPU part\t: 0xd03
+";
+        let threads = NonZeroUsize::new(4).ok_or(DomainError::EmptyField("test"))?;
+        let (model, physical) = parse_linux_cpuinfo(sample, threads);
+        assert_eq!(model, "BCM2835");
+        assert_eq!(physical, threads);
+        Ok(())
+    }
+
+    #[test]
+    fn synthesizes_arm_cpu_name_from_implementer_and_part() -> Result<(), DomainError> {
+        let threads = NonZeroUsize::new(4).ok_or(DomainError::EmptyField("test"))?;
+        let known = "\
+processor\t: 0
+CPU implementer\t: 0x41
+CPU part\t: 0xd0b
+";
+        assert_eq!(parse_linux_cpuinfo(known, threads).0, "ARM Cortex-A76");
+
+        let a78 = "\
+processor\t: 0
+CPU implementer\t: 0x41
+CPU part\t: 0xd41
+";
+        assert_eq!(parse_linux_cpuinfo(a78, threads).0, "ARM Cortex-A78");
+
+        let unknown = "\
+processor\t: 0
+CPU implementer\t: 0x66
+CPU part\t: 0x123
+";
+        assert_eq!(
+            parse_linux_cpuinfo(unknown, threads).0,
+            "ARM CPU (0x66:0x123)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_big_little_capacity_clusters() -> Result<(), DomainError> {
+        let eight = NonZeroUsize::new(8).ok_or(DomainError::EmptyField("test"))?;
+        assert_eq!(classify_performance_cores(&[], eight), None);
+        assert_eq!(classify_performance_cores(&[1024], eight), None);
+        assert_eq!(classify_performance_cores(&[1024; 8], eight), None);
+
+        let two_clusters = [1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048];
+        assert_eq!(
+            classify_performance_cores(&two_clusters, eight),
+            NonZeroUsize::new(4)
+        );
+
+        // 4 little + 3 big + 1 prime: the four above-minimum cores are the big ones.
+        let three_clusters = [200, 200, 200, 200, 300, 300, 300, 400];
+        assert_eq!(
+            classify_performance_cores(&three_clusters, eight),
+            NonZeroUsize::new(4)
+        );
+
+        let two = NonZeroUsize::new(2).ok_or(DomainError::EmptyField("test"))?;
+        let clamped = [1, 1, 2, 2, 2, 2, 2, 2];
+        assert_eq!(classify_performance_cores(&clamped, two), Some(two));
+        Ok(())
+    }
+
+    #[test]
+    fn falls_back_to_max_freq_when_capacity_is_missing_or_uniform() {
+        assert_eq!(resolve_cpu_core_values(&[], &[100, 200]), vec![100, 200]);
+        assert_eq!(
+            resolve_cpu_core_values(&[10, 20], &[100, 200]),
+            vec![10, 20]
+        );
+        assert_eq!(
+            resolve_cpu_core_values(&[10, 10], &[100, 200]),
+            vec![100, 200]
+        );
+        assert_eq!(resolve_cpu_core_values(&[], &[]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn rejects_partial_cpu_topology_as_unknown() -> Result<(), DomainError> {
+        let eight = NonZeroUsize::new(8).ok_or(DomainError::EmptyField("test"))?;
+        let partial = [1024, 1024, 1024, 1024, 2048, 2048];
+        assert_eq!(classify_performance_cores(&partial, eight), None);
+        Ok(())
+    }
+
+    #[test]
+    fn treats_permission_denied_as_optional_sysfs_error() {
+        let missing = io::Error::new(io::ErrorKind::NotFound, "missing");
+        let selinux = io::Error::new(io::ErrorKind::PermissionDenied, "selinux");
+        let broken = io::Error::other("broken");
+        assert!(is_optional_sysfs_error(&missing));
+        assert!(is_optional_sysfs_error(&selinux));
+        assert!(!is_optional_sysfs_error(&broken));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn identifies_gpu_vendor_from_driver_without_pci_vendor() {
+        assert_eq!(identify_gpu_vendor(None, "panfrost"), Some(GpuVendor::Arm));
+        assert_eq!(identify_gpu_vendor(None, "i915"), None);
+        assert_eq!(
+            identify_gpu_vendor(Some(0x10de), ""),
+            Some(GpuVendor::Nvidia)
+        );
+        assert_eq!(
+            identify_gpu_vendor(Some(0xffff), "msm"),
+            Some(GpuVendor::Qualcomm)
+        );
+        assert_eq!(
+            identify_gpu_vendor(Some(0xffff), ""),
+            Some(GpuVendor::Other(0xffff))
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn names_new_arm_gpu_vendors() {
+        use super::vendor_fallback_name;
+        assert_eq!(
+            vendor_fallback_name(GpuVendor::Qualcomm, 0x5143),
+            "Qualcomm GPU (PCI 0x5143)"
+        );
+        assert_eq!(
+            vendor_fallback_name(GpuVendor::Arm, 0x1234),
+            "Arm GPU (PCI 0x1234)"
+        );
+        assert_eq!(
+            vendor_fallback_name(GpuVendor::Broadcom, 0x1235),
+            "Broadcom GPU (PCI 0x1235)"
+        );
+        assert_eq!(
+            vendor_fallback_name(GpuVendor::ImgTec, 0x1236),
+            "Imagination GPU (PCI 0x1236)"
+        );
     }
 }
