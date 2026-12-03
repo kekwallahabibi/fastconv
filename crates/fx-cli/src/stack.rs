@@ -345,10 +345,23 @@ fn print_report(report: &fastconv_domain::FrameSequenceReport, elapsed: std::tim
     );
 }
 
+/// Geometry the spatial chain is authored against. `plan.dimensions()` may
+/// already be the scaled/padded canvas, so resolving `crop` from it would apply
+/// the rectangle in the wrong image space; the first frame records the probed
+/// source geometry for exactly this purpose.
+fn resolved_stack_source(plan: &fastconv_domain::FrameSequencePlan) -> (u32, u32) {
+    let base = plan
+        .frames()
+        .first()
+        .and_then(fastconv_domain::StackFrame::source_dimensions)
+        .unwrap_or_else(|| plan.dimensions());
+    (base.width().get(), base.height().get())
+}
+
 /// Resolves the canvas every source frame must be normalized to before the
 /// spatial chain runs. Crop and a quarter turn change geometry even when no
-/// `--scale`/`--pad` was given, so probing must use the *final* dimensions
-/// instead of the unswapped source dimensions.
+/// `--scale`/`--pad` was given, so callers must pass probed source dimensions,
+/// never the already-normalized plan dimensions.
 fn resolved_stack_scale(args: &StackArgs, source: (u32, u32)) -> Result<Option<ScaleSpec>, String> {
     let (width, height) = args
         .scale
@@ -394,10 +407,7 @@ pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
         pre_scale,
     )
     .map_err(|err| err.to_string())?;
-    let source = (
-        plan.dimensions().width().get(),
-        plan.dimensions().height().get(),
-    );
+    let source = resolved_stack_source(&plan);
     if let Some(scale) = resolved_stack_scale(args, source)? {
         plan = fastconv_probe::prepare_frame_sequence_with_scale(
             &args.sources,
@@ -432,11 +442,12 @@ pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StackCommand, parse_stack_args, resolved_stack_scale};
+    use super::{StackCommand, parse_stack_args, resolved_stack_scale, resolved_stack_source};
     use crate::spatial_filter::SpatialArgs;
     use fastconv_domain::{
-        AnimationLoop, HardwareBackend, ScaleSpec, StackBackendRequest, StackFps,
-        VideoContainerFormat, VideoQuality, VideoRateControl,
+        AnimationLoop, FrameSequencePlan, HardwareBackend, ImageDimensions, ImageInputFormat,
+        ScaleSpec, StackBackendRequest, StackExecutionMode, StackFps, StackFrame,
+        StackTargetFormat, VideoContainerFormat, VideoQuality, VideoRateControl,
     };
     use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::path::PathBuf;
@@ -650,6 +661,57 @@ mod tests {
             return Err("expected Run".to_owned());
         };
         assert_eq!(resolved_stack_scale(&plain, (8, 4))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn crop_resolves_against_probed_source_not_the_scaled_canvas() -> Result<(), String> {
+        let canvas = ImageDimensions::new(24, 24).map_err(|err| err.to_string())?;
+        let source = ImageDimensions::new(8, 4).map_err(|err| err.to_string())?;
+        let mode = StackExecutionMode::cpu_animation(StackTargetFormat::Gif, VideoQuality::DEFAULT);
+        let plan = |frame: StackFrame| {
+            FrameSequencePlan::new(
+                vec![frame],
+                canvas,
+                StackFps::DEFAULT,
+                PathBuf::from("out.gif"),
+                mode,
+                NonZeroUsize::MIN,
+            )
+            .map_err(|err| err.to_string())
+        };
+
+        // A scaled plan records the original source on each frame.
+        let scaled = plan(
+            StackFrame::with_dimensions(
+                PathBuf::from("a.png"),
+                ImageInputFormat::Png,
+                false,
+                source,
+            )
+            .map_err(|err| err.to_string())?,
+        )?;
+        assert_eq!(resolved_stack_source(&scaled), (8, 4));
+
+        let StackCommand::Run(cropped) =
+            parse_stack_args(&["frames", "out.gif", "--crop", "4x2+2+0"])?
+        else {
+            return Err("expected Run".to_owned());
+        };
+        assert_eq!(
+            resolved_stack_scale(&cropped, resolved_stack_source(&scaled))?,
+            Some(ScaleSpec::Exact {
+                width: nz(4),
+                height: nz(2),
+            })
+        );
+
+        // Without a recorded source the canonical plan size is the fallback.
+        let unrecorded = plan(
+            StackFrame::new(PathBuf::from("a.png"), ImageInputFormat::Png, false)
+                .map_err(|err| err.to_string())?,
+        )?;
+        assert_eq!(resolved_stack_source(&unrecorded), (24, 24));
         Ok(())
     }
 }

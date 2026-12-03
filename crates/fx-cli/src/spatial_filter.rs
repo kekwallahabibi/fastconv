@@ -218,13 +218,21 @@ impl ExtraSpatialFilter {
     #[must_use]
     pub(crate) fn fixed(args: SpatialArgs, dimensions: ImageDimensions, alignment: u32) -> Self {
         let source = args.image_chain();
-        let mut chain = ImageFilterChain::new(
-            Some(ScaleSpec::Exact {
-                width: dimensions.width(),
-                height: dimensions.height(),
-            }),
-            args.algorithm,
-        );
+        // A pad embeds the image produced by the requested scale (or the
+        // unscaled source). Substituting the final canvas for that scale would
+        // consume the border, so keep the user's scale when padding is set; the
+        // fixed size only normalizes the final canvas.
+        let mut chain = if source.pad().is_some() {
+            ImageFilterChain::new(args.scale, args.algorithm)
+        } else {
+            ImageFilterChain::new(
+                Some(ScaleSpec::Exact {
+                    width: dimensions.width(),
+                    height: dimensions.height(),
+                }),
+                args.algorithm,
+            )
+        };
         if let Some(crop) = source.crop() {
             chain = chain.with_crop(crop);
         }
@@ -374,7 +382,9 @@ impl SpatialFilter for ExtraSpatialFilter {
 #[cfg(test)]
 mod tests {
     use super::{ExtraSpatialFilter, SpatialArgs, consume_spatial_flag, finish_spatial};
-    use fastconv_domain::{CropSpec, PadSpec, RotateAngle};
+    use fastconv_domain::{
+        CropSpec, ImageDimensions, PadSpec, RgbColor, RotateAngle, ScaleSpec, YuvColor,
+    };
     use fastconv_pipeline::{PackedFormat, PackedSource, SpatialFilter};
 
     #[test]
@@ -487,6 +497,44 @@ mod tests {
             .map_err(|err| err.to_string())?;
         assert_eq!((result.width, result.height), (2, 2));
         assert_eq!(dst, vec![9, 5, 10, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_filter_keeps_requested_scale_when_padding() -> Result<(), String> {
+        let args = SpatialArgs {
+            scale: Some(ScaleSpec::parse("20x20").map_err(|e| e.to_string())?),
+            pad: Some(PadSpec::parse("24x24:2:2").map_err(|e| e.to_string())?),
+            ..SpatialArgs::default()
+        };
+        let dimensions = ImageDimensions::new(24, 24).map_err(|e| e.to_string())?;
+        let filter = ExtraSpatialFilter::fixed(args, dimensions, 2);
+        let mut state = filter.new_state();
+        let mut dst = Vec::new();
+        let source = vec![7_u8; 20 * 20];
+        let result = filter
+            .filter_packed(
+                &mut state,
+                &mut dst,
+                PackedSource {
+                    pixels: &source,
+                    width: 20,
+                    height: 20,
+                    format: PackedFormat::L8,
+                },
+            )
+            .map_err(|err| err.to_string())?;
+        assert_eq!((result.width, result.height), (24, 24));
+        assert_eq!(dst.len(), 24 * 24);
+        let color = YuvColor::default();
+        let (black, _, _) = RgbColor::BLACK
+            .to_yuv(color.matrix, color.range)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(
+            dst[0], black,
+            "the 2px border must use the encoded pad colour"
+        );
+        assert_eq!(dst[2 * 24 + 2], 7, "the scaled image must start at 2:2");
         Ok(())
     }
 }

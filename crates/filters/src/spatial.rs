@@ -7,6 +7,7 @@
 //! can never silently grow past the budget.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use fastconv_domain::{
     CropSpec, FlipAxis, ImageFilterChain, PadRect, ResizeAlgorithm, RgbColor, RotateAngle, YuvColor,
@@ -132,28 +133,88 @@ struct ResolvedStages {
     pad: Option<PadRect>,
 }
 
-/// All reusable canvases of one worker, accounted under one byte cap.
+/// All reusable canvases of one worker. Their retained capacities are charged
+/// to the same single byte cap as the caller-owned destinations.
 #[derive(Debug)]
 struct Scratch {
     packed: [Vec<u8>; 3],
     planes: [Vec<u8>; 6],
     /// Deinterleaved NV12 chroma outputs, owned here so a frame never allocates.
     uv_out: [Vec<u8>; 2],
-    /// Sum of the retained capacities of every canvas.
+    /// Sum of the retained capacities of every scratch canvas.
     live: usize,
     max: usize,
 }
 
-/// Grows `buffer` to exactly `needed` bytes and charges the *actual* capacity
-/// delta to `live`. `Vec::try_reserve_exact(n)` reserves `n` bytes *in addition*
-/// to the current length, so a reused canvas must reserve `needed - len`, not
-/// `needed`, or its capacity silently doubles on every frame.
-fn grow_vec(
+/// The one budget shared by scratch and destinations for a single filter call.
+///
+/// `scratch` mirrors [`Scratch::live`] and survives across calls; `dest` holds
+/// the *full retained capacity* of every caller-owned destination charged in
+/// this call. Both are checked together before anything grows, so a destination
+/// can no longer borrow the scratch cap's leftover budget for free.
+#[derive(Debug)]
+struct Budget {
+    scratch: usize,
+    dest: usize,
+    max: usize,
+}
+
+impl Budget {
+    fn new(scratch: usize, max: usize) -> Self {
+        Self {
+            scratch,
+            dest: 0,
+            max,
+        }
+    }
+
+    fn live(&self) -> usize {
+        self.scratch.saturating_add(self.dest)
+    }
+
+    fn check(&self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
+        if self.live().saturating_add(extra) > self.max {
+            Err(SpatialError::MemoryCapExceeded {
+                label,
+                requested: extra,
+                max: self.max,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn charge_scratch(&mut self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
+        self.check(extra, label)?;
+        self.scratch = self.scratch.saturating_add(extra);
+        Ok(())
+    }
+
+    fn charge_dest(&mut self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
+        self.check(extra, label)?;
+        self.dest = self.dest.saturating_add(extra);
+        Ok(())
+    }
+
+    /// Charges a caller-owned destination's full retained capacity once. Later
+    /// growth of that same buffer is charged incrementally by `grow_dest_vec`.
+    fn register(&mut self, buffer: &mut Vec<u8>, label: &'static str) -> Result<(), SpatialError> {
+        let capacity = buffer.capacity();
+        self.charge_dest(capacity, label)
+    }
+}
+
+/// Grows `buffer` to exactly `needed` bytes and charges the capacity delta to
+/// the shared budget *before* reserving. `Vec::try_reserve_exact(n)` reserves
+/// `n` bytes *in addition* to the current length, so a reused canvas must
+/// reserve `needed - len`, not `needed`, or its capacity silently doubles on
+/// every frame.
+fn grow_budgeted(
     buffer: &mut Vec<u8>,
     needed: usize,
     label: &'static str,
-    live: &mut usize,
-    max: usize,
+    budget: &mut Budget,
+    scratch: bool,
 ) -> Result<(), SpatialError> {
     if buffer.len() >= needed {
         buffer.truncate(needed);
@@ -161,23 +222,47 @@ fn grow_vec(
     }
     let old_capacity = buffer.capacity();
     let additional = needed.saturating_sub(old_capacity);
-    if live.saturating_add(additional) > max {
-        return Err(SpatialError::MemoryCapExceeded {
-            label,
-            requested: additional,
-            max,
-        });
+    if scratch {
+        budget.charge_scratch(additional, label)?;
+    } else {
+        budget.charge_dest(additional, label)?;
     }
     buffer
         .try_reserve_exact(needed.saturating_sub(buffer.len()))
         .map_err(|_| SpatialError::MemoryCapExceeded {
             label,
             requested: additional,
-            max,
+            max: budget.max,
         })?;
-    *live = live.saturating_add(buffer.capacity().saturating_sub(old_capacity));
+    let delta = buffer.capacity().saturating_sub(old_capacity);
+    if delta > additional {
+        let extra = delta - additional;
+        if scratch {
+            budget.charge_scratch(extra, label)?;
+        } else {
+            budget.charge_dest(extra, label)?;
+        }
+    }
     buffer.resize(needed, 0);
     Ok(())
+}
+
+fn grow_scratch_vec(
+    buffer: &mut Vec<u8>,
+    needed: usize,
+    label: &'static str,
+    budget: &mut Budget,
+) -> Result<(), SpatialError> {
+    grow_budgeted(buffer, needed, label, budget, true)
+}
+
+fn grow_dest_vec(
+    buffer: &mut Vec<u8>,
+    needed: usize,
+    label: &'static str,
+    budget: &mut Budget,
+) -> Result<(), SpatialError> {
+    grow_budgeted(buffer, needed, label, budget, false)
 }
 
 impl Scratch {
@@ -191,54 +276,46 @@ impl Scratch {
         }
     }
 
-    fn grow(
+    fn grow_in(
         &mut self,
         slot: usize,
         needed: usize,
         label: &'static str,
+        budget: &mut Budget,
     ) -> Result<(), SpatialError> {
-        grow_vec(
-            &mut self.packed[slot],
-            needed,
-            label,
-            &mut self.live,
-            self.max,
-        )
+        grow_scratch_vec(&mut self.packed[slot], needed, label, budget)?;
+        self.live = budget.scratch;
+        Ok(())
     }
 
-    /// Budget still available after every canvas already retained by this worker.
-    fn remaining(&self) -> usize {
-        self.max.saturating_sub(self.live)
-    }
-
-    fn grow_plane(
+    fn grow_plane_in(
         &mut self,
         slot: usize,
         needed: usize,
         label: &'static str,
+        budget: &mut Budget,
     ) -> Result<(), SpatialError> {
-        grow_vec(
-            &mut self.planes[slot],
-            needed,
-            label,
-            &mut self.live,
-            self.max,
-        )
+        grow_scratch_vec(&mut self.planes[slot], needed, label, budget)?;
+        self.live = budget.scratch;
+        Ok(())
     }
 
-    fn grow_uv(
+    fn grow_uv_in(
         &mut self,
         slot: usize,
         needed: usize,
         label: &'static str,
+        budget: &mut Budget,
     ) -> Result<(), SpatialError> {
-        grow_vec(
-            &mut self.uv_out[slot],
-            needed,
-            label,
-            &mut self.live,
-            self.max,
-        )
+        grow_scratch_vec(&mut self.uv_out[slot], needed, label, budget)?;
+        self.live = budget.scratch;
+        Ok(())
+    }
+
+    /// Keeps the persistent counter in step with scratch-owned buffers that
+    /// were borrowed out of this struct for the duration of a call.
+    fn sync(&mut self, budget: &Budget) {
+        self.live = budget.scratch;
     }
 }
 
@@ -304,12 +381,12 @@ impl SpatialProcessor {
     /// Upper bound on retained scratch bytes outside the destination, for
     /// pipeline admission.
     ///
-    /// Single-stage chains except scale write straight into the reusable
-    /// destination and keep no worker canvas. Multi-stage chains retain the
-    /// source plus two alternating canvases (three slots in total); a scale
-    /// additionally owns the resizer's coefficient/image workspace. Every term
-    /// is capped by the same byte budget the processor enforces on its own
-    /// allocations.
+    /// The bound follows the allocations each path actually makes instead of
+    /// sizing every canvas from the final crop: the packed path keeps the
+    /// source canvas plus two alternating stage canvases (and a snapshot for
+    /// `pad`), while the planar path retains two plane sets even for a single
+    /// stage. A scale additionally owns the resizer workspace. The destination
+    /// is charged separately by the pipeline, so it is excluded here.
     #[must_use]
     pub fn workspace_bytes(
         &self,
@@ -321,36 +398,61 @@ impl SpatialProcessor {
         if !self.is_active() {
             return 0;
         }
-        if self.single_stage().is_some_and(|stage| stage != 3) {
-            return 0;
-        }
         let cap = u64::try_from(self.scratch.max).unwrap_or(u64::MAX);
-        // Resolve crop -> rotate/flip -> scale source. A pad only enlarges the
+        // Resolve crop -> rotate/flip -> scale. A pad only enlarges the
         // destination, which admission charges separately.
         let crop = self
             .chain
             .crop()
             .and_then(|spec| spec.resolve(src_width, src_height, 1).ok());
-        let (mut width, mut height) =
-            crop.map_or((src_width, src_height), |rect| (rect.width, rect.height));
+        let (mut width, mut height) = crop.map_or((src_width, src_height), |rect| {
+            (rect.width.get(), rect.height.get())
+        });
         if let Some(rotate) = self.chain.rotate() {
             (width, height) = rotate.dimensions(width, height);
         }
-        let pixels = u64::from(width).saturating_mul(u64::from(height));
-        // One intermediate canvas is at most a 4-byte packed image or a
-        // 1.5-byte YUV420 plane set, whichever is larger.
-        let stage_bytes = pixels
-            .saturating_mul(4)
-            .max(pixels.saturating_mul(3).saturating_div(2))
-            .min(cap);
-        let mut total = 0_u64;
-        if self.active_stage_count() > 1 {
-            total = total.saturating_add(stage_bytes.saturating_mul(3));
+        let scaled =
+            self.chain.scale().is_some() || self.chain.algorithm() != ResizeAlgorithm::Lanczos3;
+        if scaled {
+            // A resize reads the pre-pad image; the supplied destination is
+            // already padded, so it is a conservative stage bound.
+            width = dst_width.max(1);
+            height = dst_height.max(1);
         }
-        if self.chain.scale().is_some() || self.chain.algorithm() != ResizeAlgorithm::Lanczos3 {
+        let packed_canvas = |w: u32, h: u32| {
+            u64::from(w)
+                .saturating_mul(u64::from(h))
+                .saturating_mul(4)
+                .min(cap)
+        };
+        let plane_set = |w: u32, h: u32| {
+            let luma = u64::from(w).saturating_mul(u64::from(h));
+            let chroma = u64::from(w / 2).saturating_mul(u64::from(h / 2));
+            luma.saturating_add(chroma.saturating_mul(2)).min(cap)
+        };
+
+        let stage = self.single_stage();
+        let mut packed = 0_u64;
+        if self.active_stage_count() > 1 {
+            // Slot 0 holds the full source; slots 1/2 alternate for every
+            // later stage, including the pad snapshot of the scaled image.
+            packed = packed_canvas(src_width, src_height)
+                .saturating_add(packed_canvas(width, height).saturating_mul(2));
+        } else if stage == Some(4) {
+            // A single-stage pad still snapshots its source into slot 2.
+            packed = packed_canvas(src_width, src_height);
+        }
+        // `filter_yuv420_inner` grows all six plane slots even when only one
+        // stage is active: set 0 covers the source, set 1 the stage result.
+        let planar = plane_set(src_width, src_height)
+            .saturating_add(plane_set(width, height))
+            .min(cap);
+        let mut total = packed.max(planar);
+
+        if scaled {
             let workspace = resize_workspace_upper_bound(
-                width,
-                height,
+                src_width,
+                src_height,
                 dst_width.max(1),
                 dst_height.max(1),
                 4,
@@ -431,8 +533,9 @@ impl SpatialProcessor {
             ),
             None => None,
         };
-        let (mut width, mut height) =
-            crop.map_or((src_width, src_height), |rect| (rect.width, rect.height));
+        let (mut width, mut height) = crop.map_or((src_width, src_height), |rect| {
+            (rect.width.get(), rect.height.get())
+        });
         if let Some(rotate) = self.chain.rotate() {
             (width, height) = rotate.dimensions(width, height);
         }
@@ -510,15 +613,18 @@ impl SpatialProcessor {
                 actual: src.len(),
             });
         }
-        let fill = packed_fill(self.chain.pad().map_or(RgbColor::BLACK, |spec| spec.color));
+        let fill = packed_fill(
+            self.chain.pad().map_or(RgbColor::BLACK, |spec| spec.color),
+            format,
+            color,
+        )?;
         let chain = self.chain;
+        // One budget covers the retained scratch and this call's destination.
+        let mut budget = Budget::new(self.scratch.live, self.max_bytes());
+        budget.register(dst, "packed dst")?;
         // Single-stage chains write straight to the reusable destination: no
         // intermediate canvas, no copy of the source into worker scratch.
         if let Some(stage) = self.single_stage() {
-            let max_bytes = self.max_bytes();
-            // Destination growth is charged against the budget left by every
-            // canvas this worker already retains.
-            let dst_budget = self.scratch.remaining();
             match stage {
                 0 => {
                     let rect = crop.ok_or_else(|| SpatialError::InvalidCrop {
@@ -526,9 +632,10 @@ impl SpatialProcessor {
                     })?;
                     ensure_buffer(
                         dst,
-                        checked_bytes(rect.width, rect.height, bpp)?,
+                        checked_bytes(rect.width.get(), rect.height.get(), bpp)?,
                         "packed dst",
-                        dst_budget,
+                        &mut budget,
+                        false,
                     )?;
                     crop_packed(src, src_width, bpp, rect, dst);
                 }
@@ -542,7 +649,8 @@ impl SpatialProcessor {
                         dst,
                         checked_bytes(out_width, out_height, bpp)?,
                         "packed dst",
-                        dst_budget,
+                        &mut budget,
+                        false,
                     )?;
                     rotate_packed(src, src_width, src_height, bpp, angle, dst);
                 }
@@ -550,11 +658,11 @@ impl SpatialProcessor {
                     let axis = chain.flip().ok_or_else(|| SpatialError::InvalidGeometry {
                         reason: "missing flip axis".to_owned(),
                     })?;
-                    ensure_buffer(dst, expected, "packed dst", dst_budget)?;
+                    ensure_buffer(dst, expected, "packed dst", &mut budget, false)?;
                     flip_packed(src, src_width, src_height, bpp, axis, dst);
                 }
                 3 => {
-                    self.packed_resizer.set_max_buffer_bytes(max_bytes);
+                    self.packed_resizer.set_max_buffer_bytes(self.max_bytes());
                     self.packed_resizer.resize_into(
                         src,
                         src_width,
@@ -570,9 +678,10 @@ impl SpatialProcessor {
                     let rect = pad.ok_or_else(|| SpatialError::InvalidPad {
                         reason: "missing pad rectangle".to_owned(),
                     })?;
-                    ensure_buffer(dst, expected, "packed dst", dst_budget)?;
+                    ensure_buffer(dst, expected, "packed dst", &mut budget, false)?;
                     dst[..expected].copy_from_slice(&src[..expected]);
-                    self.scratch.grow(2, expected, "packed pad snapshot")?;
+                    self.scratch
+                        .grow_in(2, expected, "packed pad snapshot", &mut budget)?;
                     pad_packed_in_place(
                         dst,
                         &mut self.scratch.packed[2],
@@ -581,7 +690,7 @@ impl SpatialProcessor {
                         bpp,
                         rect,
                         &fill,
-                        dst_budget,
+                        &mut budget,
                     )?;
                 }
             }
@@ -591,18 +700,21 @@ impl SpatialProcessor {
                 byte_len: checked_bytes(out_width, out_height, bpp)?,
             });
         }
-        let (mut width, mut height) =
-            crop.map_or((src_width, src_height), |rect| (rect.width, rect.height));
+        let (mut width, mut height) = crop.map_or((src_width, src_height), |rect| {
+            (rect.width.get(), rect.height.get())
+        });
         // Slot 0 holds the source; slots 1 and 2 alternate for stage outputs.
         // Tracking the current slot explicitly avoids guessing from buffer
         // lengths, which would pick a stale canvas after a small crop.
         let mut current_slot = 0_usize;
-        self.scratch.grow(0, expected, "packed source canvas")?;
+        self.scratch
+            .grow_in(0, expected, "packed source canvas", &mut budget)?;
         self.scratch.packed[0][..expected].copy_from_slice(&src[..expected]);
 
         if let Some(rect) = crop {
             let needed = checked_bytes(width, height, bpp)?;
-            self.scratch.grow(1, needed, "packed crop")?;
+            self.scratch
+                .grow_in(1, needed, "packed crop", &mut budget)?;
             let (source, target) = self.scratch.packed.split_at_mut(1);
             crop_packed(&source[0], src_width, bpp, rect, &mut target[0]);
             current_slot = 1;
@@ -611,7 +723,8 @@ impl SpatialProcessor {
             let (next_width, next_height) = angle.dimensions(width, height);
             let needed = checked_bytes(next_width, next_height, bpp)?;
             let target = if current_slot == 1 { 2 } else { 1 };
-            self.scratch.grow(target, needed, "packed rotate")?;
+            self.scratch
+                .grow_in(target, needed, "packed rotate", &mut budget)?;
             let (source, destination) = packed_pair(&mut self.scratch.packed, current_slot, target);
             rotate_packed(source, width, height, bpp, angle, destination);
             current_slot = target;
@@ -620,7 +733,8 @@ impl SpatialProcessor {
         if let Some(axis) = chain.flip() {
             let needed = checked_bytes(width, height, bpp)?;
             let target = if current_slot == 1 { 2 } else { 1 };
-            self.scratch.grow(target, needed, "packed flip")?;
+            self.scratch
+                .grow_in(target, needed, "packed flip", &mut budget)?;
             let (source, destination) = packed_pair(&mut self.scratch.packed, current_slot, target);
             flip_packed(source, width, height, bpp, axis, destination);
             current_slot = target;
@@ -633,7 +747,8 @@ impl SpatialProcessor {
             // a free canvas keeps the borrow checker satisfied without a fresh
             // allocation.
             let spare = if current_slot == 1 { 2 } else { 1 };
-            self.scratch.grow(spare, needed, "packed scale source")?;
+            self.scratch
+                .grow_in(spare, needed, "packed scale source", &mut budget)?;
             {
                 let (source, destination) =
                     packed_pair(&mut self.scratch.packed, current_slot, spare);
@@ -653,15 +768,15 @@ impl SpatialProcessor {
             height = scale_height;
         } else {
             let needed = checked_bytes(width, height, bpp)?;
-            ensure_buffer(dst, needed, "packed dst", self.scratch.remaining())?;
+            ensure_buffer(dst, needed, "packed dst", &mut budget, false)?;
             dst[..needed].copy_from_slice(&self.scratch.packed[current_slot][..needed]);
         }
         if let Some(rect) = pad {
-            let dst_budget = self.scratch.remaining();
             let needed = checked_bytes(out_width, out_height, bpp)?;
-            ensure_buffer(dst, needed, "packed dst", dst_budget)?;
+            ensure_buffer(dst, needed, "packed dst", &mut budget, false)?;
             let snapshot_len = checked_bytes(width, height, bpp)?;
-            self.scratch.grow(2, snapshot_len, "packed pad snapshot")?;
+            self.scratch
+                .grow_in(2, snapshot_len, "packed pad snapshot", &mut budget)?;
             pad_packed_in_place(
                 dst,
                 &mut self.scratch.packed[2],
@@ -670,7 +785,7 @@ impl SpatialProcessor {
                 bpp,
                 rect,
                 &fill,
-                dst_budget,
+                &mut budget,
             )?;
         }
         Ok(PackedOutput {
@@ -704,8 +819,22 @@ impl SpatialProcessor {
         alignment: u32,
         color: YuvColor,
     ) -> Result<(u32, u32), SpatialError> {
+        let mut budget = Budget::new(self.scratch.live, self.max_bytes());
+        budget.register(dst_y, "YUV420 luma")?;
+        budget.register(dst_u, "YUV420 chroma")?;
+        budget.register(dst_v, "YUV420 chroma")?;
         self.filter_yuv420_inner(
-            src_y, src_u, src_v, src_width, src_height, dst_y, dst_u, dst_v, alignment, color,
+            src_y,
+            src_u,
+            src_v,
+            src_width,
+            src_height,
+            dst_y,
+            dst_u,
+            dst_v,
+            alignment,
+            color,
+            &mut budget,
             false,
         )
     }
@@ -727,9 +856,12 @@ impl SpatialProcessor {
         dst_v: &mut Vec<u8>,
         alignment: u32,
         color: YuvColor,
+        budget: &mut Budget,
         prepared: bool,
     ) -> Result<(u32, u32), SpatialError> {
         require_even(src_width, src_height)?;
+        let resolved = self.resolve_in_order(src_width, src_height, alignment, color)?;
+        require_even_planar_geometry(&resolved)?;
         let ResolvedStages {
             out_width,
             out_height,
@@ -737,7 +869,7 @@ impl SpatialProcessor {
             scale_height,
             crop,
             pad,
-        } = self.resolve_in_order(src_width, src_height, alignment, color)?;
+        } = resolved;
         require_even(out_width, out_height)?;
         let max_bytes = self.max_bytes();
         let plane_bytes = checked_bytes(src_width, src_height, 1)?;
@@ -772,8 +904,9 @@ impl SpatialProcessor {
                     .saturating_add(src_v.len()),
             });
         }
-        let (mut width, mut height) =
-            crop.map_or((src_width, src_height), |rect| (rect.width, rect.height));
+        let (mut width, mut height) = crop.map_or((src_width, src_height), |rect| {
+            (rect.width.get(), rect.height.get())
+        });
         let rotate = self.chain.rotate();
         let rotated = rotate.map_or((width, height), |angle| angle.dimensions(width, height));
         // Grow every reusable canvas up front, before the plane sets are split
@@ -793,7 +926,8 @@ impl SpatialProcessor {
                 (width, height)
             };
             let needed = checked_bytes(w / divisor, h / divisor, 1)?;
-            self.scratch.grow_plane(index, needed, "YUV420 plane")?;
+            self.scratch
+                .grow_plane_in(index, needed, "YUV420 plane", budget)?;
         }
         let mut current_set = 0_usize;
         if prepared {
@@ -803,18 +937,13 @@ impl SpatialProcessor {
                     let divisor = if plane == 0 { 1_u32 } else { 2_u32 };
                     let needed = checked_bytes(width / divisor, height / divisor, 1)?;
                     self.scratch
-                        .grow_plane(3 + plane, needed, "YUV420 prepare crop")?;
+                        .grow_plane_in(3 + plane, needed, "YUV420 prepare crop", budget)?;
                     let (source, target) = self.scratch.planes.split_at_mut(3);
                     crop_packed(
                         &source[plane],
                         src_width / divisor,
                         1,
-                        CropSpec {
-                            width: width / divisor,
-                            height: height / divisor,
-                            x: rect.x / divisor,
-                            y: rect.y / divisor,
-                        },
+                        plane_crop(rect, divisor, width, height)?,
                         &mut target[plane],
                     );
                 }
@@ -830,12 +959,7 @@ impl SpatialProcessor {
                         sources[plane],
                         src_width / divisor,
                         1,
-                        CropSpec {
-                            width: width / divisor,
-                            height: height / divisor,
-                            x: rect.x / divisor,
-                            y: rect.y / divisor,
-                        },
+                        plane_crop(rect, divisor, width, height)?,
                         &mut self.scratch.planes[plane],
                     );
                 } else {
@@ -891,19 +1015,22 @@ impl SpatialProcessor {
                 dst_y,
                 checked_bytes(scale_width, scale_height, 1)?,
                 "YUV420 luma",
-                self.scratch.remaining(),
+                budget,
+                false,
             )?;
             ensure_buffer(
                 dst_u,
                 checked_bytes(scale_width / 2, scale_height / 2, 1)?,
                 "YUV420 chroma",
-                self.scratch.remaining(),
+                budget,
+                prepared,
             )?;
             ensure_buffer(
                 dst_v,
                 checked_bytes(scale_width / 2, scale_height / 2, 1)?,
                 "YUV420 chroma",
-                self.scratch.remaining(),
+                budget,
+                prepared,
             )?;
             let (first, second) = self.scratch.planes.split_at_mut(3);
             let (from, _) = if current_set == 0 {
@@ -937,7 +1064,7 @@ impl SpatialProcessor {
                     // A scale may enlarge the frame beyond every pre-scale
                     // intermediate; the retained copy must cover the scaled size.
                     self.scratch
-                        .grow_plane(3 + index, len, "YUV420 scaled plane")?;
+                        .grow_plane_in(3 + index, len, "YUV420 scaled plane", budget)?;
                     self.scratch.planes[3 + index][..len].copy_from_slice(&destination[..len]);
                 }
                 current_set = 1;
@@ -949,19 +1076,22 @@ impl SpatialProcessor {
                 dst_y,
                 checked_bytes(out_width, out_height, 1)?,
                 "YUV420 luma",
-                self.scratch.remaining(),
+                budget,
+                false,
             )?;
             ensure_buffer(
                 dst_u,
                 checked_bytes(out_width / 2, out_height / 2, 1)?,
                 "YUV420 chroma",
-                self.scratch.remaining(),
+                budget,
+                prepared,
             )?;
             ensure_buffer(
                 dst_v,
                 checked_bytes(out_width / 2, out_height / 2, 1)?,
                 "YUV420 chroma",
-                self.scratch.remaining(),
+                budget,
+                prepared,
             )?;
             let (first, second) = self.scratch.planes.split_at_mut(3);
             let (from, _) = if current_set == 0 {
@@ -981,29 +1111,35 @@ impl SpatialProcessor {
                 rect,
             );
         } else if !scaled
-            && (prepared
+            && (!self.is_active()
+                || prepared
                 || current_set == 1
                 || crop.is_some()
                 || rotate.is_some()
                 || self.chain.flip().is_some())
         {
+            // An inactive chain must still honour the public copy contract:
+            // the source planes are already in scratch set 0, so emit them.
             ensure_buffer(
                 dst_y,
                 checked_bytes(out_width, out_height, 1)?,
                 "YUV420 luma",
-                self.scratch.remaining(),
+                budget,
+                false,
             )?;
             ensure_buffer(
                 dst_u,
                 checked_bytes(out_width / 2, out_height / 2, 1)?,
                 "YUV420 chroma",
-                self.scratch.remaining(),
+                budget,
+                prepared,
             )?;
             ensure_buffer(
                 dst_v,
                 checked_bytes(out_width / 2, out_height / 2, 1)?,
                 "YUV420 chroma",
-                self.scratch.remaining(),
+                budget,
+                prepared,
             )?;
             let len_y = checked_bytes(out_width, out_height, 1)?;
             let len_c = checked_bytes(out_width / 2, out_height / 2, 1)?;
@@ -1027,7 +1163,8 @@ impl SpatialProcessor {
     /// Returns [`SpatialError`] for odd geometry, short planes, or bad pitches.
     #[allow(
         clippy::too_many_arguments,
-        reason = "NV12 carries two planes and two pitches in addition to the spatial chain and destination"
+        clippy::too_many_lines,
+        reason = "NV12 plane validation, gather, shared-budget planar chain and chroma interleave stay in one allocation-free method"
     )]
     pub fn filter_nv12(
         &mut self,
@@ -1043,30 +1180,48 @@ impl SpatialProcessor {
         color: YuvColor,
     ) -> Result<(u32, u32), SpatialError> {
         require_even(src_width, src_height)?;
-        let y_len = checked_bytes(src_width, src_height, 1)?;
-        let uv_len = checked_bytes(src_width / 2, src_height / 2, 2)?;
-        if src_y_pitch < usize::try_from(src_width).unwrap_or(usize::MAX)
-            || src_uv_pitch < usize::try_from(src_width).unwrap_or(usize::MAX)
-        {
+        let resolved = self.resolve_in_order(src_width, src_height, alignment, color)?;
+        require_even_planar_geometry(&resolved)?;
+        let width_usize = usize::try_from(src_width).unwrap_or(usize::MAX);
+        let height_usize = usize::try_from(src_height).unwrap_or(usize::MAX);
+        if src_y_pitch < width_usize || src_uv_pitch < width_usize {
             return Err(SpatialError::InvalidGeometry {
                 reason: format!(
                     "NV12 pitches {src_y_pitch}/{src_uv_pitch} are smaller than width {src_width}"
                 ),
             });
         }
-        if src_y.len() < y_len || src_uv.len() < uv_len {
+        let chroma_width = width_usize / 2;
+        let chroma_height = height_usize / 2;
+        // Only a complete final row is required: trailing pitch padding is
+        // optional, but every row the gather reads must be present. Validate
+        // against the pitches before scratch is touched, or reused canvases
+        // keep stale pixels from an earlier frame.
+        let y_required = plane_min_bytes(height_usize, src_y_pitch, width_usize, "NV12 luma")?;
+        let uv_required = plane_min_bytes(
+            chroma_height,
+            src_uv_pitch,
+            chroma_width.saturating_mul(2),
+            "NV12 chroma",
+        )?;
+        if src_y.len() < y_required || src_uv.len() < uv_required {
             return Err(SpatialError::BufferTooSmall {
                 label: "NV12 source planes",
-                expected: y_len.saturating_add(uv_len),
+                expected: y_required.saturating_add(uv_required),
                 actual: src_y.len().saturating_add(src_uv.len()),
             });
         }
-        let chroma_width = usize::try_from(src_width / 2).unwrap_or(usize::MAX);
-        let chroma_height = usize::try_from(src_height / 2).unwrap_or(usize::MAX);
+        let mut budget = Budget::new(self.scratch.live, self.max_bytes());
+        budget.register(dst_y, "NV12 luma")?;
+        budget.register(dst_uv, "NV12 chroma")?;
+        let y_len = width_usize.saturating_mul(height_usize);
         let chroma_pixels = chroma_width.saturating_mul(chroma_height);
-        self.scratch.grow_plane(0, y_len, "NV12 luma gather")?;
-        self.scratch.grow_plane(1, chroma_pixels, "NV12 U gather")?;
-        self.scratch.grow_plane(2, chroma_pixels, "NV12 V gather")?;
+        self.scratch
+            .grow_plane_in(0, y_len, "NV12 luma gather", &mut budget)?;
+        self.scratch
+            .grow_plane_in(1, chroma_pixels, "NV12 U gather", &mut budget)?;
+        self.scratch
+            .grow_plane_in(2, chroma_pixels, "NV12 V gather", &mut budget)?;
         for row in 0..usize::try_from(src_height).unwrap_or(usize::MAX) {
             let from = row.saturating_mul(src_y_pitch);
             let to = row.saturating_mul(usize::try_from(src_width).unwrap_or(usize::MAX));
@@ -1099,43 +1254,46 @@ impl SpatialProcessor {
         }
         // Reuse tracked scratch slots for the deinterleaved chroma planes: a
         // streaming NV12 conversion must not allocate on every frame. `take`
-        // moves the buffers out without allocating and keeps their capacity
-        // charged to `live` while the planar chain runs.
-        let (target_w, target_h) =
-            self.target_dimensions(src_width, src_height, alignment, color)?;
-        let target_chroma = checked_bytes(target_w / 2, target_h / 2, 1)?;
-        self.scratch.grow_uv(0, target_chroma, "NV12 U output")?;
-        self.scratch.grow_uv(1, target_chroma, "NV12 V output")?;
+        // moves the buffers out without allocating while keeping their
+        // capacity charged to the shared budget.
+        let target_chroma = checked_bytes(resolved.out_width / 2, resolved.out_height / 2, 1)?;
+        self.scratch
+            .grow_uv_in(0, target_chroma, "NV12 U output", &mut budget)?;
+        self.scratch
+            .grow_uv_in(1, target_chroma, "NV12 V output", &mut budget)?;
         let mut u_out = std::mem::take(&mut self.scratch.uv_out[0]);
         let mut v_out = std::mem::take(&mut self.scratch.uv_out[1]);
-        let (width, height) = self.filter_yuv420_from_scratch(
-            src_width, src_height, dst_y, &mut u_out, &mut v_out, alignment, color,
-        )?;
-        let out_y_len = checked_bytes(width, height, 1)?;
-        let out_uv_len = checked_bytes(width / 2, height / 2, 2)?;
-        let dst_budget = self.scratch.remaining();
-        ensure_buffer(dst_y, out_y_len, "NV12 luma", dst_budget)?;
-        ensure_buffer(dst_uv, out_uv_len, "NV12 chroma", dst_budget)?;
-        let out_chroma_width = usize::try_from(width / 2).unwrap_or(usize::MAX);
-        for row in 0..usize::try_from(height / 2).unwrap_or(usize::MAX) {
-            for column in 0..out_chroma_width {
-                let index = row.saturating_mul(out_chroma_width).saturating_add(column);
-                let dst_index = row
-                    .saturating_mul(out_chroma_width.saturating_mul(2))
-                    .saturating_add(column.saturating_mul(2));
-                if let (Some(u), Some(v), Some(pair)) = (
-                    u_out.get(index),
-                    v_out.get(index),
-                    dst_uv.get_mut(dst_index..dst_index.saturating_add(2)),
-                ) {
-                    pair[0] = *u;
-                    pair[1] = *v;
-                }
+        // Restore both buffers before propagating ANY error: `?` on the planar
+        // call or a later destination check would otherwise drop them while
+        // their capacity stays charged to scratch.live, breaking later frames.
+        let (width, height) = match self.filter_yuv420_from_scratch(
+            src_width,
+            src_height,
+            dst_y,
+            &mut u_out,
+            &mut v_out,
+            alignment,
+            color,
+            &mut budget,
+        ) {
+            Ok(dimensions) => dimensions,
+            Err(err) => {
+                self.restore_uv(u_out, v_out, &budget);
+                return Err(err);
             }
-        }
+        };
+        let emitted = emit_nv12_chroma(dst_y, dst_uv, &u_out, &v_out, width, height, &mut budget);
+        self.restore_uv(u_out, v_out, &budget);
+        emitted?;
+        Ok((width, height))
+    }
+
+    /// Puts both borrowed chroma buffers back and re-syncs the persistent
+    /// counter. Called on every exit after the buffers are taken out.
+    fn restore_uv(&mut self, u_out: Vec<u8>, v_out: Vec<u8>, budget: &Budget) {
         self.scratch.uv_out[0] = u_out;
         self.scratch.uv_out[1] = v_out;
-        Ok((width, height))
+        self.scratch.sync(budget);
     }
 
     /// Runs the planar chain when the source planes are already in scratch
@@ -1153,6 +1311,7 @@ impl SpatialProcessor {
         dst_v: &mut Vec<u8>,
         alignment: u32,
         color: YuvColor,
+        budget: &mut Budget,
     ) -> Result<(u32, u32), SpatialError> {
         self.filter_yuv420_inner(
             &[],
@@ -1165,9 +1324,47 @@ impl SpatialProcessor {
             dst_v,
             alignment,
             color,
+            budget,
             true,
         )
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the deinterleaved chroma planes and two destinations need explicit geometry and the shared budget"
+)]
+fn emit_nv12_chroma(
+    dst_y: &mut Vec<u8>,
+    dst_uv: &mut Vec<u8>,
+    u_out: &[u8],
+    v_out: &[u8],
+    width: u32,
+    height: u32,
+    budget: &mut Budget,
+) -> Result<(), SpatialError> {
+    let out_y_len = checked_bytes(width, height, 1)?;
+    let out_uv_len = checked_bytes(width / 2, height / 2, 2)?;
+    ensure_buffer(dst_y, out_y_len, "NV12 luma", budget, false)?;
+    ensure_buffer(dst_uv, out_uv_len, "NV12 chroma", budget, false)?;
+    let out_chroma_width = usize::try_from(width / 2).unwrap_or(usize::MAX);
+    for row in 0..usize::try_from(height / 2).unwrap_or(usize::MAX) {
+        for column in 0..out_chroma_width {
+            let index = row.saturating_mul(out_chroma_width).saturating_add(column);
+            let dst_index = row
+                .saturating_mul(out_chroma_width.saturating_mul(2))
+                .saturating_add(column.saturating_mul(2));
+            if let (Some(u), Some(v), Some(pair)) = (
+                u_out.get(index),
+                v_out.get(index),
+                dst_uv.get_mut(dst_index..dst_index.saturating_add(2)),
+            ) {
+                pair[0] = *u;
+                pair[1] = *v;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn require_even(width: u32, height: u32) -> Result<(), SpatialError> {
@@ -1177,6 +1374,77 @@ fn require_even(width: u32, height: u32) -> Result<(), SpatialError> {
         });
     }
     Ok(())
+}
+
+/// Planar 4:2:0 divides crop and pad offsets by two. An odd offset would make
+/// the first output chroma row describe the wrong pair of luma rows, so every
+/// geometry that feeds the division must stay 2-aligned. Packed layouts keep
+/// their existing alignment-1 behaviour.
+fn require_even_planar_geometry(resolved: &ResolvedStages) -> Result<(), SpatialError> {
+    if let Some(rect) = resolved.crop {
+        let (width, height) = (rect.width.get(), rect.height.get());
+        if !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || !rect.x.is_multiple_of(2)
+            || !rect.y.is_multiple_of(2)
+        {
+            return Err(SpatialError::InvalidCrop {
+                reason: format!(
+                    "YUV420 requires even crop {width}x{height}+{}+{}",
+                    rect.x, rect.y
+                ),
+            });
+        }
+    }
+    require_even(resolved.scale_width, resolved.scale_height)?;
+    if let Some(rect) = resolved.pad
+        && (!rect.x.is_multiple_of(2) || !rect.y.is_multiple_of(2))
+    {
+        return Err(SpatialError::InvalidPad {
+            reason: format!(
+                "YUV420 requires even pad offsets, got +{}+{}",
+                rect.x, rect.y
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Halves a validated crop for a chroma plane. Even geometry is guaranteed by
+/// `require_even_planar_geometry`; the conversion still handles zero explicitly
+/// so an illegal dimension cannot be smuggled into a `NonZeroU32` field.
+fn plane_crop(
+    rect: CropSpec,
+    divisor: u32,
+    width: u32,
+    height: u32,
+) -> Result<CropSpec, SpatialError> {
+    Ok(CropSpec {
+        width: NonZeroU32::new(width / divisor).ok_or_else(|| SpatialError::InvalidGeometry {
+            reason: format!("zero chroma crop width from {width}/{divisor}"),
+        })?,
+        height: NonZeroU32::new(height / divisor).ok_or_else(|| SpatialError::InvalidGeometry {
+            reason: format!("zero chroma crop height from {height}/{divisor}"),
+        })?,
+        x: rect.x / divisor,
+        y: rect.y / divisor,
+    })
+}
+
+/// Smallest slice length that contains every row a pitched plane gather reads:
+/// the final row needs no trailing pitch padding.
+fn plane_min_bytes(
+    rows: usize,
+    pitch: usize,
+    row_bytes: usize,
+    label: &'static str,
+) -> Result<usize, SpatialError> {
+    rows.checked_sub(1)
+        .and_then(|full_rows| full_rows.checked_mul(pitch))
+        .and_then(|bytes| bytes.checked_add(row_bytes))
+        .ok_or_else(|| SpatialError::InvalidGeometry {
+            reason: format!("{label} plane length overflows usize"),
+        })
 }
 
 #[allow(
@@ -1223,13 +1491,17 @@ fn ensure_buffer(
     buffer: &mut Vec<u8>,
     needed: usize,
     label: &'static str,
-    max: usize,
+    budget: &mut Budget,
+    scratch_owned: bool,
 ) -> Result<(), SpatialError> {
-    // `max` is the budget left by the worker's reusable canvases; the
-    // destination's own existing capacity is charged locally through the
-    // shared exact-accounting helper.
-    let mut live = 0_usize;
-    grow_vec(buffer, needed, label, &mut live, max)
+    // A destination is charged in full (via `Budget::register`) before growth.
+    // The NV12 path lends scratch-owned chroma buffers to the planar chain;
+    // those must keep charging the scratch side of the shared budget.
+    if scratch_owned {
+        grow_scratch_vec(buffer, needed, label, budget)
+    } else {
+        grow_dest_vec(buffer, needed, label, budget)
+    }
 }
 
 /// Borrows two distinct scratch canvases at once without allocating.
@@ -1285,16 +1557,16 @@ fn checked_bytes(width: u32, height: u32, bpp: usize) -> Result<usize, SpatialEr
                 .and_then(|height| width.checked_mul(height))
         })
         .and_then(|pixels| pixels.checked_mul(bpp))
-        .ok_or(SpatialError::InvalidGeometry {
+        .ok_or_else(|| SpatialError::InvalidGeometry {
             reason: format!("{width}x{height} at {bpp} bytes per pixel overflows usize"),
         })
 }
 
 fn crop_packed(src: &[u8], src_width: u32, bpp: usize, rect: CropSpec, dst: &mut [u8]) {
     let src_stride = usize::try_from(src_width).unwrap_or(usize::MAX) * bpp;
-    let dst_stride = usize::try_from(rect.width).unwrap_or(usize::MAX) * bpp;
+    let dst_stride = usize::try_from(rect.width.get()).unwrap_or(usize::MAX) * bpp;
     let src_x = usize::try_from(rect.x).unwrap_or(usize::MAX) * bpp;
-    for row in 0..usize::try_from(rect.height).unwrap_or(usize::MAX) {
+    for row in 0..usize::try_from(rect.height.get()).unwrap_or(usize::MAX) {
         let src_row = usize::try_from(rect.y).unwrap_or(usize::MAX) + row;
         let src_start = src_row.saturating_mul(src_stride).saturating_add(src_x);
         let dst_start = row.saturating_mul(dst_stride);
@@ -1387,8 +1659,25 @@ fn flip_packed(src: &[u8], width: u32, height: u32, bpp: usize, axis: FlipAxis, 
     }
 }
 
-fn packed_fill(color: RgbColor) -> [u8; 4] {
-    [color.r, color.g, color.b, 255]
+/// Encodes the pad colour for the destination layout. RGB keeps the requested
+/// channels; luma-only layouts carry luminance, otherwise a green pad would
+/// write its red channel (zero) and produce a black border on L8.
+fn packed_fill(
+    color: RgbColor,
+    format: PackedPixelFormat,
+    color_info: YuvColor,
+) -> Result<[u8; 4], SpatialError> {
+    match format {
+        PackedPixelFormat::Rgb8 | PackedPixelFormat::Rgba8 => Ok([color.r, color.g, color.b, 255]),
+        PackedPixelFormat::L8 | PackedPixelFormat::La8 => {
+            let (y, _, _) = color
+                .to_yuv(color_info.matrix, color_info.range)
+                .map_err(|err| SpatialError::InvalidPad {
+                    reason: err.to_string(),
+                })?;
+            Ok([y, 255, 0, 0])
+        }
+    }
 }
 
 fn fill_packed(dst: &mut [u8], width: u32, height: u32, bpp: usize, fill: &[u8]) {
@@ -1450,13 +1739,13 @@ fn copy_packed_into(
 )]
 fn pad_packed_in_place(
     canvas: &mut Vec<u8>,
-    snapshot: &mut Vec<u8>,
+    snapshot: &mut [u8],
     src_width: u32,
     src_height: u32,
     bpp: usize,
     rect: PadRect,
     fill: &[u8],
-    max_bytes: usize,
+    budget: &mut Budget,
 ) -> Result<(), SpatialError> {
     let out_width = rect.width;
     let out_height = rect.height;
@@ -1464,12 +1753,13 @@ fn pad_packed_in_place(
         canvas,
         checked_bytes(out_width, out_height, bpp)?,
         "packed pad canvas",
-        max_bytes,
+        budget,
+        false,
     )?;
     let source_len = checked_bytes(src_width, src_height, bpp)?;
-    ensure_buffer(snapshot, source_len, "packed pad snapshot", max_bytes)?;
-    // Save the pre-pad image in reusable scratch, fill the whole destination,
-    // then copy it back at the pad offset. No per-frame allocation is needed.
+    // The caller already grew the reusable snapshot under the same budget.
+    // Save the pre-pad image in scratch, fill the whole destination, then copy
+    // it back at the pad offset. No per-frame allocation is needed.
     snapshot[..source_len].copy_from_slice(&canvas[..source_len]);
     fill_packed(canvas, out_width, out_height, bpp, fill);
     copy_packed_into(
@@ -1489,6 +1779,18 @@ mod tests {
 
     fn nz(value: u32) -> NonZeroU32 {
         NonZeroU32::new(value).unwrap_or(NonZeroU32::MIN)
+    }
+
+    /// L8/La8 padding encodes the colour as luma in the frame's colour range;
+    /// with the default limited range, RGB black is Y=16, not byte zero.
+    fn black_luma() -> Result<u8, SpatialError> {
+        let color = YuvColor::default();
+        let (y, _, _) = RgbColor::BLACK
+            .to_yuv(color.matrix, color.range)
+            .map_err(|err| SpatialError::InvalidPad {
+                reason: err.to_string(),
+            })?;
+        Ok(y)
     }
 
     /// A non-uniform source: a shear would change the pixel values, so an
@@ -1638,7 +1940,9 @@ mod tests {
                 }
             })?);
         let crop = SpatialProcessor::new(crop_only);
-        assert_eq!(crop.workspace_bytes(4, 4, 2, 2), 0);
+        // A single-stage crop still retains the planar source and stage plane
+        // sets even though the packed fast path writes straight to the dst.
+        assert_eq!(crop.workspace_bytes(4, 4, 2, 2), 30);
 
         let scale = ImageFilterChain::new(
             Some(ScaleSpec::Exact {
@@ -1680,9 +1984,10 @@ mod tests {
             )
             .with_flip(FlipAxis::Horizontal);
         let processor = SpatialProcessor::with_max_bytes(chain, 4096);
-        // crop(2x2) + flip -> four pixels * 4 bytes = 16 per canvas, and the
-        // multi-stage pipeline retains source + two alternating canvases.
-        assert_eq!(processor.workspace_bytes(4, 4, 4, 4), 48);
+        // The source canvas is still 4x4x4 = 64 bytes even though the crop
+        // shrinks the image to 2x2; the two alternating stage canvases are
+        // 2x2x4 = 16 bytes each, for 96 bytes in total.
+        assert_eq!(processor.workspace_bytes(4, 4, 4, 4), 96);
         Ok(())
     }
 
@@ -1741,15 +2046,19 @@ mod tests {
     #[test]
     fn nv12_crop_rotate_flip_scale_and_pad_chains_run() -> Result<(), SpatialError> {
         let crop = || {
-            CropSpec::parse("4x2+2+1").map_err(|err| SpatialError::InvalidCrop {
+            CropSpec::parse("4x2+2+2").map_err(|err| SpatialError::InvalidCrop {
                 reason: err.to_string(),
             })
         };
         let (width, height, luma, chroma) =
             run_nv12(ImageFilterChain::default().with_crop(crop()?), 8, 4)?;
         assert_eq!((width, height), (4, 2));
-        assert_eq!(luma[..4], [10, 11, 12, 13]);
-        assert_eq!(chroma[..4], [101, 201, 102, 202]);
+        // A 4:2:0 crop divides offsets by two, so odd offsets are rejected;
+        // this even crop starts at luma row 2 and chroma row 1.
+        assert_eq!(luma[..4], [18, 19, 20, 21]);
+        // Luma row 2 is chroma row 1, so the gather must read chroma at +1
+        // rather than leaving the old row-0 pixels in place.
+        assert_eq!(chroma[..4], [105, 205, 106, 206]);
 
         for angle in [RotateAngle::Deg90, RotateAngle::Deg270] {
             let (width, height, _, _) =
@@ -1796,7 +2105,7 @@ mod tests {
         .with_rotate(RotateAngle::Deg90)
         .with_flip(FlipAxis::Horizontal)
         .with_pad(
-            PadSpec::parse("6x10:1:1").map_err(|err| SpatialError::InvalidPad {
+            PadSpec::parse("6x10:2:2").map_err(|err| SpatialError::InvalidPad {
                 reason: err.to_string(),
             })?,
         );
@@ -1806,18 +2115,18 @@ mod tests {
     }
 
     #[test]
-    fn nv12_crop_then_rotate_moves_luma_exactly() -> Result<(), SpatialError> {
+    fn nv12_even_crop_then_rotate_moves_luma_exactly() -> Result<(), SpatialError> {
         let chain = ImageFilterChain::default()
             .with_crop(
-                CropSpec::parse("2x2+1+0").map_err(|err| SpatialError::InvalidCrop {
+                CropSpec::parse("2x2+2+0").map_err(|err| SpatialError::InvalidCrop {
                     reason: err.to_string(),
                 })?,
             )
             .with_rotate(RotateAngle::Deg90);
         let (width, height, luma, chroma) = run_nv12(chain, 4, 2)?;
         assert_eq!((width, height), (2, 2));
-        assert_eq!(luma, vec![5, 1, 6, 2]);
-        assert_eq!(chroma, vec![100, 200]);
+        assert_eq!(luma, vec![6, 2, 7, 3]);
+        assert_eq!(chroma, vec![101, 201]);
         Ok(())
     }
 
@@ -1871,7 +2180,11 @@ mod tests {
                         "interior pixel ({x},{y}) must match scaling alone"
                     );
                 } else {
-                    assert_eq!(dst[index], 0, "border pixel ({x},{y}) must be black");
+                    assert_eq!(
+                        dst[index],
+                        black_luma()?,
+                        "border pixel ({x},{y}) must use the encoded pad colour"
+                    );
                 }
             }
         }
@@ -1937,7 +2250,11 @@ mod tests {
                         "interior pixel ({x},{y}) must match scaling alone"
                     );
                 } else {
-                    assert_eq!(dst[index], 0, "border pixel ({x},{y}) must be black");
+                    assert_eq!(
+                        dst[index],
+                        black_luma()?,
+                        "border pixel ({x},{y}) must use the encoded pad colour"
+                    );
                 }
             }
         }
@@ -2183,6 +2500,250 @@ mod tests {
             Err(SpatialError::MemoryCapExceeded { .. })
         ));
         assert!(tight.scratch.live <= 512);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_l8_pad_uses_luminance_instead_of_the_red_channel() -> Result<(), SpatialError> {
+        let pad = PadSpec::parse("6x6:1:1:#00FF00").map_err(|err| SpatialError::InvalidPad {
+            reason: err.to_string(),
+        })?;
+        let mut processor = SpatialProcessor::new(ImageFilterChain::default().with_pad(pad));
+        let src = vec![90_u8; 4 * 4];
+        let mut dst = Vec::new();
+        let output = processor.filter_packed(
+            &src,
+            4,
+            4,
+            crate::scale::PackedPixelFormat::L8,
+            &mut dst,
+            1,
+            YuvColor::default(),
+        )?;
+        assert_eq!((output.width, output.height), (6, 6));
+        let color = YuvColor::default();
+        let expected = RgbColor::parse("#00FF00")
+            .map_err(|err| SpatialError::InvalidPad {
+                reason: err.to_string(),
+            })?
+            .to_yuv(color.matrix, color.range)
+            .map_err(|err| SpatialError::InvalidPad {
+                reason: err.to_string(),
+            })?
+            .0;
+        assert_ne!(expected, 0, "green must not pad L8 with black");
+        for y in 0..6_usize {
+            for x in 0..6_usize {
+                let index = y * 6 + x;
+                let expected_pixel = if (1..5).contains(&x) && (1..5).contains(&y) {
+                    90
+                } else {
+                    expected
+                };
+                assert_eq!(dst[index], expected_pixel, "pixel ({x},{y})");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_yuv420_chain_copies_every_plane() -> Result<(), SpatialError> {
+        let (src_y, src_u, src_v) = yuv420_sources(4, 4);
+        let mut processor = SpatialProcessor::new(ImageFilterChain::default());
+        let (mut dst_y, mut dst_u, mut dst_v) = (Vec::new(), Vec::new(), Vec::new());
+        let output = processor.filter_yuv420(
+            &src_y,
+            &src_u,
+            &src_v,
+            4,
+            4,
+            &mut dst_y,
+            &mut dst_u,
+            &mut dst_v,
+            1,
+            YuvColor::default(),
+        )?;
+        assert_eq!(output, (4, 4));
+        assert_eq!(dst_y, src_y);
+        assert_eq!(dst_u, src_u);
+        assert_eq!(dst_v, src_v);
+        Ok(())
+    }
+
+    #[test]
+    fn nv12_rejects_incomplete_pitched_planes_before_touching_scratch() -> Result<(), SpatialError>
+    {
+        let (src_y, src_uv) = nv12_source(4, 4);
+        let mut processor = SpatialProcessor::new(ImageFilterChain::default());
+        // A 16-byte luma slice passes a naive tight-length check but only
+        // covers two of the four rows when the pitch is 8.
+        let short_y = src_y[..16].to_vec();
+        let mut padded_uv = src_uv.clone();
+        padded_uv.resize(12, 0);
+        let mut dst_y = Vec::new();
+        let mut dst_uv = Vec::new();
+        assert!(matches!(
+            processor.filter_nv12(
+                &short_y,
+                &padded_uv,
+                4,
+                4,
+                8,
+                8,
+                &mut dst_y,
+                &mut dst_uv,
+                1,
+                YuvColor::default(),
+            ),
+            Err(SpatialError::BufferTooSmall { .. })
+        ));
+        // Reused scratch must still be pristine: a valid frame converts fully.
+        let (mut valid_y, mut valid_uv) = (Vec::new(), Vec::new());
+        assert_eq!(
+            processor.filter_nv12(
+                &src_y,
+                &src_uv,
+                4,
+                4,
+                4,
+                4,
+                &mut valid_y,
+                &mut valid_uv,
+                1,
+                YuvColor::default(),
+            )?,
+            (4, 4)
+        );
+        assert_eq!(valid_y.len(), 16);
+        assert_eq!(valid_uv.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn nv12_restores_chroma_scratch_after_a_destination_error() {
+        let (src_y, src_uv) = nv12_source(4, 4);
+        // Scratch needs 6 planes (16+4+4 twice) + two 4-byte chroma outputs =
+        // 56 bytes; the destination needs another 24, so 64 admits scratch and
+        // rejects the destination.
+        let cap = 64;
+        let mut processor = SpatialProcessor::with_max_bytes(ImageFilterChain::default(), cap);
+        for _ in 0..2 {
+            let mut dst_y = Vec::new();
+            let mut dst_uv = Vec::new();
+            assert!(matches!(
+                processor.filter_nv12(
+                    &src_y,
+                    &src_uv,
+                    4,
+                    4,
+                    4,
+                    4,
+                    &mut dst_y,
+                    &mut dst_uv,
+                    1,
+                    YuvColor::default(),
+                ),
+                Err(SpatialError::MemoryCapExceeded { .. })
+            ));
+            let accounted = processor
+                .scratch
+                .packed
+                .iter()
+                .chain(processor.scratch.planes.iter())
+                .chain(processor.scratch.uv_out.iter())
+                .map(std::vec::Vec::capacity)
+                .sum::<usize>();
+            assert_eq!(processor.scratch.live, accounted);
+            assert!(processor.scratch.live <= cap);
+        }
+    }
+
+    #[test]
+    fn packed_pad_charges_scratch_and_destination_under_one_cap() -> Result<(), SpatialError> {
+        let pad = PadSpec::parse("8x8:0:0:black").map_err(|err| SpatialError::InvalidPad {
+            reason: err.to_string(),
+        })?;
+        let chain = ImageFilterChain::default().with_pad(pad);
+        let src = vec![7_u8; 16];
+        // 16-byte snapshot + 64-byte destination cannot fit under 64 bytes.
+        let mut tight = SpatialProcessor::with_max_bytes(chain, 64);
+        let mut dst = Vec::new();
+        assert!(matches!(
+            tight.filter_packed(
+                &src,
+                4,
+                4,
+                crate::scale::PackedPixelFormat::L8,
+                &mut dst,
+                1,
+                YuvColor::default(),
+            ),
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+        // The same pad succeeds when the budget covers both, even with a
+        // destination whose capacity is reused across frames.
+        let mut roomy = SpatialProcessor::with_max_bytes(chain, 80);
+        let mut reused = vec![7_u8; 64];
+        for _ in 0..2 {
+            let output = roomy.filter_packed(
+                &src,
+                4,
+                4,
+                crate::scale::PackedPixelFormat::L8,
+                &mut reused,
+                1,
+                YuvColor::default(),
+            )?;
+            assert_eq!((output.width, output.height), (8, 8));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nv12_rejects_odd_planar_geometry() -> Result<(), SpatialError> {
+        let (src_y, src_uv) = nv12_source(8, 4);
+        let check = |chain: ImageFilterChain| -> Result<(), SpatialError> {
+            let mut processor = SpatialProcessor::new(chain);
+            let mut dst_y = Vec::new();
+            let mut dst_uv = Vec::new();
+            assert!(
+                processor
+                    .filter_nv12(
+                        &src_y,
+                        &src_uv,
+                        8,
+                        4,
+                        8,
+                        8,
+                        &mut dst_y,
+                        &mut dst_uv,
+                        1,
+                        YuvColor::default(),
+                    )
+                    .is_err()
+            );
+            Ok(())
+        };
+        let odd_offset = CropSpec::parse("4x2+2+1").map_err(|err| SpatialError::InvalidCrop {
+            reason: err.to_string(),
+        })?;
+        check(ImageFilterChain::default().with_crop(odd_offset))?;
+        let odd_size = CropSpec::parse("3x2+0+0").map_err(|err| SpatialError::InvalidCrop {
+            reason: err.to_string(),
+        })?;
+        check(ImageFilterChain::default().with_crop(odd_size))?;
+        let odd_pad = PadSpec::parse("10x8:1:0").map_err(|err| SpatialError::InvalidPad {
+            reason: err.to_string(),
+        })?;
+        check(ImageFilterChain::default().with_pad(odd_pad))?;
+        let odd_scale = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(5),
+                height: nz(2),
+            }),
+            ResizeAlgorithm::Bilinear,
+        );
+        check(odd_scale)?;
         Ok(())
     }
 }

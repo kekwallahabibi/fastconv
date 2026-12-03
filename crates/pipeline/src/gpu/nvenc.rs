@@ -64,7 +64,7 @@ mod enabled {
     };
     use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
     use crate::video_transcode::{
-        presentation_edit_frame_time, select_packets_for_presentation_edit,
+        presentation_edit_frame_time, select_packets_for_presentation_edit, temporal_clock_pts,
     };
 
     const DECODE_QUEUE_CAPACITY: usize = 2;
@@ -2569,9 +2569,13 @@ mod enabled {
             &source_track.config,
             decode_packets,
             |frame, pts_us, duration_us| {
+                // The clock needs the raw decoded PTS: the edit only gates
+                // visibility (and clips duration), it must not rebase the
+                // trim comparison onto its own start.
+                let source_pts_us = pts_us;
                 // Trim hidden edit frames before the clock advances, otherwise
                 // a speed change would expose pre-edit reference pictures.
-                let (pts_us, duration_us) = if temporal_active {
+                let duration_us = if temporal_active {
                     let Some(trimmed) = presentation_edit_frame_time(
                         source_track.presentation_edit,
                         pts_us,
@@ -2579,14 +2583,18 @@ mod enabled {
                     ) else {
                         return Ok(());
                     };
-                    trimmed
+                    trimmed.1
                 } else {
-                    (pts_us, duration_us)
+                    duration_us
                 };
                 // `--trim` addresses the shared file timeline, so the temporal
                 // clock must see the same file-relative position as the CPU
                 // decode path (video_transcode.rs::decode_temporal_frames).
-                let timeline_pts_us = pts_us.saturating_sub(timeline_origin_us);
+                // On the inactive path keep the raw PTS: the no-op filter
+                // preserves it verbatim and the caller's rebase applies the
+                // file origin exactly once.
+                let timeline_pts_us =
+                    temporal_clock_pts(source_pts_us, timeline_origin_us, temporal_active);
                 let emission =
                     temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
                 if emission.is_dropped() {
@@ -3212,8 +3220,11 @@ mod enabled {
 
                     // Trim to the visible edit interval BEFORE the temporal
                     // clock advances: a hidden pre-edit reference frame must
-                    // never consume a clock tick or leak into the output.
-                    let Some((pts_us, duration_us)) = presentation_edit_frame_time(
+                    // never consume a clock tick or leak into the output. The
+                    // edit only gates visibility and clips duration; the clock
+                    // compares raw source PTS minus the one file origin, just
+                    // like the CPU decode path.
+                    let Some((_, duration_us)) = presentation_edit_frame_time(
                         source_track.presentation_edit,
                         info.pts_us,
                         info.duration_us,
@@ -3223,7 +3234,7 @@ mod enabled {
                     // Temporal decision FIRST: a dropped frame is never packed,
                     // filtered, uploaded or submitted to NVENC. The clock sees
                     // file-relative PTS exactly like the CPU decode path.
-                    let timeline_pts_us = pts_us.saturating_sub(timeline_origin_us);
+                    let timeline_pts_us = temporal_clock_pts(info.pts_us, timeline_origin_us, true);
                     let emission =
                         temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
                     if emission.is_dropped() {

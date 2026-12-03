@@ -336,11 +336,15 @@ impl std::str::FromStr for RgbColor {
 }
 
 /// A validated crop rectangle in source pixels.
+///
+/// Dimensions use [`NonZeroU32`] so a zero-area crop cannot be constructed at
+/// all; offsets stay plain `u32` because `+0+0` is legal. Alignment and source
+/// bounds are still checked by [`Self::resolve`], which depends on the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct CropSpec {
-    pub width: u32,
-    pub height: u32,
+    pub width: NonZeroU32,
+    pub height: NonZeroU32,
     pub x: u32,
     pub y: u32,
 }
@@ -372,10 +376,8 @@ impl CropSpec {
             let parsed = value
                 .parse::<u32>()
                 .map_err(|err| invalid(format!("{label} '{value}' is invalid: {err}")))?;
-            if parsed == 0 {
-                return Err(invalid(format!("{label} must be greater than zero")));
-            }
-            Ok(parsed)
+            NonZeroU32::new(parsed)
+                .ok_or_else(|| invalid(format!("{label} must be greater than zero")))
         };
         let width = parse(dimensions[0], "width")?;
         let height = parse(dimensions[1], "height")?;
@@ -418,8 +420,8 @@ impl CropSpec {
             return Err(invalid("alignment must be greater than zero".to_owned()));
         }
         for (label, value) in [
-            ("width", self.width),
-            ("height", self.height),
+            ("width", self.width.get()),
+            ("height", self.height.get()),
             ("x", self.x),
             ("y", self.y),
         ] {
@@ -429,7 +431,9 @@ impl CropSpec {
                 )));
             }
         }
-        if self.width > src_w.saturating_sub(self.x) || self.height > src_h.saturating_sub(self.y) {
+        if self.width.get() > src_w.saturating_sub(self.x)
+            || self.height.get() > src_h.saturating_sub(self.y)
+        {
             return Err(invalid(format!(
                 "crop {}x{}+{}+{} exceeds source {src_w}x{src_h}",
                 self.width, self.height, self.x, self.y
@@ -872,7 +876,10 @@ impl TrimRange {
         }
         let start_us = parse_clock_us(parts[0])?;
         let end_us = parse_clock_us(parts[1])?;
-        if start_us >= end_us {
+        if start_us > end_us {
+            return Err(invalid("start must not be after end".to_owned()));
+        }
+        if start_us == end_us {
             return Err(FilterError::EmptyTrim);
         }
         Ok(Self { start_us, end_us })
@@ -1836,7 +1843,7 @@ impl ImageFilterChain {
         let (mut width, mut height) = match self.crop {
             Some(crop) => {
                 let crop = crop.resolve(src_w, src_h, alignment)?;
-                (crop.width, crop.height)
+                (crop.width.get(), crop.height.get())
             }
             None => (src_w, src_h),
         };
@@ -2690,14 +2697,18 @@ mod tests {
         assert_eq!(
             crop,
             CropSpec {
-                width: 16,
-                height: 12,
+                width: nz(16)?,
+                height: nz(12)?,
                 x: 2,
                 y: 4
             }
         );
         assert_eq!(crop.to_string(), "16x12+2+4");
         assert!(crop.resolve(32, 32, 2).is_ok());
+        // Zero dimensions are unrepresentable: the type itself carries
+        // NonZeroU32 axes, so only the source-dependent check can reject a
+        // rectangle that extends past the image.
+        assert!(CropSpec::parse("2x2+6+0")?.resolve(4, 4, 2).is_err());
         assert!(matches!(
             CropSpec::parse("16x12+17+4")?.resolve(32, 32, 2),
             Err(FilterError::InvalidCrop { .. })
@@ -2798,9 +2809,12 @@ mod tests {
         assert_eq!((clock.start_us(), clock.end_us()), (1_250_000, 60_000_000));
         let minutes = TrimRange::parse("01:02.5..01:03")?;
         assert_eq!(minutes.start_us(), 62_500_000);
+        assert_eq!(TrimRange::parse("1..1"), Err(FilterError::EmptyTrim));
+        assert!(matches!(
+            TrimRange::parse("2..1"),
+            Err(FilterError::InvalidTrim { .. })
+        ));
         for raw in [
-            "1..1",
-            "2..1",
             "1",
             "1..2..3",
             "1.1234567..2",

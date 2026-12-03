@@ -81,10 +81,48 @@ pub(crate) fn extra_audio_flag_rejection(arg: &str, command: &str) -> Option<Str
 /// `trimmed` and `sped` are reusable stage buffers; volume is applied to the
 /// final samples as they are appended to the pipeline's output buffer.
 pub(crate) struct State {
-    trim: Option<fastconv_filters::AudioTrimVolumeProcessor>,
+    trim: Option<TrimSelector>,
     speed: Option<AudioSpeedProcessor>,
     trimmed: Vec<f32>,
     sped: Vec<f32>,
+}
+
+/// Selects the trim window without touching sample amplitudes.
+///
+/// The shared `AudioTrimVolumeProcessor` clamps to `[-1.0, 1.0]` on every push,
+/// even at unity gain; using it as an intermediate stage would flatten
+/// over-range float PCM before the final volume stage could scale it.
+struct TrimSelector {
+    range: TrimRange,
+    sample_rate: u32,
+    channels: u16,
+    next_frame: u64,
+    kept_frames: u64,
+}
+
+impl TrimSelector {
+    fn push(&mut self, pcm: &[f32], out: &mut Vec<f32>) -> Result<(), PipelineError> {
+        let channels = usize::from(self.channels);
+        if !pcm.len().is_multiple_of(channels) {
+            return Err(AudioExtraFilterAdapter::error(format!(
+                "audio block of {} samples is not aligned to {channels} channels",
+                pcm.len()
+            )));
+        }
+        let rate = u128::from(self.sample_rate);
+        for frame in pcm.chunks_exact(channels) {
+            let index = self.next_frame;
+            self.next_frame = self.next_frame.saturating_add(1);
+            let offset_us = u128::from(index).saturating_mul(1_000_000) / rate;
+            let pts_us = i64::try_from(offset_us).unwrap_or(i64::MAX);
+            if self.range.contains(pts_us) {
+                // Copy verbatim: gain and clamping belong to the final stage.
+                out.extend_from_slice(frame);
+                self.kept_frames = self.kept_frames.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Frames in one pipeline PCM chunk; bounds both reusable stage buffers.
@@ -212,21 +250,21 @@ impl AudioPcmFilter for AudioExtraFilterAdapter {
             .transpose()?;
         // Standalone `audio` owns the trim; `video` selects frames in its
         // pipeline, so that adapter only applies volume at the final stage.
-        let trim = if self.pipeline_trim {
-            None
+        let trim = if let (false, Some(range)) = (self.pipeline_trim, self.trim) {
+            if sample_rate == 0 || channels == 0 {
+                return Err(Self::error(format!(
+                    "invalid audio format for trim/volume: {sample_rate} Hz, {channels} channels"
+                )));
+            }
+            Some(TrimSelector {
+                range,
+                sample_rate,
+                channels,
+                next_frame: 0,
+                kept_frames: 0,
+            })
         } else {
-            self.trim
-                .map(|range| {
-                    fastconv_filters::AudioTrimVolumeProcessor::new(
-                        Some(range),
-                        VolumeGain::UNITY,
-                        sample_rate,
-                        channels,
-                        0,
-                    )
-                    .map_err(Self::error)
-                })
-                .transpose()?
+            None
         };
         Ok(State {
             trim,
@@ -267,7 +305,7 @@ impl AudioPcmFilter for AudioExtraFilterAdapter {
         if state
             .trim
             .as_ref()
-            .is_some_and(|trim| !trim.trim_produced_samples())
+            .is_some_and(|trim| trim.kept_frames == 0)
         {
             return Err(Self::error("trim selected no audio frames"));
         }
@@ -357,6 +395,32 @@ mod tests {
                 .all(|sample| (0.0..=0.5).contains(sample)),
             "volume clamps the final output: {sped_output:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn trim_preserves_over_range_samples_for_final_volume() -> Result<(), String> {
+        let trim = TrimRange::parse("0..2").map_err(|e| e.to_string())?;
+        let volume = VolumeGain::new(0.5).map_err(|e| e.to_string())?;
+        let adapter = AudioExtraFilterAdapter::new(
+            AudioExtraArgs {
+                trim: Some(trim),
+                volume: Some(volume),
+            },
+            None,
+            AudioSpeedMode::Resample,
+        );
+        let mut state = adapter.new_state(10, 1, None).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        // Both frames fall inside the trim window. The intermediate trim stage
+        // must not clamp 1.5 to 1.0 before the final 0.5 gain is applied.
+        adapter
+            .push(&mut state, &[1.5, -1.5], &mut out)
+            .map_err(|e| e.to_string())?;
+        adapter
+            .finish(&mut state, &mut out)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(out, vec![0.75, -0.75]);
         Ok(())
     }
 
