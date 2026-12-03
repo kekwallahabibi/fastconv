@@ -18,6 +18,10 @@ pub enum SimdLevel {
     X86Avx2Fma,
     X86Avx512,
     ArmNeon,
+    ArmNeonDotProd,
+    ArmNeonI8mm,
+    ArmSve,
+    ArmSve2,
 }
 
 impl fmt::Display for SimdLevel {
@@ -31,6 +35,10 @@ impl fmt::Display for SimdLevel {
             Self::X86Avx2Fma => "x86:avx2+fma",
             Self::X86Avx512 => "x86:avx512",
             Self::ArmNeon => "arm:neon",
+            Self::ArmNeonDotProd => "arm:neon+dotprod",
+            Self::ArmNeonI8mm => "arm:neon+i8mm",
+            Self::ArmSve => "arm:sve",
+            Self::ArmSve2 => "arm:sve2",
         };
         f.write_str(label)
     }
@@ -46,6 +54,10 @@ pub struct CpuInfo {
     logical_threads: NonZeroUsize,
     simd_level: SimdLevel,
     total_memory_bytes: Option<NonZeroU64>,
+    /// Count of high-performance cores on heterogeneous (big.LITTLE) hosts.
+    /// `None` means homogeneous or unknown topology; omitted from JSON when absent.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    performance_cores: Option<NonZeroUsize>,
 }
 
 impl CpuInfo {
@@ -79,6 +91,7 @@ impl CpuInfo {
             logical_threads,
             simd_level,
             total_memory_bytes,
+            performance_cores: None,
         })
     }
 
@@ -111,6 +124,25 @@ impl CpuInfo {
     pub const fn total_memory_bytes(&self) -> Option<NonZeroU64> {
         self.total_memory_bytes
     }
+
+    #[must_use]
+    pub const fn performance_cores(&self) -> Option<NonZeroUsize> {
+        self.performance_cores
+    }
+
+    /// Attaches a heterogeneous-core count, clamped to the physical core total.
+    #[must_use]
+    pub const fn with_performance_cores(mut self, performance_cores: Option<NonZeroUsize>) -> Self {
+        self.performance_cores = match performance_cores {
+            Some(cores) => Some(if cores.get() <= self.physical_cores.get() {
+                cores
+            } else {
+                self.physical_cores
+            }),
+            None => None,
+        };
+        self
+    }
 }
 
 /// GPU hardware vendor derived from PCI vendor IDs.
@@ -121,6 +153,10 @@ pub enum GpuVendor {
     Amd,
     Intel,
     Apple,
+    Qualcomm,
+    Arm,
+    Broadcom,
+    ImgTec,
     Other(u32),
 }
 
@@ -145,6 +181,10 @@ impl fmt::Display for GpuVendor {
             Self::Amd => f.write_str("amd"),
             Self::Intel => f.write_str("intel"),
             Self::Apple => f.write_str("apple"),
+            Self::Qualcomm => f.write_str("qualcomm"),
+            Self::Arm => f.write_str("arm"),
+            Self::Broadcom => f.write_str("broadcom"),
+            Self::ImgTec => f.write_str("imgtec"),
             Self::Other(id) => write!(f, "other(0x{id:04x})"),
         }
     }
@@ -518,5 +558,66 @@ mod tests {
         assert_eq!(GpuVendor::from_pci_id(0x8086), GpuVendor::Intel);
         assert_eq!(GpuVendor::from_pci_id(0x106b), GpuVendor::Apple);
         Ok(())
+    }
+
+    #[test]
+    fn displays_all_arm_simd_levels() {
+        assert_eq!(SimdLevel::ArmNeon.to_string(), "arm:neon");
+        assert_eq!(SimdLevel::ArmNeonDotProd.to_string(), "arm:neon+dotprod");
+        assert_eq!(SimdLevel::ArmNeonI8mm.to_string(), "arm:neon+i8mm");
+        assert_eq!(SimdLevel::ArmSve.to_string(), "arm:sve");
+        assert_eq!(SimdLevel::ArmSve2.to_string(), "arm:sve2");
+    }
+
+    #[test]
+    fn performance_cores_defaults_to_none_and_clamps_to_physical_cores() -> Result<(), DomainError>
+    {
+        let physical = NonZeroUsize::new(8).ok_or(DomainError::EmptyField("test"))?;
+        let cpu = CpuInfo::new(
+            "ARM CPU",
+            "aarch64",
+            physical,
+            physical,
+            SimdLevel::ArmNeon,
+            None,
+        )?;
+        assert_eq!(cpu.performance_cores(), None);
+
+        let two = NonZeroUsize::new(2).ok_or(DomainError::EmptyField("test"))?;
+        assert_eq!(
+            cpu.clone()
+                .with_performance_cores(Some(two))
+                .performance_cores(),
+            Some(two)
+        );
+
+        let sixteen = NonZeroUsize::new(16).ok_or(DomainError::EmptyField("test"))?;
+        assert_eq!(
+            cpu.clone()
+                .with_performance_cores(Some(sixteen))
+                .performance_cores(),
+            Some(physical)
+        );
+
+        assert_eq!(
+            cpu.with_performance_cores(Some(two))
+                .with_performance_cores(None)
+                .performance_cores(),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn displays_new_gpu_vendors_without_changing_pci_mappings() {
+        assert_eq!(GpuVendor::Qualcomm.to_string(), "qualcomm");
+        assert_eq!(GpuVendor::Arm.to_string(), "arm");
+        assert_eq!(GpuVendor::Broadcom.to_string(), "broadcom");
+        assert_eq!(GpuVendor::ImgTec.to_string(), "imgtec");
+
+        assert_eq!(GpuVendor::from_pci_id(0x10de), GpuVendor::Nvidia);
+        assert_eq!(GpuVendor::from_pci_id(0x1002), GpuVendor::Amd);
+        assert_eq!(GpuVendor::from_pci_id(0x8086), GpuVendor::Intel);
+        assert_eq!(GpuVendor::from_pci_id(0x106b), GpuVendor::Apple);
     }
 }
