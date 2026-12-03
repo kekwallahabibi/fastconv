@@ -3873,9 +3873,18 @@ mod tests {
                 0,
             );
             for frame in &frames {
-                if encoder.push_frame(frame.as_ref()).is_err() {
-                    break;
-                }
+                encoder.push_frame(frame.as_ref())?;
+            }
+            // Actually exercise the mid-stream failure path: a dimension
+            // change must be reported before the encoder is torn down.
+            let mut resized = smooth_frames(66, 48, 1);
+            resized[0].pts_us = 8 * 20_000;
+            if !matches!(
+                encoder.push_frame(resized[0].as_ref()),
+                Err(PipelineError::EncodeFailed { ref reason, .. })
+                    if reason.contains("dimensions change mid-stream")
+            ) {
+                return Err(PipelineError::WorkerPanicked);
             }
             // Drop without `finish`: workers must be aborted and joined.
             drop(encoder);

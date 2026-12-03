@@ -431,6 +431,18 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
             path: plan.target_path().to_path_buf(),
             reason: "video packed scratch size overflow".to_owned(),
         })?;
+    // `opaque_video_pixels` flattens grayscale, alpha and translucent RGBA
+    // into a third live RGB buffer while `pixel_buf` still holds the decoded
+    // pixels. The decoded format and alpha are only known after decode, so
+    // charge the flatten buffer conservatively at admission time; the opaque
+    // path simply uses a smaller share of the reserved headroom.
+    let flatten_scratch = u64::from(max_source_width)
+        .checked_mul(u64::from(max_source_height))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| PipelineError::EncodeFailed {
+            path: plan.target_path().to_path_buf(),
+            reason: "video flatten scratch size overflow".to_owned(),
+        })?;
     let filter_workspace = if filter.is_active() {
         filter.workspace_bytes(
             max_source_width,
@@ -443,6 +455,7 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
     };
     let external_working_bytes = plane_bytes
         .saturating_add(packed_scratch)
+        .saturating_add(flatten_scratch)
         .saturating_add(filter_workspace);
     // Reject before opening any source file: a later, larger frame must not
     // be able to allocate scratch past the per-track budget.

@@ -987,7 +987,9 @@ impl H264ParallelState {
                 .job_tx
                 .as_ref()
                 .ok_or_else(|| encode_error(&self.path, "H.264 GOP workers are gone"))?;
-            jobs.send(job).map_err(|_| PipelineError::WorkerPanicked)?;
+            if jobs.send(job).is_err() {
+                return Err(self.send_failure());
+            }
             self.current_tx = Some(tx);
             self.current_frames = 0;
         }
@@ -1006,8 +1008,9 @@ impl H264ParallelState {
             .current_tx
             .as_ref()
             .ok_or_else(|| encode_error(&self.path, "H.264 GOP channel closed"))?;
-        tx.send(message)
-            .map_err(|_| PipelineError::WorkerPanicked)?;
+        if tx.send(message).is_err() {
+            return Err(self.send_failure());
+        }
         self.current_frames = self.current_frames.saturating_add(1);
         Ok(())
     }
@@ -1054,6 +1057,22 @@ impl H264ParallelState {
             Some(err) => Err(err),
             None => Ok(ready),
         }
+    }
+
+    /// Surfaces a worker's real codec error on a failed channel send. A failing
+    /// worker drops its frame/GOP receiver before posting the error, so join
+    /// first and only then inspect the result channel; `WorkerPanicked` is the
+    /// fallback only when no worker reported an error.
+    fn send_failure(&mut self) -> PipelineError {
+        let _ = self.join();
+        let mut first = None;
+        while let Ok(result) = self.result_rx.try_recv() {
+            if let Err(err) = result {
+                first = Some(err);
+                break;
+            }
+        }
+        first.unwrap_or(PipelineError::WorkerPanicked)
     }
 
     fn join(&mut self) -> Result<(), PipelineError> {
@@ -1103,6 +1122,7 @@ fn h264_gop_worker(
     flag: &AbortFlag,
     jobs: &Arc<Mutex<mpsc::Receiver<GopJob>>>,
     results: &mpsc::Sender<GopOutput>,
+    output_budget: u64,
 ) {
     let mut guard = AbortGuard::new((*flag).clone());
     loop {
@@ -1114,62 +1134,77 @@ fn h264_gop_worker(
         if flag.is_set() {
             break;
         }
-        let result =
-            (|| -> GopOutput {
-                let mut encoder = H264Encoder::new((*config).clone())
-                    .map_err(|err| encode_error(path, format!("{err}")))?;
-                let mut annex_b = Vec::new();
-                let mut timings = Vec::new();
-                let mut count = 0_usize;
-                for message in job.frames {
-                    if flag.is_set() {
-                        return Err(encode_error(path, "H.264 GOP worker was aborted"));
+        let result = (|| -> GopOutput {
+            let mut encoder = H264Encoder::new((*config).clone())
+                .map_err(|err| encode_error(path, format!("{err}")))?;
+            let mut units: Units = Vec::new();
+            let mut timings = Vec::new();
+            let mut count = 0_usize;
+            let mut output_bytes = 0_u128;
+            // Split each access unit as it is produced and drop the encoded
+            // slice immediately. Holding a full GOP of Annex-B bytes and
+            // then owning the split units doubled the live scratch while
+            // the admission check only reserved one output headroom.
+            let mut keep_units = |encoded: &[u8]| -> Result<(), PipelineError> {
+                for (data, keyframe) in h264_access_units(encoded) {
+                    output_bytes = output_bytes.saturating_add(wide(data.len()));
+                    if output_bytes > u128::from(output_budget) {
+                        return Err(budget_error(path, output_bytes, output_budget));
                     }
-                    let Some(frame) = message.frame.frame() else {
-                        return Err(encode_error(
-                            path,
-                            "streaming frame pool returned an empty frame",
-                        ));
-                    };
-                    let geometry = FrameGeometry::new(path, frame.width, frame.height)?;
-                    geometry.reject_plane_sizes(path, &frame.as_ref())?;
-                    let w = usize::try_from(geometry.width)
-                        .map_err(|_| encode_error(path, "H.264 width exceeds usize"))?;
-                    let h = usize::try_from(geometry.height)
-                        .map_err(|_| encode_error(path, "H.264 height exceeds usize"))?;
-                    let planes = H264YuvPlanes::tight(w, h, &frame.y, &frame.u, &frame.v)
-                        .ok_or_else(|| encode_error(path, "invalid H.264 source frame geometry"))?;
-                    annex_b.extend_from_slice(&encoder.encode_planes(&planes).map_err(|err| {
-                        encode_error(path, format!("H.264 encode failed: {err}"))
-                    })?);
-                    timings.push(message.timing);
-                    count = count.saturating_add(1);
-                    // The pooled frame is dropped at the end of this iteration.
+                    units.push((data, keyframe));
                 }
-                annex_b.extend_from_slice(&encoder.flush());
-                let units = h264_access_units(&annex_b);
-                if units.len() != count {
+                Ok(())
+            };
+            for message in job.frames {
+                if flag.is_set() {
+                    return Err(encode_error(path, "H.264 GOP worker was aborted"));
+                }
+                let Some(frame) = message.frame.frame() else {
                     return Err(encode_error(
                         path,
-                        format!(
-                            "H.264 GOP {} produced {} access units for {} frames",
-                            job.gop_index,
-                            units.len(),
-                            count
-                        ),
+                        "streaming frame pool returned an empty frame",
                     ));
-                }
-                if !units.first().is_some_and(|(_, keyframe)| *keyframe) {
-                    return Err(encode_error(
-                        path,
-                        format!(
-                            "H.264 GOP {} did not start with an IDR keyframe",
-                            job.gop_index
-                        ),
-                    ));
-                }
-                Ok((job.gop_index, units, timings))
-            })();
+                };
+                let geometry = FrameGeometry::new(path, frame.width, frame.height)?;
+                geometry.reject_plane_sizes(path, &frame.as_ref())?;
+                let w = usize::try_from(geometry.width)
+                    .map_err(|_| encode_error(path, "H.264 width exceeds usize"))?;
+                let h = usize::try_from(geometry.height)
+                    .map_err(|_| encode_error(path, "H.264 height exceeds usize"))?;
+                let planes = H264YuvPlanes::tight(w, h, &frame.y, &frame.u, &frame.v)
+                    .ok_or_else(|| encode_error(path, "invalid H.264 source frame geometry"))?;
+                let access_unit_bytes = encoder
+                    .encode_planes(&planes)
+                    .map_err(|err| encode_error(path, format!("H.264 encode failed: {err}")))?;
+                keep_units(&access_unit_bytes)?;
+                drop(access_unit_bytes);
+                timings.push(message.timing);
+                count = count.saturating_add(1);
+                // The pooled frame is dropped at the end of this iteration.
+            }
+            keep_units(&encoder.flush())?;
+            if units.len() != count {
+                return Err(encode_error(
+                    path,
+                    format!(
+                        "H.264 GOP {} produced {} access units for {} frames",
+                        job.gop_index,
+                        units.len(),
+                        count
+                    ),
+                ));
+            }
+            if !units.first().is_some_and(|(_, keyframe)| *keyframe) {
+                return Err(encode_error(
+                    path,
+                    format!(
+                        "H.264 GOP {} did not start with an IDR keyframe",
+                        job.gop_index
+                    ),
+                ));
+            }
+            Ok((job.gop_index, units, timings))
+        })();
         if results.send(result).is_err() {
             break;
         }
@@ -1247,6 +1282,9 @@ pub(crate) struct CpuVideoStreamEncoder {
     fps_den: u32,
     external_working_bytes: u64,
     memory_cap_bytes: u64,
+    /// Codec working set plus pool frames admitted at initialization, so a
+    /// larger decoded geometry can be re-checked against the same cap later.
+    admitted_internal_bytes: u64,
     geometry: Option<FrameGeometry>,
     backend: Backend,
     assembler: Option<StreamPacketAssembler>,
@@ -1278,6 +1316,7 @@ impl CpuVideoStreamEncoder {
             fps_den,
             external_working_bytes,
             memory_cap_bytes,
+            admitted_internal_bytes: 0,
             geometry: None,
             backend: Backend::Uninitialized,
             assembler: None,
@@ -1430,6 +1469,22 @@ impl CpuVideoStreamEncoder {
         }
     }
 
+    /// Raises the external charge when a decoded frame turns out larger than
+    /// the track metadata used at admission. The codec and pool bytes were
+    /// already admitted and stay fixed; the combined live set is re-checked
+    /// before the frame is pushed. Never lowers the charge.
+    pub(crate) fn charge_external_bytes(&mut self, bytes: u64) -> Result<(), PipelineError> {
+        if bytes <= self.external_working_bytes {
+            return Ok(());
+        }
+        let live = u128::from(bytes).saturating_add(u128::from(self.admitted_internal_bytes));
+        if live > u128::from(self.memory_cap_bytes) {
+            return Err(budget_error(&self.path, live, self.memory_cap_bytes));
+        }
+        self.external_working_bytes = bytes;
+        Ok(())
+    }
+
     /// Admits `external + working + slots * frame_bytes <= cap` and returns the
     /// number of affordable pool slots (clamped to 1..=8).
     fn admit_slots(
@@ -1544,12 +1599,21 @@ impl CpuVideoStreamEncoder {
                     .unwrap_or(NonZeroUsize::MIN)
                     .get()
                     .clamp(1, 4);
+                // rav1e retains up to eight reconstructed frames in each of two
+                // reference-frame sets (the second for lookahead), and its
+                // frames carry a padded border. Charge both sets at padded size
+                // plus per-thread tile scratch: five tight frames undercounted
+                // the live set, and the pool counters cannot see codec-owned
+                // frames in `finish()`.
+                let padded_w = u64::from(geometry.width).saturating_add(64);
+                let padded_h = u64::from(geometry.height).saturating_add(64);
+                let padded_frame_bytes =
+                    padded_w.saturating_mul(padded_h).saturating_mul(3) / 2_u64;
                 let (slots, working) = loop {
-                    let working = geometry
-                        .frame_bytes
-                        .saturating_mul(
-                            u64::try_from(threads).unwrap_or(u64::MAX).saturating_add(4),
-                        )
+                    let retained_frames =
+                        16_u64.saturating_add(u64::try_from(threads).unwrap_or(0));
+                    let working = padded_frame_bytes
+                        .saturating_mul(retained_frames)
                         .saturating_add(CODEC_WORKING_HEADROOM_BYTES);
                     match self.admit_slots(geometry, working, &self.path) {
                         Ok(slots) => break (slots, working),
@@ -1712,6 +1776,11 @@ impl CpuVideoStreamEncoder {
         if live > u128::from(self.memory_cap_bytes) {
             return Err(budget_error(&self.path, live, self.memory_cap_bytes));
         }
+        self.admitted_internal_bytes = u64::try_from(
+            u128::from(working_bytes)
+                .saturating_add(wide(slots) * u128::from(geometry.frame_bytes)),
+        )
+        .unwrap_or(u64::MAX);
         if slots == 1 {
             self.backend = Backend::Serial(SerialState {
                 pool,
@@ -1749,6 +1818,10 @@ impl CpuVideoStreamEncoder {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "worker admission, spawn cleanup and backend ownership must be admitted together"
+    )]
     fn init_h264_parallel(
         &mut self,
         geometry: FrameGeometry,
@@ -1810,6 +1883,12 @@ impl CpuVideoStreamEncoder {
             }
             workers -= 1;
         };
+        self.admitted_internal_bytes = u64::try_from(
+            wide(workers)
+                .saturating_mul(u128::from(per_worker))
+                .saturating_add(wide(slots).saturating_mul(u128::from(geometry.frame_bytes))),
+        )
+        .unwrap_or(u64::MAX);
         let pool = Yuv420FramePool::new(&self.path, geometry, slots)?;
         let flag = AbortFlag::new();
         let (job_tx, job_rx) = mpsc::channel::<GopJob>();
@@ -1818,17 +1897,43 @@ impl CpuVideoStreamEncoder {
         let job_rx = Arc::new(Mutex::new(job_rx));
         let (result_tx, result_rx) = mpsc::channel::<GopOutput>();
         let mut handles = Vec::with_capacity(workers);
+        let mut start_error = None;
         for _ in 0..workers {
             let path = self.path.clone();
             let config = (*config).clone();
             let flag = flag.clone();
             let jobs = job_rx.clone();
             let results = result_tx.clone();
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name("fastconv-h264-gop".to_owned())
-                .spawn(move || h264_gop_worker(&path, &config, &flag, &jobs, &results))
-                .map_err(PipelineError::WorkerStartFailed)?;
-            handles.push(handle);
+                .spawn(move || {
+                    h264_gop_worker(
+                        &path,
+                        &config,
+                        &flag,
+                        &jobs,
+                        &results,
+                        H264_WORKER_OUTPUT_HEADROOM_BYTES,
+                    );
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    start_error = Some(PipelineError::WorkerStartFailed(err));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = start_error {
+            // The backend does not own the handles yet. Signal abort, close the
+            // job channel so every started worker can exit, and join them all
+            // before returning the original spawn failure.
+            flag.set();
+            drop(job_tx);
+            drop(result_tx);
+            for handle in handles {
+                drop(handle.join());
+            }
+            return Err(err);
         }
         drop(result_tx);
         self.backend = Backend::H264Parallel(H264ParallelState {

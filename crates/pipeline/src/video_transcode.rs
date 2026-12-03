@@ -3436,11 +3436,15 @@ fn estimated_plane_bytes(width: u32, height: u32, packet_count: usize) -> u64 {
     bytes_per_frame.saturating_mul(u64::try_from(packet_count).unwrap_or(u64::MAX))
 }
 
-/// Live source buffers of the YUV420 streaming decoder: one NV12 packing
-/// buffer plus one planar source frame. Both are reused for every frame, so
-/// source *duration* must never be charged to the per-track budget.
+/// Live source buffers of one decoded frame. A normal video decoder reuses an
+/// NV12 packing buffer plus one planar frame (3 bytes/pixel), but an animation
+/// decoder (GIF/APNG/WebP) holds an RGBA canvas plus a separate frame buffer
+/// (8 bytes/pixel) before the first frame reaches the encoder. Charge the
+/// larger figure so admission covers both; source *duration* never contributes.
 fn streaming_source_working_bytes(width: u32, height: u32) -> u64 {
-    estimated_plane_bytes(width, height, 2)
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(8)
 }
 
 #[cfg(test)]
@@ -5447,6 +5451,15 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             &job.source_track,
                             source_packets,
                             |decoded| {
+                                // Track metadata can undercharge a packet whose
+                                // coded dimensions differ (e.g. MJPEG). Re-admit
+                                // the decoder's live scratch at the real geometry
+                                // against the same per-track cap before the
+                                // frame reaches the encoder's fixed pool.
+                                encoder.charge_external_bytes(streaming_source_working_bytes(
+                                    decoded.width,
+                                    decoded.height,
+                                ))?;
                                 decoded_frames = decoded_frames.saturating_add(1);
                                 if decoded_frames.is_multiple_of(16) {
                                     drain_audio_nonblocking(
@@ -5518,6 +5531,11 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                         height,
                                     ));
                                     enforce_decoded_budget(source, live_working_bytes)?;
+                                    // The filter destination and private scratch
+                                    // are charged to the same streaming cap as
+                                    // the decoder bytes, not just the 1 GiB
+                                    // full-clip guard.
+                                    encoder.charge_external_bytes(live_working_bytes)?;
                                     filter.filter_yuv420(
                                         &mut filter_state,
                                         &mut destination,
@@ -12526,7 +12544,7 @@ mod tests {
         }
 
         fn trim(&self) -> Option<TrimRange> {
-            TrimRange::parse("0.02..1.0").ok()
+            TrimRange::parse("0.03..1.0").ok()
         }
 
         fn output_fps(&self, _src_fps: RationalFps) -> Result<RationalFps, PipelineError> {
@@ -12545,7 +12563,10 @@ mod tests {
         ) -> Result<TemporalEmission, PipelineError> {
             let index = *state;
             *state = state.saturating_add(1);
-            let trim_start = 20_000_i64;
+            // 30 ms falls between the 20 ms-spaced fixture frames, so the first
+            // kept frame carries a nonzero lead-in. A test that lands exactly
+            // on a frame boundary cannot tell a restored lead-in from zero.
+            let trim_start = 30_000_i64;
             if pts_us < trim_start {
                 return Ok(TemporalEmission::new(index, 0, self.fps));
             }
@@ -12604,7 +12625,7 @@ mod tests {
         }
     }
 
-    /// One second of audio so a 20 ms trim still leaves whole AAC frames.
+    /// One second of audio so a 30 ms trim still leaves whole AAC frames.
     fn make_source_with_long_audio(
         source: &Path,
         mode: VideoEncodeMode,
@@ -12705,12 +12726,20 @@ mod tests {
             .map(|packet| packet.pts)
             .min()
             .unwrap_or(i64::MAX);
+        // The trim boundary (30 ms) falls between the 20 ms-spaced frames, so
+        // the first kept frame is at 40 ms. At 1.5x that is a 6.67 ms lead-in
+        // over the audio start. A tolerance tighter than that offset makes a
+        // silently dropped lead-in (0 us) fail instead of passing.
+        let expected_lead_in_us = 6_666_i64;
+        let tolerance = 500_i64;
         assert!(
-            first_video_pts < 10_000,
+            (expected_lead_in_us - tolerance..=expected_lead_in_us + tolerance)
+                .contains(&first_video_pts),
             "raw trim start leaked into the video lead-in: {first_video_pts} us"
         );
         assert!(
-            first_audio_pts.abs_diff(first_video_pts) < 40_000,
+            (expected_lead_in_us - tolerance..=expected_lead_in_us + tolerance)
+                .contains(&(first_video_pts - first_audio_pts)),
             "A/V starts drifted: video {first_video_pts} us, audio {first_audio_pts} us"
         );
         fs::remove_dir_all(&dir).map_err(|source_err| PipelineError::Io {
