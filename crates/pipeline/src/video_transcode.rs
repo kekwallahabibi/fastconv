@@ -3221,9 +3221,11 @@ fn rebase_encoded_packets(packets: &mut [ContainerPacket], track_origin: i64, or
 /// origin, so a leading gap (video starting after `edit.start_us`) is not
 /// collapsed onto the copied/encoded audio track.
 ///
-/// Returns `fallback` when no packet survives the edit. Uses the first
-/// decode-order visible packet (the clock reads packets in decode order, so
-/// this matches `TemporalFrameClock::origin_pts_us` exactly).
+/// Returns `fallback` when no packet survives the edit. Uses the earliest
+/// presentation time in the edit window: decoders emit frames in presentation
+/// order (the H.264 reorder buffer sorts buffered pictures by PTS), so the
+/// clock's first `next_frame` call carries the minimum visible PTS, not the
+/// first visible packet in decode order.
 fn temporal_first_visible_pts(
     edit: Option<TrackPresentation>,
     packets: &[ContainerPacket],
@@ -3235,8 +3237,10 @@ fn temporal_first_visible_pts(
     let end_us = presentation_edit_end(edit);
     packets
         .iter()
-        .find(|packet| packet.pts >= edit.start_us && end_us.is_none_or(|end| packet.pts < end))
-        .map_or(fallback, |packet| packet.pts)
+        .filter(|packet| packet.pts >= edit.start_us && end_us.is_none_or(|end| packet.pts < end))
+        .map(|packet| packet.pts)
+        .min()
+        .unwrap_or(fallback)
 }
 
 /// For Opus tracks decoded from MP4 with an `elst` priming edit, the decoder
@@ -6126,6 +6130,58 @@ mod tests {
             duration_us: None,
         });
         assert_eq!(temporal_first_visible_pts(edit, &packets, 5_000), 5_000);
+    }
+
+    #[test]
+    fn temporal_first_visible_pts_uses_presentation_order_with_b_frames() {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 40_000,
+            keyframe: false,
+            data: Vec::new(),
+        };
+        // B-frame reorder: decode order is [0, 120, 40, 80] ms, but the
+        // decoder releases pictures in presentation order, so the clock
+        // origin is 40 ms, not the 120 ms packet first visible in decode order.
+        let edit = Some(TrackPresentation {
+            start_us: 40_000,
+            duration_us: None,
+        });
+        let packets = vec![packet(0), packet(120_000), packet(40_000), packet(80_000)];
+        assert_eq!(temporal_first_visible_pts(edit, &packets, 0), 40_000);
+        // A bounded edit still anchors on the earliest visible PTS.
+        let edit = Some(TrackPresentation {
+            start_us: 40_000,
+            duration_us: Some(60_000),
+        });
+        assert_eq!(temporal_first_visible_pts(edit, &packets, 0), 40_000);
+    }
+
+    #[test]
+    fn temporal_b_frame_reorder_rebases_from_earliest_visible_pts() {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 40_000,
+            keyframe: false,
+            data: Vec::new(),
+        };
+        // Decode-order packets with B-frame reordering; the clock output is
+        // rebased to zero from the 40 ms picture, the earliest visible one.
+        let edit = Some(TrackPresentation {
+            start_us: 40_000,
+            duration_us: None,
+        });
+        let packets = vec![packet(0), packet(120_000), packet(40_000), packet(80_000)];
+        let encoded_origin = temporal_first_visible_pts(edit, &packets, 0);
+        assert_eq!(encoded_origin, 40_000);
+        let mut temporal_video = vec![packet(0)];
+        rebase_encoded_packets(&mut temporal_video, encoded_origin, 0);
+        assert_eq!(temporal_video[0].pts, 40_000);
+        assert_eq!(temporal_video[0].dts, 40_000);
     }
 
     #[test]
