@@ -350,11 +350,14 @@ pub struct CropSpec {
 }
 
 impl CropSpec {
-    /// Parses `WxH+X+Y`; every component must be a positive whole number.
+    /// Parses `WxH+X+Y`; width and height must be positive whole numbers, while
+    /// the x and y offsets may be zero (`+0+0` is valid). Source-dependent
+    /// bounds are checked separately by [`Self::resolve`].
     ///
     /// # Errors
     ///
-    /// Returns [`FilterError::InvalidCrop`] for malformed or zero input.
+    /// Returns [`FilterError::InvalidCrop`] for malformed input, zero or
+    /// non-numeric width/height, or non-numeric offsets.
     pub fn parse(raw: &str) -> Result<Self, FilterError> {
         let invalid = |reason: String| FilterError::InvalidCrop {
             raw: raw.to_owned(),

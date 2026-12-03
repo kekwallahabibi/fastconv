@@ -382,9 +382,7 @@ impl SpatialFilter for ExtraSpatialFilter {
 #[cfg(test)]
 mod tests {
     use super::{ExtraSpatialFilter, SpatialArgs, consume_spatial_flag, finish_spatial};
-    use fastconv_domain::{
-        CropSpec, ImageDimensions, PadSpec, RgbColor, RotateAngle, ScaleSpec, YuvColor,
-    };
+    use fastconv_domain::{CropSpec, ImageDimensions, PadSpec, RotateAngle, ScaleSpec};
     use fastconv_pipeline::{PackedFormat, PackedSource, SpatialFilter};
 
     #[test]
@@ -526,13 +524,12 @@ mod tests {
             .map_err(|err| err.to_string())?;
         assert_eq!((result.width, result.height), (24, 24));
         assert_eq!(dst.len(), 24 * 24);
-        let color = YuvColor::default();
-        let (black, _, _) = RgbColor::BLACK
-            .to_yuv(color.matrix, color.range)
-            .map_err(|err| err.to_string())?;
+        // Packed L8 pad colours use full-range luminance, so RGB black is the
+        // literal byte 0 (limited-range 16 would be expanded to near-black by
+        // the NVENC image path).
         assert_eq!(
-            dst[0], black,
-            "the 2px border must use the encoded pad colour"
+            dst[0], 0,
+            "the 2px border must use the full-range black pad byte"
         );
         assert_eq!(dst[2 * 24 + 2], 7, "the scaled image must start at 2:2");
         Ok(())

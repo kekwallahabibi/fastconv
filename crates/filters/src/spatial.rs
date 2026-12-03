@@ -10,7 +10,8 @@ use std::fmt;
 use std::num::NonZeroU32;
 
 use fastconv_domain::{
-    CropSpec, FlipAxis, ImageFilterChain, PadRect, ResizeAlgorithm, RgbColor, RotateAngle, YuvColor,
+    CropSpec, FlipAxis, ImageFilterChain, PadRect, ResizeAlgorithm, RgbColor, RotateAngle,
+    YuvColor, YuvRange,
 };
 
 use crate::scale::{
@@ -184,16 +185,22 @@ impl Budget {
         }
     }
 
-    fn charge_scratch(&mut self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
-        self.check(extra, label)?;
-        self.scratch = self.scratch.saturating_add(extra);
-        Ok(())
-    }
-
     fn charge_dest(&mut self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
         self.check(extra, label)?;
         self.dest = self.dest.saturating_add(extra);
         Ok(())
+    }
+
+    /// Records capacity a vector has *already* retained after a reservation.
+    /// `try_reserve_exact` may keep more than the checked minimum, so the
+    /// caller reconciles against the vector's real capacity instead of the
+    /// pre-reservation estimate.
+    fn record_scratch(&mut self, extra: usize) {
+        self.scratch = self.scratch.saturating_add(extra);
+    }
+
+    fn record_dest(&mut self, extra: usize) {
+        self.dest = self.dest.saturating_add(extra);
     }
 
     /// Charges a caller-owned destination's full retained capacity once. Later
@@ -204,11 +211,12 @@ impl Budget {
     }
 }
 
-/// Grows `buffer` to exactly `needed` bytes and charges the capacity delta to
-/// the shared budget *before* reserving. `Vec::try_reserve_exact(n)` reserves
-/// `n` bytes *in addition* to the current length, so a reused canvas must
-/// reserve `needed - len`, not `needed`, or its capacity silently doubles on
-/// every frame.
+/// Grows `buffer` to exactly `needed` bytes. The shared budget is checked
+/// before the reservation, but only the capacity the vector actually retains
+/// is charged afterwards. `Vec::try_reserve_exact(n)` reserves `n` bytes *in
+/// addition* to the current length, so a reused canvas must reserve
+/// `needed - len`, not `needed`, or its capacity silently doubles on every
+/// frame.
 fn grow_budgeted(
     buffer: &mut Vec<u8>,
     needed: usize,
@@ -222,11 +230,10 @@ fn grow_budgeted(
     }
     let old_capacity = buffer.capacity();
     let additional = needed.saturating_sub(old_capacity);
-    if scratch {
-        budget.charge_scratch(additional, label)?;
-    } else {
-        budget.charge_dest(additional, label)?;
-    }
+    // Check before reserving: charging first would leave a phantom charge
+    // behind when the allocator refuses the reservation, which `Scratch::sync`
+    // would then persist into the next frame.
+    budget.check(additional, label)?;
     buffer
         .try_reserve_exact(needed.saturating_sub(buffer.len()))
         .map_err(|_| SpatialError::MemoryCapExceeded {
@@ -234,14 +241,14 @@ fn grow_budgeted(
             requested: additional,
             max: budget.max,
         })?;
+    // Reconcile with the capacity actually retained. `try_reserve_exact` can
+    // keep more than `additional`, and a reused canvas can keep less; only the
+    // delta the vector really owns may be charged to the shared budget.
     let delta = buffer.capacity().saturating_sub(old_capacity);
-    if delta > additional {
-        let extra = delta - additional;
-        if scratch {
-            budget.charge_scratch(extra, label)?;
-        } else {
-            budget.charge_dest(extra, label)?;
-        }
+    if scratch {
+        budget.record_scratch(delta);
+    } else {
+        budget.record_dest(delta);
     }
     buffer.resize(needed, 0);
     Ok(())
@@ -374,7 +381,7 @@ impl SpatialProcessor {
         alignment: u32,
         color: YuvColor,
     ) -> Result<(u32, u32), SpatialError> {
-        self.resolve_in_order(width, height, alignment, color)
+        self.resolve_in_order(width, height, alignment, alignment, color)
             .map(|resolved| (resolved.out_width, resolved.out_height))
     }
 
@@ -515,6 +522,7 @@ impl SpatialProcessor {
         src_width: u32,
         src_height: u32,
         alignment: u32,
+        pad_alignment: u32,
         color: YuvColor,
     ) -> Result<ResolvedStages, SpatialError> {
         if src_width == 0 || src_height == 0 || alignment == 0 {
@@ -554,7 +562,7 @@ impl SpatialProcessor {
         let (scale_width, scale_height) = (width, height);
         let pad = match self.chain.pad() {
             Some(spec) => Some(
-                spec.resolve(width, height, alignment, color.matrix, color.range)
+                spec.resolve(width, height, pad_alignment, color.matrix, color.range)
                     .map_err(|err| SpatialError::InvalidPad {
                         reason: err.to_string(),
                     })?,
@@ -603,7 +611,7 @@ impl SpatialProcessor {
             scale_height,
             crop,
             pad,
-        } = self.resolve_in_order(src_width, src_height, alignment, color)?;
+        } = self.resolve_in_order(src_width, src_height, alignment, alignment, color)?;
         let bpp = format.bytes_per_pixel();
         let expected = checked_bytes(src_width, src_height, bpp)?;
         if src.len() < expected {
@@ -613,11 +621,14 @@ impl SpatialProcessor {
                 actual: src.len(),
             });
         }
-        let fill = packed_fill(
-            self.chain.pad().map_or(RgbColor::BLACK, |spec| spec.color),
-            format,
-            color,
-        )?;
+        // Padding is optional. Converting a default black pad colour for a
+        // chain with no pad would reject an otherwise valid packed frame when
+        // the source matrix cannot be converted, so resolve the fill only for
+        // a real pad; a real pad still propagates InvalidPad here.
+        let fill = match self.chain.pad() {
+            Some(spec) => packed_fill(spec.color, format, color)?,
+            None => [0_u8; 4],
+        };
         let chain = self.chain;
         // One budget covers the retained scratch and this call's destination.
         let mut budget = Budget::new(self.scratch.live, self.max_bytes());
@@ -663,6 +674,10 @@ impl SpatialProcessor {
                 }
                 3 => {
                     self.packed_resizer.set_max_buffer_bytes(self.max_bytes());
+                    // A single-stage scale writes straight to `dst`; charge its
+                    // growth before the resizer allocates it.
+                    let scaled_bytes = checked_bytes(out_width, out_height, bpp)?;
+                    grow_dest_vec(dst, scaled_bytes, "packed scale dst", &mut budget)?;
                     self.packed_resizer.resize_into(
                         src,
                         src_width,
@@ -754,6 +769,12 @@ impl SpatialProcessor {
                     packed_pair(&mut self.scratch.packed, current_slot, spare);
                 destination[..needed].copy_from_slice(&source[..needed]);
             }
+            // `resize_into` grows `dst` internally. Charge that growth against
+            // the same budget as the scratch canvases *before* resizing, so a
+            // scaled frame cannot quietly exceed the shared cap. Already-sized
+            // reused destinations only pay their incremental delta.
+            let scaled_bytes = checked_bytes(scale_width, scale_height, bpp)?;
+            grow_dest_vec(dst, scaled_bytes, "packed scale dst", &mut budget)?;
             self.packed_resizer.resize_into(
                 &self.scratch.packed[spare][..needed],
                 width,
@@ -860,7 +881,13 @@ impl SpatialProcessor {
         prepared: bool,
     ) -> Result<(u32, u32), SpatialError> {
         require_even(src_width, src_height)?;
-        let resolved = self.resolve_in_order(src_width, src_height, alignment, color)?;
+        let resolved = self.resolve_in_order(
+            src_width,
+            src_height,
+            alignment,
+            planar_pad_alignment(alignment),
+            color,
+        )?;
         require_even_planar_geometry(&resolved)?;
         let ResolvedStages {
             out_width,
@@ -1180,7 +1207,13 @@ impl SpatialProcessor {
         color: YuvColor,
     ) -> Result<(u32, u32), SpatialError> {
         require_even(src_width, src_height)?;
-        let resolved = self.resolve_in_order(src_width, src_height, alignment, color)?;
+        let resolved = self.resolve_in_order(
+            src_width,
+            src_height,
+            alignment,
+            planar_pad_alignment(alignment),
+            color,
+        )?;
         require_even_planar_geometry(&resolved)?;
         let width_usize = usize::try_from(src_width).unwrap_or(usize::MAX);
         let height_usize = usize::try_from(src_height).unwrap_or(usize::MAX);
@@ -1374,6 +1407,19 @@ fn require_even(width: u32, height: u32) -> Result<(), SpatialError> {
         });
     }
     Ok(())
+}
+
+/// Chroma is subsampled by two in both axes, so a *centred* planar pad must be
+/// aligned to two pixels as well as to the caller's alignment. Taking the
+/// least common multiple with 2 (no extra work for the usual power-of-two
+/// alignments) also keeps a non-power-of-two caller alignment valid. Explicit
+/// offsets are still validated against this alignment by `PadSpec::resolve`.
+fn planar_pad_alignment(alignment: u32) -> u32 {
+    if alignment.is_multiple_of(2) {
+        alignment
+    } else {
+        alignment.saturating_mul(2)
+    }
 }
 
 /// Planar 4:2:0 divides crop and pad offsets by two. An odd offset would make
@@ -1661,7 +1707,10 @@ fn flip_packed(src: &[u8], width: u32, height: u32, bpp: usize, axis: FlipAxis, 
 
 /// Encodes the pad colour for the destination layout. RGB keeps the requested
 /// channels; luma-only layouts carry luminance, otherwise a green pad would
-/// write its red channel (zero) and produce a black border on L8.
+/// write its red channel (zero) and produce a black border on L8. Packed
+/// greyscale is consumed as raw luma (the NVENC image path expands L8 to RGB),
+/// so it uses full-range luminance: black is byte 0, white is byte 255. Planar
+/// YUV keeps the source's signalled range.
 fn packed_fill(
     color: RgbColor,
     format: PackedPixelFormat,
@@ -1671,7 +1720,7 @@ fn packed_fill(
         PackedPixelFormat::Rgb8 | PackedPixelFormat::Rgba8 => Ok([color.r, color.g, color.b, 255]),
         PackedPixelFormat::L8 | PackedPixelFormat::La8 => {
             let (y, _, _) = color
-                .to_yuv(color_info.matrix, color_info.range)
+                .to_yuv(color_info.matrix, YuvRange::Full)
                 .map_err(|err| SpatialError::InvalidPad {
                     reason: err.to_string(),
                 })?;
@@ -1770,10 +1819,13 @@ fn pad_packed_in_place(
 
 #[cfg(test)]
 mod tests {
-    use super::{SpatialError, SpatialProcessor, checked_bytes, flip_packed, rotate_packed};
+    use super::{
+        Budget, SpatialError, SpatialProcessor, checked_bytes, flip_packed, grow_budgeted,
+        rotate_packed,
+    };
     use fastconv_domain::{
         CropSpec, FlipAxis, ImageFilterChain, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle,
-        ScaleSpec, YuvColor,
+        ScaleSpec, YuvColor, YuvMatrix, YuvRange,
     };
     use std::num::NonZeroU32;
 
@@ -1781,17 +1833,12 @@ mod tests {
         NonZeroU32::new(value).unwrap_or(NonZeroU32::MIN)
     }
 
-    /// L8/La8 padding encodes the colour as luma in the frame's colour range;
-    /// with the default limited range, RGB black is Y=16, not byte zero.
-    fn black_luma() -> Result<u8, SpatialError> {
-        let color = YuvColor::default();
-        let (y, _, _) = RgbColor::BLACK
-            .to_yuv(color.matrix, color.range)
-            .map_err(|err| SpatialError::InvalidPad {
-                reason: err.to_string(),
-            })?;
-        Ok(y)
-    }
+    /// Packed L8/La8 pad colours are full-range luminance: RGB black is byte 0
+    /// and RGB white is byte 255. Limited-range 16/235 would be expanded to
+    /// near-black by consumers such as the NVENC image path, so tests use the
+    /// literal endpoints instead of a colour conversion.
+    const PACKED_BLACK: u8 = 0;
+    const PACKED_WHITE: u8 = 255;
 
     /// A non-uniform source: a shear would change the pixel values, so an
     /// equality comparison against the unpadded chain is a real regression
@@ -2181,9 +2228,8 @@ mod tests {
                     );
                 } else {
                     assert_eq!(
-                        dst[index],
-                        black_luma()?,
-                        "border pixel ({x},{y}) must use the encoded pad colour"
+                        dst[index], PACKED_BLACK,
+                        "border pixel ({x},{y}) must use the full-range pad colour"
                     );
                 }
             }
@@ -2251,9 +2297,8 @@ mod tests {
                     );
                 } else {
                     assert_eq!(
-                        dst[index],
-                        black_luma()?,
-                        "border pixel ({x},{y}) must use the encoded pad colour"
+                        dst[index], PACKED_BLACK,
+                        "border pixel ({x},{y}) must use the full-range pad colour"
                     );
                 }
             }
@@ -2521,12 +2566,13 @@ mod tests {
             YuvColor::default(),
         )?;
         assert_eq!((output.width, output.height), (6, 6));
-        let color = YuvColor::default();
+        // Packed greyscale pad colours use full-range luminance regardless of
+        // the source's signalled (limited) range.
         let expected = RgbColor::parse("#00FF00")
             .map_err(|err| SpatialError::InvalidPad {
                 reason: err.to_string(),
             })?
-            .to_yuv(color.matrix, color.range)
+            .to_yuv(YuvMatrix::Bt601, YuvRange::Full)
             .map_err(|err| SpatialError::InvalidPad {
                 reason: err.to_string(),
             })?
@@ -2744,6 +2790,235 @@ mod tests {
             ResizeAlgorithm::Bilinear,
         );
         check(odd_scale)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reservation_leaves_no_scratch_charge() {
+        let mut budget = Budget::new(0, usize::MAX);
+        let mut buffer: Vec<u8> = Vec::new();
+        // Above isize::MAX, Vec's capacity arithmetic overflows and the
+        // reservation fails even though the byte budget check passed.
+        let huge = (usize::MAX >> 1).saturating_add(1);
+        assert!(grow_budgeted(&mut buffer, huge, "huge", &mut budget, true).is_err());
+        assert_eq!(
+            budget.scratch, 0,
+            "a failed reservation must not be charged to scratch"
+        );
+        assert!(
+            buffer.is_empty(),
+            "a failed reservation must not grow the vector"
+        );
+    }
+
+    #[test]
+    fn grow_budgeted_charges_only_retained_capacity() -> Result<(), SpatialError> {
+        let mut buffer = Vec::with_capacity(64);
+        buffer.resize(16, 0);
+        let initial = buffer.capacity();
+        let mut budget = Budget::new(0, 128);
+        grow_budgeted(&mut buffer, 48, "reused", &mut budget, true)?;
+        assert_eq!(
+            budget.scratch,
+            48_usize.saturating_sub(initial),
+            "only the capacity the vector actually gained may be charged"
+        );
+        assert_eq!(buffer.len(), 48);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_flip_without_pad_skips_pad_colour_conversion() -> Result<(), SpatialError> {
+        let color = YuvColor::specified(YuvMatrix::Unsupported(8), YuvRange::Limited);
+        let src = vec![7_u8; 4 * 4];
+        let mut processor =
+            SpatialProcessor::new(ImageFilterChain::default().with_flip(FlipAxis::Horizontal));
+        let mut dst = Vec::new();
+        let output = processor.filter_packed(
+            &src,
+            4,
+            4,
+            crate::scale::PackedPixelFormat::L8,
+            &mut dst,
+            1,
+            color,
+        )?;
+        assert_eq!((output.width, output.height), (4, 4));
+        assert_eq!(dst, src, "a flip needs no pad colour conversion");
+
+        // A real pad still has to convert its colour and must reject the
+        // unsupported matrix instead of guessing one.
+        let pad = PadSpec::parse("6x6:1:1:black").map_err(|err| SpatialError::InvalidPad {
+            reason: err.to_string(),
+        })?;
+        let mut padded = SpatialProcessor::new(
+            ImageFilterChain::default()
+                .with_flip(FlipAxis::Horizontal)
+                .with_pad(pad),
+        );
+        let mut padded_dst = Vec::new();
+        assert!(matches!(
+            padded.filter_packed(
+                &src,
+                4,
+                4,
+                crate::scale::PackedPixelFormat::L8,
+                &mut padded_dst,
+                1,
+                color,
+            ),
+            Err(SpatialError::InvalidPad { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_scale_charges_scaled_destination_under_one_cap() -> Result<(), SpatialError> {
+        let chain = || {
+            ImageFilterChain::new(
+                Some(ScaleSpec::Exact {
+                    width: nz(4),
+                    height: nz(4),
+                }),
+                ResizeAlgorithm::Bilinear,
+            )
+            .with_flip(FlipAxis::Horizontal)
+        };
+        let src = vec![7_u8; 4 * 4 * 4];
+        // Source + flip + scale canvases retain 192 bytes; growing the 64-byte
+        // destination must be charged against the same 224-byte cap.
+        let mut tight = SpatialProcessor::with_max_bytes(chain(), 224);
+        let mut dst = Vec::new();
+        assert!(matches!(
+            tight.filter_packed(
+                &src,
+                4,
+                4,
+                crate::scale::PackedPixelFormat::Rgba8,
+                &mut dst,
+                1,
+                YuvColor::default(),
+            ),
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+
+        // With a matching cap, a reused destination is already charged at
+        // registration and needs no extra charge to fit.
+        let mut roomy = SpatialProcessor::with_max_bytes(chain(), 256);
+        let mut reused = vec![0_u8; 64];
+        let output = roomy.filter_packed(
+            &src,
+            4,
+            4,
+            crate::scale::PackedPixelFormat::Rgba8,
+            &mut reused,
+            1,
+            YuvColor::default(),
+        )?;
+        assert_eq!((output.width, output.height), (4, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn planar_centered_pad_uses_chroma_alignment() -> Result<(), SpatialError> {
+        let centered = || {
+            PadSpec::parse("6x6").map_err(|err| SpatialError::InvalidPad {
+                reason: err.to_string(),
+            })
+        };
+        // With caller alignment 1 a 4x4 -> 6x6 centred pad used to resolve to
+        // (1,1), which planar 4:2:0 rejects. Chroma alignment resolves it to
+        // (0,0) instead.
+        let (width, height, _, _) =
+            run_nv12(ImageFilterChain::default().with_pad(centered()?), 4, 4)?;
+        assert_eq!((width, height), (6, 6));
+
+        let (src_y, src_u, src_v) = yuv420_sources(4, 4);
+        let mut processor =
+            SpatialProcessor::new(ImageFilterChain::default().with_pad(centered()?));
+        let (mut dst_y, mut dst_u, mut dst_v) = (Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(
+            processor.filter_yuv420(
+                &src_y,
+                &src_u,
+                &src_v,
+                4,
+                4,
+                &mut dst_y,
+                &mut dst_u,
+                &mut dst_v,
+                1,
+                YuvColor::default(),
+            )?,
+            (6, 6)
+        );
+
+        // Explicit odd offsets remain illegal: chroma cannot address them.
+        let odd = PadSpec::parse("6x6:1:1").map_err(|err| SpatialError::InvalidPad {
+            reason: err.to_string(),
+        })?;
+        let mut processor = SpatialProcessor::new(ImageFilterChain::default().with_pad(odd));
+        let (nv_src_y, nv_src_uv) = nv12_source(4, 4);
+        let (mut nv_dst_y, mut nv_dst_uv) = (Vec::new(), Vec::new());
+        assert!(matches!(
+            processor.filter_nv12(
+                &nv_src_y,
+                &nv_src_uv,
+                4,
+                4,
+                4,
+                4,
+                &mut nv_dst_y,
+                &mut nv_dst_uv,
+                1,
+                YuvColor::default(),
+            ),
+            Err(SpatialError::InvalidPad { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_l8_black_and_white_pad_use_full_range_endpoints() -> Result<(), SpatialError> {
+        for (name, expected) in [("black", PACKED_BLACK), ("white", PACKED_WHITE)] {
+            let spec = format!("6x6:1:1:{name}");
+            let pad = PadSpec::parse(&spec).map_err(|err| SpatialError::InvalidPad {
+                reason: err.to_string(),
+            })?;
+            let mut processor = SpatialProcessor::new(ImageFilterChain::default().with_pad(pad));
+            let src = vec![90_u8; 4 * 4];
+            let mut dst = Vec::new();
+            processor.filter_packed(
+                &src,
+                4,
+                4,
+                crate::scale::PackedPixelFormat::L8,
+                &mut dst,
+                1,
+                YuvColor::default(),
+            )?;
+            assert_eq!(dst[0], expected, "L8 {name} pad byte");
+        }
+
+        // La8 keeps the same full-range luminance in byte 0 and opaque alpha
+        // in byte 1.
+        let pad = PadSpec::parse("6x6:1:1:black").map_err(|err| SpatialError::InvalidPad {
+            reason: err.to_string(),
+        })?;
+        let mut processor = SpatialProcessor::new(ImageFilterChain::default().with_pad(pad));
+        let src = vec![90_u8; 4 * 4 * 2];
+        let mut dst = Vec::new();
+        let output = processor.filter_packed(
+            &src,
+            4,
+            4,
+            crate::scale::PackedPixelFormat::La8,
+            &mut dst,
+            1,
+            YuvColor::default(),
+        )?;
+        assert_eq!((output.width, output.height), (6, 6));
+        assert_eq!(&dst[..2], &[PACKED_BLACK, 255], "La8 pad bytes");
         Ok(())
     }
 }
