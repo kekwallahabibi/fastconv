@@ -1591,6 +1591,7 @@ where
 }
 
 /// Decodes all GIF frames into display-ordered planar YUV420 frames.
+#[cfg(test)]
 pub(crate) fn decode_gif_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
@@ -1878,6 +1879,7 @@ where
 }
 
 /// Decodes all WebP frames into display-ordered planar YUV420 frames.
+#[cfg(test)]
 pub(crate) fn decode_webp_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
@@ -2449,6 +2451,7 @@ where
 }
 
 /// Decodes all APNG frames into display-ordered planar YUV420 frames.
+#[cfg(test)]
 pub(crate) fn decode_apng_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
@@ -2747,6 +2750,7 @@ where
 }
 
 /// Decodes all JPEG XL frames into display-ordered planar YUV420 frames.
+#[cfg(test)]
 pub(crate) fn decode_jxl_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
