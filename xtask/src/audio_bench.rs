@@ -20,10 +20,17 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 use crate::bench::format_baseline_table;
-use crate::fixtures::{self, audio_batch_inputs, audio_wav_path};
+use crate::fixtures::{self, VIDEO_FPS, audio_batch_inputs, audio_wav_path, video_mp4_path};
 
 const REPETITIONS: usize = 3;
 const EXPECTED_DURATION_TOLERANCE: f64 = 0.2;
+/// Slack for both stream agreement and expected retimed durations: one 60 fps frame is ~16.7 ms
+/// and one AAC frame ~21 ms, so 0.3 s absorbs frame/codec boundary rounding without hiding a
+/// missed retime (e.g. a 5 s clip left untouched instead of 3.33 s at `--speed 1.5`).
+const AV_SYNC_TOLERANCE: f64 = 0.3;
+/// Length of the lossless clip used by the A/V-sync rows (see `derive_av_sync_clip`).
+const AV_SYNC_CLIP_SECS: u32 = 5;
+const SPEED_FACTORS: [f64; 3] = [0.5, 1.5, 2.0];
 
 #[derive(Clone, Debug, Serialize)]
 struct ContentCheck {
@@ -52,10 +59,48 @@ struct AudioValidation {
     duration_secs: f64,
 }
 
+#[derive(Serialize)]
+struct AudioSpeedReport {
+    schema_version: u32,
+    ffmpeg_version: String,
+    hardware: HostHardware,
+    results: Vec<BenchmarkMetrics>,
+    validation: Vec<AudioValidation>,
+    sync_validation: Vec<AvSyncValidation>,
+    content_checks: Vec<ContentCheck>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AvSyncValidation {
+    workload: String,
+    tool: String,
+    video_codec: String,
+    audio_codec: String,
+    video_duration_secs: f64,
+    audio_duration_secs: f64,
+    delta_secs: f64,
+    passed: bool,
+}
+
 #[derive(Deserialize)]
 struct FfprobeOutput {
     streams: Vec<FfprobeStream>,
     format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct SyncProbeOutput {
+    streams: Vec<SyncProbeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct SyncProbeStream {
+    codec_type: String,
+    codec_name: String,
+    duration: Option<String>,
+    nb_frames: Option<String>,
+    avg_frame_rate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +142,19 @@ struct WorkloadEnv<'a> {
     fastconv: &'a Path,
     threads: usize,
     tmp: &'a Path,
+}
+
+/// Shared, immutable inputs for the audio-speed and A/V-sync workloads.
+struct SpeedEnv<'a> {
+    wav: &'a Path,
+    wav_bytes: NonZeroU64,
+    video: PathBuf,
+    video_bytes: NonZeroU64,
+    fx: &'a Path,
+    tmp: &'a Path,
+    input_duration: f64,
+    sample_rate: u32,
+    channels: u32,
 }
 
 /// Measures `fastconv` and `ffmpeg` on the same 60 s WAV, then validates each output's container,
@@ -169,7 +227,10 @@ fn run_audio_workload(
 /// be built, a conversion fails, or an output fails format/duration validation.
 // The benchmark orchestration is deliberately linear: build, measure each workload, validate,
 // then report. Splitting it would obscure the measurement order that makes results reproducible.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The benchmark must build, measure and validate in one fixed order so head-to-head results stay reproducible"
+)]
 pub fn run(root: &Path) -> Result<(), String> {
     let hardware = fastconv_probe::detect_host_hardware()
         .map_err(|err| format!("failed to probe host hardware: {err}"))?;
@@ -812,6 +873,58 @@ fn build_fastconv(root: &Path) -> Result<PathBuf, String> {
     Err("cargo did not report a fastconv executable artifact".to_owned())
 }
 
+fn build_fastconv_fx(root: &Path) -> Result<PathBuf, String> {
+    println!("==> cargo build --release --bin fastconv-fx -p fastconv-fx");
+    let output = Command::new(crate::cargo_bin())
+        .current_dir(root)
+        .args([
+            "build",
+            "--release",
+            "--bin",
+            "fastconv-fx",
+            "-p",
+            "fastconv-fx",
+            "--message-format=json",
+        ])
+        .output()
+        .map_err(|err| format!("failed to build fastconv-fx release binary: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "fastconv-fx release build failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        if message
+            .get("target")
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            != Some("fastconv-fx")
+        {
+            continue;
+        }
+        if let Some(executable) = message.get("executable").and_then(|v| v.as_str()) {
+            let binary = PathBuf::from(executable);
+            if !binary.is_file() {
+                return Err(format!(
+                    "fastconv-fx executable reported by cargo not found at '{}'",
+                    binary.display()
+                ));
+            }
+            return Ok(binary);
+        }
+    }
+    Err("cargo did not report a fastconv-fx executable artifact".to_owned())
+}
+
 fn file_size(path: &Path) -> Result<NonZeroU64, String> {
     let meta =
         fs::metadata(path).map_err(|err| format!("missing file '{}': {err}", path.display()))?;
@@ -826,6 +939,26 @@ fn measure_workload(
     args: &[String],
     input: NonZeroU64,
     output: &Path,
+) -> Result<BenchmarkMetrics, String> {
+    measure_workload_kind(
+        workload,
+        tool,
+        program,
+        args,
+        input,
+        output,
+        MediaKind::Audio,
+    )
+}
+
+fn measure_workload_kind(
+    workload: &str,
+    tool: &str,
+    program: &Path,
+    args: &[String],
+    input: NonZeroU64,
+    output: &Path,
+    kind: MediaKind,
 ) -> Result<BenchmarkMetrics, String> {
     println!("==> {workload} [{tool}]");
     let mut durations = Vec::with_capacity(REPETITIONS);
@@ -842,7 +975,7 @@ fn measure_workload(
     let output_bytes = file_size(output)?;
     BenchmarkMetrics::new(
         workload,
-        MediaKind::Audio,
+        kind,
         tool,
         BenchmarkSample {
             duration,
@@ -1156,8 +1289,537 @@ fn validate(
     })
 }
 
+fn factor_label(factor: f64) -> String {
+    format!("{factor:.1}").replace('.', "_")
+}
+
+fn check_non_silent(output: &Path, label: &str) -> Result<ContentCheck, String> {
+    let samples = decode_via_ffmpeg_i16(output)?;
+    let peak = samples
+        .iter()
+        .map(|sample| i32::from(*sample).abs())
+        .max()
+        .unwrap_or(0);
+    let passed = peak > 0;
+    let check = ContentCheck {
+        check: format!("{label} non-silent"),
+        detail: format!("peak {peak} across {} decoded samples", samples.len()),
+        passed,
+    };
+    if passed {
+        Ok(check)
+    } else {
+        Err(format!("{} failed: {}", check.check, check.detail))
+    }
+}
+
+fn parse_frame_rate(rate: &str) -> f64 {
+    let (numerator, denominator) = rate.split_once('/').unwrap_or((rate, "1"));
+    let numerator = numerator.parse::<f64>().unwrap_or(0.0);
+    let denominator = denominator.parse::<f64>().unwrap_or(0.0);
+    if denominator == 0.0 {
+        0.0
+    } else {
+        numerator / denominator
+    }
+}
+
+fn sync_stream_duration(
+    stream: &SyncProbeStream,
+    format: Option<&FfprobeFormat>,
+) -> Result<f64, String> {
+    if let Some(secs) = stream
+        .duration
+        .as_deref()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|secs| *secs > 0.0)
+    {
+        return Ok(secs);
+    }
+    if let (Some(frames), Some(rate)) = (
+        stream
+            .nb_frames
+            .as_deref()
+            .and_then(|value| value.parse::<f64>().ok()),
+        stream.avg_frame_rate.as_deref(),
+    ) {
+        let fps = parse_frame_rate(rate);
+        if fps > 0.0 && frames > 0.0 {
+            return Ok(frames / fps);
+        }
+    }
+    format
+        .and_then(|entry| entry.duration.as_deref())
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|secs| *secs > 0.0)
+        .ok_or_else(|| {
+            format!(
+                "ffprobe did not report a usable duration for the {} stream",
+                stream.codec_type
+            )
+        })
+}
+
+/// Decodes the whole output with `FFmpeg` and checks that `ffprobe` sees both a video and an audio
+/// stream whose durations agree with each other, and whose durations both match the expected
+/// retimed duration, within [`AV_SYNC_TOLERANCE`].
+fn validate_av_sync(
+    output: &Path,
+    workload: &str,
+    tool: &str,
+    expected_duration: f64,
+) -> Result<AvSyncValidation, String> {
+    let decode = Command::new("ffmpeg")
+        .stdin(Stdio::null())
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-nostdin",
+            "-i",
+            &path_str(output)?,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map_err(|err| format!("failed to decode '{}': {err}", output.display()))?;
+    if !decode.status.success() {
+        return Err(format!(
+            "output '{}' is not decodable: {}",
+            output.display(),
+            String::from_utf8_lossy(&decode.stderr).trim()
+        ));
+    }
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,duration,nb_frames,avg_frame_rate:format=duration",
+            "-of",
+            "json",
+            &path_str(output)?,
+        ])
+        .output()
+        .map_err(|err| format!("failed to run ffprobe on '{}': {err}", output.display()))?;
+    if !probe.status.success() {
+        return Err(format!(
+            "ffprobe failed for '{}': {}",
+            output.display(),
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ));
+    }
+    let parsed: SyncProbeOutput = serde_json::from_slice(&probe.stdout)
+        .map_err(|err| format!("invalid ffprobe JSON for '{}': {err}", output.display()))?;
+    let video = parsed
+        .streams
+        .iter()
+        .find(|stream| stream.codec_type == "video")
+        .ok_or_else(|| format!("no video stream in '{}'", output.display()))?;
+    let audio = parsed
+        .streams
+        .iter()
+        .find(|stream| stream.codec_type == "audio")
+        .ok_or_else(|| format!("no audio stream in '{}'", output.display()))?;
+    let video_duration = sync_stream_duration(video, parsed.format.as_ref())?;
+    let audio_duration = sync_stream_duration(audio, parsed.format.as_ref())?;
+    let delta = (video_duration - audio_duration).abs();
+    if delta > AV_SYNC_TOLERANCE {
+        return Err(format!(
+            "A/V duration mismatch in '{}': video {video_duration:.3}s vs audio {audio_duration:.3}s (delta {delta:.3}s > {AV_SYNC_TOLERANCE}s)",
+            output.display()
+        ));
+    }
+    if (video_duration - expected_duration).abs() > AV_SYNC_TOLERANCE {
+        return Err(format!(
+            "unexpected retimed video duration {video_duration:.3}s in '{}' (expected {expected_duration:.3}s)",
+            output.display()
+        ));
+    }
+    if (audio_duration - expected_duration).abs() > AV_SYNC_TOLERANCE {
+        return Err(format!(
+            "unexpected retimed audio duration {audio_duration:.3}s in '{}' (expected {expected_duration:.3}s)",
+            output.display()
+        ));
+    }
+    Ok(AvSyncValidation {
+        workload: workload.to_owned(),
+        tool: tool.to_owned(),
+        video_codec: video.codec_name.clone(),
+        audio_codec: audio.codec_name.clone(),
+        video_duration_secs: video_duration,
+        audio_duration_secs: audio_duration,
+        delta_secs: delta,
+        passed: true,
+    })
+}
+
+/// One preserve-pitch speed row: `fastconv-fx audio --speed --audio-speed preserve-pitch` against
+/// the `ffmpeg -af atempo` reference. Both sides get the same input and the same WAV/PCM class.
+fn run_preserve_pitch_pair(
+    env: &SpeedEnv<'_>,
+    factor: f64,
+    results: &mut Vec<BenchmarkMetrics>,
+    validation: &mut Vec<AudioValidation>,
+    content_checks: &mut Vec<ContentCheck>,
+) -> Result<(), String> {
+    let tag = factor_label(factor);
+    let workload = format!("audio_speed_{tag}_preserve_pitch");
+    let expected_duration = env.input_duration / factor;
+
+    let fastconv_out = env.tmp.join(format!("speed_{tag}_fastconv.wav"));
+    let fastconv_args = vec![
+        "audio".to_owned(),
+        path_str(env.wav)?,
+        path_str(&fastconv_out)?,
+        "--speed".to_owned(),
+        factor.to_string(),
+        "--to".to_owned(),
+        "wav".to_owned(),
+        "--audio-speed".to_owned(),
+        "preserve-pitch".to_owned(),
+    ];
+    results.push(measure_workload(
+        &workload,
+        "fastconv-fx (wsola preserve-pitch)",
+        env.fx,
+        &fastconv_args,
+        env.wav_bytes,
+        &fastconv_out,
+    )?);
+    validation.push(validate(
+        &fastconv_out,
+        &workload,
+        "fastconv-fx",
+        "pcm_s16le",
+        env.sample_rate,
+        env.channels,
+        expected_duration,
+    )?);
+    content_checks.push(check_non_silent(
+        &fastconv_out,
+        "fastconv-fx preserve-pitch",
+    )?);
+
+    let ffmpeg_out = env.tmp.join(format!("speed_{tag}_ffmpeg.wav"));
+    let ffmpeg_args = vec![
+        "-i".to_owned(),
+        path_str(env.wav)?,
+        "-af".to_owned(),
+        format!("atempo={factor}"),
+        path_str(&ffmpeg_out)?,
+    ];
+    results.push(measure_workload(
+        &workload,
+        &format!("ffmpeg (atempo={factor})"),
+        Path::new("ffmpeg"),
+        &ffmpeg_args,
+        env.wav_bytes,
+        &ffmpeg_out,
+    )?);
+    validation.push(validate(
+        &ffmpeg_out,
+        &workload,
+        "ffmpeg",
+        "pcm_s16le",
+        env.sample_rate,
+        env.channels,
+        expected_duration,
+    )?);
+    content_checks.push(check_non_silent(&ffmpeg_out, "ffmpeg atempo")?);
+    Ok(())
+}
+
+/// Additional fastconv-only row for the pitch-shifting `resample` audio-speed mode.
+fn run_resample_row(
+    env: &SpeedEnv<'_>,
+    results: &mut Vec<BenchmarkMetrics>,
+    validation: &mut Vec<AudioValidation>,
+    content_checks: &mut Vec<ContentCheck>,
+) -> Result<(), String> {
+    let factor = 1.5_f64;
+    let workload = "audio_speed_1_5_resample";
+    let output = env.tmp.join("speed_1_5_resample_fastconv.wav");
+    let args = vec![
+        "audio".to_owned(),
+        path_str(env.wav)?,
+        path_str(&output)?,
+        "--speed".to_owned(),
+        factor.to_string(),
+        "--to".to_owned(),
+        "wav".to_owned(),
+        "--audio-speed".to_owned(),
+        "resample".to_owned(),
+    ];
+    results.push(measure_workload(
+        workload,
+        "fastconv-fx (resample)",
+        env.fx,
+        &args,
+        env.wav_bytes,
+        &output,
+    )?);
+    validation.push(validate(
+        &output,
+        workload,
+        "fastconv-fx",
+        "pcm_s16le",
+        env.sample_rate,
+        env.channels,
+        env.input_duration / factor,
+    )?);
+    content_checks.push(check_non_silent(&output, "fastconv-fx resample")?);
+    Ok(())
+}
+
+fn run_av_sync_rows(
+    env: &SpeedEnv<'_>,
+    results: &mut Vec<BenchmarkMetrics>,
+    sync_validation: &mut Vec<AvSyncValidation>,
+) -> Result<(), String> {
+    let speed_workload = "av_sync_video_speed_1_5";
+    let speed_out = env.tmp.join("video_speed_1_5.mp4");
+    let speed_factor = 1.5_f64;
+    let speed_args = vec![
+        "video".to_owned(),
+        path_str(&env.video)?,
+        path_str(&speed_out)?,
+        "--speed".to_owned(),
+        speed_factor.to_string(),
+    ];
+    results.push(measure_workload_kind(
+        speed_workload,
+        "fastconv-fx (video --speed 1.5)",
+        env.fx,
+        &speed_args,
+        env.video_bytes,
+        &speed_out,
+        MediaKind::Video,
+    )?);
+    sync_validation.push(validate_av_sync(
+        &speed_out,
+        speed_workload,
+        "fastconv-fx (video --speed 1.5)",
+        f64::from(AV_SYNC_CLIP_SECS) / speed_factor,
+    )?);
+
+    let conform_workload = "av_sync_video_conform";
+    let conform_out = env.tmp.join("video_conform_60fps.mp4");
+    let conform_args = vec![
+        "video".to_owned(),
+        path_str(&env.video)?,
+        path_str(&conform_out)?,
+        "--fps-mode".to_owned(),
+        "conform".to_owned(),
+        "--fps".to_owned(),
+        VIDEO_FPS.to_string(),
+    ];
+    results.push(measure_workload_kind(
+        conform_workload,
+        "fastconv-fx (video --fps-mode conform)",
+        env.fx,
+        &conform_args,
+        env.video_bytes,
+        &conform_out,
+        MediaKind::Video,
+    )?);
+    // Conform keeps every frame and retimes it to the target rate. The fixture and the target are
+    // both VIDEO_FPS, so clip_frames / VIDEO_FPS == AV_SYNC_CLIP_SECS.
+    let conform_expected = f64::from(AV_SYNC_CLIP_SECS);
+    sync_validation.push(validate_av_sync(
+        &conform_out,
+        conform_workload,
+        "fastconv-fx (video --fps-mode conform)",
+        conform_expected,
+    )?);
+    Ok(())
+}
+
+/// Derives a lossless 5-second clip: the full 600-frame CPU decode exceeds the pipeline's 1 GiB
+/// per-track budget before A/V-sync retiming can run. `-c copy` keeps the exact H.264/AAC payloads,
+/// so both the speed and conform rows receive the same streams the fixture provides.
+fn derive_av_sync_clip(source: &Path, tmp: &Path) -> Result<PathBuf, String> {
+    let clip = tmp.join("video_av_sync_5s.mp4");
+    let clip_secs = AV_SYNC_CLIP_SECS.to_string();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-t", clip_secs.as_str()])
+        .arg("-i")
+        .arg(source)
+        .args(["-c", "copy"])
+        .arg(&clip)
+        .status()
+        .map_err(|err| format!("failed to derive A/V-sync clip: {err}"))?;
+    if !status.success() {
+        return Err(format!("failed to derive A/V-sync clip with {status}"));
+    }
+    Ok(clip)
+}
+
+/// Runs the audio-speed head-to-head (`fastconv-fx audio --speed --audio-speed` vs. `ffmpeg
+/// -af atempo`) plus decoded-duration, non-silence and A/V-sync validation on the existing
+/// fixtures.
+///
+/// # Errors
+///
+/// Returns a diagnostic when fixtures are missing, `ffmpeg`/`ffprobe` is unavailable, the
+/// `fastconv-fx` release binary cannot be built, a conversion fails, or an output fails
+/// duration/codec/A/V-sync validation.
+// Deliberately linear: build, measure each workload, validate, then report. Splitting it would
+// obscure the measurement order that makes the results reproducible.
+#[allow(
+    clippy::too_many_lines,
+    reason = "The audio-speed benchmark must build, measure and validate in one fixed order so results stay reproducible"
+)]
+pub fn run_audio_speed(root: &Path) -> Result<(), String> {
+    let hardware = fastconv_probe::detect_host_hardware()
+        .map_err(|err| format!("failed to probe host hardware: {err}"))?;
+    let ffmpeg_version = ffmpeg_version()?;
+    let wav = audio_wav_path(root);
+    let video = video_mp4_path(root);
+    for path in [&wav, &video] {
+        if !fixtures::is_non_empty_file(path) {
+            return Err(format!(
+                "missing or empty fixture '{}'; run `cargo xtask gen-fixtures` first",
+                path.display()
+            ));
+        }
+    }
+    let fx = build_fastconv_fx(root)?;
+
+    let bench_dir = root.join("bench-output");
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    );
+    let tmp = bench_dir.join(format!("tmp_audio_speed_{run_id}"));
+    fs::create_dir_all(&bench_dir)
+        .map_err(|err| format!("failed to create '{}': {err}", bench_dir.display()))?;
+    if tmp.exists() {
+        fs::remove_dir_all(&tmp)
+            .map_err(|err| format!("failed to clean '{}': {err}", tmp.display()))?;
+    }
+    fs::create_dir_all(&tmp)
+        .map_err(|err| format!("failed to create '{}': {err}", tmp.display()))?;
+
+    let av_sync_video = derive_av_sync_clip(&video, &tmp)?;
+    let av_sync_video_bytes = file_size(&av_sync_video)?;
+
+    println!("ffmpeg        : {ffmpeg_version}");
+    println!("fastconv-fx   : {}", fx.display());
+    println!("A/V sync clip : {}", av_sync_video.display());
+
+    let env = SpeedEnv {
+        wav: &wav,
+        wav_bytes: file_size(&wav)?,
+        video: av_sync_video,
+        video_bytes: av_sync_video_bytes,
+        fx: &fx,
+        tmp: &tmp,
+        input_duration: f64::from(fixtures::AUDIO_DURATION_SECS),
+        sample_rate: fixtures::AUDIO_SAMPLE_RATE,
+        channels: u32::from(fixtures::AUDIO_CHANNELS),
+    };
+
+    let mut results = Vec::new();
+    let mut validation = Vec::new();
+    let mut content_checks = Vec::new();
+    let mut sync_validation = Vec::new();
+
+    for factor in SPEED_FACTORS {
+        run_preserve_pitch_pair(
+            &env,
+            factor,
+            &mut results,
+            &mut validation,
+            &mut content_checks,
+        )?;
+    }
+    run_resample_row(&env, &mut results, &mut validation, &mut content_checks)?;
+    run_av_sync_rows(&env, &mut results, &mut sync_validation)?;
+
+    println!();
+    print!("{}", format_baseline_table(&results));
+    println!("Audio speed output validation (decoded with FFmpeg, inspected with ffprobe):");
+    for entry in &validation {
+        println!(
+            "  {:<34} {:<26} codec={:<10} rate={} Hz channels={} duration={:.3}s",
+            entry.workload,
+            entry.tool,
+            entry.codec,
+            entry.sample_rate,
+            entry.channels,
+            entry.duration_secs
+        );
+    }
+    println!("A/V sync validation (ffprobe stream durations):");
+    for entry in &sync_validation {
+        println!(
+            "  [{}] {:<30} video={} {:.3}s audio={} {:.3}s delta={:.3}s",
+            if entry.passed { "PASS" } else { "FAIL" },
+            entry.workload,
+            entry.video_codec,
+            entry.video_duration_secs,
+            entry.audio_codec,
+            entry.audio_duration_secs,
+            entry.delta_secs
+        );
+    }
+    println!("Audio speed content checks (decoded with FFmpeg):");
+    for check in &content_checks {
+        println!(
+            "  [{}] {:<36} {}",
+            if check.passed { "PASS" } else { "FAIL" },
+            check.check,
+            check.detail
+        );
+    }
+
+    let report = AudioSpeedReport {
+        schema_version: 1,
+        ffmpeg_version,
+        hardware,
+        results,
+        validation,
+        sync_validation,
+        content_checks,
+    };
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|err| format!("failed to serialize audio speed benchmark: {err}"))?;
+    let json_path = bench_dir.join("audio-speed-head-to-head.json");
+    fs::write(&json_path, format!("{json}\n"))
+        .map_err(|err| format!("failed to write '{}': {err}", json_path.display()))?;
+    println!();
+    println!("audio speed benchmark saved: {}", json_path.display());
+
+    fs::remove_dir_all(&tmp)
+        .map_err(|err| format!("failed to clean '{}': {err}", tmp.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{factor_label, parse_frame_rate};
+
+    #[test]
+    fn derives_speed_labels_from_factors() {
+        assert_eq!(factor_label(0.5), "0_5");
+        assert_eq!(factor_label(1.5), "1_5");
+        assert_eq!(factor_label(2.0), "2_0");
+    }
+
+    #[test]
+    fn parses_frame_rates() {
+        assert_eq!(parse_frame_rate("60/1"), 60.0);
+        assert_eq!(parse_frame_rate("30000/1001"), 30000.0 / 1001.0);
+        assert_eq!(parse_frame_rate("24"), 24.0);
+        assert_eq!(parse_frame_rate("0/0"), 0.0);
+    }
+
     #[test]
     fn derives_batch_output_names_from_input_stems() {
         let names = ["track.wav", "track.flac", "track.mp3", "track.ogg"];

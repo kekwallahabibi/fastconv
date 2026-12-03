@@ -11,6 +11,7 @@ use fastconv_domain::{
 };
 
 use crate::{
+    audio_filter::audio_speed_flag_rejection,
     duplicate_flag, flag_value_with_next, parse_threads,
     scale_filter::{ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale},
 };
@@ -238,7 +239,10 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
                 state.backend = Some(reject_unsupported_gpu(parse_backend(raw)?)?);
                 i = next;
             }
-            other if other.starts_with('-') => return Err(format!("unknown flag '{other}'")),
+            other if other.starts_with('-') => {
+                return Err(audio_speed_flag_rejection(other, "stack")
+                    .unwrap_or_else(|| format!("unknown flag '{other}'")));
+            }
             value => {
                 state.positional.push(value);
                 i += 1;

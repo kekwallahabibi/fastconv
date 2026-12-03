@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::{
+    audio_filter::{AudioSpeedFilterAdapter, consume_audio_speed_flag},
     duplicate_flag, flag_value, parse_threads,
     scale_filter::{
         ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale, scale_flag_rejection,
@@ -13,8 +14,9 @@ use crate::{
 };
 use fastconv_domain::{
     AudioBitrate, AudioChannels, AudioEncodeOptions, AudioFilterChain, AudioSampleRate,
-    ExternalAudioMode, HardwareBackend, HardwareDecodeBackend, TargetVideoCodec, VideoBitrate,
-    VideoContainerFormat, VideoFilterChain, VideoQuality, VideoRateControl, u64_to_f64,
+    AudioSpeedMode, ExternalAudioMode, HardwareBackend, HardwareDecodeBackend, TargetVideoCodec,
+    VideoBitrate, VideoContainerFormat, VideoFilterChain, VideoQuality, VideoRateControl,
+    u64_to_f64,
 };
 use fastconv_probe::{
     RequestedVideoCodec, VideoTranscodeOptions, parse_requested_audio_codec,
@@ -116,6 +118,11 @@ pub(crate) fn parse_remux_args(args: &[&str]) -> Result<RemuxCommand, String> {
                 {
                     return Err(message);
                 }
+                if let Some(message) =
+                    crate::audio_filter::audio_speed_flag_rejection(flag, "remux")
+                {
+                    return Err(message);
+                }
                 return Err(format!("unknown flag '{flag}'"));
             }
             value => {
@@ -199,6 +206,7 @@ pub(crate) struct VideoArgs {
     decode_backend: HardwareDecodeBackend,
     scale: ScaleArgs,
     temporal: TemporalArgs,
+    audio_speed_mode: AudioSpeedMode,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,7 +224,7 @@ Usage:
                  [--add-audio <path>] [--replace-audio]
                  [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
                  [--threads <N>] [--backend <name>] [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
-                 [--hwdecode <auto|cpu|nvdec>]
+                 [--audio-speed <preserve-pitch|resample>] [--hwdecode <auto|cpu|nvdec>]
 
 Transcode audio/video tracks while converting between MP4/MOV, MKV, WebM, AVI,
 TS, GIF, WebP, APNG, JXL, AVIF, and HEIC containers.
@@ -282,6 +290,10 @@ Options:
                         becomes target/source FPS.
   --fps-mode <name>     resample (default) or conform. conform requires --fps
                         and cannot be combined with --speed.
+  --audio-speed <mode>  preserve-pitch (default) or resample. Requires --speed
+                        or --fps-mode conform. Encoded audio is automatically
+                        retimed to the video speed; --audio-speed=resample is
+                        accepted too.
   --hwdecode <name>     auto (default), cpu, or nvdec (NVDEC + NVENC zero-copy).
                         Aliases: software -> cpu, cuda/gpu -> nvdec. A failed
                         NVDEC setup is a hard error, never a CPU fallback.
@@ -293,10 +305,12 @@ Filter order: temporal frame dropping/duplication runs before --scale, so
               dropped frames are never resized. Kept frames are scaled once and
               emitted with their new timestamps. NVDEC -> NVENC zero-copy keeps
               VRAM-only drops/duplicates without a host download.
-Audio safety: --speed and --fps-mode conform change the video duration but not
-              audio timing. Pass --acodec none to drop audio; --acodec copy and
-              encoded audio with a source audio track are rejected. --fps
-              resample and 1x speed keep audio legal.
+Audio safety: --speed and --fps-mode conform retime every kept encoded audio
+              track (source and --add-audio) to the video speed. --audio-speed
+              selects preserve-pitch (WSOLA, default) or resample (pitch shifts).
+              --acodec none drops audio; --acodec copy is rejected because
+              copied packets cannot follow a changed timeline. --fps resample
+              and 1x speed do not change duration.
 
 Backends: cpu encodes H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/AVIF/HEIC and
           --vcodec copy; nvenc encodes H.264/HEVC only. HEVC requires nvenc;
@@ -356,6 +370,7 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
     let mut speed = None;
     let mut fps = None;
     let mut fps_mode = None;
+    let mut audio_speed_mode = None;
     let mut index = 0_usize;
 
     while let Some(&arg) = args.get(index) {
@@ -366,6 +381,10 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
         if let Some(next) =
             consume_temporal_flag(arg, args, index, &mut speed, &mut fps, &mut fps_mode)?
         {
+            index = next;
+            continue;
+        }
+        if let Some(next) = consume_audio_speed_flag(arg, args, index, &mut audio_speed_mode)? {
             index = next;
             continue;
         }
@@ -518,6 +537,13 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
     if replace_audio && add_audio.is_none() {
         return Err("--replace-audio requires --add-audio".to_owned());
     }
+    if audio_speed_mode.is_some()
+        && speed.is_none()
+        && fps_mode != Some(fastconv_domain::FpsMode::Conform)
+    {
+        return Err("--audio-speed requires --speed or --fps-mode conform".to_owned());
+    }
+    let audio_speed_mode = audio_speed_mode.unwrap_or_default();
 
     Ok(VideoCommand::Run(VideoArgs {
         source: PathBuf::from(*source),
@@ -537,6 +563,7 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
         decode_backend: decode_backend.unwrap_or(HardwareDecodeBackend::Auto),
         scale: finish_scale(scale, algorithm)?,
         temporal: finish_temporal(speed, fps, fps_mode)?,
+        audio_speed_mode,
     }))
 }
 
@@ -557,6 +584,12 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
         .temporal
         .video_chain(args.scale.video_chain())
         .map_err(|err| err.to_string())?;
+    let video_chain = VideoFilterChain::new(
+        video_chain.scale(),
+        video_chain.algorithm(),
+        video_chain.temporal(),
+        args.audio_speed_mode,
+    );
     fastconv_filters::validate_forced_nvdec(args.decode_backend, &video_chain, &args.target)
         .map_err(|err| err.to_string())?;
 
@@ -603,7 +636,19 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
+    // A speed filter is the only reason to run the audio PCM filter. Without a
+    // temporal speed change there is no clock override to consume, so use the
+    // zero-cost no-op instead of initializing a processor for every track.
+    let audio_filter = if args.temporal.is_active() {
+        Some(AudioSpeedFilterAdapter::for_video(args.audio_speed_mode))
+    } else {
+        None
+    };
+    let noop_audio_filter = fastconv_pipeline::NoopAudioPcmFilter;
     let report = if args.temporal.is_active() {
+        let audio_filter = audio_filter.as_ref().ok_or_else(|| {
+            "internal error: active temporal filter has no audio adapter".to_owned()
+        })?;
         let (alignment, max_dim) = video_geometry(&plan);
         let temporal = TemporalFilterAdapter::new(args.temporal).map_err(|err| err.to_string())?;
         if args.scale.is_active() {
@@ -612,12 +657,22 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
             };
             let filter =
                 ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, alignment, max_dim);
-            fastconv_pipeline::execute_video_transcode_batch_with_filters(&plan, &filter, &temporal)
-                .map_err(|err| err.to_string())?
+            fastconv_pipeline::execute_video_transcode_batch_with_all_filters(
+                &plan,
+                &filter,
+                &temporal,
+                audio_filter,
+            )
+            .map_err(|err| err.to_string())?
         } else {
             let filter = fastconv_pipeline::NoopSpatialFilter;
-            fastconv_pipeline::execute_video_transcode_batch_with_filters(&plan, &filter, &temporal)
-                .map_err(|err| err.to_string())?
+            fastconv_pipeline::execute_video_transcode_batch_with_all_filters(
+                &plan,
+                &filter,
+                &temporal,
+                audio_filter,
+            )
+            .map_err(|err| err.to_string())?
         }
     } else if args.scale.is_active() {
         let Some(scale) = args.scale.scale else {
@@ -625,10 +680,21 @@ pub(crate) fn run_video(args: &VideoArgs) -> Result<(), String> {
         };
         let (alignment, max_dim) = video_geometry(&plan);
         let filter = ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, alignment, max_dim);
-        fastconv_pipeline::execute_video_transcode_batch_with_filter(&plan, &filter)
-            .map_err(|err| err.to_string())?
+        fastconv_pipeline::execute_video_transcode_batch_with_all_filters(
+            &plan,
+            &filter,
+            &fastconv_pipeline::NoopTemporalFilter,
+            &noop_audio_filter,
+        )
+        .map_err(|err| err.to_string())?
     } else {
-        fastconv_pipeline::execute_video_transcode_batch(&plan).map_err(|err| err.to_string())?
+        fastconv_pipeline::execute_video_transcode_batch_with_all_filters(
+            &plan,
+            &fastconv_pipeline::NoopSpatialFilter,
+            &fastconv_pipeline::NoopTemporalFilter,
+            &noop_audio_filter,
+        )
+        .map_err(|err| err.to_string())?
     };
 
     let backend_desc = match report.hardware_device() {
@@ -842,6 +908,7 @@ mod tests {
                 decode_backend: HardwareDecodeBackend::Auto,
                 scale: ScaleArgs::default(),
                 temporal: TemporalArgs::default(),
+                audio_speed_mode: AudioSpeedMode::PreservePitch,
             })
         );
         Ok(())
@@ -1374,6 +1441,49 @@ mod tests {
         ] {
             assert!(parse_video_args(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn parses_audio_speed_flags_in_both_syntaxes() -> Result<(), String> {
+        let VideoCommand::Run(parsed) = parse_video_args(&[
+            "in.mp4",
+            "out.mp4",
+            "--speed",
+            "2",
+            "--audio-speed",
+            "resample",
+        ])?
+        else {
+            return Err("expected video run args".to_owned());
+        };
+        assert_eq!(parsed.audio_speed_mode, AudioSpeedMode::Resample);
+        let VideoCommand::Run(parsed) = parse_video_args(&[
+            "in.mp4",
+            "out.mp4",
+            "--fps",
+            "60",
+            "--fps-mode=conform",
+            "--audio-speed=preserve-pitch",
+        ])?
+        else {
+            return Err("expected video run args".to_owned());
+        };
+        assert_eq!(parsed.audio_speed_mode, AudioSpeedMode::PreservePitch);
+        assert!(parse_video_args(&["in.mp4", "out.mp4", "--audio-speed", "resample"]).is_err());
+        assert!(
+            parse_video_args(&[
+                "in.mp4",
+                "out.mp4",
+                "--speed",
+                "2",
+                "--audio-speed",
+                "resample",
+                "--audio-speed",
+                "preserve-pitch"
+            ])
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]

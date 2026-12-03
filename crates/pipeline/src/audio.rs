@@ -40,6 +40,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 use crate::PipelineError;
+use crate::filter_hook::{AudioPcmFilter, NoopAudioPcmFilter};
 use crate::staging::StagingTarget;
 use crate::video_bitstream::{
     PcmFormat, extract_flac_streaminfo_from_mkv_codec_private, parse_flac_streaminfo,
@@ -54,6 +55,8 @@ const OPUS_RATE: u32 = 48_000;
 const OPUS_FRAME_MS: u32 = 20;
 const OPUS_BITRATE: i32 = 128_000;
 const RESAMPLE_CHUNK: usize = 1024;
+/// Frames per push into a streaming PCM filter; bounds its scratch working set.
+const AUDIO_FILTER_CHUNK_FRAMES: usize = 4096;
 const WAV_READ_BUF_BYTES: usize = 256 * 1024;
 const WAV_WRITE_BUF_BYTES: usize = 256 * 1024;
 const OPUS_WRITE_BUF_BYTES: usize = 64 * 1024;
@@ -63,6 +66,75 @@ const MAX_PCM_BYTES_PER_BATCH: u64 = 1024 * 1024 * 1024;
 const MAX_F32_SAMPLES_PER_FILE: usize = 128 * 1024 * 1024;
 /// Mirrors the probe's bound on the WAV prefix covered by the layout fingerprint.
 const MAX_WAV_HEADER_FINGERPRINT_BYTES: u64 = 1024 * 1024;
+
+/// Rounds a frame count up after a validated, finite stretch factor. The
+/// saturating casts keep the estimate bounded even for an adversarial factor.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "Frame counts are bounded by MAX_F32_SAMPLES_PER_FILE and the stretch factor is validated finite, so the f64 round-trip stays in u64"
+)]
+fn stretched_frame_count(frames: u64, stretch: f64) -> u64 {
+    let value = (frames as f64 * stretch).ceil();
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    (value.min(u64::MAX as f64)) as u64
+}
+
+/// Widens a 32-bit integer sample to normalized `f32`. Saturating the value
+/// through `f64` avoids an overflowing integer cast for `i32::MIN`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Every i32 is exact in f64; dividing by 2^31 lands in [-1, 1], which f32 represents without truncation risk"
+)]
+fn i32_sample_to_f32(value: i32) -> f32 {
+    (f64::from(value) / 2_147_483_648.0) as f32
+}
+
+/// Checks the expected filter output against the decoded input that is still
+/// live when the output is reserved. Sizing each buffer separately can admit a
+/// file that then pins both allocations past the per-file budget.
+fn check_filtered_reserve_capacity(
+    decoded_len: usize,
+    expected_out: usize,
+    target: &Path,
+) -> Result<(), PipelineError> {
+    if decoded_len.saturating_add(expected_out) > MAX_F32_SAMPLES_PER_FILE {
+        return Err(PipelineError::DecodeFailed {
+            path: target.to_path_buf(),
+            reason: format!(
+                "filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_filtered_capacity(buf: &AudioWorkerBuffer, target: &Path) -> Result<(), PipelineError> {
+    let cap_error = || PipelineError::DecodeFailed {
+        path: target.to_path_buf(),
+        reason: format!("filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"),
+    };
+    // The decoded input and the growing filter output are both live here.
+    if buf
+        .samples_f32
+        .len()
+        .saturating_add(buf.resampled_f32.len())
+        > MAX_F32_SAMPLES_PER_FILE
+    {
+        return Err(cap_error());
+    }
+    // `clear()` retains capacity across items, so a grown vector must never
+    // keep more than the cap either; otherwise the next item starts with an
+    // over-budget allocation even before its first push.
+    if buf.resampled_f32.capacity() > MAX_F32_SAMPLES_PER_FILE {
+        return Err(cap_error());
+    }
+    Ok(())
+}
 
 /// Per-worker scratch space. All buffers are retained across files so a batch does not
 /// reallocate its decode/encode working set for every item.
@@ -99,6 +171,11 @@ impl AudioWorkerBuffer {
         self.samples_f32.clear();
         self.samples_i16.clear();
         self.samples_i32.clear();
+        // After a filtered item the swap leaves the previous decoded allocation
+        // in `resampled_f32`; `clear()` would keep it across every later item,
+        // so two large items in one worker could pin both buffers at once.
+        // Per-item admission already reserves this scratch, so drop it here.
+        self.resampled_f32 = Vec::new();
     }
 
     /// Drops every retained PCM allocation. `clear()` keeps capacity, so a
@@ -3363,12 +3440,17 @@ fn convert_pcm_wav_to_encoded(
     }
 }
 
-fn convert_item(
+#[allow(
+    clippy::too_many_lines,
+    reason = "The per-item path keeps decode, filter, encode and cancellation handling together so the bounded buffer lifecycle stays explicit"
+)]
+fn convert_item<F: AudioPcmFilter>(
     item: &AudioBatchItem,
     mode: fastconv_domain::AudioExecutionMode,
     buf: &mut AudioWorkerBuffer,
     batch_workers: usize,
     options: &AudioEncodingOptions,
+    filter: &F,
 ) -> Result<(u64, u64), PipelineError> {
     let input_bytes = fs::metadata(item.source())
         .map_err(|source| PipelineError::Io {
@@ -3377,7 +3459,8 @@ fn convert_item(
         })?
         .len();
     let codec = mode.codec();
-    if item.input_format() == AudioInputFormat::Wav
+    if !filter.is_active()
+        && item.input_format() == AudioInputFormat::Wav
         && let Some(stream) = try_open_pcm_wav(item)?
     {
         // A prior generic item may have left full-size f32/i16 allocations in
@@ -3430,6 +3513,104 @@ fn convert_item(
         remix_channels_f32(current_channels, wanted_channels, buf, item.source())?;
         current_channels = wanted_channels;
     }
+    if filter.is_active() {
+        // The decoder may have chosen a bit-exact integer path. A PCM filter
+        // needs normalized f32 samples, so widen those buffers before feeding it.
+        // The integer source and the widening f32 destination are both live, so
+        // check the cap and reserve exactly before the extend: an unchecked
+        // geometric grow could otherwise pin ~1.5 GiB for one item.
+        if buf.samples_f32.is_empty()
+            && (!buf.samples_i16.is_empty() || !buf.samples_i32.is_empty())
+        {
+            let integers_len = if buf.samples_i16.is_empty() {
+                buf.samples_i32.len()
+            } else {
+                buf.samples_i16.len()
+            };
+            if integers_len > MAX_F32_SAMPLES_PER_FILE {
+                return Err(PipelineError::DecodeFailed {
+                    path: item.target().to_path_buf(),
+                    reason: format!(
+                        "filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+                    ),
+                });
+            }
+            buf.samples_f32
+                .try_reserve_exact(integers_len)
+                .map_err(|_| PipelineError::DecodeFailed {
+                    path: item.target().to_path_buf(),
+                    reason: format!(
+                        "failed to reserve {integers_len} f32 samples for PCM filtering"
+                    ),
+                })?;
+            if buf.samples_i16.is_empty() {
+                let integers = std::mem::take(&mut buf.samples_i32);
+                buf.samples_f32
+                    .extend(integers.iter().map(|value| i32_sample_to_f32(*value)));
+            } else {
+                let integers = std::mem::take(&mut buf.samples_i16);
+                buf.samples_f32
+                    .extend(integers.iter().map(|value| f32::from(*value) / 32_768.0));
+            }
+        }
+        let filter_channels = u16::try_from(current_channels).unwrap_or(u16::MAX);
+        let mut state = filter
+            .new_state(rate, filter_channels, None)
+            .map_err(|err| PipelineError::AudioFilterFailed {
+                reason: err.to_string(),
+            })?;
+        buf.resampled_f32.clear();
+        // Reserve the expected filter output exactly once. Without this a small
+        // first push grows the vector geometrically and a later large push can
+        // silently retain a capacity far above the per-file cap. The real output
+        // length follows 1/speed_factor: a speed-up shrinks it, so clamping to
+        // 1x would pin an oversized allocation for every speed-up file.
+        let expected_out_samples = usize::try_from(
+            stretched_frame_count(
+                u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
+                1.0 / filter.speed_factor(),
+            )
+            .min(u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX)),
+        )
+        .unwrap_or(MAX_F32_SAMPLES_PER_FILE);
+        // The decoded input stays live while the reserve pins the expected
+        // output, so reject their combined footprint before allocating.
+        check_filtered_reserve_capacity(
+            buf.samples_f32.len(),
+            expected_out_samples,
+            item.target(),
+        )?;
+        buf.resampled_f32
+            .try_reserve_exact(expected_out_samples)
+            .map_err(|_| PipelineError::DecodeFailed {
+                path: item.target().to_path_buf(),
+                reason: format!(
+                    "failed to reserve {expected_out_samples} f32 samples for filtered PCM"
+                ),
+            })?;
+        let chunk = AUDIO_FILTER_CHUNK_FRAMES
+            .saturating_mul(current_channels)
+            .max(1);
+        for input in buf.samples_f32.chunks(chunk) {
+            filter
+                .push(&mut state, input, &mut buf.resampled_f32)
+                .map_err(|err| PipelineError::AudioFilterFailed {
+                    reason: err.to_string(),
+                })?;
+            check_filtered_capacity(buf, item.target())?;
+        }
+        filter
+            .finish(&mut state, &mut buf.resampled_f32)
+            .map_err(|err| PipelineError::AudioFilterFailed {
+                reason: err.to_string(),
+            })?;
+        check_filtered_capacity(buf, item.target())?;
+        if buf.resampled_f32.is_empty() {
+            return Err(PipelineError::EmptyOutput(item.target().to_path_buf()));
+        }
+        std::mem::swap(&mut buf.samples_f32, &mut buf.resampled_f32);
+        buf.resampled_f32.clear();
+    }
     let target_rate = effective_sample_rate(codec, rate, options);
     if target_rate != rate {
         let label = match mode {
@@ -3455,6 +3636,10 @@ fn convert_item(
     }
     // Upmix last: extra planes are generated at the final sample rate.
     if wanted_channels > current_channels {
+        // A post-filter/resample swap left the decoded buffer's allocation in
+        // `resampled_f32`, and `clear()` retains it. Release it before the upmix
+        // allocates its larger output so both do not stay live at once.
+        buf.resampled_f32 = Vec::new();
         remix_channels_f32(current_channels, wanted_channels, buf, item.source())?;
     }
     let output_bytes = encode_audio(
@@ -3541,21 +3726,71 @@ fn alac_generic_byte_copy(item: &AudioBatchItem, codec: AudioTargetCodec) -> boo
 /// processing `item`. A worker keeps one `AudioWorkerBuffer` for its whole queue;
 /// `clear()` empties a vector but retains its allocation, so the batch budget has
 /// to charge the union of buffers touched by all items, not a single item's peak.
+#[cfg(test)]
 fn retained_buffer_bytes(
     item: &AudioBatchItem,
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
 ) -> (u64, u64, u64) {
+    retained_buffer_bytes_with_filter(item, codec, options, &NoopAudioPcmFilter)
+}
+
+/// Largest pair of `f32` buffers that coexist while a filter is active. Filtering
+/// holds the decoded input and its output; resampling holds filtered input and
+/// resampled output; an upmix holds its input and final output because the stale
+/// post-swap buffer is released first. Admission and worker budgeting call this
+/// so they charge the same coexisting buffers.
+fn filtered_f32_peak_bytes(
+    source_bytes: u64,
+    filtered_bytes: u64,
+    resampled_bytes: u64,
+    final_bytes: u64,
+    rate_changes: bool,
+    upmix: bool,
+) -> u64 {
+    let mut peak = source_bytes.saturating_add(filtered_bytes);
+    if rate_changes {
+        peak = peak.max(filtered_bytes.saturating_add(resampled_bytes));
+    }
+    if upmix {
+        peak = peak.max(resampled_bytes.saturating_add(final_bytes));
+    }
+    peak.max(source_bytes.saturating_add(final_bytes))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Retained worker capacity enumerates every f32/integer buffer phase in one place so the batch budget cannot diverge from per-file admission sizing"
+)]
+fn retained_buffer_bytes_with_filter<F: AudioPcmFilter>(
+    item: &AudioBatchItem,
+    codec: AudioTargetCodec,
+    options: &AudioEncodingOptions,
+    filter: &F,
+) -> (u64, u64, u64) {
     let stream = item.stream();
+    let source_rate = stream.sample_rate().get();
+    // Filter state is created with the stream's input channels; a downmix, if
+    // any, only narrows them, so the source count bounds scratch conservatively.
+    let scratch =
+        u64::try_from(filter.scratch_bytes_upper_bound(source_rate, stream.channels().get()))
+            .unwrap_or(u64::MAX);
     let Some(frames) = stream.total_samples() else {
         return (
             MAX_PCM_BYTES_PER_FILE,
             MAX_PCM_BYTES_PER_FILE.saturating_div(2),
-            MAX_PCM_BYTES_PER_FILE,
+            MAX_PCM_BYTES_PER_FILE.saturating_add(scratch),
         );
     };
-    let source_rate = stream.sample_rate().get();
     let target_rate = effective_sample_rate(codec, source_rate, options);
+    let stretch = if filter.is_active() {
+        // The filter's output length is 1/speed_factor of its input; clamping a
+        // speed-up to 1x would inflate both the reserve and the worker budget.
+        1.0 / filter.speed_factor()
+    } else {
+        1.0
+    };
+    let stretched_frames = stretched_frame_count(frames, stretch);
     let source_channels = u64::from(stream.channels().get()).max(1);
     let target_channels = u64::from(
         options
@@ -3564,9 +3799,20 @@ fn retained_buffer_bytes(
     )
     .max(1);
     let source_bytes = frames.saturating_mul(source_channels).saturating_mul(4);
-    let final_bytes = frames
+    // Filtering runs at the post-downmix channel count, before any resampling.
+    // Its output can exceed both the decoded and final buffers (e.g. a slow-down
+    // followed by a downsample), so it is sized separately.
+    let filter_channels = source_channels.min(target_channels);
+    let filtered_bytes = stretched_frames
+        .saturating_mul(filter_channels)
+        .saturating_mul(4);
+    let resampled_frames = stretched_frames
         .saturating_mul(u64::from(target_rate))
-        .div_ceil(u64::from(source_rate).max(1))
+        .div_ceil(u64::from(source_rate).max(1));
+    let resampled_bytes = resampled_frames
+        .saturating_mul(filter_channels)
+        .saturating_mul(4);
+    let final_bytes = resampled_frames
         .saturating_mul(target_channels)
         .saturating_mul(4);
     let bits = usize::from(stream.bits_per_sample().map_or(0, NonZeroU16::get));
@@ -3591,7 +3837,20 @@ fn retained_buffer_bytes(
         && no_transform
         && !video_track
         && explicit.is_none_or(|depth| depth == AudioBitDepth::Int32);
-    let f32_cap = if direct_i16 || direct_i32 {
+    let f32_cap = if filter.is_active() {
+        // Swapping keeps both f32 worker vectors allocated through filtering and
+        // resampling, so the retained set is their largest coexisting pair. The
+        // stale one is released before the upmix, which then holds only its input
+        // and final output.
+        filtered_f32_peak_bytes(
+            source_bytes,
+            filtered_bytes,
+            resampled_bytes,
+            final_bytes,
+            target_rate != source_rate,
+            target_channels > source_channels,
+        )
+    } else if direct_i16 || direct_i32 {
         0
     } else {
         source_bytes.max(final_bytes)
@@ -3638,21 +3897,48 @@ fn retained_buffer_bytes(
         // against the reused worker's retained working set.
         i16_cap = i16_cap.saturating_mul(2);
     }
-    (f32_cap, i16_cap, i32_cap)
+    (f32_cap.saturating_add(scratch), i16_cap, i32_cap)
 }
 
+#[cfg(test)]
 fn estimate_pcm_bytes(
     item: &AudioBatchItem,
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
 ) -> PcmEstimate {
+    estimate_pcm_bytes_with_filter(item, codec, options, &NoopAudioPcmFilter)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Per-file admission sizing enumerates every coexisting PCM buffer phase (decode, filter, resample, remix, quantize) in one place so the per-file cap stays consistent with the batch budget"
+)]
+fn estimate_pcm_bytes_with_filter<F: AudioPcmFilter>(
+    item: &AudioBatchItem,
+    codec: AudioTargetCodec,
+    options: &AudioEncodingOptions,
+    filter: &F,
+) -> PcmEstimate {
     let stream = item.stream();
+    // Scratch belongs to the filter state, which is created with the stream's
+    // input channels, not the target channels.
+    let scratch = u64::try_from(
+        filter.scratch_bytes_upper_bound(stream.sample_rate().get(), stream.channels().get()),
+    )
+    .unwrap_or(u64::MAX);
     let unknown = PcmEstimate {
         // Without a frame count we cannot prove a rate change is absent, so reserve
-        // the decoded input and a simultaneous resample output.
-        peak_bytes: MAX_PCM_BYTES_PER_FILE.saturating_mul(2),
+        // the decoded input and a simultaneous resample output. Filter scratch is
+        // charged to the batch peak/retained budget, but never to the single
+        // largest buffer: `largest_buffer_bytes` is the value checked against the
+        // per-file cap before decoding, and an unknown-length stream (e.g. AAC)
+        // already estimates the full allowance. Adding scratch there would reject
+        // every filtered streaming input before a single sample is decoded.
+        peak_bytes: MAX_PCM_BYTES_PER_FILE
+            .saturating_mul(2)
+            .saturating_add(scratch),
         largest_buffer_bytes: MAX_PCM_BYTES_PER_FILE,
-        f32_capacity: MAX_PCM_BYTES_PER_FILE,
+        f32_capacity: MAX_PCM_BYTES_PER_FILE.saturating_add(scratch),
         i16_capacity: MAX_PCM_BYTES_PER_FILE.saturating_div(2),
         i32_capacity: MAX_PCM_BYTES_PER_FILE,
     };
@@ -3673,22 +3959,49 @@ fn estimate_pcm_bytes(
     .max(1);
     let bytes =
         |frame_count: u64, channels: u64| frame_count.saturating_mul(channels).saturating_mul(4);
-    let scaled_frames = frames
+    let stretch = if filter.is_active() {
+        // Slow-downs lengthen and speed-ups shorten the filter output; using the
+        // real ratio keeps preflight from rejecting a file that fits. Casting and
+        // saturation in `stretched_frame_count` bound an adversarial factor.
+        1.0 / filter.speed_factor()
+    } else {
+        1.0
+    };
+    let stretched_frames = stretched_frame_count(frames, stretch);
+    let scaled_frames = stretched_frames
         .saturating_mul(u64::from(target_rate))
         .div_ceil(u64::from(source_rate).max(1));
     let source_bytes = bytes(frames, source_channels);
+    // The filter runs at the post-downmix channel count, before resampling. Its
+    // output is sized separately: a slow-down followed by a downsample can make
+    // it larger than both the decoded input and the final output.
+    let filter_channels = source_channels.min(target_channels);
+    let filtered_bytes = bytes(stretched_frames, filter_channels);
+    let resampled_bytes = bytes(scaled_frames, filter_channels);
     let final_bytes = bytes(scaled_frames, target_channels);
-    let mut largest_buffer_bytes = source_bytes.max(final_bytes);
+    let largest_buffer_bytes = source_bytes
+        .max(final_bytes)
+        .max(filtered_bytes)
+        .max(resampled_bytes);
     let mut peak_bytes = largest_buffer_bytes;
+    if filter.is_active() {
+        peak_bytes = peak_bytes.max(filtered_f32_peak_bytes(
+            source_bytes,
+            filtered_bytes,
+            resampled_bytes,
+            final_bytes,
+            target_rate != source_rate,
+            target_channels > source_channels,
+        ));
+    }
 
     if target_rate != source_rate {
-        // The decoded input remains live while the resampler grows its output.
-        // Downmixes run before resampling and upmixes after it, so the plane count
-        // at that point is the smaller of the source and target counts.
-        let resample_channels = source_channels.min(target_channels);
-        let resampled_bytes = bytes(scaled_frames, resample_channels);
-        largest_buffer_bytes = largest_buffer_bytes.max(resampled_bytes);
-        let resample_input_bytes = if target_channels < source_channels {
+        // The resampler consumes the filter output when a filter is active.
+        // Without one, downmixes run before resampling and upmixes after it, so
+        // the plane count at that point is the smaller source/target count.
+        let resample_input_bytes = if filter.is_active() {
+            filtered_bytes
+        } else if target_channels < source_channels {
             bytes(frames, target_channels)
         } else {
             source_bytes
@@ -3698,15 +4011,26 @@ fn estimate_pcm_bytes(
             .max(resampled_bytes.saturating_add(final_bytes));
     }
     if source_channels != target_channels {
-        // A downmix runs before resampling and sizes its output from the input
-        // frame count; an upmix runs after resampling and uses the final count.
-        // A remix holds its input and output at the same time.
-        let remix_output_bytes = if target_channels < source_channels {
-            bytes(frames, target_channels)
+        if filter.is_active() && target_channels > source_channels {
+            // A filter's upmix runs after resampling (or after filtering when the
+            // rate is unchanged), so its input is the resized f32 buffer, not the
+            // decoded source. Both stay live for the duration of the remix.
+            let upmix_input_bytes = if target_rate == source_rate {
+                filtered_bytes
+            } else {
+                resampled_bytes
+            };
+            peak_bytes = peak_bytes.max(upmix_input_bytes.saturating_add(final_bytes));
         } else {
-            final_bytes
-        };
-        peak_bytes = peak_bytes.max(source_bytes.saturating_add(remix_output_bytes));
+            // A downmix runs before resampling and sizes its output from the
+            // input frame count; an unfiltered upmix uses the decoded source.
+            let remix_output_bytes = if target_channels < source_channels {
+                bytes(frames, target_channels)
+            } else {
+                final_bytes
+            };
+            peak_bytes = peak_bytes.max(source_bytes.saturating_add(remix_output_bytes));
+        }
     }
     if quantizes_to_second_array(item, codec, options) {
         // The decoded f32 samples and the quantized i16/i32 array are both live
@@ -3720,9 +4044,13 @@ fn estimate_pcm_bytes(
         // which is sized here at 4 bytes per sample.
         peak_bytes = peak_bytes.max(final_bytes);
     }
-    let (f32_capacity, i16_capacity, i32_capacity) = retained_buffer_bytes(item, codec, options);
+    let (f32_capacity, i16_capacity, i32_capacity) =
+        retained_buffer_bytes_with_filter(item, codec, options, filter);
     PcmEstimate {
-        peak_bytes,
+        peak_bytes: peak_bytes.saturating_add(scratch),
+        // Scratch is not a single PCM buffer. Charging it to the per-file
+        // largest-buffer check would reject a file whose largest buffer fits;
+        // it is already covered by `peak_bytes` and the worker/batch budget.
         largest_buffer_bytes,
         f32_capacity,
         i16_capacity,
@@ -3730,15 +4058,26 @@ fn estimate_pcm_bytes(
     }
 }
 
+#[cfg(test)]
 fn resolve_worker_count(
     items: &[AudioBatchItem],
     requested: usize,
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
 ) -> Result<usize, PipelineError> {
+    resolve_worker_count_with_filter(items, requested, codec, options, &NoopAudioPcmFilter)
+}
+
+fn resolve_worker_count_with_filter<F: AudioPcmFilter>(
+    items: &[AudioBatchItem],
+    requested: usize,
+    codec: AudioTargetCodec,
+    options: &AudioEncodingOptions,
+    filter: &F,
+) -> Result<usize, PipelineError> {
     let estimates: Vec<PcmEstimate> = items
         .iter()
-        .map(|item| estimate_pcm_bytes(item, codec, options))
+        .map(|item| estimate_pcm_bytes_with_filter(item, codec, options, filter))
         .collect();
     let largest_buffer = estimates
         .iter()
@@ -3791,12 +4130,13 @@ struct AudioWorkerShared<'a> {
 }
 
 /// Drains the shared work queue for one worker until it is empty or another worker fails.
-fn run_audio_worker(
+fn run_audio_worker<F: AudioPcmFilter>(
     items: &[AudioBatchItem],
     mode: fastconv_domain::AudioExecutionMode,
     options: &AudioEncodingOptions,
     batch_workers: usize,
     shared: &AudioWorkerShared<'_>,
+    filter: &F,
 ) {
     let mut buffer = AudioWorkerBuffer::new();
     loop {
@@ -3807,7 +4147,7 @@ fn run_audio_worker(
         }
         let index = shared.next.fetch_add(1, Ordering::Relaxed);
         let Some(item) = items.get(index) else { break };
-        match convert_item(item, mode, &mut buffer, batch_workers, options) {
+        match convert_item(item, mode, &mut buffer, batch_workers, options, filter) {
             Ok((in_bytes, out_bytes)) => {
                 shared.input_total.fetch_add(in_bytes, Ordering::Relaxed);
                 shared.output_total.fetch_add(out_bytes, Ordering::Relaxed);
@@ -3830,6 +4170,23 @@ fn run_audio_worker(
 ///
 /// Returns [`PipelineError`] if decoding, encoding, staging, or writing any item fails.
 pub fn execute_audio_batch(plan: &AudioBatchPlan) -> Result<AudioConversionReport, PipelineError> {
+    execute_audio_batch_with_filter(plan, &NoopAudioPcmFilter)
+}
+
+/// Executes a validated [`AudioBatchPlan`] with a caller-provided PCM filter.
+///
+/// An inactive filter keeps the exact historical path, including the direct
+/// WAV fast path; an active one decodes to normalized interleaved `f32` and
+/// processes bounded chunks through the filter before resampling and encoding.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if decoding, filtering, encoding, staging, or
+/// writing any item fails.
+pub fn execute_audio_batch_with_filter<F: AudioPcmFilter>(
+    plan: &AudioBatchPlan,
+    filter: &F,
+) -> Result<AudioConversionReport, PipelineError> {
     let started = Instant::now();
     let items = plan.items();
     let next = AtomicUsize::new(0);
@@ -3845,11 +4202,12 @@ pub fn execute_audio_batch(plan: &AudioBatchPlan) -> Result<AudioConversionRepor
         input_total: &input_total,
         output_total: &output_total,
     };
-    let worker_count = resolve_worker_count(
+    let worker_count = resolve_worker_count_with_filter(
         items,
         plan.effective_workers().get(),
         plan.mode().codec(),
         &options,
+        filter,
     )?;
     // Idle workers must not shrink the inner-encoder budget of the active files.
 
@@ -3867,6 +4225,7 @@ pub fn execute_audio_batch(plan: &AudioBatchPlan) -> Result<AudioConversionRepor
                         &options,
                         worker_count.min(items.len()),
                         shared,
+                        filter,
                     );
                 });
             match worker {
@@ -4011,6 +4370,53 @@ mod tests {
         .unwrap_or_else(|_| unreachable!())
     }
 
+    struct SpeedFilter {
+        speed: f64,
+        scratch: usize,
+    }
+
+    impl AudioPcmFilter for SpeedFilter {
+        type State = ();
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn speed_factor(&self) -> f64 {
+            self.speed
+        }
+
+        fn scratch_bytes_upper_bound(&self, _sample_rate: u32, _channels: u16) -> usize {
+            self.scratch
+        }
+
+        fn new_state(
+            &self,
+            _sample_rate: u32,
+            _channels: u16,
+            _speed_override: Option<f64>,
+        ) -> Result<Self::State, PipelineError> {
+            Ok(())
+        }
+
+        fn push(
+            &self,
+            _state: &mut Self::State,
+            _pcm: &[f32],
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            _state: &mut Self::State,
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+    }
+
     fn plan(
         items: Vec<AudioBatchItem>,
         mode: fastconv_domain::AudioExecutionMode,
@@ -4041,6 +4447,21 @@ mod tests {
         assert_eq!(buffer.decoded_len(), 0);
         assert_eq!(buffer.samples_i16.len(), 0);
         assert!(buffer.capacity_of_samples() >= capacity);
+    }
+
+    #[test]
+    fn reset_releases_filtered_scratch_between_items() {
+        let mut buffer = AudioWorkerBuffer::new();
+        buffer.resampled_f32.extend_from_slice(&vec![0.5_f32; 1024]);
+        assert!(buffer.resampled_f32.capacity() >= 1024);
+        // Decoded input capacity is reused across items, but the filtered
+        // scratch must not pin the previous item's allocation.
+        buffer.samples_f32.extend_from_slice(&vec![0.25_f32; 1024]);
+        let decoded_capacity = buffer.samples_f32.capacity();
+        buffer.reset();
+        assert_eq!(buffer.resampled_f32.capacity(), 0);
+        assert!(buffer.samples_f32.capacity() >= decoded_capacity);
+        assert_eq!(buffer.samples_f32.len(), 0);
     }
 
     #[test]
@@ -4220,6 +4641,187 @@ mod tests {
         assert_eq!(
             workers, 1,
             "unknown decoded lengths must reserve two coexisting buffers"
+        );
+    }
+
+    #[test]
+    fn unknown_length_stream_with_active_scratch_filter_passes_preflight() {
+        /// Minimal active filter with a non-zero scratch allowance.
+        struct ScratchFilter;
+
+        impl AudioPcmFilter for ScratchFilter {
+            type State = ();
+
+            fn is_active(&self) -> bool {
+                true
+            }
+
+            fn scratch_bytes_upper_bound(&self, _sample_rate: u32, _channels: u16) -> usize {
+                16 * 1024 * 1024
+            }
+
+            fn new_state(
+                &self,
+                _sample_rate: u32,
+                _channels: u16,
+                _speed_override: Option<f64>,
+            ) -> Result<Self::State, PipelineError> {
+                Ok(())
+            }
+
+            fn push(
+                &self,
+                _state: &mut Self::State,
+                _pcm: &[f32],
+                _out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                Ok(())
+            }
+
+            fn finish(
+                &self,
+                _state: &mut Self::State,
+                _out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                Ok(())
+            }
+        }
+
+        // `item()` leaves `total_samples()` unset, like probed AAC streams.
+        let items: Vec<_> = (0..8)
+            .map(|index| {
+                item(
+                    PathBuf::from(format!("/nonexistent/in-{index}.aac")),
+                    PathBuf::from(format!("/nonexistent/out-{index}.wav")),
+                    AudioInputFormat::Aac,
+                    2,
+                    48_000,
+                )
+            })
+            .collect();
+        let defaults = AudioEncodingOptions::default();
+        let filter = ScratchFilter;
+        let estimate =
+            estimate_pcm_bytes_with_filter(&items[0], AudioTargetCodec::Pcm, &defaults, &filter);
+        // Scratch is charged to the batch peak/retained budget, but the
+        // per-file largest-buffer estimate stays unscratched: otherwise a
+        // filtered unknown-length stream is rejected before any decoding.
+        assert_eq!(estimate.largest_buffer_bytes, MAX_PCM_BYTES_PER_FILE);
+        assert_eq!(
+            estimate.peak_bytes,
+            MAX_PCM_BYTES_PER_FILE
+                .saturating_mul(2)
+                .saturating_add(16 * 1024 * 1024)
+        );
+        assert!(estimate.f32_capacity > MAX_PCM_BYTES_PER_FILE);
+        let workers =
+            resolve_worker_count_with_filter(&items, 8, AudioTargetCodec::Pcm, &defaults, &filter);
+        assert!(
+            workers.is_ok(),
+            "unknown-length filtered input must not be rejected before decoding: {workers:?}"
+        );
+    }
+
+    #[test]
+    fn speed_up_filter_does_not_inflate_preflight_buffer() {
+        // 40M stereo frames at 48 kHz sped up 2x and resampled to 96 kHz need
+        // 320 MB of f32; clamping the stretch to 1x estimated 640 MB and rejected.
+        let item = item_frames(
+            PathBuf::from("in.wav"),
+            PathBuf::from("out.wav"),
+            AudioInputFormat::Wav,
+            2,
+            48_000,
+            40_000_000,
+        );
+        let options = options_with(
+            AudioOutputFormat::Wav,
+            Some(96_000),
+            None,
+            AudioRateControl::Default,
+        );
+        let filter = SpeedFilter {
+            speed: 2.0,
+            scratch: 0,
+        };
+        let estimate =
+            estimate_pcm_bytes_with_filter(&item, AudioTargetCodec::Pcm, &options, &filter);
+        assert_eq!(estimate.largest_buffer_bytes, 320_000_000);
+        let workers = resolve_worker_count_with_filter(
+            std::slice::from_ref(&item),
+            3,
+            AudioTargetCodec::Pcm,
+            &options,
+            &filter,
+        );
+        assert!(workers.is_ok(), "speed-up must pass preflight: {workers:?}");
+    }
+
+    #[test]
+    fn slowdown_filter_peak_covers_pre_resample_pcm() {
+        // 36M mono frames at 48 kHz slowed to 0.5x produce 288 MB before a
+        // downsample to 24 kHz reduces them to 144 MB. Both coexist.
+        let item = item_frames(
+            PathBuf::from("in.wav"),
+            PathBuf::from("out.wav"),
+            AudioInputFormat::Wav,
+            1,
+            48_000,
+            36_000_000,
+        );
+        let options = options_with(
+            AudioOutputFormat::Wav,
+            Some(24_000),
+            None,
+            AudioRateControl::Default,
+        );
+        let filter = SpeedFilter {
+            speed: 0.5,
+            scratch: 0,
+        };
+        let estimate =
+            estimate_pcm_bytes_with_filter(&item, AudioTargetCodec::Pcm, &options, &filter);
+        assert_eq!(estimate.largest_buffer_bytes, 288_000_000);
+        assert_eq!(estimate.peak_bytes, 432_000_000);
+    }
+
+    #[test]
+    fn scratch_does_not_inflate_largest_buffer_bytes() {
+        // A 66M-frame stereo->mono 2x file has a 528 MB decoded input. Adding
+        // 16 MiB of filter scratch to the single-buffer estimate used to reject
+        // it before decode; scratch belongs only to the peak/batch budget.
+        let item = item_frames(
+            PathBuf::from("in.wav"),
+            PathBuf::from("out.wav"),
+            AudioInputFormat::Wav,
+            2,
+            48_000,
+            66_000_000,
+        );
+        let options = options_with(
+            AudioOutputFormat::Wav,
+            None,
+            Some(1),
+            AudioRateControl::Default,
+        );
+        let filter = SpeedFilter {
+            speed: 2.0,
+            scratch: 16 * 1024 * 1024,
+        };
+        let estimate =
+            estimate_pcm_bytes_with_filter(&item, AudioTargetCodec::Pcm, &options, &filter);
+        assert_eq!(estimate.largest_buffer_bytes, 528_000_000);
+        assert!(estimate.peak_bytes >= 660_000_000 + 16 * 1024 * 1024);
+        let workers = resolve_worker_count_with_filter(
+            std::slice::from_ref(&item),
+            3,
+            AudioTargetCodec::Pcm,
+            &options,
+            &filter,
+        );
+        assert!(
+            workers.is_ok(),
+            "scratch must not fail preflight: {workers:?}"
         );
     }
 
@@ -5303,6 +5905,115 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn filtered_reserve_check_rejects_combined_decoded_and_expected_output() {
+        let path = Path::new("slow.wav");
+        let reason =
+            format!("filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit");
+        // 50M mono frames at 0.5x: each buffer fits on its own (50M and 100M
+        // samples), but their combined 150M must be rejected before the reserve.
+        let err = check_filtered_reserve_capacity(50_000_000, 100_000_000, path)
+            .err()
+            .unwrap_or_else(|| unreachable!("combined reserve must be rejected"));
+        match err {
+            PipelineError::DecodeFailed {
+                path: failed,
+                reason: message,
+            } => {
+                assert_eq!(failed, path);
+                assert_eq!(message, reason);
+            }
+            other => unreachable!("expected DecodeFailed, got {other:?}"),
+        }
+        assert!(check_filtered_reserve_capacity(50_000_000, 78_000_000, path).is_ok());
+        assert!(check_filtered_reserve_capacity(MAX_F32_SAMPLES_PER_FILE, 1, path).is_err());
+        assert!(
+            check_filtered_reserve_capacity(usize::MAX, usize::MAX, path).is_err(),
+            "saturating addition must not admit an overflowed reservation"
+        );
+    }
+
+    #[test]
+    fn upmix_releases_stale_post_swap_buffer() -> Result<(), PipelineError> {
+        struct CopyFilter;
+
+        impl AudioPcmFilter for CopyFilter {
+            type State = ();
+
+            fn is_active(&self) -> bool {
+                true
+            }
+
+            fn new_state(
+                &self,
+                _sample_rate: u32,
+                _channels: u16,
+                _speed_override: Option<f64>,
+            ) -> Result<Self::State, PipelineError> {
+                Ok(())
+            }
+
+            fn push(
+                &self,
+                _state: &mut Self::State,
+                pcm: &[f32],
+                out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                out.extend_from_slice(pcm);
+                Ok(())
+            }
+
+            fn finish(
+                &self,
+                _state: &mut Self::State,
+                _out: &mut Vec<f32>,
+            ) -> Result<(), PipelineError> {
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("filter-upmix");
+        let wav = dir.join("in.wav");
+        let out = dir.join("out.wav");
+        let data: Vec<u8> = (0..64_u16).flat_map(u16::to_le_bytes).collect();
+        let bytes = wav_bytes(&fmt_pcm(1, 48_000, 16), &data, &[]);
+        write_raw_wav(&wav, &bytes)?;
+        let item = item_direct_wav(wav, out.clone(), &bytes, 1, 48_000, 16);
+        let options = options_with(
+            AudioOutputFormat::Wav,
+            None,
+            Some(2),
+            AudioRateControl::Default,
+        );
+        let mut buf = AudioWorkerBuffer::new();
+        convert_item(
+            &item,
+            fastconv_domain::AudioExecutionMode::CpuWav,
+            &mut buf,
+            1,
+            &options,
+            &CopyFilter,
+        )?;
+        assert_eq!(wav_spec(&out)?.channels, 2);
+        assert!(
+            fs::metadata(&out)
+                .map_err(|source| PipelineError::Io {
+                    path: out.clone(),
+                    source,
+                })?
+                .len()
+                > 44,
+            "the upmixed WAV must carry samples, not just a header"
+        );
+        assert_eq!(
+            buf.resampled_f32.capacity(),
+            0,
+            "the post-swap decoded buffer must be released before the upmix"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -6564,6 +7275,7 @@ mod tests {
             &mut buf,
             1,
             &AudioEncodingOptions::default(),
+            &NoopAudioPcmFilter,
         )?;
         assert_eq!(buf.samples_f32.capacity(), 0);
         assert_eq!(buf.samples_i16.capacity(), 0);

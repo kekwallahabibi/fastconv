@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod audio_filter;
 mod frames;
 mod scale_filter;
 mod stack;
@@ -30,6 +31,7 @@ const GLOBAL_HELP: &str = r"Usage:
                  [--bitrate <rate> | --quality <0..=100>] [--sample-rate <hz>]
                  [--channels <1..=8>] [--bit-depth <8|16|24|32|f32>]
                  [--track <N>] [--threads <N>] [--backend <name>]
+                 [--speed <factor>] [--audio-speed <preserve-pitch|resample>]
   --codec: vorbis, opus, flac, aac, alac, pcm, mp3; ogg defaults to vorbis
            (also accepts opus/flac), m4a defaults to aac (also accepts alac).
   audio sources: wav/flac/mp3/ogg/opus/aac/m4a/alac/aiff, or an audio track
@@ -52,6 +54,7 @@ const GLOBAL_HELP: &str = r"Usage:
                  [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
                  [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
                     [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
+                     [--audio-speed <preserve-pitch|resample>]
   fastconv-fx help [command]
   fastconv-fx -V, --version
   fastconv-fx -h, --help
@@ -224,7 +227,10 @@ pub(crate) fn parse_probe_args(args: &[&str]) -> Result<ProbeCommand, String> {
         [] => Ok(ProbeCommand::Run),
         ["-h" | "--help"] => Ok(ProbeCommand::Help),
         ["-h" | "--help", ..] => Err("expected `fastconv-fx probe`".to_owned()),
-        [flag, ..] if flag.starts_with('-') => Err(format!("unknown flag '{flag}'")),
+        [flag, ..] if flag.starts_with('-') => {
+            Err(audio_filter::audio_speed_flag_rejection(flag, "probe")
+                .unwrap_or_else(|| format!("unknown flag '{flag}'")))
+        }
         _ => Err("expected `fastconv-fx probe`".to_owned()),
     }
 }
@@ -463,6 +469,9 @@ fn apply_convert_flag<'a>(
         }
         flag if flag.starts_with('-') => {
             if let Some(message) = temporal_filter::temporal_flag_rejection(flag, "convert") {
+                return Err(message);
+            }
+            if let Some(message) = audio_filter::audio_speed_flag_rejection(flag, "convert") {
                 return Err(message);
             }
             Err(format!("unknown flag '{flag}'"))

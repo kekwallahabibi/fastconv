@@ -10,6 +10,7 @@ use fastconv_domain::{
 };
 
 use crate::{
+    audio_filter::audio_speed_flag_rejection,
     flag_value_with_next, parse_backend, parse_target_format,
     scale_filter::{ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale},
 };
@@ -246,7 +247,10 @@ pub(crate) fn parse_frames_args(args: &[&str]) -> Result<FramesCommand, String> 
             "--to" | "--start" | "--end" | "--threads" | "--backend" => {
                 i = apply_io_flag(&mut state, args, i)?;
             }
-            other if other.starts_with('-') => return Err(format!("unknown flag '{other}'")),
+            other if other.starts_with('-') => {
+                return Err(audio_speed_flag_rejection(other, "frames")
+                    .unwrap_or_else(|| format!("unknown flag '{other}'")));
+            }
             value => {
                 state.positional.push(value);
                 i += 1;

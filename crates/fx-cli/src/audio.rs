@@ -1,10 +1,14 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use crate::{duplicate_flag, flag_value, parse_threads, scale_filter::scale_flag_rejection};
+use crate::{
+    audio_filter::{AudioSpeedFilterAdapter, consume_audio_speed_pair},
+    duplicate_flag, flag_value, parse_threads,
+    scale_filter::scale_flag_rejection,
+};
 use fastconv_domain::{
     AudioBitDepth, AudioFilterChain, AudioOptionChannels, AudioOptionSampleRate, AudioOutputFormat,
-    AudioRateControl, AudioTargetCodec, HardwareBackend, u64_to_f64,
+    AudioRateControl, AudioSpeedMode, AudioTargetCodec, HardwareBackend, SpeedFactor, u64_to_f64,
 };
 
 pub(crate) const AUDIO_HELP: &str = r"fastconv-fx audio - convert audio files
@@ -14,6 +18,7 @@ Usage:
                  [--bitrate <rate> | --quality <0..=100>] [--sample-rate <hz>]
                  [--channels <1..=8>] [--bit-depth <8|16|24|32|f32>]
                  [--track <N>] [--threads <N>] [--backend <name>]
+                  [--speed <factor>] [--audio-speed <preserve-pitch|resample>]
 
 Arguments:
   <source>              Source audio file, video file, or directory
@@ -52,7 +57,13 @@ Options:
   --track <N>           Zero-based audio track to extract (default 0). Only
                         meaningful for video sources; out-of-range indices and
                         pure-audio files with --track 1 are rejected.
-  --threads <N>         Number of parallel workers
+  --speed <factor>      Change playback speed without changing the sample rate
+                         (range 0.0625x..=64x). With --audio-speed preserve-pitch
+                         (default) the original pitch is kept with WSOLA; with
+                         resample the pitch shifts with speed. --speed=2x and
+                         --audio-speed=resample are also accepted.
+   --audio-speed <mode>  preserve-pitch (default) or resample; requires --speed.
+   --threads <N>         Number of parallel workers
   --backend <name>      cpu (default). Audio runs on CPU only; GPU backends
                         nvenc, vaapi, qsv, amf, videotoolbox, and vulkan are
                         rejected explicitly - no silent CPU fallback.
@@ -69,7 +80,7 @@ pub(crate) fn print_audio_help() {
     println!("{AUDIO_HELP}");
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AudioArgs {
     source: PathBuf,
     target: PathBuf,
@@ -82,9 +93,11 @@ pub(crate) struct AudioArgs {
     track: Option<usize>,
     threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
+    speed: Option<SpeedFactor>,
+    audio_speed_mode: AudioSpeedMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AudioCommand {
     Help,
     Run(AudioArgs),
@@ -161,10 +174,18 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
     let mut options = AudioOptionState::default();
     let mut threads = None;
     let mut backend = None;
+    let mut speed = None;
+    let mut audio_speed_mode = None;
     let mut index = 0_usize;
 
     while let Some(&arg) = args.get(index) {
         if let Some(next) = options.parse(arg, args, index)? {
+            index = next;
+            continue;
+        }
+        if let Some(next) =
+            consume_audio_speed_pair(arg, args, index, &mut speed, &mut audio_speed_mode)?
+        {
             index = next;
             continue;
         }
@@ -225,6 +246,10 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
         .map(fastconv_probe::parse_audio_track)
         .transpose()
         .map_err(|err| err.to_string())?;
+    if audio_speed_mode.is_some() && speed.is_none() {
+        return Err("--audio-speed requires --speed".to_owned());
+    }
+    let audio_speed_mode = audio_speed_mode.unwrap_or_default();
 
     Ok(AudioCommand::Run(AudioArgs {
         source: PathBuf::from(*source),
@@ -238,6 +263,8 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
         track,
         threads,
         backend: backend.unwrap_or(HardwareBackend::Cpu),
+        speed,
+        audio_speed_mode,
     }))
 }
 
@@ -265,10 +292,18 @@ pub(crate) fn run_audio(args: &AudioArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
-    fastconv_filters::validate_audio_batch_plan(&plan, &AudioFilterChain::default())
+    let audio_chain =
+        AudioFilterChain::new(args.speed, args.audio_speed_mode).map_err(|err| err.to_string())?;
+    fastconv_filters::validate_audio_batch_plan(&plan, &audio_chain)
         .map_err(|err| err.to_string())?;
 
-    let report = fastconv_pipeline::execute_audio_batch(&plan).map_err(|err| err.to_string())?;
+    let report = if let Some(speed) = args.speed.filter(|speed| !speed.is_unity()) {
+        let filter = AudioSpeedFilterAdapter::fixed(speed, args.audio_speed_mode);
+        fastconv_pipeline::execute_audio_batch_with_filter(&plan, &filter)
+            .map_err(|err| err.to_string())?
+    } else {
+        fastconv_pipeline::execute_audio_batch(&plan).map_err(|err| err.to_string())?
+    };
     println!(
         "converted {} audio file(s) [{} | {} thread(s)]: {:.2} MB -> {:.2} MB in {:.1} ms ({:.2} MB/s)",
         report.files_converted(),
@@ -346,6 +381,8 @@ mod tests {
                 track: None,
                 threads: None,
                 backend: HardwareBackend::Cpu,
+                speed: None,
+                audio_speed_mode: AudioSpeedMode::PreservePitch,
             })
         );
 
@@ -473,6 +510,28 @@ mod tests {
             quality.rate_control,
             AudioRateControl::Quality(AudioQuality::new(85).map_err(|err| err.to_string())?)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_audio_speed_flags_in_both_syntaxes() -> Result<(), String> {
+        let AudioCommand::Run(parsed) =
+            parse_audio_args(&["a", "b", "--speed", "2", "--audio-speed", "resample"])?
+        else {
+            return Err("expected a run command".to_owned());
+        };
+        assert_eq!(parsed.speed.map(SpeedFactor::get), Some(2.0));
+        assert_eq!(parsed.audio_speed_mode, AudioSpeedMode::Resample);
+        let AudioCommand::Run(parsed) =
+            parse_audio_args(&["a", "b", "--speed=0.5", "--audio-speed=preserve-pitch"])?
+        else {
+            return Err("expected a run command".to_owned());
+        };
+        assert_eq!(parsed.speed.map(SpeedFactor::get), Some(0.5));
+        assert_eq!(parsed.audio_speed_mode, AudioSpeedMode::PreservePitch);
+        assert!(parse_audio_args(&["a", "b", "--audio-speed", "resample"]).is_err());
+        assert!(parse_audio_args(&["a", "b", "--speed", "2", "--speed", "3"]).is_err());
+        assert!(parse_audio_args(&["a", "b", "--speed", "2", "--audio-speed", "x"]).is_err());
         Ok(())
     }
 

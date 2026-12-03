@@ -31,16 +31,18 @@ mod video_container;
 pub mod video_transcode;
 
 pub use audio::execute_audio_batch;
+pub use audio::execute_audio_batch_with_filter;
 pub use filter_hook::{
-    DecodedPixelFormat, NoopSpatialFilter, NoopTemporalFilter, Nv12Destination, Nv12Source,
-    PackedFilterResult, PackedFormat, PackedSource, RationalFps, SpatialFilter, TemporalEmission,
-    TemporalFrameTiming, TemporalStreamState, VideoTemporalFilter, Yuv420Destination, Yuv420Source,
+    AudioPcmFilter, DecodedPixelFormat, NoopAudioPcmFilter, NoopSpatialFilter, NoopTemporalFilter,
+    Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat, PackedSource, RationalFps,
+    SpatialFilter, TemporalEmission, TemporalFrameTiming, TemporalStreamState, VideoTemporalFilter,
+    Yuv420Destination, Yuv420Source,
 };
 pub use frames::{execute_frame_extraction, execute_frame_extraction_with_filter};
 pub use stack::{execute_frame_sequence, execute_frame_sequence_with_filter};
 pub use video_transcode::{
-    execute_video_transcode_batch, execute_video_transcode_batch_with_filter,
-    execute_video_transcode_batch_with_filters,
+    execute_video_transcode_batch, execute_video_transcode_batch_with_all_filters,
+    execute_video_transcode_batch_with_filter, execute_video_transcode_batch_with_filters,
 };
 
 /// True when this binary was built with NVENC support. The CLI passes this to
@@ -111,6 +113,10 @@ pub enum PipelineError {
     TemporalFilterFailed {
         reason: String,
     },
+    /// A caller-provided PCM audio filter failed or produced invalid output.
+    AudioFilterFailed {
+        reason: String,
+    },
 }
 
 impl fmt::Display for PipelineError {
@@ -164,6 +170,9 @@ impl fmt::Display for PipelineError {
             Self::TemporalFilterFailed { reason } => {
                 write!(f, "temporal filter failed: {reason}")
             }
+            Self::AudioFilterFailed { reason } => {
+                write!(f, "audio filter failed: {reason}")
+            }
         }
     }
 }
@@ -183,7 +192,8 @@ impl Error for PipelineError {
             | Self::NoFramesSelected(_)
             | Self::WorkerPanicked
             | Self::SpatialFilterFailed { .. }
-            | Self::TemporalFilterFailed { .. } => None,
+            | Self::TemporalFilterFailed { .. }
+            | Self::AudioFilterFailed { .. } => None,
         }
     }
 }
