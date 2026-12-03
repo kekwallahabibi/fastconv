@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod budget;
 pub mod filters;
 pub mod frames;
 pub mod hardware;
@@ -13,6 +14,11 @@ pub use audio::{
     AudioOptionSampleRate, AudioOutputFormat, AudioQuality, AudioRateControl, AudioSampleFormat,
     AudioStreamInfo, AudioTargetCodec, PcmWavLayout, VideoAudioContainer, aac_frame_capacity_bps,
     fnv1a64,
+};
+pub use budget::{
+    DEFAULT_MAX_ANIMATION_WORKERS, DEFAULT_MAX_CPU_VIDEO_FILE_WORKERS,
+    DEFAULT_MAX_DECODED_VIDEO_FRAME_POOL_BYTES, DEFAULT_MAX_HEAVY_IMAGE_WORKERS,
+    DEFAULT_MAX_SCRATCH_BYTES, ResourceBudget,
 };
 pub use filters::{
     AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FlipAxis, FpsMode, ImageFilterChain,
@@ -116,6 +122,11 @@ pub enum DomainError {
     InvalidCpuTopology {
         physical_cores: NonZeroUsize,
         logical_threads: NonZeroUsize,
+    },
+    /// A caller-supplied resource-budget cap was zero or absurdly large.
+    InvalidResourceBudget {
+        field: &'static str,
+        reason: &'static str,
     },
     ZeroDuration,
     InvalidDimensions {
@@ -479,6 +490,9 @@ impl fmt::Display for DomainError {
                 f,
                 "invalid CPU topology: logical threads ({logical_threads}) cannot be fewer than physical cores ({physical_cores})"
             ),
+            Self::InvalidResourceBudget { field, reason } => {
+                write!(f, "resource budget field '{field}' is invalid: {reason}")
+            }
             Self::ZeroDuration => f.write_str("benchmark duration must be greater than zero"),
             Self::InvalidDimensions { width, height } => {
                 write!(f, "image dimensions must be non-zero, got {width}x{height}")

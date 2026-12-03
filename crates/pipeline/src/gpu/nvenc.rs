@@ -3,7 +3,7 @@ mod enabled {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::ffi::{CStr, c_int, c_void};
-    use std::fs;
+    use std::io::Write;
     use std::num::{NonZeroU64, NonZeroUsize};
     use std::path::{Path, PathBuf};
     use std::ptr;
@@ -13,6 +13,8 @@ mod enabled {
     use std::thread;
     use std::time::Duration;
 
+    use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+    use crate::staging::StagingTarget;
     use cudarc::driver::{CudaContext, CudaStream, HostSlice, PinnedHostSlice, result, sys};
     use fastconv_domain::{
         GpuBackend, HardwareBackend, ImageBatchItem, ImageBatchPlan, ImageConversionReport,
@@ -327,11 +329,13 @@ mod enabled {
         qp.clamp(1, 51)
     }
 
-    pub(super) fn execute_heic_batch_with_filter<S: SpatialFilter>(
+    pub(super) fn execute_heic_batch_with_context<S: SpatialFilter, O: ExecutionObserver>(
         plan: &ImageBatchPlan,
         quality: ImageQuality,
         filter: &S,
+        ctx: &ExecutionContext<'_, O>,
     ) -> Result<ImageConversionReport, PipelineError> {
+        ctx.check_cancelled()?;
         let items = plan.items();
         let Some(first_item) = items.first() else {
             return Err(PipelineError::EmptyOutput(PathBuf::new()));
@@ -359,6 +363,11 @@ mod enabled {
                 ),
             }
         })?;
+        // Reject oversized filter workspaces before opening the GPU session,
+        // creating target directories or constructing any worker state.
+        for item in items {
+            enforce_heic_filter_workspace(filter, item, ctx.budget.max_scratch_bytes_usize())?;
+        }
         let qp = quality_to_hevc_qp(quality);
         // Open and verify the HEVC session up front so unsupported GPUs fail before touching I/O,
         // and reuse this live session directly for the first resolution run.
@@ -370,12 +379,33 @@ mod enabled {
         )?;
         precreate_target_directories(items)?;
 
-        let worker_threads = plan.effective_workers();
+        // A caller-supplied cap is a hard ceiling, not a performance-core
+        // preference: the desktop default itself resolves to 8 workers.
+        let mut worker_threads = plan.effective_workers();
+        let cap = ctx.budget.max_heavy_image_workers().get();
+        if worker_threads.get() > cap {
+            worker_threads = NonZeroUsize::new(cap).unwrap_or(worker_threads);
+        }
         let files_converted = NonZeroUsize::new(items.len())
             .ok_or_else(|| PipelineError::EmptyOutput(first_item.target().to_path_buf()))?;
+        let max_scratch_bytes = ctx.budget.max_scratch_bytes_usize();
+        let completed = AtomicU64::new(0);
+        let reporter = ProgressReporter::new(ctx.observer);
+        let total = u64::try_from(items.len()).unwrap_or(u64::MAX);
 
         let (total_input, total_output) = if items.len() == 1 || worker_threads.get() == 1 {
-            execute_sequential(&cuda_ctx, items, qp, Some(initial_session), filter)?
+            execute_sequential(
+                &cuda_ctx,
+                items,
+                qp,
+                Some(initial_session),
+                filter,
+                max_scratch_bytes,
+                ctx.observer,
+                &completed,
+                &reporter,
+                total,
+            )?
         } else {
             execute_overlapped(
                 &cuda_ctx,
@@ -384,6 +414,11 @@ mod enabled {
                 worker_threads.get(),
                 Some(initial_session),
                 filter,
+                max_scratch_bytes,
+                ctx.observer,
+                &completed,
+                &reporter,
+                total,
             )?
         };
 
@@ -524,19 +559,57 @@ mod enabled {
         open_hevc_session(cuda_ctx, width, height, qp)
     }
 
-    fn execute_sequential<S: SpatialFilter>(
+    /// Admit an item only when its active filter workspace fits the scratch cap.
+    ///
+    /// `new_state_with_max_bytes` cannot enforce a cap by itself for filters
+    /// that keep their own scratch outside the reusable destination buffer, so
+    /// the advertised upper bound is checked at the point of use as well.
+    fn enforce_heic_filter_workspace<S: SpatialFilter>(
+        filter: &S,
+        item: &ImageBatchItem,
+        max_scratch_bytes: usize,
+    ) -> Result<(), PipelineError> {
+        if !filter.is_active() {
+            return Ok(());
+        }
+        let src = item.dimensions();
+        let (dst_w, dst_h) = filter.target_dimensions(src.width().get(), src.height().get())?;
+        let workspace = filter.workspace_bytes(src.width().get(), src.height().get(), dst_w, dst_h);
+        let cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
+        if workspace > cap {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace} scratch bytes for {}x{}, exceeding the {cap}-byte budget",
+                    src.width().get(),
+                    src.height().get()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sequential HEIC loop needs the CUDA context, geometry, session, filter, scratch ceiling, observer and progress gate together"
+    )]
+    fn execute_sequential<S: SpatialFilter, O: ExecutionObserver>(
         cuda_ctx: &Arc<CudaContext>,
         items: &[ImageBatchItem],
         qp: u32,
         mut preopened: Option<ActiveHevcSession>,
         filter: &S,
+        max_scratch_bytes: usize,
+        observer: &O,
+        completed: &AtomicU64,
+        reporter: &ProgressReporter<'_, O>,
+        total: u64,
     ) -> Result<(u64, u64), PipelineError> {
         let mut file_bytes = Vec::new();
         let mut pixel_buf = Vec::new();
         let mut rgba_buf = Vec::new();
         let mut pitched_buf = Vec::new();
         let mut filter_buf = Vec::new();
-        let mut filter_state = filter.new_state();
+        let mut filter_state = filter.new_state_with_max_bytes(max_scratch_bytes);
         let mut total_in = 0_u64;
         let mut total_out = 0_u64;
         let target = |item: &ImageBatchItem| {
@@ -553,9 +626,13 @@ mod enabled {
             let (mut input, mut bitstream, pitch) = allocate_session_buffers(&active.session)?;
 
             while let Some(item) = items.get(idx) {
+                if observer.is_cancelled() {
+                    return Err(PipelineError::Cancelled);
+                }
                 if target(item)? != (width, height) {
                     break;
                 }
+                enforce_heic_filter_workspace(filter, item, max_scratch_bytes)?;
                 let frame = decode_to_rgba_frame(
                     idx,
                     item,
@@ -574,10 +651,13 @@ mod enabled {
                     item,
                     &frame,
                     &mut pitched_buf,
+                    observer,
                 )?;
                 rgba_buf = frame.rgba_bytes;
                 total_in = total_in.saturating_add(frame.input_file_bytes);
                 total_out = total_out.saturating_add(out_bytes);
+                let done = completed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                reporter.report(done, Some(total));
                 idx += 1;
             }
         }
@@ -585,13 +665,22 @@ mod enabled {
         Ok((total_in, total_out))
     }
 
-    fn execute_overlapped<S: SpatialFilter>(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the overlapped NVENC loop needs the CUDA context, items, session settings, worker count, filter, scratch ceiling and observer together"
+    )]
+    fn execute_overlapped<S: SpatialFilter, O: ExecutionObserver>(
         cuda_ctx: &Arc<CudaContext>,
         items: &[ImageBatchItem],
         qp: u32,
         worker_count: usize,
         preopened: Option<ActiveHevcSession>,
         filter: &S,
+        max_scratch_bytes: usize,
+        observer: &O,
+        completed: &AtomicU64,
+        reporter: &ProgressReporter<'_, O>,
+        total: u64,
     ) -> Result<(u64, u64), PipelineError> {
         let next_decode = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
@@ -611,7 +700,16 @@ mod enabled {
                 let failed_ref = &failed;
                 let pool_ref = &rgba_pool;
                 handles.push(scope.spawn(move || -> Result<(), PipelineError> {
-                    run_decode_worker(items, next_ref, failed_ref, pool_ref, &tx, filter)
+                    run_decode_worker(
+                        items,
+                        next_ref,
+                        failed_ref,
+                        pool_ref,
+                        &tx,
+                        filter,
+                        max_scratch_bytes,
+                        observer,
+                    )
                 }));
             }
             drop(tx_to_nvenc);
@@ -624,8 +722,16 @@ mod enabled {
                 rgba_pool: &rgba_pool,
                 total_in: &total_in,
                 total_out: &total_out,
+                observer,
             };
-            let enc_res = run_nvenc_stage(&enc_ctx, &rx_for_nvenc, preopened);
+            let enc_res = run_nvenc_stage(
+                &enc_ctx,
+                &rx_for_nvenc,
+                preopened,
+                completed,
+                reporter,
+                total,
+            );
             drop(rx_for_nvenc);
 
             let dec_res: Vec<Result<(), PipelineError>> = handles
@@ -647,24 +753,38 @@ mod enabled {
         ))
     }
 
-    fn run_decode_worker<S: SpatialFilter>(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each decode worker needs the queue, failure flag, pool, channel, filter, scratch ceiling and observer together"
+    )]
+    fn run_decode_worker<S: SpatialFilter, O: ExecutionObserver>(
         items: &[ImageBatchItem],
         next_decode: &AtomicUsize,
         failed: &AtomicBool,
         rgba_pool: &Mutex<Vec<Vec<u8>>>,
         tx_to_nvenc: &SyncSender<DecodedRgbaFrame>,
         filter: &S,
+        max_scratch_bytes: usize,
+        observer: &O,
     ) -> Result<(), PipelineError> {
         let mut file_bytes = Vec::new();
         let mut pixel_buf = Vec::new();
         let mut filter_buf = Vec::new();
-        let mut filter_state = filter.new_state();
+        let mut filter_state = filter.new_state_with_max_bytes(max_scratch_bytes);
 
         while !failed.load(Ordering::Relaxed) {
+            if observer.is_cancelled() {
+                failed.store(true, Ordering::Relaxed);
+                return Err(PipelineError::Cancelled);
+            }
             let idx = next_decode.fetch_add(1, Ordering::Relaxed);
             let Some(item) = items.get(idx) else {
                 break;
             };
+            if let Err(err) = enforce_heic_filter_workspace(filter, item, max_scratch_bytes) {
+                failed.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
             let rgba_buf = match pop_pooled_buf(rgba_pool) {
                 Ok(buf) => buf,
                 Err(err) => {
@@ -695,7 +815,7 @@ mod enabled {
         Ok(())
     }
 
-    struct NvencStageContext<'a> {
+    struct NvencStageContext<'a, O: ExecutionObserver> {
         cuda_ctx: &'a Arc<CudaContext>,
         items: &'a [ImageBatchItem],
         qp: u32,
@@ -703,12 +823,16 @@ mod enabled {
         rgba_pool: &'a Mutex<Vec<Vec<u8>>>,
         total_in: &'a AtomicU64,
         total_out: &'a AtomicU64,
+        observer: &'a O,
     }
 
-    fn run_nvenc_stage(
-        ctx: &NvencStageContext<'_>,
+    fn run_nvenc_stage<O: ExecutionObserver>(
+        ctx: &NvencStageContext<'_, O>,
         rx_for_nvenc: &Receiver<DecodedRgbaFrame>,
         mut preopened: Option<ActiveHevcSession>,
+        completed: &AtomicU64,
+        reporter: &ProgressReporter<'_, O>,
+        total: u64,
     ) -> Result<(), PipelineError> {
         let mut pitched_buf = Vec::new();
         let mut pending = rx_for_nvenc.recv().ok();
@@ -765,11 +889,14 @@ mod enabled {
                     item,
                     &frame,
                     &mut pitched_buf,
+                    ctx.observer,
                 ) {
                     Ok(out_bytes) => {
                         ctx.total_in
                             .fetch_add(frame.input_file_bytes, Ordering::Relaxed);
                         ctx.total_out.fetch_add(out_bytes, Ordering::Relaxed);
+                        let done = completed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                        reporter.report(done, Some(total));
                         if let Err(err) = push_pooled_buf(ctx.rgba_pool, frame.rgba_bytes) {
                             ctx.failed.store(true, Ordering::Relaxed);
                             return Err(err);
@@ -1107,7 +1234,11 @@ mod enabled {
         Ok((pitched_buf.as_slice(), expected_len))
     }
 
-    fn encode_into_session(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one HEIC encode needs the session, reusable GPU buffers, pitch, item, frame, scratch and cancellation observer together"
+    )]
+    fn encode_into_session<O: ExecutionObserver>(
         active: &ActiveHevcSession,
         input: &mut Buffer<'_>,
         bitstream: &mut Bitstream<'_>,
@@ -1115,6 +1246,7 @@ mod enabled {
         item: &ImageBatchItem,
         frame: &DecodedRgbaFrame,
         pitched_buf: &mut Vec<u8>,
+        observer: &O,
     ) -> Result<u64, PipelineError> {
         let (upload_slice, expected_len) = prepare_pitched_payload(
             &frame.rgba_bytes,
@@ -1166,10 +1298,17 @@ mod enabled {
             return Err(PipelineError::EmptyOutput(item.target().to_path_buf()));
         }
 
-        fs::write(item.target(), &heic_bytes).map_err(|source| PipelineError::Io {
-            path: item.target().to_path_buf(),
-            source,
-        })?;
+        // Publish through the shared staging gate: a cancellation observed here
+        // must leave the destination untouched. Preserve an existing target's
+        // permissions just like the CPU image paths do.
+        let (staging, mut file) = StagingTarget::create_for_image(item.target())?;
+        file.write_all(&heic_bytes)
+            .and_then(|()| file.flush())
+            .map_err(|source| PipelineError::Io {
+                path: item.target().to_path_buf(),
+                source,
+            })?;
+        staging.commit_with_permissions_if(file, observer)?;
 
         Ok(u64::try_from(heic_bytes.len()).unwrap_or(u64::MAX))
     }
@@ -3089,6 +3228,8 @@ mod enabled {
         disable_b_adapt: bool,
         filter: &S,
         temporal: &T,
+        max_scratch_bytes: usize,
+        frame_pool_cap: u64,
         on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
@@ -3153,13 +3294,17 @@ mod enabled {
                 // Hard cap on the per-frame source scratch buffer so a
                 // malformed header cannot force an unbounded allocation.
                 const SOURCE_NV12_MAX_BYTES: usize = 512 * 1024 * 1024;
-                let mut filter_state = filter.new_state();
+                let mut filter_state = filter.new_state_with_max_bytes(max_scratch_bytes);
                 let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
                 let mut emitted_frames = 0_u64;
                 let mut source_nv12 = Vec::new();
                 let mut destination = Nv12Destination::default();
                 // One bounded NV12 sizing helper for both packing branches: a
                 // malformed header must never drive an unbounded scratch resize.
+                let frame_cap = u64::try_from(SOURCE_NV12_MAX_BYTES)
+                    .unwrap_or(u64::MAX)
+                    .min(frame_pool_cap);
+                let scratch_cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
                 let checked_nv12_len =
                     |info: &DecodedFrameInfo| -> Result<(usize, usize, usize), PipelineError> {
                         let width = usize::try_from(info.width)
@@ -3167,10 +3312,23 @@ mod enabled {
                         let height = usize::try_from(info.height)
                             .map_err(|_| video_error("NVENC frame height exceeds usize"))?;
                         let length = nv12_buffer_len(info.width, info.height, width)?;
-                        if length > SOURCE_NV12_MAX_BYTES {
+                        if u64::try_from(length).unwrap_or(u64::MAX) > frame_cap {
                             return Err(video_error(format!(
-                                "NVENC source frame needs {length} bytes, exceeding the {SOURCE_NV12_MAX_BYTES} byte cap"
+                                "NVENC source frame needs {length} bytes, exceeding the {frame_cap} byte budget"
                             )));
+                        }
+                        // The filter's own scratch is charged against the same
+                        // ceiling before its state writes into the destination.
+                        if filter.is_active() {
+                            let (dst_w, dst_h) =
+                                filter.target_dimensions(info.width, info.height)?;
+                            let workspace =
+                                filter.workspace_bytes(info.width, info.height, dst_w, dst_h);
+                            if workspace > scratch_cap {
+                                return Err(video_error(format!(
+                                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                                )));
+                            }
                         }
                         Ok((width, height, length))
                     };
@@ -3313,12 +3471,18 @@ mod enabled {
         clippy::too_many_lines,
         reason = "mixed-resolution normalization and the pinned NVENC ring setup form one atomic producer"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "stack geometry, codec, filter, scratch and frame-pool ceilings and the per-frame hook are all explicit across feature-gated variants"
+    )]
     pub(super) fn encode_stack_nvenc_streaming_enabled<F, S>(
         frames: &[StackFrame],
         dimensions: ImageDimensions,
         stack_fps: StackFps,
         mode: VideoEncodeMode,
         filter: &S,
+        max_scratch_bytes: usize,
+        frame_pool_cap: u64,
         on_frame_encoded: F,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
@@ -3348,9 +3512,45 @@ mod enabled {
                 let mut pixel_buf = Vec::new();
                 let mut flat = Vec::new();
                 let mut filter_buf = Vec::new();
-                let mut filter_state = filter.new_state();
+                let mut filter_state = filter.new_state_with_max_bytes(max_scratch_bytes);
                 for (index, frame) in frames.iter().enumerate() {
                     let source_dimensions = frame.source_dimensions().unwrap_or(dimensions);
+                    // `decode_stack_frame_into` asks for the source's native
+                    // format, which can be packed RGB8 (3 B/px) or RGBA8
+                    // (4 B/px), not only NV12 (1.5 B/px). Bound the allocation
+                    // with the worst-case native pixel size before decoding;
+                    // an exact check after decode catches any larger buffer.
+                    let decoded_bytes = u64::from(source_dimensions.width().get())
+                        .saturating_mul(u64::from(source_dimensions.height().get()))
+                        .saturating_mul(4);
+                    if decoded_bytes > frame_pool_cap {
+                        return Err(PipelineError::DecodeFailed {
+                            path: frame.source().to_path_buf(),
+                            reason: format!(
+                                "stack frame needs up to {decoded_bytes} native decoded bytes, exceeding the {frame_pool_cap}-byte decoded frame budget"
+                            ),
+                        });
+                    }
+                    if filter.is_active() {
+                        let (dst_w, dst_h) = filter.target_dimensions(
+                            source_dimensions.width().get(),
+                            source_dimensions.height().get(),
+                        )?;
+                        let workspace = filter.workspace_bytes(
+                            source_dimensions.width().get(),
+                            source_dimensions.height().get(),
+                            dst_w,
+                            dst_h,
+                        );
+                        let scratch_cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
+                        if workspace > scratch_cap {
+                            return Err(PipelineError::SpatialFilterFailed {
+                                reason: format!(
+                                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                                ),
+                            });
+                        }
+                    }
                     if !filter.is_active() && source_dimensions != dimensions {
                         return Err(PipelineError::DecodeFailed {
                             path: frame.source().to_path_buf(),
@@ -3369,6 +3569,15 @@ mod enabled {
                         &mut file_bytes,
                         &mut pixel_buf,
                     )?;
+                    let native_bytes = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+                    if native_bytes > frame_pool_cap {
+                        return Err(PipelineError::DecodeFailed {
+                            path: frame.source().to_path_buf(),
+                            reason: format!(
+                                "stack frame decoded to {native_bytes} bytes, exceeding the {frame_pool_cap}-byte decoded frame budget"
+                            ),
+                        });
+                    }
                     let (format, decoded) = if filter.is_active() {
                         let result = filter.filter_packed(
                             &mut filter_state,
@@ -3809,14 +4018,39 @@ pub fn execute_heic_batch_with_filter<F: crate::filter_hook::SpatialFilter>(
     quality: ImageQuality,
     filter: &F,
 ) -> Result<ImageConversionReport, PipelineError> {
+    execute_heic_batch_with_context(
+        plan,
+        quality,
+        filter,
+        &crate::observer::ExecutionContext::desktop_default(),
+    )
+}
+
+/// Same NVENC HEIC batch under an explicit execution context.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] when the observer cancels, or the same
+/// errors as [`execute_heic_batch_with_filter`] otherwise.
+pub fn execute_heic_batch_with_context<
+    F: crate::filter_hook::SpatialFilter,
+    O: crate::observer::ExecutionObserver,
+>(
+    plan: &ImageBatchPlan,
+    quality: ImageQuality,
+    filter: &F,
+    ctx: &crate::observer::ExecutionContext<'_, O>,
+) -> Result<ImageConversionReport, PipelineError> {
     #[cfg(feature = "nvenc")]
     {
-        enabled::execute_heic_batch_with_filter(plan, quality, filter)
+        enabled::execute_heic_batch_with_context(plan, quality, filter, ctx)
     }
 
     #[cfg(not(feature = "nvenc"))]
     {
-        let _ = (plan, quality, filter);
+        // Feature stub: mark the arguments consumed rather than swallowing any
+        // result; the error below is the only outcome of this build.
+        let _ = (plan, quality, filter, ctx);
         Err(PipelineError::GpuBackendFailed {
             backend: GpuBackend::Nvenc,
             reason: "this fastconv binary was built without the 'nvenc' Cargo feature (rebuild with `--features nvenc` on an NVIDIA host)".to_owned(),
@@ -3854,6 +4088,10 @@ where
         0,
         filter,
         &crate::filter_hook::NoopTemporalFilter,
+        fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
+        fastconv_domain::ResourceBudget::desktop_default()
+            .max_decoded_video_frame_pool_bytes()
+            .get(),
         on_frame_encoded,
     )
 }
@@ -3878,6 +4116,8 @@ pub(crate) fn encode_video_nvenc_streaming_with_filters<F, S, T>(
     timeline_origin_us: i64,
     filter: &S,
     temporal: &T,
+    max_scratch_bytes: usize,
+    frame_pool_cap: u64,
     on_frame_encoded: F,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
@@ -3897,6 +4137,8 @@ where
             false,
             filter,
             temporal,
+            max_scratch_bytes,
+            frame_pool_cap,
             on_frame_encoded,
         )
     }
@@ -3912,6 +4154,8 @@ where
             timeline_origin_us,
             filter,
             temporal,
+            max_scratch_bytes,
+            frame_pool_cap,
             on_frame_encoded,
         );
         Err(PipelineError::GpuBackendFailed {
@@ -4025,12 +4269,19 @@ where
 // Without the `nvenc` feature the stub below hard-errors; the arguments exist
 // only for signature parity with the enabled build and are intentionally unused.
 #[cfg_attr(not(feature = "nvenc"), allow(unused_variables))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "stack geometry, codec, filter, both byte ceilings and the per-frame cancellation hook stay explicit across feature-gated variants"
+)]
 pub(crate) fn encode_stack_nvenc_streaming<F: crate::filter_hook::SpatialFilter>(
     frames: &[StackFrame],
     dimensions: ImageDimensions,
     stack_fps: StackFps,
     mode: VideoEncodeMode,
     filter: &F,
+    max_scratch_bytes: usize,
+    frame_pool_cap: u64,
+    on_frame_encoded: impl FnMut() -> Result<(), PipelineError>,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError> {
     #[cfg(feature = "nvenc")]
     {
@@ -4040,7 +4291,9 @@ pub(crate) fn encode_stack_nvenc_streaming<F: crate::filter_hook::SpatialFilter>
             stack_fps,
             mode,
             filter,
-            || Ok(()),
+            max_scratch_bytes,
+            frame_pool_cap,
+            on_frame_encoded,
         )
     }
 
@@ -4079,6 +4332,10 @@ where
         true,
         &crate::filter_hook::NoopSpatialFilter,
         &crate::filter_hook::NoopTemporalFilter,
+        fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
+        fastconv_domain::ResourceBudget::desktop_default()
+            .max_decoded_video_frame_pool_bytes()
+            .get(),
         on_frame_encoded,
     )
 }

@@ -41,6 +41,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::PipelineError;
 use crate::filter_hook::{AudioPcmFilter, NoopAudioPcmFilter};
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::staging::StagingTarget;
 use crate::video_bitstream::{
     PcmFormat, extract_flac_streaminfo_from_mkv_codec_private, parse_flac_streaminfo,
@@ -66,6 +67,13 @@ const MAX_PCM_BYTES_PER_BATCH: u64 = 1024 * 1024 * 1024;
 const MAX_F32_SAMPLES_PER_FILE: usize = 128 * 1024 * 1024;
 /// Mirrors the probe's bound on the WAV prefix covered by the layout fingerprint.
 const MAX_WAV_HEADER_FINGERPRINT_BYTES: u64 = 1024 * 1024;
+
+/// Effective per-file PCM ceiling for a batch's scratch budget. Preflight and
+/// every decode/growth check must use this same value so admitting an
+/// unknown-length stream cannot allow allocations past the budget.
+fn pcm_cap_from_scratch(scratch_cap: u64) -> u64 {
+    MAX_PCM_BYTES_PER_FILE.min(scratch_cap)
+}
 
 /// Rounds a frame count up after a validated, finite stretch factor. The
 /// saturating casts keep the estimate bounded even for an adversarial factor.
@@ -100,37 +108,39 @@ fn i32_sample_to_f32(value: i32) -> f32 {
 fn check_filtered_reserve_capacity(
     decoded_len: usize,
     expected_out: usize,
+    pcm_cap: u64,
     target: &Path,
 ) -> Result<(), PipelineError> {
-    if decoded_len.saturating_add(expected_out) > MAX_F32_SAMPLES_PER_FILE {
+    let max_samples = pcm_cap.saturating_div(4);
+    if u64::try_from(decoded_len.saturating_add(expected_out)).unwrap_or(u64::MAX) > max_samples {
         return Err(PipelineError::DecodeFailed {
             path: target.to_path_buf(),
-            reason: format!(
-                "filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
-            ),
+            reason: format!("filtered PCM exceeds the {pcm_cap}-byte per-file limit"),
         });
     }
     Ok(())
 }
 
 fn check_filtered_capacity(buf: &AudioWorkerBuffer, target: &Path) -> Result<(), PipelineError> {
+    let pcm_cap = buf.pcm_cap();
+    let max_samples = buf.max_f32_samples();
     let cap_error = || PipelineError::DecodeFailed {
         path: target.to_path_buf(),
-        reason: format!("filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"),
+        reason: format!("filtered PCM exceeds the {pcm_cap}-byte per-file limit"),
     };
     // The decoded input and the growing filter output are both live here.
     if buf
         .samples_f32
         .len()
         .saturating_add(buf.resampled_f32.len())
-        > MAX_F32_SAMPLES_PER_FILE
+        > max_samples
     {
         return Err(cap_error());
     }
     // `clear()` retains capacity across items, so a grown vector must never
     // keep more than the cap either; otherwise the next item starts with an
     // over-budget allocation even before its first push.
-    if buf.resampled_f32.capacity() > MAX_F32_SAMPLES_PER_FILE {
+    if buf.resampled_f32.capacity() > max_samples {
         return Err(cap_error());
     }
     Ok(())
@@ -145,6 +155,9 @@ pub struct AudioWorkerBuffer {
     samples_i32: Vec<i32>,
     resampled_f32: Vec<f32>,
     packet: Vec<u8>,
+    /// Per-file PCM ceiling from the active batch budget. Retained on the
+    /// reusable buffer so every decode and growth check sees the same cap.
+    pcm_cap_bytes: u64,
 }
 
 impl Default for AudioWorkerBuffer {
@@ -164,7 +177,24 @@ impl AudioWorkerBuffer {
             // Only Opus needs a packet staging buffer. Allocating it lazily keeps
             // workers that never encode Opus from pinning MAX_PACKET_BYTES each.
             packet: Vec::new(),
+            pcm_cap_bytes: MAX_PCM_BYTES_PER_FILE,
         }
+    }
+
+    /// Binds this worker's PCM buffers to the active budget. The batch preflight
+    /// estimates unknown-length inputs against the same effective cap.
+    #[must_use]
+    fn with_pcm_cap(mut self, scratch_cap: u64) -> Self {
+        self.pcm_cap_bytes = pcm_cap_from_scratch(scratch_cap);
+        self
+    }
+
+    fn pcm_cap(&self) -> u64 {
+        self.pcm_cap_bytes
+    }
+
+    fn max_f32_samples(&self) -> usize {
+        usize::try_from(self.pcm_cap_bytes.saturating_div(4)).unwrap_or(MAX_F32_SAMPLES_PER_FILE)
     }
 
     fn reset(&mut self) {
@@ -255,14 +285,18 @@ fn quantize_i32(sample: f32) -> i32 {
 
 /// Checks the post-transform sample count *before* any buffer is grown. Both resampling
 /// and channel remixing can increase the sample count, so neither may allocate first.
-fn checked_f32_capacity(frames: u64, channels: usize, path: &Path) -> Result<usize, PipelineError> {
+fn checked_f32_capacity(
+    frames: u64,
+    channels: usize,
+    path: &Path,
+    pcm_cap: u64,
+) -> Result<usize, PipelineError> {
     let samples = frames.saturating_mul(u64::try_from(channels.max(1)).unwrap_or(u64::MAX));
-    if samples > u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX) {
+    let max_samples = pcm_cap.saturating_div(4);
+    if samples > max_samples {
         return Err(PipelineError::EncodeFailed {
             path: path.to_path_buf(),
-            reason: format!(
-                "transformed PCM would exceed the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
-            ),
+            reason: format!("transformed PCM would exceed the {pcm_cap}-byte per-file limit"),
         });
     }
     Ok(usize::try_from(samples).unwrap_or(MAX_F32_SAMPLES_PER_FILE))
@@ -359,7 +393,12 @@ fn remix_channels_f32(
         });
     }
     let frames = buf.samples_f32.len() / from;
-    let capacity = checked_f32_capacity(u64::try_from(frames).unwrap_or(u64::MAX), to, path)?;
+    let capacity = checked_f32_capacity(
+        u64::try_from(frames).unwrap_or(u64::MAX),
+        to,
+        path,
+        buf.pcm_cap(),
+    )?;
     let input = std::mem::take(&mut buf.samples_f32);
     let mut output = Vec::with_capacity(capacity);
 
@@ -470,6 +509,7 @@ fn decode_opus(path: &Path, buf: &mut AudioWorkerBuffer) -> Result<(u32, usize),
         reason: format!("failed to create Opus trim state: {err}"),
     })?;
     let mut block = vec![0_f32; MAX_PACKET_SAMPLES * channels];
+    let pcm_cap = buf.pcm_cap();
     for packet in reader.packets() {
         let packet = packet.map_err(|err| PipelineError::DecodeFailed {
             path: path.to_path_buf(),
@@ -487,12 +527,10 @@ fn decode_opus(path: &Path, buf: &mut AudioWorkerBuffer) -> Result<(u32, usize),
             .unwrap_or(u64::MAX)
             .saturating_add(u64::try_from(kept.len()).unwrap_or(u64::MAX))
             .saturating_mul(4);
-        if pcm_bytes > MAX_PCM_BYTES_PER_FILE {
+        if pcm_bytes > pcm_cap {
             return Err(PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
-                reason: format!(
-                    "decoded PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
-                ),
+                reason: format!("decoded PCM exceeds the {pcm_cap}-byte per-file limit"),
             });
         }
         buf.samples_f32
@@ -543,7 +581,8 @@ fn decode_adts_aac(
 ) -> Result<(u32, usize), PipelineError> {
     // Read at most one byte past the PCM limit so an oversized file cannot spike RAM
     // before the incremental PCM check in the decode loop below.
-    let limit = MAX_PCM_BYTES_PER_FILE.saturating_add(1);
+    let pcm_cap = buf.pcm_cap();
+    let limit = pcm_cap.saturating_add(1);
     let mut limited = File::open(path)
         .map_err(|source| PipelineError::Io {
             path: path.to_path_buf(),
@@ -557,10 +596,10 @@ fn decode_adts_aac(
             path: path.to_path_buf(),
             source,
         })?;
-    if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_PCM_BYTES_PER_FILE {
+    if u64::try_from(data.len()).unwrap_or(u64::MAX) > pcm_cap {
         return Err(PipelineError::DecodeFailed {
             path: path.to_path_buf(),
-            reason: format!("AAC input exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"),
+            reason: format!("AAC input exceeds the {pcm_cap}-byte per-file limit"),
         });
     }
     let mut pos = skip_id3v2(path, &data)?;
@@ -623,12 +662,10 @@ fn decode_adts_aac(
                     .unwrap_or(u64::MAX)
                     .saturating_mul(4),
             );
-        if pcm_bytes > MAX_PCM_BYTES_PER_FILE {
+        if pcm_bytes > pcm_cap {
             return Err(PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
-                reason: format!(
-                    "decoded PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
-                ),
+                reason: format!("decoded PCM exceeds the {pcm_cap}-byte per-file limit"),
             });
         }
         buf.samples_f32.extend_from_slice(&frame.samples);
@@ -763,7 +800,8 @@ fn decode_symphonia(
             .bit_depth()
             .is_none_or(|depth| depth == AudioBitDepth::Int32);
     let sample_bytes = if direct_i16 { 2_u64 } else { 4_u64 };
-    let max_samples = usize::try_from(MAX_PCM_BYTES_PER_FILE / sample_bytes).unwrap_or(usize::MAX);
+    let pcm_cap = buf.pcm_cap();
+    let max_samples = usize::try_from(pcm_cap.saturating_div(sample_bytes)).unwrap_or(usize::MAX);
     let reserve = total_samples
         .map_or(0, |frames| usize::try_from(frames).unwrap_or(usize::MAX))
         .saturating_mul(channels)
@@ -824,9 +862,7 @@ fn decode_symphonia(
         if end > max_samples {
             return Err(PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
-                reason: format!(
-                    "decoded PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
-                ),
+                reason: format!("decoded PCM exceeds the {pcm_cap}-byte per-file limit"),
             });
         }
         if direct_i16 {
@@ -980,7 +1016,8 @@ fn decode_video_pcm_i32(
     let channels = usize::from(track.channels.unwrap_or(2).max(1));
     let rate = track.sample_rate.unwrap_or(0);
     let frame_bytes = channels.saturating_mul(4);
-    let max_samples = usize::try_from(MAX_PCM_BYTES_PER_FILE / 4).unwrap_or(usize::MAX);
+    let pcm_cap = buf.pcm_cap();
+    let max_samples = buf.max_f32_samples();
     let mut written = 0_usize;
     for packet in packets {
         if packet.data.len() % frame_bytes != 0 {
@@ -993,9 +1030,7 @@ fn decode_video_pcm_i32(
         if written.saturating_add(count) > max_samples {
             return Err(PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
-                reason: format!(
-                    "decoded PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
-                ),
+                reason: format!("decoded PCM exceeds the {pcm_cap}-byte per-file limit"),
             });
         }
         buf.samples_i32
@@ -1081,7 +1116,7 @@ fn decode_video_audio_track(
     if let Some(frames) = stream.total_samples() {
         let estimated = frames
             .saturating_mul(u64::from(stream.channels().get()))
-            .min(u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX));
+            .min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX));
         if let Ok(reserve) = usize::try_from(estimated)
             && reserve > buf.samples_f32.capacity()
         {
@@ -1117,15 +1152,21 @@ fn decode_video_audio_track(
             let new_frames = u64::try_from(new_samples)
                 .unwrap_or(u64::MAX)
                 .saturating_div(u64::from(channels.max(1)));
-            checked_f32_capacity(new_frames, usize::from(channels.max(1)), path)?;
+            checked_f32_capacity(
+                new_frames,
+                usize::from(channels.max(1)),
+                path,
+                buf.pcm_cap(),
+            )?;
             let added_bytes = u64::try_from(samples.len())
                 .unwrap_or(u64::MAX)
                 .saturating_mul(4);
-            if decoded_bytes.saturating_add(added_bytes) > MAX_PCM_BYTES_PER_FILE {
+            if decoded_bytes.saturating_add(added_bytes) > buf.pcm_cap() {
                 return Err(PipelineError::DecodeFailed {
                     path: path.to_path_buf(),
                     reason: format!(
-                        "decoded PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+                        "decoded PCM exceeds the {}-byte per-file limit",
+                        buf.pcm_cap()
                     ),
                 });
             }
@@ -1259,7 +1300,7 @@ pub(crate) fn decode_audio_source_f32(
     let frames = u64::try_from(buf.samples_f32.len())
         .unwrap_or(u64::MAX)
         .saturating_div(u64::try_from(channels_usize).unwrap_or(u64::MAX));
-    checked_f32_capacity(frames, channels_usize, path)?;
+    checked_f32_capacity(frames, channels_usize, path, buf.pcm_cap())?;
     if buf.samples_f32.is_empty() {
         return Err(PipelineError::EmptyOutput(path.to_path_buf()));
     }
@@ -1947,6 +1988,8 @@ fn resample_f32(
         // The encoder already consumes f32 interleaved at this rate.
         return Ok(());
     }
+    let pcm_cap = buf.pcm_cap();
+    let max_samples = buf.max_f32_samples();
     let input = std::mem::take(&mut buf.samples_f32);
     let fail = |reason: String| PipelineError::EncodeFailed {
         path: Path::new(label).to_path_buf(),
@@ -1972,7 +2015,7 @@ fn resample_f32(
         .saturating_mul(u64::from(to_rate))
         / u64::from(from_rate);
     // Check the grown sample count before reserving or extending any buffer.
-    let expected_cap = checked_f32_capacity(expected_u64, channels, Path::new(label))?;
+    let expected_cap = checked_f32_capacity(expected_u64, channels, Path::new(label), pcm_cap)?;
     let expected = usize::try_from(expected_u64)
         .unwrap_or(usize::MAX)
         .min(expected_cap);
@@ -1985,7 +2028,7 @@ fn resample_f32(
     let interleaved_reserve = needed
         .saturating_add(chunk_out)
         .saturating_mul(channels)
-        .min(MAX_F32_SAMPLES_PER_FILE);
+        .min(max_samples);
     buf.resampled_f32.clear();
     if buf.resampled_f32.capacity() < interleaved_reserve {
         buf.resampled_f32
@@ -2025,9 +2068,9 @@ fn resample_f32(
         in_storage = in_view.take_data();
         out_storage = out_view.take_data();
         let usable = written.saturating_mul(channels).min(out_storage.len());
-        if buf.resampled_f32.len().saturating_add(usable) > MAX_F32_SAMPLES_PER_FILE {
+        if buf.resampled_f32.len().saturating_add(usable) > max_samples {
             return Err(fail(format!(
-                "resampled PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+                "resampled PCM exceeds the {pcm_cap}-byte per-file limit"
             )));
         }
         buf.resampled_f32.extend_from_slice(&out_storage[..usable]);
@@ -2091,7 +2134,7 @@ fn encode_opus(
     // small, bounded slack above the decoded-PCM cap instead of rejecting a file
     // that fit before packet alignment; larger padding still fails up front.
     let padding_allowance = per_frame.saturating_mul(3);
-    let padded_limit = MAX_F32_SAMPLES_PER_FILE.saturating_add(padding_allowance);
+    let padded_limit = buf.max_f32_samples().saturating_add(padding_allowance);
     let padded_samples = usize::try_from(padded_samples)
         .ok()
         .and_then(|frames| frames.checked_mul(channels))
@@ -2099,7 +2142,8 @@ fn encode_opus(
         .ok_or_else(|| PipelineError::EncodeFailed {
             path: path.to_path_buf(),
             reason: format!(
-                "Opus packet padding would exceed the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+                "Opus packet padding would exceed the {}-byte per-file limit",
+                buf.pcm_cap()
             ),
         })?;
     buf.samples_f32.resize(padded_samples, 0.0_f32);
@@ -2772,8 +2816,9 @@ fn encode_aiff(
     )
 }
 
-fn encode_staged(
+fn encode_staged<O: ExecutionObserver>(
     item: &AudioBatchItem,
+    observer: &O,
     encode: impl FnOnce(&Path) -> Result<(), PipelineError>,
 ) -> Result<u64, PipelineError> {
     let target = item.target();
@@ -2787,7 +2832,7 @@ fn encode_staged(
         Ok(output_bytes)
     })();
     if result.is_ok() {
-        staging.commit()?;
+        staging.commit_if(observer)?;
     }
     result
 }
@@ -2806,7 +2851,11 @@ struct AudioSourcePcm {
     sample_format: AudioSampleFormat,
 }
 
-fn encode_audio(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the direct PCM path carries the item, target format, stream metadata, reusable buffers, settings and cancellation observer together"
+)]
+fn encode_audio<O: ExecutionObserver>(
     item: &AudioBatchItem,
     mode: fastconv_domain::AudioExecutionMode,
     rate: u32,
@@ -2814,6 +2863,7 @@ fn encode_audio(
     source: AudioSourcePcm,
     buf: &mut AudioWorkerBuffer,
     settings: &AudioEncodeSettings<'_>,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     let options = settings.options;
     let batch_workers = settings.batch_workers;
@@ -2836,7 +2886,7 @@ fn encode_audio(
     // Direct 16-bit FLAC input is widened one block at a time by
     // `BorrowedI16FlacSource`; no full-file `i32` copy is needed.
     let flac_bits = usize::from(depth.bits());
-    encode_staged(item, |temp| match mode {
+    encode_staged(item, observer, |temp| match mode {
         AudioExecutionMode::CpuWav => encode_wav(temp, rate, channels, depth, buf),
         AudioExecutionMode::CpuFlac => {
             encode_flac(temp, rate, channels, flac_bits, buf, batch_workers)
@@ -2858,15 +2908,16 @@ fn encode_audio(
     })
 }
 
-fn convert_pcm_wav_to_flac(
+fn convert_pcm_wav_to_flac<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     mode: AudioExecutionMode,
     buf: &mut AudioWorkerBuffer,
     batch_workers: usize,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     buf.reset();
-    encode_staged(item, |temp| {
+    encode_staged(item, observer, |temp| {
         let PcmWavStream {
             reader,
             channels,
@@ -3008,10 +3059,11 @@ fn wav_fast_eligible(
         && effective_sample_rate(codec, stream.rate, options) == stream.rate
 }
 
-fn convert_pcm_wav_to_aiff(
+fn convert_pcm_wav_to_aiff<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     _options: &AudioEncodingOptions,
+    observer: &O,
 ) -> Result<u64, PipelineError> {
     let depth = match stream.bits {
         16 => AudioBitDepth::Int16,
@@ -3036,7 +3088,7 @@ fn convert_pcm_wav_to_aiff(
         depth,
         sample_count,
     )?;
-    encode_staged(item, |temp| {
+    encode_staged(item, observer, |temp| {
         let file = File::create(temp).map_err(|source| PipelineError::Io {
             path: temp.to_path_buf(),
             source,
@@ -3085,14 +3137,15 @@ fn convert_pcm_wav_to_aiff(
 fn read_wav_s16le_f32(
     reader: &mut PcmWavChunkReader,
     out: &mut Vec<f32>,
+    pcm_cap: u64,
 ) -> Result<(), PipelineError> {
     let samples = u64::try_from(reader.total_samples)
         .unwrap_or(u64::MAX)
         .saturating_mul(u64::try_from(reader.channels).unwrap_or(u64::MAX));
-    if samples > u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX) {
+    if samples > pcm_cap.saturating_div(4) {
         return Err(PipelineError::DecodeFailed {
             path: reader.path.clone(),
-            reason: format!("WAV PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"),
+            reason: format!("WAV PCM exceeds the {pcm_cap}-byte per-file limit"),
         });
     }
     out.clear();
@@ -3105,10 +3158,12 @@ fn read_wav_s16le_f32(
     Ok(())
 }
 
-fn convert_pcm_wav_to_alac(
+fn convert_pcm_wav_to_alac<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
+    pcm_cap: u64,
     batch_workers: usize,
+    observer: &O,
 ) -> Result<Option<u64>, PipelineError> {
     let mut reader = PcmWavChunkReader::new(item.source(), stream);
     if reader.bits != 16 || !(1..=8).contains(&reader.channels) {
@@ -3118,10 +3173,10 @@ fn convert_pcm_wav_to_alac(
         .unwrap_or(u64::MAX)
         .saturating_mul(u64::try_from(reader.channels).unwrap_or(u64::MAX))
         .saturating_mul(2);
-    if byte_len > MAX_PCM_BYTES_PER_FILE {
+    if byte_len > pcm_cap {
         return Err(PipelineError::DecodeFailed {
             path: item.source().to_path_buf(),
-            reason: format!("WAV PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"),
+            reason: format!("WAV PCM exceeds the {pcm_cap}-byte per-file limit"),
         });
     }
     let mut pcm_bytes = Vec::with_capacity(usize::try_from(byte_len).unwrap_or(usize::MAX));
@@ -3132,7 +3187,7 @@ fn convert_pcm_wav_to_alac(
         .map_or(1, NonZeroUsize::get)
         .min(8);
     let inner_threads = (available / batch_workers.max(1)).max(1);
-    Ok(Some(encode_staged(item, |temp| {
+    Ok(Some(encode_staged(item, observer, |temp| {
         crate::m4a::encode_alac_m4a_le_bytes(
             temp,
             reader.rate,
@@ -3143,10 +3198,11 @@ fn convert_pcm_wav_to_alac(
     })?))
 }
 
-fn convert_pcm_wav_to_mp3(
+fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     options: &AudioEncodingOptions,
+    observer: &O,
 ) -> Result<Option<u64>, PipelineError> {
     let target_rate = stream.rate;
     if target_rate < 32_000
@@ -3168,7 +3224,7 @@ fn convert_pcm_wav_to_mp3(
     }
     let ch_u16 = u16::try_from(reader.channels).unwrap_or(u16::MAX);
     let config = mp3_config(options.rate_control());
-    Ok(Some(encode_staged(item, |temp| {
+    Ok(Some(encode_staged(item, observer, |temp| {
         let file = File::create(temp).map_err(|source| PipelineError::Io {
             path: temp.to_path_buf(),
             source,
@@ -3200,10 +3256,11 @@ fn convert_pcm_wav_to_mp3(
     })?))
 }
 
-fn convert_pcm_wav_to_vorbis(
+fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     options: &AudioEncodingOptions,
+    observer: &O,
 ) -> Result<Option<u64>, PipelineError> {
     let mut reader = PcmWavChunkReader::new(item.source(), stream);
     if reader.bits != 16 {
@@ -3229,7 +3286,7 @@ fn convert_pcm_wav_to_vorbis(
     let strategy = vorbis_strategy(options.rate_control())?;
     let channels = reader.channels;
     let frame_bytes = reader.frame_bytes;
-    Ok(Some(encode_staged(item, |temp| {
+    Ok(Some(encode_staged(item, observer, |temp| {
         let file = File::create(temp).map_err(|source| PipelineError::Io {
             path: temp.to_path_buf(),
             source,
@@ -3309,11 +3366,13 @@ fn convert_pcm_wav_to_vorbis(
 
 /// Encodes a canonical 16-bit WAV directly into planar `f32`, avoiding both
 /// symphonia's WAV decode and the encoder's interleaved-to-planar pass.
-fn convert_pcm_wav_to_aac(
+fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     mode: AudioExecutionMode,
     options: &AudioEncodingOptions,
+    pcm_cap: u64,
+    observer: &O,
 ) -> Result<Option<u64>, PipelineError> {
     let mut reader = PcmWavChunkReader::new(item.source(), stream);
     if reader.bits != 16 {
@@ -3325,10 +3384,10 @@ fn convert_pcm_wav_to_aac(
     let samples = u64::try_from(reader.total_samples)
         .unwrap_or(u64::MAX)
         .saturating_mul(u64::try_from(reader.channels).unwrap_or(u64::MAX));
-    if samples > u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX) {
+    if samples > pcm_cap.saturating_div(4) {
         return Err(PipelineError::DecodeFailed {
             path: item.source().to_path_buf(),
-            reason: format!("WAV PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"),
+            reason: format!("WAV PCM exceeds the {pcm_cap}-byte per-file limit"),
         });
     }
     let frames = reader.total_samples;
@@ -3372,7 +3431,7 @@ fn convert_pcm_wav_to_aac(
         })?;
     encoder.finish();
     let total_input_frames = u64::try_from(reader.total_samples).unwrap_or(u64::MAX);
-    Ok(Some(encode_staged(item, |temp| match mode {
+    Ok(Some(encode_staged(item, observer, |temp| match mode {
         AudioExecutionMode::CpuAac => write_aac_adts(temp, &mut encoder, ch_u16, reader.rate),
         AudioExecutionMode::CpuM4a => {
             let packets = drain_aac_packets(temp, &mut encoder)?;
@@ -3395,41 +3454,47 @@ fn convert_pcm_wav_to_aac(
 
 /// Dispatches a canonical PCM WAV to a codec-specific fast path. Returns `None`
 /// when the combination needs the generic decode/transform pipeline.
-fn convert_pcm_wav_to_encoded(
+fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     mode: AudioExecutionMode,
     options: &AudioEncodingOptions,
     buf: &mut AudioWorkerBuffer,
     batch_workers: usize,
+    observer: &O,
 ) -> Result<Option<u64>, PipelineError> {
     let codec = mode.codec();
     if !wav_fast_eligible(&stream, codec, options) {
         return Ok(None);
     }
     if stream.bits != 16 && mode == AudioExecutionMode::CpuAiff {
-        return Ok(Some(convert_pcm_wav_to_aiff(item, stream, options)?));
+        return Ok(Some(convert_pcm_wav_to_aiff(
+            item, stream, options, observer,
+        )?));
     }
     if stream.bits != 16 {
         return Ok(None);
     }
     match mode {
-        AudioExecutionMode::CpuAiff => Ok(Some(convert_pcm_wav_to_aiff(item, stream, options)?)),
+        AudioExecutionMode::CpuAiff => Ok(Some(convert_pcm_wav_to_aiff(
+            item, stream, options, observer,
+        )?)),
         AudioExecutionMode::CpuAlac | AudioExecutionMode::CpuM4aAlac => {
-            convert_pcm_wav_to_alac(item, stream, batch_workers)
+            convert_pcm_wav_to_alac(item, stream, buf.pcm_cap(), batch_workers, observer)
         }
-        AudioExecutionMode::CpuMp3 => convert_pcm_wav_to_mp3(item, stream, options),
-        AudioExecutionMode::CpuOgg => convert_pcm_wav_to_vorbis(item, stream, options),
+        AudioExecutionMode::CpuMp3 => convert_pcm_wav_to_mp3(item, stream, options, observer),
+        AudioExecutionMode::CpuOgg => convert_pcm_wav_to_vorbis(item, stream, options, observer),
         AudioExecutionMode::CpuAac | AudioExecutionMode::CpuM4a => {
-            convert_pcm_wav_to_aac(item, stream, mode, options)
+            convert_pcm_wav_to_aac(item, stream, mode, options, buf.pcm_cap(), observer)
         }
         AudioExecutionMode::CpuOpus | AudioExecutionMode::CpuOggOpus => {
             let mut reader = PcmWavChunkReader::new(item.source(), stream);
             let rate = reader.rate;
             let channels = reader.channels;
             buf.reset();
-            read_wav_s16le_f32(&mut reader, &mut buf.samples_f32)?;
-            let bytes = encode_staged(item, |temp| {
+            let pcm_cap = buf.pcm_cap();
+            read_wav_s16le_f32(&mut reader, &mut buf.samples_f32, pcm_cap)?;
+            let bytes = encode_staged(item, observer, |temp| {
                 encode_opus(temp, rate, channels, buf, batch_workers, options)
             })?;
             Ok(Some(bytes))
@@ -3444,13 +3509,19 @@ fn convert_pcm_wav_to_encoded(
     clippy::too_many_lines,
     reason = "The per-item path keeps decode, filter, encode and cancellation handling together so the bounded buffer lifecycle stays explicit"
 )]
-fn convert_item<F: AudioPcmFilter>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each item conversion needs the plan mode, reusable buffers, batch width, options, filter, scratch ceiling and observer in one place"
+)]
+fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
     item: &AudioBatchItem,
     mode: fastconv_domain::AudioExecutionMode,
     buf: &mut AudioWorkerBuffer,
     batch_workers: usize,
     options: &AudioEncodingOptions,
     filter: &F,
+    max_scratch_bytes: usize,
+    observer: &O,
 ) -> Result<(u64, u64), PipelineError> {
     let input_bytes = fs::metadata(item.source())
         .map_err(|source| PipelineError::Io {
@@ -3492,11 +3563,12 @@ fn convert_item<F: AudioPcmFilter>(
             )
             && stream.bits <= 24
         {
-            let output_bytes = convert_pcm_wav_to_flac(item, stream, mode, buf, batch_workers)?;
+            let output_bytes =
+                convert_pcm_wav_to_flac(item, stream, mode, buf, batch_workers, observer)?;
             return Ok((input_bytes, output_bytes));
         }
         if let Some(output_bytes) =
-            convert_pcm_wav_to_encoded(item, stream, mode, options, buf, batch_workers)?
+            convert_pcm_wav_to_encoded(item, stream, mode, options, buf, batch_workers, observer)?
         {
             return Ok((input_bytes, output_bytes));
         }
@@ -3527,11 +3599,12 @@ fn convert_item<F: AudioPcmFilter>(
             } else {
                 buf.samples_i16.len()
             };
-            if integers_len > MAX_F32_SAMPLES_PER_FILE {
+            if integers_len > buf.max_f32_samples() {
                 return Err(PipelineError::DecodeFailed {
                     path: item.target().to_path_buf(),
                     reason: format!(
-                        "filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit"
+                        "filtered PCM exceeds the {}-byte per-file limit",
+                        buf.pcm_cap()
                     ),
                 });
             }
@@ -3554,8 +3627,18 @@ fn convert_item<F: AudioPcmFilter>(
             }
         }
         let filter_channels = u16::try_from(current_channels).unwrap_or(u16::MAX);
+        if filter.is_active() {
+            let scratch = filter.scratch_bytes_upper_bound(rate, filter_channels);
+            if scratch > max_scratch_bytes {
+                return Err(PipelineError::AudioFilterFailed {
+                    reason: format!(
+                        "audio filter needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
+                    ),
+                });
+            }
+        }
         let mut state = filter
-            .new_state(rate, filter_channels, None)
+            .new_state_with_max_bytes(rate, filter_channels, None, max_scratch_bytes)
             .map_err(|err| PipelineError::AudioFilterFailed {
                 reason: err.to_string(),
             })?;
@@ -3570,14 +3653,15 @@ fn convert_item<F: AudioPcmFilter>(
                 u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
                 1.0 / filter.speed_factor(),
             )
-            .min(u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX)),
+            .min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)),
         )
-        .unwrap_or(MAX_F32_SAMPLES_PER_FILE);
+        .unwrap_or(buf.max_f32_samples());
         // The decoded input stays live while the reserve pins the expected
         // output, so reject their combined footprint before allocating.
         check_filtered_reserve_capacity(
             buf.samples_f32.len(),
             expected_out_samples,
+            buf.pcm_cap(),
             item.target(),
         )?;
         buf.resampled_f32
@@ -3656,6 +3740,7 @@ fn convert_item<F: AudioPcmFilter>(
             options,
             batch_workers,
         },
+        observer,
     )?;
     Ok((input_bytes, output_bytes))
 }
@@ -3909,15 +3994,26 @@ fn estimate_pcm_bytes(
     estimate_pcm_bytes_with_filter(item, codec, options, &NoopAudioPcmFilter)
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "Per-file admission sizing enumerates every coexisting PCM buffer phase (decode, filter, resample, remix, quantize) in one place so the per-file cap stays consistent with the batch budget"
-)]
+#[cfg(test)]
 fn estimate_pcm_bytes_with_filter<F: AudioPcmFilter>(
     item: &AudioBatchItem,
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
     filter: &F,
+) -> PcmEstimate {
+    estimate_pcm_bytes_for_budget(item, codec, options, filter, MAX_PCM_BYTES_PER_FILE)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Per-file admission sizing enumerates every coexisting PCM buffer phase (decode, filter, resample, remix, quantize) in one place so the per-file cap stays consistent with the batch budget"
+)]
+fn estimate_pcm_bytes_for_budget<F: AudioPcmFilter>(
+    item: &AudioBatchItem,
+    codec: AudioTargetCodec,
+    options: &AudioEncodingOptions,
+    filter: &F,
+    pcm_cap: u64,
 ) -> PcmEstimate {
     let stream = item.stream();
     // Scratch belongs to the filter state, which is created with the stream's
@@ -3934,18 +4030,19 @@ fn estimate_pcm_bytes_with_filter<F: AudioPcmFilter>(
         // per-file cap before decoding, and an unknown-length stream (e.g. AAC)
         // already estimates the full allowance. Adding scratch there would reject
         // every filtered streaming input before a single sample is decoded.
-        peak_bytes: MAX_PCM_BYTES_PER_FILE
-            .saturating_mul(2)
-            .saturating_add(scratch),
-        largest_buffer_bytes: MAX_PCM_BYTES_PER_FILE,
-        f32_capacity: MAX_PCM_BYTES_PER_FILE.saturating_add(scratch),
-        i16_capacity: MAX_PCM_BYTES_PER_FILE.saturating_div(2),
-        i32_capacity: MAX_PCM_BYTES_PER_FILE,
+        // The allowance is the active budget's cap, not the unconditional ceiling:
+        // decoding and every buffer growth enforce that same cap at runtime.
+        peak_bytes: pcm_cap.saturating_mul(2).saturating_add(scratch),
+        largest_buffer_bytes: pcm_cap,
+        f32_capacity: pcm_cap.saturating_add(scratch),
+        i16_capacity: pcm_cap.saturating_div(2),
+        i32_capacity: pcm_cap,
     };
     let Some(frames) = stream.total_samples() else {
         // A compressed file size is not a PCM frame count: probed AAC streams, for
-        // example, expose no decoded length. Reserve the full per-file allowance so
-        // unknown-length inputs cannot over-subscribe the batch memory budget.
+        // example, expose no decoded length. Reserve the batch's full allowance so
+        // unknown-length inputs cannot over-subscribe the memory budget, but do not
+        // reject a short file merely because its decoded length is unknown.
         return unknown;
     };
     let source_rate = stream.sample_rate().get();
@@ -4065,7 +4162,14 @@ fn resolve_worker_count(
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
 ) -> Result<usize, PipelineError> {
-    resolve_worker_count_with_filter(items, requested, codec, options, &NoopAudioPcmFilter)
+    resolve_worker_count_with_filter(
+        items,
+        requested,
+        codec,
+        options,
+        &NoopAudioPcmFilter,
+        MAX_PCM_BYTES_PER_FILE,
+    )
 }
 
 fn resolve_worker_count_with_filter<F: AudioPcmFilter>(
@@ -4074,21 +4178,23 @@ fn resolve_worker_count_with_filter<F: AudioPcmFilter>(
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
     filter: &F,
+    scratch_cap: u64,
 ) -> Result<usize, PipelineError> {
+    let pcm_cap = pcm_cap_from_scratch(scratch_cap);
     let estimates: Vec<PcmEstimate> = items
         .iter()
-        .map(|item| estimate_pcm_bytes_with_filter(item, codec, options, filter))
+        .map(|item| estimate_pcm_bytes_for_budget(item, codec, options, filter, pcm_cap))
         .collect();
     let largest_buffer = estimates
         .iter()
         .map(|estimate| estimate.largest_buffer_bytes)
         .max()
         .unwrap_or(0);
-    if largest_buffer > MAX_PCM_BYTES_PER_FILE {
+    if largest_buffer > pcm_cap {
         return Err(PipelineError::DecodeFailed {
             path: items[0].source().to_path_buf(),
             reason: format!(
-                "estimated PCM buffer {largest_buffer} bytes exceeds the {MAX_PCM_BYTES_PER_FILE} byte per-file limit"
+                "estimated PCM buffer {largest_buffer} bytes exceeds the {pcm_cap} byte per-file limit"
             ),
         });
     }
@@ -4121,25 +4227,39 @@ fn resolve_worker_count_with_filter<F: AudioPcmFilter>(
 }
 
 /// Shared queue, cancellation flag and totals owned by the batch coordinator.
-struct AudioWorkerShared<'a> {
+struct AudioWorkerShared<'a, O: ExecutionObserver> {
     next: &'a AtomicUsize,
+    /// Number of items that actually finished, independent of claim order.
+    completed: &'a AtomicUsize,
     abort: &'a AtomicBool,
     first_error: &'a Mutex<Option<PipelineError>>,
     input_total: &'a AtomicU64,
     output_total: &'a AtomicU64,
+    observer: &'a O,
+    reporter: &'a ProgressReporter<'a, O>,
 }
 
 /// Drains the shared work queue for one worker until it is empty or another worker fails.
-fn run_audio_worker<F: AudioPcmFilter>(
+fn run_audio_worker<F: AudioPcmFilter, O: ExecutionObserver>(
     items: &[AudioBatchItem],
     mode: fastconv_domain::AudioExecutionMode,
     options: &AudioEncodingOptions,
     batch_workers: usize,
-    shared: &AudioWorkerShared<'_>,
+    shared: &AudioWorkerShared<'_, O>,
     filter: &F,
+    max_scratch_bytes: usize,
 ) {
-    let mut buffer = AudioWorkerBuffer::new();
+    let mut buffer =
+        AudioWorkerBuffer::new().with_pcm_cap(u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX));
     loop {
+        if shared.observer.is_cancelled() {
+            if let Ok(mut guard) = shared.first_error.lock()
+                && guard.is_none()
+            {
+                *guard = Some(PipelineError::Cancelled);
+            }
+            break;
+        }
         if shared.abort.load(Ordering::Relaxed)
             || shared.first_error.lock().is_ok_and(|guard| guard.is_some())
         {
@@ -4147,10 +4267,29 @@ fn run_audio_worker<F: AudioPcmFilter>(
         }
         let index = shared.next.fetch_add(1, Ordering::Relaxed);
         let Some(item) = items.get(index) else { break };
-        match convert_item(item, mode, &mut buffer, batch_workers, options, filter) {
+        match convert_item(
+            item,
+            mode,
+            &mut buffer,
+            batch_workers,
+            options,
+            filter,
+            max_scratch_bytes,
+            shared.observer,
+        ) {
             Ok((in_bytes, out_bytes)) => {
                 shared.input_total.fetch_add(in_bytes, Ordering::Relaxed);
                 shared.output_total.fetch_add(out_bytes, Ordering::Relaxed);
+                // `index` is a queue claim, so a later item can finish first.
+                // Report the number of finished items instead.
+                let finished = shared
+                    .completed
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                shared.reporter.report(
+                    u64::try_from(finished).unwrap_or(u64::MAX),
+                    Some(u64::try_from(items.len()).unwrap_or(u64::MAX)),
+                );
             }
             Err(err) => {
                 if let Ok(mut guard) = shared.first_error.lock()
@@ -4187,27 +4326,85 @@ pub fn execute_audio_batch_with_filter<F: AudioPcmFilter>(
     plan: &AudioBatchPlan,
     filter: &F,
 ) -> Result<AudioConversionReport, PipelineError> {
+    execute_audio_batch_with_context(plan, filter, &ExecutionContext::desktop_default())
+}
+
+/// Same audio batch with a caller-provided progress/cancellation observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] when requested, otherwise the same
+/// errors as [`execute_audio_batch`].
+pub fn execute_audio_batch_with_observer<O: ExecutionObserver>(
+    plan: &AudioBatchPlan,
+    observer: &O,
+) -> Result<AudioConversionReport, PipelineError> {
+    execute_audio_batch_with_filter_and_observer(plan, &NoopAudioPcmFilter, observer)
+}
+
+/// Same audio batch with both a PCM filter and an observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as [`execute_audio_batch_with_observer`],
+/// plus any filter error.
+pub fn execute_audio_batch_with_filter_and_observer<F: AudioPcmFilter, O: ExecutionObserver>(
+    plan: &AudioBatchPlan,
+    filter: &F,
+    observer: &O,
+) -> Result<AudioConversionReport, PipelineError> {
+    let ctx = ExecutionContext::new(fastconv_domain::ResourceBudget::desktop_default(), observer);
+    execute_audio_batch_with_context(plan, filter, &ctx)
+}
+
+/// Budget- and observer-aware audio batch execution.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if decoding, filtering, encoding or writing fails,
+/// or if the observer requests cancellation.
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget admission, worker setup, sequential and parallel dispatch share one batch execution funnel"
+)]
+pub fn execute_audio_batch_with_context<F: AudioPcmFilter, O: ExecutionObserver>(
+    plan: &AudioBatchPlan,
+    filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<AudioConversionReport, PipelineError> {
+    ctx.check_cancelled()?;
     let started = Instant::now();
     let items = plan.items();
     let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
     let first_error: Mutex<Option<PipelineError>> = Mutex::new(None);
     let input_total = AtomicU64::new(0);
     let output_total = AtomicU64::new(0);
     let options = plan.options();
+    let reporter = ProgressReporter::from_context(ctx);
     let shared = AudioWorkerShared {
         next: &next,
+        completed: &completed,
         abort: &abort,
         first_error: &first_error,
         input_total: &input_total,
         output_total: &output_total,
+        observer: ctx.observer,
+        reporter: &reporter,
     };
+    let requested = plan
+        .effective_workers()
+        .get()
+        .min(ctx.budget.max_heavy_image_workers().get())
+        .max(1);
     let worker_count = resolve_worker_count_with_filter(
         items,
-        plan.effective_workers().get(),
+        requested,
         plan.mode().codec(),
         &options,
         filter,
+        ctx.budget.max_scratch_bytes().get(),
     )?;
     // Idle workers must not shrink the inner-encoder budget of the active files.
 
@@ -4226,6 +4423,7 @@ pub fn execute_audio_batch_with_filter<F: AudioPcmFilter>(
                         worker_count.min(items.len()),
                         shared,
                         filter,
+                        ctx.budget.max_scratch_bytes_usize(),
                     );
                 });
             match worker {
@@ -4282,6 +4480,7 @@ pub fn execute_audio_batch_with_filter<F: AudioPcmFilter>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observer::NoopObserver;
     use crate::video_codecs::{Yuv420Frame, YuvColor, encode_video_cpu};
     use crate::video_container::{ContainerMedia, mux_video};
     use crate::video_transcode::encode_audio_track;
@@ -4714,8 +4913,14 @@ mod tests {
                 .saturating_add(16 * 1024 * 1024)
         );
         assert!(estimate.f32_capacity > MAX_PCM_BYTES_PER_FILE);
-        let workers =
-            resolve_worker_count_with_filter(&items, 8, AudioTargetCodec::Pcm, &defaults, &filter);
+        let workers = resolve_worker_count_with_filter(
+            &items,
+            8,
+            AudioTargetCodec::Pcm,
+            &defaults,
+            &filter,
+            MAX_PCM_BYTES_PER_FILE,
+        );
         assert!(
             workers.is_ok(),
             "unknown-length filtered input must not be rejected before decoding: {workers:?}"
@@ -4753,6 +4958,7 @@ mod tests {
             AudioTargetCodec::Pcm,
             &options,
             &filter,
+            MAX_PCM_BYTES_PER_FILE,
         );
         assert!(workers.is_ok(), "speed-up must pass preflight: {workers:?}");
     }
@@ -4818,6 +5024,7 @@ mod tests {
             AudioTargetCodec::Pcm,
             &options,
             &filter,
+            MAX_PCM_BYTES_PER_FILE,
         );
         assert!(
             workers.is_ok(),
@@ -5894,14 +6101,21 @@ mod tests {
     #[test]
     fn checked_f32_capacity_rejects_oversized_transform_before_allocation() {
         let path = Path::new("cap.wav");
-        assert_eq!(checked_f32_capacity(1_000, 2, path).unwrap_or(0), 2_000);
-        assert_eq!(checked_f32_capacity(u64::MAX, 8, path).unwrap_or(0), 0);
-        assert!(checked_f32_capacity(u64::MAX, 8, path).is_err());
+        assert_eq!(
+            checked_f32_capacity(1_000, 2, path, MAX_PCM_BYTES_PER_FILE).unwrap_or(0),
+            2_000
+        );
+        assert_eq!(
+            checked_f32_capacity(u64::MAX, 8, path, MAX_PCM_BYTES_PER_FILE).unwrap_or(0),
+            0
+        );
+        assert!(checked_f32_capacity(u64::MAX, 8, path, MAX_PCM_BYTES_PER_FILE).is_err());
         assert!(
             checked_f32_capacity(
                 u64::try_from(MAX_F32_SAMPLES_PER_FILE).unwrap_or(u64::MAX) + 1,
                 1,
-                path
+                path,
+                MAX_PCM_BYTES_PER_FILE
             )
             .is_err()
         );
@@ -5914,9 +6128,10 @@ mod tests {
             format!("filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit");
         // 50M mono frames at 0.5x: each buffer fits on its own (50M and 100M
         // samples), but their combined 150M must be rejected before the reserve.
-        let err = check_filtered_reserve_capacity(50_000_000, 100_000_000, path)
-            .err()
-            .unwrap_or_else(|| unreachable!("combined reserve must be rejected"));
+        let err =
+            check_filtered_reserve_capacity(50_000_000, 100_000_000, MAX_PCM_BYTES_PER_FILE, path)
+                .err()
+                .unwrap_or_else(|| unreachable!("combined reserve must be rejected"));
         match err {
             PipelineError::DecodeFailed {
                 path: failed,
@@ -5927,10 +6142,22 @@ mod tests {
             }
             other => unreachable!("expected DecodeFailed, got {other:?}"),
         }
-        assert!(check_filtered_reserve_capacity(50_000_000, 78_000_000, path).is_ok());
-        assert!(check_filtered_reserve_capacity(MAX_F32_SAMPLES_PER_FILE, 1, path).is_err());
         assert!(
-            check_filtered_reserve_capacity(usize::MAX, usize::MAX, path).is_err(),
+            check_filtered_reserve_capacity(50_000_000, 78_000_000, MAX_PCM_BYTES_PER_FILE, path)
+                .is_ok()
+        );
+        assert!(
+            check_filtered_reserve_capacity(
+                MAX_F32_SAMPLES_PER_FILE,
+                1,
+                MAX_PCM_BYTES_PER_FILE,
+                path
+            )
+            .is_err()
+        );
+        assert!(
+            check_filtered_reserve_capacity(usize::MAX, usize::MAX, MAX_PCM_BYTES_PER_FILE, path)
+                .is_err(),
             "saturating addition must not admit an overflowed reservation"
         );
     }
@@ -5995,6 +6222,8 @@ mod tests {
             1,
             &options,
             &CopyFilter,
+            fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
+            &NoopObserver,
         )?;
         assert_eq!(wav_spec(&out)?.channels, 2);
         assert!(
@@ -7276,6 +7505,8 @@ mod tests {
             1,
             &AudioEncodingOptions::default(),
             &NoopAudioPcmFilter,
+            fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
+            &NoopObserver,
         )?;
         assert_eq!(buf.samples_f32.capacity(), 0);
         assert_eq!(buf.samples_i16.capacity(), 0);

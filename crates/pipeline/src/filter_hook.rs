@@ -16,7 +16,7 @@ use crate::PipelineError;
 use crate::video_container::ContainerPacket;
 
 pub use crate::decode::DecodedPixelFormat;
-pub use fastconv_domain::{TrimRange, YuvColor, YuvMatrix, YuvRange};
+pub use fastconv_domain::{ResourceBudget, TrimRange, YuvColor, YuvMatrix, YuvRange};
 
 /// Public name for the packed 8-bit pixel layouts a spatial filter may see.
 pub type PackedFormat = DecodedPixelFormat;
@@ -123,6 +123,15 @@ pub trait SpatialFilter: Send + Sync {
 
     /// Creates fresh state for one worker.
     fn new_state(&self) -> Self::State;
+
+    /// Creates fresh state for one worker bounded by `max_scratch_bytes`.
+    ///
+    /// Defaults to [`Self::new_state`]; budget-aware adapters wrapping
+    /// `fastconv_filters::SpatialProcessor::with_budget` override this so
+    /// filter-internal scratch obeys the active [`ResourceBudget`].
+    fn new_state_with_max_bytes(&self, _max_scratch_bytes: usize) -> Self::State {
+        self.new_state()
+    }
 
     /// Whether this filter performs any work. Inactive filters skip every hook.
     fn is_active(&self) -> bool;
@@ -715,6 +724,26 @@ pub trait AudioPcmFilter: Send + Sync {
         channels: u16,
         speed_override: Option<f64>,
     ) -> Result<Self::State, PipelineError>;
+
+    /// Creates fresh state for one stream bounded by `max_scratch_bytes`.
+    ///
+    /// Defaults to [`Self::new_state`]; budget-aware adapters wrapping
+    /// `fastconv_filters::AudioSpeedProcessor::with_budget` override this so
+    /// audio-speed scratch obeys the active [`ResourceBudget`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::AudioFilterFailed`] when the default
+    /// [`Self::new_state`] rejects the configuration.
+    fn new_state_with_max_bytes(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+        speed_override: Option<f64>,
+        _max_scratch_bytes: usize,
+    ) -> Result<Self::State, PipelineError> {
+        self.new_state(sample_rate, channels, speed_override)
+    }
 
     /// Feeds one frame-aligned interleaved block, appending produced output.
     ///

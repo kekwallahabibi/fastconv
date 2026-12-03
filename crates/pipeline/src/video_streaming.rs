@@ -1283,6 +1283,8 @@ pub(crate) struct CpuVideoStreamEncoder {
     fps_den: u32,
     external_working_bytes: u64,
     memory_cap_bytes: u64,
+    /// Optional caller-supplied worker ceiling (mobile/performance-core budgets).
+    worker_cap: Option<usize>,
     /// Codec working set plus pool frames admitted at initialization, so a
     /// larger decoded geometry can be re-checked against the same cap later.
     admitted_internal_bytes: u64,
@@ -1317,6 +1319,7 @@ impl CpuVideoStreamEncoder {
             fps_den,
             external_working_bytes,
             memory_cap_bytes,
+            worker_cap: None,
             admitted_internal_bytes: 0,
             geometry: None,
             backend: Backend::Uninitialized,
@@ -1324,6 +1327,12 @@ impl CpuVideoStreamEncoder {
             pending_timings: VecDeque::new(),
             last_timing: None,
         }
+    }
+
+    /// Caps every internal worker pool to the caller's resource budget.
+    pub(crate) fn with_worker_cap(mut self, worker_cap: usize) -> Self {
+        self.worker_cap = Some(worker_cap.max(1));
+        self
     }
 
     /// Creates an encoder with the standard 256 MiB cap.
@@ -1515,9 +1524,10 @@ impl CpuVideoStreamEncoder {
             .saturating_sub(working)
             .checked_div(one_frame)
             .unwrap_or(0);
+        let worker_limit = self.worker_cap.unwrap_or(8);
         Ok(usize::try_from(affordable)
             .unwrap_or(usize::MAX)
-            .clamp(1, 8))
+            .clamp(1, worker_limit))
     }
 
     #[allow(
@@ -1604,10 +1614,11 @@ impl CpuVideoStreamEncoder {
                 encoder_config.max_key_frame_interval = 120;
                 encoder_config.speed_settings = SpeedSettings::from_preset(8);
                 encoder_config.low_latency = true;
+                let thread_cap = self.worker_cap.unwrap_or(4);
                 let mut threads = thread::available_parallelism()
                     .unwrap_or(NonZeroUsize::MIN)
                     .get()
-                    .clamp(1, 4);
+                    .clamp(1, thread_cap);
                 // rav1e retains up to eight reconstructed frames in each of two
                 // reference-frame sets (the second for lookahead), and its
                 // frames carry a padded border. Charge both sets at padded size
@@ -1845,10 +1856,11 @@ impl CpuVideoStreamEncoder {
         let per_worker = u64::try_from(config.memory_estimate().total)
             .unwrap_or(u64::MAX)
             .saturating_add(H264_WORKER_OUTPUT_HEADROOM_BYTES);
+        let worker_cap = self.worker_cap.unwrap_or(8);
         let mut workers = thread::available_parallelism()
             .unwrap_or(NonZeroUsize::MIN)
             .get()
-            .clamp(1, 8);
+            .clamp(1, worker_cap);
         // At 1080p60 four workers cost ~25 MiB each (~100 MiB total), leaving
         // ~50 recycled frame slots inside the 256 MiB cap — well over a full
         // GOP, so decode overlaps with several concurrent GOP workers. The cap

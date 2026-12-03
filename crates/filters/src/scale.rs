@@ -14,6 +14,7 @@ use std::mem::size_of;
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use fastconv_domain::ResourceBudget;
 
 /// Default per-resizer byte cap: 512 MiB of scratch buffers.
 pub const DEFAULT_MAX_SCALE_BUFFER_BYTES: usize = 512 * 1024 * 1024;
@@ -721,6 +722,12 @@ impl PackedResizer {
         Self::with_max_buffer_bytes(DEFAULT_MAX_SCALE_BUFFER_BYTES)
     }
 
+    /// Creates a resizer whose scratch cap comes from a validated [`ResourceBudget`].
+    #[must_use]
+    pub fn with_budget(budget: &ResourceBudget) -> Self {
+        Self::with_max_buffer_bytes(budget.max_scratch_bytes_usize())
+    }
+
     /// Creates a resizer with a custom scratch cap.
     #[must_use]
     pub fn with_max_buffer_bytes(max_buffer_bytes: usize) -> Self {
@@ -905,6 +912,12 @@ impl Yuv420Resizer {
     #[must_use]
     pub fn new() -> Self {
         Self::with_max_buffer_bytes(DEFAULT_MAX_SCALE_BUFFER_BYTES)
+    }
+
+    /// Creates a resizer whose scratch cap comes from a validated [`ResourceBudget`].
+    #[must_use]
+    pub fn with_budget(budget: &ResourceBudget) -> Self {
+        Self::with_max_buffer_bytes(budget.max_scratch_bytes_usize())
     }
 
     /// Creates a resizer with a custom scratch cap.
@@ -1503,6 +1516,29 @@ mod tests {
         filter_support, plan_backend_buffers, resize_exact, resize_workspace_upper_bound,
         yuv_workspace_bytes,
     };
+    use fastconv_domain::{DomainError, ResourceBudget};
+
+    #[test]
+    fn with_budget_caps_both_resizers() -> Result<(), DomainError> {
+        let budget = ResourceBudget::new(8, 8, 2, 4096, 4096, true)?;
+        assert_eq!(PackedResizer::with_budget(&budget).max_buffer_bytes(), 4096);
+        assert_eq!(Yuv420Resizer::with_budget(&budget).max_buffer_bytes(), 4096);
+        let desktop = ResourceBudget::desktop_default();
+        assert_eq!(
+            PackedResizer::with_budget(&desktop).max_buffer_bytes(),
+            DEFAULT_MAX_SCALE_BUFFER_BYTES
+        );
+        assert_eq!(
+            Yuv420Resizer::with_budget(&desktop).max_buffer_bytes(),
+            DEFAULT_MAX_SCALE_BUFFER_BYTES
+        );
+        // A tighter budget must never be widened by the resizer's own default.
+        assert!(
+            PackedResizer::with_budget(&budget).max_buffer_bytes()
+                < PackedResizer::new().max_buffer_bytes()
+        );
+        Ok(())
+    }
 
     fn filled(format: PackedPixelFormat, width: u32, height: u32) -> Vec<u8> {
         let len = usize::try_from(width).unwrap_or(0)

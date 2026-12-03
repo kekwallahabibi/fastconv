@@ -50,6 +50,7 @@ use crate::filter_hook::{
     SpatialFilter, TemporalEmission, TrimRange, VideoTemporalFilter, Yuv420Destination,
     Yuv420Source, estimate_source_rational_fps,
 };
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::staging::StagingTarget;
 use crate::video_anim::{self, AnimFrameInfo};
 use crate::video_bitstream::{
@@ -82,7 +83,6 @@ const MP3_RATES: [u32; 9] = [
 ];
 /// CPU video encoding is memory hungry (especially AV1/VP9), so at most two
 /// files are transcoded in parallel regardless of the requested worker count.
-const MAX_CPU_FILE_WORKERS: usize = 2;
 /// Non-streaming paths (animation, PCM and full-clip helpers) still retain
 /// decoded bytes per track, so cap them explicitly instead of exhausting RAM.
 /// The CPU video transcode path streams through a bounded recycled frame pool
@@ -2915,7 +2915,7 @@ impl StreamingAudioEncoder {
 }
 
 /// Per-track handoff state shared by the worker and the muxing thread.
-struct AudioStreamContext<'a> {
+struct AudioStreamContext<'a, O: ExecutionObserver> {
     new_index: usize,
     rebase: Option<(i64, i64)>,
     /// AVI stores one constant sample count per Opus stream; its muxer rejects
@@ -2923,6 +2923,9 @@ struct AudioStreamContext<'a> {
     constant_opus_tail: bool,
     cancelled: &'a AtomicBool,
     audio_tx: &'a SyncSender<AudioWorkerEvent>,
+    /// Caller cancellation, checked at PCM chunk boundaries so a copy-only
+    /// video job cannot leave a long audio encode running unnoticed.
+    observer: &'a O,
 }
 
 /// Shared streaming audio encoder core. `feed` supplies normalized `f32`
@@ -2937,14 +2940,15 @@ struct AudioStreamContext<'a> {
     clippy::too_many_arguments,
     reason = "The shared encode core owns the decoder, resampler, mixer and queue handshake so their bounded lifecycle stays explicit"
 )]
-fn transcode_pcm_audio_stream<F, A: AudioPcmFilter>(
+fn transcode_pcm_audio_stream<F, A: AudioPcmFilter, O: ExecutionObserver>(
     path: &Path,
     target: TargetAudioCodec,
     config: AudioEncodeConfig,
     presentation_edit: Option<TrackPresentation>,
-    ctx: &AudioStreamContext<'_>,
+    ctx: &AudioStreamContext<'_, O>,
     feed: F,
     audio_filter: &A,
+    max_scratch_bytes: usize,
     effective_speed: f64,
     trim_origin_us: i64,
 ) -> Result<(), PipelineError>
@@ -2974,6 +2978,9 @@ where
     let mut trim_kept_frames = 0_u64;
 
     let queue_batch = |batch: &mut Vec<ContainerPacket>| {
+        if ctx.observer.is_cancelled() {
+            cancelled.store(true, Ordering::Release);
+        }
         if batch.is_empty() || cancelled.load(Ordering::Acquire) {
             return;
         }
@@ -2999,6 +3006,9 @@ where
                        channels: u16,
                        first_frame_index: u64|
      -> Result<(), PipelineError> {
+        if ctx.observer.is_cancelled() {
+            cancelled.store(true, Ordering::Release);
+        }
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -3045,9 +3055,22 @@ where
                 to_rate,
             )?);
             if run_filter {
+                let scratch = audio_filter.scratch_bytes_upper_bound(rate, channels);
+                if scratch > max_scratch_bytes {
+                    return Err(PipelineError::AudioFilterFailed {
+                        reason: format!(
+                            "audio filter needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
+                        ),
+                    });
+                }
                 filter_state = Some(
                     audio_filter
-                        .new_state(rate, channels, Some(effective_speed))
+                        .new_state_with_max_bytes(
+                            rate,
+                            channels,
+                            Some(effective_speed),
+                            max_scratch_bytes,
+                        )
                         .map_err(|err| PipelineError::AudioFilterFailed {
                             reason: err.to_string(),
                         })?,
@@ -3225,16 +3248,17 @@ where
     clippy::too_many_arguments,
     reason = "The source-track path forwards the same explicit codec, timing and filter context as the shared encode core"
 )]
-fn transcode_audio_track_streaming<A: AudioPcmFilter>(
+fn transcode_audio_track_streaming<A: AudioPcmFilter, O: ExecutionObserver>(
     path: &Path,
     source_track: &ContainerTrack,
     track_packets: &[ContainerPacket],
     target: TargetAudioCodec,
     config: AudioEncodeConfig,
-    ctx: &AudioStreamContext<'_>,
+    ctx: &AudioStreamContext<'_, O>,
     track_origin: i64,
     timeline_origin: i64,
     audio_filter: &A,
+    max_scratch_bytes: usize,
     effective_speed: f64,
     speed_changed: bool,
 ) -> Result<(), PipelineError> {
@@ -3322,6 +3346,7 @@ fn transcode_audio_track_streaming<A: AudioPcmFilter>(
             )
         },
         audio_filter,
+        max_scratch_bytes,
         effective_speed,
         if trim.is_some() {
             // The trim selector uses the original decoded grid: sample `n`
@@ -3341,15 +3366,16 @@ fn transcode_audio_track_streaming<A: AudioPcmFilter>(
     clippy::too_many_arguments,
     reason = "The external-audio path forwards the same explicit codec, timing and filter context as the shared encode core"
 )]
-fn transcode_external_audio_stream<A: AudioPcmFilter>(
+fn transcode_external_audio_stream<A: AudioPcmFilter, O: ExecutionObserver>(
     path: &Path,
     pcm: &[f32],
     rate: u32,
     channels: u16,
     target: TargetAudioCodec,
     config: AudioEncodeConfig,
-    ctx: &AudioStreamContext<'_>,
+    ctx: &AudioStreamContext<'_, O>,
     audio_filter: &A,
+    max_scratch_bytes: usize,
     effective_speed: f64,
 ) -> Result<(), PipelineError> {
     let channels_usize = usize::from(channels);
@@ -3381,6 +3407,7 @@ fn transcode_external_audio_stream<A: AudioPcmFilter>(
             Ok(())
         },
         audio_filter,
+        max_scratch_bytes,
         effective_speed,
         0,
     )
@@ -4215,7 +4242,7 @@ fn apply_frame_presentation_edit(
     clippy::too_many_lines,
     reason = "source-container dispatch, shared file timeline and frame staging share one decode pass"
 )]
-fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
+fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: ExecutionObserver>(
     item: &VideoTranscodeItem,
     tag: usize,
     frame_workers: usize,
@@ -4224,6 +4251,10 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
     temporal: &T,
     media: &ContainerMedia,
     timeline_origin: i64,
+    observer: &O,
+    budget: &fastconv_domain::ResourceBudget,
+    memory_cap: u64,
+    anim_worker_cap: usize,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
     let source = item.source();
     let target = item.target();
@@ -4255,6 +4286,19 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
         .position(|track| track.codec.is_video())
         .ok_or_else(|| decode_error(source, "source has no video track to encode"))?;
     let track = &media.tracks[video_index];
+    // A tighter budget must cap the animation working set even though the
+    // animation encoder has no worker-owned pool of its own.
+    let frame_bytes = u64::from(track.width.unwrap_or(0))
+        .saturating_mul(u64::from(track.height.unwrap_or(0)))
+        .saturating_mul(4);
+    if frame_bytes > memory_cap {
+        return Err(decode_error(
+            source,
+            format!(
+                "animation frame needs {frame_bytes} bytes, exceeding the {memory_cap}-byte budget"
+            ),
+        ));
+    }
     let mut packets: Vec<ContainerPacket> = media
         .packets
         .iter()
@@ -4287,6 +4331,9 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
     let emitted_frames = std::cell::Cell::new(0_u64);
     let mut next_emission =
         |source_pts_us: i64, duration_us: u64| -> Result<Option<TemporalEmission>, PipelineError> {
+            if observer.is_cancelled() {
+                return Err(PipelineError::Cancelled);
+            }
             if temporal_active {
                 // `--trim` compares against the shared file timeline, so feed
                 // the clock the raw source PTS minus that one file origin.
@@ -4305,13 +4352,16 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
                 Ok(None)
             }
         };
+    let animation_workers = frame_workers.min(anim_worker_cap).max(1);
     let written = video_anim::encode_animation_stream_with_filters(
         format,
         quality,
-        frame_workers,
+        animation_workers,
         loop_count,
         staging.file()?,
         filter,
+        budget,
+        observer,
         |sink| match item.input_format() {
             VideoContainerFormat::Gif => {
                 video_anim::decode_gif_frames_streaming_pixels(source, |info, rgb| {
@@ -4403,7 +4453,7 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter>(
             reason: format!("trim {trim} selects no animation frames from this source"),
         });
     }
-    staging.commit()?;
+    staging.commit_if(observer)?;
     // Animation output decodes frames even though it has no video encode job.
     decoded_video.push(item.decode_mode());
     Ok((written, input_size(source), input_size(target), None))
@@ -4601,6 +4651,7 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     packets: &[ContainerPacket],
     filter: &F,
     temporal: &T,
+    budget: &fastconv_domain::ResourceBudget,
     timeline_origin: i64,
 ) -> Result<Vec<Yuv420Frame>, PipelineError> {
     // Decode the visible span only, but keep pre-edit reference packets so
@@ -4652,13 +4703,21 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     let source_working_bytes = streaming_source_working_bytes(src_width, src_height);
     enforce_decoded_budget(source, source_working_bytes)?;
     let workspace_bytes = filter.workspace_bytes(src_width, src_height, dst_width, dst_height);
+    if filter.is_active() && workspace_bytes > budget.max_scratch_bytes().get() {
+        return Err(PipelineError::SpatialFilterFailed {
+            reason: format!(
+                "spatial filter needs {workspace_bytes} scratch bytes, exceeding the {}-byte budget",
+                budget.max_scratch_bytes().get()
+            ),
+        });
+    }
     let estimated_target = estimated_plane_bytes(dst_width, dst_height, estimated)
         .saturating_add(source_working_bytes)
         .saturating_add(workspace_bytes);
     enforce_decoded_budget(source, estimated_target)?;
 
     let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
-    let mut filter_state = filter.new_state();
+    let mut filter_state = filter.new_state_with_max_bytes(budget.max_scratch_bytes_usize());
     let mut destination = Yuv420Destination::default();
     let mut frames = Vec::new();
     let mut retained_bytes = 0_u64;
@@ -4754,8 +4813,17 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
 }
 
 // Track-by-track dispatch keeps copy/encode decisions explicit per codec.
-#[allow(clippy::too_many_lines)]
-fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "per-file dispatch needs both filters, the observer and both budget-derived limits together"
+)]
+fn transcode_file<
+    F: SpatialFilter,
+    T: VideoTemporalFilter,
+    A: AudioPcmFilter,
+    O: ExecutionObserver,
+>(
     item: &VideoTranscodeItem,
     tag: usize,
     frame_workers: usize,
@@ -4763,7 +4831,15 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
     filter: &F,
     temporal: &T,
     audio_filter: &A,
+    observer: &O,
+    budget: &fastconv_domain::ResourceBudget,
+    memory_cap: u64,
+    worker_cap: Option<usize>,
+    anim_worker_cap: usize,
 ) -> Result<(u64, u64, u64, Option<String>), PipelineError> {
+    if observer.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
     let source = item.source();
     let target = item.target();
     let format = item.output_format();
@@ -4790,6 +4866,10 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
             temporal,
             &media,
             origin,
+            observer,
+            budget,
+            memory_cap,
+            anim_worker_cap,
         );
     }
     let src_fps = if temporal.is_active() {
@@ -5144,6 +5224,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                             constant_opus_tail,
                                             cancelled,
                                             audio_tx: &audio_tx,
+                                            observer,
                                         };
                                         transcode_audio_track_streaming(
                                             source,
@@ -5155,6 +5236,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                             job.track_origin,
                                             origin,
                                             audio_filter,
+                                            budget.max_scratch_bytes_usize(),
                                             effective_speed,
                                             speed_changed,
                                         )
@@ -5176,6 +5258,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                                     constant_opus_tail,
                                                     cancelled,
                                                     audio_tx: &audio_tx,
+                                                    observer,
                                                 };
                                                 transcode_external_audio_stream(
                                                     ext.source(),
@@ -5186,6 +5269,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                                     ext.config(),
                                                     &ctx,
                                                     audio_filter,
+                                                    budget.max_scratch_bytes_usize(),
                                                     effective_speed,
                                                 )
                                             }
@@ -5213,6 +5297,10 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
             let mut hardware_device = None;
             let mut video_error = None;
             'video: for job in &video_jobs {
+                if observer.is_cancelled() {
+                    video_error = Some(PipelineError::Cancelled);
+                    break 'video;
+                }
                 match job.mode {
                     VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
                         if filter.is_active() && job.decode_mode == VideoDecodeMode::Nvdec {
@@ -5232,6 +5320,13 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                     origin,
                                     temporal,
                                     || {
+                                        // Frame-boundary hook: stop GPU work on
+                                        // cancellation instead of encoding the
+                                        // rest of the clip before the final
+                                        // commit gate can reject the output.
+                                        if observer.is_cancelled() {
+                                            return Err(PipelineError::Cancelled);
+                                        }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
                                             &audio_failed,
@@ -5251,7 +5346,16 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                                     origin,
                                     filter,
                                     temporal,
+                                    budget.max_scratch_bytes_usize(),
+                                    memory_cap,
                                     || {
+                                        // Frame-boundary hook: stop GPU work on
+                                        // cancellation instead of encoding the
+                                        // rest of the clip before the final
+                                        // commit gate can reject the output.
+                                        if observer.is_cancelled() {
+                                            return Err(PipelineError::Cancelled);
+                                        }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
                                             &audio_failed,
@@ -5400,14 +5504,22 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                         // NV12 + planar scratch, one reusable filter destination
                         // and the filter's private workspace. Source duration
                         // never contributes.
+                        let filter_workspace =
+                            filter.workspace_bytes(src_width, src_height, dst_width, dst_height);
+                        if filter.is_active() && filter_workspace > budget.max_scratch_bytes().get()
+                        {
+                            video_error = Some(PipelineError::SpatialFilterFailed {
+                                reason: format!(
+                                    "spatial filter needs {filter_workspace} scratch bytes, exceeding the {}-byte budget",
+                                    budget.max_scratch_bytes().get()
+                                ),
+                            });
+                            break 'video;
+                        }
                         let external_working_bytes =
                             streaming_source_working_bytes(src_width, src_height)
                                 .saturating_add(estimated_plane_bytes(dst_width, dst_height, 1))
-                                .saturating_add(
-                                    filter.workspace_bytes(
-                                        src_width, src_height, dst_width, dst_height,
-                                    ),
-                                );
+                                .saturating_add(filter_workspace);
                         if let Err(err) = enforce_decoded_budget(source, external_working_bytes) {
                             video_error = Some(err);
                             break 'video;
@@ -5416,11 +5528,11 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                         // streaming decoder allocates NV12 + planar scratch
                         // before the encoder can charge it, so enforce the
                         // tighter per-track ceiling up front as well.
-                        if external_working_bytes > STREAMING_VIDEO_MEMORY_CAP_BYTES {
+                        if external_working_bytes > memory_cap {
                             video_error = Some(decode_error(
                                 source,
                                 format!(
-                                    "decoded track needs {external_working_bytes} bytes, exceeding the {STREAMING_VIDEO_MEMORY_CAP_BYTES}-byte streaming per-track budget"
+                                    "decoded track needs {external_working_bytes} bytes, exceeding the {memory_cap}-byte streaming per-track budget"
                                 ),
                             ));
                             break 'video;
@@ -5432,8 +5544,11 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             fps_num,
                             fps_den,
                             external_working_bytes,
-                            STREAMING_VIDEO_MEMORY_CAP_BYTES,
+                            memory_cap,
                         );
+                        if let Some(cap) = worker_cap {
+                            encoder = encoder.with_worker_cap(cap);
+                        }
                         let temporal_active = temporal.is_active();
                         let mut temporal_state = if temporal_active {
                             match temporal
@@ -5448,7 +5563,8 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                         } else {
                             None
                         };
-                        let mut filter_state = filter.new_state();
+                        let mut filter_state =
+                            filter.new_state_with_max_bytes(budget.max_scratch_bytes_usize());
                         let mut destination = Yuv420Destination::default();
                         let mut first_emitted_pts: Option<i64> = None;
                         let mut emitted_frames: u64 = 0;
@@ -5459,6 +5575,9 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             source_packets,
                             encoder.source_working_limit(),
                             |decoded| {
+                                if observer.is_cancelled() {
+                                    return Err(PipelineError::Cancelled);
+                                }
                                 // Track metadata can undercharge a packet whose
                                 // coded dimensions differ (e.g. MJPEG). Charge
                                 // the decoder scratch together with the retained
@@ -5754,7 +5873,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
             };
             let staging = StagingTarget::create_with_handle(target, tag)?;
             mux_video(staging.file()?, target, format, &out_media)?;
-            staging.commit()?;
+            staging.commit_if(observer)?;
             Ok((
                 frames_processed,
                 input_size(source),
@@ -5873,6 +5992,84 @@ pub fn execute_video_transcode_batch_with_all_filters<
     temporal: &T,
     audio_filter: &A,
 ) -> Result<VideoTranscodeReport, PipelineError> {
+    execute_video_transcode_batch_with_all_filters_and_context(
+        plan,
+        filter,
+        temporal,
+        audio_filter,
+        &ExecutionContext::desktop_default(),
+    )
+}
+
+/// Transcode batch with a caller-provided progress/cancellation observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Cancelled`] when requested, otherwise the same
+/// errors as [`execute_video_transcode_batch`].
+pub fn execute_video_transcode_batch_with_observer<O: ExecutionObserver>(
+    plan: &VideoTranscodePlan,
+    observer: &O,
+) -> Result<VideoTranscodeReport, PipelineError> {
+    execute_video_transcode_batch_with_all_filters_and_observer(
+        plan,
+        &NoopSpatialFilter,
+        &NoopTemporalFilter,
+        &NoopAudioPcmFilter,
+        observer,
+    )
+}
+
+/// Transcode batch with all filters and a progress/cancellation observer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as
+/// [`execute_video_transcode_batch_with_observer`], plus any filter error.
+pub fn execute_video_transcode_batch_with_all_filters_and_observer<
+    F: SpatialFilter,
+    T: VideoTemporalFilter,
+    A: AudioPcmFilter,
+    O: ExecutionObserver,
+>(
+    plan: &VideoTranscodePlan,
+    filter: &F,
+    temporal: &T,
+    audio_filter: &A,
+    observer: &O,
+) -> Result<VideoTranscodeReport, PipelineError> {
+    let ctx = ExecutionContext::new(fastconv_domain::ResourceBudget::desktop_default(), observer);
+    execute_video_transcode_batch_with_all_filters_and_context(
+        plan,
+        filter,
+        temporal,
+        audio_filter,
+        &ctx,
+    )
+}
+
+/// Budget- and observer-aware transcode batch with all filters.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] if a stage fails or the observer cancels.
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget admission, single-item and parallel dispatch share one batch execution funnel"
+)]
+pub fn execute_video_transcode_batch_with_all_filters_and_context<
+    F: SpatialFilter,
+    T: VideoTemporalFilter,
+    A: AudioPcmFilter,
+    O: ExecutionObserver,
+>(
+    plan: &VideoTranscodePlan,
+    filter: &F,
+    temporal: &T,
+    audio_filter: &A,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<VideoTranscodeReport, PipelineError> {
+    ctx.check_cancelled()?;
     let started = Instant::now();
     let items = plan.items();
     // Stream copy keeps source frames and their timing verbatim, so an active
@@ -5897,21 +6094,39 @@ pub fn execute_video_transcode_batch_with_all_filters<
         )
     });
     let configured_threads = plan.worker_threads().get();
+    // Hard ceilings apply to every preset; prefer_performance_cores only
+    // steals scheduling, it never grants extra workers or files.
+    let file_cap = ctx.budget.max_cpu_video_file_workers().get();
     let workers = if uses_nvenc {
         1
     } else {
-        plan.effective_workers().get().min(MAX_CPU_FILE_WORKERS)
+        plan.effective_workers().get().min(file_cap).max(1)
     };
+    let heavy_cap = ctx.budget.max_heavy_image_workers().get();
     let frame_workers = if items.len() == 1 {
-        configured_threads
+        configured_threads.min(heavy_cap).max(1)
     } else {
-        configured_threads.div_ceil(workers.max(1)).max(1)
+        configured_threads
+            .div_ceil(workers.max(1))
+            .min(heavy_cap)
+            .max(1)
     };
     let admission = Mutex::new(BatchAdmission::default());
     let frames = AtomicU64::new(0);
     let device: Mutex<Option<String>> = Mutex::new(None);
     let tag = AtomicUsize::new(0);
     let decoded_video: Mutex<Vec<VideoDecodeMode>> = Mutex::new(Vec::new());
+    // Desktop keeps the exact 256 MiB streaming ceiling; a tighter scratch or
+    // decoded-frame-pool cap wins so no codec-internal allocation can exceed the
+    // caller's budget.
+    let memory_cap = STREAMING_VIDEO_MEMORY_CAP_BYTES
+        .min(ctx.budget.max_scratch_bytes().get())
+        .min(ctx.budget.max_decoded_video_frame_pool_bytes().get())
+        .min(crate::video_anim::animation_memory_limit(&ctx.budget));
+    let anim_worker_cap = crate::video_anim::animation_worker_limit(&ctx.budget);
+    let worker_cap = Some(ctx.budget.max_heavy_image_workers().get());
+    let reporter = ProgressReporter::from_context(ctx);
+    let total_items = u64::try_from(items.len()).unwrap_or(u64::MAX);
 
     if items.len() == 1 {
         let mut modes = Vec::new();
@@ -5923,8 +6138,14 @@ pub fn execute_video_transcode_batch_with_all_filters<
             filter,
             temporal,
             audio_filter,
+            ctx.observer,
+            &ctx.budget,
+            memory_cap,
+            worker_cap,
+            anim_worker_cap,
         )?;
         frames.store(processed, Ordering::Relaxed);
+        reporter.report(total_items, Some(total_items));
         if let Some(hw) = hw
             && let Ok(mut guard) = device.lock()
         {
@@ -5934,18 +6155,27 @@ pub fn execute_video_transcode_batch_with_all_filters<
             guard.extend(modes);
         }
     } else {
+        let completed_files = AtomicUsize::new(0);
         thread::scope(|scope| -> Result<(), PipelineError> {
             let mut handles = Vec::with_capacity(workers);
             let mut startup_error = None;
             for worker in 0..workers {
                 let (admission, frames, device, tag, decoded_video) =
                     (&admission, &frames, &device, &tag, &decoded_video);
+                let completed_files = &completed_files;
+                let reporter = &reporter;
                 let worker = thread::Builder::new()
                     .name(format!("fastconv-video-{worker}"))
                     .spawn_scoped(scope, move || {
                         while let Some(index) =
                             admission.lock().ok().and_then(|mut guard| guard.claim())
                         {
+                            if ctx.observer.is_cancelled() {
+                                if let Ok(mut guard) = admission.lock() {
+                                    guard.fail(PipelineError::Cancelled);
+                                }
+                                break;
+                            }
                             let Some(item) = items.get(index) else { break };
                             let my_tag = tag.fetch_add(1, Ordering::Relaxed);
                             let mut modes = Vec::new();
@@ -5957,9 +6187,24 @@ pub fn execute_video_transcode_batch_with_all_filters<
                                 filter,
                                 temporal,
                                 audio_filter,
+                                ctx.observer,
+                                &ctx.budget,
+                                memory_cap,
+                                worker_cap,
+                                anim_worker_cap,
                             ) {
                                 Ok((processed, _in, _out, hw)) => {
                                     frames.fetch_add(processed, Ordering::Relaxed);
+                                    // `index` is a claim position: a later file
+                                    // can finish first, so report actual
+                                    // completions instead of the queue index.
+                                    let done = completed_files
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        .saturating_add(1);
+                                    reporter.report(
+                                        u64::try_from(done).unwrap_or(u64::MAX),
+                                        Some(total_items),
+                                    );
                                     if let Some(hw) = hw
                                         && let Ok(mut guard) = device.lock()
                                         && guard.is_none()
@@ -7975,12 +8220,14 @@ mod tests {
         })?;
         let cancelled = AtomicBool::new(true);
         let (audio_tx, _audio_rx) = mpsc::sync_channel::<AudioWorkerEvent>(4);
+        let noop = crate::observer::NoopObserver;
         let ctx = AudioStreamContext {
             new_index: 0,
             rebase: None,
             constant_opus_tail: false,
             cancelled: &cancelled,
             audio_tx: &audio_tx,
+            observer: &noop,
         };
         let result = transcode_pcm_audio_stream(
             &path,
@@ -7990,6 +8237,7 @@ mod tests {
             &ctx,
             |emit| emit(&sine(64, 48_000, 1), 48_000, 1, 0),
             &TrimPassthrough { trim },
+            fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
             1.0,
             0,
         );
@@ -12311,6 +12559,7 @@ mod tests {
             &stream.packets,
             &NoopSpatialFilter,
             &temporal,
+            &fastconv_domain::ResourceBudget::desktop_default(),
             0,
         )?;
         assert_eq!(

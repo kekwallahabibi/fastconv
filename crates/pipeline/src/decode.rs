@@ -397,6 +397,13 @@ fn decode_png_slice_into(
         });
     }
 
+    // Re-verify the header geometry before sizing the decoded buffer: a file
+    // swapped after planning can declare dimensions far larger than the plan
+    // and make `resize` allocate before the post-decode check can reject it.
+    {
+        let info = reader.info();
+        verify_decoded_dimensions(source, expected, info.width, info.height)?;
+    }
     let required_len = reader
         .output_buffer_size()
         .ok_or_else(|| PipelineError::DecodeFailed {
@@ -1067,12 +1074,13 @@ fn decode_jxl_slice_into(
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeTargetHint, DecodedPixelFormat, decode_image_into};
+    use super::{DecodeTargetHint, DecodedPixelFormat, decode_image_into, decode_png_slice_into};
     use crate::PipelineError;
     use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
     use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
     use std::env;
     use std::fs;
+    use std::path::Path;
     use std::path::PathBuf;
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1087,6 +1095,36 @@ mod tests {
             source,
         })?;
         Ok(dir)
+    }
+
+    #[test]
+    fn png_header_mismatch_is_rejected_before_buffer_resize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 64, 64);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&vec![0_u8; 64 * 64 * 4])?;
+        }
+        let mut pixel_buf = Vec::new();
+        let result = decode_png_slice_into(
+            Path::new("swapped.png"),
+            ImageDimensions::new(16, 16)?,
+            &bytes,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            &mut pixel_buf,
+        );
+        assert!(
+            result.is_err(),
+            "a swapped PNG must not decode at the planned size"
+        );
+        assert!(
+            pixel_buf.is_empty(),
+            "the header must be verified before resizing the decoded buffer"
+        );
+        Ok(())
     }
 
     #[test]

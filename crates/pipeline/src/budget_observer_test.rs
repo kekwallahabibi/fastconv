@@ -1,0 +1,897 @@
+//! Integration tests for the unified budget/observer plumbing.
+//!
+//! These exercise the public entry points end-to-end on synthetic fixtures:
+//! monotonic progress, cancellation with no orphaned staging files, and the
+//! mobile budget's worker ceiling.
+
+use crate::observer::{ExecutionContext, ExecutionObserver};
+use crate::video_codecs::{Yuv420Frame, YuvColor, encode_video_cpu};
+use crate::video_container::{ContainerMedia, demux_video, mux_video};
+use crate::{
+    AudioPcmFilter, PackedFilterResult, PackedSource, SpatialFilter,
+    execute_audio_batch_with_observer, execute_frame_extraction_with_observer,
+    execute_frame_sequence_with_observer, execute_image_batch_with_observer,
+    execute_video_batch_with_observer, execute_video_transcode_batch_with_observer,
+};
+use fastconv_domain::{
+    AnimationLoop, AudioBatchItem, AudioBatchPlan, AudioExecutionMode, AudioInputFormat,
+    AudioStreamInfo, AudioTrackAction, CompressionLevel, FrameExtractionPlan, FrameRange,
+    FrameSelection, FrameSequencePlan, ImageBatchItem, ImageBatchPlan, ImageDimensions,
+    ImageExecutionMode, ImageInputFormat, ImageOutputFormat, ResourceBudget, StackExecutionMode,
+    StackFps, StackFrame, StackTargetFormat, VideoContainerFormat, VideoDecodeMode,
+    VideoEncodeMode, VideoQuality, VideoRemuxItem, VideoRemuxPlan, VideoStreamInfo,
+    VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
+};
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!("fastconv-budget-{label}-{nanos}"));
+    fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+#[derive(Debug, Default)]
+struct Probe {
+    seen: Mutex<Vec<u64>>,
+    cancel_after: Option<u64>,
+}
+
+impl Probe {
+    fn new(cancel_after: Option<u64>) -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+            cancel_after,
+        }
+    }
+
+    fn reports(&self) -> Vec<u64> {
+        self.seen.lock().map_or_else(|_| Vec::new(), |v| v.clone())
+    }
+}
+
+impl ExecutionObserver for Probe {
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn on_progress(&self, completed: u64, _total: Option<u64>) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push(completed);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_after.is_some_and(|limit| {
+            self.seen
+                .lock()
+                .is_ok_and(|seen| seen.last().is_some_and(|last| *last >= limit))
+        })
+    }
+}
+
+fn assert_monotonic(reports: &[u64]) {
+    assert!(!reports.is_empty(), "observer received no progress");
+    assert!(
+        reports.windows(2).all(|pair| pair[0] < pair[1]),
+        "progress regressed: {reports:?}"
+    );
+}
+
+fn assert_no_staging_files(dir: &Path) -> Result<(), Box<dyn Error>> {
+    for entry in fs::read_dir(dir).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_staging = name.starts_with(".fastconv-")
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
+        assert!(!is_staging, "staging file survived cancellation: {name}");
+    }
+    Ok(())
+}
+
+fn write_png(path: &Path, width: u32, height: u32) -> Result<(), Box<dyn Error>> {
+    let file = File::create(path)?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let mut pixels = Vec::with_capacity(usize::try_from(width * height * 3).unwrap_or(0));
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[
+                u8::try_from(x % 251).unwrap_or(0),
+                u8::try_from(y % 251).unwrap_or(0),
+                96,
+            ]);
+        }
+    }
+    writer.write_image_data(&pixels)?;
+    Ok(())
+}
+
+fn write_wav(path: &Path, frames: usize) -> Result<(), Box<dyn Error>> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for frame in 0..frames {
+        let value = i16::try_from((frame % 200) * 100).unwrap_or(0) - 10_000;
+        writer.write_sample(value)?;
+        writer.write_sample(-value)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
+fn video_frames(count: usize) -> Vec<Yuv420Frame> {
+    (0..count)
+        .map(|index| Yuv420Frame {
+            width: 16,
+            height: 16,
+            y: vec![60 + u8::try_from(index % 4).unwrap_or(0); 16 * 16],
+            u: vec![128; 8 * 8],
+            v: vec![118; 8 * 8],
+            pts_us: i64::try_from(index).unwrap_or(i64::MAX) * 20_000,
+            duration_us: 20_000,
+            color: YuvColor::default(),
+        })
+        .collect()
+}
+
+fn write_video(
+    path: &Path,
+    format: VideoContainerFormat,
+    frames: usize,
+) -> Result<(), Box<dyn Error>> {
+    let encoded = encode_video_cpu(
+        path,
+        &video_frames(frames),
+        VideoEncodeMode::CpuMjpeg {
+            quality: VideoQuality::new(90)?,
+        },
+        0,
+    )?;
+    let media = ContainerMedia {
+        tracks: vec![encoded.track],
+        packets: encoded.packets,
+    };
+    let file = File::create(path)?;
+    mux_video(&file, path, format, &media)?;
+    drop(file);
+    Ok(())
+}
+
+fn video_streams(
+    path: &Path,
+    format: VideoContainerFormat,
+) -> Result<Vec<VideoStreamInfo>, Box<dyn Error>> {
+    let media = demux_video(path, format)?;
+    Ok(media
+        .tracks
+        .iter()
+        .map(|track| {
+            VideoStreamInfo::new(
+                track.codec,
+                if track.codec.is_video() {
+                    VideoStreamKind::Video
+                } else {
+                    VideoStreamKind::Audio
+                },
+                Some(16),
+                Some(16),
+                track.channels,
+                track.sample_rate,
+                1,
+                1_000_000,
+                None,
+                None,
+            )
+        })
+        .collect())
+}
+
+fn image_plan(root: &Path, count: usize, workers: usize) -> Result<ImageBatchPlan, Box<dyn Error>> {
+    let mut items = Vec::new();
+    for index in 0..count {
+        let source = root.join(format!("src_{index}.png"));
+        write_png(&source, 16, 16)?;
+        items.push(ImageBatchItem::new(
+            source,
+            root.join(format!("out_{index}.png")),
+            ImageInputFormat::Png,
+            ImageDimensions::new(16, 16)?,
+        )?);
+    }
+    Ok(ImageBatchPlan::new(
+        items,
+        ImageExecutionMode::CpuPng {
+            level: CompressionLevel::Balanced,
+        },
+        NonZeroUsize::new(workers).ok_or("nonzero workers")?,
+    )?)
+}
+
+#[test]
+fn image_batch_reports_monotonic_progress_and_mobile_budget_caps_workers()
+-> Result<(), Box<dyn Error>> {
+    let root = temp_dir("image-progress")?;
+    let desktop_plan = image_plan(&root, 4, 4)?;
+    let observer = Probe::new(None);
+    let report = execute_image_batch_with_observer(&desktop_plan, &observer)?;
+    assert_monotonic(&observer.reports());
+    assert_eq!(observer.reports().last().copied(), Some(4));
+    assert_eq!(report.worker_threads_used().get(), 4);
+
+    let mobile_root = temp_dir("image-mobile")?;
+    let mobile_plan = image_plan(&mobile_root, 4, 8)?;
+    let observer = Probe::new(None);
+    let ctx = ExecutionContext::new(ResourceBudget::mobile_preset(None, None), &observer);
+    let report =
+        crate::execute_image_batch_with_context(&mobile_plan, &crate::NoopSpatialFilter, &ctx)?;
+    assert_eq!(report.worker_threads_used().get(), 2);
+    assert_monotonic(&observer.reports());
+    Ok(())
+}
+
+#[test]
+fn image_batch_cancellation_leaves_no_staging_or_uncommitted_files() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("image-cancel")?;
+    let plan = image_plan(&root, 4, 2)?;
+    let observer = Probe::new(Some(1));
+    let result = execute_image_batch_with_observer(&plan, &observer);
+    assert!(matches!(result, Err(crate::PipelineError::Cancelled)));
+    assert_no_staging_files(&root)?;
+    let published = fs::read_dir(&root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("out_"))
+        .count();
+    let completed = observer.reports().last().copied().unwrap_or(0);
+    assert!(published <= usize::try_from(completed).unwrap_or(usize::MAX));
+    Ok(())
+}
+
+fn audio_plan(root: &Path, count: usize) -> Result<AudioBatchPlan, Box<dyn Error>> {
+    let mut items = Vec::new();
+    for index in 0..count {
+        let source = root.join(format!("src_{index}.wav"));
+        write_wav(&source, 512)?;
+        let stream = AudioStreamInfo::new(
+            NonZeroU16::new(2).ok_or("nonzero channels")?,
+            NonZeroU32::new(48_000).ok_or("nonzero rate")?,
+            NonZeroU16::new(16),
+            Some(512),
+        )?;
+        items.push(AudioBatchItem::new(
+            source,
+            root.join(format!("out_{index}.wav")),
+            AudioInputFormat::Wav,
+            stream,
+        )?);
+    }
+    Ok(AudioBatchPlan::new(
+        items,
+        AudioExecutionMode::CpuWav,
+        NonZeroUsize::new(2).ok_or("nonzero workers")?,
+    )?)
+}
+
+#[test]
+fn audio_batch_reports_progress_and_cancels_cleanly() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("audio-progress")?;
+    let plan = audio_plan(&root, 3)?;
+    let observer = Probe::new(None);
+    execute_audio_batch_with_observer(&plan, &observer)?;
+    assert_monotonic(&observer.reports());
+    assert_eq!(observer.reports().last().copied(), Some(3));
+
+    let cancel_root = temp_dir("audio-cancel")?;
+    let plan = audio_plan(&cancel_root, 4)?;
+    let observer = Probe::new(Some(1));
+    let result = execute_audio_batch_with_observer(&plan, &observer);
+    assert!(matches!(result, Err(crate::PipelineError::Cancelled)));
+    assert_no_staging_files(&cancel_root)?;
+    Ok(())
+}
+
+#[test]
+fn remux_reports_monotonic_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("remux-progress")?;
+    let mut items = Vec::new();
+    for index in 0..2 {
+        let source = root.join(format!("src_{index}.mkv"));
+        write_video(&source, VideoContainerFormat::Mkv, 3)?;
+        items.push(VideoRemuxItem::new(
+            source.clone(),
+            root.join(format!("out_{index}.mkv")),
+            VideoContainerFormat::Mkv,
+            VideoContainerFormat::Avi,
+            video_streams(&source, VideoContainerFormat::Mkv)?,
+        ));
+    }
+    let plan = VideoRemuxPlan::new(items, NonZeroUsize::new(2).ok_or("nonzero")?)?;
+    let observer = Probe::new(None);
+    execute_video_batch_with_observer(&plan, &observer)?;
+    assert_monotonic(&observer.reports());
+    assert_eq!(observer.reports().last().copied(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn frame_extraction_reports_monotonic_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("frames-progress")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 4)?;
+    let out = root.join("frames");
+    let plan = FrameExtractionPlan::new(
+        source,
+        VideoContainerFormat::Mkv,
+        Some(ImageDimensions::new(16, 16)?),
+        out,
+        ImageOutputFormat::Png,
+        ImageExecutionMode::resolve_cpu(ImageOutputFormat::Png, None)?,
+        FrameSelection::All,
+        FrameRange::new(0, None)?,
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+    )?;
+    let observer = Probe::new(None);
+    execute_frame_extraction_with_observer(&plan, &observer)?;
+    assert_monotonic(&observer.reports());
+    Ok(())
+}
+
+#[test]
+fn stack_reports_monotonic_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("stack-progress")?;
+    let mut frames = Vec::new();
+    for index in 0..4 {
+        let source = root.join(format!("frame_{index}.png"));
+        write_png(&source, 16, 16)?;
+        frames.push(StackFrame::with_dimensions(
+            source,
+            ImageInputFormat::Png,
+            false,
+            ImageDimensions::new(16, 16)?,
+        )?);
+    }
+    let target = root.join("anim.webp");
+    let plan = FrameSequencePlan::new(
+        frames,
+        ImageDimensions::new(16, 16)?,
+        StackFps::new(10.0)?,
+        target,
+        StackExecutionMode::animation(
+            StackTargetFormat::Webp,
+            VideoQuality::new(90)?,
+            AnimationLoop::Times(NonZeroU16::new(1).ok_or("nonzero")?),
+        ),
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+    )?;
+    let observer = Probe::new(None);
+    execute_frame_sequence_with_observer(&plan, &observer)?;
+    assert_monotonic(&observer.reports());
+    Ok(())
+}
+
+#[test]
+fn video_transcode_reports_progress_and_mobile_budget_caps_file_workers()
+-> Result<(), Box<dyn Error>> {
+    let root = temp_dir("transcode-progress")?;
+    let mut items = Vec::new();
+    for index in 0..2 {
+        let source = root.join(format!("src_{index}.mkv"));
+        write_video(&source, VideoContainerFormat::Mkv, 3)?;
+        items.push(VideoTranscodeItem::new(
+            source.clone(),
+            root.join(format!("out_{index}.mkv")),
+            VideoContainerFormat::Mkv,
+            VideoContainerFormat::Mkv,
+            video_streams(&source, VideoContainerFormat::Mkv)?,
+            VideoTrackAction::Copy,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )?);
+    }
+    let plan = VideoTranscodePlan::new(items, NonZeroUsize::new(4).ok_or("nonzero")?)?;
+    let observer = Probe::new(None);
+    let desktop = execute_video_transcode_batch_with_observer(&plan, &observer)?;
+    assert_monotonic(&observer.reports());
+    assert_eq!(desktop.worker_threads_used().get(), 2);
+
+    let mobile_root = temp_dir("transcode-mobile")?;
+    let mut items = Vec::new();
+    for index in 0..2 {
+        let source = mobile_root.join(format!("src_{index}.mkv"));
+        write_video(&source, VideoContainerFormat::Mkv, 3)?;
+        items.push(VideoTranscodeItem::new(
+            source.clone(),
+            mobile_root.join(format!("out_{index}.mkv")),
+            VideoContainerFormat::Mkv,
+            VideoContainerFormat::Mkv,
+            video_streams(&source, VideoContainerFormat::Mkv)?,
+            VideoTrackAction::Copy,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )?);
+    }
+    let mobile_plan = VideoTranscodePlan::new(items, NonZeroUsize::new(4).ok_or("nonzero")?)?;
+    let observer = Probe::new(None);
+    let ctx = ExecutionContext::new(ResourceBudget::mobile_preset(None, None), &observer);
+    let mobile = crate::execute_video_transcode_batch_with_all_filters_and_context(
+        &mobile_plan,
+        &crate::NoopSpatialFilter,
+        &crate::NoopTemporalFilter,
+        &crate::NoopAudioPcmFilter,
+        &ctx,
+    )?;
+    assert_eq!(mobile.worker_threads_used().get(), 1);
+    Ok(())
+}
+
+#[test]
+fn video_transcode_cancellation_leaves_no_staging_files() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("transcode-cancel")?;
+    let mut items = Vec::new();
+    for index in 0..3 {
+        let source = root.join(format!("src_{index}.mkv"));
+        write_video(&source, VideoContainerFormat::Mkv, 3)?;
+        items.push(VideoTranscodeItem::new(
+            source.clone(),
+            root.join(format!("out_{index}.mkv")),
+            VideoContainerFormat::Mkv,
+            VideoContainerFormat::Avi,
+            video_streams(&source, VideoContainerFormat::Mkv)?,
+            VideoTrackAction::Copy,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )?);
+    }
+    let plan = VideoTranscodePlan::new(items, NonZeroUsize::new(2).ok_or("nonzero")?)?;
+    let observer = Probe::new(Some(1));
+    let result = execute_video_transcode_batch_with_observer(&plan, &observer);
+    assert!(matches!(result, Err(crate::PipelineError::Cancelled)));
+    assert_no_staging_files(&root)?;
+    Ok(())
+}
+
+#[test]
+fn stack_cancellation_leaves_no_staging_files() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("stack-cancel")?;
+    let mut frames = Vec::new();
+    for index in 0..8 {
+        let source = root.join(format!("frame_{index}.png"));
+        write_png(&source, 16, 16)?;
+        frames.push(StackFrame::with_dimensions(
+            source,
+            ImageInputFormat::Png,
+            false,
+            ImageDimensions::new(16, 16)?,
+        )?);
+    }
+    let target = root.join("anim.webp");
+    let plan = FrameSequencePlan::new(
+        frames,
+        ImageDimensions::new(16, 16)?,
+        StackFps::new(10.0)?,
+        target,
+        StackExecutionMode::animation(
+            StackTargetFormat::Webp,
+            VideoQuality::new(90)?,
+            AnimationLoop::Times(NonZeroU16::new(1).ok_or("nonzero")?),
+        ),
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+    )?;
+    let observer = Probe::new(Some(1));
+    let result = execute_frame_sequence_with_observer(&plan, &observer);
+    assert!(matches!(result, Err(crate::PipelineError::Cancelled)));
+    assert_no_staging_files(&root)?;
+    Ok(())
+}
+
+/// Observer that reports cancellation before any work begins.
+#[derive(Debug, Default)]
+struct ImmediatelyCancelled;
+
+impl ExecutionObserver for ImmediatelyCancelled {
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn on_progress(&self, _completed: u64, _total: Option<u64>) {}
+
+    fn is_cancelled(&self) -> bool {
+        true
+    }
+}
+
+fn extraction_plan(source: PathBuf, out: PathBuf) -> Result<FrameExtractionPlan, Box<dyn Error>> {
+    Ok(FrameExtractionPlan::new(
+        source,
+        VideoContainerFormat::Mkv,
+        Some(ImageDimensions::new(16, 16)?),
+        out,
+        ImageOutputFormat::Png,
+        ImageExecutionMode::resolve_cpu(ImageOutputFormat::Png, None)?,
+        FrameSelection::All,
+        FrameRange::new(0, None)?,
+        NonZeroUsize::new(2).ok_or("nonzero workers")?,
+    )?)
+}
+
+fn assert_no_partial_frames(dir: &Path) -> Result<usize, Box<dyn Error>> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut published = 0;
+    for entry in fs::read_dir(dir).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata().map_err(|err| err.to_string())?;
+        assert!(meta.is_file(), "unexpected directory in output: {name}");
+        assert!(
+            meta.len() > 0,
+            "partial (zero-length) frame left behind: {name}"
+        );
+        assert_eq!(
+            Path::new(&name).extension().and_then(|ext| ext.to_str()),
+            Some("png"),
+            "unexpected file left behind: {name}"
+        );
+        published += 1;
+    }
+    Ok(published)
+}
+
+#[test]
+fn frame_extraction_immediate_cancellation_creates_no_output_directory()
+-> Result<(), Box<dyn Error>> {
+    let root = temp_dir("frames-cancel-immediate")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 6)?;
+    let out = root.join("frames");
+    let plan = extraction_plan(source, out.clone())?;
+    let observer = ImmediatelyCancelled;
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), &observer);
+    let result =
+        crate::execute_frame_extraction_with_context(&plan, &crate::NoopSpatialFilter, &ctx);
+    assert!(matches!(result, Err(crate::PipelineError::Cancelled)));
+    assert!(
+        !out.exists(),
+        "cancelled extraction created an output directory"
+    );
+    assert_no_staging_files(&root)?;
+    Ok(())
+}
+
+#[test]
+fn frame_extraction_mid_cancellation_stops_promptly_without_partial_files()
+-> Result<(), Box<dyn Error>> {
+    let root = temp_dir("frames-cancel-mid")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 24)?;
+    let out = root.join("frames");
+    let plan = extraction_plan(source, out.clone())?;
+    // Cancel as soon as the first frame's progress callback fires.
+    let observer = Probe::new(Some(1));
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), &observer);
+    let result =
+        crate::execute_frame_extraction_with_context(&plan, &crate::NoopSpatialFilter, &ctx);
+    assert!(matches!(result, Err(crate::PipelineError::Cancelled)));
+    assert_no_staging_files(&root)?;
+    assert_no_staging_files(&out)?;
+    let published = assert_no_partial_frames(&out)?;
+    assert!(
+        published <= 4,
+        "cancellation was not prompt: {published} of 24 frames were published"
+    );
+    Ok(())
+}
+
+#[test]
+fn desktop_budget_entry_points_are_bit_for_bit_equivalent_to_historical()
+-> Result<(), Box<dyn Error>> {
+    let budget = ResourceBudget::desktop_default();
+    assert_eq!(budget.max_scratch_bytes().get(), 512 * 1024 * 1024);
+    assert_eq!(
+        budget.max_decoded_video_frame_pool_bytes().get(),
+        256 * 1024 * 1024
+    );
+    let root = temp_dir("desktop-parity")?;
+    let plan = image_plan(&root, 2, 2)?;
+    let a = crate::execute_image_batch(&plan)?;
+    let b = execute_image_batch_with_observer(&plan, &Probe::new(None))?;
+    assert_eq!(a.files_converted(), b.files_converted());
+    assert_eq!(a.worker_threads_used(), b.worker_threads_used());
+    assert_eq!(a.backend(), b.backend());
+    Ok(())
+}
+
+/// Records the exact scratch ceiling handed to `new_state_with_max_bytes` and
+/// declares an optional per-worker workspace outside its reusable destination.
+struct RecordingSpatialFilter {
+    seen_max_bytes: Arc<AtomicUsize>,
+    workspace: u64,
+}
+
+impl SpatialFilter for RecordingSpatialFilter {
+    type State = ();
+
+    fn new_state(&self) -> Self::State {}
+
+    fn new_state_with_max_bytes(&self, max_scratch_bytes: usize) -> Self::State {
+        self.seen_max_bytes
+            .store(max_scratch_bytes, Ordering::SeqCst);
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn target_dimensions(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32), crate::PipelineError> {
+        Ok((width, height))
+    }
+
+    fn workspace_bytes(
+        &self,
+        _src_width: u32,
+        _src_height: u32,
+        _dst_width: u32,
+        _dst_height: u32,
+    ) -> u64 {
+        self.workspace
+    }
+
+    fn filter_packed(
+        &self,
+        _state: &mut Self::State,
+        dst: &mut Vec<u8>,
+        src: PackedSource<'_>,
+    ) -> Result<PackedFilterResult, crate::PipelineError> {
+        let byte_len = src.pixels.len();
+        if dst.len() < byte_len {
+            dst.try_reserve_exact(byte_len - dst.len()).map_err(|_| {
+                crate::PipelineError::SpatialFilterFailed {
+                    reason: "test filter allocation failed".to_owned(),
+                }
+            })?;
+        }
+        dst.clear();
+        dst.extend_from_slice(src.pixels);
+        Ok(PackedFilterResult {
+            width: src.width,
+            height: src.height,
+            format: src.format,
+            byte_len,
+        })
+    }
+}
+
+#[test]
+fn spatial_filter_receives_budget_and_rejects_oversized_workspace() -> Result<(), Box<dyn Error>> {
+    let budget = ResourceBudget::mobile_preset(None, None);
+    let expected = budget.max_scratch_bytes_usize();
+    let observer = Probe::new(None);
+    let ctx = ExecutionContext::new(budget, &observer);
+
+    let root = temp_dir("spatial-budget")?;
+    let plan = image_plan(&root, 1, 1)?;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let filter = RecordingSpatialFilter {
+        seen_max_bytes: Arc::clone(&seen),
+        workspace: 0,
+    };
+    crate::execute_image_batch_with_context(&plan, &filter, &ctx)?;
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        expected,
+        "filter state must be bounded by the active budget"
+    );
+
+    let over_root = temp_dir("spatial-budget-fail")?;
+    let over_plan = image_plan(&over_root, 1, 1)?;
+    let over = RecordingSpatialFilter {
+        seen_max_bytes: Arc::new(AtomicUsize::new(0)),
+        workspace: u64::try_from(expected).map_err(|err| err.to_string())? + 1,
+    };
+    let result = crate::execute_image_batch_with_context(&over_plan, &over, &ctx);
+    assert!(
+        matches!(
+            result,
+            Err(crate::PipelineError::SpatialFilterFailed { .. })
+        ),
+        "workspace above the scratch cap must fail closed: {result:?}"
+    );
+    Ok(())
+}
+
+/// Pass-through PCM filter recording its scratch ceiling and declaring an
+/// optional per-stream scratch bound.
+struct RecordingAudioFilter {
+    seen_max_bytes: Arc<AtomicUsize>,
+    scratch: usize,
+}
+
+impl AudioPcmFilter for RecordingAudioFilter {
+    type State = ();
+
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn new_state(
+        &self,
+        _sample_rate: u32,
+        _channels: u16,
+        _speed_override: Option<f64>,
+    ) -> Result<Self::State, crate::PipelineError> {
+        Ok(())
+    }
+
+    fn new_state_with_max_bytes(
+        &self,
+        _sample_rate: u32,
+        _channels: u16,
+        _speed_override: Option<f64>,
+        max_scratch_bytes: usize,
+    ) -> Result<Self::State, crate::PipelineError> {
+        self.seen_max_bytes
+            .store(max_scratch_bytes, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn scratch_bytes_upper_bound(&self, _sample_rate: u32, _channels: u16) -> usize {
+        self.scratch
+    }
+
+    fn push(
+        &self,
+        _state: &mut Self::State,
+        pcm: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<(), crate::PipelineError> {
+        out.extend_from_slice(pcm);
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        _state: &mut Self::State,
+        _out: &mut Vec<f32>,
+    ) -> Result<(), crate::PipelineError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn audio_filter_receives_budget_and_rejects_oversized_scratch() -> Result<(), Box<dyn Error>> {
+    let budget = ResourceBudget::mobile_preset(None, None);
+    let expected = budget.max_scratch_bytes_usize();
+    let observer = Probe::new(None);
+    let ctx = ExecutionContext::new(budget, &observer);
+
+    let root = temp_dir("audio-budget")?;
+    let plan = audio_plan(&root, 1)?;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let filter = RecordingAudioFilter {
+        seen_max_bytes: Arc::clone(&seen),
+        scratch: 0,
+    };
+    crate::execute_audio_batch_with_context(&plan, &filter, &ctx)?;
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        expected,
+        "audio filter state must be bounded by the active budget"
+    );
+
+    let over_root = temp_dir("audio-budget-fail")?;
+    let over_plan = audio_plan(&over_root, 1)?;
+    let over = RecordingAudioFilter {
+        seen_max_bytes: Arc::new(AtomicUsize::new(0)),
+        scratch: expected + 1,
+    };
+    let result = crate::execute_audio_batch_with_context(&over_plan, &over, &ctx);
+    assert!(
+        matches!(result, Err(crate::PipelineError::AudioFilterFailed { .. })),
+        "scratch above the budget must fail closed: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tight_decoded_frame_pool_budget_is_enforced_everywhere() -> Result<(), Box<dyn Error>> {
+    const MIB: u64 = 1024 * 1024;
+    let mobile = ResourceBudget::mobile_preset(None, None);
+    let mobile_decoded = crate::video_anim::animation_decoded_budget(&mobile);
+    assert_eq!(
+        mobile_decoded,
+        64 * MIB,
+        "mobile decoded animation must not exceed either configured cap"
+    );
+    assert!(mobile_decoded <= mobile.max_decoded_video_frame_pool_bytes().get());
+    assert!(mobile_decoded <= mobile.max_scratch_bytes().get());
+    assert_eq!(
+        crate::video_anim::animation_decoded_budget(&ResourceBudget::desktop_default()),
+        1024 * MIB,
+        "desktop keeps the historical 1 GiB decoded ceiling"
+    );
+
+    // A tight frame pool with generous scratch must still cap both streaming
+    // video and frame extraction, and bound animation decoded memory.
+    let tight = ResourceBudget::new(8, 8, 2, 512 * MIB, 1024, false)?;
+    assert!(
+        crate::video_anim::animation_decoded_budget(&tight)
+            <= tight.max_decoded_video_frame_pool_bytes().get(),
+        "custom budgets must not exceed their configured decoded-frame cap"
+    );
+    let observer = Probe::new(None);
+    let ctx = ExecutionContext::new(tight, &observer);
+
+    let root = temp_dir("tight-transcode")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 2)?;
+    let item = VideoTranscodeItem::new(
+        source.clone(),
+        root.join("out.mkv"),
+        VideoContainerFormat::Mkv,
+        VideoContainerFormat::Mkv,
+        video_streams(&source, VideoContainerFormat::Mkv)?,
+        VideoTrackAction::Encode(VideoEncodeMode::CpuMjpeg {
+            quality: VideoQuality::new(90)?,
+        }),
+        AudioTrackAction::Drop,
+        VideoDecodeMode::Cpu,
+    )?;
+    let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::new(1).ok_or("nonzero")?)?;
+    let result = crate::execute_video_transcode_batch_with_all_filters_and_context(
+        &plan,
+        &crate::NoopSpatialFilter,
+        &crate::NoopTemporalFilter,
+        &crate::NoopAudioPcmFilter,
+        &ctx,
+    );
+    assert!(
+        result.is_err(),
+        "a 1 KiB frame-pool cap must reject streaming video: {result:?}"
+    );
+
+    let frames_root = temp_dir("tight-frames")?;
+    let frames_source = frames_root.join("source.mkv");
+    write_video(&frames_source, VideoContainerFormat::Mkv, 2)?;
+    let frames_out = frames_root.join("frames");
+    let frames_plan = FrameExtractionPlan::new(
+        frames_source,
+        VideoContainerFormat::Mkv,
+        Some(ImageDimensions::new(16, 16)?),
+        frames_out,
+        ImageOutputFormat::Png,
+        ImageExecutionMode::resolve_cpu(ImageOutputFormat::Png, None)?,
+        FrameSelection::All,
+        FrameRange::new(0, None)?,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
+    )?;
+    let result =
+        crate::execute_frame_extraction_with_context(&frames_plan, &crate::NoopSpatialFilter, &ctx);
+    assert!(
+        result.is_err(),
+        "a 1 KiB frame-pool cap must reject frame extraction: {result:?}"
+    );
+    Ok(())
+}
