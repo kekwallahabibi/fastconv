@@ -4662,79 +4662,86 @@ fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     let mut destination = Yuv420Destination::default();
     let mut frames = Vec::new();
     let mut retained_bytes = 0_u64;
-    decode_video_track_yuv420_streaming(source, track, decode_packets, |decoded| {
-        let Some((_, duration_us)) = presentation_edit_frame_time(
-            track.presentation_edit,
-            decoded.pts_us,
-            decoded.duration_us,
-        ) else {
-            return Ok(());
-        };
-        // `--trim` addresses the shared file timeline: the edit only hid this
-        // frame and clipped its duration, it must not rebase the clock. Both
-        // video and audio therefore compare raw source PTS minus the one file
-        // origin against the same trim window.
-        let timeline_pts_us = temporal_clock_pts(decoded.pts_us, timeline_origin, true);
-        let emission = temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
-        if emission.is_dropped() {
-            return Ok(());
-        }
-        // The decoder's NV12 + planar scratch, the retained frames and the
-        // clone about to be made stay live together; admit all of them before
-        // any plane is cloned or resized.
-        let incoming_bytes = frame_yuv_bytes(decoded).max(source_working_bytes);
-        let preclone = retained_bytes
-            .saturating_add(incoming_bytes)
-            .saturating_add(frame_yuv_bytes(decoded))
-            .saturating_add(frame_yuv_bytes_destination(&destination))
-            .saturating_add(workspace_bytes);
-        enforce_decoded_budget(source, preclone)?;
-        let mut kept = clone_yuv420_frame(decoded);
-        if filter.is_active() {
-            scale_single_yuv420_frame(
-                source,
-                &mut kept,
-                filter,
-                &mut filter_state,
-                &mut destination,
-                retained_bytes,
-                workspace_bytes,
-            )?;
-        }
-        if !kept.width.is_multiple_of(2) || !kept.height.is_multiple_of(2) {
-            return Err(encode_error(
-                source,
-                format!(
-                    "spatial filter produced odd 4:2:0 dimensions {}x{}",
-                    kept.width, kept.height
-                ),
-            ));
-        }
-        // Admit all duplicated copies at once: retained frames, the `kept`
-        // frame still alive during the final clone, the decoder's NV12 and
-        // planar scratch, the reusable destination and filter scratch all
-        // share the one cap.
-        let kept_bytes = frame_yuv_bytes(&kept);
-        let projected = retained_bytes
-            .saturating_add(
-                kept_bytes.saturating_mul(u64::from(emission.count()).saturating_add(1)),
-            )
-            .saturating_add(source_working_bytes)
-            .saturating_add(frame_yuv_bytes_destination(&destination))
-            .saturating_add(workspace_bytes);
-        enforce_decoded_budget(source, projected)?;
-        for offset in 0..emission.count() {
-            let timing = emission.timing(offset);
-            kept.pts_us = timing.pts_us;
-            kept.duration_us = timing.duration_us;
-            frames.push(clone_yuv420_frame(&kept));
-        }
-        // Running total: rescanning every previously retained frame here would
-        // turn a long clip into O(n^2) work.
-        retained_bytes =
-            retained_bytes.saturating_add(kept_bytes.saturating_mul(u64::from(emission.count())));
-        Ok(())
-    })?;
+    decode_video_track_yuv420_streaming(
+        source,
+        track,
+        decode_packets,
+        MAX_DECODED_BYTES_PER_TRACK,
+        |decoded| {
+            let Some((_, duration_us)) = presentation_edit_frame_time(
+                track.presentation_edit,
+                decoded.pts_us,
+                decoded.duration_us,
+            ) else {
+                return Ok(());
+            };
+            // `--trim` addresses the shared file timeline: the edit only hid this
+            // frame and clipped its duration, it must not rebase the clock. Both
+            // video and audio therefore compare raw source PTS minus the one file
+            // origin against the same trim window.
+            let timeline_pts_us = temporal_clock_pts(decoded.pts_us, timeline_origin, true);
+            let emission =
+                temporal.next_frame(&mut temporal_state, timeline_pts_us, duration_us)?;
+            if emission.is_dropped() {
+                return Ok(());
+            }
+            // The decoder's NV12 + planar scratch, the retained frames and the
+            // clone about to be made stay live together; admit all of them before
+            // any plane is cloned or resized.
+            let incoming_bytes = frame_yuv_bytes(decoded).max(source_working_bytes);
+            let preclone = retained_bytes
+                .saturating_add(incoming_bytes)
+                .saturating_add(frame_yuv_bytes(decoded))
+                .saturating_add(frame_yuv_bytes_destination(&destination))
+                .saturating_add(workspace_bytes);
+            enforce_decoded_budget(source, preclone)?;
+            let mut kept = clone_yuv420_frame(decoded);
+            if filter.is_active() {
+                scale_single_yuv420_frame(
+                    source,
+                    &mut kept,
+                    filter,
+                    &mut filter_state,
+                    &mut destination,
+                    retained_bytes,
+                    workspace_bytes,
+                )?;
+            }
+            if !kept.width.is_multiple_of(2) || !kept.height.is_multiple_of(2) {
+                return Err(encode_error(
+                    source,
+                    format!(
+                        "spatial filter produced odd 4:2:0 dimensions {}x{}",
+                        kept.width, kept.height
+                    ),
+                ));
+            }
+            // Admit all duplicated copies at once: retained frames, the `kept`
+            // frame still alive during the final clone, the decoder's NV12 and
+            // planar scratch, the reusable destination and filter scratch all
+            // share the one cap.
+            let kept_bytes = frame_yuv_bytes(&kept);
+            let projected = retained_bytes
+                .saturating_add(
+                    kept_bytes.saturating_mul(u64::from(emission.count()).saturating_add(1)),
+                )
+                .saturating_add(source_working_bytes)
+                .saturating_add(frame_yuv_bytes_destination(&destination))
+                .saturating_add(workspace_bytes);
+            enforce_decoded_budget(source, projected)?;
+            for offset in 0..emission.count() {
+                let timing = emission.timing(offset);
+                kept.pts_us = timing.pts_us;
+                kept.duration_us = timing.duration_us;
+                frames.push(clone_yuv420_frame(&kept));
+            }
+            // Running total: rescanning every previously retained frame here would
+            // turn a long clip into O(n^2) work.
+            retained_bytes = retained_bytes
+                .saturating_add(kept_bytes.saturating_mul(u64::from(emission.count())));
+            Ok(())
+        },
+    )?;
     if frames.is_empty()
         && let Some(trim) = temporal.trim()
     {
@@ -5450,6 +5457,7 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter, A: AudioPcmFilter>(
                             source,
                             &job.source_track,
                             source_packets,
+                            encoder.source_working_limit(),
                             |decoded| {
                                 // Track metadata can undercharge a packet whose
                                 // coded dimensions differ (e.g. MJPEG). Charge

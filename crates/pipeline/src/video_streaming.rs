@@ -1470,6 +1470,14 @@ impl CpuVideoStreamEncoder {
         }
     }
 
+    /// Largest external working set the admitted backend can still accept.
+    /// Passed to the decoder so it rejects an oversized coded geometry before
+    /// its own scratch buffers grow.
+    pub(crate) fn source_working_limit(&self) -> u64 {
+        self.memory_cap_bytes
+            .saturating_sub(self.admitted_internal_bytes)
+    }
+
     /// Raises the external charge when a decoded frame turns out larger than
     /// the track metadata used at admission. The codec and pool bytes were
     /// already admitted and stay fixed; the combined live set is re-checked

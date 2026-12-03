@@ -2188,6 +2188,7 @@ pub(crate) fn decode_video_track_yuv420_streaming<F>(
     path: &Path,
     track: &ContainerTrack,
     packets: &[ContainerPacket],
+    source_working_limit: u64,
     mut on_frame: F,
 ) -> Result<(), PipelineError>
 where
@@ -2209,6 +2210,19 @@ where
             .map_err(|_| decode_error(path, "video frame width exceeds usize"))?;
         let height = usize::try_from(info.height)
             .map_err(|_| decode_error(path, "video frame height exceeds usize"))?;
+        // Reject a hostile coded geometry before this adapter grows its NV12
+        // and planar scratch; a later budget error cannot undo the peak.
+        let needed = u64::from(info.width)
+            .saturating_mul(u64::from(info.height))
+            .saturating_mul(8);
+        if needed > source_working_limit {
+            return Err(decode_error(
+                path,
+                format!(
+                    "decoded frame scratch needs {needed} bytes, exceeding the {source_working_limit}-byte streaming working-set limit"
+                ),
+            ));
+        }
         let length = nv12_buffer_len(info.width, info.height, width)?;
         if nv12.len() < length {
             nv12.resize(length, 0_u8);
