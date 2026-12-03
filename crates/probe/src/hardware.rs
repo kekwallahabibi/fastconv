@@ -69,9 +69,15 @@ fn detect_cpu() -> Result<CpuInfo, ProbeError> {
         None::<NonZeroU64>,
     );
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "aarch64"
+    ))]
     let performance_cores = classify_performance_cores(&read_cpu_core_values(), physical_cores);
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "aarch64"
+    )))]
     let performance_cores = None;
 
     Ok(CpuInfo::new(
@@ -139,13 +145,21 @@ fn is_optional_sysfs_error(err: &io::Error) -> bool {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// `cpu_capacity` is an ARM big.LITTLE signal. On x86 the only fallback is
+// `cpuinfo_max_freq`, where SMT threads would be miscounted as physical cores.
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
 fn is_cpu_dir_name(name: &str) -> bool {
     name.strip_prefix("cpu")
         .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
 fn read_sysfs_u64(path: &Path) -> Option<u64> {
     // Capacity and frequency files are optional and may be restricted by `SELinux`.
     let Ok(content) = fs::read_to_string(path) else {
@@ -155,21 +169,22 @@ fn read_sysfs_u64(path: &Path) -> Option<u64> {
 }
 
 /// Reads one value per CPU from `cpu_capacity`, falling back to `cpuinfo_max_freq`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
 fn read_cpu_core_values() -> Vec<u64> {
     let cpu_root = Path::new("/sys/devices/system/cpu");
-    let entries = match fs::read_dir(cpu_root) {
-        Ok(entries) => entries,
-        Err(err) if is_optional_sysfs_error(&err) => return Vec::new(),
-        Err(_) => return Vec::new(),
+    let Ok(entries) = fs::read_dir(cpu_root) else {
+        return Vec::new();
     };
 
     let mut capacities = Vec::new();
     let mut max_freqs = Vec::new();
     for entry_result in entries {
-        // Individual sysfs entries can be unreadable under SELinux; skip only that CPU.
+        // A partial CPU set can misclassify cores, so report unknown topology.
         let Ok(entry) = entry_result else {
-            continue;
+            return Vec::new();
         };
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
@@ -179,19 +194,31 @@ fn read_cpu_core_values() -> Vec<u64> {
             continue;
         }
         let cpu_dir = entry.path();
-        if let Some(value) = read_sysfs_u64(&cpu_dir.join("cpu_capacity")) {
+        let capacity = read_sysfs_u64(&cpu_dir.join("cpu_capacity"));
+        let max_freq = read_sysfs_u64(&cpu_dir.join("cpufreq/cpuinfo_max_freq"));
+        if capacity.is_none() && max_freq.is_none() {
+            return Vec::new();
+        }
+        if let Some(value) = capacity {
             capacities.push(value);
         }
-        if let Some(value) = read_sysfs_u64(&cpu_dir.join("cpufreq/cpuinfo_max_freq")) {
+        if let Some(value) = max_freq {
             max_freqs.push(value);
         }
     }
     resolve_cpu_core_values(&capacities, &max_freqs)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    test
+))]
 fn resolve_cpu_core_values(capacities: &[u64], max_freqs: &[u64]) -> Vec<u64> {
-    if capacities.len() >= 2 && capacities.len() >= max_freqs.len() {
+    let capacities_differ = capacities.windows(2).any(|pair| pair[0] != pair[1]);
+    if capacities.len() >= 2 && capacities.len() >= max_freqs.len() && capacities_differ {
         capacities.to_vec()
     } else if !max_freqs.is_empty() {
         max_freqs.to_vec()
@@ -200,12 +227,22 @@ fn resolve_cpu_core_values(capacities: &[u64], max_freqs: &[u64]) -> Vec<u64> {
     }
 }
 
-/// Counts cores above the lowest cluster. Homogeneous hosts report `None`.
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+/// Counts cores above the lowest cluster. Homogeneous or partial hosts report `None`.
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    test
+))]
 fn classify_performance_cores(
     values: &[u64],
     physical_cores: NonZeroUsize,
 ) -> Option<NonZeroUsize> {
+    // A partial reading would compare the wrong set of CPUs.
+    if values.len() < physical_cores.get() {
+        return None;
+    }
     let min_value = *values.iter().min()?;
     if values.len() < 2 || values.iter().all(|&value| value == min_value) {
         return None;
@@ -408,7 +445,14 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
             continue;
         };
         let device_id = read_pci_id(&device_dir.join("device")).unwrap_or(0);
-        let vendor = GpuVendor::from_pci_id(vendor_id);
+        let driver = read_kernel_driver(&device_dir.join("uevent"));
+        // SoC GPUs often have no usable PCI vendor ID; the bound DRM driver identifies them.
+        let vendor = match GpuVendor::from_pci_id(vendor_id) {
+            GpuVendor::Other(id) => {
+                GpuVendor::from_kernel_driver(&driver).unwrap_or(GpuVendor::Other(id))
+            }
+            known => known,
+        };
         let slot = device_dir.canonicalize().ok().and_then(|resolved| {
             resolved
                 .file_name()
@@ -420,7 +464,6 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
         } else {
             (vendor_fallback_name(vendor, device_id), String::new())
         };
-        let driver = read_kernel_driver(&device_dir.join("uevent"));
 
         adapters.push(GpuAdapterInfo::new(
             &name,
@@ -1170,13 +1213,25 @@ CPU part\t: 0x123
     }
 
     #[test]
-    fn falls_back_to_max_freq_when_capacity_is_missing() {
+    fn falls_back_to_max_freq_when_capacity_is_missing_or_uniform() {
         assert_eq!(resolve_cpu_core_values(&[], &[100, 200]), vec![100, 200]);
         assert_eq!(
             resolve_cpu_core_values(&[10, 20], &[100, 200]),
             vec![10, 20]
         );
+        assert_eq!(
+            resolve_cpu_core_values(&[10, 10], &[100, 200]),
+            vec![100, 200]
+        );
         assert_eq!(resolve_cpu_core_values(&[], &[]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn rejects_partial_cpu_topology_as_unknown() -> Result<(), DomainError> {
+        let eight = NonZeroUsize::new(8).ok_or(DomainError::EmptyField("test"))?;
+        let partial = [1024, 1024, 1024, 1024, 2048, 2048];
+        assert_eq!(classify_performance_cores(&partial, eight), None);
+        Ok(())
     }
 
     #[test]

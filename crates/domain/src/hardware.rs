@@ -172,6 +172,20 @@ impl GpuVendor {
             other => Self::Other(other),
         }
     }
+
+    /// Maps a kernel DRM driver name into a GPU vendor when PCI IDs are absent or unknown.
+    ///
+    /// `SoC` GPUs have no `PCI` vendor ID, so the bound driver is the only reliable identifier.
+    #[must_use]
+    pub fn from_kernel_driver(driver: &str) -> Option<Self> {
+        match driver {
+            "msm" | "adreno" => Some(Self::Qualcomm),
+            "panfrost" | "lima" | "mali" => Some(Self::Arm),
+            "vc4" | "v3d" => Some(Self::Broadcom),
+            "powervr" => Some(Self::ImgTec),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for GpuVendor {
@@ -609,11 +623,29 @@ mod tests {
     }
 
     #[test]
-    fn displays_new_gpu_vendors_without_changing_pci_mappings() {
+    fn maps_kernel_drivers_to_arm_gpu_vendors_without_changing_pci_mappings() {
         assert_eq!(GpuVendor::Qualcomm.to_string(), "qualcomm");
         assert_eq!(GpuVendor::Arm.to_string(), "arm");
         assert_eq!(GpuVendor::Broadcom.to_string(), "broadcom");
         assert_eq!(GpuVendor::ImgTec.to_string(), "imgtec");
+
+        assert_eq!(
+            GpuVendor::from_kernel_driver("msm"),
+            Some(GpuVendor::Qualcomm)
+        );
+        assert_eq!(
+            GpuVendor::from_kernel_driver("panfrost"),
+            Some(GpuVendor::Arm)
+        );
+        assert_eq!(
+            GpuVendor::from_kernel_driver("vc4"),
+            Some(GpuVendor::Broadcom)
+        );
+        assert_eq!(
+            GpuVendor::from_kernel_driver("powervr"),
+            Some(GpuVendor::ImgTec)
+        );
+        assert_eq!(GpuVendor::from_kernel_driver("i915"), None);
 
         assert_eq!(GpuVendor::from_pci_id(0x10de), GpuVendor::Nvidia);
         assert_eq!(GpuVendor::from_pci_id(0x1002), GpuVendor::Amd);

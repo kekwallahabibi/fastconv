@@ -1315,9 +1315,17 @@ mod tests {
             (64, 48, png::ColorType::Rgb)
         );
         assert_eq!(decoded.pixels.len(), pixels.len());
+        let mean_diff = mean_abs_channel_diff(&decoded.pixels, &pixels)?;
+        // rav1e's aarch64 asm and yuv's NEON/RDM full-range BT.601 conversion
+        // round slightly differently from x86 AVX2, so allow extra lossy margin.
+        let limit = if cfg!(target_arch = "aarch64") {
+            18.0
+        } else {
+            12.0
+        };
         assert!(
-            mean_abs_channel_diff(&decoded.pixels, &pixels)? < 12.0,
-            "AVIF roundtrip diverged too far from the source"
+            mean_diff < limit,
+            "AVIF roundtrip diverged too far from the source: {mean_diff:.2} (limit {limit})"
         );
 
         fs::remove_dir_all(&root)?;
