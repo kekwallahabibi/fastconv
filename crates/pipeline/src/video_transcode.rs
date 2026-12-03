@@ -4488,24 +4488,20 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                             job.source_track.presentation_edit
                         };
                         if needs_rebase && !speed_changed {
-                            // The temporal clock starts its retimestamped
-                            // frames at zero, so the edit's visible start must
-                            // be added back here to keep video aligned with
-                            // copied audio as in the non-temporal path.
-                            let video_origin = if temporal.is_active() {
-                                origin.saturating_sub(
-                                    job.source_track
-                                        .presentation_edit
-                                        .map_or(0, |edit| edit.start_us),
-                                )
+                            // The temporal clock rebases kept frames to zero
+                            // relative to the edit's visible start, so that
+                            // absolute start is the encoded track's origin.
+                            // Keep the shared file-level origin: the offset is
+                            // then only the genuine edit lead over the other
+                            // tracks, never the absolute edit timestamp.
+                            let encoded_origin = if temporal.is_active() {
+                                job.source_track
+                                    .presentation_edit
+                                    .map_or(job.track_origin, |edit| edit.start_us)
                             } else {
-                                origin
+                                job.track_origin
                             };
-                            rebase_encoded_packets(
-                                &mut stream.packets,
-                                job.track_origin,
-                                video_origin,
-                            );
+                            rebase_encoded_packets(&mut stream.packets, encoded_origin, origin);
                             stream.track.presentation_edit = stream
                                 .track
                                 .presentation_edit
@@ -6012,6 +6008,33 @@ mod tests {
         assert_eq!(cpu_video[0].pts, 750_000);
         assert_eq!(cpu_video[0].pts - audio[0].pts, 750_000);
         assert_eq!(cpu_video[1].pts, nvenc_video[1].pts);
+    }
+
+    #[test]
+    fn temporal_edit_start_rebases_from_the_shared_origin() {
+        // The temporal clock rebases visible frames to zero relative to the
+        // edit; the file-level origin stays absolute. The genuine 40 ms edit
+        // lead must survive, without adding the absolute edit timestamp.
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 20_000,
+            keyframe: true,
+            data: Vec::new(),
+        };
+        let video_start = 1_000_000_i64;
+        let edit_start = 1_040_000_i64;
+        let origin = video_start;
+        let mut temporal_video = vec![packet(0)];
+        rebase_encoded_packets(&mut temporal_video, edit_start, origin);
+        assert_eq!(temporal_video[0].pts, 40_000);
+        assert_eq!(temporal_video[0].dts, 40_000);
+
+        // A zero-origin edit keeps the established video_start rebase.
+        let mut plain_video = vec![packet(0)];
+        rebase_encoded_packets(&mut plain_video, video_start, origin);
+        assert_eq!(plain_video[0].pts, 0);
     }
 
     #[test]
