@@ -379,7 +379,7 @@ fn synthesize_arm_cpu_name(implementer: Option<&str>, part: Option<&str>) -> Opt
         (0x41, 0xd0b) => "Cortex-A76",
         (0x41, 0xd0c) => "Neoverse-N1",
         (0x41, 0xd0d) => "Cortex-A77",
-        (0x41, 0xd0e) => "Cortex-A78",
+        (0x41, 0xd41) => "Cortex-A78",
         _ => return Some(format!("{vendor} CPU ({implementer_raw}:{part_raw})")),
     };
     Some(format!("{vendor} {core}"))
@@ -441,18 +441,12 @@ fn detect_gpu_adapters() -> Result<Vec<GpuAdapterInfo>, ProbeError> {
         }
 
         let device_dir = entry.path().join("device");
-        let Some(vendor_id) = read_pci_id(&device_dir.join("vendor")) else {
+        let driver = read_kernel_driver(&device_dir.join("uevent"));
+        let Some(vendor) = identify_gpu_vendor(read_pci_id(&device_dir.join("vendor")), &driver)
+        else {
             continue;
         };
         let device_id = read_pci_id(&device_dir.join("device")).unwrap_or(0);
-        let driver = read_kernel_driver(&device_dir.join("uevent"));
-        // SoC GPUs often have no usable PCI vendor ID; the bound DRM driver identifies them.
-        let vendor = match GpuVendor::from_pci_id(vendor_id) {
-            GpuVendor::Other(id) => {
-                GpuVendor::from_kernel_driver(&driver).unwrap_or(GpuVendor::Other(id))
-            }
-            known => known,
-        };
         let slot = device_dir.canonicalize().ok().and_then(|resolved| {
             resolved
                 .file_name()
@@ -504,6 +498,19 @@ fn read_kernel_driver(uevent_path: &Path) -> String {
         }
     }
     String::new()
+}
+
+/// Resolves a DRM adapter from its PCI vendor ID, falling back to the bound
+/// driver when the vendor file is absent or unknown (common for `SoC` GPUs).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn identify_gpu_vendor(vendor_id: Option<u32>, driver: &str) -> Option<GpuVendor> {
+    match vendor_id.map(GpuVendor::from_pci_id) {
+        Some(GpuVendor::Other(id)) => {
+            Some(GpuVendor::from_kernel_driver(driver).unwrap_or(GpuVendor::Other(id)))
+        }
+        Some(known) => Some(known),
+        None => GpuVendor::from_kernel_driver(driver),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -874,7 +881,7 @@ fn push_vaapi_backends(
 mod tests {
     use super::{
         LinuxProbeFacts, classify_linux_gpu_backends, classify_performance_cores,
-        detect_host_hardware, is_optional_sysfs_error, parse_linux_cpuinfo,
+        detect_host_hardware, identify_gpu_vendor, is_optional_sysfs_error, parse_linux_cpuinfo,
         parse_linux_meminfo_bytes, resolve_cpu_core_values,
     };
     use crate::ProbeError;
@@ -1174,6 +1181,13 @@ CPU part\t: 0xd0b
 ";
         assert_eq!(parse_linux_cpuinfo(known, threads).0, "ARM Cortex-A76");
 
+        let a78 = "\
+processor\t: 0
+CPU implementer\t: 0x41
+CPU part\t: 0xd41
+";
+        assert_eq!(parse_linux_cpuinfo(a78, threads).0, "ARM Cortex-A78");
+
         let unknown = "\
 processor\t: 0
 CPU implementer\t: 0x66
@@ -1242,6 +1256,25 @@ CPU part\t: 0x123
         assert!(is_optional_sysfs_error(&missing));
         assert!(is_optional_sysfs_error(&selinux));
         assert!(!is_optional_sysfs_error(&broken));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn identifies_gpu_vendor_from_driver_without_pci_vendor() {
+        assert_eq!(identify_gpu_vendor(None, "panfrost"), Some(GpuVendor::Arm));
+        assert_eq!(identify_gpu_vendor(None, "i915"), None);
+        assert_eq!(
+            identify_gpu_vendor(Some(0x10de), ""),
+            Some(GpuVendor::Nvidia)
+        );
+        assert_eq!(
+            identify_gpu_vendor(Some(0xffff), "msm"),
+            Some(GpuVendor::Qualcomm)
+        );
+        assert_eq!(
+            identify_gpu_vendor(Some(0xffff), ""),
+            Some(GpuVendor::Other(0xffff))
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
