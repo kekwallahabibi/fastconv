@@ -16,6 +16,7 @@ use crate::PipelineError;
 use crate::video_container::ContainerPacket;
 
 pub use crate::decode::DecodedPixelFormat;
+pub use fastconv_domain::{TrimRange, YuvColor, YuvMatrix, YuvRange};
 
 /// Public name for the packed 8-bit pixel layouts a spatial filter may see.
 pub type PackedFormat = DecodedPixelFormat;
@@ -59,6 +60,8 @@ pub struct Yuv420Source<'a> {
     pub width: u32,
     /// Source height (even).
     pub height: u32,
+    /// Signalled source colour, used to convert pad colours.
+    pub color: YuvColor,
 }
 
 /// Reusable destination for a planar YUV420 spatial filter.
@@ -91,6 +94,8 @@ pub struct Nv12Source<'a> {
     pub y_pitch: usize,
     /// Byte stride of an interleaved chroma row.
     pub uv_pitch: usize,
+    /// Signalled source colour, used to convert pad colours.
+    pub color: YuvColor,
 }
 
 /// Reusable destination for an NV12 spatial filter.
@@ -485,6 +490,15 @@ pub trait VideoTemporalFilter: Send + Sync {
     /// every backend keep its original, allocation-free path.
     fn is_active(&self) -> bool;
 
+    /// Optional wall-clock trim applied before speed/FPS retiming.
+    ///
+    /// The default `None` keeps every historical path allocation-free. A
+    /// caller that trims must also keep the audio track inside the same range;
+    /// the pipeline derives both from this single value.
+    fn trim(&self) -> Option<TrimRange> {
+        None
+    }
+
     /// Output frame rate the encoder and muxer must advertise for a source at
     /// `src_fps`.
     ///
@@ -666,6 +680,11 @@ pub trait AudioPcmFilter: Send + Sync {
     /// Whether this filter actually changes samples. Inactive filters keep the
     /// exact original decode/encode path, including the direct WAV fast path.
     fn is_active(&self) -> bool;
+
+    /// Optional wall-clock trim, shared with the video temporal filter.
+    fn trim(&self) -> Option<TrimRange> {
+        None
+    }
 
     /// Whether the filter can retime audio to a caller-supplied speed itself.
     /// Video transcoding requires this when audio is kept and speed changes.

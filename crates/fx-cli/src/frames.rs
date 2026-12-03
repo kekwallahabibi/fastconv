@@ -12,7 +12,10 @@ use fastconv_domain::{
 use crate::{
     audio_filter::audio_speed_flag_rejection,
     flag_value_with_next, parse_backend, parse_target_format,
-    scale_filter::{ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale},
+    spatial_filter::{
+        ExtraSpatialFilter, SpatialArgs, consume_spatial_flag, finish_spatial,
+        spatial_flag_rejection,
+    },
 };
 
 pub(crate) const FRAMES_HELP: &str = r"fastconv-fx frames - extract still image frames from video
@@ -21,7 +24,9 @@ Usage:
   fastconv-fx frames <source> <output-dir> [--to <format>]
                   [--quality <0..=100> | --lossless] [--fps <N> | --every <N>]
                   [--start <N>] [--end <N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
-                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>] [--backend <auto|cpu>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--crop <WxH+X+Y>]
+                   [--pad <WxH[:X:Y][:color]>] [--rotate <90|180|270>] [--flip <h|v>]
+                   [--threads <N>] [--backend <auto|cpu>]
 
 Arguments:
   <source>              Video or animated GIF/WebP/APNG/JXL/AVIF/HEIC source file
@@ -48,7 +53,12 @@ Options:
                         limits (e.g. WebP rejects axes above 16383).
   --scale-algo <bilinear|bicubic|lanczos3>
                         Resize kernel (default: lanczos3). Requires --scale.
-  --threads <N>         Number of parallel image encoders
+  --crop <WxH+X+Y>      Crop a rectangle before any other spatial stage
+   --pad <WxH[:X:Y][:color]>
+                         Pad to a larger canvas after scaling; black by default
+   --rotate <90|180|270> Rotate by a quarter turn multiple
+   --flip <h|v>          Mirror horizontally or vertically
+   --threads <N>         Number of parallel image encoders
   --backend <name>      Only cpu (default) and auto are accepted. GPU backends
                         (nvenc, vaapi, qsv, amf, videotoolbox, vulkan) are
                         rejected explicitly: no silent CPU fallback
@@ -65,7 +75,7 @@ pub(crate) struct FramesArgs {
     end: Option<u64>,
     threads: Option<NonZeroUsize>,
     backend: HardwareBackend,
-    scale: ScaleArgs,
+    scale: SpatialArgs,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +99,10 @@ struct FramesParse<'a> {
     backend: Option<HardwareBackend>,
     scale: Option<fastconv_domain::ScaleSpec>,
     algorithm: Option<fastconv_domain::ResizeAlgorithm>,
+    crop: Option<fastconv_domain::CropSpec>,
+    pad: Option<fastconv_domain::PadSpec>,
+    rotate: Option<fastconv_domain::RotateAngle>,
+    flip: Option<fastconv_domain::FlipAxis>,
 }
 
 fn parse_u64_flag(args: &[&str], index: usize, flag: &str) -> Result<(u64, usize), String> {
@@ -233,9 +247,17 @@ pub(crate) fn parse_frames_args(args: &[&str]) -> Result<FramesCommand, String> 
     let mut state = FramesParse::default();
     let mut i = 0_usize;
     while i < args.len() {
-        if let Some(next) =
-            consume_scale_flag(args[i], args, i, &mut state.scale, &mut state.algorithm)?
-        {
+        if let Some(next) = consume_spatial_flag(
+            args[i],
+            args,
+            i,
+            &mut state.scale,
+            &mut state.algorithm,
+            &mut state.crop,
+            &mut state.pad,
+            &mut state.rotate,
+            &mut state.flip,
+        )? {
             i = next;
             continue;
         }
@@ -249,6 +271,8 @@ pub(crate) fn parse_frames_args(args: &[&str]) -> Result<FramesCommand, String> 
             }
             other if other.starts_with('-') => {
                 return Err(audio_speed_flag_rejection(other, "frames")
+                    .or_else(|| crate::audio_extra::extra_audio_flag_rejection(other, "frames"))
+                    .or_else(|| spatial_flag_rejection(other, "frames"))
                     .unwrap_or_else(|| format!("unknown flag '{other}'")));
             }
             value => {
@@ -293,7 +317,14 @@ pub(crate) fn parse_frames_args(args: &[&str]) -> Result<FramesCommand, String> 
         end: state.end,
         threads: state.threads,
         backend: state.backend.unwrap_or(HardwareBackend::Cpu),
-        scale: finish_scale(state.scale, state.algorithm)?,
+        scale: finish_spatial(
+            state.scale,
+            state.algorithm,
+            state.crop,
+            state.pad,
+            state.rotate,
+            state.flip,
+        )?,
     }))
 }
 
@@ -353,10 +384,7 @@ pub(crate) fn run_frames(args: &FramesArgs) -> Result<(), String> {
 
     let started = Instant::now();
     let report = if args.scale.is_active() {
-        let Some(scale) = args.scale.scale else {
-            return Err("internal error: active scale has no specification".to_owned());
-        };
-        let filter = ScaleSpatialFilter::dynamic(scale, args.scale.algorithm, 1, u32::MAX);
+        let filter = ExtraSpatialFilter::dynamic(args.scale, 1);
         fastconv_pipeline::execute_frame_extraction_with_filter(&plan, &filter)
             .map_err(|err| err.to_string())?
     } else {
@@ -369,7 +397,7 @@ pub(crate) fn run_frames(args: &FramesArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{FramesArgs, FramesCommand, parse_frames_args};
-    use crate::scale_filter::ScaleArgs;
+    use crate::spatial_filter::SpatialArgs;
     use fastconv_domain::{
         FrameSelection, HardwareBackend, ImageCompression, ImageOutputFormat, ImageQuality,
         TargetFps,
@@ -395,7 +423,7 @@ mod tests {
                 end: None,
                 threads: None,
                 backend: HardwareBackend::Cpu,
-                scale: ScaleArgs::default(),
+                scale: SpatialArgs::default(),
             }
         );
         Ok(())

@@ -768,6 +768,30 @@ fn audio_duration_us(path: &Path) -> Result<u64, String> {
     u64::try_from(micros).map_err(|_| "audio duration overflows u64".to_owned())
 }
 
+/// Reads the PCM data length from a canonical 16-bit WAV header.
+fn wav_duration_us(path: &Path) -> Result<u64, String> {
+    let bytes = fs::read(path).map_err(|err| format!("cannot open WAV: {err}"))?;
+    let header = bytes
+        .get(..44)
+        .ok_or_else(|| "WAV header is too short".to_owned())?;
+    if &header[..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err("not a RIFF WAV file".to_owned());
+    }
+    let sample_rate = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+    let block_align = u64::from(u16::from_le_bytes([header[32], header[33]]));
+    let data_len = u64::from(u32::from_le_bytes([
+        header[40], header[41], header[42], header[43],
+    ]));
+    if sample_rate == 0 || block_align == 0 {
+        return Err("invalid WAV rate or block align".to_owned());
+    }
+    let frames = data_len / block_align;
+    Ok(frames
+        .saturating_mul(1_000_000)
+        .checked_div(u64::from(sample_rate))
+        .unwrap_or(0))
+}
+
 fn has_audio(path: &Path) -> Result<bool, String> {
     let probed = fastconv_probe::probe_video(path).map_err(|err| err.to_string())?;
     Ok(probed
@@ -1360,5 +1384,194 @@ fn video_conform_and_replace_audio_sync_audio_stream() -> Result<(), String> {
         400_000,
         "replace-audio A/V sync",
     );
+    Ok(())
+}
+
+#[test]
+fn convert_applies_every_spatial_stage_in_order() -> Result<(), String> {
+    let dir = TempDir::new("spatial-order")?;
+    let source = dir.path().join("input.png");
+    let target = dir.path().join("output.png");
+    write_png(&source, 32, 24, false)?;
+    // crop 16x16 -> rotate 90 keeps 16x16 -> flip h -> scale 20x20 ->
+    // pad 24x24. The final canvas must be exactly the pad target.
+    run(&[
+        "convert",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--crop",
+        "16x16+8+4",
+        "--rotate",
+        "90",
+        "--flip",
+        "h",
+        "--scale",
+        "20x20",
+        "--scale-algo",
+        "bilinear",
+        "--pad",
+        "24x24:2:2:#336699",
+    ])?;
+    assert_eq!(probe_image_dimensions(&target)?, (24, 24));
+    Ok(())
+}
+
+#[test]
+fn convert_rejects_malformed_spatial_requests_without_output() -> Result<(), String> {
+    let dir = TempDir::new("spatial-errors")?;
+    let source = dir.path().join("input.png");
+    write_png(&source, 32, 24, false)?;
+    for (flag, value, target) in [
+        ("--crop", "64x64+0+0", "crop-out.png"),
+        ("--rotate", "45", "rotate-out.png"),
+        ("--flip", "diagonal", "flip-out.png"),
+        ("--pad", "8x8", "pad-out.png"),
+    ] {
+        let output = dir.path().join(target);
+        let message = run_failure(&["convert", as_str(&source)?, as_str(&output)?, flag, value])?;
+        assert!(!message.is_empty(), "missing diagnostic for {flag} {value}");
+        assert!(!output.exists(), "failed filter left an output file");
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_trim_and_volume_shorten_and_scale_samples() -> Result<(), String> {
+    let dir = TempDir::new("audio-extra")?;
+    let source = dir.path().join("input.wav");
+    let trimmed = dir.path().join("trimmed.wav");
+    write_wav(&source, 48_000, 48_000)?;
+    run(&[
+        "audio",
+        as_str(&source)?,
+        as_str(&trimmed)?,
+        "--trim",
+        "0.1..0.3",
+        "--volume",
+        "-6dB",
+    ])?;
+    let duration = wav_duration_us(&trimmed)?;
+    assert!(
+        (170_000..=230_000).contains(&duration),
+        "trim duration {duration} µs is not about 200 ms"
+    );
+
+    let muted = dir.path().join("muted.wav");
+    let empty = run_failure(&[
+        "audio",
+        as_str(&source)?,
+        as_str(&muted)?,
+        "--trim",
+        "10..11",
+    ])?;
+    assert!(empty.contains("trim") || empty.contains("audio"), "{empty}");
+    assert!(!muted.exists());
+    Ok(())
+}
+
+#[test]
+fn video_combines_trim_speed_and_the_full_spatial_chain() -> Result<(), String> {
+    let dir = TempDir::new("video-combined")?;
+    let source = generate_video_at_fps(&dir, "source.mp4", 64, 48, "10", 40)?;
+    let target = dir.path().join("filtered.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&target)?,
+        "--crop",
+        "32x32+16+8",
+        "--rotate",
+        "90",
+        "--flip",
+        "v",
+        "--scale",
+        "16x16",
+        "--scale-algo",
+        "bilinear",
+        "--pad",
+        "24x24",
+        "--trim",
+        "1..3",
+        "--speed",
+        "2",
+    ])?;
+    assert_eq!(probe_video_dimensions(&target)?, (24, 24));
+    let duration = video_duration_us(&target)?;
+    assert!(
+        (800_000..=1_200_000).contains(&duration),
+        "trimmed+speed duration {duration} µs is not about 1 second"
+    );
+    Ok(())
+}
+
+#[test]
+fn filter_flags_are_rejected_on_commands_that_do_not_implement_them() -> Result<(), String> {
+    let dir = TempDir::new("flag-rejections")?;
+    let image = dir.path().join("input.png");
+    write_png(&image, 32, 24, false)?;
+    let wav = dir.path().join("input.wav");
+    write_wav(&wav, 48_000, 4_800)?;
+    let remux_source = generate_video(&dir, "remux-source.mp4", 32, 24)?;
+
+    for (args, flag) in [
+        (vec!["convert", "in", "out", "--trim", "0..1"], "--trim"),
+        (vec!["audio", "in", "out", "--crop", "2x2+0+0"], "--crop"),
+        (vec!["remux", "in", "out", "--volume", "2"], "--volume"),
+        (vec!["probe", "--rotate", "90"], "--rotate"),
+    ] {
+        let message = run_failure(&args)?;
+        assert!(message.contains(flag), "missing '{flag}' in: {message}");
+    }
+    assert!(remux_source.exists());
+    assert!(wav.exists());
+    assert!(image.exists());
+    Ok(())
+}
+
+#[test]
+fn frames_and_stack_apply_crop_rotate_scale_and_pad() -> Result<(), String> {
+    let dir = TempDir::new("frames-stack")?;
+    let video = generate_video_at_fps(&dir, "source.mp4", 32, 32, "5", 4)?;
+    let frames = dir.path().join("frames");
+    run(&[
+        "frames",
+        as_str(&video)?,
+        as_str(&frames)?,
+        "--crop",
+        "16x16+8+8",
+        "--rotate",
+        "90",
+        "--scale",
+        "20x20",
+        "--pad",
+        "24x24",
+    ])?;
+    let first = fs::read_dir(&frames)
+        .map_err(|err| err.to_string())?
+        .next()
+        .ok_or_else(|| "no extracted frames".to_owned())?
+        .map_err(|err| err.to_string())?
+        .path();
+    assert_eq!(png_dimensions(&first)?, (24, 24));
+
+    let image_dir = dir.path().join("images");
+    fs::create_dir_all(&image_dir).map_err(|err| err.to_string())?;
+    write_png(&image_dir.join("a.png"), 32, 32, false)?;
+    write_png(&image_dir.join("b.png"), 32, 32, false)?;
+    let stack = dir.path().join("stack.gif");
+    run(&[
+        "stack",
+        as_str(&image_dir)?,
+        as_str(&stack)?,
+        "--crop",
+        "16x16+8+8",
+        "--flip",
+        "h",
+        "--scale",
+        "20x20",
+        "--pad",
+        "24x24",
+    ])?;
+    assert_eq!(gif_dimensions(&stack)?, (24, 24));
     Ok(())
 }

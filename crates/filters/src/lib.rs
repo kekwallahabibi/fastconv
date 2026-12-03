@@ -6,18 +6,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio_extra;
 pub mod audio_speed;
 pub mod scale;
+pub mod spatial;
 pub mod temporal;
 
+pub use audio_extra::{AudioExtraError, AudioTrimVolumeProcessor};
 pub use audio_speed::{
     AudioSpeedError, AudioSpeedMode, AudioSpeedProcessor, DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES,
-    MAX_AUDIO_CHANNELS,
+    MAX_AUDIO_CHANNELS, audio_speed_workspace_upper_bound,
 };
 pub use scale::{
     DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm, ScaleError,
     Yuv420Resizer, resize_workspace_upper_bound,
 };
+pub use spatial::{DEFAULT_MAX_SPATIAL_BUFFER_BYTES, PackedOutput, SpatialError, SpatialProcessor};
 pub use temporal::{
     FrameEmission, FrameEmissionIter, MAX_DUPLICATES_PER_FRAME, MAX_RATIONAL_DEN,
     MAX_TOTAL_OUTPUT_FRAMES, OutputTiming, RationalFps, TemporalError, TemporalFrameClock,
@@ -26,10 +30,12 @@ pub use temporal::{
 use std::fmt;
 use std::path::PathBuf;
 
+#[cfg(test)]
+use fastconv_domain::ScaleSpec;
 use fastconv_domain::{
     AudioBatchPlan, AudioFilterChain, AudioTrackAction, FrameExtractionPlan, FrameSequencePlan,
-    HardwareDecodeBackend, ImageBatchPlan, ImageFilterChain, ImageOutputFormat, ScaleSpec,
-    StackFrame, StackTargetFormat, TemporalFilter, VideoCodec, VideoDecodeMode, VideoFilterChain,
+    HardwareDecodeBackend, ImageBatchPlan, ImageFilterChain, ImageOutputFormat, StackFrame,
+    StackTargetFormat, TemporalFilter, VideoCodec, VideoDecodeMode, VideoFilterChain,
     VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem,
     VideoTranscodePlan,
 };
@@ -257,6 +263,7 @@ pub(crate) fn image_format_limits(format: ImageOutputFormat) -> DimensionLimits 
     }
 }
 
+#[cfg(test)]
 fn resolve_dimensions(
     scale: Option<ScaleSpec>,
     src: (u32, u32),
@@ -276,9 +283,29 @@ fn resolve_dimensions(
     Ok((dimensions.width().get(), dimensions.height().get()))
 }
 
-fn source_dimensions(
+/// Resolves the *full* spatial chain (crop -> rotate/flip -> scale -> pad)
+/// before comparing it with the target codec's limits.
+fn resolve_chain_dimensions(
+    chain: &ImageFilterChain,
+    src: (u32, u32),
+    alignment: u32,
+) -> Result<(u32, u32), FilterValidationError> {
+    if chain.is_empty() {
+        return Ok(src);
+    }
+    chain
+        .resolve_dimensions(src.0, src.1, alignment)
+        .map_err(|err| FilterValidationError::DimensionLimit {
+            label: "spatial filters".to_owned(),
+            width: src.0,
+            height: src.1,
+            detail: err.to_string(),
+        })
+}
+
+fn source_dimensions_for_chain(
     item: &VideoTranscodeItem,
-    scale: Option<ScaleSpec>,
+    chain: &ImageFilterChain,
 ) -> Result<Option<(u32, u32)>, FilterValidationError> {
     let found = item.streams().iter().find_map(|stream| {
         stream
@@ -286,7 +313,7 @@ fn source_dimensions(
             .zip(stream.height())
             .map(|(w, h)| (w.get(), h.get()))
     });
-    if found.is_none() && scale.is_some() {
+    if found.is_none() && !chain.is_empty() {
         return Err(FilterValidationError::UnknownSourceDimensions {
             target: item.target().to_path_buf(),
         });
@@ -376,15 +403,17 @@ pub fn validate_forced_nvdec(
     Ok(())
 }
 
-/// True only when the *video* filter changes playback speed. Resampling FPS
-/// and an explicit `1.0x` speed keep A/V alignment and are legal with copied
-/// or encoded audio.
+/// True when the *video* filter changes the timeline a kept audio track must
+/// follow. Resampling FPS and an explicit `1.0x` speed keep A/V alignment and
+/// are legal with copied or encoded audio. A trim selects a different source
+/// interval, so it changes timing for admission even without a speed change.
 fn video_changes_timing(video: &VideoFilterChain) -> bool {
-    match video.temporal() {
-        Some(TemporalFilter::Speed { speed, .. }) => !speed.is_unity(),
-        Some(TemporalFilter::ConformFps { .. }) => true,
-        Some(TemporalFilter::ResampleFps { .. }) | None => false,
-    }
+    video.trim().is_some()
+        || match video.temporal() {
+            Some(TemporalFilter::Speed { speed, .. }) => !speed.is_unity(),
+            Some(TemporalFilter::ConformFps { .. }) => true,
+            Some(TemporalFilter::ResampleFps { .. }) | None => false,
+        }
 }
 
 /// True only when the video chain applies an actual tempo change that execution
@@ -411,8 +440,12 @@ fn item_has_source_audio(item: &VideoTranscodeItem) -> bool {
 /// Whether any timing filter would change the timeline an audio track follows.
 fn is_audio_timing_filter(video: &VideoFilterChain, audio: &AudioFilterChain) -> bool {
     video_changes_timing(video)
+        || video.trim().is_some()
+        || video.volume().is_some()
         || video.audio_speed_mode() != AudioSpeedMode::PreservePitch
         || audio.speed().is_some()
+        || audio.trim().is_some()
+        || audio.volume().is_some()
         || audio.speed_mode() != AudioSpeedMode::PreservePitch
 }
 
@@ -471,10 +504,10 @@ pub fn validate_video_transcode_item(
         return Ok(());
     }
 
-    if let Some(src) = source_dimensions(item, video.scale())? {
+    if let Some(src) = source_dimensions_for_chain(item, &video.as_image_chain())? {
         let (label, limits) = video_limits_for_item(item);
         let alignment = if limits.require_even { 2 } else { 1 };
-        let (width, height) = resolve_dimensions(video.scale(), src, alignment)?;
+        let (width, height) = resolve_chain_dimensions(&video.as_image_chain(), src, alignment)?;
         limits.check(&label, width, height)?;
     }
     Ok(())
@@ -512,8 +545,8 @@ pub fn validate_image_batch_plan(
     let limits = image_format_limits(plan.output_format());
     for item in plan.items() {
         let dimensions = item.dimensions();
-        let (width, height) = resolve_dimensions(
-            filters.scale(),
+        let (width, height) = resolve_chain_dimensions(
+            filters,
             (dimensions.width().get(), dimensions.height().get()),
             1,
         )?;
@@ -538,7 +571,7 @@ pub fn validate_frame_extraction_plan(
     filters: &ImageFilterChain,
 ) -> Result<(), FilterValidationError> {
     let Some(source) = plan.source_dimensions() else {
-        if filters.scale().is_some() {
+        if !filters.is_empty() {
             return Err(FilterValidationError::UnknownSourceDimensions {
                 target: plan.output_dir().to_path_buf(),
             });
@@ -547,11 +580,8 @@ pub fn validate_frame_extraction_plan(
     };
     let label = format!("{} frame", plan.output_format().extension());
     let limits = image_format_limits(plan.output_format());
-    let (width, height) = resolve_dimensions(
-        filters.scale(),
-        (source.width().get(), source.height().get()),
-        1,
-    )?;
+    let (width, height) =
+        resolve_chain_dimensions(filters, (source.width().get(), source.height().get()), 1)?;
     limits.check(&label, width, height)
 }
 
@@ -572,16 +602,16 @@ pub fn validate_frame_sequence_plan(
     // Probe may have already written the scaled geometry into `plan.dimensions()`.
     // Re-resolving from the first frame's source dimensions keeps the check
     // accurate instead of applying the scale twice.
-    let base = if filters.scale().is_some() {
+    let base = if filters.is_empty() {
+        plan.dimensions()
+    } else {
         plan.frames()
             .first()
             .and_then(StackFrame::source_dimensions)
             .unwrap_or_else(|| plan.dimensions())
-    } else {
-        plan.dimensions()
     };
-    let (width, height) = resolve_dimensions(
-        filters.scale(),
+    let (width, height) = resolve_chain_dimensions(
+        filters,
         (base.width().get(), base.height().get()),
         if animation.is_some() { 1 } else { 2 },
     )?;
@@ -655,14 +685,15 @@ mod tests {
     use fastconv_domain::{
         AnimationLoop, AudioBatchItem, AudioBatchPlan, AudioEncodeConfig, AudioEncodeOptions,
         AudioExecutionMode, AudioFilterChain, AudioInputFormat, AudioOutputFormat, AudioSpeedMode,
-        AudioStreamInfo, AudioTrackAction, ExternalAudioMode, ExternalAudioTrack,
+        AudioStreamInfo, AudioTrackAction, CropSpec, ExternalAudioMode, ExternalAudioTrack,
         FrameExtractionPlan, FrameRange, FrameSelection, FrameSequencePlan, HardwareBackend,
         HardwareDecodeBackend, ImageBatchItem, ImageBatchPlan, ImageDimensions, ImageExecutionMode,
-        ImageFilterChain, ImageInputFormat, ImageOutputFormat, ResizeAlgorithm, ScaleSpec,
+        ImageFilterChain, ImageInputFormat, ImageOutputFormat, PadSpec, ResizeAlgorithm, ScaleSpec,
         SpeedFactor, StackExecutionMode, StackFps, StackFrame, StackTargetFormat, TargetAudioCodec,
-        TemporalFilter, VideoCodec, VideoContainerFormat, VideoDecodeMode, VideoEncodeMode,
-        VideoFilterChain, VideoQuality, VideoRateControl, VideoRemuxItem, VideoRemuxPlan,
-        VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
+        TemporalFilter, TrimRange, VideoCodec, VideoContainerFormat, VideoDecodeMode,
+        VideoEncodeMode, VideoFilterChain, VideoQuality, VideoRateControl, VideoRemuxItem,
+        VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem,
+        VideoTranscodePlan, VolumeGain,
     };
     use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::path::PathBuf;
@@ -1418,6 +1449,100 @@ mod tests {
             )
             .is_ok()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extra_filters_are_rejected_on_remux_and_stream_copy() -> Result<(), String> {
+        let remux = remux_plan()?;
+        let trim = TrimRange::parse("1..2").map_err(|err| err.to_string())?;
+        let volume = VolumeGain::new(0.5).map_err(|err| err.to_string())?;
+        let video = VideoFilterChain::default().with_volume(volume);
+        let audio = AudioFilterChain::default().with_trim(trim);
+        assert!(matches!(
+            validate_video_remux_filters(&remux, &video, &audio),
+            Err(FilterValidationError::FiltersOnRemux { .. })
+        ));
+
+        let copied = transcode_plan(
+            VideoTrackAction::Copy,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )?;
+        let item = &copied.items()[0];
+        let crop = VideoFilterChain::default().with_image_filters(
+            ImageFilterChain::default()
+                .with_crop(CropSpec::parse("16x16+0+0").map_err(|err| err.to_string())?),
+        );
+        assert!(matches!(
+            validate_video_transcode_item(item, &crop, &AudioFilterChain::default()),
+            Err(FilterValidationError::VideoFilterOnStreamCopy { .. })
+        ));
+        let audio_trim = AudioFilterChain::default().with_trim(trim);
+        let with_audio = transcode_plan_with_audio(VideoTrackAction::Copy, AudioTrackAction::Copy)?;
+        let audio_item = &with_audio.items()[0];
+        assert!(matches!(
+            validate_video_transcode_item(audio_item, &VideoFilterChain::default(), &audio_trim),
+            Err(FilterValidationError::AudioTimingFilterOnStreamCopy { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn every_pixel_filter_is_rejected_on_nvdec_zero_copy() -> Result<(), String> {
+        let target = std::path::Path::new("out.mp4");
+        let cases = [
+            VideoFilterChain::default().with_image_filters(
+                ImageFilterChain::default()
+                    .with_crop(CropSpec::parse("16x16+0+0").map_err(|err| err.to_string())?),
+            ),
+            VideoFilterChain::default().with_image_filters(
+                ImageFilterChain::default().with_rotate(fastconv_domain::RotateAngle::Deg90),
+            ),
+            VideoFilterChain::default().with_image_filters(
+                ImageFilterChain::default().with_flip(fastconv_domain::FlipAxis::Horizontal),
+            ),
+            VideoFilterChain::default().with_image_filters(
+                ImageFilterChain::default()
+                    .with_pad(PadSpec::parse("1920x1080").map_err(|err| err.to_string())?),
+            ),
+        ];
+        for chain in cases {
+            assert!(matches!(
+                validate_forced_nvdec(HardwareDecodeBackend::Nvdec, &chain, target),
+                Err(FilterValidationError::PixelFilterOnNvdecZeroCopy { .. })
+            ));
+        }
+        let plan = transcode_plan(
+            encode_nvenc_h264()?,
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Nvdec,
+        )?;
+        let item = &plan.items()[0];
+        assert!(matches!(
+            validate_video_transcode_item(item, &cases[0], &AudioFilterChain::default()),
+            Err(FilterValidationError::PixelFilterOnNvdecZeroCopy { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn final_dimensions_after_all_spatial_stages_are_validated() -> Result<(), String> {
+        let plan = image_plan(ImageOutputFormat::Ico, 1920, 1080)?;
+        // Crop to 256x256, rotate, then scale up: the final canvas exceeds ICO.
+        let chain = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(512),
+                height: nz(512),
+            }),
+            ResizeAlgorithm::Bilinear,
+        )
+        .with_crop(CropSpec::parse("256x256+0+0").map_err(|err| err.to_string())?)
+        .with_rotate(fastconv_domain::RotateAngle::Deg90);
+        assert!(matches!(
+            validate_image_batch_plan(&plan, &chain),
+            Err(FilterValidationError::DimensionLimit { .. })
+        ));
         Ok(())
     }
 }

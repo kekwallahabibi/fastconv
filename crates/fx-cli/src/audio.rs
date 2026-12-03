@@ -2,13 +2,15 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::{
-    audio_filter::{AudioSpeedFilterAdapter, consume_audio_speed_pair},
+    audio_extra::{AudioExtraArgs, AudioExtraFilterAdapter, consume_extra_audio_flag},
+    audio_filter::consume_audio_speed_pair,
     duplicate_flag, flag_value, parse_threads,
-    scale_filter::scale_flag_rejection,
+    spatial_filter::spatial_flag_rejection,
 };
 use fastconv_domain::{
     AudioBitDepth, AudioFilterChain, AudioOptionChannels, AudioOptionSampleRate, AudioOutputFormat,
-    AudioRateControl, AudioSpeedMode, AudioTargetCodec, HardwareBackend, SpeedFactor, u64_to_f64,
+    AudioRateControl, AudioSpeedMode, AudioTargetCodec, HardwareBackend, SpeedFactor, TrimRange,
+    VolumeGain, u64_to_f64,
 };
 
 pub(crate) const AUDIO_HELP: &str = r"fastconv-fx audio - convert audio files
@@ -19,6 +21,7 @@ Usage:
                  [--channels <1..=8>] [--bit-depth <8|16|24|32|f32>]
                  [--track <N>] [--threads <N>] [--backend <name>]
                   [--speed <factor>] [--audio-speed <preserve-pitch|resample>]
+                  [--trim <start..end>] [--volume <factor|+/-XdB>]
 
 Arguments:
   <source>              Source audio file, video file, or directory
@@ -63,6 +66,10 @@ Options:
                          resample the pitch shifts with speed. --speed=2x and
                          --audio-speed=resample are also accepted.
    --audio-speed <mode>  preserve-pitch (default) or resample; requires --speed.
+   --trim <start..end>   Keep only the given time range (seconds or
+                         HH:MM:SS[.mmm]); applied before speed and volume
+   --volume <gain>       Linear gain (>=0) or a signed dB value such as -6dB;
+                         samples are clamped to [-1.0, 1.0] after scaling
    --threads <N>         Number of parallel workers
   --backend <name>      cpu (default). Audio runs on CPU only; GPU backends
                         nvenc, vaapi, qsv, amf, videotoolbox, and vulkan are
@@ -95,6 +102,8 @@ pub(crate) struct AudioArgs {
     backend: HardwareBackend,
     speed: Option<SpeedFactor>,
     audio_speed_mode: AudioSpeedMode,
+    trim: Option<TrimRange>,
+    volume: Option<VolumeGain>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,10 +185,16 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
     let mut backend = None;
     let mut speed = None;
     let mut audio_speed_mode = None;
+    let mut trim = None;
+    let mut volume = None;
     let mut index = 0_usize;
 
     while let Some(&arg) = args.get(index) {
         if let Some(next) = options.parse(arg, args, index)? {
+            index = next;
+            continue;
+        }
+        if let Some(next) = consume_extra_audio_flag(arg, args, index, &mut trim, &mut volume)? {
             index = next;
             continue;
         }
@@ -211,7 +226,7 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
                 index += 2;
             }
             flag if flag.starts_with('-') => {
-                if let Some(message) = scale_flag_rejection(flag, "audio") {
+                if let Some(message) = spatial_flag_rejection(flag, "audio") {
                     return Err(message);
                 }
                 return Err(format!("unknown flag '{flag}'"));
@@ -265,6 +280,8 @@ pub(crate) fn parse_audio_args(args: &[&str]) -> Result<AudioCommand, String> {
         backend: backend.unwrap_or(HardwareBackend::Cpu),
         speed,
         audio_speed_mode,
+        trim,
+        volume,
     }))
 }
 
@@ -292,13 +309,27 @@ pub(crate) fn run_audio(args: &AudioArgs) -> Result<(), String> {
     )
     .map_err(|err| err.to_string())?;
 
-    let audio_chain =
+    let extra = AudioExtraArgs {
+        trim: args.trim,
+        volume: args.volume,
+    };
+    let mut audio_chain =
         AudioFilterChain::new(args.speed, args.audio_speed_mode).map_err(|err| err.to_string())?;
+    if let Some(trim) = args.trim {
+        audio_chain = audio_chain.with_trim(trim);
+    }
+    if let Some(volume) = args.volume {
+        audio_chain = audio_chain.with_volume(volume);
+    }
     fastconv_filters::validate_audio_batch_plan(&plan, &audio_chain)
         .map_err(|err| err.to_string())?;
 
-    let report = if let Some(speed) = args.speed.filter(|speed| !speed.is_unity()) {
-        let filter = AudioSpeedFilterAdapter::fixed(speed, args.audio_speed_mode);
+    let report = if extra.is_active() || args.speed.is_some_and(|speed| !speed.is_unity()) {
+        let speed = args
+            .speed
+            .filter(|speed| !speed.is_unity())
+            .map(SpeedFactor::get);
+        let filter = AudioExtraFilterAdapter::new(extra, speed, args.audio_speed_mode);
         fastconv_pipeline::execute_audio_batch_with_filter(&plan, &filter)
             .map_err(|err| err.to_string())?
     } else {
@@ -383,6 +414,8 @@ mod tests {
                 backend: HardwareBackend::Cpu,
                 speed: None,
                 audio_speed_mode: AudioSpeedMode::PreservePitch,
+                trim: None,
+                volume: None,
             })
         );
 

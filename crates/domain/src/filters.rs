@@ -52,6 +52,24 @@ pub enum FilterError {
     InvalidSourceFps { raw: String },
     /// An audio speed mode was selected without a speed factor to apply to.
     AudioSpeedModeRequiresSpeed,
+    /// A crop specification was malformed or out of bounds.
+    InvalidCrop { raw: String, reason: String },
+    /// A pad specification was malformed or out of bounds.
+    InvalidPad { raw: String, reason: String },
+    /// A rotate angle was neither 90, 180, nor 270.
+    InvalidRotate { raw: String },
+    /// A flip axis was neither `h` nor `v`.
+    InvalidFlip { raw: String },
+    /// A trim range was malformed, empty, or not exactly representable in µs.
+    InvalidTrim { raw: String, reason: String },
+    /// A trim range selected no samples/frames.
+    EmptyTrim,
+    /// A volume gain was non-finite, negative, or too large.
+    InvalidVolume { raw: String },
+    /// A colour string was neither a named colour nor `#RRGGBB`.
+    InvalidColor { raw: String },
+    /// A pad colour needs a supported YUV matrix/range conversion.
+    UnsupportedColorMatrix,
 }
 
 impl fmt::Display for FilterError {
@@ -108,6 +126,33 @@ impl fmt::Display for FilterError {
             Self::AudioSpeedModeRequiresSpeed => f.write_str(
                 "an audio speed mode requires a speed factor; use preserve-pitch or set --speed",
             ),
+            Self::InvalidCrop { raw, reason } => {
+                write!(f, "invalid crop '{raw}': {reason}")
+            }
+            Self::InvalidPad { raw, reason } => write!(f, "invalid pad '{raw}': {reason}"),
+            Self::InvalidRotate { raw } => {
+                write!(f, "invalid rotate '{raw}' (expected 90, 180, or 270)")
+            }
+            Self::InvalidFlip { raw } => {
+                write!(f, "invalid flip '{raw}' (expected h or v)")
+            }
+            Self::InvalidTrim { raw, reason } => {
+                write!(f, "invalid trim '{raw}': {reason}")
+            }
+            Self::EmptyTrim => f.write_str("trim range is empty; start must be before end"),
+            Self::InvalidVolume { raw } => write!(
+                f,
+                "invalid volume '{raw}' (expected a finite non-negative linear factor or a bounded dB value)"
+            ),
+            Self::InvalidColor { raw } => {
+                write!(
+                    f,
+                    "invalid colour '{raw}' (expected black, white, or #RRGGBB)"
+                )
+            }
+            Self::UnsupportedColorMatrix => f.write_str(
+                "padding colour cannot be converted with an unsupported YUV matrix/range",
+            ),
         }
     }
 }
@@ -118,6 +163,864 @@ impl std::error::Error for FilterError {}
 impl From<FilterError> for String {
     fn from(err: FilterError) -> Self {
         err.to_string()
+    }
+}
+
+/// YUV→RGB matrix signalled by a source bitstream. `Unsupported` carries the
+/// raw H.273 code so a pad colour conversion can reject it explicitly rather
+/// than silently guessing a matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub enum YuvMatrix {
+    #[default]
+    Bt601,
+    Bt709,
+    Bt2020,
+    Unsupported(u8),
+}
+
+/// Luma range signalled by a source bitstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub enum YuvRange {
+    #[default]
+    Limited,
+    Full,
+}
+
+/// Signalled colour description carried with each decoded frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct YuvColor {
+    pub matrix: YuvMatrix,
+    pub range: YuvRange,
+    /// False only when the source bitstream does not signal colour at all.
+    pub signalled: bool,
+}
+
+impl YuvColor {
+    #[must_use]
+    pub const fn specified(matrix: YuvMatrix, range: YuvRange) -> Self {
+        Self {
+            matrix,
+            range,
+            signalled: true,
+        }
+    }
+}
+
+impl fmt::Display for YuvColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let matrix = match self.matrix {
+            YuvMatrix::Bt601 => "bt601",
+            YuvMatrix::Bt709 => "bt709",
+            YuvMatrix::Bt2020 => "bt2020",
+            YuvMatrix::Unsupported(code) => return write!(f, "yuv(matrix={code})"),
+        };
+        let range = match self.range {
+            YuvRange::Limited => "limited",
+            YuvRange::Full => "full",
+        };
+        write!(f, "{matrix}/{range}")
+    }
+}
+
+/// An 8-bit RGB colour used for padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    /// Opaque black, the default pad colour.
+    pub const BLACK: Self = Self { r: 0, g: 0, b: 0 };
+    /// Opaque white.
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+
+    /// Parses `black`, `white`, or `#RRGGBB` (case-insensitive hex).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidColor`] for any other string.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "black" => return Ok(Self::BLACK),
+            "white" => return Ok(Self::WHITE),
+            _ => {}
+        }
+        let hex = trimmed
+            .strip_prefix('#')
+            .ok_or_else(|| FilterError::InvalidColor {
+                raw: raw.to_owned(),
+            })?;
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(FilterError::InvalidColor {
+                raw: raw.to_owned(),
+            });
+        }
+        let value = u32::from_str_radix(hex, 16).map_err(|_| FilterError::InvalidColor {
+            raw: raw.to_owned(),
+        })?;
+        Ok(Self {
+            r: u8::try_from(value >> 16).unwrap_or(u8::MAX),
+            g: u8::try_from((value >> 8) & 0xff).unwrap_or(u8::MAX),
+            b: u8::try_from(value & 0xff).unwrap_or(u8::MAX),
+        })
+    }
+
+    /// Converts this colour to 8-bit YUV using the source matrix and range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::UnsupportedColorMatrix`] for an unsupported
+    /// signalled matrix: guessing would silently change the pad colour.
+    #[allow(
+        clippy::many_single_char_names,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "standard RGB/YUV matrix coefficient notation and a clamped 0..=255 conversion"
+    )]
+    pub fn to_yuv(self, matrix: YuvMatrix, range: YuvRange) -> Result<(u8, u8, u8), FilterError> {
+        let (kr, kb) = match matrix {
+            YuvMatrix::Bt601 => (0.299_f64, 0.114_f64),
+            YuvMatrix::Bt709 => (0.2126_f64, 0.0722_f64),
+            YuvMatrix::Bt2020 => (0.2627_f64, 0.0593_f64),
+            YuvMatrix::Unsupported(_) => return Err(FilterError::UnsupportedColorMatrix),
+        };
+        let kg = 1.0 - kr - kb;
+        let r = f64::from(self.r) / 255.0;
+        let g = f64::from(self.g) / 255.0;
+        let b = f64::from(self.b) / 255.0;
+        let y = kr * r + kg * g + kb * b;
+        let u = (b - y) / (2.0 * (1.0 - kb));
+        let v = (r - y) / (2.0 * (1.0 - kr));
+        let (y_scale, y_offset, c_scale, c_offset) = match range {
+            YuvRange::Limited => (219.0_f64, 16.0_f64, 224.0_f64, 128.0_f64),
+            YuvRange::Full => (255.0_f64, 0.0_f64, 255.0_f64, 128.0_f64),
+        };
+        let byte = |value: f64| -> u8 { value.round().clamp(0.0, 255.0) as u8 };
+        Ok((
+            byte(y * y_scale + y_offset),
+            byte(u * c_scale + c_offset),
+            byte(v * c_scale + c_offset),
+        ))
+    }
+}
+
+impl fmt::Display for RgbColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::BLACK {
+            f.write_str("black")
+        } else if *self == Self::WHITE {
+            f.write_str("white")
+        } else {
+            write!(f, "#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        }
+    }
+}
+
+impl std::str::FromStr for RgbColor {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// A validated crop rectangle in source pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct CropSpec {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl CropSpec {
+    /// Parses `WxH+X+Y`; every component must be a positive whole number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidCrop`] for malformed or zero input.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        let invalid = |reason: String| FilterError::InvalidCrop {
+            raw: raw.to_owned(),
+            reason,
+        };
+        let parts: Vec<&str> = raw.trim().split('+').collect();
+        if parts.len() != 3 {
+            return Err(invalid("expected WxH+X+Y".to_owned()));
+        }
+        let dimensions: Vec<&str> = parts[0].split(['x', 'X']).collect();
+        if dimensions.len() != 2 {
+            return Err(invalid("expected WxH before the offset".to_owned()));
+        }
+        let parse = |value: &str, label: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(invalid(format!("{label} must not be empty")));
+            }
+            let parsed = value
+                .parse::<u32>()
+                .map_err(|err| invalid(format!("{label} '{value}' is invalid: {err}")))?;
+            if parsed == 0 {
+                return Err(invalid(format!("{label} must be greater than zero")));
+            }
+            Ok(parsed)
+        };
+        let width = parse(dimensions[0], "width")?;
+        let height = parse(dimensions[1], "height")?;
+        // Offsets may legitimately be zero, so they use a separate parser.
+        let offset = |value: &str, label: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(invalid(format!("{label} must not be empty")));
+            }
+            value
+                .parse::<u32>()
+                .map_err(|err| invalid(format!("{label} '{value}' is invalid: {err}")))
+        };
+        Ok(Self {
+            width,
+            height,
+            x: offset(parts[1], "x")?,
+            y: offset(parts[2], "y")?,
+        })
+    }
+
+    /// Validates this crop against a source geometry and pixel alignment.
+    ///
+    /// All four components must be divisible by `alignment`; YUV420 and NV12
+    /// pass `2` so chroma planes stay aligned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidCrop`] for zero source dimensions, zero
+    /// alignment, out-of-bounds rectangles, or misaligned components.
+    pub fn resolve(self, src_w: u32, src_h: u32, alignment: u32) -> Result<Self, FilterError> {
+        let invalid = |reason: String| FilterError::InvalidCrop {
+            raw: self.to_string(),
+            reason,
+        };
+        if src_w == 0 || src_h == 0 {
+            return Err(invalid("source dimensions must be non-zero".to_owned()));
+        }
+        if alignment == 0 {
+            return Err(invalid("alignment must be greater than zero".to_owned()));
+        }
+        for (label, value) in [
+            ("width", self.width),
+            ("height", self.height),
+            ("x", self.x),
+            ("y", self.y),
+        ] {
+            if value % alignment != 0 {
+                return Err(invalid(format!(
+                    "{label} {value} is not divisible by alignment {alignment}"
+                )));
+            }
+        }
+        if self.width > src_w.saturating_sub(self.x) || self.height > src_h.saturating_sub(self.y) {
+            return Err(invalid(format!(
+                "crop {}x{}+{}+{} exceeds source {src_w}x{src_h}",
+                self.width, self.height, self.x, self.y
+            )));
+        }
+        Ok(self)
+    }
+}
+
+impl fmt::Display for CropSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}+{}+{}", self.width, self.height, self.x, self.y)
+    }
+}
+
+impl std::str::FromStr for CropSpec {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// A validated pad request. Explicit offsets are optional; when absent the
+/// source is centred and the offset is rounded down to the alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct PadSpec {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<u32>,
+    pub y: Option<u32>,
+    pub color: RgbColor,
+}
+
+impl PadSpec {
+    /// Parses `WxH`, `WxH:color`, `WxH:X:Y` or `WxH:X:Y:color`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidPad`] for malformed or zero input.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        let invalid = |reason: String| FilterError::InvalidPad {
+            raw: raw.to_owned(),
+            reason,
+        };
+        let parts: Vec<&str> = raw.trim().split(':').collect();
+        if parts.is_empty() || parts.len() > 4 {
+            return Err(invalid("expected WxH[:X:Y][:color]".to_owned()));
+        }
+        let dimensions: Vec<&str> = parts[0].split(['x', 'X']).collect();
+        if dimensions.len() != 2 {
+            return Err(invalid("expected WxH before any offset".to_owned()));
+        }
+        let dimension = |value: &str, label: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(invalid(format!("{label} must not be empty")));
+            }
+            let parsed = value
+                .parse::<u32>()
+                .map_err(|err| invalid(format!("{label} '{value}' is invalid: {err}")))?;
+            if parsed == 0 {
+                return Err(invalid(format!("{label} must be greater than zero")));
+            }
+            Ok(parsed)
+        };
+        let width = dimension(dimensions[0], "width")?;
+        let height = dimension(dimensions[1], "height")?;
+
+        let (x, y, color_part) = match parts.len() {
+            1 => (None, None, None),
+            2 => (None, None, Some(parts[1])),
+            3 => {
+                let offset = |value: &str, label: &str| {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return Err(invalid(format!("{label} must not be empty")));
+                    }
+                    value
+                        .parse::<u32>()
+                        .map_err(|err| invalid(format!("{label} '{value}' is invalid: {err}")))
+                };
+                (
+                    Some(offset(parts[1], "x")?),
+                    Some(offset(parts[2], "y")?),
+                    None,
+                )
+            }
+            _ => {
+                let offset = |value: &str, label: &str| {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return Err(invalid(format!("{label} must not be empty")));
+                    }
+                    value
+                        .parse::<u32>()
+                        .map_err(|err| invalid(format!("{label} '{value}' is invalid: {err}")))
+                };
+                (
+                    Some(offset(parts[1], "x")?),
+                    Some(offset(parts[2], "y")?),
+                    Some(parts[3]),
+                )
+            }
+        };
+        let color = match color_part {
+            Some(raw_color) if !raw_color.trim().is_empty() => RgbColor::parse(raw_color)
+                .map_err(|err| invalid(format!("invalid colour: {err}")))?,
+            _ => RgbColor::BLACK,
+        };
+        if x.is_some() != y.is_some() {
+            return Err(invalid("x and y offsets must be given together".to_owned()));
+        }
+        Ok(Self {
+            width,
+            height,
+            x,
+            y,
+            color,
+        })
+    }
+
+    /// Validates this pad against the post-scale/rotate source geometry.
+    ///
+    /// The target canvas must be at least as large as the source on both axes
+    /// and divisible by `alignment`. Centred offsets are rounded down to the
+    /// alignment; explicit offsets must be aligned and leave the source inside
+    /// the canvas. The pad colour is converted with the signalled YUV
+    /// matrix/range, rejecting unsupported matrices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidPad`] or
+    /// [`FilterError::UnsupportedColorMatrix`] for an illegal combination.
+    pub fn resolve(
+        self,
+        src_w: u32,
+        src_h: u32,
+        alignment: u32,
+        matrix: YuvMatrix,
+        range: YuvRange,
+    ) -> Result<PadRect, FilterError> {
+        let invalid = |reason: String| FilterError::InvalidPad {
+            raw: self.to_string(),
+            reason,
+        };
+        if src_w == 0 || src_h == 0 || alignment == 0 {
+            return Err(invalid(
+                "source dimensions and alignment must be non-zero".to_owned(),
+            ));
+        }
+        if self.width < src_w || self.height < src_h {
+            return Err(invalid(format!(
+                "pad {}x{} is smaller than source {src_w}x{src_h}",
+                self.width, self.height
+            )));
+        }
+        if !self.width.is_multiple_of(alignment) || !self.height.is_multiple_of(alignment) {
+            return Err(invalid(format!(
+                "pad dimensions must be divisible by alignment {alignment}"
+            )));
+        }
+        let (x, y) = match (self.x, self.y) {
+            (Some(x), Some(y)) => {
+                if !x.is_multiple_of(alignment) || !y.is_multiple_of(alignment) {
+                    return Err(invalid(format!(
+                        "pad offsets must be divisible by alignment {alignment}"
+                    )));
+                }
+                (x, y)
+            }
+            (None, None) => (
+                ((self.width - src_w) / 2 / alignment) * alignment,
+                ((self.height - src_h) / 2 / alignment) * alignment,
+            ),
+            _ => return Err(invalid("x and y offsets must be given together".to_owned())),
+        };
+        if x > self.width.saturating_sub(src_w) || y > self.height.saturating_sub(src_h) {
+            return Err(invalid(format!(
+                "pad offset {x}:{y} places {src_w}x{src_h} outside {}x{}",
+                self.width, self.height
+            )));
+        }
+        let (y_plane, u_plane, v_plane) = self.color.to_yuv(matrix, range)?;
+        Ok(PadRect {
+            width: self.width,
+            height: self.height,
+            x,
+            y,
+            y_plane,
+            u_plane,
+            v_plane,
+        })
+    }
+}
+
+impl fmt::Display for PadSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)?;
+        if let (Some(x), Some(y)) = (self.x, self.y) {
+            write!(f, ":{x}:{y}")?;
+        }
+        if self.color != RgbColor::BLACK {
+            write!(f, ":{}", self.color)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for PadSpec {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Fully resolved pad geometry and YUV fill colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct PadRect {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub y_plane: u8,
+    pub u_plane: u8,
+    pub v_plane: u8,
+}
+
+/// A 90-degree multiple rotation. 180 degrees keeps the source geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub enum RotateAngle {
+    Deg90,
+    #[default]
+    Deg180,
+    Deg270,
+}
+
+impl RotateAngle {
+    /// Parses `90`, `180`, or `270`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidRotate`] for any other value.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        match raw.trim() {
+            "90" => Ok(Self::Deg90),
+            "180" => Ok(Self::Deg180),
+            "270" => Ok(Self::Deg270),
+            _ => Err(FilterError::InvalidRotate {
+                raw: raw.to_owned(),
+            }),
+        }
+    }
+
+    /// Applies the rotation to a source geometry.
+    #[must_use]
+    pub const fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::Deg90 | Self::Deg270 => (height, width),
+            Self::Deg180 => (width, height),
+        }
+    }
+}
+
+impl fmt::Display for RotateAngle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deg90 => f.write_str("90"),
+            Self::Deg180 => f.write_str("180"),
+            Self::Deg270 => f.write_str("270"),
+        }
+    }
+}
+
+impl std::str::FromStr for RotateAngle {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Axis about which a frame is mirrored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub enum FlipAxis {
+    /// Mirror left-to-right.
+    Horizontal,
+    /// Mirror top-to-bottom.
+    Vertical,
+}
+
+impl FlipAxis {
+    /// Parses `h`, `v`, `horizontal`, or `vertical`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidFlip`] for any other value.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "h" | "horizontal" => Ok(Self::Horizontal),
+            "v" | "vertical" => Ok(Self::Vertical),
+            _ => Err(FilterError::InvalidFlip {
+                raw: raw.to_owned(),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for FlipAxis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Horizontal => f.write_str("h"),
+            Self::Vertical => f.write_str("v"),
+        }
+    }
+}
+
+impl std::str::FromStr for FlipAxis {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// An exact microsecond time range, parsed without floating-point arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct TrimRange {
+    start_us: u64,
+    end_us: u64,
+}
+
+fn parse_seconds_us(raw: &str) -> Result<u64, FilterError> {
+    let invalid = |reason: String| FilterError::InvalidTrim {
+        raw: raw.to_owned(),
+        reason,
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(invalid("time must not be empty".to_owned()));
+    }
+    let (whole, fraction) = match raw.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (raw, None),
+    };
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid(format!("'{raw}' is not a non-negative time")));
+    }
+    let seconds = whole
+        .parse::<u64>()
+        .map_err(|err| invalid(format!("invalid seconds: {err}")))?;
+    let micros = match fraction {
+        None => 0,
+        Some(fraction) => {
+            if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid(format!("'{raw}' has an invalid fractional part")));
+            }
+            // More than six digits cannot be represented exactly in µs.
+            if fraction.len() > 6 {
+                return Err(invalid(
+                    "fractional seconds must be at most 6 digits".to_owned(),
+                ));
+            }
+            let digits = fraction
+                .parse::<u32>()
+                .map_err(|err| invalid(format!("invalid fractional seconds: {err}")))?;
+            digits * 10_u32.pow(u32::try_from(6 - fraction.len()).unwrap_or(0))
+        }
+    };
+    seconds
+        .checked_mul(1_000_000)
+        .and_then(|value| value.checked_add(u64::from(micros)))
+        .ok_or_else(|| invalid("time is too large".to_owned()))
+}
+
+fn parse_clock_us(raw: &str) -> Result<u64, FilterError> {
+    let invalid = |reason: String| FilterError::InvalidTrim {
+        raw: raw.to_owned(),
+        reason,
+    };
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() == 1 {
+        return parse_seconds_us(parts[0]);
+    }
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(invalid("expected MM:SS or HH:MM:SS".to_owned()));
+    }
+    let unit = |value: &str| -> Result<u64, FilterError> {
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid(format!("'{value}' is not a whole number")));
+        }
+        value
+            .parse::<u64>()
+            .map_err(|err| invalid(format!("invalid time component: {err}")))
+    };
+    let (hours, minutes, seconds) = if parts.len() == 2 {
+        (0, unit(parts[0])?, parse_seconds_us(parts[1])?)
+    } else {
+        (
+            unit(parts[0])?,
+            unit(parts[1])?,
+            parse_seconds_us(parts[2])?,
+        )
+    };
+    if minutes >= 60 || seconds >= 60_000_000 {
+        return Err(invalid(
+            "minutes and seconds must be less than 60".to_owned(),
+        ));
+    }
+    hours
+        .checked_mul(3_600_000_000)
+        .and_then(|value| value.checked_add(minutes * 60_000_000))
+        .and_then(|value| value.checked_add(seconds))
+        .ok_or_else(|| invalid("time is too large".to_owned()))
+}
+
+impl TrimRange {
+    /// Parses `start..end` where each endpoint is seconds (`1.5`) or a clock
+    /// (`HH:MM:SS.mmm` / `MM:SS.mmm`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidTrim`] for malformed, non-exact, or
+    /// reversed ranges, and [`FilterError::EmptyTrim`] for equal endpoints.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        let invalid = |reason: String| FilterError::InvalidTrim {
+            raw: raw.to_owned(),
+            reason,
+        };
+        let parts: Vec<&str> = raw.trim().split("..").collect();
+        if parts.len() != 2 {
+            return Err(invalid("expected start..end".to_owned()));
+        }
+        let start_us = parse_clock_us(parts[0])?;
+        let end_us = parse_clock_us(parts[1])?;
+        if start_us >= end_us {
+            return Err(FilterError::EmptyTrim);
+        }
+        Ok(Self { start_us, end_us })
+    }
+
+    #[must_use]
+    pub const fn start_us(self) -> u64 {
+        self.start_us
+    }
+
+    #[must_use]
+    pub const fn end_us(self) -> u64 {
+        self.end_us
+    }
+
+    #[must_use]
+    pub const fn duration_us(self) -> u64 {
+        self.end_us - self.start_us
+    }
+
+    /// Whether a presentation timestamp falls inside this range.
+    #[must_use]
+    pub fn contains(self, pts_us: i64) -> bool {
+        let Ok(pts) = u64::try_from(pts_us) else {
+            return false;
+        };
+        pts >= self.start_us && pts < self.end_us
+    }
+}
+
+impl fmt::Display for TrimRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}..{}",
+            format_us(self.start_us),
+            format_us(self.end_us)
+        )
+    }
+}
+
+fn format_us(micros: u64) -> String {
+    let seconds = micros / 1_000_000;
+    let fraction = micros % 1_000_000;
+    if fraction == 0 {
+        format!("{seconds}")
+    } else {
+        let padded = format!("{fraction:06}");
+        let trimmed = padded.trim_end_matches('0');
+        format!("{seconds}.{trimmed}")
+    }
+}
+
+impl std::str::FromStr for TrimRange {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// A validated linear audio gain, optionally parsed from decibels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct VolumeGain(f64);
+
+impl VolumeGain {
+    /// Unity gain: no volume change.
+    pub const UNITY: Self = Self(1.0);
+    /// Largest accepted linear gain (equivalent to +40 dB).
+    pub const MAX_LINEAR: f64 = 100.0;
+    /// Largest accepted dB gain.
+    pub const MAX_DB: f64 = 40.0;
+    /// Smallest accepted dB gain (silence).
+    pub const MIN_DB: f64 = -120.0;
+    /// Shared tolerance for deciding whether a gain is effectively `1.0`.
+    pub const UNITY_EPSILON: f64 = 1e-6;
+
+    /// Creates a validated linear gain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidVolume`] for a non-finite, negative, or
+    /// oversized gain.
+    pub fn new(gain: f64) -> Result<Self, FilterError> {
+        if !gain.is_finite() || gain < 0.0 || gain > Self::MAX_LINEAR {
+            return Err(FilterError::InvalidVolume {
+                raw: gain.to_string(),
+            });
+        }
+        Ok(Self(gain))
+    }
+
+    /// Parses a linear factor or a signed dB value suffixed with `dB`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidVolume`] for malformed or out-of-range
+    /// input, including dB values that would overflow linear gain.
+    pub fn parse(raw: &str) -> Result<Self, FilterError> {
+        let trimmed = raw.trim();
+        let invalid = || FilterError::InvalidVolume {
+            raw: raw.to_owned(),
+        };
+        let db = if trimmed.to_ascii_lowercase().ends_with("db") {
+            trimmed.get(..trimmed.len().saturating_sub(2))
+        } else {
+            None
+        };
+        if let Some(db) = db {
+            let value = db.trim().parse::<f64>().map_err(|_| invalid())?;
+            if !value.is_finite() || !(Self::MIN_DB..=Self::MAX_DB).contains(&value) {
+                return Err(invalid());
+            }
+            let gain = 10_f64.powf(value / 20.0);
+            if !gain.is_finite() || gain > Self::MAX_LINEAR {
+                return Err(invalid());
+            }
+            return Self::new(gain).map_err(|_| invalid());
+        }
+        let number = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed).trim();
+        let gain = number.parse::<f64>().map_err(|_| invalid())?;
+        Self::new(gain).map_err(|_| invalid())
+    }
+
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Whether a linear gain is effectively unity.
+    #[must_use]
+    pub fn is_unity(self) -> bool {
+        (self.0 - 1.0).abs() <= Self::UNITY_EPSILON
+    }
+}
+
+impl fmt::Display for VolumeGain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::str::FromStr for VolumeGain {
+    type Err = FilterError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
@@ -828,12 +1731,47 @@ impl std::str::FromStr for AudioSpeedMode {
 pub struct ImageFilterChain {
     scale: Option<ScaleSpec>,
     algorithm: ResizeAlgorithm,
+    crop: Option<CropSpec>,
+    pad: Option<PadSpec>,
+    rotate: Option<RotateAngle>,
+    flip: Option<FlipAxis>,
 }
 
 impl ImageFilterChain {
     #[must_use]
     pub const fn new(scale: Option<ScaleSpec>, algorithm: ResizeAlgorithm) -> Self {
-        Self { scale, algorithm }
+        Self {
+            scale,
+            algorithm,
+            crop: None,
+            pad: None,
+            rotate: None,
+            flip: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_crop(mut self, crop: CropSpec) -> Self {
+        self.crop = Some(crop);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pad(mut self, pad: PadSpec) -> Self {
+        self.pad = Some(pad);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_rotate(mut self, rotate: RotateAngle) -> Self {
+        self.rotate = Some(rotate);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_flip(mut self, flip: FlipAxis) -> Self {
+        self.flip = Some(flip);
+        self
     }
 
     #[must_use]
@@ -847,19 +1785,134 @@ impl ImageFilterChain {
     }
 
     #[must_use]
+    pub const fn crop(self) -> Option<CropSpec> {
+        self.crop
+    }
+
+    #[must_use]
+    pub const fn pad(self) -> Option<PadSpec> {
+        self.pad
+    }
+
+    #[must_use]
+    pub const fn rotate(self) -> Option<RotateAngle> {
+        self.rotate
+    }
+
+    #[must_use]
+    pub const fn flip(self) -> Option<FlipAxis> {
+        self.flip
+    }
+
+    #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.scale.is_none() && self.algorithm as u8 == ResizeAlgorithm::Lanczos3 as u8
+        self.scale.is_none()
+            && self.algorithm as u8 == ResizeAlgorithm::Lanczos3 as u8
+            && self.crop.is_none()
+            && self.pad.is_none()
+            && self.rotate.is_none()
+            && self.flip.is_none()
+    }
+
+    /// True when a pixel motion (crop, rotate, flip or pad) is requested.
+    #[must_use]
+    pub const fn has_spatial_filters(self) -> bool {
+        self.crop.is_some() || self.pad.is_some() || self.rotate.is_some() || self.flip.is_some()
+    }
+
+    /// Resolves the final geometry in the canonical order
+    /// `crop -> rotate/flip -> scale -> pad`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] for an invalid crop, an unresolvable scale, an
+    /// out-of-bounds pad, or dimensions outside the codec-facing axis limit.
+    pub fn resolve_dimensions(
+        self,
+        src_w: u32,
+        src_h: u32,
+        alignment: u32,
+    ) -> Result<(u32, u32), FilterError> {
+        let (mut width, mut height) = match self.crop {
+            Some(crop) => {
+                let crop = crop.resolve(src_w, src_h, alignment)?;
+                (crop.width, crop.height)
+            }
+            None => (src_w, src_h),
+        };
+        if let Some(rotate) = self.rotate {
+            (width, height) = rotate.dimensions(width, height);
+        }
+        // A flip is geometry-neutral and deliberately has no step here.
+        if let Some(scale) = self.scale {
+            let resolved = scale.resolve(width, height, alignment, u32::MAX)?;
+            width = resolved.width().get();
+            height = resolved.height().get();
+        }
+        if let Some(pad) = self.pad {
+            let rect = pad.resolve(
+                width,
+                height,
+                alignment,
+                YuvMatrix::Bt601,
+                YuvRange::Limited,
+            )?;
+            width = rect.width;
+            height = rect.height;
+        }
+        Ok((width, height))
     }
 }
 
 impl fmt::Display for ImageFilterChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (self.scale, self.algorithm) {
-            (None, ResizeAlgorithm::Lanczos3) => f.write_str("no image filters"),
-            (None, algorithm) => write!(f, "{algorithm} resize"),
-            (Some(scale), ResizeAlgorithm::Lanczos3) => write!(f, "scale {scale}"),
-            (Some(scale), algorithm) => write!(f, "scale {scale} ({algorithm})"),
+        let mut wrote = false;
+        if let Some(crop) = self.crop {
+            write!(f, "crop {crop}")?;
+            wrote = true;
         }
+        if let Some(rotate) = self.rotate {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "rotate {rotate}")?;
+            wrote = true;
+        }
+        if let Some(flip) = self.flip {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "flip {flip}")?;
+            wrote = true;
+        }
+        if let Some(scale) = self.scale {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            if self.algorithm == ResizeAlgorithm::Lanczos3 {
+                write!(f, "scale {scale}")?;
+            } else {
+                write!(f, "scale {scale} ({})", self.algorithm)?;
+            }
+            wrote = true;
+        } else if self.algorithm != ResizeAlgorithm::Lanczos3 {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "{} resize", self.algorithm)?;
+            wrote = true;
+        }
+        if let Some(pad) = self.pad {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "pad {pad}")?;
+            wrote = true;
+        }
+        if !wrote {
+            f.write_str("no image filters")?;
+        }
+        Ok(())
     }
 }
 
@@ -872,6 +1925,12 @@ pub struct VideoFilterChain {
     algorithm: ResizeAlgorithm,
     temporal: Option<TemporalFilter>,
     audio_speed_mode: AudioSpeedMode,
+    crop: Option<CropSpec>,
+    pad: Option<PadSpec>,
+    rotate: Option<RotateAngle>,
+    flip: Option<FlipAxis>,
+    trim: Option<TrimRange>,
+    volume: Option<VolumeGain>,
 }
 
 impl VideoFilterChain {
@@ -887,7 +1946,76 @@ impl VideoFilterChain {
             algorithm,
             temporal,
             audio_speed_mode,
+            crop: None,
+            pad: None,
+            rotate: None,
+            flip: None,
+            trim: None,
+            volume: None,
         }
+    }
+
+    /// Attaches the image-space stages shared with `ImageFilterChain`.
+    #[must_use]
+    pub const fn with_image_filters(mut self, image: ImageFilterChain) -> Self {
+        self.scale = image.scale;
+        self.algorithm = image.algorithm;
+        self.crop = image.crop;
+        self.pad = image.pad;
+        self.rotate = image.rotate;
+        self.flip = image.flip;
+        self
+    }
+
+    /// Sets the temporal filter while preserving every spatial stage.
+    #[must_use]
+    pub const fn with_temporal(mut self, temporal: Option<TemporalFilter>) -> Self {
+        self.temporal = temporal;
+        self
+    }
+
+    /// Sets a streaming trim applied before speed/FPS retiming.
+    #[must_use]
+    pub const fn with_trim(mut self, trim: TrimRange) -> Self {
+        self.trim = Some(trim);
+        self
+    }
+
+    /// Sets a linear audio volume gain.
+    #[must_use]
+    pub const fn with_volume(mut self, volume: VolumeGain) -> Self {
+        self.volume = Some(volume);
+        self
+    }
+
+    #[must_use]
+    pub const fn crop(self) -> Option<CropSpec> {
+        self.crop
+    }
+
+    #[must_use]
+    pub const fn pad(self) -> Option<PadSpec> {
+        self.pad
+    }
+
+    #[must_use]
+    pub const fn rotate(self) -> Option<RotateAngle> {
+        self.rotate
+    }
+
+    #[must_use]
+    pub const fn flip(self) -> Option<FlipAxis> {
+        self.flip
+    }
+
+    #[must_use]
+    pub const fn trim(self) -> Option<TrimRange> {
+        self.trim
+    }
+
+    #[must_use]
+    pub const fn volume(self) -> Option<VolumeGain> {
+        self.volume
     }
 
     #[must_use]
@@ -916,16 +2044,55 @@ impl VideoFilterChain {
             && self.algorithm as u8 == ResizeAlgorithm::Lanczos3 as u8
             && self.temporal.is_none()
             && self.audio_speed_mode as u8 == AudioSpeedMode::PreservePitch as u8
+            && self.crop.is_none()
+            && self.pad.is_none()
+            && self.rotate.is_none()
+            && self.flip.is_none()
+            && self.trim.is_none()
+            && self.volume.is_none()
     }
 
     #[must_use]
     pub const fn has_pixel_filters(self) -> bool {
-        self.scale.is_some() || self.algorithm as u8 != ResizeAlgorithm::Lanczos3 as u8
+        self.scale.is_some()
+            || self.algorithm as u8 != ResizeAlgorithm::Lanczos3 as u8
+            || self.crop.is_some()
+            || self.pad.is_some()
+            || self.rotate.is_some()
+            || self.flip.is_some()
     }
 
     #[must_use]
     pub const fn has_temporal_filters(self) -> bool {
-        self.temporal.is_some()
+        self.temporal.is_some() || self.trim.is_some()
+    }
+
+    /// Resolves the final video geometry in the canonical filter order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] for any invalid spatial stage.
+    pub fn resolve_dimensions(
+        self,
+        src_w: u32,
+        src_h: u32,
+        alignment: u32,
+    ) -> Result<(u32, u32), FilterError> {
+        self.as_image_chain()
+            .resolve_dimensions(src_w, src_h, alignment)
+    }
+
+    /// Views the spatial stages of this chain as an image chain.
+    #[must_use]
+    pub const fn as_image_chain(self) -> ImageFilterChain {
+        ImageFilterChain {
+            scale: self.scale,
+            algorithm: self.algorithm,
+            crop: self.crop,
+            pad: self.pad,
+            rotate: self.rotate,
+            flip: self.flip,
+        }
     }
 }
 
@@ -936,6 +2103,12 @@ impl Default for VideoFilterChain {
             algorithm: ResizeAlgorithm::Lanczos3,
             temporal: None,
             audio_speed_mode: AudioSpeedMode::PreservePitch,
+            crop: None,
+            pad: None,
+            rotate: None,
+            flip: None,
+            trim: None,
+            volume: None,
         }
     }
 }
@@ -944,7 +2117,14 @@ impl fmt::Display for VideoFilterChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut wrote = false;
         if self.has_pixel_filters() {
-            write!(f, "{}", ImageFilterChain::new(self.scale, self.algorithm))?;
+            write!(f, "{}", self.as_image_chain())?;
+            wrote = true;
+        }
+        if let Some(trim) = self.trim {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "trim {trim}")?;
             wrote = true;
         }
         if let Some(temporal) = self.temporal {
@@ -961,6 +2141,13 @@ impl fmt::Display for VideoFilterChain {
             write!(f, "audio {}", self.audio_speed_mode)?;
             wrote = true;
         }
+        if let Some(volume) = self.volume {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "volume {volume}")?;
+            wrote = true;
+        }
         if !wrote {
             f.write_str("no video filters")?;
         }
@@ -974,6 +2161,8 @@ impl fmt::Display for VideoFilterChain {
 pub struct AudioFilterChain {
     speed: Option<SpeedFactor>,
     speed_mode: AudioSpeedMode,
+    trim: Option<TrimRange>,
+    volume: Option<VolumeGain>,
 }
 
 impl AudioFilterChain {
@@ -991,7 +2180,26 @@ impl AudioFilterChain {
         if speed.is_none() && speed_mode != AudioSpeedMode::PreservePitch {
             return Err(FilterError::AudioSpeedModeRequiresSpeed);
         }
-        Ok(Self { speed, speed_mode })
+        Ok(Self {
+            speed,
+            speed_mode,
+            trim: None,
+            volume: None,
+        })
+    }
+
+    /// Sets a streaming trim applied before speed and volume.
+    #[must_use]
+    pub const fn with_trim(mut self, trim: TrimRange) -> Self {
+        self.trim = Some(trim);
+        self
+    }
+
+    /// Sets a linear volume gain applied after speed.
+    #[must_use]
+    pub const fn with_volume(mut self, volume: VolumeGain) -> Self {
+        self.volume = Some(volume);
+        self
     }
 
     #[must_use]
@@ -1005,27 +2213,75 @@ impl AudioFilterChain {
     }
 
     #[must_use]
+    pub const fn trim(self) -> Option<TrimRange> {
+        self.trim
+    }
+
+    #[must_use]
+    pub const fn volume(self) -> Option<VolumeGain> {
+        self.volume
+    }
+
+    #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.speed.is_none() && self.speed_mode as u8 == AudioSpeedMode::PreservePitch as u8
+        self.speed.is_none()
+            && self.speed_mode as u8 == AudioSpeedMode::PreservePitch as u8
+            && self.trim.is_none()
+            && self.volume.is_none()
     }
 }
 
 impl fmt::Display for AudioFilterChain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (self.speed, self.speed_mode) {
-            (None, AudioSpeedMode::PreservePitch) => f.write_str("no audio filters"),
-            (None, mode) => write!(f, "audio {mode}"),
-            (Some(speed), AudioSpeedMode::PreservePitch) => write!(f, "audio speed {speed}x"),
-            (Some(speed), mode) => write!(f, "audio speed {speed}x ({mode})"),
+        let mut wrote = false;
+        if let Some(trim) = self.trim {
+            write!(f, "trim {trim}")?;
+            wrote = true;
         }
+        match (self.speed, self.speed_mode) {
+            (None, AudioSpeedMode::PreservePitch) => {}
+            (None, mode) => {
+                if wrote {
+                    f.write_str(", ")?;
+                }
+                write!(f, "audio {mode}")?;
+                wrote = true;
+            }
+            (Some(speed), AudioSpeedMode::PreservePitch) => {
+                if wrote {
+                    f.write_str(", ")?;
+                }
+                write!(f, "audio speed {speed}x")?;
+                wrote = true;
+            }
+            (Some(speed), mode) => {
+                if wrote {
+                    f.write_str(", ")?;
+                }
+                write!(f, "audio speed {speed}x ({mode})")?;
+                wrote = true;
+            }
+        }
+        if let Some(volume) = self.volume {
+            if wrote {
+                f.write_str(", ")?;
+            }
+            write!(f, "volume {volume}")?;
+            wrote = true;
+        }
+        if !wrote {
+            f.write_str("no audio filters")?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioFilterChain, AudioSpeedMode, FilterError, FpsMode, ImageFilterChain, ResizeAlgorithm,
-        ScaleSpec, SpeedFactor, TargetFps, TemporalFilter, VideoFilterChain,
+        AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FlipAxis, FpsMode,
+        ImageFilterChain, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle, ScaleSpec, SpeedFactor,
+        TargetFps, TemporalFilter, TrimRange, VideoFilterChain, VolumeGain, YuvMatrix, YuvRange,
     };
     use std::num::NonZeroU32;
     use std::str::FromStr;
@@ -1425,6 +2681,178 @@ mod tests {
         assert!(!audio.is_empty());
         assert_eq!(audio.speed(), Some(SpeedFactor::parse("2x")?));
         assert_eq!(audio.speed_mode(), AudioSpeedMode::Resample);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_and_resolves_crops() -> Result<(), String> {
+        let crop = CropSpec::parse("  16X12+2+4 ")?;
+        assert_eq!(
+            crop,
+            CropSpec {
+                width: 16,
+                height: 12,
+                x: 2,
+                y: 4
+            }
+        );
+        assert_eq!(crop.to_string(), "16x12+2+4");
+        assert!(crop.resolve(32, 32, 2).is_ok());
+        assert!(matches!(
+            CropSpec::parse("16x12+17+4")?.resolve(32, 32, 2),
+            Err(FilterError::InvalidCrop { .. })
+        ));
+        assert!(matches!(
+            crop.resolve(32, 32, 4),
+            Err(FilterError::InvalidCrop { .. })
+        ));
+        for raw in [
+            "",
+            "16x12",
+            "0x12+0+0",
+            "16x0+0+0",
+            "16x12+-1+0",
+            "16x12+1",
+            "-16x12+0+0",
+        ] {
+            assert!(CropSpec::parse(raw).is_err(), "must reject '{raw}'");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_pads_and_converts_colours() -> Result<(), String> {
+        let pad = PadSpec::parse("1920x1080:10:20:#FF0000")?;
+        assert_eq!(pad.x, Some(10));
+        assert_eq!(pad.y, Some(20));
+        assert_eq!(pad.color, RgbColor { r: 255, g: 0, b: 0 });
+        let rect = pad.resolve(1280, 720, 2, YuvMatrix::Bt709, YuvRange::Limited)?;
+        assert_eq!(
+            (rect.width, rect.height, rect.x, rect.y),
+            (1920, 1080, 10, 20)
+        );
+        assert_eq!(rect.y_plane, 63);
+        assert_eq!(rect.u_plane, 102);
+        assert_eq!(rect.v_plane, 240);
+
+        let centred = PadSpec::parse("1920x1080")?.resolve(
+            1280,
+            720,
+            2,
+            YuvMatrix::Bt601,
+            YuvRange::Limited,
+        )?;
+        assert_eq!((centred.x, centred.y), (320, 180));
+        assert_eq!(centred.y_plane, 16);
+
+        assert!(
+            PadSpec::parse("100x100")
+                .and_then(|spec| spec
+                    .resolve(200, 200, 2, YuvMatrix::Bt601, YuvRange::Limited)
+                    .map_err(|err| FilterError::InvalidPad {
+                        raw: "100x100".to_owned(),
+                        reason: err.to_string(),
+                    }))
+                .is_err()
+        );
+        assert_eq!(
+            PadSpec::parse("100x100")?.resolve(
+                50,
+                50,
+                2,
+                YuvMatrix::Unsupported(10),
+                YuvRange::Limited
+            ),
+            Err(FilterError::UnsupportedColorMatrix)
+        );
+        for raw in ["100", "0x100", "100x0", "100x100:1", "100x100:0:0:nope"] {
+            assert!(PadSpec::parse(raw).is_err(), "must reject '{raw}'");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotates_flips_and_colours_have_exact_syntax() -> Result<(), String> {
+        assert_eq!(RotateAngle::parse("90")?, RotateAngle::Deg90);
+        assert_eq!(RotateAngle::parse("270")?, RotateAngle::Deg270);
+        assert_eq!(RotateAngle::Deg90.dimensions(1920, 1080), (1080, 1920));
+        assert_eq!(RotateAngle::Deg180.dimensions(1920, 1080), (1920, 1080));
+        assert!(RotateAngle::parse("45").is_err());
+        assert_eq!(FlipAxis::parse("H")?, FlipAxis::Horizontal);
+        assert_eq!(FlipAxis::parse("vertical")?, FlipAxis::Vertical);
+        assert!(FlipAxis::parse("diagonal").is_err());
+        assert_eq!(RgbColor::parse("black")?, RgbColor::BLACK);
+        assert_eq!(RgbColor::parse("#fffFFF")?, RgbColor::WHITE);
+        assert!(RgbColor::parse("red").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn trim_parses_seconds_and_clocks_exactly() -> Result<(), String> {
+        let trim = TrimRange::parse("1.5..10")?;
+        assert_eq!((trim.start_us(), trim.end_us()), (1_500_000, 10_000_000));
+        assert!(trim.contains(1_500_000));
+        assert!(!trim.contains(10_000_000));
+        assert!(!trim.contains(-1));
+        let clock = TrimRange::parse("00:00:01.250..00:01:00")?;
+        assert_eq!((clock.start_us(), clock.end_us()), (1_250_000, 60_000_000));
+        let minutes = TrimRange::parse("01:02.5..01:03")?;
+        assert_eq!(minutes.start_us(), 62_500_000);
+        for raw in [
+            "1..1",
+            "2..1",
+            "1",
+            "1..2..3",
+            "1.1234567..2",
+            "00:60:00..01:00:00",
+            "a..2",
+            "-1..2",
+        ] {
+            assert!(TrimRange::parse(raw).is_err(), "must reject '{raw}'");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn volume_accepts_linear_and_decibels_only_in_bounds() -> Result<(), String> {
+        assert_eq!(VolumeGain::parse("2")?.get(), 2.0);
+        assert_eq!(VolumeGain::parse("0.5x")?, VolumeGain::new(0.5)?);
+        let db = VolumeGain::parse("-6dB")?;
+        assert!((db.get() - 10_f64.powf(-6.0 / 20.0)).abs() < 1e-12);
+        assert!(VolumeGain::parse("+3db")?.get() > 1.0);
+        assert!(VolumeGain::UNITY.is_unity());
+        for raw in ["-1", "nan", "inf", "101", "41dB", "-121dB", "oops"] {
+            assert!(VolumeGain::parse(raw).is_err(), "must reject '{raw}'");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chains_resolve_dimensions_in_canonical_order() -> Result<(), String> {
+        let image = ImageFilterChain::new(None, ResizeAlgorithm::Lanczos3)
+            .with_crop(CropSpec::parse("16x16+0+0")?)
+            .with_rotate(RotateAngle::Deg90)
+            .with_flip(FlipAxis::Horizontal)
+            .with_pad(PadSpec::parse("32x32")?);
+        assert_eq!(image.resolve_dimensions(32, 32, 2)?, (32, 32));
+        assert!(image.has_spatial_filters());
+        assert!(format!("{image}").contains("crop 16x16+0+0"));
+
+        let video = VideoFilterChain::default()
+            .with_image_filters(image)
+            .with_trim(TrimRange::parse("1..2")?)
+            .with_volume(VolumeGain::new(0.5)?);
+        assert_eq!(video.resolve_dimensions(32, 32, 2)?, (32, 32));
+        assert!(video.has_pixel_filters());
+        assert!(video.has_temporal_filters());
+        assert!(format!("{video}").contains("trim 1..2"));
+        assert!(format!("{video}").contains("volume 0.5"));
+
+        let audio = AudioFilterChain::new(None, AudioSpeedMode::PreservePitch)?
+            .with_trim(TrimRange::parse("0..1")?)
+            .with_volume(VolumeGain::parse("-6dB")?);
+        assert!(!audio.is_empty());
+        assert!(format!("{audio}").contains("volume"));
         Ok(())
     }
 }

@@ -1,19 +1,22 @@
 //! `fastconv-fx stack` argument parsing and execution.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use fastconv_domain::{
-    AnimationLoop, GpuBackend, HardwareBackend, StackBackendRequest, StackFps, TargetVideoCodec,
-    VideoBitrate, VideoContainerFormat, VideoQuality, VideoRateControl, parse_animation_loop,
-    u64_to_f64,
+    AnimationLoop, GpuBackend, HardwareBackend, ScaleSpec, StackBackendRequest, StackFps,
+    TargetVideoCodec, VideoBitrate, VideoContainerFormat, VideoQuality, VideoRateControl,
+    parse_animation_loop, u64_to_f64,
 };
 
 use crate::{
     audio_filter::audio_speed_flag_rejection,
     duplicate_flag, flag_value_with_next, parse_threads,
-    scale_filter::{ScaleArgs, ScaleSpatialFilter, consume_scale_flag, finish_scale},
+    spatial_filter::{
+        ExtraSpatialFilter, SpatialArgs, consume_spatial_flag, finish_spatial,
+        spatial_flag_rejection,
+    },
 };
 
 pub(crate) const STACK_HELP: &str = r"fastconv-fx stack - encode a stack of still images into an animation or video
@@ -24,7 +27,9 @@ Usage:
                   [--vcodec <h264|hevc|av1|vp9|mjpeg|gif|webp|apng|png|jxl|avif|heic|heif>]
                   [--quality <0..=100> | --vbitrate <rate>]
                   [--loop <infinite|N>] [--scale <WxH|Wx?|?xH|fit:WxH>]
-                  [--scale-algo <bilinear|bicubic|lanczos3>] [--threads <N>]
+                  [--scale-algo <bilinear|bicubic|lanczos3>] [--crop <WxH+X+Y>]
+                   [--pad <WxH[:X:Y][:color]>] [--rotate <90|180|270>] [--flip <h|v>]
+                   [--threads <N>]
                   [--backend <auto|cpu|nvenc>]
 
 Arguments:
@@ -68,6 +73,11 @@ Options:
                          share the same dimensions.
    --scale-algo <bilinear|bicubic|lanczos3>
                          Resize kernel (default: lanczos3). Requires --scale.
+   --crop <WxH+X+Y>      Crop a rectangle before any other spatial stage
+   --pad <WxH[:X:Y][:color]>
+                          Pad to a larger canvas after scaling; black by default
+   --rotate <90|180|270>  Rotate by a quarter turn multiple
+   --flip <h|v>           Mirror horizontally or vertically
    --threads <N>         Number of parallel animation workers
    --backend <name>      auto: NVENC for h264 when an encode-capable GPU is
                          present, CPU otherwise; HEVC always requires NVENC.
@@ -88,7 +98,7 @@ pub(crate) struct StackArgs {
     pub(crate) loop_count: Option<AnimationLoop>,
     pub(crate) threads: Option<NonZeroUsize>,
     pub(crate) backend: StackBackendRequest,
-    pub(crate) scale: ScaleArgs,
+    pub(crate) scale: SpatialArgs,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +120,10 @@ struct StackParse<'a> {
     backend: Option<StackBackendRequest>,
     scale: Option<fastconv_domain::ScaleSpec>,
     algorithm: Option<fastconv_domain::ResizeAlgorithm>,
+    crop: Option<fastconv_domain::CropSpec>,
+    pad: Option<fastconv_domain::PadSpec>,
+    rotate: Option<fastconv_domain::RotateAngle>,
+    flip: Option<fastconv_domain::FlipAxis>,
 }
 
 fn parse_backend(value: &str) -> Result<StackBackendRequest, String> {
@@ -143,9 +157,17 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
     let mut state = StackParse::default();
     let mut i = 0_usize;
     while i < args.len() {
-        if let Some(next) =
-            consume_scale_flag(args[i], args, i, &mut state.scale, &mut state.algorithm)?
-        {
+        if let Some(next) = consume_spatial_flag(
+            args[i],
+            args,
+            i,
+            &mut state.scale,
+            &mut state.algorithm,
+            &mut state.crop,
+            &mut state.pad,
+            &mut state.rotate,
+            &mut state.flip,
+        )? {
             i = next;
             continue;
         }
@@ -241,6 +263,8 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
             }
             other if other.starts_with('-') => {
                 return Err(audio_speed_flag_rejection(other, "stack")
+                    .or_else(|| crate::audio_extra::extra_audio_flag_rejection(other, "stack"))
+                    .or_else(|| spatial_flag_rejection(other, "stack"))
                     .unwrap_or_else(|| format!("unknown flag '{other}'")));
             }
             value => {
@@ -281,7 +305,14 @@ pub(crate) fn parse_stack_args(args: &[&str]) -> Result<StackCommand, String> {
         loop_count: state.loop_count,
         threads: state.threads,
         backend: state.backend.unwrap_or(StackBackendRequest::Auto),
-        scale: finish_scale(state.scale, state.algorithm)?,
+        scale: finish_spatial(
+            state.scale,
+            state.algorithm,
+            state.crop,
+            state.pad,
+            state.rotate,
+            state.flip,
+        )?,
     }))
 }
 
@@ -314,8 +345,42 @@ fn print_report(report: &fastconv_domain::FrameSequenceReport, elapsed: std::tim
     );
 }
 
+/// Resolves the canvas every source frame must be normalized to before the
+/// spatial chain runs. Crop and a quarter turn change geometry even when no
+/// `--scale`/`--pad` was given, so probing must use the *final* dimensions
+/// instead of the unswapped source dimensions.
+fn resolved_stack_scale(args: &StackArgs, source: (u32, u32)) -> Result<Option<ScaleSpec>, String> {
+    let (width, height) = args
+        .scale
+        .image_chain()
+        .resolve_dimensions(source.0, source.1, 2)
+        .map_err(|err| err.to_string())?;
+    if (width, height) == source {
+        return Ok(None);
+    }
+    let width =
+        NonZeroU32::new(width).ok_or_else(|| "stack target width must be non-zero".to_owned())?;
+    let height =
+        NonZeroU32::new(height).ok_or_else(|| "stack target height must be non-zero".to_owned())?;
+    Ok(Some(ScaleSpec::Exact { width, height }))
+}
+
 pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
-    let plan = fastconv_probe::prepare_frame_sequence_with_scale(
+    // A pad or an explicit scale already names the final canvas, so the first
+    // probe can normalize mixed-resolution sources straight away. Crop/rotate
+    // alone need the probed source dimensions to resolve their target; probe
+    // once for those, then normalize to the canonical chain's final geometry.
+    let pre_scale = match args.scale.pad {
+        Some(pad) => {
+            let width = NonZeroU32::new(pad.width)
+                .ok_or_else(|| "pad width must be non-zero".to_owned())?;
+            let height = NonZeroU32::new(pad.height)
+                .ok_or_else(|| "pad height must be non-zero".to_owned())?;
+            Some(ScaleSpec::Exact { width, height })
+        }
+        None => args.scale.scale,
+    };
+    let mut plan = fastconv_probe::prepare_frame_sequence_with_scale(
         &args.sources,
         &args.target,
         args.fps,
@@ -326,16 +391,36 @@ pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
         args.threads,
         args.backend,
         fastconv_pipeline::nvenc_compiled_in(),
-        args.scale.scale,
+        pre_scale,
     )
     .map_err(|err| err.to_string())?;
+    let source = (
+        plan.dimensions().width().get(),
+        plan.dimensions().height().get(),
+    );
+    if let Some(scale) = resolved_stack_scale(args, source)? {
+        plan = fastconv_probe::prepare_frame_sequence_with_scale(
+            &args.sources,
+            &args.target,
+            args.fps,
+            args.to,
+            args.rate_control,
+            args.vcodec,
+            args.loop_count,
+            args.threads,
+            args.backend,
+            fastconv_pipeline::nvenc_compiled_in(),
+            Some(scale),
+        )
+        .map_err(|err| err.to_string())?;
+    }
 
     fastconv_filters::validate_frame_sequence_plan(&plan, &args.scale.image_chain())
         .map_err(|err| err.to_string())?;
 
     let started = Instant::now();
     let report = if args.scale.is_active() {
-        let filter = ScaleSpatialFilter::fixed(plan.dimensions(), args.scale.algorithm);
+        let filter = ExtraSpatialFilter::fixed(args.scale, plan.dimensions(), 2);
         fastconv_pipeline::execute_frame_sequence_with_filter(&plan, &filter)
             .map_err(|err| err.to_string())?
     } else {
@@ -347,13 +432,13 @@ pub(crate) fn run_stack(args: &StackArgs) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StackCommand, parse_stack_args};
-    use crate::scale_filter::ScaleArgs;
+    use super::{StackCommand, parse_stack_args, resolved_stack_scale};
+    use crate::spatial_filter::SpatialArgs;
     use fastconv_domain::{
-        AnimationLoop, HardwareBackend, StackBackendRequest, StackFps, VideoContainerFormat,
-        VideoQuality, VideoRateControl,
+        AnimationLoop, HardwareBackend, ScaleSpec, StackBackendRequest, StackFps,
+        VideoContainerFormat, VideoQuality, VideoRateControl,
     };
-    use std::num::{NonZeroU16, NonZeroUsize};
+    use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::path::PathBuf;
 
     #[test]
@@ -370,7 +455,7 @@ mod tests {
         assert_eq!(defaults.rate_control, VideoRateControl::DEFAULT);
         assert_eq!(defaults.loop_count, None);
         assert_eq!(defaults.backend, StackBackendRequest::Auto);
-        assert_eq!(defaults.scale, ScaleArgs::default());
+        assert_eq!(defaults.scale, SpatialArgs::default());
 
         let StackCommand::Run(flagged) = parse_stack_args(&[
             "b.png",
@@ -536,5 +621,35 @@ mod tests {
         ] {
             assert!(parse_stack_args(args).is_err(), "must reject {args:?}");
         }
+    }
+
+    #[test]
+    fn rotate_90_and_crop_resolve_the_final_canvas() -> Result<(), String> {
+        let exact = |width: u32, height: u32| ScaleSpec::Exact {
+            width: NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN),
+            height: NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN),
+        };
+        let StackCommand::Run(rotated) =
+            parse_stack_args(&["frames", "out.gif", "--rotate", "90"])?
+        else {
+            return Err("expected Run".to_owned());
+        };
+        // A quarter turn must swap the probed source dimensions instead of
+        // stretching the rotated image back to the unswapped source canvas.
+        assert_eq!(resolved_stack_scale(&rotated, (8, 4))?, Some(exact(4, 8)));
+        assert_eq!(resolved_stack_scale(&rotated, (4, 8))?, Some(exact(8, 4)));
+
+        let StackCommand::Run(cropped) =
+            parse_stack_args(&["frames", "out.gif", "--crop", "4x2+2+0"])?
+        else {
+            return Err("expected Run".to_owned());
+        };
+        assert_eq!(resolved_stack_scale(&cropped, (8, 4))?, Some(exact(4, 2)));
+
+        let StackCommand::Run(plain) = parse_stack_args(&["frames", "out.gif"])? else {
+            return Err("expected Run".to_owned());
+        };
+        assert_eq!(resolved_stack_scale(&plain, (8, 4))?, None);
+        Ok(())
     }
 }

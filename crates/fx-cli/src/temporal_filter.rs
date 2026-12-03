@@ -3,7 +3,9 @@
 //! filter crate; this adapter lives in the CLI exactly like `ScaleSpatialFilter`.
 
 use fastconv_domain::filters::TargetFps;
-use fastconv_domain::{FilterError, FpsMode, SpeedFactor, TemporalFilter, VideoFilterChain};
+use fastconv_domain::{
+    FilterError, FpsMode, SpeedFactor, TemporalFilter, TrimRange, VideoFilterChain,
+};
 use fastconv_filters::{RationalFps as FilterRational, TemporalFrameClock};
 use fastconv_pipeline::{PipelineError, RationalFps, TemporalEmission, VideoTemporalFilter};
 
@@ -173,12 +175,9 @@ impl TemporalArgs {
         self,
         chain: VideoFilterChain,
     ) -> Result<VideoFilterChain, FilterError> {
-        Ok(VideoFilterChain::new(
-            chain.scale(),
-            chain.algorithm(),
-            self.filter()?,
-            chain.audio_speed_mode(),
-        ))
+        let mut chained = chain;
+        chained = chained.with_temporal(self.filter()?);
+        Ok(chained)
     }
 }
 
@@ -190,7 +189,8 @@ pub(crate) struct TemporalState {
 
 /// Zero-cost adapter from a validated domain filter to the pipeline hook.
 pub(crate) struct TemporalFilterAdapter {
-    filter: TemporalFilter,
+    filter: Option<TemporalFilter>,
+    trim: Option<TrimRange>,
 }
 
 impl TemporalFilterAdapter {
@@ -201,8 +201,29 @@ impl TemporalFilterAdapter {
     /// Returns [`FilterError`] when `args` cannot form a legal filter.
     pub(crate) fn new(args: TemporalArgs) -> Result<Self, FilterError> {
         Ok(Self {
-            filter: args.filter()?.ok_or(FilterError::ConformRequiresFps)?,
+            filter: Some(args.filter()?.ok_or(FilterError::ConformRequiresFps)?),
+            trim: None,
         })
+    }
+
+    /// Builds an adapter that only applies a trim, with no rate change.
+    #[must_use]
+    pub(crate) fn trim_only(trim: TrimRange) -> Self {
+        Self {
+            filter: None,
+            trim: Some(trim),
+        }
+    }
+
+    /// Builds an adapter combining a temporal filter and a trim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError`] for illegal option combinations.
+    pub(crate) fn with_trim(args: TemporalArgs, trim: TrimRange) -> Result<Self, FilterError> {
+        let mut adapter = Self::new(args)?;
+        adapter.trim = Some(trim);
+        Ok(adapter)
     }
 }
 
@@ -229,24 +250,37 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
 
     fn new_state_for_fps(&self, src_fps: RationalFps) -> Result<Self::State, PipelineError> {
         let src = to_filter_fps(src_fps)?;
-        let clock = TemporalFrameClock::new(self.filter, src)
-            .map_err(|err| temporal_error(err.to_string()))?;
+        let filter = self.filter.unwrap_or(TemporalFilter::ResampleFps {
+            fps: TargetFps::new(src_fps.as_f64()).map_err(|err| temporal_error(err.to_string()))?,
+        });
+        let clock =
+            TemporalFrameClock::new(filter, src).map_err(|err| temporal_error(err.to_string()))?;
         Ok(TemporalState { clock })
     }
 
     fn is_active(&self) -> bool {
-        true
+        self.filter.is_some() || self.trim.is_some()
+    }
+
+    fn trim(&self) -> Option<TrimRange> {
+        self.trim
     }
 
     fn output_fps(&self, src_fps: RationalFps) -> Result<RationalFps, PipelineError> {
+        let Some(filter) = self.filter else {
+            return Ok(src_fps);
+        };
         let src = to_filter_fps(src_fps)?;
-        let clock = TemporalFrameClock::new(self.filter, src)
-            .map_err(|err| temporal_error(err.to_string()))?;
+        let clock =
+            TemporalFrameClock::new(filter, src).map_err(|err| temporal_error(err.to_string()))?;
         to_pipeline_fps(clock.output_fps())
     }
 
     fn effective_speed(&self, src_fps: RationalFps) -> Result<f64, PipelineError> {
-        self.filter
+        let Some(filter) = self.filter else {
+            return Ok(1.0);
+        };
+        filter
             .effective_speed(src_fps.as_f64())
             .map_err(|err| temporal_error(err.to_string()))
     }
@@ -257,6 +291,34 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
         pts_us: i64,
         duration_us: u64,
     ) -> Result<TemporalEmission, PipelineError> {
+        // Trim runs before the speed/FPS clock and rebases kept frames to the
+        // start of the selected range, i.e. the shared file timeline origin.
+        let (pts_us, keep) = match self.trim {
+            Some(trim) if trim.contains(pts_us) => (
+                pts_us.saturating_sub(i64::try_from(trim.start_us()).unwrap_or(i64::MAX)),
+                true,
+            ),
+            Some(_) => (pts_us, false),
+            None => (pts_us, true),
+        };
+        if !keep {
+            return Ok(TemporalEmission::with_explicit(
+                0,
+                0,
+                RationalFps::new(1, 1)?,
+                pts_us,
+                duration_us,
+            ));
+        }
+        if self.filter.is_none() {
+            return Ok(TemporalEmission::with_explicit(
+                0,
+                1,
+                RationalFps::new(1, 1)?,
+                pts_us,
+                duration_us,
+            ));
+        }
         let emission = state
             .clock
             .next_frame(pts_us, duration_us)
