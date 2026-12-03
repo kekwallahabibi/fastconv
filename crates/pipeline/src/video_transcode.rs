@@ -3211,6 +3211,34 @@ fn rebase_encoded_packets(packets: &mut [ContainerPacket], track_origin: i64, or
     }
 }
 
+/// Source PTS of the first edit-visible packet, matching the temporal clock's
+/// origin.
+///
+/// `presentation_edit_frame_time` subtracts `edit.start_us` from every kept
+/// frame before it reaches the clock, so the clock's origin is the first
+/// edit-visible frame minus the edit start. Restoring that offset here carries
+/// the first visible frame's position through the rebase onto the file-level
+/// origin, so a leading gap (video starting after `edit.start_us`) is not
+/// collapsed onto the copied/encoded audio track.
+///
+/// Returns `fallback` when no packet survives the edit. Uses the first
+/// decode-order visible packet (the clock reads packets in decode order, so
+/// this matches `TemporalFrameClock::origin_pts_us` exactly).
+fn temporal_first_visible_pts(
+    edit: Option<TrackPresentation>,
+    packets: &[ContainerPacket],
+    fallback: i64,
+) -> i64 {
+    let Some(edit) = edit else {
+        return fallback;
+    };
+    let end_us = presentation_edit_end(edit);
+    packets
+        .iter()
+        .find(|packet| packet.pts >= edit.start_us && end_us.is_none_or(|end| packet.pts < end))
+        .map_or(fallback, |packet| packet.pts)
+}
+
 /// For Opus tracks decoded from MP4 with an `elst` priming edit, the decoder
 /// already strips `OpusHead.pre_skip` samples from the PCM output, so the
 /// decoded stream begins after `pre_skip` rather than at the raw priming packet.
@@ -4327,7 +4355,25 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                             job.source_track.presentation_edit
                         };
                         if needs_rebase && !speed_changed {
-                            rebase_source_packets(&mut stream.packets, origin);
+                            // Copied/NVENC packets already carry source
+                            // timestamps: move them onto the file-level
+                            // origin. Temporal output starts at zero relative
+                            // to the first kept frame, so rebase it from that
+                            // frame's source position so a leading gap stays
+                            // aligned with the other tracks.
+                            if temporal.is_active() {
+                                rebase_encoded_packets(
+                                    &mut stream.packets,
+                                    temporal_first_visible_pts(
+                                        job.source_track.presentation_edit,
+                                        &job.track_packets,
+                                        job.track_origin,
+                                    ),
+                                    origin,
+                                );
+                            } else {
+                                rebase_source_packets(&mut stream.packets, origin);
+                            }
                             stream.track.presentation_edit = stream
                                 .track
                                 .presentation_edit
@@ -4489,15 +4535,21 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                         };
                         if needs_rebase && !speed_changed {
                             // The temporal clock rebases kept frames to zero
-                            // relative to the edit's visible start, so that
-                            // absolute start is the encoded track's origin.
-                            // Keep the shared file-level origin: the offset is
-                            // then only the genuine edit lead over the other
-                            // tracks, never the absolute edit timestamp.
+                            // relative to the first kept frame, so absolute
+                            // start is that frame's source position. Rebase
+                            // from the first visible frame's source position
+                            // (not edit.start_us): otherwise a leading gap
+                            // (video starting after edit.start_us) collapses
+                            // the encoded video onto the other tracks instead
+                            // of preserving its offset. Keep the shared
+                            // file-level origin so the offset is the genuine
+                            // lead over audio, never the absolute timestamp.
                             let encoded_origin = if temporal.is_active() {
-                                job.source_track
-                                    .presentation_edit
-                                    .map_or(job.track_origin, |edit| edit.start_us)
+                                temporal_first_visible_pts(
+                                    job.source_track.presentation_edit,
+                                    &job.track_packets,
+                                    job.track_origin,
+                                )
                             } else {
                                 job.track_origin
                             };
@@ -6035,6 +6087,73 @@ mod tests {
         let mut plain_video = vec![packet(0)];
         rebase_encoded_packets(&mut plain_video, video_start, origin);
         assert_eq!(plain_video[0].pts, 0);
+    }
+
+    #[test]
+    fn temporal_first_visible_pts_carries_leading_gap() {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 20_000,
+            keyframe: true,
+            data: Vec::new(),
+        };
+        // Edit at 0 ms but video starts at 800 ms: the first visible frame is
+        // at 800 ms and its offset must survive the rebase origin.
+        let edit = Some(TrackPresentation {
+            start_us: 0,
+            duration_us: None,
+        });
+        let packets = vec![packet(800_000), packet(820_000), packet(840_000)];
+        assert_eq!(
+            temporal_first_visible_pts(edit, &packets, 0),
+            800_000,
+            "leading gap must survive the rebase origin"
+        );
+        // No edit: fall back to the track origin.
+        assert_eq!(temporal_first_visible_pts(None, &packets, 750_000), 750_000);
+        // Edit trims exactly to the first visible frame: offset equals edit start.
+        let edit = Some(TrackPresentation {
+            start_us: 40_000,
+            duration_us: None,
+        });
+        let packets = vec![packet(0), packet(40_000), packet(60_000)];
+        assert_eq!(temporal_first_visible_pts(edit, &packets, 0), 40_000);
+        // Nothing visible: fall back.
+        let edit = Some(TrackPresentation {
+            start_us: 900_000,
+            duration_us: None,
+        });
+        assert_eq!(temporal_first_visible_pts(edit, &packets, 5_000), 5_000);
+    }
+
+    #[test]
+    fn temporal_leading_gap_rebases_from_first_visible_frame() {
+        let packet = |pts: i64| ContainerPacket {
+            track: 0,
+            pts,
+            dts: pts,
+            duration: 20_000,
+            keyframe: true,
+            data: Vec::new(),
+        };
+        // Encoded packets start at zero (clock-rebased). Edit at 0 ms, first
+        // visible frame at 800 ms, shared origin at 0 ms (copied audio). Rebase
+        // from the first visible source position so video lands at 800 ms,
+        // aligned with audio, instead of collapsing onto it at 0 ms.
+        let edit = Some(TrackPresentation {
+            start_us: 0,
+            duration_us: None,
+        });
+        let packets = vec![packet(800_000), packet(820_000), packet(840_000)];
+        let origin = 0;
+        let encoded_origin = temporal_first_visible_pts(edit, &packets, 0);
+        assert_eq!(encoded_origin, 800_000);
+        let mut temporal_video = vec![packet(0)];
+        rebase_encoded_packets(&mut temporal_video, encoded_origin, origin);
+        assert_eq!(temporal_video[0].pts, 800_000);
+        assert_eq!(temporal_video[0].dts, 800_000);
     }
 
     #[test]
