@@ -597,6 +597,9 @@ fn cmd_bench_status(root: &Path) {
     println!("run `cargo xtask bench` to run the head-to-head benchmark (fastconv vs FFmpeg).");
     println!("run `cargo xtask bench --baseline` to execute and save the FFmpeg baseline.");
     println!("run `cargo xtask bench --audio` for the native audio head-to-head benchmark.");
+    println!(
+        "run `cargo xtask bench --audio-speed` for the audio-speed head-to-head and A/V sync validation."
+    );
 }
 
 fn print_usage() {
@@ -617,6 +620,9 @@ fn print_usage() {
     );
     println!(
         "  cargo xtask bench --audio     Audio head-to-head (fastconv vs ffmpeg) with output validation"
+    );
+    println!(
+        "  cargo xtask bench --audio-speed   Audio speed head-to-head (fastconv-fx audio --speed vs ffmpeg -af atempo) + A/V duration sync validation"
     );
     println!(
         "  cargo xtask bench --remux     Video remux head-to-head (fastconv vs ffmpeg -c copy) with ffprobe validation"
@@ -644,6 +650,9 @@ fn main() -> ExitCode {
         ["bench"] => workspace_root().and_then(|root| bench::run_head_to_head(&root)),
         ["bench", "--baseline"] => workspace_root().and_then(|root| bench::run_baseline(&root)),
         ["bench", "--audio"] => workspace_root().and_then(|root| audio_bench::run(&root)),
+        ["bench", "--audio-speed"] => {
+            workspace_root().and_then(|root| audio_bench::run_audio_speed(&root))
+        }
         ["bench", "--status"] => workspace_root().map(|root| cmd_bench_status(&root)),
         ["bench", "--remux"] => workspace_root().and_then(|root| remux_bench::run(&root)),
         ["bench", "--nvenc"] => workspace_root().and_then(|root| nvenc_bench::run(&root)),

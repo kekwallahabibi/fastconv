@@ -647,12 +647,117 @@ pub(crate) fn estimate_source_rational_fps(packets: &[ContainerPacket]) -> Ratio
         .unwrap_or(RationalFps { num: 30, den: 1 })
 }
 
+// ---------------------------------------------------------------------------
+// PCM audio filter hook
+// ---------------------------------------------------------------------------
+
+/// A caller-provided streaming filter over interleaved `f32` audio.
+///
+/// The pipeline never depends on a DSP crate: callers (for example
+/// `fastconv-fx`) implement this trait and pass it to
+/// `execute_audio_batch_with_filter` or
+/// `execute_video_transcode_batch_with_all_filters`. The historical entry
+/// points pass the zero-sized [`NoopAudioPcmFilter`], whose `is_active()`
+/// guard is the only cost on the default path.
+pub trait AudioPcmFilter: Send + Sync {
+    /// Mutable state owned by one worker or one audio stream.
+    type State: Send;
+
+    /// Whether this filter actually changes samples. Inactive filters keep the
+    /// exact original decode/encode path, including the direct WAV fast path.
+    fn is_active(&self) -> bool;
+
+    /// Whether the filter can retime audio to a caller-supplied speed itself.
+    /// Video transcoding requires this when audio is kept and speed changes.
+    fn supports_speed_sync(&self) -> bool {
+        false
+    }
+
+    /// Speed factor this filter was configured with, or `1.0` when dynamic.
+    fn speed_factor(&self) -> f64 {
+        1.0
+    }
+
+    /// Upper bound on per-stream scratch memory, in bytes, used for buffer
+    /// accounting. An inactive filter reports zero.
+    fn scratch_bytes_upper_bound(&self, _sample_rate: u32, _channels: u16) -> usize {
+        0
+    }
+
+    /// Creates fresh state for one stream, optionally overriding the speed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::AudioFilterFailed`] when the configuration is
+    /// invalid or the filter cannot allocate its bounded working state.
+    fn new_state(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+        speed_override: Option<f64>,
+    ) -> Result<Self::State, PipelineError>;
+
+    /// Feeds one frame-aligned interleaved block, appending produced output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::AudioFilterFailed`] on invalid input.
+    fn push(
+        &self,
+        state: &mut Self::State,
+        pcm: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<(), PipelineError>;
+
+    /// Flushes the filter tail into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::AudioFilterFailed`] on a filter failure.
+    fn finish(&self, state: &mut Self::State, out: &mut Vec<f32>) -> Result<(), PipelineError>;
+}
+
+/// The default, zero-sized PCM filter used by every historical entry point.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopAudioPcmFilter;
+
+impl AudioPcmFilter for NoopAudioPcmFilter {
+    type State = ();
+
+    fn is_active(&self) -> bool {
+        false
+    }
+
+    fn new_state(
+        &self,
+        _sample_rate: u32,
+        _channels: u16,
+        _speed_override: Option<f64>,
+    ) -> Result<Self::State, PipelineError> {
+        Ok(())
+    }
+
+    fn push(
+        &self,
+        _state: &mut Self::State,
+        _pcm: &[f32],
+        _out: &mut Vec<f32>,
+    ) -> Result<(), PipelineError> {
+        Ok(())
+    }
+
+    fn finish(&self, _state: &mut Self::State, _out: &mut Vec<f32>) -> Result<(), PipelineError> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        NoopSpatialFilter, Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat,
-        PackedSource, RationalFps, SpatialFilter, TemporalEmission, TemporalFrameTiming,
-        Yuv420Destination, Yuv420Source, estimate_source_rational_fps, output_pts_us,
+        AudioPcmFilter, NoopAudioPcmFilter, NoopSpatialFilter, Nv12Destination, Nv12Source,
+        PackedFilterResult, PackedFormat, PackedSource, RationalFps, SpatialFilter,
+        TemporalEmission, TemporalFrameTiming, Yuv420Destination, Yuv420Source,
+        estimate_source_rational_fps, output_pts_us,
     };
     use crate::PipelineError;
     use crate::video_container::ContainerPacket;
@@ -1060,5 +1165,29 @@ pub(crate) mod tests {
         );
         assert!((estimated.as_f64() - 7.5).abs() < 0.001);
         assert_ne!((estimated.numerator(), estimated.denominator()), (8, 1));
+    }
+
+    #[test]
+    fn noop_audio_filter_is_a_zero_cost_zst() {
+        let filter = NoopAudioPcmFilter;
+        assert_eq!(std::mem::size_of_val(&filter), 0);
+        assert!(!filter.is_active());
+        assert!(!filter.supports_speed_sync());
+        assert_eq!(filter.speed_factor(), 1.0);
+        assert_eq!(filter.scratch_bytes_upper_bound(48_000, 8), 0);
+        filter.new_state(48_000, 2, None).unwrap_or(());
+        let mut out = Vec::new();
+        filter.push(&mut (), &[0.5, -0.5], &mut out).unwrap_or(());
+        filter.finish(&mut (), &mut out).unwrap_or(());
+        assert_eq!(out, Vec::<f32>::new());
+    }
+
+    #[test]
+    fn speed_scaled_shift_divides_the_lead_in_by_speed() {
+        use crate::video_transcode::speed_scaled_shift;
+        assert_eq!(speed_scaled_shift(3_000_000, 0, 2.0), 1_500_000);
+        assert_eq!(speed_scaled_shift(3_000_000, 0, 0.5), 6_000_000);
+        assert_eq!(speed_scaled_shift(4_000_000, 1_000_000, 1.5), 2_000_000);
+        assert_eq!(speed_scaled_shift(0, 1_000_000, 2.0), -500_000);
     }
 }

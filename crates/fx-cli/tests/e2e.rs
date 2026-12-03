@@ -752,6 +752,22 @@ fn video_duration_us(path: &Path) -> Result<u64, String> {
     u64::try_from(micros).map_err(|_| "video duration overflows u64".to_owned())
 }
 
+fn audio_duration_us(path: &Path) -> Result<u64, String> {
+    let probed = fastconv_probe::probe_video(path).map_err(|err| err.to_string())?;
+    let stream = probed
+        .streams
+        .iter()
+        .find(|stream| stream.codec().is_audio())
+        .ok_or_else(|| format!("no audio stream in {}", path.display()))?;
+    let ticks = stream.duration().unwrap_or(0);
+    let (num, den) = stream.timebase();
+    let micros = u128::from(ticks)
+        .checked_mul(u128::from(num))
+        .and_then(|value| value.checked_mul(1_000_000))
+        .map_or(u128::from(u64::MAX), |value| value / u128::from(den).max(1));
+    u64::try_from(micros).map_err(|_| "audio duration overflows u64".to_owned())
+}
+
 fn has_audio(path: &Path) -> Result<bool, String> {
     let probed = fastconv_probe::probe_video(path).map_err(|err| err.to_string())?;
     Ok(probed
@@ -971,23 +987,40 @@ fn video_speed_and_scale_apply_temporal_then_spatial_filters() -> Result<(), Str
 }
 
 #[test]
-fn temporal_video_speed_rejects_kept_audio_and_accepts_dropped_audio() -> Result<(), String> {
+fn temporal_video_speed_syncs_encoded_audio_and_rejects_copied_audio() -> Result<(), String> {
     let dir = TempDir::new("temporal-audio-safety")?;
     let source = generate_video_with_audio(&dir, "source.mp4", "30", 20)?;
-    for (name, extra) in [
-        ("default.mp4", Vec::new()),
-        ("copy.mp4", vec!["--acodec", "copy"]),
-    ] {
-        let target = dir.path().join(name);
-        let mut args = vec!["video", as_str(&source)?, as_str(&target)?, "--speed", "2"];
-        args.extend(extra);
-        let message = run_failure(&args)?;
-        assert!(
-            message.contains("--acodec none"),
-            "{name} diagnostic lacks the fix hint: {message}"
-        );
-        assert!(!target.exists(), "rejected request wrote {name}");
-    }
+    let target = dir.path().join("synced.mp4");
+    run(&["video", as_str(&source)?, as_str(&target)?, "--speed", "2"])?;
+    assert!(target.is_file(), "video --speed did not write the output");
+    assert!(
+        has_audio(&target)?,
+        "encoded audio must be kept and retimed"
+    );
+    let video_us = video_duration_us(&target)?;
+    let audio_us = audio_duration_us(&target)?;
+    assert_near(video_us, audio_us, 400_000, "A/V duration sync");
+    assert!(
+        video_us < video_duration_us(&source)? / 2 + 200_000,
+        "video was not sped up"
+    );
+
+    let copy = dir.path().join("copy.mp4");
+    let message = run_failure(&[
+        "video",
+        as_str(&source)?,
+        as_str(&copy)?,
+        "--speed",
+        "2",
+        "--acodec",
+        "copy",
+    ])?;
+    assert!(
+        message.contains("--acodec none") || message.contains("re-encode"),
+        "copy diagnostic lacks a fix hint: {message}"
+    );
+    assert!(!copy.exists(), "rejected request wrote copy.mp4");
+
     let target = dir.path().join("dropped-audio.mp4");
     assert!(!target.exists(), "success target must be fresh: {target:?}");
     run(&[
@@ -1199,5 +1232,133 @@ fn remux_and_audio_reject_scale_flags_e2e() -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Expected frames come from a fixed 1-second 48 kHz fixture and a finite domain-validated speed"
+)]
+fn scaled_frame_expectation(speed: f64) -> u64 {
+    (48_000.0 / speed).round() as u64
+}
+
+#[test]
+fn audio_speed_preserve_pitch_and_resample_scale_duration() -> Result<(), String> {
+    let dir = TempDir::new("audio-speed")?;
+    let source = dir.path().join("tone.wav");
+    write_wav(&source, 48_000, 48_000)?;
+    for (mode, speed) in [
+        ("preserve-pitch", "2"),
+        ("resample", "2"),
+        ("preserve-pitch", "0.5"),
+    ] {
+        let target = dir.path().join(format!("{mode}-{speed}.wav"));
+        run(&[
+            "audio",
+            as_str(&source)?,
+            as_str(&target)?,
+            "--to",
+            "wav",
+            "--speed",
+            speed,
+            "--audio-speed",
+            mode,
+        ])?;
+        let frames = fastconv_probe::probe_audio(&target)
+            .map_err(|err| err.to_string())?
+            .stream
+            .total_samples()
+            .ok_or_else(|| "output WAV has no frame count".to_owned())?;
+        let expected =
+            scaled_frame_expectation(speed.parse::<f64>().map_err(|err| err.to_string())?);
+        assert_near(frames, expected, 2_048, "{mode} {speed} duration");
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_speed_flags_reject_orphan_and_duplicates() -> Result<(), String> {
+    let dir = TempDir::new("audio-speed-flags")?;
+    let source = dir.path().join("tone.wav");
+    write_wav(&source, 48_000, 4_800)?;
+    let target = dir.path().join("out.wav");
+    for args in [
+        vec![
+            "audio",
+            as_str(&source)?,
+            as_str(&target)?,
+            "--audio-speed",
+            "resample",
+        ],
+        vec![
+            "audio",
+            as_str(&source)?,
+            as_str(&target)?,
+            "--speed",
+            "2",
+            "--speed",
+            "3",
+        ],
+        vec![
+            "video",
+            as_str(&source)?,
+            as_str(&target)?,
+            "--audio-speed",
+            "resample",
+        ],
+    ] {
+        let message = run_failure(&args)?;
+        assert!(
+            message.contains("--audio-speed") || message.contains("--speed"),
+            "unhelpful diagnostic: {message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn video_conform_and_replace_audio_sync_audio_stream() -> Result<(), String> {
+    let dir = TempDir::new("conform-audio")?;
+    let source = generate_video_with_audio(&dir, "source.mp4", "30", 30)?;
+    let conformed = dir.path().join("conformed.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&conformed)?,
+        "--fps",
+        "60",
+        "--fps-mode",
+        "conform",
+    ])?;
+    assert!(has_audio(&conformed)?, "conform must keep encoded audio");
+    assert_near(
+        audio_duration_us(&conformed)?,
+        video_duration_us(&conformed)?,
+        400_000,
+        "conform A/V sync",
+    );
+
+    let wav = dir.path().join("extra.wav");
+    write_wav(&wav, 48_000, 48_000)?;
+    let replaced = dir.path().join("replaced.mp4");
+    run(&[
+        "video",
+        as_str(&source)?,
+        as_str(&replaced)?,
+        "--speed",
+        "2",
+        "--add-audio",
+        as_str(&wav)?,
+        "--replace-audio",
+    ])?;
+    assert!(has_audio(&replaced)?, "replacement audio must be kept");
+    assert_near(
+        audio_duration_us(&replaced)?,
+        video_duration_us(&replaced)?,
+        400_000,
+        "replace-audio A/V sync",
+    );
     Ok(())
 }

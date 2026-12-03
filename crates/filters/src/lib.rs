@@ -6,9 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio_speed;
 pub mod scale;
 pub mod temporal;
 
+pub use audio_speed::{
+    AudioSpeedError, AudioSpeedMode, AudioSpeedProcessor, DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES,
+    MAX_AUDIO_CHANNELS,
+};
 pub use scale::{
     DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm, ScaleError,
     Yuv420Resizer, resize_workspace_upper_bound,
@@ -22,11 +27,11 @@ use std::fmt;
 use std::path::PathBuf;
 
 use fastconv_domain::{
-    AudioBatchPlan, AudioFilterChain, AudioSpeedMode, AudioTrackAction, FrameExtractionPlan,
-    FrameSequencePlan, HardwareDecodeBackend, ImageBatchPlan, ImageFilterChain, ImageOutputFormat,
-    ScaleSpec, StackFrame, StackTargetFormat, TemporalFilter, VideoCodec, VideoDecodeMode,
-    VideoFilterChain, VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction,
-    VideoTranscodeItem, VideoTranscodePlan,
+    AudioBatchPlan, AudioFilterChain, AudioTrackAction, FrameExtractionPlan, FrameSequencePlan,
+    HardwareDecodeBackend, ImageBatchPlan, ImageFilterChain, ImageOutputFormat, ScaleSpec,
+    StackFrame, StackTargetFormat, TemporalFilter, VideoCodec, VideoDecodeMode, VideoFilterChain,
+    VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem,
+    VideoTranscodePlan,
 };
 
 /// Maximum axis a video track can store (`u16` dimensions).
@@ -382,16 +387,17 @@ fn video_changes_timing(video: &VideoFilterChain) -> bool {
     }
 }
 
-/// Whether any audio source track (or attached external track) will be kept.
-fn item_has_audio(item: &VideoTranscodeItem) -> bool {
+/// Whether the item has at least one source audio track.
+fn item_has_source_audio(item: &VideoTranscodeItem) -> bool {
     item.streams()
         .iter()
         .any(|stream| stream.kind() == VideoStreamKind::Audio)
-        || item.external_audio().is_some()
 }
 
+/// Whether any timing filter would change the timeline an audio track follows.
 fn is_audio_timing_filter(video: &VideoFilterChain, audio: &AudioFilterChain) -> bool {
     video_changes_timing(video)
+        || video.audio_speed_mode() != AudioSpeedMode::PreservePitch
         || audio.speed().is_some()
         || audio.speed_mode() != AudioSpeedMode::PreservePitch
 }
@@ -413,29 +419,15 @@ pub fn validate_video_transcode_item(
             target: item.target().to_path_buf(),
         });
     }
-    if item.audio_action() == AudioTrackAction::Copy && is_audio_timing_filter(video, audio) {
+    // Copying audio packets cannot follow a changed timeline. An external
+    // track appended to a silent video is the one case where no source track
+    // is copied, so it must not be rejected here.
+    if item.audio_action() == AudioTrackAction::Copy
+        && is_audio_timing_filter(video, audio)
+        && (item.external_audio().is_none() || item_has_source_audio(item))
+    {
         return Err(FilterValidationError::AudioTimingFilterOnStreamCopy {
             target: item.target().to_path_buf(),
-        });
-    }
-    // A speed/conform filter shortens or lengthens the video timeline while
-    // encoded audio would keep its original duration. Until audio timing
-    // filters land, reject that A/V desync explicitly instead of writing it.
-    if video_changes_timing(video)
-        && (item.external_audio().is_some()
-            || (matches!(item.audio_action(), AudioTrackAction::Encode(_)) && item_has_audio(item)))
-    {
-        return Err(FilterValidationError::AudioSpeedRequiresDrop {
-            target: item.target().to_path_buf(),
-        });
-    }
-    if audio.speed().is_some()
-        && (item.external_audio().is_some()
-            || (matches!(item.audio_action(), AudioTrackAction::Encode(_)) && item_has_audio(item)))
-    {
-        return Err(FilterValidationError::UnsupportedAudioTiming {
-            target: item.target().to_path_buf(),
-            reason: "audio speed filters are not implemented for video transcodes".to_owned(),
         });
     }
     validate_nvdec_zero_copy(item.decode_mode(), video, item.target())?;
@@ -894,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_filter_rejects_encoded_audio_unless_dropped() -> Result<(), String> {
+    fn speed_filter_accepts_encoded_audio_but_rejects_copied_audio() -> Result<(), String> {
         let speed = SpeedFactor::new(2.0).map_err(|e| e.to_string())?;
         let plan = transcode_plan_with_audio(encode_h264()?, AudioTrackAction::Copy)?;
         assert!(matches!(
@@ -916,47 +908,32 @@ mod tests {
                     .map_err(|err| err.to_string())?,
             ),
         )?;
-        assert!(matches!(
-            validate_video_transcode_plan(
-                &plan,
-                &video_chain(Some(TemporalFilter::Speed {
-                    speed,
-                    output_fps: None
-                })),
-                &AudioFilterChain::default()
-            ),
-            Err(FilterValidationError::AudioSpeedRequiresDrop { .. })
-        ));
-        assert!(matches!(
-            validate_video_transcode_plan(
-                &plan,
-                &video_chain(Some(TemporalFilter::ConformFps {
-                    fps: TargetFps::new(24.0).map_err(|e| e.to_string())?,
-                })),
-                &AudioFilterChain::default()
-            ),
-            Err(FilterValidationError::AudioSpeedRequiresDrop { .. })
-        ));
-
-        let dropped = transcode_plan_with_audio(encode_h264()?, AudioTrackAction::Drop)?;
-        assert!(
-            validate_video_transcode_plan(
-                &dropped,
-                &video_chain(Some(TemporalFilter::Speed {
-                    speed,
-                    output_fps: None
-                })),
-                &AudioFilterChain::default()
-            )
-            .is_ok()
-        );
+        for temporal in [
+            TemporalFilter::Speed {
+                speed,
+                output_fps: None,
+            },
+            TemporalFilter::ConformFps {
+                fps: TargetFps::new(24.0).map_err(|e| e.to_string())?,
+            },
+        ] {
+            assert!(
+                validate_video_transcode_plan(
+                    &plan,
+                    &video_chain(Some(temporal)),
+                    &AudioFilterChain::default()
+                )
+                .is_ok(),
+                "encoded audio must now follow the video timeline"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn speed_filter_rejects_external_audio_with_dropped_source_tracks() -> Result<(), String> {
+    fn speed_filter_allows_external_audio_but_rejects_copy_with_source() -> Result<(), String> {
         // `--add-audio song.wav --replace-audio` drops every source audio
-        // track, but the external track is still present and must be guarded.
+        // track, so the external track can be time-stretched with the video.
         let external_stream = AudioStreamInfo::new(
             NonZeroU16::new(2).unwrap_or(NonZeroU16::MIN),
             nz(48_000),
@@ -995,28 +972,35 @@ mod tests {
                 fps: TargetFps::new(24.0).map_err(|err| err.to_string())?,
             },
         ] {
-            assert!(matches!(
+            assert!(
                 validate_video_transcode_plan(
                     &plan,
                     &video_chain(Some(temporal)),
                     &AudioFilterChain::default()
-                ),
-                Err(FilterValidationError::AudioSpeedRequiresDrop { .. })
-            ));
+                )
+                .is_ok()
+            );
         }
         assert!(
             validate_video_transcode_plan(&plan, &video_chain(None), &AudioFilterChain::default())
                 .is_ok()
         );
-        // Audio speed is likewise impossible when a replacement track is
-        // kept, even though every source audio track was dropped.
         let audio_speed = AudioFilterChain::new(
             Some(SpeedFactor::new(2.0).map_err(|err| err.to_string())?),
             AudioSpeedMode::Resample,
         )?;
+        assert!(validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed).is_ok());
+
+        // Copying a source track, on the other hand, is still rejected: there
+        // is no PCM stage that could follow the new timeline.
+        let copied = transcode_plan_with_audio(encode_h264()?, AudioTrackAction::Copy)?;
+        let speed = video_chain(Some(TemporalFilter::Speed {
+            speed: SpeedFactor::new(2.0).map_err(|err| err.to_string())?,
+            output_fps: None,
+        }));
         assert!(matches!(
-            validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed),
-            Err(FilterValidationError::UnsupportedAudioTiming { .. })
+            validate_video_transcode_plan(&copied, &speed, &AudioFilterChain::default()),
+            Err(FilterValidationError::AudioTimingFilterOnStreamCopy { .. })
         ));
         Ok(())
     }

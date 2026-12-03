@@ -7,13 +7,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_fastconv-fx");
 const COMMANDS: [&str; 7] = [
     "probe", "convert", "frames", "stack", "audio", "remux", "video",
 ];
-const UNIMPLEMENTED_FLAGS: [&str; 5] = [
-    "--algorithm",
-    "--audio-speed",
-    "--filter",
-    "--resize",
-    "--scale-filter",
-];
+const UNIMPLEMENTED_FLAGS: [&str; 4] = ["--algorithm", "--filter", "--resize", "--scale-filter"];
 /// Temporal flags belong to `video` only; other commands must not advertise them.
 const TEMPORAL_FLAGS: [&str; 3] = ["--speed", "--fps", "--fps-mode"];
 const SCALE_COMMANDS: [&str; 4] = ["convert", "video", "frames", "stack"];
@@ -154,6 +148,10 @@ fn temporal_help_tracks_the_video_command_only() -> Result<(), String> {
             "video help omits implemented flag {flag}"
         );
     }
+    assert!(
+        output(&["audio", "--help"])?.contains("--speed <factor>"),
+        "audio help omits its implemented --speed flag"
+    );
     for expected in [
         "Filter order: temporal frame dropping",
         "NVDEC -> NVENC zero-copy",
@@ -161,7 +159,8 @@ fn temporal_help_tracks_the_video_command_only() -> Result<(), String> {
     ] {
         assert!(video.contains(expected), "video help omits '{expected}'");
     }
-    for command in ["convert", "remux", "audio", "probe"] {
+    // `audio` legitimately advertises --speed now; it has no video timing flags.
+    for command in ["convert", "remux", "probe"] {
         let help = output(&[command, "--help"])?;
         for flag in TEMPORAL_FLAGS {
             assert!(
@@ -183,6 +182,70 @@ fn temporal_help_tracks_the_video_command_only() -> Result<(), String> {
             video_section.contains(flag),
             "global help omits {flag} for video"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_speed_help_tracks_audio_and_video_only() -> Result<(), String> {
+    for command in ["audio", "video"] {
+        let help = output(&[command, "--help"])?;
+        assert!(
+            help.contains("--audio-speed <preserve-pitch|resample>"),
+            "{command} help omits --audio-speed"
+        );
+    }
+    for command in ["probe", "convert", "frames", "stack", "remux"] {
+        let help = output(&[command, "--help"])?;
+        assert!(
+            !help.contains("--audio-speed"),
+            "{command} help advertises --audio-speed"
+        );
+    }
+    let global = output(&["--help"])?;
+    assert!(
+        global.contains("--audio-speed <preserve-pitch|resample>"),
+        "global help omits --audio-speed"
+    );
+    // Rule 10: the global synopsis must advertise exactly the flags each
+    // command implements, including the audio speed flags on `audio`.
+    let audio_section = global
+        .split("fastconv-fx audio ")
+        .nth(1)
+        .unwrap_or("")
+        .split("fastconv-fx ")
+        .next()
+        .unwrap_or("");
+    for flag in [
+        "--speed <factor>",
+        "--audio-speed <preserve-pitch|resample>",
+    ] {
+        assert!(
+            audio_section.contains(flag),
+            "global help omits {flag} for audio: {audio_section}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audio_speed_flags_are_rejected_outside_audio_and_video() -> Result<(), String> {
+    for command in ["probe", "convert", "frames", "stack", "remux"] {
+        for args in [
+            vec![command, "--audio-speed", "resample"],
+            vec![command, "--audio-speed=resample"],
+        ] {
+            let result = Command::new(BIN)
+                .args(&args)
+                .output()
+                .map_err(|err| format!("failed to run fastconv-fx: {err}"))?;
+            assert!(!result.status.success(), "{args:?} must fail");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("fastconv-fx audio"),
+                "{args:?} lacks actionable hint: {stderr}"
+            );
+        }
     }
     Ok(())
 }

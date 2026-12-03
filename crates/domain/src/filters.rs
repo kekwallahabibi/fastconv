@@ -480,6 +480,12 @@ impl SpeedFactor {
     pub const MIN: f64 = 0.0625;
     /// Maximum accepted factor (64x speed).
     pub const MAX: f64 = 64.0;
+    /// Shared tolerance for deciding whether a speed is effectively `1.0`.
+    ///
+    /// Validation, the CLI, the DSP processor and the pipeline all use this
+    /// constant so a near-unity factor can never be active in one layer and
+    /// inactive in another.
+    pub const UNITY_EPSILON: f64 = 1e-6;
 
     /// Creates a validated speed factor.
     ///
@@ -519,9 +525,16 @@ impl SpeedFactor {
         self.0
     }
 
+    /// Whether `speed` is effectively `1.0` under the shared tolerance.
+    #[must_use]
+    pub fn is_unity_value(speed: f64) -> bool {
+        (speed - 1.0).abs() <= Self::UNITY_EPSILON
+    }
+
+    /// Whether this factor is effectively `1.0`.
     #[must_use]
     pub fn is_unity(self) -> bool {
-        self.0.total_cmp(&1.0).is_eq()
+        Self::is_unity_value(self.0)
     }
 }
 
@@ -1258,6 +1271,12 @@ mod tests {
         assert_eq!(SpeedFactor::parse("2x")?.get(), 2.0);
         assert!(!SpeedFactor::parse("2x")?.is_unity());
         assert!(SpeedFactor::new(1.0).map_err(|e| e.to_string())?.is_unity());
+        // Every layer uses the same tolerance: a factor inside the epsilon is
+        // unity, one outside it is a real speed change.
+        assert!(SpeedFactor::new(1.000_000_5).is_ok_and(SpeedFactor::is_unity));
+        assert!(SpeedFactor::new(0.999_999_5).is_ok_and(SpeedFactor::is_unity));
+        assert!(SpeedFactor::is_unity_value(1.000_000_5));
+        assert!(!SpeedFactor::is_unity_value(1.000_01));
         for raw in [
             "0", "64.0001", "0.06249", "-1", "nan", "inf", "x", "", "2x2",
         ] {
