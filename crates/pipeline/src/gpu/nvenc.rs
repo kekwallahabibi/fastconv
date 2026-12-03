@@ -2674,6 +2674,10 @@ mod enabled {
                         // A copy is already in flight on this stream; `Drop`
                         // must not unmap the source until it has completed.
                         if let Err(sync_err) = cuda_stream.synchronize() {
+                            // The drain failed, so the queued D2D copy may still
+                            // read the NVDEC surface. Keep it mapped until
+                            // decoder teardown instead of letting `drop` unmap.
+                            frame.quarantine();
                             return Err(video_error(format!("{err}; {sync_err}")));
                         }
                     }

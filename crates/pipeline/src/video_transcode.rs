@@ -4429,8 +4429,14 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                         }
                         let count = u64::try_from(frames.len()).unwrap_or(u64::MAX);
                         let out_fps = if temporal.is_active() {
-                            match temporal
-                                .output_fps(estimate_source_rational_fps(&job.track_packets))
+                            // Use the same edit-trimmed span the decoder used,
+                            // otherwise the declared output rate can disagree
+                            // with the rate the clock retimestamped frames to.
+                            let decode_packets = select_packets_for_presentation_edit(
+                                job.source_track.presentation_edit,
+                                &job.track_packets,
+                            );
+                            match temporal.output_fps(estimate_source_rational_fps(decode_packets))
                             {
                                 Ok(fps) => Some(fps),
                                 Err(err) => {

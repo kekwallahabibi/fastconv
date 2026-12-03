@@ -391,6 +391,12 @@ mod enabled {
             self.quarantined.set(true);
         }
 
+        /// Keeps this surface mapped when a caller-level drain fails: the
+        /// queued copy's completion is then unproven, so `Drop` must not unmap.
+        pub(crate) fn quarantine(&self) {
+            self.quarantine_after_failed_sync();
+        }
+
         /// Device-to-device copy of the NV12 surface into a registered NVENC
         /// slot. When the row pitch and geometry match and the width is even,
         /// luma and chroma are contiguous with identical strides in both
@@ -521,6 +527,9 @@ mod enabled {
                 return Ok(());
             }
             let mut tracker = self.tracker.try_borrow_mut().map_err(|_| {
+                // A nested borrow means a handoff is already in progress; keep
+                // the surface mapped rather than racing an in-flight copy.
+                self.quarantine_after_failed_sync();
                 nvdec_error("NVDEC unmap tracker was already borrowed during frame handoff")
             })?;
             if let Err(err) = tracker.defer(self.ptr, stream) {
