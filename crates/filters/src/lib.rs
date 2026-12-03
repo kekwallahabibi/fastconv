@@ -430,8 +430,8 @@ pub fn validate_video_transcode_item(
         });
     }
     if audio.speed().is_some()
-        && matches!(item.audio_action(), AudioTrackAction::Encode(_))
-        && item_has_audio(item)
+        && (item.external_audio().is_some()
+            || (matches!(item.audio_action(), AudioTrackAction::Encode(_)) && item_has_audio(item)))
     {
         return Err(FilterValidationError::UnsupportedAudioTiming {
             target: item.target().to_path_buf(),
@@ -1008,6 +1008,16 @@ mod tests {
             validate_video_transcode_plan(&plan, &video_chain(None), &AudioFilterChain::default())
                 .is_ok()
         );
+        // Audio speed is likewise impossible when a replacement track is
+        // kept, even though every source audio track was dropped.
+        let audio_speed = AudioFilterChain::new(
+            Some(SpeedFactor::new(2.0).map_err(|err| err.to_string())?),
+            AudioSpeedMode::Resample,
+        )?;
+        assert!(matches!(
+            validate_video_transcode_plan(&plan, &video_chain(None), &audio_speed),
+            Err(FilterValidationError::UnsupportedAudioTiming { .. })
+        ));
         Ok(())
     }
 

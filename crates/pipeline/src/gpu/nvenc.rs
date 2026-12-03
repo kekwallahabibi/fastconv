@@ -2431,7 +2431,11 @@ mod enabled {
         // unused state below gets a cheap placeholder instead.
         let temporal_active = temporal.is_active();
         let src_fps = if temporal_active {
-            estimate_source_rational_fps(track_packets)
+            // Only the edit-selected span is visible, so the rate must match
+            // the CPU path's estimate over that same span.
+            let decode_packets =
+                select_packets_for_presentation_edit(source_track.presentation_edit, track_packets);
+            estimate_source_rational_fps(decode_packets)
         } else {
             RationalFps::new(30, 1)?
         };
@@ -3072,7 +3076,11 @@ mod enabled {
         // inactive path uses a cheap placeholder for the unused state below.
         let temporal_active = temporal.is_active();
         let src_fps = if temporal_active {
-            estimate_source_rational_fps(track_packets)
+            // Only the edit-selected span is visible, so the rate must match
+            // the CPU path's estimate over that same span.
+            let decode_packets =
+                select_packets_for_presentation_edit(source_track.presentation_edit, track_packets);
+            estimate_source_rational_fps(decode_packets)
         } else {
             RationalFps::new(30, 1)?
         };

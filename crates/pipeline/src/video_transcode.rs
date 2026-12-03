@@ -3962,7 +3962,13 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                     .filter(|packet| packet.track == video_index)
                     .cloned()
                     .collect();
-                estimate_source_rational_fps(&packets)
+                // Match the rate the temporal clock actually uses: an edit can
+                // select a different-rate window than the full source track.
+                let decode_packets = select_packets_for_presentation_edit(
+                    media.tracks[video_index].presentation_edit,
+                    &packets,
+                );
+                estimate_source_rational_fps(decode_packets)
             }
             None => RationalFps::new(30, 1)?,
         };
@@ -3978,6 +3984,18 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
         if keeps_audio {
             return Err(PipelineError::TemporalFilterFailed {
                 reason: "video speed/fps conform would desynchronise kept audio; drop it with --acodec none".to_owned(),
+            });
+        }
+        // Copied timed-text packets keep their cue times and durations; only
+        // the track origin moves, so cues would drift against the sped-up
+        // video. Reject instead of writing a desynchronised track.
+        if media
+            .tracks
+            .iter()
+            .any(|track| track.codec == VideoCodec::TimedText)
+        {
+            return Err(PipelineError::TemporalFilterFailed {
+                reason: "video speed/fps conform does not retime timed-text cues yet".to_owned(),
             });
         }
     }
@@ -4470,7 +4488,24 @@ fn transcode_file<F: SpatialFilter, T: VideoTemporalFilter>(
                             job.source_track.presentation_edit
                         };
                         if needs_rebase && !speed_changed {
-                            rebase_encoded_packets(&mut stream.packets, job.track_origin, origin);
+                            // The temporal clock starts its retimestamped
+                            // frames at zero, so the edit's visible start must
+                            // be added back here to keep video aligned with
+                            // copied audio as in the non-temporal path.
+                            let video_origin = if temporal.is_active() {
+                                origin.saturating_sub(
+                                    job.source_track
+                                        .presentation_edit
+                                        .map_or(0, |edit| edit.start_us),
+                                )
+                            } else {
+                                origin
+                            };
+                            rebase_encoded_packets(
+                                &mut stream.packets,
+                                job.track_origin,
+                                video_origin,
+                            );
                             stream.track.presentation_edit = stream
                                 .track
                                 .presentation_edit
