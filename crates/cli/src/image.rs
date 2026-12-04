@@ -60,9 +60,9 @@ Options:
                          .heic (and the native encoders for every other format);
                          nvenc is GPU-accelerated HEIC only and requires NVIDIA
                          NVENC hardware; mediacodec is an Android NDK opt-in
-                         (--features mediacodec, API >= 21): HEIF container
-                         writing is not yet wired and the path fails
-                         explicitly. vaapi, qsv, amf, videotoolbox, vulkan and
+                         (--features mediacodec, API >= 21; hardware codec
+                         verification needs API >= 28): HEIF container writing
+                         is not yet wired and the path fails explicitly. vaapi, qsv, amf, videotoolbox, vulkan and
                          v4l2 are rejected explicitly (v4l2 is not yet
                          implemented) - no silent CPU fallback when a GPU
                          backend is requested.

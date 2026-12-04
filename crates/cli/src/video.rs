@@ -226,8 +226,9 @@ Options:
   --backend <name>      cpu (default: H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/
                         AVIF/HEIC and copy), nvenc (H.264/HEVC only), or
                         mediacodec (Android NDK opt-in via --features
-                        mediacodec, API >= 21; H.264/HEVC/AV1 encoding is not
-                        yet wired to a container muxer and fails explicitly).
+                        mediacodec, API >= 21; hardware codec verification needs
+                        API >= 28; H.264/HEVC/AV1 encoding is not yet wired to a
+                        container muxer and fails explicitly).
                         HEVC has no CPU encoder. v4l2 is not yet implemented;
                         v4l2 and videotoolbox are rejected explicitly, never
                         a silent CPU fallback
@@ -240,9 +241,9 @@ Options:
 
 Backends: cpu encodes H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/AVIF/HEIC and
           --vcodec copy; nvenc encodes H.264/HEVC only; mediacodec is an
-          Android NDK opt-in (--features mediacodec, API >= 21) whose
-          H.264/HEVC/AV1 transcode fails explicitly: container muxing is not
-          yet wired. HEVC has no CPU encoder. VP9/MJPEG/animation formats
+          Android NDK opt-in (--features mediacodec, API >= 21; hardware codec
+          verification needs API >= 28) whose H.264/HEVC/AV1 transcode fails
+          explicitly: container muxing is not yet wired. HEVC has no CPU encoder. VP9/MJPEG/animation formats
           require cpu. v4l2 is not yet implemented; v4l2 and videotoolbox
           fail explicitly, never a silent CPU fallback.
 MJPEG: CPU-only, quality-driven (--vbitrate is rejected), and available in

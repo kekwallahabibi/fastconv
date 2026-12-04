@@ -870,7 +870,13 @@ pub fn transcode_video(
         None => None,
         Some(raw) => Some(fastconv_probe::parse_requested_audio_codec(raw)?),
     };
-    let rate_control = video_rate_control(quality, vbitrate)?;
+    // A stream copy must not carry encoder rate control: the domain rejects
+    // quality/bitrate on copy requests. `None` means the caller omitted both,
+    // which is the only way to make `vcodec = "copy"` executable.
+    let rate_control = match video_codec {
+        Some(RequestedVideoCodec::Copy) if quality.is_none() && vbitrate.is_none() => None,
+        _ => Some(video_rate_control(quality, vbitrate)?),
+    };
     let backend = backend(&backend_name, false)?;
     let decode_backend = decode_backend(&hwdecode)?;
     let bridge = ObserverBridge { inner: observer };
@@ -879,7 +885,7 @@ pub fn transcode_video(
     let source_path = endpoint_path(&source)?;
     let target_path = endpoint_path(&target)?;
     let options = fastconv_probe::VideoTranscodeOptions::new(
-        Some(rate_control),
+        rate_control,
         fastconv_domain::AudioEncodeOptions::default(),
     );
     let plan = fastconv_probe::prepare_video_transcode_batch_with_options(

@@ -649,7 +649,11 @@ mod ffi {
     // NDK: AMediaCodec_createDecoderByType / createEncoderByType take exactly
     // one MIME string; there is no flags argument (that was the broken ABI).
     type CodecByTypeFn = unsafe extern "C" fn(*const c_char) -> *mut AMediaCodec;
-    type CodecGetNameFn = unsafe extern "C" fn(*mut AMediaCodec) -> *const c_char;
+    // NDK: media_status_t AMediaCodec_getName(AMediaCodec*, char**), and the
+    // returned name must be released with AMediaCodec_releaseName. Available
+    // from API 28, so it is optional on older Android releases.
+    type CodecGetNameFn = unsafe extern "C" fn(*mut AMediaCodec, *mut *mut c_char) -> c_int;
+    type CodecReleaseNameFn = unsafe extern "C" fn(*mut AMediaCodec, *mut c_char);
     type CodecConfigureFn = unsafe extern "C" fn(
         *mut AMediaCodec,
         *mut AMediaFormat,
@@ -713,7 +717,8 @@ mod ffi {
         format_set_string: FormatSetStringFn,
         codec_decoder_by_type: CodecByTypeFn,
         codec_encoder_by_type: CodecByTypeFn,
-        codec_get_name: CodecGetNameFn,
+        codec_get_name: Option<CodecGetNameFn>,
+        codec_release_name: Option<CodecReleaseNameFn>,
         codec_configure: CodecConfigureFn,
         codec_start: CodecStartFn,
         codec_stop: CodecStopFn,
@@ -785,7 +790,10 @@ mod ffi {
                 format_set_string: symbol(&library, b"AMediaFormat_setString\0")?,
                 codec_decoder_by_type: symbol(&library, b"AMediaCodec_createDecoderByType\0")?,
                 codec_encoder_by_type: symbol(&library, b"AMediaCodec_createEncoderByType\0")?,
-                codec_get_name: symbol(&library, b"AMediaCodec_getName\0")?,
+                // Hardware-component verification needs API >= 28; keep older
+                // devices loadable and reject their encode sessions explicitly.
+                codec_get_name: symbol(&library, b"AMediaCodec_getName\0").ok(),
+                codec_release_name: symbol(&library, b"AMediaCodec_releaseName\0").ok(),
                 codec_configure: symbol(&library, b"AMediaCodec_configure\0")?,
                 codec_start: symbol(&library, b"AMediaCodec_start\0")?,
                 codec_stop: symbol(&library, b"AMediaCodec_stop\0")?,
@@ -1044,7 +1052,7 @@ mod ffi {
     impl<'a> MediaCodecHandle<'a> {
         #[allow(
             unsafe_code,
-            reason = "the NDK create-by-type function returns an owned AMediaCodec selected by the exact MIME type, and AMediaCodec_getName borrows its component name"
+            reason = "the NDK create-by-type function returns an owned AMediaCodec selected by the exact MIME type, and AMediaCodec_getName/releaseName borrow then return its component name"
         )]
         fn new(
             api: &'a NdkApi,
@@ -1075,20 +1083,35 @@ mod ffi {
                 is_encoder: encoder,
                 configured: false,
             };
-            // SAFETY: `raw` is a live codec; the returned pointer is a
-            // NUL-terminated string owned by the codec, valid for this call.
-            let component_ptr = unsafe { (api.codec_get_name)(raw) };
-            if component_ptr.is_null() {
-                return Err(backend_error("AMediaCodec_getName returned null"));
+            let Some(get_name) = api.codec_get_name else {
+                return Err(backend_error(
+                    "AMediaCodec_getName is unavailable (API < 28); cannot verify a hardware codec",
+                ));
+            };
+            let mut component_ptr = std::ptr::null_mut();
+            // SAFETY: `raw` is a live codec and `component_ptr` receives the
+            // NDK-owned name, which must be released through `release_name`.
+            let status = unsafe { get_name(raw, &raw mut component_ptr) };
+            if status != 0 || component_ptr.is_null() {
+                return Err(backend_error(format!(
+                    "AMediaCodec_getName failed with status {status}"
+                )));
             }
             // SAFETY: `component_ptr` was checked non-null and points to a
-            // NUL-terminated C string for as long as `raw` is alive.
-            let component = unsafe { CStr::from_ptr(component_ptr) }.to_string_lossy();
+            // NUL-terminated C string until `release_name` is called below.
+            let component = unsafe { CStr::from_ptr(component_ptr) }
+                .to_string_lossy()
+                .into_owned();
             // Software components would silently defeat the GPU-only path.
-            if component.starts_with("OMX.google.")
+            let software = component.starts_with("OMX.google.")
                 || component.starts_with("c2.android.")
-                || component.starts_with("android.")
-            {
+                || component.starts_with("android.");
+            if let Some(release_name) = api.codec_release_name {
+                // SAFETY: the name was acquired above from this codec and is
+                // released exactly once, on both acceptance and rejection.
+                unsafe { release_name(raw, component_ptr) };
+            }
+            if software {
                 return Err(backend_error(format!(
                     "selected software MediaCodec component '{component}' for GPU backend; no hardware codec"
                 )));
@@ -1505,11 +1528,18 @@ mod ffi {
                 match self.encoder.dequeue_output()? {
                     OutputEvent::Buffer(index, info) => {
                         non_progress = 0;
+                        let end_of_stream = info.flags & FLAG_END_OF_STREAM != 0;
+                        // EOS may arrive as a separate empty buffer: skip the
+                        // byte lookup and callback, but still release the slot.
+                        if end_of_stream && info.size == 0 {
+                            self.encoder.release_output(index, false)?;
+                            return Ok(());
+                        }
                         let packet = self.encoder.output_bytes(index, &info)?;
                         on_packet(packet, &info);
                         // The encoder output is a byte buffer, never rendered.
                         self.encoder.release_output(index, false)?;
-                        if info.flags & FLAG_END_OF_STREAM != 0 {
+                        if end_of_stream {
                             return Ok(());
                         }
                     }
@@ -1643,10 +1673,15 @@ mod ffi {
                 match self.encoder.dequeue_output()? {
                     OutputEvent::Buffer(index, info) => {
                         non_progress = 0;
+                        let end_of_stream = info.flags & FLAG_END_OF_STREAM != 0;
+                        if end_of_stream && info.size == 0 {
+                            self.encoder.release_output(index, false)?;
+                            return Ok(());
+                        }
                         let packet = self.encoder.output_bytes(index, &info)?;
                         on_packet(packet, &info);
                         self.encoder.release_output(index, false)?;
-                        if info.flags & FLAG_END_OF_STREAM != 0 {
+                        if end_of_stream {
                             return Ok(());
                         }
                     }
