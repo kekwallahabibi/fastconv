@@ -184,7 +184,7 @@ impl AudioWorkerBuffer {
     /// Binds this worker's PCM buffers to the active budget. The batch preflight
     /// estimates unknown-length inputs against the same effective cap.
     #[must_use]
-    fn with_pcm_cap(mut self, scratch_cap: u64) -> Self {
+    pub(crate) fn with_pcm_cap(mut self, scratch_cap: u64) -> Self {
         self.pcm_cap_bytes = pcm_cap_from_scratch(scratch_cap);
         self
     }

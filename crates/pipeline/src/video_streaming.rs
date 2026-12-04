@@ -10,11 +10,7 @@
 #[cfg(feature = "video-cpu-h264-enc")]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
-#[cfg(any(
-    feature = "video-cpu-h264-enc",
-    feature = "video-cpu-av1-enc",
-    feature = "video-cpu-vp9-enc"
-))]
+#[cfg(any(feature = "video-cpu-h264-enc", feature = "video-cpu-av1-enc"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,11 +55,7 @@ pub(crate) const STREAMING_VIDEO_MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// (`rav1e`, `rusty_vp9`, `jpeg-encoder`). Keeping this explicit makes the cap
 /// check reproducible instead of relying on luck. Four megabytes is enough for
 /// their scratch buffers without falsely rejecting tight-cap streams.
-#[cfg(any(
-    feature = "video-cpu-h264-enc",
-    feature = "video-cpu-av1-enc",
-    feature = "video-cpu-vp9-enc"
-))]
+#[cfg(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc"))]
 const CODEC_WORKING_HEADROOM_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Compressed GOP output scratch charged per H.264 parallel worker on top of

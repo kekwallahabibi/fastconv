@@ -1421,7 +1421,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "video-cpu-vp9-enc")]
+    #[cfg(all(feature = "video-cpu-vp9-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_vp9_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {

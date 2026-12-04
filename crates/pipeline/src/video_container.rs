@@ -2340,10 +2340,14 @@ pub(crate) fn validate_mux_request(
             path,
             "animation frames must be written by the animation path, not the generic muxer",
         )),
+        // Matroska has no edit list. Reject an unrepresentable presentation
+        // window here so the FD path cannot truncate a caller's output before
+        // `mux_mkv` refuses the same edit.
+        VideoContainerFormat::Mkv | VideoContainerFormat::Webm => {
+            validate_mkv_presentation_edits(media, path)
+        }
         VideoContainerFormat::Mp4
         | VideoContainerFormat::Mov
-        | VideoContainerFormat::Mkv
-        | VideoContainerFormat::Webm
         | VideoContainerFormat::Avi
         | VideoContainerFormat::Ts => Ok(()),
     }
@@ -4021,5 +4025,48 @@ mod tests {
         )
         .map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    #[test]
+    fn mux_preflight_rejects_unrepresentable_matroska_edits() {
+        let media = ContainerMedia {
+            tracks: vec![ContainerTrack {
+                codec: VideoCodec::H264,
+                width: Some(16),
+                height: Some(16),
+                channels: None,
+                sample_rate: None,
+                config: Vec::new(),
+                timescale: US_TIMESCALE,
+                // A pruning edit keeps a preroll packet before the visible
+                // window, which Matroska cannot express.
+                presentation_edit: Some(TrackPresentation {
+                    start_us: 1_000,
+                    duration_us: Some(1_000),
+                }),
+                pcm_format: None,
+            }],
+            packets: vec![ContainerPacket {
+                track: 0,
+                pts: 0,
+                dts: 0,
+                duration: 1_000,
+                keyframe: true,
+                data: Vec::new(),
+            }],
+        };
+        let path = Path::new("edit.mkv");
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mkv, &media, path).is_err(),
+            "MKV preflight accepted a pruned presentation edit"
+        );
+        assert!(
+            validate_mux_request(VideoContainerFormat::Webm, &media, path).is_err(),
+            "WebM preflight accepted a pruned presentation edit"
+        );
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mp4, &media, path).is_ok(),
+            "MP4 can represent the edit and must stay remuxable"
+        );
     }
 }

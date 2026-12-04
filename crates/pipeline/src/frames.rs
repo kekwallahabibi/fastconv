@@ -2566,7 +2566,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn extracts_mp4_frames_with_deterministic_names() -> Result<(), Box<dyn Error>> {
         let root = temp_root("mp4")?;
@@ -2797,7 +2797,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn filtered_extraction_reports_encoded_dimensions() -> Result<(), Box<dyn Error>> {
         let root = temp_root("filtered-dims")?;
@@ -2880,7 +2880,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn extracts_every_fps_and_range_selections() -> Result<(), Box<dyn Error>> {
         let root = temp_root("selection")?;
@@ -3221,7 +3221,9 @@ mod tests {
         feature = "container-avi",
         feature = "container-mpegts",
         feature = "video-cpu-h264-enc",
-        feature = "video-cpu-vp9-enc"
+        feature = "video-cpu-h264-dec",
+        feature = "video-cpu-vp9-enc",
+        feature = "video-cpu-vp9-dec"
     ))]
     #[test]
     fn extracts_frames_from_all_six_video_containers() -> Result<(), Box<dyn Error>> {
@@ -3831,7 +3833,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn decode_video_enforces_pooled_nv12_and_rgb_budget_end_to_end() -> Result<(), Box<dyn Error>> {
         let root = temp_root("video-budget")?;
@@ -3981,7 +3983,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn ctrl_decode_stops_after_callback_break() -> Result<(), Box<dyn Error>> {
         let root = temp_root("ctrl-stop")?;
@@ -4016,7 +4018,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn end_zero_extracts_only_the_first_frame() -> Result<(), Box<dyn Error>> {
         let root = temp_root("end-zero")?;

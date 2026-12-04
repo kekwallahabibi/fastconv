@@ -4195,7 +4195,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi", feature = "img-heic"))]
     #[test]
     fn prepares_mixed_directory_batches() -> Result<(), ProbeError> {
         let root = create_temp_dir("batch")?;

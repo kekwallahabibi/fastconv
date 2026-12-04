@@ -407,7 +407,10 @@ pub fn execute_audio_fd<O: ExecutionObserver>(
     }
     rewind_input(input, &label)?;
 
-    let mut buf = crate::audio::AudioWorkerBuffer::new();
+    // The FD path must honour the caller's budget just like the batch path;
+    // `with_pcm_cap` clamps it to the hard per-file ceiling.
+    let mut buf =
+        crate::audio::AudioWorkerBuffer::new().with_pcm_cap(ctx.budget.max_scratch_bytes().get());
     let codec = request.mode.codec();
     let (rate, channels, bits, sample_format) = match request.item.input_format() {
         AudioInputFormat::Wav
@@ -853,6 +856,106 @@ mod tests {
         let _ = std::fs::remove_file(&input_path);
         let _ = std::fs::remove_file(&output_path);
         Ok(())
+    }
+
+    #[test]
+    fn audio_fd_honours_the_callers_scratch_budget() -> Result<(), PipelineError> {
+        let input_path = temp_path("audio-budget-in.wav");
+        let label_path = temp_path("audio-budget-label.wav");
+        let output_path = temp_path("audio-budget-out.wav");
+        let sentinel = b"keep this document";
+        {
+            let mut writer = hound::WavWriter::create(
+                &input_path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 8_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: input_path.clone(),
+                reason: err.to_string(),
+            })?;
+            for sample in 0_i16..100 {
+                writer
+                    .write_sample(sample)
+                    .map_err(|err| PipelineError::EncodeFailed {
+                        path: input_path.clone(),
+                        reason: err.to_string(),
+                    })?;
+            }
+            writer
+                .finalize()
+                .map_err(|err| PipelineError::EncodeFailed {
+                    path: input_path.clone(),
+                    reason: err.to_string(),
+                })?;
+        }
+        std::fs::write(&output_path, sentinel).map_err(|source| PipelineError::Io {
+            path: output_path.clone(),
+            source,
+        })?;
+
+        let mut input = File::open(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        let output = File::options()
+            .write(true)
+            .open(&output_path)
+            .map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?;
+        let stream = AudioStreamInfo::new(
+            NonZeroU16::new(1).ok_or(PipelineError::WorkerPanicked)?,
+            NonZeroU32::new(8_000).ok_or(PipelineError::WorkerPanicked)?,
+            NonZeroU16::new(16),
+            Some(100),
+        )
+        .map_err(PipelineError::InvalidDomain)?;
+        let request = AudioFdRequest {
+            item: AudioBatchItem::new(
+                label_path.clone(),
+                label_path.with_extension("out.wav"),
+                AudioInputFormat::Wav,
+                stream,
+            )
+            .map_err(PipelineError::InvalidDomain)?,
+            mode: AudioExecutionMode::CpuWav,
+            options: AudioEncodingOptions::default(),
+        };
+        let budget = fastconv_domain::ResourceBudget::new(1, 1, 1, 64, 64, false)
+            .map_err(PipelineError::InvalidDomain)?;
+        let context = ExecutionContext::desktop_default().with_budget(budget);
+        let Err(err) = execute_audio_fd(&mut input, &output, &request, &context) else {
+            return Err(PipelineError::EncodeFailed {
+                path: label_path,
+                reason: "audio exceeded a 64-byte scratch budget without failing".to_owned(),
+            });
+        };
+        assert!(
+            format!("{err:?}").contains("per-file limit"),
+            "expected the budget-limited PCM rejection, got {err}"
+        );
+        drop(output);
+        assert_eq!(
+            std::fs::read(&output_path).map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?,
+            sentinel
+        );
+        std::fs::remove_file(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        std::fs::remove_file(&output_path).map_err(|source| PipelineError::Io {
+            path: output_path.clone(),
+            source,
+        })
     }
 
     #[test]
