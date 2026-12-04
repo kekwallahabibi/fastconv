@@ -27,7 +27,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::{
     ProbeError, canonical_or_parent,
-    video::{IMAGE_MAJOR_BRANDS, detect_video_magic, probe_video},
+    video::{IMAGE_MAJOR_BRANDS, detect_video_magic, probe_video_opened},
 };
 
 const MAGIC_PREFIX_BYTES: usize = 4096;
@@ -1155,9 +1155,34 @@ fn probe_video_audio_track(
         ));
     }
 
-    // Track ordinals come from `probe_video`, which counts every audio track
-    // (including unknown-codec ones) in container order.
-    let probed_video = probe_video(path)?;
+    // Track ordinals come from the same container probe as `probe_video`, which
+    // counts every audio track (including unknown-codec ones) in container
+    // order. Probe the caller's handle: FD callers pass a diagnostic label that
+    // need not name the same file, so reopening `path` could read other metadata.
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| ProbeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| ProbeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let probe_file = file.try_clone().map_err(|source| ProbeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let probed_video = probe_video_opened(path, probe_file, file_len)?;
+    // `try_clone` shares the file offset; restore it for the audio-only path
+    // below, which hands this same handle to Symphonia.
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| ProbeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     // The AVI demuxer drops audio streams whose format tag it cannot map, while
     // `probe_video` still reports them as `Audio` with an `Unknown` codec. Exclude
     // them here so `--track N` indexes only tracks extraction can actually decode
@@ -1308,6 +1333,20 @@ fn reject_disabled_audio_output(path: &Path, format: AudioOutputFormat) -> Resul
         | AudioOutputFormat::Opus
         | AudioOutputFormat::Ogg => Ok(()),
     }
+}
+
+/// Rejects a codec that the current build compiled out. `M4a` can resolve to
+/// AAC or ALAC, so the container-level output check alone cannot gate ALAC.
+fn reject_disabled_audio_codec(path: &Path, codec: AudioTargetCodec) -> Result<(), ProbeError> {
+    if codec == AudioTargetCodec::Alac {
+        return ProbeError::require_feature(
+            path,
+            "ALAC",
+            "audio-alac",
+            cfg!(feature = "audio-alac"),
+        );
+    }
+    Ok(())
 }
 
 fn resolve_single_target(
@@ -1487,7 +1526,9 @@ pub fn prepare_audio_batch(
 
     if source_meta.is_dir() {
         let format = to.unwrap_or(AudioOutputFormat::Flac);
+        reject_disabled_audio_output(target, format)?;
         let mode = AudioExecutionMode::resolve_with_codec(format, request.codec, backend)?;
+        reject_disabled_audio_codec(target, mode.codec())?;
         // Validate encoding options before touching any input file in the batch.
         let options = AudioEncodingOptions::for_codec(
             format,
@@ -1512,6 +1553,7 @@ pub fn prepare_audio_batch(
 
     let (resolved_target, format) = resolve_single_target(source, target, to)?;
     let mode = AudioExecutionMode::resolve_with_codec(format, request.codec, backend)?;
+    reject_disabled_audio_codec(&resolved_target, mode.codec())?;
     let options = AudioEncodingOptions::for_codec(
         format,
         mode.codec(),
@@ -1764,6 +1806,33 @@ mod tests {
         );
         fs::remove_file(&silent)?;
         fs::remove_file(&with_audio)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "container-mpegts")]
+    #[test]
+    fn probes_container_tracks_from_the_supplied_handle_not_the_diagnostic_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let real_path = temp_file("fd-with-audio.ts", &synthetic_ts(true))?;
+        let file = File::open(&real_path)?;
+        // The FD entry point passes a label for diagnostics only. It may name a
+        // file that does not exist at all: every container fact must come from
+        // the supplied handle, so this probe must still find the AAC track.
+        let missing_label = real_path.with_file_name("fd-label-that-does-not-exist.ts");
+        assert!(!missing_label.exists());
+
+        let probed = probe_audio_track_opened(&missing_label, 0, file)?;
+        assert_eq!(
+            probed.format,
+            AudioInputFormat::Video {
+                container: VideoAudioContainer::Ts,
+                track_index: 0,
+            }
+        );
+        assert_eq!(probed.stream.channels().get(), 2);
+        assert_eq!(probed.stream.sample_rate().get(), 44_100);
+        assert_eq!(probed.path, missing_label);
+        fs::remove_file(&real_path)?;
         Ok(())
     }
 

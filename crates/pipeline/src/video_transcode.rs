@@ -9559,7 +9559,12 @@ mod tests {
     }
 
     #[cfg(feature = "img-jxl")]
-    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
+    #[cfg(all(
+        feature = "container-avi",
+        feature = "container-mpegts",
+        feature = "img-avif",
+        feature = "img-heic"
+    ))]
     #[test]
     fn animations_to_all_video_containers_on_cpu() -> Result<(), PipelineError> {
         let dir = temp_dir("anim-sources")?;
@@ -9614,6 +9619,8 @@ mod tests {
 
     #[cfg(feature = "img-jxl")]
     #[cfg(feature = "container-avi")]
+    #[cfg(feature = "img-avif")]
+    #[cfg(feature = "img-heic")]
     #[test]
     fn animation_bidirectional_roundtrip_including_apng_jxl() -> Result<(), PipelineError> {
         let dir = temp_dir("anim-bidirectional")?;

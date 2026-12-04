@@ -9,12 +9,15 @@
 
 #[cfg(feature = "img-avif-enc")]
 use std::fs::File;
+#[cfg(feature = "img-avif-dec")]
 use std::ops::ControlFlow;
 use std::path::Path;
 
+#[cfg(feature = "img-avif-dec")]
 use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-avif-enc")]
 use fastconv_domain::{AnimationLoop, VideoQuality};
+#[cfg(feature = "img-avif-dec")]
 use rav1d_safe::src::managed::{
     ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
     MatrixCoefficients as Rav1dMatrix, PixelLayout, Planes as Rav1dPlanes,
@@ -30,24 +33,30 @@ use rav1e::prelude::{
 };
 #[cfg(feature = "img-avif-enc")]
 use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, rgb_to_yuv420, rgba_to_yuv420};
+#[cfg(feature = "img-avif-dec")]
 use yuv::{
-    YuvGrayImage, YuvPlanarImage, YuvRange as SimdRange, YuvStandardMatrix, gbr_to_rgb,
-    gbr_to_rgba, yuv400_to_rgb, yuv420_to_rgb, yuv422_to_rgb, yuv444_to_rgb,
+    YuvGrayImage, YuvPlanarImage, gbr_to_rgb, gbr_to_rgba, yuv400_to_rgb, yuv420_to_rgb,
+    yuv422_to_rgb, yuv444_to_rgb,
 };
+use yuv::{YuvRange as SimdRange, YuvStandardMatrix};
 
 use crate::PipelineError;
+#[cfg(feature = "img-avif-dec")]
 use crate::isobmff_seq::primary_dimensions;
 #[cfg(feature = "img-avif-enc")]
 use crate::isobmff_seq::{ImageSequence, SeqCodecConfig, SeqSample, write_image_sequence};
+use crate::video_anim::{ANIM_MEMORY_LIMIT, AnimFrameInfo, byte_len, even_dim};
+#[cfg(feature = "img-avif-dec")]
 use crate::video_anim::{
-    ANIM_MEMORY_LIMIT, AnimFrameInfo, AnimPixelMode, FRAMES_EARLY_STOP, MAX_ANIM_FRAMES,
-    animation_media, byte_len, even_dim, read_bounded_animation_file, rgb_to_rgba, rgba_to_rgb,
-    write_pixels_nv12,
+    AnimPixelMode, FRAMES_EARLY_STOP, MAX_ANIM_FRAMES, animation_media,
+    read_bounded_animation_file, rgb_to_rgba, rgba_to_rgb, write_pixels_nv12,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "img-avif-dec"))]
 use crate::video_codecs::Yuv420Frame;
+#[cfg(feature = "img-avif-dec")]
 use crate::video_container::ContainerMedia;
 
+#[cfg(feature = "img-avif-dec")]
 fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     PipelineError::DecodeFailed {
         path: path.to_path_buf(),
@@ -63,6 +72,7 @@ fn encode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn parse_config() -> zenavif_parse::DecodeConfig {
     zenavif_parse::DecodeConfig::default()
         .lenient(true)
@@ -70,6 +80,7 @@ fn parse_config() -> zenavif_parse::DecodeConfig {
         .with_total_megapixels_limit(128)
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn decoder_settings() -> Rav1dSettings {
     let mut settings = Rav1dSettings::default();
     settings.threads = 1;
@@ -80,6 +91,7 @@ fn decoder_settings() -> Rav1dSettings {
 
 /// Lightweight metadata scan. No AV1 frame is decoded: only the box table and
 /// the sample durations are read, so RAM use stays bounded by the file size.
+#[cfg(feature = "img-avif-dec")]
 pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
     let parser = zenavif_parse::AvifParser::from_bytes_with_config(
@@ -139,6 +151,7 @@ pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
 /// plane and the packed RGB output share one row stride and one allocation set
 /// across the whole animation.
 #[derive(Default)]
+#[cfg(feature = "img-avif-dec")]
 struct PlaneScratch {
     stride: usize,
     y: Vec<u8>,
@@ -148,6 +161,7 @@ struct PlaneScratch {
     rgb: Vec<u8>,
 }
 
+#[cfg(feature = "img-avif-dec")]
 impl PlaneScratch {
     fn ensure(
         &mut self,
@@ -214,11 +228,13 @@ impl PlaneScratch {
 /// How a decoded frame's planes become RGB. Identity-matrix (CICP 0) 4:4:4
 /// frames already hold G/B/R components and must not pass through a YUV matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(feature = "img-avif-dec")]
 enum ColorConversion {
     Gbr(SimdRange),
     Yuv(SimdRange, YuvStandardMatrix),
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversion, PipelineError> {
     let path = Path::new("avif-decoder");
     if matrix == Rav1dMatrix::Identity {
@@ -266,6 +282,7 @@ fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversio
     Ok(ColorConversion::Yuv(range, matrix))
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn downshift(value: u16, bit_depth: u8) -> u8 {
     let shift = bit_depth.saturating_sub(8);
     #[allow(
@@ -278,6 +295,7 @@ fn downshift(value: u16, bit_depth: u8) -> u8 {
 
 /// Copies a decoded 8-bit plane into strided scratch, cropping to the display
 /// dimensions and ignoring the decoder's coded padding.
+#[cfg(feature = "img-avif-dec")]
 fn fill_plane8(
     src: &rav1d_safe::src::managed::PlaneView8<'_>,
     width: usize,
@@ -294,6 +312,7 @@ fn fill_plane8(
 }
 
 /// Copies a decoded 10/12-bit plane into strided 8-bit scratch.
+#[cfg(feature = "img-avif-dec")]
 fn fill_plane16(
     src: &rav1d_safe::src::managed::PlaneView16<'_>,
     width: usize,
@@ -319,6 +338,7 @@ fn fill_plane16(
     clippy::too_many_lines,
     reason = "colour conversion, alpha compositing and stride-aware output copy share one scratch pass"
 )]
+#[cfg(feature = "img-avif-dec")]
 fn convert_frame(
     path: &Path,
     frame: &Rav1dFrame,
@@ -602,6 +622,7 @@ fn convert_frame(
     Ok(())
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn next_frame(
     decoder: &mut Rav1dDecoder,
     path: &Path,
@@ -629,6 +650,7 @@ fn next_frame(
     clippy::too_many_lines,
     reason = "box parse, persistent decoders and frame emission share one state machine"
 )]
+#[cfg(feature = "img-avif-dec")]
 fn avif_streaming_impl<F>(
     path: &Path,
     mode: AnimPixelMode,
@@ -812,6 +834,7 @@ where
     Ok(())
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn info_frame_width(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, PipelineError> {
     if let Some(grid) = parser.grid_config() {
         return Ok(grid.output_width);
@@ -827,6 +850,7 @@ fn info_frame_width(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, Pipel
         })
 }
 
+#[cfg(feature = "img-avif-dec")]
 fn info_frame_height(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, PipelineError> {
     if let Some(grid) = parser.grid_config() {
         return Ok(grid.output_height);
@@ -846,6 +870,7 @@ fn info_frame_height(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, Pipe
     clippy::too_many_arguments,
     reason = "pixel mode, path, geometry, timing, layout and sink are one explicit emission call"
 )]
+#[cfg(feature = "img-avif-dec")]
 fn emit_frame<F>(
     mode: AnimPixelMode,
     path: &Path,
@@ -896,7 +921,7 @@ where
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "img-avif-dec"))]
 #[allow(
     dead_code,
     unused_imports,
@@ -918,6 +943,7 @@ where
     )
 }
 
+#[cfg(feature = "img-avif-dec")]
 pub(crate) fn decode_avif_frames_streaming_pixels<F>(
     path: &Path,
     on_frame: F,
@@ -928,6 +954,7 @@ where
     avif_streaming_impl(path, AnimPixelMode::AlwaysRgba, ANIM_MEMORY_LIMIT, on_frame)
 }
 
+#[cfg(feature = "img-avif-dec")]
 pub(crate) fn decode_avif_frames_streaming_pixels_ctrl<F>(
     path: &Path,
     max_frame_bytes: usize,
@@ -960,6 +987,7 @@ where
     }
 }
 
+#[cfg(feature = "img-avif-dec")]
 pub(crate) fn decode_avif_frames_streaming_nv12<F>(
     path: &Path,
     mut on_frame: F,
@@ -1005,7 +1033,7 @@ where
     unused_variables,
     reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
 )]
-#[cfg(test)]
+#[cfg(all(test, feature = "img-avif-dec"))]
 pub(crate) fn decode_avif_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
@@ -1597,7 +1625,7 @@ fn drain_packets(
     Ok(())
 }
 
-#[cfg(all(test, feature = "img-avif-enc"))]
+#[cfg(all(test, feature = "img-avif-enc", feature = "img-avif-dec"))]
 #[path = "avif_anim_test.rs"]
 #[allow(
     dead_code,

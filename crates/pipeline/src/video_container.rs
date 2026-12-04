@@ -2305,17 +2305,20 @@ fn audio_element(
     })
 }
 
-/// Muxes the canonical representation into any supported output container.
-pub(crate) fn mux_video(
-    target: &File,
-    target_path: &Path,
+/// Side-effect-free admission checks for the generic muxer.
+///
+/// Callers that truncate an output before muxing must run these checks first,
+/// so an invalid request cannot leave the caller's file emptied. `mux_video`
+/// calls them itself too, keeping the path API behaviour unchanged.
+pub(crate) fn validate_mux_request(
     format: VideoContainerFormat,
     media: &ContainerMedia,
+    path: &Path,
 ) -> Result<(), PipelineError> {
     for track in &media.tracks {
         if !track.codec.supported_in(format) {
             return Err(container_error(
-                target_path,
+                path,
                 DomainError::UnsupportedVideoCodec {
                     codec: track.codec,
                     container: format,
@@ -2325,8 +2328,35 @@ pub(crate) fn mux_video(
         }
     }
     if media.tracks.is_empty() {
-        return Err(container_error(target_path, "no tracks to mux"));
+        return Err(container_error(path, "no tracks to mux"));
     }
+    match format {
+        VideoContainerFormat::Gif
+        | VideoContainerFormat::Webp
+        | VideoContainerFormat::Apng
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => Err(container_error(
+            path,
+            "animation frames must be written by the animation path, not the generic muxer",
+        )),
+        VideoContainerFormat::Mp4
+        | VideoContainerFormat::Mov
+        | VideoContainerFormat::Mkv
+        | VideoContainerFormat::Webm
+        | VideoContainerFormat::Avi
+        | VideoContainerFormat::Ts => Ok(()),
+    }
+}
+
+/// Muxes the canonical representation into any supported output container.
+pub(crate) fn mux_video(
+    target: &File,
+    target_path: &Path,
+    format: VideoContainerFormat,
+    media: &ContainerMedia,
+) -> Result<(), PipelineError> {
+    validate_mux_request(format, media, target_path)?;
     match format {
         VideoContainerFormat::Mp4 => mux_mp4(target, target_path, media, Brand::Isom),
         VideoContainerFormat::Mov => mux_mp4(target, target_path, media, Brand::QuickTime),

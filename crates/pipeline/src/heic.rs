@@ -752,6 +752,7 @@ mod tests {
         Ok(total / samples)
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[cfg(feature = "img-tiff")]
     #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
@@ -807,6 +808,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[cfg(feature = "img-tiff")]
     #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]

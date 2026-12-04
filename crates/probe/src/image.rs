@@ -3304,6 +3304,7 @@ fn prepare_image_batch_inner(
 
     if source_meta.is_dir() {
         let resolved_format = output_format.unwrap_or(ImageOutputFormat::Webp);
+        reject_disabled_image_output(target, resolved_format)?;
         let mode =
             resolve_execution_mode(resolved_format, compression, options, backend, hardware)?;
         return prepare_directory_batch(source, target, mode, threads);
@@ -3497,6 +3498,7 @@ fn resolve_single_target(
     match fs::metadata(target) {
         Ok(meta) if meta.is_dir() => {
             let format = explicit_format.unwrap_or(ImageOutputFormat::Webp);
+            reject_disabled_image_output(target, format)?;
             let derived = derive_target_in_dir(source, target, format)?;
             return Ok((derived, format));
         }
@@ -4148,6 +4150,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn prepares_cpu_heic_single_targets() -> Result<(), ProbeError> {
         let root = create_temp_dir("cpu-heic-single")?;
@@ -5016,7 +5019,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     fn write_heic_still(
         path: &Path,
         width: u32,
@@ -5078,7 +5085,11 @@ mod tests {
         true
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn probes_heic_stills_rgb_rgba_odd_clap_and_mif1() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-stills")?;
@@ -5121,7 +5132,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn rejects_animated_heic_and_non_hevc_heif() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-reject")?;
@@ -5170,7 +5185,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn rejects_corrupt_truncated_zero_and_oversized_heic() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-corrupt")?;
@@ -5207,7 +5226,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn heic_transform_ordering_matches_clean_aperture_then_rotation() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-transforms")?;
@@ -5325,7 +5348,11 @@ mod tests {
         patched
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn generic_heif_brands_skip_failed_directory_entries() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-generic")?;
@@ -5378,7 +5405,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn rejects_grid_retained_pixel_budget() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-retained")?;
@@ -5770,6 +5801,7 @@ mod tests {
         file_bytes
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn probes_heic_with_many_free_boxes_and_unrelated_idat_overlays() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-idat-linear")?;
@@ -5788,6 +5820,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn validates_reachable_idat_overlay_after_many_free_boxes() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-reachable-iovl")?;
@@ -5926,7 +5959,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    #[cfg(all(
+        feature = "img-heic",
+        feature = "img-heic-enc",
+        not(feature = "mobile-99-hw")
+    ))]
     #[test]
     fn probes_large_transparent_heic_with_grid_alpha() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-grid-alpha")?;

@@ -2750,6 +2750,13 @@ fn probe_heic_video(
     file: File,
     file_len: u64,
 ) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    // Keep a handle to the same file for the still-image fallback: FD callers
+    // pass a diagnostic label that need not exist, so the still HEIC header and
+    // alpha must be read from this handle, never from `path`.
+    let mut still_file = file.try_clone().map_err(|source| ProbeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let bytes = read_bounded_file(path, file, file_len, "HEIC")?;
     if let Some((track_id, width, height, total)) = heic_one_pass_video(&bytes, path)? {
         validate_animation_dimensions(path, "HEIC", width, height)?;
@@ -2772,8 +2779,16 @@ fn probe_heic_video(
     } else {
         // A still HEIC has no sequence track; reuse the still-image header
         // probe (which parses the primary item with heifer) for dimensions
-        // and alpha, then describe it as one 100 ms frame.
-        let still = crate::probe_image_with_alpha(path)
+        // and alpha, then describe it as one 100 ms frame. The clone shares
+        // the file offset, which `read_bounded_file` advanced to EOF, so rewind
+        // before the shared header probe reads the magic prefix.
+        still_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| ProbeError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let still = crate::image::probe_image_with_alpha_opened(still_file, path, false)
             .map_err(|err| invalid_video(path, format!("invalid still HEIC header: {err}")))?;
         let width = still.dimensions.width().get();
         let height = still.dimensions.height().get();
@@ -3367,6 +3382,7 @@ pub fn prepare_video_batch(
 
     if source_meta.is_dir() {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_disabled_video_output(target, format)?;
         if !format.supports_remux() {
             return Err(ProbeError::UnsupportedTargetFormat {
                 path: target.to_path_buf(),
@@ -3680,6 +3696,7 @@ pub fn prepare_video_transcode_batch_with_options(
     let mut specs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let output_format = if source_meta.is_dir() {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_disabled_video_output(target, format)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
         if !target.is_dir() {
             if fs::metadata(target).is_ok() {

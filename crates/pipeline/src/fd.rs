@@ -22,7 +22,7 @@ use fastconv_domain::{
 
 use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_image_to_writer};
 use crate::decode::{DecodeTargetHint, decode_source_image_from_file};
-use crate::video_container::{demux_video_from_file, mux_video};
+use crate::video_container::{demux_video_from_file, mux_video, validate_mux_request};
 use crate::{ExecutionContext, ExecutionObserver, PipelineError};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -302,6 +302,9 @@ pub fn execute_image_fd<O: ExecutionObserver>(
         ));
     }
     ctx.check_cancelled()?;
+    // Resolve the encoder before decoding or truncating: an unsupported GPU
+    // mode must leave the caller's output untouched.
+    let image_encoder = cpu_encoder_for(request.mode)?;
     rewind_input(input, &label)?;
 
     let mut file_bytes = Vec::new();
@@ -326,6 +329,7 @@ pub fn execute_image_fd<O: ExecutionObserver>(
         (pixels, decoded)
     };
 
+    ctx.check_cancelled()?;
     prepare_output(output, &label)?;
     let mut writer = BufWriter::new(output);
     let mut encoded = Vec::new();
@@ -337,9 +341,9 @@ pub fn execute_image_fd<O: ExecutionObserver>(
         bmp_frame: &mut bmp_frame,
     };
     let bytes = encode_image_to_writer(
+        request.item.target(),
         &label,
-        &label,
-        cpu_encoder_for(request.mode)?,
+        image_encoder,
         pixels,
         decoded,
         &mut buffers,
@@ -390,6 +394,17 @@ pub fn execute_audio_fd<O: ExecutionObserver>(
         ));
     }
     ctx.check_cancelled()?;
+    // Only raw WAV has an FD encoder. Reject other modes before decode and
+    // truncation so an unsupported request never empties the caller's output.
+    if request.mode != AudioExecutionMode::CpuWav {
+        return Err(PipelineError::EncodeFailed {
+            path: label.clone(),
+            reason: format!(
+                "{} output is not available on the file-descriptor path; use the path API",
+                request.mode
+            ),
+        });
+    }
     rewind_input(input, &label)?;
 
     let mut buf = crate::audio::AudioWorkerBuffer::new();
@@ -433,29 +448,20 @@ pub fn execute_audio_fd<O: ExecutionObserver>(
     let target_rate = crate::audio::effective_sample_rate(codec, rate, &request.options);
     crate::audio::resample_f32(rate, target_rate, channels, &mut buf, "fd-audio-resampler")?;
 
+    ctx.check_cancelled()?;
     prepare_output(output, &label)?;
     let mut writer = output.try_clone().map_err(|source| PipelineError::Io {
         path: label.clone(),
         source,
     })?;
-    match request.mode {
-        AudioExecutionMode::CpuWav => crate::audio::encode_wav_to_writer(
-            &label,
-            target_rate,
-            effective_channels,
-            depth,
-            &buf,
-            &mut writer,
-        )?,
-        other => {
-            return Err(PipelineError::EncodeFailed {
-                path: label.clone(),
-                reason: format!(
-                    "{other} output is not available on the file-descriptor path; use the path API"
-                ),
-            });
-        }
-    }
+    crate::audio::encode_wav_to_writer(
+        &label,
+        target_rate,
+        effective_channels,
+        depth,
+        &buf,
+        &mut writer,
+    )?;
     writer.flush().map_err(|source| PipelineError::Io {
         path: label.clone(),
         source,
@@ -537,11 +543,32 @@ pub fn execute_video_remux_fd<O: ExecutionObserver>(
     ctx.check_cancelled()?;
     rewind_input(input, &label)?;
 
+    // Demux collects every packet into one in-memory Vec, so the source size
+    // must fit the caller's scratch budget before any demux or truncation.
+    let input_len = input
+        .metadata()
+        .map_err(|source| PipelineError::Io {
+            path: label.clone(),
+            source,
+        })?
+        .len();
+    let scratch_cap = ctx.budget.max_scratch_bytes().get();
+    if input_len > scratch_cap {
+        return Err(PipelineError::RemuxFailed {
+            path: label.clone(),
+            reason: format!(
+                "input is {input_len} bytes, exceeding the {scratch_cap}-byte scratch budget"
+            ),
+        });
+    }
+
     let reader = input.try_clone().map_err(|source| PipelineError::Io {
         path: label.clone(),
         source,
     })?;
     let media = demux_video_from_file(reader, &label, request.item.input_format())?;
+    validate_mux_request(request.item.output_format(), &media, &label)?;
+    ctx.check_cancelled()?;
     prepare_output(output, &label)?;
     mux_video(output, &label, request.item.output_format(), &media)?;
     if output
@@ -914,6 +941,90 @@ mod tests {
         let _ = std::fs::remove_file(&input_path);
         let _ = std::fs::remove_file(&output_path);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_remux_input_before_touching_output() -> Result<(), PipelineError> {
+        use crate::video_container::US_TIMESCALE;
+
+        let input_path = temp_path("remux-budget-in.mp4");
+        let label_path = temp_path("remux-budget-label.mp4");
+        let output_path = temp_path("remux-budget-out.mkv");
+        let sentinel = b"do not truncate";
+        std::fs::write(&input_path, vec![0x5A_u8; 256]).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        std::fs::write(&output_path, sentinel).map_err(|source| PipelineError::Io {
+            path: output_path.clone(),
+            source,
+        })?;
+
+        let mut input = File::open(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        let output = File::options()
+            .write(true)
+            .open(&output_path)
+            .map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?;
+        let streams = vec![VideoStreamInfo::new(
+            VideoCodec::Vp9,
+            VideoStreamKind::Video,
+            Some(16),
+            Some(16),
+            None,
+            None,
+            1,
+            US_TIMESCALE,
+            None,
+            None,
+        )];
+        let request = VideoRemuxFdRequest {
+            item: VideoRemuxItem::new(
+                label_path.clone(),
+                label_path.with_extension("mkv"),
+                VideoContainerFormat::Mp4,
+                VideoContainerFormat::Mkv,
+                streams,
+            ),
+        };
+        let budget = fastconv_domain::ResourceBudget::new(1, 1, 1, 64, 64, false)
+            .map_err(PipelineError::InvalidDomain)?;
+        let context = ExecutionContext::desktop_default().with_budget(budget);
+        let Err(err) = execute_video_remux_fd(&mut input, &output, &request, &context) else {
+            return Err(PipelineError::RemuxFailed {
+                path: label_path,
+                reason: "oversized input was accepted despite a 64-byte budget".to_owned(),
+            });
+        };
+        assert!(
+            matches!(
+                &err,
+                PipelineError::RemuxFailed { reason, .. }
+                    if reason.contains("scratch budget") && reason.contains("256")
+            ),
+            "expected a budget RemuxFailed, got {err}"
+        );
+        drop(output);
+        assert_eq!(
+            std::fs::read(&output_path).map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?,
+            sentinel
+        );
+        std::fs::remove_file(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        std::fs::remove_file(&output_path).map_err(|source| PipelineError::Io {
+            path: output_path.clone(),
+            source,
+        })
     }
 
     #[cfg(feature = "img-tiff")]

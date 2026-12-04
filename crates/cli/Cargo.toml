@@ -55,8 +55,10 @@ path = "src/main.rs"
 
 [dependencies]
 fastconv-domain.workspace = true
-fastconv-probe = { workspace = true, default-features = false }
-fastconv-pipeline = { workspace = true, default-features = false }
+# Explicit path deps avoid relying on the edition-2024 workspace-inheritance
+# override for `default-features`; that override is unavailable on older Cargo.
+fastconv-probe = { path = "../probe", default-features = false }
+fastconv-pipeline = { path = "../pipeline", default-features = false }
 
 [dev-dependencies]
 png.workspace = true

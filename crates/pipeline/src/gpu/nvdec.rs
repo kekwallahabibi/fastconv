@@ -1373,6 +1373,7 @@ mod tests {
         assert!(validate_decode_caps(VideoCodec::Av1, 8, 320, 240).is_err());
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_decodes_h264_surfaces_with_preserved_timestamps() -> Result<(), PipelineError> {
         let Ok(ctx) = CudaContext::new(0) else {
@@ -1420,6 +1421,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-vp9-enc")]
     #[test]
     fn nvdec_to_nvenc_vp9_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1451,6 +1453,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_to_nvenc_hevc_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1521,6 +1524,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_to_nvenc_zero_copy_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1623,6 +1627,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_nvenc_temporal_zero_copy_drop_and_duplicate() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1708,6 +1713,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_temporal_plan_keeps_zero_copy_decode_mode() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {

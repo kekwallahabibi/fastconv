@@ -17,6 +17,10 @@ img-qoi = []
 img-jxl = ["dep:jxl"]
 img-avif = ["dep:zenavif-parse"]
 img-heic = ["dep:heifer"]
+# Test-only encoder opt-in: the HEIC fixture helpers in probe's test module need
+# heifer's encoder. Presets stay decode-only; `all-codecs` opts in so standalone
+# `-p fastconv-probe` runs the same fixtures as a full workspace build.
+img-heic-enc = ["img-heic", "heifer/encoder"]
 audio-aiff = ["symphonia/aiff"]
 audio-alac = ["symphonia/alac"]
 container-avi = []
@@ -36,6 +40,7 @@ all-codecs = [
     "img-tiff",
     "img-qoi",
     "img-jxl",
+    "img-heic-enc",
     "audio-aiff",
     "audio-alac",
     "container-avi",

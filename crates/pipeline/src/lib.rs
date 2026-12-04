@@ -1481,6 +1481,7 @@ mod tests {
     }
 
     #[cfg(feature = "img-avif-enc")]
+    #[cfg(feature = "img-avif-dec")]
     #[cfg(feature = "container-avi")]
     #[test]
     fn roundtrips_png_avif_png_through_the_avif_decoder() -> Result<(), Box<dyn std::error::Error>>
@@ -1879,6 +1880,7 @@ mod tests {
                 },
                 "webp",
             ),
+            #[cfg(feature = "img-jxl")]
             (
                 ImageExecutionMode::CpuJxl {
                     compression: ImageCompression::Lossless,
@@ -1886,6 +1888,7 @@ mod tests {
                 },
                 "jxl",
             ),
+            #[cfg(feature = "img-avif-enc")]
             (
                 ImageExecutionMode::CpuAvif {
                     quality: ImageQuality::new(95)?,
@@ -1921,7 +1924,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "img-heic")]
+    #[cfg(feature = "img-heic-enc")]
     fn decode_cpu_heic(
         bytes: &[u8],
         width: u32,
@@ -2092,7 +2095,7 @@ mod tests {
         Ok(heic_sources(&rgb, gray_rgb, rgba_alpha, la_alpha))
     }
 
-    #[cfg(feature = "img-heic")]
+    #[cfg(feature = "img-heic-enc")]
     fn check_cpu_heic_output(
         root: &Path,
         source: &HeicSource,

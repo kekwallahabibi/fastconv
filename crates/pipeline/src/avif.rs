@@ -1211,6 +1211,7 @@ mod tests {
         assert!(quality_to_quantizer(50) < quality_to_quantizer(10));
     }
 
+    #[cfg(feature = "img-avif-dec")]
     fn assert_decode_roundtrip(
         format: DecodedPixelFormat,
         width: u32,
@@ -1254,6 +1255,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_rgb8_and_opaque_rgba8_roundtrip() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::Rgb8, 53, 37, false)?;
@@ -1261,11 +1263,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_transparent_rgba8_roundtrip() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::Rgba8, 16, 16, true)
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_grayscale_and_grayscale_alpha_roundtrip() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::L8, 16, 16, false)?;
@@ -1274,6 +1278,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_1x1_and_odd_dimensions() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::Rgb8, 1, 1, false)?;
@@ -1282,6 +1287,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     fn assert_level_chroma_roundtrip(
         level: CompressionLevel,
         chroma: ChromaSubsampling,
@@ -1318,6 +1324,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn encodes_and_decodes_every_level_and_chroma_mode() -> Result<(), PipelineError> {
         for level in [

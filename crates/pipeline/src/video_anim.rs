@@ -5008,7 +5008,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "container-avi")]
     #[test]
     fn writer_failure_closes_admission_window() -> Result<(), PipelineError> {
         let dir = temp_anim_dir("writer-failure")?;

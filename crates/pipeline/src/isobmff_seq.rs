@@ -896,6 +896,7 @@ pub(crate) fn read_loop_count(bytes: &[u8]) -> AnimationLoop {
     AnimationLoop::Times(std::num::NonZeroU16::MIN)
 }
 
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn child_boxes(bytes: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut pos = 0_usize;
     std::iter::from_fn(move || {
@@ -928,6 +929,7 @@ fn child_boxes(bytes: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn child_box<'a>(bytes: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
     child_boxes(bytes)
         .find(|(kind, _)| kind == wanted)
@@ -936,6 +938,7 @@ fn child_box<'a>(bytes: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
 
 /// Rounds `numerator / denominator` half up and clamps it to `limit`. All
 /// products are checked in u128 so arbitrary clap fractions stay bounded.
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn rounded_ratio(numerator: u128, denominator: u128, limit: u32) -> Option<u32> {
     let rounded = numerator
         .checked_add(denominator / 2)?
@@ -946,6 +949,7 @@ fn rounded_ratio(numerator: u128, denominator: u128, limit: u32) -> Option<u32> 
 /// Top-left crop origin: `offset/offset_den + full/2 - kept/(2*kept_den)`
 /// (the ISO centring formula simplified), rounded and clamped to the coded
 /// dimension. Negative results become zero.
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn clap_origin(
     offset_num: i32,
     offset_den: u32,
@@ -977,6 +981,7 @@ fn clap_origin(
 
 /// Applies an associated `clap` crop to coded dimensions. Integer rationals
 /// reproduce heifer's `clean_aperture` and the probe's rounding exactly.
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn clap_dimensions((width, height): (u32, u32), clap: &[u8]) -> Option<(u32, u32)> {
     // `clap` is a plain box: the first field is widthNum, not a FullBox header.
     let field = |at: usize| -> Option<u32> {
@@ -1010,6 +1015,7 @@ fn clap_dimensions((width, height): (u32, u32), clap: &[u8]) -> Option<(u32, u32
 
 /// 1-based `ipco` indices associated with `item_id` in `meta/iprp/ipma`, both
 /// essential and non-essential. Shared properties may appear on several items.
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn primary_associations(iprp: &[u8], item_id: u32) -> Option<Vec<u16>> {
     let (version, flags, body) = parse_full_box(b"ipma", iprp)?;
     if version > 1 {
@@ -1060,6 +1066,7 @@ fn primary_associations(iprp: &[u8], item_id: u32) -> Option<Vec<u16>> {
 /// Reads the primary image's *display* dimensions without decoding pixels.
 /// `pitm` selects the primary item; its `ipma` associations select which `ispe`
 /// (and `clap`) properties belong to it, so unrelated thumbnails cannot win.
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 pub(crate) fn primary_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let meta = child_box(bytes, b"meta")?;
     let meta = meta.get(4..)?; // meta is a FullBox
@@ -1097,6 +1104,7 @@ pub(crate) fn primary_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 fn parse_full_box<'a>(kind: &[u8; 4], parent: &'a [u8]) -> Option<(u8, u32, &'a [u8])> {
     let content = child_box(parent, kind)?;
     let version = *content.first()?;
@@ -1390,7 +1398,6 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "container-avi")]
     #[test]
     fn stts_collapses_consecutive_equal_durations() {
         let codec = SeqCodecConfig::Avif(vec![0; 4]);
@@ -1449,7 +1456,6 @@ mod tests {
         parse_full_box(b"elst", edts).map_or(0, |(_, flags, _)| flags)
     }
 
-    #[cfg(feature = "container-avi")]
     #[test]
     fn finite_loops_use_one_repeating_edit_entry() {
         let once = AnimationLoop::Times(std::num::NonZeroU16::MIN);
@@ -1539,7 +1545,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "container-avi")]
     #[test]
     fn ispe_is_coded_size_and_clap_carries_display_size() {
         let samples = [SeqSample {
@@ -1612,7 +1617,6 @@ mod tests {
         Some((u32::from(width), u32::from(height)))
     }
 
-    #[cfg(feature = "container-avi")]
     #[test]
     fn stsd_uses_coded_dimensions_for_color_and_alpha() {
         let samples = [SeqSample {
@@ -1674,7 +1678,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "container-avi")]
     #[test]
     fn mdat_copy_is_charged_against_the_memory_limit() {
         let codec = SeqCodecConfig::Avif(vec![0; 4]);

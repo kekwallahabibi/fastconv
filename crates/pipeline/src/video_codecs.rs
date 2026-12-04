@@ -186,9 +186,11 @@ fn require_even(path: &Path, width: u32, height: u32) -> Result<(), PipelineErro
 /// Copies a strided plane into a tightly packed 8-bit plane, narrowing
 /// higher bit depths with a plain MSB shift as required by 4:2:0 8-bit output.
 // Every plane's geometry is passed explicitly so extraction needs no wrapper type.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "video-cpu-av1-dec", feature = "video-cpu-h265-dec")
+))]
 #[allow(clippy::too_many_arguments)]
-#[cfg(all(test, feature = "video-cpu-av1-dec"))]
 #[allow(
     dead_code,
     unused_imports,
@@ -2774,6 +2776,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn roundtrips_h264() -> Result<(), PipelineError> {
         assert_roundtrip(
@@ -2844,6 +2847,7 @@ mod tests {
         )
     }
 
+    #[cfg(all(feature = "video-cpu-av1-enc", feature = "video-cpu-av1-dec"))]
     #[test]
     fn roundtrips_av1() -> Result<(), PipelineError> {
         assert_roundtrip(
@@ -3588,6 +3592,14 @@ mod tests {
         })
     }
 
+    #[cfg(all(
+        feature = "video-cpu-av1-enc",
+        feature = "video-cpu-av1-dec",
+        feature = "video-cpu-h264-enc",
+        feature = "video-cpu-h264-dec",
+        feature = "video-cpu-vp9-enc",
+        feature = "video-cpu-vp9-dec"
+    ))]
     #[test]
     fn streaming_nv12_matches_buffered_decode_for_av1_h264_vp9() -> Result<(), PipelineError> {
         let path = Path::new("video-codec-streaming-test");

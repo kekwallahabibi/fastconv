@@ -1194,7 +1194,9 @@ mod tests {
     #[cfg(all(
         feature = "img-jxl",
         feature = "img-avif-dec",
-        feature = "img-heic-dec"
+        feature = "img-heic-dec",
+        feature = "img-avif-enc",
+        feature = "img-heic-enc"
     ))]
     #[cfg(feature = "container-avi")]
     #[test]
@@ -1271,7 +1273,9 @@ mod tests {
     #[cfg(all(
         feature = "img-jxl",
         feature = "img-avif-dec",
-        feature = "img-heic-dec"
+        feature = "img-heic-dec",
+        feature = "img-avif-enc",
+        feature = "img-heic-enc"
     ))]
     #[cfg(feature = "container-avi")]
     #[test]
@@ -1458,8 +1462,13 @@ mod tests {
         })
     }
 
-    #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
+    #[cfg(all(
+        feature = "container-avi",
+        feature = "container-mpegts",
+        feature = "video-cpu-h264",
+        feature = "video-cpu-av1",
+        feature = "video-cpu-vp9"
+    ))]
     #[test]
     fn encodes_cpu_video_stacks_into_every_container_and_roundtrips() -> Result<(), PipelineError> {
         let root = temp_dir("cpu-video")?;
@@ -1547,7 +1556,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264")]
     #[test]
     fn video_stacks_flatten_translucent_and_grayscale_sources() -> Result<(), PipelineError> {
         let root = temp_dir("video-alpha")?;

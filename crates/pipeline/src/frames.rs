@@ -2566,6 +2566,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn extracts_mp4_frames_with_deterministic_names() -> Result<(), Box<dyn Error>> {
         let root = temp_root("mp4")?;
@@ -2796,6 +2797,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn filtered_extraction_reports_encoded_dimensions() -> Result<(), Box<dyn Error>> {
         let root = temp_root("filtered-dims")?;
@@ -2839,7 +2841,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "img-jxl", feature = "img-tiff", feature = "img-ico"))]
+    #[cfg(all(
+        feature = "img-jxl",
+        feature = "img-tiff",
+        feature = "img-ico",
+        feature = "img-bmp",
+        feature = "img-qoi",
+        feature = "img-pnm",
+        feature = "img-avif-enc",
+        feature = "img-heic-enc"
+    ))]
     #[test]
     fn extracts_all_twelve_image_formats_from_mkv() -> Result<(), Box<dyn Error>> {
         let root = temp_root("formats")?;
@@ -2869,6 +2880,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn extracts_every_fps_and_range_selections() -> Result<(), Box<dyn Error>> {
         let root = temp_root("selection")?;
@@ -3017,17 +3029,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "img-jxl")]
-    #[cfg(feature = "container-avi")]
     #[test]
     fn extracts_apng_and_jxl_animations_into_png() -> Result<(), Box<dyn Error>> {
-        let root = temp_root("apng-jxl-frames")?;
-        for format in [
-            VideoContainerFormat::Apng,
-            VideoContainerFormat::Jxl,
-            VideoContainerFormat::Avif,
-            VideoContainerFormat::Heic,
-        ] {
+        fn extract(root: &Path, format: VideoContainerFormat) -> Result<(), Box<dyn Error>> {
             let source = root.join(format!("anim.{}", format.extension()));
             write_animation_source(&source, format, 3)?;
             let out = root.join(format!("png-{}", format.extension()));
@@ -3052,22 +3056,28 @@ mod tests {
                 0,
                 "{format} right half stays transparent"
             );
+            Ok(())
         }
+
+        let root = temp_root("apng-jxl-frames")?;
+        extract(&root, VideoContainerFormat::Apng)?;
+        #[cfg(all(feature = "img-jxl", feature = "container-avi"))]
+        extract(&root, VideoContainerFormat::Jxl)?;
+        #[cfg(all(feature = "img-avif-enc", feature = "img-avif-dec"))]
+        extract(&root, VideoContainerFormat::Avif)?;
+        #[cfg(all(feature = "img-heic-enc", feature = "img-heic-dec"))]
+        extract(&root, VideoContainerFormat::Heic)?;
         fs::remove_dir_all(&root)?;
         Ok(())
     }
 
-    #[cfg(feature = "img-jxl")]
-    #[cfg(feature = "container-avi")]
     #[test]
     fn decode_animation_enforces_apng_and_jxl_pool_budgets() -> Result<(), Box<dyn Error>> {
-        let root = temp_root("apng-jxl-budget")?;
-        for (format, budget) in [
-            (VideoContainerFormat::Apng, 8 * 8 * 4),
-            (VideoContainerFormat::Jxl, 8 * 8 * 4),
-            (VideoContainerFormat::Avif, 8 * 8 * 4),
-            (VideoContainerFormat::Heic, 8 * 8 * 4),
-        ] {
+        fn check_budget(
+            root: &Path,
+            format: VideoContainerFormat,
+            budget: usize,
+        ) -> Result<(), Box<dyn Error>> {
             let source = root.join(format!("anim.{}", format.extension()));
             write_animation_source(&source, format, 2)?;
             let pool = PixelPool::new(budget);
@@ -3095,7 +3105,17 @@ mod tests {
                 ),
                 "{format} must reject a canvas that cannot coexist with an emitted frame"
             );
+            Ok(())
         }
+
+        let root = temp_root("apng-jxl-budget")?;
+        check_budget(&root, VideoContainerFormat::Apng, 8 * 8 * 4)?;
+        #[cfg(all(feature = "img-jxl", feature = "container-avi"))]
+        check_budget(&root, VideoContainerFormat::Jxl, 8 * 8 * 4)?;
+        #[cfg(all(feature = "img-avif-enc", feature = "img-avif-dec"))]
+        check_budget(&root, VideoContainerFormat::Avif, 8 * 8 * 4)?;
+        #[cfg(all(feature = "img-heic-enc", feature = "img-heic-dec"))]
+        check_budget(&root, VideoContainerFormat::Heic, 8 * 8 * 4)?;
         fs::remove_dir_all(&root)?;
         Ok(())
     }
@@ -3197,7 +3217,12 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
-    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
+    #[cfg(all(
+        feature = "container-avi",
+        feature = "container-mpegts",
+        feature = "video-cpu-h264-enc",
+        feature = "video-cpu-vp9-enc"
+    ))]
     #[test]
     fn extracts_frames_from_all_six_video_containers() -> Result<(), Box<dyn Error>> {
         let root = temp_root("all-containers")?;
@@ -3806,6 +3831,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn decode_video_enforces_pooled_nv12_and_rgb_budget_end_to_end() -> Result<(), Box<dyn Error>> {
         let root = temp_root("video-budget")?;
@@ -3955,6 +3981,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn ctrl_decode_stops_after_callback_break() -> Result<(), Box<dyn Error>> {
         let root = temp_root("ctrl-stop")?;
@@ -3989,6 +4016,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn end_zero_extracts_only_the_first_frame() -> Result<(), Box<dyn Error>> {
         let root = temp_root("end-zero")?;
