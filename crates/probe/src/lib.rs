@@ -2,6 +2,7 @@ pub mod audio;
 pub mod frames;
 pub mod hardware;
 pub mod image;
+pub mod route;
 pub mod stack;
 pub mod video;
 
@@ -16,6 +17,7 @@ pub use image::{
     ProbedImage, ProbedImageWithAlpha, prepare_image_batch, prepare_image_batch_with_options,
     probe_image, probe_image_with_alpha,
 };
+pub use route::{SmartConvertRoute, resolve_smart_convert_route};
 pub use stack::{
     natural_cmp_bytes, natural_cmp_str, prepare_frame_sequence,
     prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_scale,
@@ -36,6 +38,11 @@ use std::path::{Component, Path, PathBuf};
 use std::thread;
 
 use fastconv_domain::{ConversionRequest, DomainError, HardwareBackend, MediaKind};
+
+/// Every smart-`convert` error points at the six explicit subcommands so a user
+/// can always escape an ambiguous route without guessing the dispatch rules.
+const SMART_CONVERT_HINT: &str =
+    "use an explicit subcommand: `image`, `audio`, `video`, `remux`, `frames`, or `stack`";
 
 /// Errors produced at the system boundary while inspecting files or host capabilities.
 #[derive(Debug)]
@@ -81,6 +88,22 @@ pub enum ProbeError {
         expected: &'static str,
     },
     UnresolvedParentComponent(PathBuf),
+    /// A `convert` invocation does not map to exactly one explicit pipeline.
+    SmartConvertAmbiguous {
+        reason: String,
+    },
+    /// A source or target cannot be routed at all by smart `convert`.
+    SmartConvertUnsupported {
+        path: PathBuf,
+        reason: String,
+    },
+    /// A media file exceeded the bounded inspection budget during routing.
+    /// Unlike an unrecognized stray file, this must never be skipped in a
+    /// directory batch: the result would be a silently wrong pipeline.
+    SmartConvertScanBudgetExhausted {
+        path: PathBuf,
+        reason: String,
+    },
     ParallelismUnavailable(io::Error),
     InvalidDomain(DomainError),
 }
@@ -101,13 +124,11 @@ impl fmt::Display for ProbeError {
                     path.display()
                 )
             }
-            Self::TargetNotADirectory(path) => {
-                write!(
-                    f,
-                    "target must be a directory when source is a directory: {}",
-                    path.display()
-                )
-            }
+            Self::TargetNotADirectory(path) => write!(
+                f,
+                "target must be a directory when source is a directory: {}",
+                path.display()
+            ),
             Self::EmptySourceDirectory(path) => {
                 write!(
                     f,
@@ -122,13 +143,11 @@ impl fmt::Display for ProbeError {
                     path.display()
                 )
             }
-            Self::StackTargetIsDirectory(path) => {
-                write!(
-                    f,
-                    "stack target must be a file, not a directory: {}",
-                    path.display()
-                )
-            }
+            Self::StackTargetIsDirectory(path) => write!(
+                f,
+                "stack target must be a file, not a directory: {}",
+                path.display()
+            ),
             Self::ConflictingStackTargetFormat {
                 path,
                 explicit,
@@ -163,17 +182,24 @@ impl fmt::Display for ProbeError {
             Self::InvalidAudio { path, reason } => {
                 write!(f, "invalid audio '{}': {reason}", path.display())
             }
-            Self::UnsupportedTargetFormat { path, expected } => {
-                write!(
-                    f,
-                    "unsupported target extension for '{}' (expected {expected})",
-                    path.display()
-                )
+            Self::UnsupportedTargetFormat { path, expected } => write!(
+                f,
+                "unsupported target extension for '{}' (expected {expected})",
+                path.display()
+            ),
+            Self::UnresolvedParentComponent(path) => write!(
+                f,
+                "cannot resolve '..' through a missing directory in '{}'",
+                path.display()
+            ),
+            Self::SmartConvertAmbiguous { reason } => {
+                write!(f, "ambiguous convert route: {reason}; {SMART_CONVERT_HINT}")
             }
-            Self::UnresolvedParentComponent(path) => {
+            Self::SmartConvertUnsupported { path, reason }
+            | Self::SmartConvertScanBudgetExhausted { path, reason } => {
                 write!(
                     f,
-                    "cannot resolve '..' through a missing directory in '{}'",
+                    "cannot route '{}': {reason}; {SMART_CONVERT_HINT}",
                     path.display()
                 )
             }
@@ -203,7 +229,10 @@ impl Error for ProbeError {
             | Self::StackTargetIsDirectory(_)
             | Self::ConflictingStackTargetFormat { .. }
             | Self::StackFrameDimensionMismatch { .. }
-            | Self::UnresolvedParentComponent(_) => None,
+            | Self::UnresolvedParentComponent(_)
+            | Self::SmartConvertAmbiguous { .. }
+            | Self::SmartConvertUnsupported { .. }
+            | Self::SmartConvertScanBudgetExhausted { .. } => None,
         }
     }
 }

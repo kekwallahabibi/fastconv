@@ -4,13 +4,13 @@
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_fastconv-fx");
-const COMMANDS: [&str; 7] = [
-    "probe", "convert", "frames", "stack", "audio", "remux", "video",
+const COMMANDS: [&str; 8] = [
+    "probe", "convert", "image", "frames", "stack", "audio", "remux", "video",
 ];
 const UNIMPLEMENTED_FLAGS: [&str; 4] = ["--algorithm", "--filter", "--resize", "--scale-filter"];
 /// Temporal flags belong to `video` only; other commands must not advertise them.
 const TEMPORAL_FLAGS: [&str; 3] = ["--speed", "--fps", "--fps-mode"];
-const SCALE_COMMANDS: [&str; 4] = ["convert", "video", "frames", "stack"];
+const SCALE_COMMANDS: [&str; 5] = ["convert", "image", "video", "frames", "stack"];
 const NO_SCALE_COMMANDS: [&str; 3] = ["probe", "audio", "remux"];
 
 fn output(args: &[&str]) -> Result<String, String> {
@@ -300,7 +300,7 @@ fn extra_filter_help_tracks_the_implemented_commands() -> Result<(), String> {
     let global = output(&["--help"])?;
     for command in COMMANDS {
         let text = output(&[command, "--help"])?;
-        let wants_spatial = matches!(command, "convert" | "frames" | "stack" | "video");
+        let wants_spatial = matches!(command, "convert" | "image" | "frames" | "stack" | "video");
         let wants_audio = matches!(command, "audio" | "video");
         for flag in spatial {
             assert_eq!(

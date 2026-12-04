@@ -2485,7 +2485,7 @@ fn probe_jxl_video(
             .current_pixel_format()
             .is_some_and(|format| format.color_type.has_alpha());
 
-    let (loop_count, duration_ms) = match basic.animation {
+    let (loop_count, duration_ms, frame_count) = match basic.animation {
         Some(animation) => {
             let scanned = decoder.scanned_frames();
             if scanned.is_empty() {
@@ -2497,6 +2497,10 @@ fn probe_jxl_video(
             let total = scanned.iter().fold(0_u64, |sum, frame| {
                 sum.saturating_add(animation_duration_ms(frame.duration_ms))
             });
+            let count = u64::try_from(scanned.len())
+                .map_err(|_| invalid_video(path, "JPEG XL frame count exceeds u64"))?;
+            let frame_count = NonZeroU64::new(count)
+                .ok_or_else(|| invalid_video(path, "animated JPEG XL has no visible frames"))?;
             let loop_count = if animation.num_loops == 0 {
                 AnimationLoop::Infinite
             } else {
@@ -2505,9 +2509,9 @@ fn probe_jxl_video(
                         .unwrap_or(NonZeroU16::MIN),
                 )
             };
-            (loop_count, total)
+            (loop_count, total, Some(frame_count))
         }
-        None => (AnimationLoop::Infinite, 100_u64),
+        None => (AnimationLoop::Infinite, 100_u64, None),
     };
     Ok(vec![
         VideoStreamInfo::new(
@@ -2522,7 +2526,7 @@ fn probe_jxl_video(
             Some(duration_ms),
             None,
         )
-        .with_animation(AnimationMeta::new(loop_count, has_alpha)),
+        .with_animation(AnimationMeta::new(loop_count, has_alpha).with_frame_count(frame_count)),
     ])
 }
 
