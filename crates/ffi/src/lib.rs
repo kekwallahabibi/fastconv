@@ -241,6 +241,11 @@ impl ExecutionObserver for ObserverBridge {
 ///
 /// On Unix a supplied FD is validated (`fd >= 0`) and safely duplicated so the
 /// caller keeps ownership; the duplicate is what the conversion consumes.
+/// The caller must keep the descriptor live for the whole call and pass a
+/// dedicated descriptor: duplication shares the open file description and
+/// therefore its cursor, so concurrent use of the same description is unsafe
+/// for both the caller and the conversion. Path targets keep the pipeline's
+/// staged publication semantics; FD targets are owned by the caller.
 #[derive(Debug, uniffi::Enum)]
 pub enum FfiMediaEndpoint {
     Path { path: String },

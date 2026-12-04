@@ -6201,6 +6201,20 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
             }
         }
     }
+    // MediaCodec video output has no container muxer yet. Reject the whole
+    // batch here, before any per-file demux or track preparation, so no host
+    // CPU/memory is spent on media that cannot produce the requested output.
+    if items.iter().any(|item| {
+        matches!(
+            item.video_action(),
+            VideoTrackAction::Encode(mode)
+                if mode.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec)
+        )
+    }) {
+        return Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
+            GpuBackend::MediaCodec,
+        )));
+    }
     // Stream copy keeps source frames and their timing verbatim, so an active
     // temporal filter's FPS/speed request would be silently ignored. Reject it
     // before any batch item starts, including --acodec none with --speed.
@@ -12487,6 +12501,53 @@ mod tests {
             ))
         ));
         assert_eq!(filter.calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// A `MediaCodec` batch must fail before the generic path demuxes or even
+    /// opens the source: a nonexistent source proves no file I/O was attempted.
+    #[test]
+    fn mediacodec_video_output_is_rejected_before_source_demux() -> Result<(), PipelineError> {
+        let stream = VideoStreamInfo::new(
+            VideoCodec::H264,
+            VideoStreamKind::Video,
+            Some(1920),
+            Some(1080),
+            None,
+            None,
+            1,
+            US_TIMESCALE,
+            None,
+            None,
+        );
+        let item = VideoTranscodeItem::new(
+            PathBuf::from("does-not-exist.mp4"),
+            PathBuf::from("target.mp4"),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            vec![stream],
+            VideoTrackAction::Encode(VideoEncodeMode::MediaCodecH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            }),
+            AudioTrackAction::Drop,
+            VideoDecodeMode::MediaCodec,
+        )
+        .map_err(PipelineError::InvalidDomain)?;
+        let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::MIN)
+            .map_err(PipelineError::InvalidDomain)?;
+        let ctx = ExecutionContext::desktop_default();
+        assert!(matches!(
+            execute_video_transcode_batch_with_all_filters_and_context(
+                &plan,
+                &NoopSpatialFilter,
+                &NoopTemporalFilter,
+                &NoopAudioPcmFilter,
+                &ctx,
+            ),
+            Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
+                GpuBackend::MediaCodec
+            )))
+        ));
         Ok(())
     }
 
