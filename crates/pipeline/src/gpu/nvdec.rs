@@ -1453,7 +1453,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_hevc_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1524,7 +1524,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_zero_copy_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1627,7 +1627,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "video-cpu-h264-enc")]
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_nvenc_temporal_zero_copy_drop_and_duplicate() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {

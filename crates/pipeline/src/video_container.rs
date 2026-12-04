@@ -15,7 +15,7 @@ use containr::mp4::{
     AudioCodec, Brand, MuxOptions, SampleEntrySpec, TrackSpec as Mp4TrackSpec, VisualCodec,
 };
 use containr::{CodecConfig, EditEntry, EditList, Timebase, Track, TrackKind};
-use fastconv_domain::{DEFAULT_MAX_SCRATCH_BYTES, DomainError, VideoCodec, VideoContainerFormat};
+use fastconv_domain::{DomainError, VideoCodec, VideoContainerFormat};
 
 use crate::PipelineError;
 use crate::video_bitstream::{
@@ -901,7 +901,9 @@ fn demux_mp4_with_format(
         path: path.to_path_buf(),
         source,
     })?;
-    demux_mp4_reader(reader, path, format, audio_track, DEFAULT_MAX_SCRATCH_BYTES)
+    // Path APIs keep their historical admission contract: no cumulative
+    // retained-packet cap. Only the FD boundary applies the caller's budget.
+    demux_mp4_reader(reader, path, format, audio_track, u64::MAX)
 }
 
 /// MP4/MOV demux over a reader supplied by the caller (a cloned FD handle in
@@ -1198,7 +1200,8 @@ fn demux_mkv(path: &Path, audio_track: Option<usize>) -> Result<ContainerMedia, 
         path: path.to_path_buf(),
         source,
     })?;
-    demux_mkv_reader(reader, path, audio_track, DEFAULT_MAX_SCRATCH_BYTES)
+    // Path APIs keep their historical admission contract; see demux_mp4_with_format.
+    demux_mkv_reader(reader, path, audio_track, u64::MAX)
 }
 
 /// Matroska/WebM demux over a caller-supplied reader (a cloned FD handle in the
@@ -4079,6 +4082,14 @@ mod tests {
             charge_retained_packet_bytes(path, &mut retained, 1, cap).is_err(),
             "a fourth copy of the same payload must exceed the cumulative cap"
         );
+        // The path API deliberately passes `u64::MAX`: it keeps accepting the
+        // large inputs it accepted before this cap existed.
+        let mut path_retained = 0_u64;
+        for _ in 0..32 {
+            charge_retained_packet_bytes(path, &mut path_retained, 40, u64::MAX)
+                .map_err(|e| e.to_string())?;
+        }
+        assert_eq!(path_retained, 32 * 40);
         Ok(())
     }
 
