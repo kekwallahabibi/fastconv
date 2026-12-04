@@ -168,6 +168,13 @@ fn unsupported(path: &Path, reason: impl Into<String>) -> ProbeError {
     }
 }
 
+fn scan_budget(path: &Path, reason: impl Into<String>) -> ProbeError {
+    ProbeError::SmartConvertScanBudgetExhausted {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
 fn io_error(path: &Path, source: std::io::Error) -> ProbeError {
     ProbeError::Io {
         path: path.to_path_buf(),
@@ -191,9 +198,9 @@ pub fn resolve_smart_convert_route(
     explicit_to: Option<&str>,
 ) -> Result<SmartConvertRoute, ProbeError> {
     resolve_route(sources, target, explicit_to).map_err(|error| match error {
-        ProbeError::SmartConvertAmbiguous { .. } | ProbeError::SmartConvertUnsupported { .. } => {
-            error
-        }
+        ProbeError::SmartConvertAmbiguous { .. }
+        | ProbeError::SmartConvertUnsupported { .. }
+        | ProbeError::SmartConvertScanBudgetExhausted { .. } => error,
         other => ProbeError::SmartConvertUnsupported {
             path: sources
                 .first()
@@ -627,7 +634,7 @@ impl<'a> GifScanner<'a> {
             .checked_add(count)
             .ok_or_else(|| unsupported(self.path, "GIF scan offset overflow"))?;
         if next > self.end {
-            return Err(unsupported(
+            return Err(scan_budget(
                 self.path,
                 "GIF animation scan budget exhausted before the trailer",
             ));
@@ -691,6 +698,12 @@ fn gif_frame_count(path: &Path) -> Result<u32, ProbeError> {
             }
             0x2C => {
                 frames = frames.saturating_add(1);
+                // Routing only needs the existence of a second frame. Stop
+                // here so a large (or malformed) tail cannot turn a known
+                // animation into a scan-budget error.
+                if frames >= 2 {
+                    return Ok(frames);
+                }
                 let mut descriptor = [0_u8; 9];
                 scan.read(&mut descriptor)?;
                 let local = descriptor[8];
@@ -1315,11 +1328,68 @@ mod tests {
 
         assert!(matches!(
             gif_frame_count(&path),
-            Err(ProbeError::SmartConvertUnsupported { .. })
+            Err(ProbeError::SmartConvertScanBudgetExhausted { .. })
         ));
         assert!(matches!(
             resolve_smart_convert_route(std::slice::from_ref(&path), &root, None),
-            Err(ProbeError::SmartConvertUnsupported { .. })
+            Err(ProbeError::SmartConvertScanBudgetExhausted { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn gif_second_frame_stops_the_scan_before_a_large_tail() -> Result<(), ProbeError> {
+        let root = temp_dir("gif-tail")?;
+        let path = root.join("two-frames.gif");
+        let mut file = File::create(&path).map_err(|err| io_error(&path, err))?;
+        let mut emit = |bytes: &[u8]| file.write_all(bytes).map_err(|err| io_error(&path, err));
+        emit(b"GIF89a")?;
+        emit(&[1, 0, 1, 0, 0, 0, 0])?;
+        for _ in 0..2 {
+            emit(&[0x2C])?;
+            emit(&[0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 0])?;
+        }
+        // Trailing bytes past the routing budget must not change the verdict.
+        let block = [0xFF_u8; 255];
+        for _ in 0..=(GIF_ROUTE_SCAN_BYTES / 255) {
+            emit(&[255])?;
+            emit(&block)?;
+        }
+        emit(&[0x3B])?;
+        drop(file);
+
+        assert_eq!(gif_frame_count(&path)?, 2);
+        assert_eq!(
+            resolve_smart_convert_route(std::slice::from_ref(&path), &root, None)?,
+            SmartConvertRoute::Frames
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_gif_budget_error_is_not_skipped() -> Result<(), ProbeError> {
+        let root = temp_dir("gif-dir-budget")?;
+        let dir = root.join("frames");
+        fs::create_dir(&dir).map_err(|err| io_error(&dir, err))?;
+        write(&dir.join("still.png"), &png_bytes())?;
+        let gif = dir.join("large.gif");
+        let mut file = File::create(&gif).map_err(|err| io_error(&gif, err))?;
+        let mut emit = |bytes: &[u8]| file.write_all(bytes).map_err(|err| io_error(&gif, err));
+        emit(b"GIF89a")?;
+        emit(&[1, 0, 1, 0, 0, 0, 0])?;
+        emit(&[0x2C])?;
+        emit(&[0, 0, 0, 0, 1, 0, 1, 0, 0, 2])?;
+        let block = [0xFF_u8; 255];
+        for _ in 0..=(GIF_ROUTE_SCAN_BYTES / 255) {
+            emit(&[255])?;
+            emit(&block)?;
+        }
+        emit(&[0, 0x2C, 0x3B])?;
+        drop(file);
+
+        assert!(matches!(
+            resolve_smart_convert_route(std::slice::from_ref(&dir), &root, None),
+            Err(ProbeError::SmartConvertScanBudgetExhausted { .. })
         ));
         Ok(())
     }

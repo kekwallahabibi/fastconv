@@ -97,6 +97,13 @@ pub enum ProbeError {
         path: PathBuf,
         reason: String,
     },
+    /// A media file exceeded the bounded inspection budget during routing.
+    /// Unlike an unrecognized stray file, this must never be skipped in a
+    /// directory batch: the result would be a silently wrong pipeline.
+    SmartConvertScanBudgetExhausted {
+        path: PathBuf,
+        reason: String,
+    },
     ParallelismUnavailable(io::Error),
     InvalidDomain(DomainError),
 }
@@ -188,7 +195,8 @@ impl fmt::Display for ProbeError {
             Self::SmartConvertAmbiguous { reason } => {
                 write!(f, "ambiguous convert route: {reason}; {SMART_CONVERT_HINT}")
             }
-            Self::SmartConvertUnsupported { path, reason } => {
+            Self::SmartConvertUnsupported { path, reason }
+            | Self::SmartConvertScanBudgetExhausted { path, reason } => {
                 write!(
                     f,
                     "cannot route '{}': {reason}; {SMART_CONVERT_HINT}",
@@ -223,7 +231,8 @@ impl Error for ProbeError {
             | Self::StackFrameDimensionMismatch { .. }
             | Self::UnresolvedParentComponent(_)
             | Self::SmartConvertAmbiguous { .. }
-            | Self::SmartConvertUnsupported { .. } => None,
+            | Self::SmartConvertUnsupported { .. }
+            | Self::SmartConvertScanBudgetExhausted { .. } => None,
         }
     }
 }
