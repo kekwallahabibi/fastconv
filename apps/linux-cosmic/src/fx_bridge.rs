@@ -117,8 +117,12 @@ impl ParsedFx {
     ///
     /// Returns an [`FxError::Parse`] when the speed value is invalid.
     pub fn audio_chain(&self) -> Result<AudioFilterChain, FxError> {
+        // Unity speed is not a retiming request. Passing it explicitly makes
+        // the shared validator reject a video with audio (audio chain says
+        // "speed", video chain does not), even though playback is unchanged.
+        let speed = self.speed.filter(|speed| !speed.is_unity());
         let mut chain =
-            AudioFilterChain::new(self.speed, AudioSpeedMode::PreservePitch).map_err(|source| {
+            AudioFilterChain::new(speed, AudioSpeedMode::PreservePitch).map_err(|source| {
                 FxError::Parse {
                     field: "speed",
                     source,
@@ -140,7 +144,8 @@ impl ParsedFx {
     /// Returns an [`FxError::Parse`] when speed and FPS cannot be combined into
     /// one temporal filter.
     pub fn temporal(&self) -> Result<Option<TemporalFilter>, FxError> {
-        TemporalFilter::from_options(self.speed, self.fps, FpsMode::Resample).map_err(|source| {
+        let speed = self.speed.filter(|speed| !speed.is_unity());
+        TemporalFilter::from_options(speed, self.fps, FpsMode::Resample).map_err(|source| {
             FxError::Parse {
                 field: "fps",
                 source,
@@ -157,7 +162,9 @@ impl ParsedFx {
     /// Whether any temporal stage is active.
     #[must_use]
     pub fn has_temporal(&self) -> bool {
-        self.speed.is_some() || self.fps.is_some() || self.trim.is_some()
+        self.speed.is_some_and(|speed| !speed.is_unity())
+            || self.fps.is_some()
+            || self.trim.is_some()
     }
 
     /// Whether any audio PCM stage is active.
@@ -443,7 +450,9 @@ impl SpatialFilter for GuiSpatialFilter {
 
 /// Per-worker temporal clock with an exact rational speed ratio.
 pub struct GuiTemporalState {
-    clock: TemporalFrameClock,
+    /// Present only when a speed/FPS filter is active. Trim-only jobs keep a
+    /// `None` clock: `next_frame` handles trimming without validating src FPS.
+    clock: Option<TemporalFrameClock>,
     speed_num: u64,
     speed_den: u64,
     trim_shift_us: Option<i64>,
@@ -502,14 +511,24 @@ impl VideoTemporalFilter for GuiTemporalFilter {
     type State = GuiTemporalState;
 
     fn new_state_for_fps(&self, src_fps: RationalFps) -> Result<Self::State, PipelineError> {
+        let Some(filter) = self.filter else {
+            // Trim-only: no clock is needed and no source FPS is validated as
+            // a target. `next_frame` returns explicit trim emissions directly.
+            return Ok(GuiTemporalState {
+                clock: None,
+                speed_num: 1,
+                speed_den: 1,
+                trim_shift_us: None,
+            });
+        };
         let src = Self::to_filter_fps(src_fps)?;
-        let filter = self.filter.unwrap_or(TemporalFilter::ResampleFps {
-            fps: FilterTargetFps::new(src_fps.as_f64()).map_err(Self::error)?,
-        });
+        // The explicit filter is the target; `src_fps` is only the input rate.
+        // Validating it here would reject odd rational sources (e.g. 1250/1)
+        // even when the requested filter is a perfectly valid 30 FPS.
         let (speed_num, speed_den) = Self::speed_ratio(filter, src)?;
         let clock = TemporalFrameClock::new(filter, src).map_err(Self::error)?;
         Ok(GuiTemporalState {
-            clock,
+            clock: Some(clock),
             speed_num,
             speed_den,
             trim_shift_us: None,
@@ -586,10 +605,10 @@ impl VideoTemporalFilter for GuiTemporalFilter {
             });
             state.trim_shift_us = Some(shift);
         }
-        let emission: FrameEmission = state
-            .clock
-            .next_frame(pts_us, duration_us)
-            .map_err(Self::error)?;
+        let clock = state.clock.as_mut().ok_or_else(|| {
+            Self::error("temporal clock is missing while a speed/FPS filter is active")
+        })?;
+        let emission: FrameEmission = clock.next_frame(pts_us, duration_us).map_err(Self::error)?;
         let out_fps = Self::to_pipeline_fps(emission.output_fps())?;
         let natural = TemporalEmission::new(emission.first_index(), emission.count(), out_fps);
         if let Some(shift) = state.trim_shift_us
@@ -994,6 +1013,51 @@ mod tests {
                 other => unreachable!("expected invalid {field}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn unity_speed_is_not_an_audio_retiming_request() -> Result<(), Box<dyn std::error::Error>> {
+        let draft = FxDraft {
+            speed: "1x".to_owned(),
+            ..FxDraft::default()
+        };
+        let parsed = parse_draft(&draft)?;
+        assert!(parsed.speed.is_some_and(SpeedFactor::is_unity));
+        assert!(!parsed.has_audio());
+        assert!(!parsed.has_temporal());
+        assert_eq!(parsed.audio_chain()?.speed(), None);
+        assert_eq!(parsed.temporal()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_fps_does_not_validate_the_source_rate_as_a_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let draft = FxDraft {
+            fps: "30".to_owned(),
+            ..FxDraft::default()
+        };
+        let parsed = parse_draft(&draft)?;
+        let filter = GuiTemporalFilter::new(parsed.temporal()?, None);
+        // 1250/1 fps (800 µs frames) would be rejected if the source rate were
+        // validated as the filter target; the explicit 30 fps filter is valid.
+        let src = RationalFps::new(1250, 1)?;
+        let state = VideoTemporalFilter::new_state_for_fps(&filter, src)?;
+        assert!(state.clock.is_some());
+        let out = VideoTemporalFilter::output_fps(&filter, src)?;
+        assert!((out.as_f64() - 30.0).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_only_temporal_state_needs_no_clock() -> Result<(), Box<dyn std::error::Error>> {
+        let trim = TrimRange::parse("1..2")?;
+        let filter = GuiTemporalFilter::new(None, Some(trim));
+        assert!(VideoTemporalFilter::is_active(&filter));
+        let src = RationalFps::new(1250, 1)?;
+        let state = VideoTemporalFilter::new_state_for_fps(&filter, src)?;
+        assert!(state.clock.is_none());
+        Ok(())
     }
 
     #[test]

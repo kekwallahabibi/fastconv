@@ -45,6 +45,9 @@ pub enum InputError {
     Duplicate(PathBuf),
     SourceEqualsTarget(PathBuf),
     CollisionExhausted(PathBuf),
+    /// A directory holds more than [`MAX_DIR_ENTRIES`] entries; truncating the
+    /// listing would silently drop media files from the user's batch.
+    TooManyEntries(PathBuf),
 }
 
 impl fmt::Display for InputError {
@@ -67,6 +70,11 @@ impl fmt::Display for InputError {
             Self::CollisionExhausted(path) => {
                 write!(f, "too many existing output files near {}", path.display())
             }
+            Self::TooManyEntries(path) => write!(
+                f,
+                "directory has more than {MAX_DIR_ENTRIES} entries: {}",
+                path.display()
+            ),
         }
     }
 }
@@ -316,7 +324,7 @@ fn expand_one(
         let mut children: Vec<PathBuf> = Vec::new();
         for entry in entries {
             if children.len() >= MAX_DIR_ENTRIES {
-                break;
+                return Err(InputError::TooManyEntries(path.to_path_buf()));
             }
             let entry = entry.map_err(|source| ProbeError::Io {
                 path: path.to_path_buf(),
@@ -533,6 +541,19 @@ mod tests {
                 expand_input_paths(std::slice::from_ref(&alias)),
                 Err(InputError::Symlink(_))
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_directory_is_an_error_not_a_silent_truncation() -> TestResult {
+        let dir = TempDir::new()?;
+        for index in 0..=MAX_DIR_ENTRIES {
+            fs::write(dir.path().join(format!("entry-{index:05}")), b"")?;
+        }
+        match expand_input_paths(std::slice::from_ref(&dir.path().to_path_buf())) {
+            Err(InputError::TooManyEntries(path)) => assert_eq!(path, dir.path()),
+            other => return Err(format!("expected TooManyEntries, got {other:?}").into()),
         }
         Ok(())
     }

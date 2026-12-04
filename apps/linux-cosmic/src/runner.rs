@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fastconv_domain::{
     AudioEncodeOptions, AudioOutputFormat, AudioRateControl, GpuBackend, HardwareBackend,
-    HardwareDecodeBackend, ImageOutputFormat, ImageQuality, ResourceBudget, VideoContainerFormat,
-    VideoQuality, VideoRateControl,
+    HardwareDecodeBackend, ImageOutputFormat, ImageQuality, ResourceBudget, TargetVideoCodec,
+    VideoContainerFormat, VideoQuality, VideoRateControl,
 };
 use fastconv_pipeline::{
     ExecutionContext, ExecutionObserver, NoopAudioPcmFilter, NoopSpatialFilter, PipelineError,
@@ -275,13 +275,35 @@ fn decode_error(path: &std::path::Path, reason: impl Into<String>) -> PipelineEr
 /// and audio always take the CPU path in fastconv. An explicit NVENC request
 /// is kept on the GPU path — unsupported combinations are rejected by
 /// [`validate_nvenc_request`] instead of being silently downgraded to CPU.
-fn backend_for(choice: BackendChoice, kind: JobMediaKind, nvenc_ready: bool) -> HardwareBackend {
+fn backend_for(
+    choice: BackendChoice,
+    format: TargetFormat,
+    kind: JobMediaKind,
+    nvenc_ready: bool,
+) -> HardwareBackend {
+    // NVENC encodes H.264/HEVC only. Auto must not select it for WebM (VP9),
+    // where the same job is perfectly valid on CPU. Explicit NVENC stays on
+    // the GPU path; validate_nvenc_request rejects unsupported combinations.
+    let container_codec = format
+        .video()
+        .map(VideoContainerFormat::default_video_codec);
+    let nvenc_can_encode = container_codec
+        .is_some_and(|codec| matches!(codec, TargetVideoCodec::H264 | TargetVideoCodec::Hevc));
     match choice {
-        BackendChoice::Auto if kind == JobMediaKind::Video && nvenc_ready => {
+        BackendChoice::Auto if kind == JobMediaKind::Video && nvenc_ready && nvenc_can_encode => {
             HardwareBackend::Gpu(GpuBackend::Nvenc)
         }
         BackendChoice::Auto | BackendChoice::Cpu => HardwareBackend::Cpu,
         BackendChoice::Nvenc => HardwareBackend::Gpu(GpuBackend::Nvenc),
+    }
+}
+
+/// CPU decode is required for external spatial filters; encode is unaffected.
+fn decode_for(has_spatial: bool) -> HardwareDecodeBackend {
+    if has_spatial {
+        HardwareDecodeBackend::Cpu
+    } else {
+        HardwareDecodeBackend::Auto
     }
 }
 
@@ -314,6 +336,67 @@ fn validate_nvenc_request(request: &JobRequest) -> Result<(), PipelineError> {
     Ok(())
 }
 
+/// Reject FX fields that cannot apply to this media kind.
+///
+/// A shared draft can contain spatial, temporal and audio stages at once. Each
+/// job must either apply every active setting or fail with the field name; a
+/// silent "applied successfully, skipped trim" result is not acceptable.
+fn validate_applicable_fx(request: &JobRequest, parsed: &ParsedFx) -> Result<(), PipelineError> {
+    let mut incompatible: Vec<&'static str> = Vec::new();
+    match request.kind {
+        JobMediaKind::Image => {
+            if parsed.trim.is_some() {
+                incompatible.push("trim");
+            }
+            if parsed.speed.is_some_and(|speed| !speed.is_unity()) {
+                incompatible.push("speed");
+            }
+            if parsed.fps.is_some() {
+                incompatible.push("fps");
+            }
+            if parsed.volume.is_some_and(|gain| !gain.is_unity()) {
+                incompatible.push("volume");
+            }
+        }
+        JobMediaKind::Audio => {
+            if parsed.scale.is_some() {
+                incompatible.push("scale");
+            }
+            if parsed.crop.is_some() {
+                incompatible.push("crop");
+            }
+            if parsed.pad.is_some() {
+                incompatible.push("pad");
+            }
+            if parsed.fps.is_some() {
+                incompatible.push("fps");
+            }
+        }
+        JobMediaKind::Video => {}
+    }
+    if incompatible.is_empty() {
+        return Ok(());
+    }
+    Err(decode_error(
+        &request.source,
+        format!(
+            "FX setting(s) not applicable to a {} job: {}",
+            request.kind_label(),
+            incompatible.join(", ")
+        ),
+    ))
+}
+
+impl JobRequest {
+    fn kind_label(&self) -> &'static str {
+        match self.kind {
+            JobMediaKind::Image => "image",
+            JobMediaKind::Audio => "audio",
+            JobMediaKind::Video => "video",
+        }
+    }
+}
+
 /// Execute one job through the real prepared → validated → executed flow.
 ///
 /// # Errors
@@ -329,9 +412,10 @@ pub fn execute_job(
 
     let parsed = crate::fx_bridge::parse_draft(&request.fx)
         .map_err(|err| decode_error(&request.source, err.to_string()))?;
+    validate_applicable_fx(request, &parsed)?;
     validate_nvenc_request(request)?;
     let nvenc_ready = crate::probe_bridge::probe_host_badge().is_nvenc_ready();
-    let backend = backend_for(request.backend, request.kind, nvenc_ready);
+    let backend = backend_for(request.backend, request.format, request.kind, nvenc_ready);
 
     match request.kind {
         JobMediaKind::Image => execute_image_job(request, &context, &parsed, backend),
@@ -437,6 +521,10 @@ fn execute_video_job(
         Some(VideoRateControl::Quality(quality)),
         AudioEncodeOptions::new(None, None, None),
     );
+    // Auto decode resolves to NVDEC on a GPU run, but external spatial filters
+    // need decoded frames on the CPU path. Keep the encode backend unchanged:
+    // NVENC + CPU decode is a supported combination in fastconv.
+    let decode = decode_for(parsed.has_spatial());
     let plan = fastconv_probe::prepare_video_transcode_batch_with_options(
         &request.source,
         &request.target,
@@ -445,12 +533,12 @@ fn execute_video_job(
         None,
         options,
         backend,
-        HardwareDecodeBackend::Auto,
+        decode,
         None,
     )
     .map_err(|err| decode_error(&request.source, err.to_string()))?;
     context.check_cancelled()?;
-    crate::fx_bridge::validate_video(parsed, &plan, &request.target, HardwareDecodeBackend::Auto)
+    crate::fx_bridge::validate_video(parsed, &plan, &request.target, decode)
         .map_err(|err| decode_error(&request.source, err.to_string()))?;
     let spatial = parsed.image_chain();
     let alignment = 2;
@@ -529,29 +617,142 @@ mod tests {
     #[test]
     fn nvenc_choice_stays_on_gpu() {
         assert_eq!(
-            backend_for(BackendChoice::Nvenc, JobMediaKind::Video, false),
+            backend_for(
+                BackendChoice::Nvenc,
+                TargetFormat::Webm,
+                JobMediaKind::Video,
+                false
+            ),
             HardwareBackend::Gpu(GpuBackend::Nvenc)
         );
         assert_eq!(
-            backend_for(BackendChoice::Auto, JobMediaKind::Video, true),
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Mp4,
+                JobMediaKind::Video,
+                true
+            ),
             HardwareBackend::Gpu(GpuBackend::Nvenc)
         );
         assert_eq!(
-            backend_for(BackendChoice::Auto, JobMediaKind::Video, false),
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Mkv,
+                JobMediaKind::Video,
+                false
+            ),
             HardwareBackend::Cpu
         );
         assert_eq!(
-            backend_for(BackendChoice::Auto, JobMediaKind::Image, true),
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Png,
+                JobMediaKind::Image,
+                true
+            ),
             HardwareBackend::Cpu
         );
         assert_eq!(
-            backend_for(BackendChoice::Auto, JobMediaKind::Audio, true),
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Flac,
+                JobMediaKind::Audio,
+                true
+            ),
             HardwareBackend::Cpu
         );
         assert_eq!(
-            backend_for(BackendChoice::Cpu, JobMediaKind::Video, true),
+            backend_for(
+                BackendChoice::Cpu,
+                TargetFormat::Mp4,
+                JobMediaKind::Video,
+                true
+            ),
             HardwareBackend::Cpu
         );
+    }
+
+    #[test]
+    fn auto_avoids_nvenc_when_the_output_codec_is_not_supported() {
+        // WebM defaults to VP9, which NVENC cannot encode; Auto must stay CPU.
+        assert_eq!(
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Webm,
+                JobMediaKind::Video,
+                true
+            ),
+            HardwareBackend::Cpu
+        );
+        // An explicit NVENC request is never silently downgraded to CPU.
+        assert_eq!(
+            backend_for(
+                BackendChoice::Nvenc,
+                TargetFormat::Webm,
+                JobMediaKind::Video,
+                true
+            ),
+            HardwareBackend::Gpu(GpuBackend::Nvenc)
+        );
+    }
+
+    #[test]
+    fn spatial_filters_select_cpu_decode_without_touching_the_encoder() {
+        assert_eq!(decode_for(true), HardwareDecodeBackend::Cpu);
+        assert_eq!(decode_for(false), HardwareDecodeBackend::Auto);
+    }
+
+    #[test]
+    fn incompatible_fx_fields_are_rejected_per_media_kind() -> TestResult {
+        let image = JobRequest {
+            source: PathBuf::from("in.png"),
+            target: PathBuf::from("out.png"),
+            kind: JobMediaKind::Image,
+            backend: BackendChoice::Cpu,
+            format: TargetFormat::Png,
+            fx: FxDraft {
+                trim: "1..2".to_owned(),
+                ..FxDraft::default()
+            },
+        };
+        let parsed = crate::fx_bridge::parse_draft(&image.fx)?;
+        let err = match validate_applicable_fx(&image, &parsed) {
+            Ok(()) => return Err("image + trim must be rejected".into()),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err}").contains("trim"),
+            "error must name the offending field: {err}"
+        );
+
+        let audio = JobRequest {
+            kind: JobMediaKind::Audio,
+            fx: FxDraft {
+                scale: "64x64".to_owned(),
+                ..FxDraft::default()
+            },
+            ..image.clone()
+        };
+        let parsed = crate::fx_bridge::parse_draft(&audio.fx)?;
+        let err = match validate_applicable_fx(&audio, &parsed) {
+            Ok(()) => return Err("audio + scale must be rejected".into()),
+            Err(err) => err,
+        };
+        assert!(format!("{err}").contains("scale"));
+
+        let video = JobRequest {
+            kind: JobMediaKind::Video,
+            format: TargetFormat::Mkv,
+            fx: FxDraft {
+                trim: "1..2".to_owned(),
+                scale: "64x64".to_owned(),
+                ..FxDraft::default()
+            },
+            ..image
+        };
+        let parsed = crate::fx_bridge::parse_draft(&video.fx)?;
+        assert!(validate_applicable_fx(&video, &parsed).is_ok());
+        Ok(())
     }
 
     #[test]

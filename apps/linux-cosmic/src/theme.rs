@@ -45,6 +45,9 @@ pub const TEXT: Color = Color::from_rgba8(0xee, 0xee, 0xf2, 1.0);
 pub const MUTED: Color = Color::from_rgba8(0xa2, 0xa2, 0xac, 1.0);
 /// Error text.
 pub const ERROR: Color = Color::from_rgba8(0xe0, 0x8a, 0x8a, 1.0);
+/// Dark selection fill for text inputs: selected glyphs keep the light `TEXT`
+/// color, so a light fill would make them unreadable.
+pub const SELECTION_FILL: Color = Color::from_rgba8(0x2f, 0x63, 0x70, 1.0);
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
     Border {
@@ -237,7 +240,7 @@ pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_inpu
         icon: MUTED,
         placeholder: MUTED,
         value: TEXT,
-        selection: ACCENT,
+        selection: SELECTION_FILL,
     }
 }
 

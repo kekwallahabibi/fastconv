@@ -5,6 +5,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use iced::widget::{
     button, column, container, mouse_area, pick_list, progress_bar, row, rule, scrollable, space,
     svg, text, text_input,
@@ -62,6 +65,7 @@ pub enum Message {
         outcome: JobOutcome,
     },
     PathsProbed {
+        generation: u64,
         items: Vec<(PathBuf, JobMediaKind)>,
         note: Option<String>,
     },
@@ -89,6 +93,9 @@ pub struct Gui {
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
     next_id: u64,
+    /// Invalidated by Clear so a probe already in flight cannot repopulate the
+    /// queue after the user emptied it.
+    intake_generation: u64,
 }
 
 impl Gui {
@@ -121,6 +128,7 @@ impl Gui {
             active_job_id: None,
             pending_batch: VecDeque::new(),
             next_id: 1,
+            intake_generation: 0,
         }
     }
 
@@ -135,14 +143,23 @@ impl Gui {
             self.status = format!("Queue capped at {} jobs", probe_bridge::MAX_QUEUED_JOBS);
             return Task::none();
         }
+        let generation = self.intake_generation;
         Task::perform(
             async move {
                 match tokio::task::spawn_blocking(move || probe_paths(&paths, capacity)).await {
-                    Ok(result) => result,
-                    Err(err) => (Vec::new(), Some(format!("path probe task failed: {err}"))),
+                    Ok((items, note)) => (generation, items, note),
+                    Err(err) => (
+                        generation,
+                        Vec::new(),
+                        Some(format!("path probe task failed: {err}")),
+                    ),
                 }
             },
-            |(items, note)| Message::PathsProbed { items, note },
+            |(generation, items, note)| Message::PathsProbed {
+                generation,
+                items,
+                note,
+            },
         )
     }
 
@@ -187,8 +204,18 @@ impl Gui {
     /// Start one job with a brand-new observer, never a reused cancelled one.
     fn launch_job(&mut self, job_id: u64) -> Task<Message> {
         let Some(job) = self.jobs.iter().find(|job| job.id == job_id) else {
-            return Task::none();
+            // A pending job was removed while this batch was running. Let the
+            // batch driver skip it and keep the queue moving.
+            return finish_job(
+                self,
+                job_id,
+                JobOutcome::Failed("job was removed before it could start".to_owned()),
+            );
         };
+        if let Err(err) = reserve_destination(&job.target) {
+            let reason = format!("destination is no longer free: {err}");
+            return finish_job(self, job_id, JobOutcome::Failed(reason));
+        }
         let request = JobRequest {
             source: job.source.clone(),
             target: job.target.clone(),
@@ -213,11 +240,21 @@ impl Gui {
         "Converting…".clone_into(&mut self.status);
         Task::perform(
             async move {
-                let work =
-                    move || runner::classify_result(runner::execute_job(&request, &observer));
+                let target = request.target.clone();
+                let cleanup_target = target.clone();
+                let work = move || {
+                    let outcome = runner::classify_result(runner::execute_job(&request, &observer));
+                    if matches!(outcome, JobOutcome::Failed(_) | JobOutcome::Cancelled) {
+                        release_empty_reservation(&target);
+                    }
+                    outcome
+                };
                 match tokio::task::spawn_blocking(work).await {
                     Ok(outcome) => outcome,
-                    Err(err) => JobOutcome::Failed(format!("conversion task failed: {err}")),
+                    Err(err) => {
+                        release_empty_reservation(&cleanup_target);
+                        JobOutcome::Failed(format!("conversion task failed: {err}"))
+                    }
                 }
             },
             move |outcome| Message::JobFinished { job_id, outcome },
@@ -252,6 +289,40 @@ fn default_format(kind: JobMediaKind) -> TargetFormat {
         JobMediaKind::Image => TargetFormat::Webp,
         JobMediaKind::Audio => TargetFormat::Flac,
         JobMediaKind::Video => TargetFormat::Mkv,
+    }
+}
+
+/// Atomically claim the chosen destination at Start.
+///
+/// Queue-time collision checks cannot reserve a path: another process may
+/// create a file there while the job waits. Creating the destination with
+/// `create_new` closes that window — the pipeline will replace *our* empty
+/// reservation, never a file that appeared later.
+fn reserve_destination(path: &Path) -> Result<(), std::io::Error> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).map(|_| ())
+}
+
+/// Drop a reservation left behind by a failed or cancelled job.
+///
+/// Best effort: a cleanup failure must not mask the conversion's own error.
+/// A published (non-empty) output is never removed.
+fn release_empty_reservation(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_file()
+        && meta.len() == 0
+    {
+        // Best effort: a cleanup failure must not mask the conversion's own error.
+        let _cleanup = std::fs::remove_file(path);
     }
 }
 
@@ -329,44 +400,49 @@ fn unique_output_target(
     Err(probe_bridge::InputError::CollisionExhausted(base))
 }
 
-/// Recompute targets for still-queued jobs after a toolbar change.
+/// Plan fresh targets for every job that can be started again.
 ///
-/// Targets are applied one at a time so each assignment is visible to the next
-/// collision check. Two same-stem sources from different directories can never
-/// both claim `output_dir/clip.png`.
-fn refresh_queued_targets(
-    state: &mut Gui,
+/// Finished rows are included because selecting one retries it: its target
+/// extension must match the format `launch_job` will send, regardless of the
+/// job's media kind. The running row is never touched. Planning happens on a
+/// working copy so a failed retarget leaves *all* rows (and the output folder)
+/// unchanged instead of applying a partial update.
+fn plan_target_updates(
+    jobs: &[JobEntry],
     kind_filter: Option<JobMediaKind>,
     output_dir: Option<&Path>,
-) {
-    let indices: Vec<usize> = (0..state.jobs.len())
-        .filter(|&index| {
-            let job = &state.jobs[index];
-            job.status == JobStatus::Queued && kind_filter.is_none_or(|kind| job.kind == kind)
-        })
-        .collect();
-    let mut note = None;
-    for index in indices {
-        let kind = state.jobs[index].kind;
-        let source = state.jobs[index].source.clone();
-        let format = if state.format.media_kind() == kind {
-            state.format
+    global_format: TargetFormat,
+) -> Result<Vec<(usize, PathBuf)>, probe_bridge::InputError> {
+    let mut working: Vec<JobEntry> = jobs.to_vec();
+    let mut updates = Vec::new();
+    for index in 0..working.len() {
+        let job = &working[index];
+        if job.status == JobStatus::Running || !kind_filter.is_none_or(|kind| job.kind == kind) {
+            continue;
+        }
+        let kind = job.kind;
+        let source = job.source.clone();
+        let format = if global_format.media_kind() == kind {
+            global_format
         } else {
             default_format(kind)
         };
-        match unique_output_target(
-            &state.jobs,
+        let target = unique_output_target(
+            &working,
             Some(index),
             &source,
             output_dir,
             format.extension(),
-        ) {
-            Ok(target) => state.jobs[index].target = target,
-            Err(err) => note = Some(err.to_string()),
-        }
+        )?;
+        working[index].target.clone_from(&target);
+        updates.push((index, target));
     }
-    if let Some(err) = note {
-        state.status = err;
+    Ok(updates)
+}
+
+fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, PathBuf)>) {
+    for (index, target) in updates {
+        state.jobs[index].target = target;
     }
 }
 
@@ -413,7 +489,11 @@ fn remove_job(state: &mut Gui, index: usize) {
         "Cancel the running job before removing it".clone_into(&mut state.status);
         return;
     }
+    let removed_id = job.id;
     state.jobs.remove(index);
+    // Keep the active batch consistent: a removed pending ID would otherwise
+    // make the next completion launch nothing and strand the running state.
+    state.pending_batch.retain(|id| *id != removed_id);
     let selected = state
         .selected
         .map(|value| if value > index { value - 1 } else { value });
@@ -432,6 +512,7 @@ fn clear_jobs(state: &mut Gui) {
     }
     state.jobs.clear();
     state.pending_batch.clear();
+    state.intake_generation = state.intake_generation.wrapping_add(1);
     state.selected = None;
     state.progress = 0.0;
     "Queue cleared".clone_into(&mut state.status);
@@ -502,8 +583,10 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
         state.active_job_id = None;
         return Task::none();
     }
-    if let Some(next_id) = state.pending_batch.pop_front() {
-        return state.launch_job(next_id);
+    while let Some(next_id) = state.pending_batch.pop_front() {
+        if state.jobs.iter().any(|job| job.id == next_id) {
+            return state.launch_job(next_id);
+        }
     }
     state.running = false;
     state.active_job_id = None;
@@ -588,13 +671,24 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::FolderPicked(Some(path)) => state.queue_paths_task(vec![path]),
         Message::OutputPicked(Some(path)) => {
-            state.output_dir = Some(path.clone());
-            state.status = format!("Output: {}", path.display());
-            refresh_queued_targets(state, None, Some(&path));
+            match plan_target_updates(&state.jobs, None, Some(&path), state.format) {
+                Ok(updates) => {
+                    state.output_dir = Some(path.clone());
+                    apply_target_updates(state, updates);
+                    state.status = format!("Output: {}", path.display());
+                }
+                Err(err) => state.status = format!("Output folder not changed: {err}"),
+            }
             Task::none()
         }
-        Message::PathsProbed { items, note } => {
-            apply_probed_paths(state, items, note);
+        Message::PathsProbed {
+            generation,
+            items,
+            note,
+        } => {
+            if generation == state.intake_generation {
+                apply_probed_paths(state, items, note);
+            }
             Task::none()
         }
         Message::FileHovered(path) => {
@@ -625,7 +719,10 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::SetFormat(format) => {
             state.format = format;
             let output_dir = state.output_dir.clone();
-            refresh_queued_targets(state, Some(format.media_kind()), output_dir.as_deref());
+            match plan_target_updates(&state.jobs, None, output_dir.as_deref(), format) {
+                Ok(updates) => apply_target_updates(state, updates),
+                Err(err) => state.status = err.to_string(),
+            }
             Task::none()
         }
         Message::SetBackend(backend) => {
@@ -1115,6 +1212,7 @@ mod tests {
             active_job_id: None,
             pending_batch: VecDeque::new(),
             next_id: 1,
+            intake_generation: 0,
         }
     }
 
@@ -1275,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_changes_update_queued_jobs_only() {
+    fn toolbar_changes_retarget_every_restartable_job() {
         let mut gui = test_gui();
         add_test_job(&mut gui, 1);
         let original_target = gui.jobs[0].target.clone();
@@ -1289,9 +1387,12 @@ mod tests {
         assert_eq!(gui.jobs[0].backend, BackendChoice::Cpu);
 
         gui.jobs[0].status = JobStatus::Completed;
-        let finished_target = gui.jobs[0].target.clone();
         let _format_task = update(&mut gui, Message::SetFormat(TargetFormat::Jxl));
-        assert_eq!(gui.jobs[0].target, finished_target);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("jxl")
+        );
+        // A finished row keeps its backend: only queued rows follow the toolbar.
         let _backend_task = update(&mut gui, Message::SetBackend(BackendChoice::Nvenc));
         assert_eq!(gui.jobs[0].backend, BackendChoice::Cpu);
     }
@@ -1331,6 +1432,103 @@ mod tests {
         assert_ne!(gui.jobs[0].target, gui.jobs[1].target);
         assert_eq!(gui.jobs[0].target, out.join("clip.png"));
         assert_eq!(gui.jobs[1].target, out.join("clip-1.png"));
+        Ok(())
+    }
+
+    fn add_job_in(gui: &mut Gui, dir: &Path, id: u64, kind: JobMediaKind, ext: &str) {
+        gui.jobs.push(JobEntry::new(
+            id,
+            dir.join(format!("in-{id}.bin")),
+            dir.join(format!("out-{id}.{ext}")),
+            kind,
+            BackendChoice::Cpu,
+        ));
+    }
+
+    #[test]
+    fn format_change_retargets_jobs_of_other_media_kinds() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        add_job_in(&mut gui, dir.path(), 2, JobMediaKind::Audio, "flac");
+
+        // The image format does not match the audio job; launch_job would send
+        // default_format(Audio) = FLAC, so its target must stay .flac.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert_eq!(
+            gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
+            Some("flac")
+        );
+
+        // Conversely, an audio format must not retarget the image job to .flac.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Flac));
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("webp")
+        );
+        assert_eq!(
+            gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
+            Some("flac")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_pending_job_keeps_the_batch_running() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        for id in 1..=3 {
+            add_job_in(&mut gui, dir.path(), id, JobMediaKind::Image, "webp");
+        }
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.pending_batch.push_back(2);
+        gui.pending_batch.push_back(3);
+
+        remove_job(&mut gui, 1); // job id 2
+        assert!(!gui.pending_batch.contains(&2));
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+        assert_eq!(gui.active_job_id, Some(3));
+        assert!(gui.running);
+        assert!(gui.pending_batch.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_invalidates_probe_results_already_in_flight() {
+        let mut gui = test_gui();
+        let stale = gui.intake_generation;
+        clear_jobs(&mut gui);
+        let _task = update(
+            &mut gui,
+            Message::PathsProbed {
+                generation: stale,
+                items: vec![(PathBuf::from("/tmp/stale.png"), JobMediaKind::Image)],
+                note: None,
+            },
+        );
+        assert_eq!(gui.jobs.len(), 0);
+    }
+
+    #[test]
+    fn a_destination_created_after_queueing_is_never_overwritten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        let target = gui.jobs[0].target.clone();
+        std::fs::write(&target, b"another process got here first")?;
+
+        let _task = gui.start();
+        assert!(!gui.running);
+        assert!(matches!(gui.jobs[0].status, JobStatus::Failed(_)));
+        assert_eq!(std::fs::read(&target)?, b"another process got here first");
         Ok(())
     }
 
