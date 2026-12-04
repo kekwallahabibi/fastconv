@@ -203,7 +203,7 @@ impl Gui {
 
     /// Start one job with a brand-new observer, never a reused cancelled one.
     fn launch_job(&mut self, job_id: u64) -> Task<Message> {
-        let Some(job) = self.jobs.iter().find(|job| job.id == job_id) else {
+        let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
             // A pending job was removed while this batch was running. Let the
             // batch driver skip it and keep the queue moving.
             return finish_job(
@@ -212,20 +212,55 @@ impl Gui {
                 JobOutcome::Failed("job was removed before it could start".to_owned()),
             );
         };
-        if let Err(err) = reserve_destination(&job.target) {
+        let (source, target, kind, backend) = {
+            let job = &self.jobs[index];
+            (
+                job.source.clone(),
+                job.target.clone(),
+                job.kind,
+                job.backend,
+            )
+        };
+        let format = if self.format.media_kind() == kind {
+            self.format
+        } else {
+            default_format(kind)
+        };
+        // The format can change while a job is running, and a finished job can
+        // be retried later. Validate the target here so a retry can never send
+        // a request format that disagrees with the stored extension.
+        let target = if target.extension().and_then(|ext| ext.to_str()) == Some(format.extension())
+        {
+            target
+        } else {
+            let output_dir = self.output_dir.clone();
+            match unique_output_target(
+                &self.jobs,
+                Some(index),
+                &source,
+                output_dir.as_deref(),
+                format.extension(),
+            ) {
+                Ok(target) => target,
+                Err(err) => {
+                    return finish_job(
+                        self,
+                        job_id,
+                        JobOutcome::Failed(format!("target retarget failed: {err}")),
+                    );
+                }
+            }
+        };
+        if let Err(err) = reserve_destination(&target) {
             let reason = format!("destination is no longer free: {err}");
             return finish_job(self, job_id, JobOutcome::Failed(reason));
         }
         let request = JobRequest {
-            source: job.source.clone(),
-            target: job.target.clone(),
-            kind: job.kind,
-            backend: job.backend,
-            format: if self.format.media_kind() == job.kind {
-                self.format
-            } else {
-                default_format(job.kind)
-            },
+            source: source.clone(),
+            target: target.clone(),
+            kind,
+            backend,
+            format,
             fx: self.fx.clone(),
         };
         self.observer = GuiExecutionObserver::new();
@@ -234,6 +269,7 @@ impl Gui {
         self.running = true;
         self.progress = 0.0;
         if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) {
+            job.target = target;
             job.status = JobStatus::Running;
             job.progress = 0;
         }
@@ -443,6 +479,19 @@ fn plan_target_updates(
 fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, PathBuf)>) {
     for (index, target) in updates {
         state.jobs[index].target = target;
+    }
+}
+
+/// Commit a new format only after every target has been planned: a partial
+/// retarget would pair a new request format with an old extension on Start.
+fn set_format(state: &mut Gui, format: TargetFormat) {
+    let output_dir = state.output_dir.clone();
+    match plan_target_updates(&state.jobs, None, output_dir.as_deref(), format) {
+        Ok(updates) => {
+            apply_target_updates(state, updates);
+            state.format = format;
+        }
+        Err(err) => state.status = err.to_string(),
     }
 }
 
@@ -717,12 +766,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SetFormat(format) => {
-            state.format = format;
-            let output_dir = state.output_dir.clone();
-            match plan_target_updates(&state.jobs, None, output_dir.as_deref(), format) {
-                Ok(updates) => apply_target_updates(state, updates),
-                Err(err) => state.status = err.to_string(),
-            }
+            set_format(state, format);
             Task::none()
         }
         Message::SetBackend(backend) => {
@@ -1514,6 +1558,65 @@ mod tests {
             },
         );
         assert_eq!(gui.jobs.len(), 0);
+    }
+
+    #[test]
+    fn a_failed_retarget_does_not_commit_the_new_format() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out)?;
+        // Occupy every name choose_output_path can try for `clip.png`.
+        std::fs::write(out.join("clip.png"), b"x")?;
+        for attempt in 1..64_u32 {
+            std::fs::write(out.join(format!("clip-{attempt}.png")), b"x")?;
+        }
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("clip.webp"),
+            out.join("clip.webp"),
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+        gui.output_dir = Some(out);
+        let old_target = gui.jobs[0].target.clone();
+
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(gui.format, TargetFormat::Webp);
+        assert_eq!(gui.jobs[0].target, old_target);
+        assert!(gui.status.contains("too many existing output files"));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_a_runtime_format_change_uses_the_new_extension()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.jobs[0].status = JobStatus::Running;
+
+        // The running row is skipped by the planner, so its target still has
+        // the old extension when the format changes.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(gui.format, TargetFormat::Png);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("webp")
+        );
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Failed("boom".to_owned()));
+        gui.selected = Some(0);
+        let _task = update(&mut gui, Message::Start);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert!(gui.running);
+        Ok(())
     }
 
     #[test]
