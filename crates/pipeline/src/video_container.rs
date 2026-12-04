@@ -15,7 +15,7 @@ use containr::mp4::{
     AudioCodec, Brand, MuxOptions, SampleEntrySpec, TrackSpec as Mp4TrackSpec, VisualCodec,
 };
 use containr::{CodecConfig, EditEntry, EditList, Timebase, Track, TrackKind};
-use fastconv_domain::{DomainError, VideoCodec, VideoContainerFormat};
+use fastconv_domain::{DEFAULT_MAX_SCRATCH_BYTES, DomainError, VideoCodec, VideoContainerFormat};
 
 use crate::PipelineError;
 use crate::video_bitstream::{
@@ -109,6 +109,28 @@ fn container_error(path: &Path, reason: impl Into<String>) -> PipelineError {
         path: path.to_path_buf(),
         reason: reason.into(),
     }
+}
+
+/// Charges a freshly read payload against the cumulative retained-packet cap.
+///
+/// A container may reference the same payload more than once; a per-packet
+/// range check alone cannot bound the sum of the retained copies.
+fn charge_retained_packet_bytes(
+    path: &Path,
+    retained: &mut u64,
+    added: usize,
+    cap: u64,
+) -> Result<(), PipelineError> {
+    let added = u64::try_from(added).unwrap_or(u64::MAX);
+    let next = retained.saturating_add(added);
+    if next > cap {
+        return Err(container_error(
+            path,
+            format!("demuxed packet data would exceed the {cap}-byte scratch budget"),
+        ));
+    }
+    *retained = next;
+    Ok(())
 }
 
 fn containr_error(path: &Path, err: &containr::Error) -> PipelineError {
@@ -879,7 +901,7 @@ fn demux_mp4_with_format(
         path: path.to_path_buf(),
         source,
     })?;
-    demux_mp4_reader(reader, path, format, audio_track)
+    demux_mp4_reader(reader, path, format, audio_track, DEFAULT_MAX_SCRATCH_BYTES)
 }
 
 /// MP4/MOV demux over a reader supplied by the caller (a cloned FD handle in
@@ -893,6 +915,7 @@ pub(crate) fn demux_mp4_reader(
     path: &Path,
     format: VideoContainerFormat,
     audio_track: Option<usize>,
+    retained_cap: u64,
 ) -> Result<ContainerMedia, PipelineError> {
     let mut audio_ordinal = 0_usize;
     let mut input =
@@ -971,6 +994,7 @@ pub(crate) fn demux_mp4_reader(
     // so an hour of 48 kHz audio never holds 172.8M per-frame packets in RAM.
     let mut coalescer = (format == VideoContainerFormat::Mov).then(|| MovPcmCoalescer::new(&media));
     let mut buf = Vec::new();
+    let mut retained = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| containr_error(path, &err))?;
         let Some(&track) = id_to_index.get(&packet.track_id) else {
@@ -1039,14 +1063,24 @@ pub(crate) fn demux_mp4_reader(
             if let Some(completed) =
                 coalescer.push(track, converted, packet.pts, source_end, timescale, path)?
             {
+                charge_retained_packet_bytes(
+                    path,
+                    &mut retained,
+                    completed.data.len(),
+                    retained_cap,
+                )?;
                 media.packets.push(completed);
             }
         } else {
+            charge_retained_packet_bytes(path, &mut retained, converted.data.len(), retained_cap)?;
             media.packets.push(converted);
         }
     }
     if let Some(coalescer) = coalescer {
-        media.packets.extend(coalescer.finish());
+        for packet in coalescer.finish() {
+            charge_retained_packet_bytes(path, &mut retained, packet.data.len(), retained_cap)?;
+            media.packets.push(packet);
+        }
     }
     Ok(media)
 }
@@ -1164,7 +1198,7 @@ fn demux_mkv(path: &Path, audio_track: Option<usize>) -> Result<ContainerMedia, 
         path: path.to_path_buf(),
         source,
     })?;
-    demux_mkv_reader(reader, path, audio_track)
+    demux_mkv_reader(reader, path, audio_track, DEFAULT_MAX_SCRATCH_BYTES)
 }
 
 /// Matroska/WebM demux over a caller-supplied reader (a cloned FD handle in the
@@ -1177,6 +1211,7 @@ pub(crate) fn demux_mkv_reader(
     reader: WindowedFileReader,
     path: &Path,
     audio_track: Option<usize>,
+    retained_cap: u64,
 ) -> Result<ContainerMedia, PipelineError> {
     let mut input =
         containr::mkv::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
@@ -1298,6 +1333,7 @@ pub(crate) fn demux_mkv_reader(
         ));
     }
     let mut buf = Vec::new();
+    let mut retained = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| containr_error(path, &err))?;
         let Some(&track) = id_to_index.get(&packet.track_id) else {
@@ -1306,6 +1342,7 @@ pub(crate) fn demux_mkv_reader(
         input
             .read_packet_into(&packet, &mut buf)
             .map_err(|err| containr_error(path, &err))?;
+        charge_retained_packet_bytes(path, &mut retained, buf.len(), retained_cap)?;
         let (num, den) = scales[track];
         let pts = rescale_ticks(
             packet.pts,
@@ -1450,6 +1487,7 @@ pub(crate) fn demux_video_from_file(
     file: File,
     path: &Path,
     format: VideoContainerFormat,
+    retained_cap: u64,
 ) -> Result<ContainerMedia, PipelineError> {
     let reader = WindowedFileReader::from_file(file).map_err(|source| PipelineError::Io {
         path: path.to_path_buf(),
@@ -1457,10 +1495,10 @@ pub(crate) fn demux_video_from_file(
     })?;
     match format {
         VideoContainerFormat::Mp4 | VideoContainerFormat::Mov => {
-            demux_mp4_reader(reader, path, format, None)
+            demux_mp4_reader(reader, path, format, None, retained_cap)
         }
         VideoContainerFormat::Mkv | VideoContainerFormat::Webm => {
-            demux_mkv_reader(reader, path, None)
+            demux_mkv_reader(reader, path, None, retained_cap)
         }
         _ => Err(PipelineError::RemuxFailed {
             path: path.to_path_buf(),
@@ -4024,6 +4062,23 @@ mod tests {
             options(),
         )
         .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn retained_packet_bytes_are_bounded_across_repeated_payloads() -> Result<(), String> {
+        let mut retained = 0_u64;
+        let path = Path::new("repeated.mp4");
+        let cap = 120_u64;
+        for _ in 0..3 {
+            charge_retained_packet_bytes(path, &mut retained, 40, cap)
+                .map_err(|e| e.to_string())?;
+        }
+        assert_eq!(retained, 120);
+        assert!(
+            charge_retained_packet_bytes(path, &mut retained, 1, cap).is_err(),
+            "a fourth copy of the same payload must exceed the cumulative cap"
+        );
         Ok(())
     }
 

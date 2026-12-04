@@ -569,7 +569,12 @@ pub fn execute_video_remux_fd<O: ExecutionObserver>(
         path: label.clone(),
         source,
     })?;
-    let media = demux_video_from_file(reader, &label, request.item.input_format())?;
+    let media = demux_video_from_file(
+        reader,
+        &label,
+        request.item.input_format(),
+        ctx.budget.max_scratch_bytes().get(),
+    )?;
     validate_mux_request(request.item.output_format(), &media, &label)?;
     ctx.check_cancelled()?;
     prepare_output(output, &label)?;
