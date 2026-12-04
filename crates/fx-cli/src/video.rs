@@ -241,7 +241,7 @@ Usage:
                   [--rotate <90|180|270>] [--flip <h|v>]
                  [--threads <N>] [--backend <name>] [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
                  [--audio-speed <preserve-pitch|resample>] [--trim <start..end>]
-                  [--volume <factor|+/-XdB>] [--hwdecode <auto|cpu|nvdec>]
+                  [--volume <factor|+/-XdB>] [--hwdecode <auto|cpu|nvdec|mediacodec|v4l2|videotoolbox>]
 
 Transcode audio/video tracks while converting between MP4/MOV, MKV, WebM, AVI,
 TS, GIF, WebP, APNG, JXL, AVIF, and HEIC containers.
@@ -279,8 +279,13 @@ Options:
                         external track. Requires --add-audio.
   --threads <N>         Number of parallel workers
   --backend <name>      cpu (default: H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/
-                        AVIF/HEIC and copy) or nvenc (H.264/HEVC only).
-                        HEVC has no CPU encoder
+                        AVIF/HEIC and copy), nvenc (H.264/HEVC only), or
+                        mediacodec (Android NDK opt-in via --features
+                        mediacodec, API >= 21; H.264/HEVC/AV1 encoding is not
+                        yet wired to a container muxer and fails explicitly).
+                        HEVC has no CPU encoder. v4l2 is not yet implemented;
+                        v4l2 and videotoolbox are rejected explicitly - no
+                        silent CPU fallback
   --scale <WxH|Wx?|?xH|fit:WxH>
                         Resize decoded frames before encoding. WxH sets both
                         axes; Wx? and ?xH derive the missing axis from the
@@ -321,9 +326,11 @@ Options:
                          applied before speed/FPS and to the audio track too.
    --volume <gain>       Linear gain >=0 or signed dB (e.g. -6dB); samples are
                          clamped to [-1.0, 1.0] after scaling.
-   --hwdecode <name>     auto (default), cpu, or nvdec (NVDEC + NVENC zero-copy).
-                        Aliases: software -> cpu, cuda/gpu -> nvdec. A failed
-                        NVDEC setup is a hard error, never a CPU fallback.
+   --hwdecode <name>     auto (default), cpu, nvdec (NVDEC + NVENC zero-copy),
+                        mediacodec (Surface zero-copy), v4l2, or videotoolbox.
+                        Aliases: software -> cpu, cuda/gpu -> nvdec,
+                        v4l2m2m -> v4l2, vt -> videotoolbox. Forced hardware
+                        decode is a hard error, never a CPU fallback.
                         Temporal-only filters keep NVDEC VRAM zero-copy; pixel
                         filters still require --hwdecode cpu.
   -h, --help            Print this help
@@ -344,13 +351,19 @@ Audio safety: --trim and --volume apply to audio as well. --speed and
               and 1x speed do not change duration.
 
 Backends: cpu encodes H.264/AV1/VP9/MJPEG/GIF/WebP/APNG/JXL/AVIF/HEIC and
-          --vcodec copy; nvenc encodes H.264/HEVC only. HEVC requires nvenc;
-          AV1/VP9/MJPEG/animation formats require cpu.
+          --vcodec copy; nvenc encodes H.264/HEVC only; mediacodec is an
+          Android NDK opt-in (--features mediacodec, API >= 21) whose
+          H.264/HEVC/AV1 transcode fails explicitly: container muxing is not
+          yet wired. HEVC has no CPU encoder. VP9/MJPEG/animation formats
+          require cpu. v4l2 is not yet implemented; v4l2 and videotoolbox
+          fail explicitly, never a silent CPU fallback.
 MJPEG: CPU-only, quality-driven (--vbitrate is rejected), and available in
        AVI, MOV and MKV only; every frame is an independent JPEG image.
-Decode: --hwdecode auto uses NVDEC for H.264/HEVC/VP9 with --backend nvenc;
+Decode: --hwdecode auto uses NVDEC for H.264/HEVC/VP9 with --backend nvenc,
+        or MediaCodec for H.264/HEVC/VP9/AV1 with --backend mediacodec;
         --hwdecode cpu forces CPU decode; --hwdecode nvdec requires --backend
-        nvenc and a hardware-decodable source.
+        nvenc and --hwdecode mediacodec requires --backend mediacodec.
+        --hwdecode v4l2 and --hwdecode videotoolbox are not implemented.
 Animation encoding (GIF/WebP/APNG/JXL/AVIF/HEIC) runs on CPU only and drops
 audio tracks by default.
 Container aliases: m4v -> mp4, qt -> mov, m2ts/mts -> ts, png -> apng,
@@ -567,7 +580,7 @@ pub(crate) fn parse_video_args(args: &[&str]) -> Result<VideoCommand, String> {
                 }
                 let raw = flag_value(args, index, "--hwdecode")?;
                 decode_backend = Some(HardwareDecodeBackend::from_name(raw).ok_or_else(|| {
-                    format!("unknown decode backend '{raw}' (expected auto, cpu, or nvdec)")
+                    format!("unknown decode backend '{raw}' (expected auto, cpu, nvdec, mediacodec, v4l2, or videotoolbox)")
                 })?);
                 index += 2;
             }
@@ -1047,7 +1060,18 @@ mod tests {
 
     #[test]
     fn parses_hwdecode_values_and_rejects_invalid_input() -> Result<(), String> {
-        for raw in ["auto", "cpu", "nvdec", "NVDEC", "cuda"] {
+        for raw in [
+            "auto",
+            "cpu",
+            "nvdec",
+            "NVDEC",
+            "cuda",
+            "mediacodec",
+            "v4l2",
+            "v4l2m2m",
+            "videotoolbox",
+            "vt",
+        ] {
             let VideoCommand::Run(flagged) =
                 parse_video_args(&["in.mp4", "out.mp4", "--hwdecode", raw])?
             else {
@@ -1175,6 +1199,8 @@ mod tests {
                 HardwareBackend::Gpu(GpuBackend::VideoToolbox),
             ),
             ("vulkan", HardwareBackend::Gpu(GpuBackend::Vulkan)),
+            ("mediacodec", HardwareBackend::Gpu(GpuBackend::MediaCodec)),
+            ("v4l2", HardwareBackend::Gpu(GpuBackend::V4l2)),
         ] {
             let VideoCommand::Run(parsed) =
                 parse_video_args(&["in.mp4", "out.x", "--backend", raw])?

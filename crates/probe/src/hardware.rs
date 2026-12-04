@@ -596,13 +596,24 @@ fn vendor_fallback_name(vendor: GpuVendor, device_id: u32) -> String {
     format!("{label} (PCI 0x{device_id:04x})")
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn detect_gpu_backends(adapters: &[GpuAdapterInfo]) -> Result<Vec<DetectedGpuBackend>, ProbeError> {
     let facts = gather_linux_probe_facts(adapters)?;
     Ok(classify_linux_gpu_backends(&facts, adapters)?)
 }
 
-// Off Linux there is no DRM sysfs to scan, so no backend can be confirmed without guessing.
+// Android exposes MediaCodec via `libmediandk.so` rather than DRM sysfs, so it
+// has its own, read-only probe facts. No Android/Kotlin project is involved.
+#[cfg(target_os = "android")]
+fn detect_gpu_backends(
+    _adapters: &[GpuAdapterInfo],
+) -> Result<Vec<DetectedGpuBackend>, ProbeError> {
+    let facts = gather_android_probe_facts()?;
+    Ok(classify_android_gpu_backends(&facts)?)
+}
+
+// Off Linux/Android there is no sysfs or NDK library to inspect, so no backend
+// can be confirmed without guessing.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn detect_gpu_backends(
     _adapters: &[GpuAdapterInfo],
@@ -610,7 +621,7 @@ fn detect_gpu_backends(
     Ok(Vec::new())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Default)]
 struct LinuxProbeFacts {
     drm_vendors: Vec<GpuVendor>,
@@ -626,7 +637,7 @@ struct LinuxProbeFacts {
     nvidia_vaapi_driver: Option<PathBuf>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn gather_linux_probe_facts(adapters: &[GpuAdapterInfo]) -> Result<LinuxProbeFacts, ProbeError> {
     let mut drm_vendors = Vec::new();
     for adapter in adapters {
@@ -656,7 +667,7 @@ fn gather_linux_probe_facts(adapters: &[GpuAdapterInfo]) -> Result<LinuxProbeFac
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn has_drm_render_node(dri_dir: &Path) -> Result<bool, ProbeError> {
     let entries = match fs::read_dir(dri_dir) {
         Ok(entries) => entries,
@@ -714,7 +725,7 @@ fn library_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn vaapi_driver_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(env_paths) = env::var_os("LIBVA_DRIVERS_PATH") {
@@ -746,7 +757,7 @@ fn find_first_file(dirs: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(target_os = "linux", test))]
 fn classify_linux_gpu_backends(
     facts: &LinuxProbeFacts,
     adapters: &[GpuAdapterInfo],
@@ -814,7 +825,7 @@ fn classify_linux_gpu_backends(
     Ok(backends)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(target_os = "linux", test))]
 fn device_name_for(adapters: &[GpuAdapterInfo], target: GpuVendor, fallback: &str) -> String {
     adapters
         .iter()
@@ -822,7 +833,7 @@ fn device_name_for(adapters: &[GpuAdapterInfo], target: GpuVendor, fallback: &st
         .map_or_else(|| fallback.to_owned(), |adapter| adapter.name().to_owned())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(target_os = "linux", test))]
 fn push_vaapi_backends(
     facts: &LinuxProbeFacts,
     adapters: &[GpuAdapterInfo],
@@ -875,6 +886,120 @@ fn push_vaapi_backends(
     }
 
     Ok(())
+}
+
+/// Read-only facts about an Android `MediaCodec` installation. Kept as plain data
+/// so classification is pure Rust and unit-testable on any host.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AndroidProbeFacts {
+    mediandk_lib: Option<PathBuf>,
+    api_level: Option<u32>,
+    device_name: String,
+    media_codecs_xml: Option<PathBuf>,
+}
+
+/// Parses `ro.build.version.sdk` from an Android `build.prop` body.
+#[cfg(any(target_os = "android", test))]
+fn parse_android_api_level(build_prop: &str) -> Option<u32> {
+    android_build_prop_value(build_prop, "ro.build.version.sdk")?
+        .parse::<u32>()
+        .ok()
+}
+
+/// Parses the most specific human-readable device name from `build.prop`.
+#[cfg(any(target_os = "android", test))]
+fn parse_android_device_name(build_prop: &str) -> Option<String> {
+    for key in ["ro.product.model", "ro.product.device"] {
+        if let Some(value) = android_build_prop_value(build_prop, key)
+            && !value.is_empty()
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_build_prop_value<'a>(build_prop: &'a str, key: &str) -> Option<&'a str> {
+    for line in build_prop.lines() {
+        if let Some((raw_key, value)) = line.split_once('=')
+            && raw_key.trim() == key
+        {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+/// Collects Android media facts without spawning any process or using FFI.
+#[cfg(target_os = "android")]
+fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
+    let build_prop_path = Path::new("/system/build.prop");
+    let build_prop = match fs::read_to_string(build_prop_path) {
+        Ok(content) => content,
+        Err(err) if is_optional_sysfs_error(&err) => String::new(),
+        Err(source) => {
+            return Err(ProbeError::Io {
+                path: build_prop_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut lib_dirs = library_search_dirs();
+    lib_dirs.push(PathBuf::from("/system/lib64"));
+    lib_dirs.push(PathBuf::from("/system/lib"));
+    let media_codecs = PathBuf::from("/vendor/etc/media_codecs.xml");
+
+    Ok(AndroidProbeFacts {
+        mediandk_lib: find_first_file(&lib_dirs, &["libmediandk.so"]),
+        api_level: parse_android_api_level(&build_prop),
+        device_name: parse_android_device_name(&build_prop)
+            .unwrap_or_else(|| "Android device".to_owned()),
+        media_codecs_xml: media_codecs.is_file().then_some(media_codecs),
+    })
+}
+
+/// Reports `MediaCodec` only when `libmediandk.so` is present and the API level
+/// is `None` or at least 21. Surface zero-copy (API >= 26) is annotated in the
+/// evidence; older devices get the buffer-only path.
+///
+/// # Errors
+///
+/// Returns [`DomainError::EmptyField`] if a validated backend cannot be built.
+#[cfg(any(target_os = "android", test))]
+fn classify_android_gpu_backends(
+    facts: &AndroidProbeFacts,
+) -> Result<Vec<DetectedGpuBackend>, DomainError> {
+    let Some(lib) = &facts.mediandk_lib else {
+        return Ok(Vec::new());
+    };
+    if facts.api_level.is_some_and(|level| level < 21) {
+        return Ok(Vec::new());
+    }
+
+    let capability_note = match facts.api_level {
+        Some(level) if level >= 26 => format!("API {level}, Surface zero-copy available"),
+        Some(level) => format!("API {level}, buffer-only"),
+        None => "API level unknown, requiring at least API 21".to_owned(),
+    };
+    let codecs_note = facts
+        .media_codecs_xml
+        .as_ref()
+        .map_or(String::new(), |codecs| format!(" + {}", codecs.display()));
+    let evidence = format!("{} ({capability_note}){codecs_note}", lib.display());
+    let device_name = if facts.device_name.is_empty() {
+        "Android device"
+    } else {
+        &facts.device_name
+    };
+    Ok(vec![DetectedGpuBackend::new(
+        GpuBackend::MediaCodec,
+        GpuCapability::VideoEncodeAndDecode,
+        device_name,
+        &evidence,
+    )?])
 }
 
 #[cfg(test)]
@@ -1303,5 +1428,85 @@ CPU part\t: 0x123
             vendor_fallback_name(GpuVendor::ImgTec, 0x1236),
             "Imagination GPU (PCI 0x1236)"
         );
+    }
+
+    #[test]
+    fn parses_android_build_prop_facts() {
+        use super::{parse_android_api_level, parse_android_device_name};
+        let prop = "\
+ro.build.version.sdk=34
+ro.product.model=Pixel 8
+ro.product.device=shusky
+";
+        assert_eq!(parse_android_api_level(prop), Some(34));
+        assert_eq!(parse_android_device_name(prop).as_deref(), Some("Pixel 8"));
+        assert_eq!(parse_android_api_level("ro.build.version.sdk=old"), None);
+        assert_eq!(
+            parse_android_device_name("ro.product.device=generic"),
+            Some("generic".to_owned())
+        );
+    }
+
+    #[test]
+    fn classifies_android_mediacodec_with_surface_evidence() -> Result<(), DomainError> {
+        use super::{AndroidProbeFacts, classify_android_gpu_backends};
+        let facts = AndroidProbeFacts {
+            mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
+            api_level: Some(34),
+            device_name: "Pixel 8".to_owned(),
+            media_codecs_xml: Some(PathBuf::from("/vendor/etc/media_codecs.xml")),
+        };
+        let backends = classify_android_gpu_backends(&facts)?;
+        assert_eq!(backends.len(), 1);
+        assert_eq!(backends[0].backend(), GpuBackend::MediaCodec);
+        assert_eq!(
+            backends[0].capability(),
+            GpuCapability::VideoEncodeAndDecode
+        );
+        assert_eq!(backends[0].device_name(), "Pixel 8");
+        assert!(backends[0].evidence().contains("Surface zero-copy"));
+        assert!(backends[0].evidence().contains("media_codecs.xml"));
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_android_mediacodec_buffer_only_and_unknown_api() -> Result<(), DomainError> {
+        use super::{AndroidProbeFacts, classify_android_gpu_backends};
+        let buffer_only = AndroidProbeFacts {
+            mediandk_lib: Some(PathBuf::from("/system/lib/libmediandk.so")),
+            api_level: Some(21),
+            ..AndroidProbeFacts::default()
+        };
+        let backends = classify_android_gpu_backends(&buffer_only)?;
+        assert_eq!(backends.len(), 1);
+        assert!(backends[0].evidence().contains("buffer-only"));
+        assert_eq!(backends[0].device_name(), "Android device");
+
+        let unknown = AndroidProbeFacts {
+            mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
+            api_level: None,
+            device_name: "Unknown device".to_owned(),
+            ..AndroidProbeFacts::default()
+        };
+        let backends = classify_android_gpu_backends(&unknown)?;
+        assert_eq!(backends.len(), 1);
+        assert!(backends[0].evidence().contains("API level unknown"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_android_mediacodec_without_library_or_with_old_api() -> Result<(), DomainError> {
+        use super::{AndroidProbeFacts, classify_android_gpu_backends};
+        assert_eq!(
+            classify_android_gpu_backends(&AndroidProbeFacts::default())?,
+            Vec::new()
+        );
+        let too_old = AndroidProbeFacts {
+            mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
+            api_level: Some(20),
+            ..AndroidProbeFacts::default()
+        };
+        assert_eq!(classify_android_gpu_backends(&too_old)?, Vec::new());
+        Ok(())
     }
 }

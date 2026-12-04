@@ -295,8 +295,9 @@ pub struct ImageEncodeOptions {
 /// Illegal pairings (e.g. NVENC + WebP/JPEG/PNG/BMP/QOI/TIFF/JXL/AVIF/GIF/ICO/PNM,
 /// Vulkan + images, lossless + JPEG/HEIC/AVIF/GIF, lossy quality +
 /// PNG/BMP/QOI/TIFF/ICO/PNM, or hardware-absent video encoder backends) cannot be constructed.
-/// HEIC is encodable either as pure-Rust CPU HEVC-Intra ([`Self::CpuHeic`]) or via
-/// NVIDIA NVENC ([`Self::NvencHeic`]); the latter never silently falls back to the CPU path.
+/// HEIC is encodable as pure-Rust CPU HEVC-Intra ([`Self::CpuHeic`]), NVIDIA NVENC
+/// ([`Self::NvencHeic`]) or Android `MediaCodec` ([`Self::MediaCodecHeic`]); the GPU
+/// modes never silently fall back to the CPU path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ImageExecutionMode {
@@ -332,6 +333,9 @@ pub enum ImageExecutionMode {
         quality: ImageQuality,
     },
     NvencHeic {
+        quality: ImageQuality,
+    },
+    MediaCodecHeic {
         quality: ImageQuality,
     },
 }
@@ -603,6 +607,26 @@ impl ImageExecutionMode {
                     }),
                 }
             }
+            (ImageOutputFormat::Heic, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                if !hardware.supports_video_encode(GpuBackend::MediaCodec) {
+                    return Err(DomainError::UnsupportedImagePipeline {
+                        format,
+                        backend,
+                        reason: "no MediaCodec HEVC video encoder detected on this host".to_owned(),
+                    });
+                }
+                match compression {
+                    None => Ok(Self::MediaCodecHeic {
+                        quality: ImageQuality::DEFAULT,
+                    }),
+                    Some(ImageCompression::Lossy { quality }) => Ok(Self::MediaCodecHeic { quality }),
+                    Some(ImageCompression::Lossless) => Err(DomainError::UnsupportedImagePipeline {
+                        format,
+                        backend,
+                        reason: "MediaCodec HEIC supports lossy HEVC-Intra (--quality 0..=100), not --lossless".to_owned(),
+                    }),
+                }
+            }
             (format, HardwareBackend::Gpu(gpu_backend)) => {
                 let reason = explain_unimplemented_or_absent_gpu(format, gpu_backend, hardware);
                 Err(DomainError::UnsupportedImagePipeline {
@@ -628,7 +652,9 @@ impl ImageExecutionMode {
             Self::CpuGif => ImageOutputFormat::Gif,
             Self::CpuIco => ImageOutputFormat::Ico,
             Self::CpuPnm => ImageOutputFormat::Pnm,
-            Self::CpuHeic { .. } | Self::NvencHeic { .. } => ImageOutputFormat::Heic,
+            Self::CpuHeic { .. } | Self::NvencHeic { .. } | Self::MediaCodecHeic { .. } => {
+                ImageOutputFormat::Heic
+            }
         }
     }
 
@@ -648,6 +674,7 @@ impl ImageExecutionMode {
             | Self::CpuPnm
             | Self::CpuHeic { .. } => HardwareBackend::Cpu,
             Self::NvencHeic { .. } => HardwareBackend::Gpu(GpuBackend::Nvenc),
+            Self::MediaCodecHeic { .. } => HardwareBackend::Gpu(GpuBackend::MediaCodec),
         }
     }
 }
@@ -672,7 +699,9 @@ impl fmt::Display for ImageExecutionMode {
             Self::CpuGif => f.write_str("gif indexed"),
             Self::CpuIco => f.write_str("ico lossless"),
             Self::CpuPnm => f.write_str("pnm lossless"),
-            Self::CpuHeic { quality } | Self::NvencHeic { quality } => {
+            Self::CpuHeic { quality }
+            | Self::NvencHeic { quality }
+            | Self::MediaCodecHeic { quality } => {
                 write!(f, "heic hevc-intra q={}", quality.get())
             }
         }
@@ -1226,6 +1255,53 @@ mod tests {
                 quality: ImageQuality::DEFAULT
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_mediacodec_heic_without_silent_cpu_fallback() -> Result<(), DomainError> {
+        let backends = vec![DetectedGpuBackend::new(
+            GpuBackend::MediaCodec,
+            GpuCapability::VideoEncodeAndDecode,
+            "Pixel 8",
+            "/system/lib64/libmediandk.so (API 34, Surface zero-copy available)",
+        )?];
+        let android = HostHardware::new(sample_cpu()?, Vec::new(), backends);
+        let mode = ImageExecutionMode::resolve(
+            ImageOutputFormat::Heic,
+            Some(ImageCompression::Lossy {
+                quality: ImageQuality::DEFAULT,
+            }),
+            HardwareBackend::Gpu(GpuBackend::MediaCodec),
+            &android,
+        )?;
+        assert_eq!(
+            mode,
+            ImageExecutionMode::MediaCodecHeic {
+                quality: ImageQuality::DEFAULT
+            }
+        );
+        assert_eq!(mode.output_format(), ImageOutputFormat::Heic);
+        assert_eq!(mode.backend(), HardwareBackend::Gpu(GpuBackend::MediaCodec));
+        assert!(matches!(
+            ImageExecutionMode::resolve(
+                ImageOutputFormat::Heic,
+                Some(ImageCompression::Lossless),
+                HardwareBackend::Gpu(GpuBackend::MediaCodec),
+                &android
+            ),
+            Err(DomainError::UnsupportedImagePipeline { .. })
+        ));
+        let absent = cpu_only_hardware()?;
+        assert!(matches!(
+            ImageExecutionMode::resolve(
+                ImageOutputFormat::Heic,
+                None,
+                HardwareBackend::Gpu(GpuBackend::MediaCodec),
+                &absent
+            ),
+            Err(DomainError::UnsupportedImagePipeline { .. })
+        ));
         Ok(())
     }
 

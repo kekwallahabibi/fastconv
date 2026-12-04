@@ -83,8 +83,8 @@ Options:
                          present, CPU otherwise; HEVC always requires NVENC.
                          cpu: native Rust CPU encoders. nvenc: GPU H.264/HEVC
                          (requires --features nvenc and a detected GPU).
-                         vaapi, qsv, amf, videotoolbox and vulkan are rejected
-                         explicitly - no silent CPU fallback
+                         vaapi, qsv, amf, videotoolbox, vulkan, mediacodec and
+                         v4l2 are rejected explicitly - no silent CPU fallback
    -h, --help            Print this help";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +129,7 @@ struct StackParse<'a> {
 fn parse_backend(value: &str) -> Result<StackBackendRequest, String> {
     StackBackendRequest::from_name(value).ok_or_else(|| {
         format!(
-            "unknown backend '{value}' (expected auto, cpu, nvenc, vaapi, qsv, amf, videotoolbox, or vulkan)"
+            "unknown backend '{value}' (expected auto, cpu, nvenc, vaapi, qsv, amf, videotoolbox, vulkan, mediacodec, or v4l2)"
         )
     })
 }

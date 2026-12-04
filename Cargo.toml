@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/linux-cosmic"]
+exclude = ["apps/linux-cosmic", "crates/ffi"]
 members = [
     "crates/domain",
     "crates/probe",

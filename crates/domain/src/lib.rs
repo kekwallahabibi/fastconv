@@ -50,6 +50,7 @@ pub use video::{
     VideoRemuxItem, VideoRemuxPlan, VideoRemuxReport, VideoStreamInfo, VideoStreamKind,
     VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan, VideoTranscodeReport,
     resolve_audio_encode_options, resolve_video_rate_control, validate_audio_options_for_container,
+    validate_mediacodec_zero_copy_filters,
 };
 
 use std::error::Error;
@@ -96,6 +97,8 @@ pub enum GpuBackend {
     Amf,
     VideoToolbox,
     Vulkan,
+    MediaCodec,
+    V4l2,
 }
 
 /// Execution backend explicitly selected for a conversion.
@@ -368,6 +371,8 @@ impl fmt::Display for GpuBackend {
             Self::Amf => "amf",
             Self::VideoToolbox => "videotoolbox",
             Self::Vulkan => "vulkan",
+            Self::MediaCodec => "mediacodec",
+            Self::V4l2 => "v4l2",
         };
         f.write_str(label)
     }

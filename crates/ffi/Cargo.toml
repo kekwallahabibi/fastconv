@@ -1,0 +1,148 @@
+[workspace]
+
+[package]
+name = "fastconv-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["all-codecs"]
+nvenc = ["fastconv-pipeline/nvenc"]
+mediacodec = ["fastconv-pipeline/mediacodec"]
+
+all-codecs = [
+    "fastconv-probe/all-codecs",
+    "fastconv-pipeline/all-codecs",
+]
+mobile-99 = ["fastconv-probe/mobile-99", "fastconv-pipeline/mobile-99"]
+mobile-99-jxl = [
+    "fastconv-probe/mobile-99-jxl",
+    "fastconv-pipeline/mobile-99-jxl",
+]
+mobile-99-hw = ["fastconv-probe/mobile-99-hw", "fastconv-pipeline/mobile-99-hw"]
+img-ico = ["fastconv-probe/img-ico", "fastconv-pipeline/img-ico"]
+img-bmp = ["fastconv-probe/img-bmp", "fastconv-pipeline/img-bmp"]
+img-pnm = ["fastconv-probe/img-pnm", "fastconv-pipeline/img-pnm"]
+img-tiff = ["fastconv-probe/img-tiff", "fastconv-pipeline/img-tiff"]
+img-qoi = ["fastconv-probe/img-qoi", "fastconv-pipeline/img-qoi"]
+img-jxl = ["fastconv-probe/img-jxl", "fastconv-pipeline/img-jxl"]
+img-avif = ["fastconv-probe/img-avif", "fastconv-pipeline/img-avif"]
+img-avif-dec = ["fastconv-probe/img-avif", "fastconv-pipeline/img-avif-dec"]
+img-avif-enc = ["fastconv-probe/img-avif", "fastconv-pipeline/img-avif-enc"]
+img-heic = ["fastconv-probe/img-heic", "fastconv-pipeline/img-heic"]
+img-heic-dec = ["fastconv-probe/img-heic", "fastconv-pipeline/img-heic-dec"]
+img-heic-enc = ["fastconv-probe/img-heic", "fastconv-pipeline/img-heic-enc"]
+audio-aiff = ["fastconv-probe/audio-aiff", "fastconv-pipeline/audio-aiff"]
+audio-alac = ["fastconv-probe/audio-alac", "fastconv-pipeline/audio-alac"]
+container-avi = ["fastconv-probe/container-avi", "fastconv-pipeline/container-avi"]
+container-mpegts = [
+    "fastconv-probe/container-mpegts",
+    "fastconv-pipeline/container-mpegts",
+]
+video-cpu-h264 = ["fastconv-pipeline/video-cpu-h264"]
+video-cpu-h264-dec = ["fastconv-pipeline/video-cpu-h264-dec"]
+video-cpu-h264-enc = ["fastconv-pipeline/video-cpu-h264-enc"]
+video-cpu-h265 = ["fastconv-pipeline/video-cpu-h265"]
+video-cpu-h265-dec = ["fastconv-pipeline/video-cpu-h265-dec"]
+video-cpu-av1 = ["fastconv-pipeline/video-cpu-av1"]
+video-cpu-av1-dec = ["fastconv-pipeline/video-cpu-av1-dec"]
+video-cpu-av1-enc = ["fastconv-pipeline/video-cpu-av1-enc"]
+video-cpu-vp9 = ["fastconv-pipeline/video-cpu-vp9"]
+video-cpu-vp9-dec = ["fastconv-pipeline/video-cpu-vp9-dec"]
+video-cpu-vp9-enc = ["fastconv-pipeline/video-cpu-vp9-enc"]
+
+[dependencies]
+fastconv-domain = { path = "../domain" }
+fastconv-probe = { path = "../probe", default-features = false }
+fastconv-pipeline = { path = "../pipeline", default-features = false }
+# Only the proc-macro scaffolding is needed; disabling cargo-metadata/bindgen
+# keeps the isolated dependency tree free of optional codegen-only crates.
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
+
+[dev-dependencies]
+png = { version = "0.18", features = ["zlib-rs"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# `panic = "abort"` is intentionally omitted: NVENC remux and animation workers
+# use std::panic::catch_unwind to convert a codec panic into PipelineError.
+
+# Size-optimised release profile for mobile packaging. Inherits `release` (fat
+# LTO, one codegen unit, stripped) but optimises globally for size; codec hot
+# paths are pinned back to `opt-level = 3` so throughput is preserved.
+[profile.release-mobile]
+inherits = "release"
+opt-level = "s"
+
+[profile.release-mobile.package.fast_image_resize]
+opt-level = 3
+[profile.release-mobile.package.yuv]
+opt-level = 3
+[profile.release-mobile.package.zune-jpeg]
+opt-level = 3
+[profile.release-mobile.package.jpeg-encoder]
+opt-level = 3
+[profile.release-mobile.package.png]
+opt-level = 3
+[profile.release-mobile.package.fdeflate]
+opt-level = 3
+[profile.release-mobile.package.flate2]
+opt-level = 3
+[profile.release-mobile.package.zlib-rs]
+opt-level = 3
+[profile.release-mobile.package.zenwebp]
+opt-level = 3
+[profile.release-mobile.package.rav1d-safe]
+opt-level = 3
+[profile.release-mobile.package.rav1e]
+opt-level = 3
+[profile.release-mobile.package.heifer]
+opt-level = 3
+[profile.release-mobile.package.heifer-hevc-dec]
+opt-level = 3
+[profile.release-mobile.package.heifer-hevc-enc]
+opt-level = 3
+[profile.release-mobile.package.rusty_h264]
+opt-level = 3
+[profile.release-mobile.package.rusty_h264-decoder]
+opt-level = 3
+[profile.release-mobile.package.rusty_h264-encoder]
+opt-level = 3
+[profile.release-mobile.package.rusty_h265]
+opt-level = 3
+[profile.release-mobile.package.rusty_vp9]
+opt-level = 3
+[profile.release-mobile.package.opus-pure]
+opt-level = 3
+[profile.release-mobile.package.rusty_aac]
+opt-level = 3
+[profile.release-mobile.package.rusty_mp3]
+opt-level = 3
+[profile.release-mobile.package.flacenc]
+opt-level = 3
+[profile.release-mobile.package.vorbis-enc]
+opt-level = 3
+[profile.release-mobile.package.symphonia]
+opt-level = 3
+
+[lints.rust]
+# UniFFI's proc-macro scaffolding emits `pub unsafe extern "C" fn` wrappers,
+# and the Unix FD bridge uses `BorrowedFd::borrow_raw` on a caller-supplied fd
+# that is immediately duplicated. Both are narrowly scoped and documented.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

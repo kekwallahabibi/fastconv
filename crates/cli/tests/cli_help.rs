@@ -58,7 +58,7 @@ fn global_help_is_available_through_all_entry_points() -> Result<(), String> {
         "help ",
         "-h, --help",
         "-V, --version",
-        "--hwdecode <auto|cpu|nvdec>",
+        "--hwdecode <auto|cpu|nvdec|mediacodec|v4l2|videotoolbox>",
         "--add-audio <path>",
         "--replace-audio",
         "[--fps <N> | --every <N>]",
@@ -130,6 +130,8 @@ fn probe_help_documents_detected_hardware() -> Result<(), String> {
         "amf",
         "videotoolbox",
         "vulkan",
+        "mediacodec",
+        "v4l2",
         "-h, --help",
     ] {
         assert!(text.contains(needle), "probe help missing '{needle}'");
@@ -390,7 +392,7 @@ fn remux_and_video_help_cover_their_constraints() -> Result<(), String> {
 
     let video = stdout(&["video", "--help"])?;
     for needle in [
-        "--hwdecode <auto|cpu|nvdec>",
+        "--hwdecode <auto|cpu|nvdec|mediacodec|v4l2|videotoolbox>",
         "--add-audio <path>",
         "--replace-audio",
         "--vcodec",
@@ -404,6 +406,9 @@ fn remux_and_video_help_cover_their_constraints() -> Result<(), String> {
         "software -> cpu",
         "cuda/gpu -> nvdec",
         "hard error",
+        "mediacodec",
+        "v4l2m2m -> v4l2",
+        "vt -> videotoolbox",
         "--add-audio <path>",
         "--replace-audio",
         "GIF",

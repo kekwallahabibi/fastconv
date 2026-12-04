@@ -5440,6 +5440,14 @@ fn transcode_file<
                                     },
                                 )
                             }
+                            // A MediaCodec decode cannot feed an NVENC encoder.
+                            // The validated plan rejects this pairing; keep the
+                            // arm explicit rather than pretending CPU decode.
+                            VideoDecodeMode::MediaCodec => {
+                                Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
+                                    GpuBackend::MediaCodec,
+                                )))
+                            }
                         } {
                             Ok(result) => {
                                 decoded_video.push(job.decode_mode);
@@ -5507,6 +5515,36 @@ fn transcode_file<
                         if hardware_device.is_none() {
                             hardware_device = Some(device);
                         }
+                    }
+                    VideoEncodeMode::MediaCodecH264 { .. }
+                    | VideoEncodeMode::MediaCodecHevc { .. }
+                    | VideoEncodeMode::MediaCodecAv1 { .. } => {
+                        // MediaCodec Surface zero-copy cannot feed CPU pixel
+                        // filters: reject them at the execution boundary too.
+                        if filter.is_active() && job.decode_mode.is_mediacodec() {
+                            video_error = Some(PipelineError::SpatialFilterFailed {
+                                reason: "pixel filters are incompatible with MediaCodec Surface zero-copy; use --hwdecode cpu"
+                                    .to_owned(),
+                            });
+                            break 'video;
+                        }
+                        // `is_active` is the inverse of "no-op": a real filter
+                        // forces the ImageReader path, not zero-copy Surface.
+                        video_error = Some(
+                            match crate::gpu::mediacodec::encode_video_mediacodec(
+                                source,
+                                job.mode,
+                                job.decode_mode,
+                                filter.is_active(),
+                            ) {
+                                Ok(()) => encode_error(
+                                    source,
+                                    "MediaCodec video stream was produced without container muxing support",
+                                ),
+                                Err(err) => err,
+                            },
+                        );
+                        break 'video;
                     }
                     VideoEncodeMode::CpuGif { .. }
                     | VideoEncodeMode::CpuWebp { .. }
@@ -6147,6 +6185,22 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
     ctx.check_cancelled()?;
     let started = Instant::now();
     let items = plan.items();
+    // A MediaCodec zero-copy Surface cannot carry a CPU pixel filter. Reject
+    // the whole batch before dispatching any backend: dropping the filter or
+    // silently re-decoding on CPU is forbidden. The check is on the encode
+    // mode so a mixed batch cannot sneak one MediaCodec item past the gate.
+    if filter.is_active() {
+        for item in items {
+            if matches!(
+                item.video_action(),
+                VideoTrackAction::Encode(mode)
+                    if mode.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec)
+            ) {
+                fastconv_domain::validate_mediacodec_zero_copy_filters(item.decode_mode(), true)
+                    .map_err(PipelineError::InvalidDomain)?;
+            }
+        }
+    }
     // Stream copy keeps source frames and their timing verbatim, so an active
     // temporal filter's FPS/speed request would be silently ignored. Reject it
     // before any batch item starts, including --acodec none with --speed.
@@ -6377,7 +6431,7 @@ mod tests {
         AudioSampleRate, AudioStreamInfo, DomainError, ExternalAudioMode, ExternalAudioTrack,
         FrameExtractionPlan, FrameRange, FrameSelection, ImageExecutionMode, ImageOutputFormat,
         TargetVideoCodec, VideoAudioContainer, VideoBitrate, VideoContainerFormat, VideoQuality,
-        VideoRateControl, VideoStreamKind,
+        VideoRateControl, VideoStreamInfo, VideoStreamKind,
     };
     use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
     use std::process::{Command, ExitStatus, Stdio};
@@ -12380,6 +12434,60 @@ mod tests {
                 byte_len: len,
             })
         }
+    }
+
+    /// A `MediaCodec` zero-copy plan with a real spatial filter must fail at the
+    /// batch gate with an explicit domain error, never a silent CPU fallback.
+    #[test]
+    fn mediacodec_zero_copy_plan_rejects_active_spatial_filter() -> Result<(), PipelineError> {
+        let stream = VideoStreamInfo::new(
+            VideoCodec::H264,
+            VideoStreamKind::Video,
+            Some(1920),
+            Some(1080),
+            None,
+            None,
+            1,
+            US_TIMESCALE,
+            None,
+            None,
+        );
+        let item = VideoTranscodeItem::new(
+            PathBuf::from("source.mp4"),
+            PathBuf::from("target.mp4"),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            vec![stream],
+            VideoTrackAction::Encode(VideoEncodeMode::MediaCodecH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            }),
+            AudioTrackAction::Drop,
+            VideoDecodeMode::MediaCodec,
+        )
+        .map_err(PipelineError::InvalidDomain)?;
+        let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::MIN)
+            .map_err(PipelineError::InvalidDomain)?;
+        let filter = CountingSpatialFilter {
+            width: 640,
+            height: 360,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let ctx = ExecutionContext::desktop_default();
+        let result = execute_video_transcode_batch_with_all_filters_and_context(
+            &plan,
+            &filter,
+            &NoopTemporalFilter,
+            &NoopAudioPcmFilter,
+            &ctx,
+        );
+        assert!(matches!(
+            result,
+            Err(PipelineError::InvalidDomain(
+                DomainError::UnsupportedVideoPipeline { .. }
+            ))
+        ));
+        assert_eq!(filter.calls.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     /// Mock temporal filter: `keep_every` decides how many source frames

@@ -1,5 +1,8 @@
 # Rust build artifacts
 /target
+# The isolated UniFFI workspace owns its own lockfile and build cache.
+/crates/ffi/Cargo.lock
+/crates/ffi/target
 
 # Generated local benchmark fixtures (never commit generated media)
 /fixtures/*

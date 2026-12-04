@@ -1,4 +1,7 @@
-#![cfg_attr(not(feature = "nvenc"), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(feature = "nvenc", all(target_os = "android", feature = "mediacodec"))),
+    forbid(unsafe_code)
+)]
 
 #[cfg(feature = "audio-aiff")]
 mod aiff;
@@ -493,6 +496,9 @@ pub fn execute_image_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
         ),
         ImageExecutionMode::NvencHeic { quality } => {
             gpu::nvenc::execute_heic_batch_with_context(plan, quality, filter, ctx)
+        }
+        ImageExecutionMode::MediaCodecHeic { quality } => {
+            gpu::mediacodec::execute_heic_batch_with_context(plan, quality, filter, ctx)
         }
     }
 }
@@ -1070,6 +1076,40 @@ mod tests {
                 backend: GpuBackend::Nvenc,
                 ..
             })
+        ));
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mediacodec_heic_fails_explicitly_on_non_android_hosts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = create_temp_dir("mediacodec-disabled")?;
+        let src = root.join("in.png");
+        write_test_png(
+            &src,
+            64,
+            64,
+            png::ColorType::Rgb,
+            &make_rgb_gradient(64, 64),
+        )?;
+        let plan = ImageBatchPlan::new(
+            vec![ImageBatchItem::new(
+                src,
+                root.join("out.heic"),
+                ImageInputFormat::Png,
+                ImageDimensions::new(64, 64)?,
+            )?],
+            ImageExecutionMode::MediaCodecHeic {
+                quality: ImageQuality::DEFAULT,
+            },
+            NonZeroUsize::MIN,
+        )?;
+        assert!(matches!(
+            execute_image_batch(&plan),
+            Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
+                GpuBackend::MediaCodec
+            )))
         ));
         fs::remove_dir_all(&root)?;
         Ok(())
