@@ -1,0 +1,1715 @@
+//! Full `iced 0.14` Elm application: top action bar, sidebar rail, job table,
+//! progress bar and the FX drawer. All decisions live in headless modules.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+use iced::widget::{
+    button, column, container, mouse_area, pick_list, progress_bar, row, rule, scrollable, space,
+    svg, text, text_input,
+};
+use iced::{Element, Length, Size, Subscription, Task, Theme, window};
+
+use crate::fx_bridge;
+use crate::icons;
+use crate::model::{
+    BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, JobEntry, JobMediaKind,
+    JobStatus, SidebarFilter,
+};
+use crate::probe_bridge;
+use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest, TargetFormat};
+use crate::theme;
+
+/// Editable FX field currently focused by the drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FxField {
+    Scale,
+    Crop,
+    Pad,
+    Trim,
+    Fps,
+    Speed,
+    Volume,
+    Algorithm,
+}
+
+/// Every message the GUI can process.
+#[derive(Debug, Clone)]
+pub enum Message {
+    AddFiles,
+    AddFolder,
+    ChooseOutput,
+    Start,
+    Clear,
+    Cancel,
+    ToggleFx,
+    FilesPicked(Option<Vec<PathBuf>>),
+    FolderPicked(Option<PathBuf>),
+    OutputPicked(Option<PathBuf>),
+    FileHovered(PathBuf),
+    FileDropped(PathBuf),
+    HoverLeft,
+    SetFilter(SidebarFilter),
+    SelectJob(usize),
+    RemoveJob(usize),
+    SetFormat(TargetFormat),
+    SetBackend(BackendChoice),
+    FxInput(FxField, String),
+    Tick,
+    JobFinished {
+        job_id: u64,
+        outcome: JobOutcome,
+    },
+    PathsProbed {
+        generation: u64,
+        items: Vec<(PathBuf, JobMediaKind)>,
+        note: Option<String>,
+    },
+}
+
+/// Application state. Only display/selection concerns live here.
+pub struct Gui {
+    jobs: Vec<JobEntry>,
+    selected: Option<usize>,
+    filter: SidebarFilter,
+    format: TargetFormat,
+    backend: BackendChoice,
+    fx: FxDraft,
+    fx_open: bool,
+    fx_state: FxValidationState,
+    output_dir: Option<PathBuf>,
+    badge: HardwareBadgeState,
+    host_info: String,
+    budget_info: String,
+    hovered: bool,
+    running: bool,
+    progress: f32,
+    status: String,
+    observer: GuiExecutionObserver,
+    active_job_id: Option<u64>,
+    pending_batch: VecDeque<u64>,
+    next_id: u64,
+    /// Invalidated by Clear so a probe already in flight cannot repopulate the
+    /// queue after the user emptied it.
+    intake_generation: u64,
+}
+
+impl Gui {
+    /// Boot state: probe the host once and derive the honest badge.
+    #[must_use]
+    pub fn new() -> Self {
+        let badge = probe_bridge::probe_host_badge();
+        let host_info = match fastconv_probe::detect_host_hardware() {
+            Ok(hw) => probe_bridge::host_summary(&hw),
+            Err(err) => format!("hardware probe unavailable: {err}"),
+        };
+        Self {
+            jobs: Vec::new(),
+            selected: None,
+            filter: SidebarFilter::All,
+            format: TargetFormat::Webp,
+            backend: BackendChoice::Auto,
+            fx: FxDraft::default(),
+            fx_open: false,
+            fx_state: FxValidationState::Idle,
+            output_dir: None,
+            badge,
+            host_info,
+            budget_info: runner::budget_readout(),
+            hovered: false,
+            running: false,
+            progress: 0.0,
+            status: "Ready — add files or drop them onto the window".to_owned(),
+            observer: GuiExecutionObserver::new(),
+            active_job_id: None,
+            pending_batch: VecDeque::new(),
+            next_id: 1,
+            intake_generation: 0,
+        }
+    }
+
+    fn refresh_fx(&mut self) {
+        self.fx_state = fx_bridge::validate_draft(&self.fx);
+    }
+
+    /// Probe paths off the UI thread. Only the bounded result crosses back.
+    fn queue_paths_task(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        let capacity = probe_bridge::MAX_QUEUED_JOBS.saturating_sub(self.jobs.len());
+        if capacity == 0 {
+            self.status = format!("Queue capped at {} jobs", probe_bridge::MAX_QUEUED_JOBS);
+            return Task::none();
+        }
+        let generation = self.intake_generation;
+        Task::perform(
+            async move {
+                match tokio::task::spawn_blocking(move || probe_paths(&paths, capacity)).await {
+                    Ok((items, note)) => (generation, items, note),
+                    Err(err) => (
+                        generation,
+                        Vec::new(),
+                        Some(format!("path probe task failed: {err}")),
+                    ),
+                }
+            },
+            |(generation, items, note)| Message::PathsProbed {
+                generation,
+                items,
+                note,
+            },
+        )
+    }
+
+    fn start(&mut self) -> Task<Message> {
+        if self.running {
+            "A job is already running".clone_into(&mut self.status);
+            return Task::none();
+        }
+        if let FxValidationState::Invalid { field, message } = &self.fx_state {
+            self.status = format!("Invalid FX ({field}): {message}");
+            return Task::none();
+        }
+
+        let mut batch: VecDeque<u64> = self
+            .jobs
+            .iter()
+            .filter(|job| self.filter.matches(job.kind) && job.status == JobStatus::Queued)
+            .map(|job| job.id)
+            .collect();
+        if batch.is_empty() {
+            batch = self
+                .jobs
+                .iter()
+                .filter(|job| job.status == JobStatus::Queued)
+                .map(|job| job.id)
+                .collect();
+        }
+        if batch.is_empty()
+            && let Some(index) = self.selected.filter(|i| *i < self.jobs.len())
+            && self.jobs[index].status != JobStatus::Running
+        {
+            batch.push_back(self.jobs[index].id);
+        }
+        self.pending_batch = batch;
+        let Some(job_id) = self.pending_batch.pop_front() else {
+            "Add or select a job to start".clone_into(&mut self.status);
+            return Task::none();
+        };
+        self.launch_job(job_id)
+    }
+
+    /// Start one job with a brand-new observer, never a reused cancelled one.
+    fn launch_job(&mut self, job_id: u64) -> Task<Message> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
+            // A pending job was removed while this batch was running. Let the
+            // batch driver skip it and keep the queue moving.
+            return finish_job(
+                self,
+                job_id,
+                JobOutcome::Failed("job was removed before it could start".to_owned()),
+            );
+        };
+        let (source, target, kind, backend, status) = {
+            let job = &self.jobs[index];
+            (
+                job.source.clone(),
+                job.target.clone(),
+                job.kind,
+                job.backend,
+                job.status.clone(),
+            )
+        };
+        let format = if self.format.media_kind() == kind {
+            self.format
+        } else {
+            default_format(kind)
+        };
+        // A finished row is a retry: resolve its destination against the
+        // *current* format and output folder regardless of its old extension or
+        // whether the old name is still occupied. A queued job keeps its
+        // assigned target but is rejected if its extension is stale.
+        let extension_matches =
+            target.extension().and_then(|ext| ext.to_str()) == Some(format.extension());
+        let target = if !status.is_finished() && extension_matches {
+            target
+        } else {
+            let output_dir = self.output_dir.clone();
+            match unique_output_target(
+                &self.jobs,
+                Some(index),
+                &source,
+                output_dir.as_deref(),
+                format.extension(),
+            ) {
+                Ok(target) => target,
+                Err(err) => {
+                    return finish_job(
+                        self,
+                        job_id,
+                        JobOutcome::Failed(format!("target retarget failed: {err}")),
+                    );
+                }
+            }
+        };
+        if let Err(err) = reserve_destination(&target) {
+            let reason = format!("destination is no longer free: {err}");
+            return finish_job(self, job_id, JobOutcome::Failed(reason));
+        }
+        let request = JobRequest {
+            source: source.clone(),
+            target: target.clone(),
+            kind,
+            backend,
+            format,
+            fx: self.fx.clone(),
+        };
+        self.observer = GuiExecutionObserver::new();
+        let observer = self.observer.clone();
+        self.active_job_id = Some(job_id);
+        self.running = true;
+        self.progress = 0.0;
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) {
+            job.target = target;
+            job.status = JobStatus::Running;
+            job.progress = 0;
+        }
+        "Converting…".clone_into(&mut self.status);
+        Task::perform(
+            async move {
+                let target = request.target.clone();
+                let cleanup_target = target.clone();
+                let work = move || {
+                    let outcome = runner::classify_result(runner::execute_job(&request, &observer));
+                    if matches!(outcome, JobOutcome::Failed(_) | JobOutcome::Cancelled) {
+                        release_empty_reservation(&target);
+                    }
+                    outcome
+                };
+                match tokio::task::spawn_blocking(work).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        release_empty_reservation(&cleanup_target);
+                        JobOutcome::Failed(format!("conversion task failed: {err}"))
+                    }
+                }
+            },
+            move |outcome| Message::JobFinished { job_id, outcome },
+        )
+    }
+
+    fn cancel(&mut self) {
+        if self.running {
+            self.observer.cancel();
+            self.pending_batch.clear();
+            "Cancellation requested".clone_into(&mut self.status);
+        }
+    }
+
+    fn visible_jobs(&self) -> Vec<(usize, &JobEntry)> {
+        self.jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| self.filter.matches(job.kind))
+            .collect()
+    }
+}
+
+impl Default for Gui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn default_format(kind: JobMediaKind) -> TargetFormat {
+    match kind {
+        JobMediaKind::Image => TargetFormat::Webp,
+        JobMediaKind::Audio => TargetFormat::Flac,
+        JobMediaKind::Video => TargetFormat::Mkv,
+    }
+}
+
+/// Atomically claim the chosen destination at Start.
+///
+/// Queue-time collision checks cannot reserve a path: another process may
+/// create a file there while the job waits. Creating the destination with
+/// `create_new` closes that window — the pipeline will replace *our* empty
+/// reservation, never a file that appeared later.
+fn reserve_destination(path: &Path) -> Result<(), std::io::Error> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).map(|_| ())
+}
+
+/// Drop a reservation left behind by a failed or cancelled job.
+///
+/// Best effort: a cleanup failure must not mask the conversion's own error.
+/// A published (non-empty) output is never removed.
+fn release_empty_reservation(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_file()
+        && meta.len() == 0
+    {
+        // Best effort: a cleanup failure must not mask the conversion's own error.
+        let _cleanup = std::fs::remove_file(path);
+    }
+}
+
+/// Bounded path expansion + media probing, run only on a blocking worker.
+fn probe_paths(
+    paths: &[PathBuf],
+    capacity: usize,
+) -> (Vec<(PathBuf, JobMediaKind)>, Option<String>) {
+    // Expansion probes each file exactly once and returns the media kind with
+    // it; probing again here would double the I/O for every accepted path.
+    let accepted = match probe_bridge::expand_and_probe_paths(paths) {
+        Ok(accepted) => accepted,
+        Err(err) => return (Vec::new(), Some(err.to_string())),
+    };
+    let mut items = Vec::with_capacity(accepted.len().min(capacity));
+    let mut note = None;
+    for (source, kind) in accepted {
+        if items.len() >= capacity {
+            note = Some(format!(
+                "Queue capped at {} jobs",
+                probe_bridge::MAX_QUEUED_JOBS
+            ));
+            break;
+        }
+        items.push((source, kind));
+    }
+    (items, note)
+}
+
+/// Choose an output target that collides with neither an existing file nor a
+/// target already shown in the queue. `choose_output_path` handles the
+/// filesystem; this adds uniqueness within the not-yet-written batch.
+fn unique_output_target(
+    jobs: &[JobEntry],
+    skip: Option<usize>,
+    source: &Path,
+    output_dir: Option<&Path>,
+    extension: &str,
+) -> Result<PathBuf, probe_bridge::InputError> {
+    let base = probe_bridge::choose_output_path(source, output_dir, extension)?;
+    let collides = |candidate: &PathBuf| {
+        jobs.iter()
+            .enumerate()
+            .any(|(index, job)| skip != Some(index) && job.target == *candidate)
+    };
+    if !collides(&base) {
+        return Ok(base);
+    }
+    let stem = source
+        .file_stem()
+        .ok_or_else(|| {
+            probe_bridge::io_probe_error(
+                source,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "source has no file stem"),
+            )
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let parent = output_dir.map_or_else(
+        || {
+            source
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        },
+        Path::to_path_buf,
+    );
+    for attempt in 1..=64_u32 {
+        let candidate = parent.join(format!("{stem}-{attempt}.{extension}"));
+        probe_bridge::validate_source_target(source, &candidate)?;
+        if std::fs::symlink_metadata(&candidate).is_err() && !collides(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(probe_bridge::InputError::CollisionExhausted(base))
+}
+
+/// Plan fresh targets for every job that can be started again.
+///
+/// Finished rows are included because selecting one retries it: its target
+/// extension must match the format `launch_job` will send, regardless of the
+/// job's media kind. The running row is never touched. Planning happens on a
+/// working copy so a failed retarget leaves *all* rows (and the output folder)
+/// unchanged instead of applying a partial update.
+fn plan_target_updates(
+    jobs: &[JobEntry],
+    kind_filter: Option<JobMediaKind>,
+    output_dir: Option<&Path>,
+    global_format: TargetFormat,
+) -> Result<Vec<(usize, PathBuf)>, probe_bridge::InputError> {
+    let mut working: Vec<JobEntry> = jobs.to_vec();
+    let mut updates = Vec::new();
+    for index in 0..working.len() {
+        let job = &working[index];
+        if job.status == JobStatus::Running || !kind_filter.is_none_or(|kind| job.kind == kind) {
+            continue;
+        }
+        let kind = job.kind;
+        let source = job.source.clone();
+        let format = if global_format.media_kind() == kind {
+            global_format
+        } else {
+            default_format(kind)
+        };
+        let target = unique_output_target(
+            &working,
+            Some(index),
+            &source,
+            output_dir,
+            format.extension(),
+        )?;
+        working[index].target.clone_from(&target);
+        updates.push((index, target));
+    }
+    Ok(updates)
+}
+
+fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, PathBuf)>) {
+    for (index, target) in updates {
+        state.jobs[index].target = target;
+    }
+}
+
+/// Commit a new format only after every target has been planned: a partial
+/// retarget would pair a new request format with an old extension on Start.
+fn set_format(state: &mut Gui, format: TargetFormat) {
+    let output_dir = state.output_dir.clone();
+    match plan_target_updates(&state.jobs, None, output_dir.as_deref(), format) {
+        Ok(updates) => {
+            apply_target_updates(state, updates);
+            state.format = format;
+        }
+        Err(err) => state.status = err.to_string(),
+    }
+}
+
+/// Boot function for `iced::application`.
+#[must_use]
+pub fn boot() -> Gui {
+    Gui::new()
+}
+
+fn pick_files_task() -> Task<Message> {
+    Task::perform(
+        async {
+            rfd::AsyncFileDialog::new()
+                .pick_files()
+                .await
+                .map(|handles| {
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.path().to_path_buf())
+                        .collect()
+                })
+        },
+        Message::FilesPicked,
+    )
+}
+
+fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
+    Task::perform(
+        async {
+            rfd::AsyncFileDialog::new()
+                .pick_folder()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        },
+        map,
+    )
+}
+
+fn remove_job(state: &mut Gui, index: usize) {
+    let Some(job) = state.jobs.get(index) else {
+        return;
+    };
+    if state.running && state.active_job_id == Some(job.id) {
+        "Cancel the running job before removing it".clone_into(&mut state.status);
+        return;
+    }
+    let removed_id = job.id;
+    state.jobs.remove(index);
+    // Keep the active batch consistent: a removed pending ID would otherwise
+    // make the next completion launch nothing and strand the running state.
+    state.pending_batch.retain(|id| *id != removed_id);
+    let selected = state
+        .selected
+        .map(|value| if value > index { value - 1 } else { value });
+    state.selected = if state.jobs.is_empty() {
+        None
+    } else {
+        Some(selected.unwrap_or(index).min(state.jobs.len() - 1))
+    };
+    "Job removed".clone_into(&mut state.status);
+}
+
+fn clear_jobs(state: &mut Gui) {
+    if state.running && state.active_job_id.is_some() {
+        "Cancel the running job before removing it".clone_into(&mut state.status);
+        return;
+    }
+    state.jobs.clear();
+    state.pending_batch.clear();
+    state.intake_generation = state.intake_generation.wrapping_add(1);
+    state.selected = None;
+    state.progress = 0.0;
+    "Queue cleared".clone_into(&mut state.status);
+}
+
+fn apply_fx_input(state: &mut Gui, field: FxField, value: String) {
+    match field {
+        FxField::Scale => state.fx.scale = value,
+        FxField::Crop => state.fx.crop = value,
+        FxField::Pad => state.fx.pad = value,
+        FxField::Trim => state.fx.trim = value,
+        FxField::Fps => state.fx.fps = value,
+        FxField::Speed => state.fx.speed = value,
+        FxField::Volume => state.fx.volume = value,
+        FxField::Algorithm => state.fx.algorithm = value,
+    }
+    state.refresh_fx();
+}
+
+fn tick(state: &mut Gui) {
+    if !state.running {
+        return;
+    }
+    state.progress = state.observer.progress_fraction();
+    if let Ok(percent) = u8::try_from(progress_percent(state.progress).min(100))
+        && let Some(job_id) = state.active_job_id
+        && let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id)
+    {
+        job.progress = percent;
+    }
+    if state.observer.is_cancelled() {
+        "Cancelling…".clone_into(&mut state.status);
+    }
+}
+
+/// Apply a typed outcome to the job that actually finished, then continue the
+/// batch. Cancellation stops it; failures continue with the next queued job.
+fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message> {
+    let cancelled = matches!(outcome, JobOutcome::Cancelled);
+    let failed = matches!(outcome, JobOutcome::Failed(_));
+    match outcome {
+        JobOutcome::Completed(summary) => {
+            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
+                job.progress = 100;
+                job.status = JobStatus::Completed;
+            }
+            state.progress = 1.0;
+            state.status = format!("Saved {} ({})", summary.output.display(), summary.backend);
+        }
+        JobOutcome::Cancelled => {
+            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
+                job.status = JobStatus::Cancelled;
+            }
+            state.progress = 0.0;
+            state.pending_batch.clear();
+            "Conversion cancelled".clone_into(&mut state.status);
+        }
+        JobOutcome::Failed(reason) => {
+            if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
+                job.status = JobStatus::Failed(reason.clone());
+            }
+            state.progress = 0.0;
+            state.status = format!("Failed: {reason}");
+        }
+    }
+    if cancelled {
+        state.running = false;
+        state.active_job_id = None;
+        return Task::none();
+    }
+    while let Some(next_id) = state.pending_batch.pop_front() {
+        if state.jobs.iter().any(|job| job.id == next_id) {
+            return state.launch_job(next_id);
+        }
+    }
+    state.running = false;
+    state.active_job_id = None;
+    if failed {
+        state.progress = 0.0;
+    }
+    Task::none()
+}
+
+/// Add probed paths to the queue, deduplicating against existing sources and
+/// keeping displayed targets unique without ever exceeding the hard cap.
+fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note: Option<String>) {
+    let mut added = 0_usize;
+    let mut warning: Option<String> = None;
+    for (source, kind) in items {
+        if state.jobs.len() >= probe_bridge::MAX_QUEUED_JOBS {
+            warning = Some(format!(
+                "Queue capped at {} jobs",
+                probe_bridge::MAX_QUEUED_JOBS
+            ));
+            break;
+        }
+        let key = probe_bridge::identity(&source);
+        if state
+            .jobs
+            .iter()
+            .any(|job| probe_bridge::identity(&job.source) == key)
+        {
+            continue;
+        }
+        let format = if state.format.media_kind() == kind {
+            state.format
+        } else {
+            default_format(kind)
+        };
+        let target = match unique_output_target(
+            &state.jobs,
+            None,
+            &source,
+            state.output_dir.as_deref(),
+            format.extension(),
+        ) {
+            Ok(target) => target,
+            Err(err) => {
+                warning = Some(err.to_string());
+                continue;
+            }
+        };
+        let id = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        state
+            .jobs
+            .push(JobEntry::new(id, source, target, kind, state.backend));
+        if state.selected.is_none() {
+            state.selected = Some(state.jobs.len() - 1);
+        }
+        added = added.saturating_add(1);
+    }
+    // A cap or target-collision warning must survive the final count line.
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(warning) = warning {
+        parts.push(warning);
+    }
+    parts.push(format!("{added} job(s) queued"));
+    if let Some(note) = note
+        && !parts.contains(&note)
+    {
+        parts.push(note);
+    }
+    state.status = parts.join(" — ");
+}
+
+/// Elm `update`.
+pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
+    match message {
+        Message::AddFiles => pick_files_task(),
+        Message::AddFolder => pick_folder_task(Message::FolderPicked),
+        Message::ChooseOutput => pick_folder_task(Message::OutputPicked),
+        Message::FilesPicked(Some(paths)) => state.queue_paths_task(paths),
+        Message::FilesPicked(None) | Message::FolderPicked(None) | Message::OutputPicked(None) => {
+            Task::none()
+        }
+        Message::FolderPicked(Some(path)) => state.queue_paths_task(vec![path]),
+        Message::OutputPicked(Some(path)) => {
+            match plan_target_updates(&state.jobs, None, Some(&path), state.format) {
+                Ok(updates) => {
+                    state.output_dir = Some(path.clone());
+                    apply_target_updates(state, updates);
+                    state.status = format!("Output: {}", path.display());
+                }
+                Err(err) => state.status = format!("Output folder not changed: {err}"),
+            }
+            Task::none()
+        }
+        Message::PathsProbed {
+            generation,
+            items,
+            note,
+        } => {
+            if generation == state.intake_generation {
+                apply_probed_paths(state, items, note);
+            }
+            Task::none()
+        }
+        Message::FileHovered(path) => {
+            state.hovered = true;
+            state.status = format!("Drop to add: {}", path.display());
+            Task::none()
+        }
+        Message::FileDropped(path) => {
+            state.hovered = false;
+            state.queue_paths_task(vec![path])
+        }
+        Message::HoverLeft => {
+            state.hovered = false;
+            Task::none()
+        }
+        Message::SetFilter(filter) => {
+            state.filter = filter;
+            Task::none()
+        }
+        Message::SelectJob(index) => {
+            state.selected = Some(index);
+            Task::none()
+        }
+        Message::RemoveJob(index) => {
+            remove_job(state, index);
+            Task::none()
+        }
+        Message::SetFormat(format) => {
+            set_format(state, format);
+            Task::none()
+        }
+        Message::SetBackend(backend) => {
+            state.backend = backend;
+            if backend == BackendChoice::Nvenc && !state.badge.is_nvenc_ready() {
+                state.status = state.badge.detail();
+            }
+            for job in &mut state.jobs {
+                if job.status == JobStatus::Queued {
+                    job.backend = backend;
+                }
+            }
+            Task::none()
+        }
+        Message::FxInput(field, value) => {
+            apply_fx_input(state, field, value);
+            Task::none()
+        }
+        Message::ToggleFx => {
+            state.fx_open = !state.fx_open;
+            Task::none()
+        }
+        Message::Start => state.start(),
+        Message::Cancel => {
+            state.cancel();
+            Task::none()
+        }
+        Message::Clear => {
+            clear_jobs(state);
+            Task::none()
+        }
+        Message::Tick => {
+            tick(state);
+            Task::none()
+        }
+        Message::JobFinished { job_id, outcome } => finish_job(state, job_id, outcome),
+    }
+}
+
+/// Window drag-and-drop, plus a 150 ms progress timer only while a job runs.
+pub fn subscription(state: &Gui) -> Subscription<Message> {
+    let drops = window::events().filter_map(|(_id, event)| match event {
+        window::Event::FileHovered(path) => Some(Message::FileHovered(path)),
+        window::Event::FileDropped(path) => Some(Message::FileDropped(path)),
+        window::Event::FilesHoveredLeft => Some(Message::HoverLeft),
+        _ => None,
+    });
+    if !state.running {
+        return drops;
+    }
+    let ticks = iced::time::every(Duration::from_millis(150)).map(|_| Message::Tick);
+    Subscription::batch([drops, ticks])
+}
+
+fn icon(bytes: &'static [u8], accent: bool) -> Element<'static, Message> {
+    let style = if accent {
+        theme::icon(theme::ACCENT)
+    } else {
+        theme::icon(theme::TEXT)
+    };
+    svg(svg::Handle::from_memory(bytes))
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .style(style)
+        .into()
+}
+
+fn rail_item<'a>(
+    label: &'static str,
+    glyph: &'static [u8],
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(
+        row![icon(glyph, active), text(label).size(14)]
+            .spacing(10)
+            .align_y(iced::alignment::Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 12])
+    .on_press(on_press)
+    .style(theme::nav_button_style(active))
+    .into()
+}
+
+fn fx_input<'a>(label: &'static str, field: FxField, value: &'a str) -> Element<'a, Message> {
+    column![
+        text(label).size(12).color(theme::MUTED),
+        text_input("—", value)
+            .on_input(move |v| Message::FxInput(field, v))
+            .padding(8)
+            .size(13)
+            .style(theme::text_input_style),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn top_bar(state: &Gui) -> Element<'_, Message> {
+    container(
+        row![
+            icon(icons::APP_MARK, true),
+            text("fastconv").size(19).color(theme::TEXT),
+            space().width(Length::Fixed(18.0)),
+            button(row![icon(icons::ADD_FILES, true), text("Add Files").size(13)].spacing(6))
+                .padding([7, 10])
+                .on_press(Message::AddFiles)
+                .style(theme::tool_button),
+            button(row![icon(icons::ADD_FOLDER, true), text("Add Folder").size(13)].spacing(6))
+                .padding([7, 10])
+                .on_press(Message::AddFolder)
+                .style(theme::tool_button),
+            button(row![icon(icons::OUTPUT, true), text("Output").size(13)].spacing(6))
+                .padding([7, 10])
+                .on_press(Message::ChooseOutput)
+                .style(theme::tool_button),
+            space().width(Length::Fill),
+            container(
+                text(state.badge.label())
+                    .size(12)
+                    .color(if state.badge.is_nvenc_ready() {
+                        theme::SELECTED_TEXT
+                    } else {
+                        theme::MUTED
+                    })
+            )
+            .padding([5, 9])
+            .style(if state.badge.is_nvenc_ready() {
+                theme::badge_nvenc as fn(&Theme) -> container::Style
+            } else {
+                theme::badge_cpu as fn(&Theme) -> container::Style
+            }),
+            button(
+                row![icon(icons::SLIDERS, true), text("FX").size(13)]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding([7, 10])
+            .on_press(Message::ToggleFx)
+            .style(theme::tool_button),
+        ]
+        .spacing(10)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([10, 16])
+    .style(theme::control)
+    .into()
+}
+
+fn sidebar(state: &Gui) -> Element<'_, Message> {
+    container(
+        column![
+            rail_item(
+                "Queue",
+                icons::QUEUE,
+                state.filter == SidebarFilter::All,
+                Message::SetFilter(SidebarFilter::All)
+            ),
+            rail_item(
+                "Video",
+                icons::VIDEO,
+                state.filter == SidebarFilter::Video,
+                Message::SetFilter(SidebarFilter::Video)
+            ),
+            rail_item(
+                "Images",
+                icons::IMAGE,
+                state.filter == SidebarFilter::Image,
+                Message::SetFilter(SidebarFilter::Image)
+            ),
+            rail_item(
+                "Audio",
+                icons::AUDIO,
+                state.filter == SidebarFilter::Audio,
+                Message::SetFilter(SidebarFilter::Audio)
+            ),
+            space().height(Length::Fill),
+            rule::horizontal(1).style(theme::rule_style),
+            text("Hardware").size(12).color(theme::ACCENT),
+            text(&state.host_info).size(11).color(theme::MUTED),
+            text(&state.budget_info).size(11).color(theme::MUTED),
+            text(state.badge.detail()).size(11).color(theme::MUTED),
+        ]
+        .spacing(9)
+        .padding(12),
+    )
+    .width(Length::Fixed(210.0))
+    .height(Length::Fill)
+    .style(theme::sidebar)
+    .into()
+}
+
+fn toolbar(state: &Gui) -> Element<'_, Message> {
+    container(
+        row![
+            text("Target").size(13).color(theme::MUTED),
+            pick_list(TargetFormat::ALL, Some(state.format), Message::SetFormat)
+                .style(theme::pick_list_style)
+                .width(Length::Fixed(110.0)),
+            text("Backend").size(13).color(theme::MUTED),
+            pick_list(
+                &BackendChoice::ALL[..],
+                Some(state.backend),
+                Message::SetBackend
+            )
+            .style(theme::pick_list_style)
+            .width(Length::Fixed(95.0)),
+            space().width(Length::Fill),
+            if state.running {
+                button(row![icon(icons::CANCEL, true), text("Cancel").size(13)].spacing(6))
+                    .on_press(Message::Cancel)
+                    .padding([7, 12])
+                    .style(theme::danger_button)
+            } else {
+                button(row![icon(icons::PLAY, true), text("Start").size(13)].spacing(6))
+                    .on_press(Message::Start)
+                    .padding([7, 12])
+                    .style(theme::start_button)
+            },
+            button(row![icon(icons::CLEAR, true), text("Clear").size(13)].spacing(6))
+                .on_press(Message::Clear)
+                .padding([7, 12])
+                .style(theme::danger_button),
+        ]
+        .spacing(12)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding([9, 12])
+    .style(theme::control)
+    .into()
+}
+
+fn table(state: &Gui) -> Element<'_, Message> {
+    let headers = row![
+        text("Name")
+            .size(12)
+            .width(Length::FillPortion(3))
+            .color(theme::ACCENT),
+        text("Source")
+            .size(12)
+            .width(Length::FillPortion(3))
+            .color(theme::ACCENT),
+        text("Target")
+            .size(12)
+            .width(Length::FillPortion(3))
+            .color(theme::ACCENT),
+        text("Backend")
+            .size(12)
+            .width(Length::Fixed(70.0))
+            .color(theme::ACCENT),
+        text("Status")
+            .size(12)
+            .width(Length::Fixed(110.0))
+            .color(theme::ACCENT),
+    ]
+    .spacing(8)
+    .padding([6, 10]);
+
+    let visible = state.visible_jobs();
+    let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(visible.len());
+    for (index, job) in visible {
+        let selected = state.selected == Some(index);
+        let row_style = theme::row_style(selected, false);
+        let cells = row![
+            text(&job.name)
+                .size(12)
+                .width(Length::FillPortion(3))
+                .color(if selected {
+                    theme::SELECTED_TEXT
+                } else {
+                    theme::TEXT
+                }),
+            text(JobEntry::display_path(&job.source))
+                .size(11)
+                .width(Length::FillPortion(3))
+                .color(if selected {
+                    theme::SELECTED_TEXT
+                } else {
+                    theme::MUTED
+                }),
+            text(JobEntry::display_path(&job.target))
+                .size(11)
+                .width(Length::FillPortion(3))
+                .color(if selected {
+                    theme::SELECTED_TEXT
+                } else {
+                    theme::MUTED
+                }),
+            text(job.backend.label())
+                .size(11)
+                .width(Length::Fixed(70.0))
+                .color(if selected {
+                    theme::SELECTED_TEXT
+                } else {
+                    theme::ACCENT
+                }),
+            text(job.status.label())
+                .size(11)
+                .width(Length::Fixed(110.0))
+                .color(if selected {
+                    theme::SELECTED_TEXT
+                } else {
+                    theme::TEXT
+                }),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        rows.push(
+            mouse_area(
+                container(cells)
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .style(row_style),
+            )
+            .on_press(Message::SelectJob(index))
+            .on_right_press(Message::RemoveJob(index))
+            .into(),
+        );
+    }
+
+    scrollable(column![
+        headers,
+        rule::horizontal(1).style(theme::rule_style),
+        column(rows).spacing(2)
+    ])
+    .height(Length::Fill)
+    .style(theme::scrollable_style)
+    .into()
+}
+
+/// Percentage text for the progress row, narrowed once for the UI widget.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "negative progress is clamped to zero and the float-to-int cast saturates at u32::MAX"
+)]
+fn progress_percent(progress: f32) -> u32 {
+    (progress * 100.0).round().max(0.0) as u32
+}
+
+fn progress_panel(state: &Gui) -> Element<'_, Message> {
+    container(
+        column![
+            progress_bar(0.0..=1.0, state.progress)
+                .girth(Length::Fixed(8.0))
+                .style(theme::progress_bar_style),
+            row![
+                text(&state.status).size(12).color(theme::MUTED),
+                space().width(Length::Fill),
+                text(format!("{}%", progress_percent(state.progress)))
+                    .size(12)
+                    .color(theme::ACCENT),
+            ],
+        ]
+        .spacing(6),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .style(theme::control)
+    .into()
+}
+
+/// Elm `view`.
+pub fn view(state: &Gui) -> Element<'_, Message> {
+    let mut main_column = column![
+        top_bar(state),
+        row![
+            sidebar(state),
+            container(
+                column![toolbar(state), table(state), progress_panel(state)]
+                    .spacing(10)
+                    .padding(12)
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::surface)
+        ]
+        .spacing(10)
+        .padding(12)
+    ]
+    .spacing(0);
+
+    if state.fx_open {
+        main_column = main_column.push(fx_drawer(state));
+    }
+
+    container(main_column)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(4)
+        .style(if state.hovered {
+            theme::window_shell_drop_hover as fn(&Theme) -> container::Style
+        } else {
+            theme::window as fn(&Theme) -> container::Style
+        })
+        .into()
+}
+
+fn fx_drawer(state: &Gui) -> Element<'_, Message> {
+    let status = match &state.fx_state {
+        FxValidationState::Idle => text("No filters active").size(12).color(theme::MUTED),
+        FxValidationState::Valid { summary } => text(format!("Valid: {summary}"))
+            .size(12)
+            .color(theme::ACCENT),
+        FxValidationState::Invalid { field, message } => text(format!("{field}: {message}"))
+            .size(12)
+            .color(theme::ERROR),
+    };
+    container(
+        column![
+            row![text("fastconv-fx").size(15).color(theme::ACCENT), status].spacing(12),
+            row![
+                fx_input("Scale (WxH / fit:WxH)", FxField::Scale, &state.fx.scale),
+                fx_input("Crop (WxH+X+Y)", FxField::Crop, &state.fx.crop),
+                fx_input("Pad (WxH:X:Y:#RRGGBB)", FxField::Pad, &state.fx.pad),
+            ]
+            .spacing(8),
+            row![
+                fx_input("Trim (start..end)", FxField::Trim, &state.fx.trim),
+                fx_input("FPS", FxField::Fps, &state.fx.fps),
+                fx_input("Speed", FxField::Speed, &state.fx.speed),
+                fx_input("Volume", FxField::Volume, &state.fx.volume),
+                fx_input("Algorithm", FxField::Algorithm, &state.fx.algorithm),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(theme::card_surface)
+    .into()
+}
+
+/// Launch the COSMIC window.
+///
+/// # Errors
+///
+/// Returns an error when the window cannot be created or the iced event loop
+/// fails to start.
+pub fn run() -> iced::Result {
+    iced::application(boot, update, view)
+        .title("fastconv — COSMIC")
+        .theme(|_state: &Gui| Theme::custom("fastconv-cosmic", theme::palette()))
+        .style(|_state: &Gui, theme_ref: &Theme| theme::application_style(theme_ref))
+        .subscription(subscription)
+        .window(window::Settings {
+            transparent: true,
+            decorations: true,
+            size: Size::new(1180.0, 740.0),
+            min_size: Some(Size::new(920.0, 620.0)),
+            ..window::Settings::default()
+        })
+        .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::ExecutionSummary;
+    use fastconv_pipeline::PipelineError;
+    use tempfile::TempDir;
+
+    fn test_gui() -> Gui {
+        Gui {
+            jobs: Vec::new(),
+            selected: None,
+            filter: SidebarFilter::All,
+            format: TargetFormat::Webp,
+            backend: BackendChoice::Auto,
+            fx: FxDraft::default(),
+            fx_open: false,
+            fx_state: FxValidationState::Idle,
+            output_dir: None,
+            badge: HardwareBadgeState::CpuOnly {
+                reason: "test".to_owned(),
+            },
+            host_info: String::new(),
+            budget_info: String::new(),
+            hovered: false,
+            running: false,
+            progress: 0.0,
+            status: String::new(),
+            observer: GuiExecutionObserver::new(),
+            active_job_id: None,
+            pending_batch: VecDeque::new(),
+            next_id: 1,
+            intake_generation: 0,
+        }
+    }
+
+    fn add_test_job(gui: &mut Gui, id: u64) {
+        let source = PathBuf::from(format!("/tmp/fastconv-test-{id}.png"));
+        let target = PathBuf::from(format!("/tmp/fastconv-test-{id}.webp"));
+        gui.jobs.push(JobEntry::new(
+            id,
+            source,
+            target,
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+    }
+
+    fn completed_summary(id: u64) -> ExecutionSummary {
+        ExecutionSummary {
+            output: PathBuf::from(format!("/tmp/fastconv-test-{id}.webp")),
+            backend: "cpu".to_owned(),
+        }
+    }
+
+    #[test]
+    fn window_settings_match_the_visual_spec() {
+        let settings = window::Settings {
+            transparent: true,
+            decorations: true,
+            size: Size::new(1180.0, 740.0),
+            min_size: Some(Size::new(920.0, 620.0)),
+            ..window::Settings::default()
+        };
+        assert!(settings.transparent);
+        assert!(settings.decorations);
+        assert_eq!(settings.size, Size::new(1180.0, 740.0));
+        assert_eq!(settings.min_size, Some(Size::new(920.0, 620.0)));
+    }
+
+    #[test]
+    fn every_backend_and_format_has_a_label() {
+        for backend in BackendChoice::ALL {
+            assert_ne!(backend.label(), "");
+        }
+        for format in TargetFormat::ALL {
+            assert_ne!(format.label(), "");
+            assert_ne!(format.extension(), "");
+        }
+    }
+
+    #[test]
+    fn starting_without_a_job_is_a_noop() {
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::Start);
+        assert!(!gui.running);
+        assert!(gui.status.contains("Add or select a job"));
+
+        let _input_task = update(
+            &mut gui,
+            Message::FxInput(FxField::Scale, "64x64".to_owned()),
+        );
+        assert!(matches!(gui.fx_state, FxValidationState::Valid { .. }));
+        let _fx_task = update(&mut gui, Message::ToggleFx);
+        assert!(gui.fx_open);
+    }
+
+    #[test]
+    fn invalid_fx_draft_is_never_executed() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        let _fx_task = update(
+            &mut gui,
+            Message::FxInput(FxField::Scale, "not-a-size".to_owned()),
+        );
+        assert!(matches!(gui.fx_state, FxValidationState::Invalid { .. }));
+        let _task = gui.start();
+        assert!(!gui.running);
+        assert!(gui.status.contains("Invalid FX"));
+        assert_eq!(gui.jobs[0].status, JobStatus::Queued);
+    }
+
+    #[test]
+    fn finish_job_uses_job_id_even_when_selection_changed() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        add_test_job(&mut gui, 2);
+        gui.selected = Some(1);
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+        assert_eq!(gui.jobs[0].status, JobStatus::Completed);
+        assert_eq!(gui.jobs[0].progress, 100);
+        assert_eq!(gui.jobs[1].status, JobStatus::Queued);
+        assert_eq!(gui.jobs[1].progress, 0);
+        assert!(!gui.running);
+        assert_eq!(gui.active_job_id, None);
+    }
+
+    #[test]
+    fn cancelled_and_failed_jobs_never_show_full_progress() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
+        assert_eq!(gui.jobs[0].status, JobStatus::Cancelled);
+        assert_ne!(gui.jobs[0].progress, 100);
+        assert!(gui.status.contains("cancelled"));
+
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        let _task = finish_job(
+            &mut gui,
+            1,
+            JobOutcome::Failed("encoder exploded".to_owned()),
+        );
+        assert_eq!(
+            gui.jobs[0].status,
+            JobStatus::Failed("encoder exploded".to_owned())
+        );
+        assert_ne!(gui.jobs[0].progress, 100);
+        assert!(gui.status.contains("encoder exploded"));
+    }
+
+    #[test]
+    fn cancel_stops_the_remaining_batch() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        add_test_job(&mut gui, 2);
+        add_test_job(&mut gui, 3);
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.pending_batch.push_back(2);
+        gui.pending_batch.push_back(3);
+        gui.cancel();
+        assert!(gui.observer.is_cancelled());
+        assert!(gui.pending_batch.is_empty());
+        assert!(gui.status.contains("Cancellation"));
+    }
+
+    #[test]
+    fn removing_or_clearing_the_running_job_is_refused() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        remove_job(&mut gui, 0);
+        assert_eq!(gui.jobs.len(), 1);
+        assert!(gui.status.contains("Cancel the running job"));
+        clear_jobs(&mut gui);
+        assert_eq!(gui.jobs.len(), 1);
+
+        gui.running = false;
+        gui.active_job_id = None;
+        remove_job(&mut gui, 0);
+        assert_eq!(gui.jobs.len(), 0);
+        assert_eq!(gui.selected, None);
+    }
+
+    #[test]
+    fn toolbar_changes_retarget_every_restartable_job() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        let original_target = gui.jobs[0].target.clone();
+        let _format_task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_ne!(gui.jobs[0].target, original_target);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        let _backend_task = update(&mut gui, Message::SetBackend(BackendChoice::Cpu));
+        assert_eq!(gui.jobs[0].backend, BackendChoice::Cpu);
+
+        gui.jobs[0].status = JobStatus::Completed;
+        let _format_task = update(&mut gui, Message::SetFormat(TargetFormat::Jxl));
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("jxl")
+        );
+        // A finished row keeps its backend: only queued rows follow the toolbar.
+        let _backend_task = update(&mut gui, Message::SetBackend(BackendChoice::Nvenc));
+        assert_eq!(gui.jobs[0].backend, BackendChoice::Cpu);
+    }
+
+    #[test]
+    fn same_stem_sources_keep_distinct_targets_after_toolbar_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut gui = test_gui();
+        let dir = TempDir::new()?;
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+        std::fs::create_dir_all(&out)?;
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir_a.join("clip.png"),
+            PathBuf::from("/tmp/old-a.webp"),
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+        gui.jobs.push(JobEntry::new(
+            2,
+            dir_b.join("clip.png"),
+            PathBuf::from("/tmp/old-b.webp"),
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+
+        let _output_task = update(&mut gui, Message::OutputPicked(Some(out.clone())));
+        assert_ne!(gui.jobs[0].target, gui.jobs[1].target);
+        assert_eq!(gui.jobs[0].target, out.join("clip.webp"));
+        assert_eq!(gui.jobs[1].target, out.join("clip-1.webp"));
+
+        let _format_task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_ne!(gui.jobs[0].target, gui.jobs[1].target);
+        assert_eq!(gui.jobs[0].target, out.join("clip.png"));
+        assert_eq!(gui.jobs[1].target, out.join("clip-1.png"));
+        Ok(())
+    }
+
+    fn add_job_in(gui: &mut Gui, dir: &Path, id: u64, kind: JobMediaKind, ext: &str) {
+        gui.jobs.push(JobEntry::new(
+            id,
+            dir.join(format!("in-{id}.bin")),
+            dir.join(format!("out-{id}.{ext}")),
+            kind,
+            BackendChoice::Cpu,
+        ));
+    }
+
+    #[test]
+    fn format_change_retargets_jobs_of_other_media_kinds() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        add_job_in(&mut gui, dir.path(), 2, JobMediaKind::Audio, "flac");
+
+        // The image format does not match the audio job; launch_job would send
+        // default_format(Audio) = FLAC, so its target must stay .flac.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert_eq!(
+            gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
+            Some("flac")
+        );
+
+        // Conversely, an audio format must not retarget the image job to .flac.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Flac));
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("webp")
+        );
+        assert_eq!(
+            gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
+            Some("flac")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_pending_job_keeps_the_batch_running() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        for id in 1..=3 {
+            add_job_in(&mut gui, dir.path(), id, JobMediaKind::Image, "webp");
+        }
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.pending_batch.push_back(2);
+        gui.pending_batch.push_back(3);
+
+        remove_job(&mut gui, 1); // job id 2
+        assert!(!gui.pending_batch.contains(&2));
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+        assert_eq!(gui.active_job_id, Some(3));
+        assert!(gui.running);
+        assert!(gui.pending_batch.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_invalidates_probe_results_already_in_flight() {
+        let mut gui = test_gui();
+        let stale = gui.intake_generation;
+        clear_jobs(&mut gui);
+        let _task = update(
+            &mut gui,
+            Message::PathsProbed {
+                generation: stale,
+                items: vec![(PathBuf::from("/tmp/stale.png"), JobMediaKind::Image)],
+                note: None,
+            },
+        );
+        assert_eq!(gui.jobs.len(), 0);
+    }
+
+    #[test]
+    fn a_failed_retarget_does_not_commit_the_new_format() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out)?;
+        // Occupy every name choose_output_path can try for `clip.png`.
+        std::fs::write(out.join("clip.png"), b"x")?;
+        for attempt in 1..64_u32 {
+            std::fs::write(out.join(format!("clip-{attempt}.png")), b"x")?;
+        }
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("clip.webp"),
+            out.join("clip.webp"),
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+        gui.output_dir = Some(out);
+        let old_target = gui.jobs[0].target.clone();
+
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(gui.format, TargetFormat::Webp);
+        assert_eq!(gui.jobs[0].target, old_target);
+        assert!(gui.status.contains("too many existing output files"));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_a_runtime_format_change_uses_the_new_extension()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.jobs[0].status = JobStatus::Running;
+
+        // The running row is skipped by the planner, so its target still has
+        // the old extension when the format changes.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(gui.format, TargetFormat::Png);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("webp")
+        );
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Failed("boom".to_owned()));
+        gui.selected = Some(0);
+        let _task = update(&mut gui, Message::Start);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert!(gui.running);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_uses_the_output_folder_selected_during_the_previous_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let old_out = dir.path().join("old");
+        let new_out = dir.path().join("new");
+        std::fs::create_dir_all(&old_out)?;
+        std::fs::create_dir_all(&new_out)?;
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("clip.png"),
+            old_out.join("clip.webp"),
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.jobs[0].status = JobStatus::Running;
+
+        let _task = update(&mut gui, Message::OutputPicked(Some(new_out.clone())));
+        assert_eq!(gui.jobs[0].target, old_out.join("clip.webp"));
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
+        gui.selected = Some(0);
+        let _task = gui.start();
+        assert_eq!(gui.jobs[0].target.parent(), Some(new_out.as_path()));
+        assert!(gui.running);
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_a_completed_job_chooses_a_fresh_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        let old_target = gui.jobs[0].target.clone();
+        std::fs::write(&old_target, b"previous output")?;
+        gui.jobs[0].status = JobStatus::Completed;
+        gui.selected = Some(0);
+
+        let _task = gui.start();
+        assert!(gui.running);
+        assert_ne!(gui.jobs[0].target, old_target);
+        assert_eq!(std::fs::read(&old_target)?, b"previous output");
+        assert_eq!(std::fs::metadata(&gui.jobs[0].target)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_destination_created_after_queueing_is_never_overwritten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        let target = gui.jobs[0].target.clone();
+        std::fs::write(&target, b"another process got here first")?;
+
+        let _task = gui.start();
+        assert!(!gui.running);
+        assert!(matches!(gui.jobs[0].status, JobStatus::Failed(_)));
+        assert_eq!(std::fs::read(&target)?, b"another process got here first");
+        Ok(())
+    }
+
+    #[test]
+    fn classify_result_distinguishes_typed_outcomes() {
+        assert_eq!(
+            runner::classify_result(Ok(completed_summary(1))),
+            JobOutcome::Completed(completed_summary(1))
+        );
+        assert_eq!(
+            runner::classify_result(Err(PipelineError::Cancelled)),
+            JobOutcome::Cancelled
+        );
+        assert!(matches!(
+            runner::classify_result(Err(PipelineError::WorkerPanicked)),
+            JobOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn fresh_observer_is_uncancelled_and_empty() {
+        let observer = GuiExecutionObserver::new();
+        assert!(!observer.is_cancelled());
+        assert_eq!(observer.completed(), 0);
+        assert_eq!(observer.total(), 0);
+        assert_eq!(observer.progress_fraction(), 0.0);
+    }
+}

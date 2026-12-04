@@ -1,0 +1,48 @@
+[package]
+name = "fastconv-cosmic"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "COSMIC desktop GUI for fastconv, built directly on the fastconv crates"
+
+# Standalone workspace: deliberately excluded from the root workspace so the
+# heavy iced/wgpu dependency tree never touches the root Cargo.lock.
+[workspace]
+resolver = "2"
+
+[features]
+default = []
+nvenc = ["fastconv-pipeline/nvenc"]
+
+[lib]
+name = "fastconv_cosmic"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fastconv-cosmic"
+path = "src/main.rs"
+
+[dependencies]
+fastconv-domain = { path = "../../crates/domain" }
+fastconv-filters = { path = "../../crates/filters" }
+fastconv-pipeline = { path = "../../crates/pipeline" }
+fastconv-probe = { path = "../../crates/probe" }
+iced = { version = "0.14.0", features = ["wgpu", "tiny-skia", "wayland", "x11", "tokio", "svg", "advanced"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+tokio = { version = "1", features = ["sync", "rt", "time"] }
+
+[dev-dependencies]
+png = { version = "0.18", features = ["zlib-rs"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
