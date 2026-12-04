@@ -897,6 +897,9 @@ struct AndroidProbeFacts {
     api_level: Option<u32>,
     device_name: String,
     media_codecs_xml: Option<PathBuf>,
+    /// Whether the platform codec registry actually lists an HEVC encoder.
+    /// Library presence alone never authorises a hardware encode plan.
+    hevc_encoder: bool,
 }
 
 /// Parses `ro.build.version.sdk` from an Android `build.prop` body.
@@ -932,6 +935,25 @@ fn android_build_prop_value<'a>(build_prop: &'a str, key: &str) -> Option<&'a st
     None
 }
 
+/// True when the platform codec registry lists an HEVC encoder. Android's
+/// `media_codecs.xml` groups components under `<Encoders>`; decoding support is
+/// independent, so encode capability must not be inferred from the NDK library.
+#[cfg(any(target_os = "android", test))]
+fn has_hevc_encoder_config(xml: &str) -> bool {
+    let Some(start) = xml.find("<Encoders") else {
+        return false;
+    };
+    let Some(tag_end) = xml[start..].find('>') else {
+        return false;
+    };
+    let after_open = &xml[start + tag_end + 1..];
+    let section = match after_open.find("</Encoders>") {
+        Some(end) => &after_open[..end],
+        None => after_open,
+    };
+    section.contains("type=\"video/hevc\"") || section.contains("type='video/hevc'")
+}
+
 /// Collects Android media facts without spawning any process or using FFI.
 #[cfg(target_os = "android")]
 fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
@@ -951,6 +973,10 @@ fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
     lib_dirs.push(PathBuf::from("/system/lib64"));
     lib_dirs.push(PathBuf::from("/system/lib"));
     let media_codecs = PathBuf::from("/vendor/etc/media_codecs.xml");
+    // An unreadable registry means "encode not confirmed", never "encode confirmed".
+    let hevc_encoder = fs::read_to_string(&media_codecs)
+        .map(|xml| has_hevc_encoder_config(&xml))
+        .unwrap_or(false);
 
     Ok(AndroidProbeFacts {
         mediandk_lib: find_first_file(&lib_dirs, &["libmediandk.so"]),
@@ -958,12 +984,16 @@ fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
         device_name: parse_android_device_name(&build_prop)
             .unwrap_or_else(|| "Android device".to_owned()),
         media_codecs_xml: media_codecs.is_file().then_some(media_codecs),
+        hevc_encoder,
     })
 }
 
 /// Reports `MediaCodec` only when `libmediandk.so` is present and the API level
 /// is `None` or at least 21. Surface zero-copy (API >= 26) is annotated in the
-/// evidence; older devices get the buffer-only path.
+/// evidence; older devices get the buffer-only path. Hardware *encode* is only
+/// claimed when the platform codec registry actually lists an HEVC encoder;
+/// otherwise the backend is decode-only and the HEIC resolver rejects it
+/// explicitly instead of approving an unavailable encoder.
 ///
 /// # Errors
 ///
@@ -988,15 +1018,28 @@ fn classify_android_gpu_backends(
         .media_codecs_xml
         .as_ref()
         .map_or(String::new(), |codecs| format!(" + {}", codecs.display()));
-    let evidence = format!("{} ({capability_note}){codecs_note}", lib.display());
+    let encode_note = if facts.hevc_encoder {
+        " + HEVC encoder listed"
+    } else {
+        " + HEVC encoder not confirmed"
+    };
+    let evidence = format!(
+        "{} ({capability_note}){codecs_note}{encode_note}",
+        lib.display()
+    );
     let device_name = if facts.device_name.is_empty() {
         "Android device"
     } else {
         &facts.device_name
     };
+    let capability = if facts.hevc_encoder {
+        GpuCapability::VideoEncodeAndDecode
+    } else {
+        GpuCapability::VideoDecodeOnly
+    };
     Ok(vec![DetectedGpuBackend::new(
         GpuBackend::MediaCodec,
-        GpuCapability::VideoEncodeAndDecode,
+        capability,
         device_name,
         &evidence,
     )?])
@@ -1455,6 +1498,7 @@ ro.product.device=shusky
             api_level: Some(34),
             device_name: "Pixel 8".to_owned(),
             media_codecs_xml: Some(PathBuf::from("/vendor/etc/media_codecs.xml")),
+            hevc_encoder: true,
         };
         let backends = classify_android_gpu_backends(&facts)?;
         assert_eq!(backends.len(), 1);
@@ -1466,6 +1510,32 @@ ro.product.device=shusky
         assert_eq!(backends[0].device_name(), "Pixel 8");
         assert!(backends[0].evidence().contains("Surface zero-copy"));
         assert!(backends[0].evidence().contains("media_codecs.xml"));
+        assert!(backends[0].evidence().contains("HEVC encoder listed"));
+        Ok(())
+    }
+
+    #[test]
+    fn android_hevc_encoder_is_only_claimed_when_registered() -> Result<(), DomainError> {
+        use super::{AndroidProbeFacts, classify_android_gpu_backends, has_hevc_encoder_config};
+        let xml = r#"<MediaCodecs><Decoders><MediaCodec name="c2.android.hevc.decoder" type="video/hevc"/></Decoders><Encoders><MediaCodec name="c2.qti.hevc.encoder" type="video/hevc"/></Encoders></MediaCodecs>"#;
+        assert!(has_hevc_encoder_config(xml));
+        let decoder_only = r#"<MediaCodecs><Encoders><MediaCodec name="c2.android.avc.encoder" type="video/avc"/></Encoders></MediaCodecs>"#;
+        assert!(!has_hevc_encoder_config(decoder_only));
+        assert!(!has_hevc_encoder_config(""));
+
+        let facts = AndroidProbeFacts {
+            mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
+            api_level: Some(34),
+            hevc_encoder: false,
+            ..AndroidProbeFacts::default()
+        };
+        let backends = classify_android_gpu_backends(&facts)?;
+        assert_eq!(backends[0].capability(), GpuCapability::VideoDecodeOnly);
+        assert!(
+            backends[0]
+                .evidence()
+                .contains("HEVC encoder not confirmed")
+        );
         Ok(())
     }
 

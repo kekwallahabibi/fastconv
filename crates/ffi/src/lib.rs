@@ -386,6 +386,27 @@ fn audio_format(raw: Option<&str>) -> Result<Option<AudioOutputFormat>, FfiError
     Ok(Some(format))
 }
 
+/// Infers an output format from an FD target's display name when the caller did
+/// not specify one. Path targets get this from `probe`; FD targets must not
+/// silently write WebP/WAV bytes under a misleading `.png`/`.mp3` name.
+fn infer_fd_format<T>(
+    label: &Path,
+    parse: impl FnOnce(Option<&str>) -> Result<Option<T>, FfiError>,
+) -> Result<T, FfiError> {
+    let extension = label
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .ok_or_else(|| FfiError::InvalidArgument {
+            reason: format!(
+                "FD target '{}' has no extension; pass an explicit format",
+                label.display()
+            ),
+        })?;
+    parse(Some(extension))?.ok_or_else(|| FfiError::InvalidArgument {
+        reason: format!("unknown FD target extension '{extension}'"),
+    })
+}
+
 fn video_container(raw: Option<&str>) -> Result<Option<VideoContainerFormat>, FfiError> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -637,10 +658,11 @@ pub fn convert_image(
     {
         let mut pair = resolve_fd_pair(&source, &target)?;
         let probed = fastconv_probe::probe_image_with_alpha_fd(&mut pair.input)?;
-        let mode = ImageExecutionMode::resolve_cpu(
-            output.unwrap_or(ImageOutputFormat::Webp),
-            compression,
-        )?;
+        let output_format = match output {
+            Some(format) => format,
+            None => infer_fd_format(pair.output.label(), image_format)?,
+        };
+        let mode = ImageExecutionMode::resolve_cpu(output_format, compression)?;
         let item = ImageBatchItem::new(
             pair.input.label().to_path_buf(),
             pair.output.label().to_path_buf(),
@@ -707,7 +729,10 @@ pub fn convert_audio(
     {
         let mut pair = resolve_fd_pair(&source, &target)?;
         let probed = fastconv_probe::probe_audio_fd(&mut pair.input)?;
-        let output_format = output.unwrap_or(AudioOutputFormat::Wav);
+        let output_format = match output {
+            Some(format) => format,
+            None => infer_fd_format(pair.output.label(), audio_format)?,
+        };
         let mode = fastconv_domain::AudioExecutionMode::resolve_with_codec(
             output_format,
             target_codec,
@@ -833,7 +858,8 @@ pub fn transcode_video(
     let budget = budget.validate()?;
     let output = video_container(format.as_deref())?;
     let video_codec = match vcodec.as_deref() {
-        None | Some("copy") => None,
+        None => None,
+        Some("copy") => Some(RequestedVideoCodec::Copy),
         Some(raw) => Some(RequestedVideoCodec::Encode(
             TargetVideoCodec::from_name(raw).ok_or_else(|| FfiError::InvalidArgument {
                 reason: format!("unknown video codec '{raw}'"),
@@ -990,11 +1016,14 @@ mod tests {
     use super::{
         FfiError, FfiExecutionObserver, FfiMediaEndpoint, FfiResourceBudget, audio_format, backend,
         compression, decode_backend, default_resource_budget, duplicate_fd, endpoint_path,
-        image_format, mobile_resource_budget, video_container, video_rate_control,
+        image_format, infer_fd_format, mobile_resource_budget, video_container, video_rate_control,
     };
-    use fastconv_domain::{AudioOutputFormat, GpuBackend, HardwareBackend, ImageCompression};
+    use fastconv_domain::{
+        AudioOutputFormat, GpuBackend, HardwareBackend, ImageCompression, ImageOutputFormat,
+    };
     #[cfg(unix)]
     use std::fs::{File, OpenOptions};
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
@@ -1095,6 +1124,26 @@ mod tests {
             Some(ImageCompression::Lossless)
         ));
         assert!(video_rate_control(Some(101), None).is_err());
+    }
+
+    #[test]
+    fn fd_targets_infer_output_format_from_their_display_name() {
+        assert!(matches!(
+            infer_fd_format(Path::new("out.png"), image_format),
+            Ok(ImageOutputFormat::Png)
+        ));
+        assert!(matches!(
+            infer_fd_format(Path::new("out.mp3"), audio_format),
+            Ok(AudioOutputFormat::Mp3)
+        ));
+        assert!(matches!(
+            infer_fd_format(Path::new("out"), image_format),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            infer_fd_format(Path::new("out.psd"), image_format),
+            Err(FfiError::InvalidArgument { .. })
+        ));
     }
 
     #[cfg(unix)]

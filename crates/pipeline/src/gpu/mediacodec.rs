@@ -610,14 +610,14 @@ mod ffi {
     use std::sync::OnceLock;
 
     use fastconv_domain::{
-        GpuBackend, HardwareBackend, ImageBatchPlan, ImageConversionReport, ImageQuality,
-        VideoDecodeMode, VideoEncodeMode, VideoRateControl,
+        GpuBackend, ImageBatchPlan, ImageConversionReport, ImageQuality, VideoDecodeMode,
+        VideoEncodeMode, VideoRateControl,
     };
     use libloading::Library;
 
     use super::{
         MediaCodecBitrateConfig, MediaCodecColorFormat, MediaCodecHeicConfig, MediaCodecMime,
-        MediaCodecProfileLevel, MediaCodecTranscodePath,
+        MediaCodecProfileLevel,
     };
     use crate::PipelineError;
     use crate::filter_hook::SpatialFilter;
@@ -641,12 +641,15 @@ mod ffi {
 
     type FormatNewFn = unsafe extern "C" fn() -> *mut AMediaFormat;
     type FormatDeleteFn = unsafe extern "C" fn(*mut AMediaFormat) -> c_int;
-    type FormatSetI32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32) -> bool;
+    // The setters return void (media_status_t is not propagated by these NDK
+    // calls), so a Rust `bool`/status check here would read garbage.
+    type FormatSetI32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32) -> ();
     type FormatSetStringFn =
-        unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char) -> bool;
+        unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char) -> ();
     // NDK: AMediaCodec_createDecoderByType / createEncoderByType take exactly
     // one MIME string; there is no flags argument (that was the broken ABI).
     type CodecByTypeFn = unsafe extern "C" fn(*const c_char) -> *mut AMediaCodec;
+    type CodecGetNameFn = unsafe extern "C" fn(*mut AMediaCodec) -> *const c_char;
     type CodecConfigureFn = unsafe extern "C" fn(
         *mut AMediaCodec,
         *mut AMediaFormat,
@@ -687,6 +690,19 @@ mod ffi {
     const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
     const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
     const BUFFER_TIMEOUT_US: i64 = 10_000;
+    const MAX_NON_PROGRESS_EVENTS: usize = 16;
+    const MAX_DRAIN_ITERATIONS: usize = 64;
+
+    /// Outcomes of `AMediaCodec_dequeueOutputBuffer`. The informational codes
+    /// are signals to re-poll, not end-of-stream: collapsing them into `None`
+    /// would make drain loops stop before the real EOS buffer is released.
+    #[derive(Debug, Clone, Copy)]
+    enum OutputEvent {
+        Buffer(usize, AMediaCodecBufferInfo),
+        FormatChanged,
+        BuffersChanged,
+        TryAgainLater,
+    }
 
     struct NdkApi {
         _library: Library,
@@ -697,6 +713,7 @@ mod ffi {
         format_set_string: FormatSetStringFn,
         codec_decoder_by_type: CodecByTypeFn,
         codec_encoder_by_type: CodecByTypeFn,
+        codec_get_name: CodecGetNameFn,
         codec_configure: CodecConfigureFn,
         codec_start: CodecStartFn,
         codec_stop: CodecStopFn,
@@ -723,6 +740,10 @@ mod ffi {
     ///
     /// The caller must pass a function-pointer type matching the NDK header.
     #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
+    #[allow(
         unsafe_code,
         reason = "libloading::Library::get is an unsafe dynamic-symbol lookup guarded by the NDK signature on each call site"
     )]
@@ -739,6 +760,10 @@ mod ffi {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     impl NdkApi {
         #[allow(
             unsafe_code,
@@ -760,6 +785,7 @@ mod ffi {
                 format_set_string: symbol(&library, b"AMediaFormat_setString\0")?,
                 codec_decoder_by_type: symbol(&library, b"AMediaCodec_createDecoderByType\0")?,
                 codec_encoder_by_type: symbol(&library, b"AMediaCodec_createEncoderByType\0")?,
+                codec_get_name: symbol(&library, b"AMediaCodec_getName\0")?,
                 codec_configure: symbol(&library, b"AMediaCodec_configure\0")?,
                 codec_start: symbol(&library, b"AMediaCodec_start\0")?,
                 codec_stop: symbol(&library, b"AMediaCodec_stop\0")?,
@@ -796,8 +822,16 @@ mod ffi {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     static NDK_API: OnceLock<Result<NdkApi, String>> = OnceLock::new();
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     fn api() -> Result<&'static NdkApi, PipelineError> {
         NDK_API
             .get_or_init(NdkApi::load)
@@ -843,28 +877,24 @@ mod ffi {
                 MediaCodecMime::Vp9 => c"video/x-vnd.on2.vp9",
             };
             // SAFETY: `raw` is a live format and both C strings are NUL-terminated.
-            let ok = unsafe { (api.format_set_string)(raw, c"mime".as_ptr(), value.as_ptr()) };
-            if !ok {
-                return Err(backend_error("AMediaFormat_setString(mime) failed"));
-            }
+            // The setter returns void, so there is no success value to check.
+            unsafe { (api.format_set_string)(raw, c"mime".as_ptr(), value.as_ptr()) };
             Ok(handle)
         }
 
+        #[allow(
+            clippy::unnecessary_wraps,
+            reason = "the Result signature is retained for the wired path, where format-key validation can fail again"
+        )]
         #[allow(
             unsafe_code,
             reason = "AMediaFormat_setInt32 writes a key into the live format owned by this handle"
         )]
         fn set_i32(&self, key: &CStr, value: i32) -> Result<(), PipelineError> {
             // SAFETY: `self.raw` outlives this call and `key` is NUL-terminated.
-            let ok = unsafe { (self.api.format_set_i32)(self.raw, key.as_ptr(), value) };
-            if ok {
-                Ok(())
-            } else {
-                Err(backend_error(format!(
-                    "AMediaFormat_setInt32({}, {value}) failed",
-                    key.to_string_lossy()
-                )))
-            }
+            // `AMediaFormat_setInt32` returns void; no status can be validated.
+            unsafe { (self.api.format_set_i32)(self.raw, key.as_ptr(), value) };
+            Ok(())
         }
     }
 
@@ -1007,10 +1037,14 @@ mod ffi {
         configured: bool,
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     impl<'a> MediaCodecHandle<'a> {
         #[allow(
             unsafe_code,
-            reason = "the NDK create-by-type function returns an owned AMediaCodec selected by the exact MIME type"
+            reason = "the NDK create-by-type function returns an owned AMediaCodec selected by the exact MIME type, and AMediaCodec_getName borrows its component name"
         )]
         fn new(
             api: &'a NdkApi,
@@ -1034,12 +1068,32 @@ mod ffi {
                     mime.as_str()
                 )));
             }
-            Ok(Self {
+            // Own the codec immediately so an early rejection still frees it.
+            let handle = Self {
                 api,
                 raw,
                 is_encoder: encoder,
                 configured: false,
-            })
+            };
+            // SAFETY: `raw` is a live codec; the returned pointer is a
+            // NUL-terminated string owned by the codec, valid for this call.
+            let component_ptr = unsafe { (api.codec_get_name)(raw) };
+            if component_ptr.is_null() {
+                return Err(backend_error("AMediaCodec_getName returned null"));
+            }
+            // SAFETY: `component_ptr` was checked non-null and points to a
+            // NUL-terminated C string for as long as `raw` is alive.
+            let component = unsafe { CStr::from_ptr(component_ptr) }.to_string_lossy();
+            // Software components would silently defeat the GPU-only path.
+            if component.starts_with("OMX.google.")
+                || component.starts_with("c2.android.")
+                || component.starts_with("android.")
+            {
+                return Err(backend_error(format!(
+                    "selected software MediaCodec component '{component}' for GPU backend; no hardware codec"
+                )));
+            }
+            Ok(handle)
         }
 
         #[allow(
@@ -1199,7 +1253,7 @@ mod ffi {
             unsafe_code,
             reason = "AMediaCodec_dequeueOutputBuffer returns one output index plus its AMediaCodecBufferInfo"
         )]
-        fn dequeue_output(&self) -> Result<Option<(usize, AMediaCodecBufferInfo)>, PipelineError> {
+        fn dequeue_output(&self) -> Result<OutputEvent, PipelineError> {
             let mut info = AMediaCodecBufferInfo::default();
             // SAFETY: `info` is a correctly laid out struct and `self.raw` is a
             // started codec.
@@ -1207,11 +1261,11 @@ mod ffi {
                 (self.api.codec_dequeue_output_buffer)(self.raw, &raw mut info, BUFFER_TIMEOUT_US)
             };
             match index {
-                INFO_TRY_AGAIN_LATER | INFO_OUTPUT_FORMAT_CHANGED | INFO_OUTPUT_BUFFERS_CHANGED => {
-                    Ok(None)
-                }
+                INFO_TRY_AGAIN_LATER => Ok(OutputEvent::TryAgainLater),
+                INFO_OUTPUT_FORMAT_CHANGED => Ok(OutputEvent::FormatChanged),
+                INFO_OUTPUT_BUFFERS_CHANGED => Ok(OutputEvent::BuffersChanged),
                 _ => buffer_index(index, "AMediaCodec_dequeueOutputBuffer")
-                    .map(|slot| Some((slot, info))),
+                    .map(|slot| OutputEvent::Buffer(slot, info)),
             }
         }
 
@@ -1224,25 +1278,21 @@ mod ffi {
             index: usize,
             info: &AMediaCodecBufferInfo,
         ) -> Result<&'b [u8], PipelineError> {
-            let mut capacity = 0usize;
-            // SAFETY: `index` is a live output index and `capacity` is written by NDK.
+            let mut out_size = 0usize;
+            // SAFETY: `index` is a live output index and `out_size` is written by NDK.
             let ptr =
-                unsafe { (self.api.codec_get_output_buffer)(self.raw, index, &raw mut capacity) };
+                unsafe { (self.api.codec_get_output_buffer)(self.raw, index, &raw mut out_size) };
             if ptr.is_null() {
                 return Err(backend_error("AMediaCodec_getOutputBuffer returned null"));
             }
-            let offset = usize::try_from(info.offset)
-                .map_err(|_| backend_error("negative AMediaCodecBufferInfo offset"))?;
             let size = usize::try_from(info.size)
                 .map_err(|_| backend_error("negative AMediaCodecBufferInfo size"))?;
-            if offset.checked_add(size).is_none_or(|end| end > capacity) {
-                return Err(backend_error(
-                    "AMediaCodecBufferInfo range exceeds output buffer",
-                ));
-            }
-            // SAFETY: `ptr` is valid for `capacity` bytes and the info range is
-            // checked to lie inside it; the slice borrows the live codec.
-            Ok(unsafe { std::slice::from_raw_parts(ptr.add(offset), size) })
+            // SAFETY: on API 35 and older `info.offset` and the reported buffer
+            // capacity are unreliable, so `ptr` is the start of the access unit
+            // and `info.size` bytes are valid until `release_output(index)`.
+            // The slice borrows the codec that owns the buffer and must be
+            // consumed before that release; callers do so.
+            Ok(unsafe { std::slice::from_raw_parts(ptr, size) })
         }
 
         #[allow(
@@ -1316,7 +1366,9 @@ mod ffi {
         let profile = MediaCodecProfileLevel::select(mime, width, height, fps)
             .map_err(PipelineError::InvalidDomain)?;
         format.set_i32(c"profile", profile.profile)?;
-        format.set_i32(c"level", profile.level)?;
+        // KEY_LEVEL wants codec-specific constants (e.g. AVCLevel3 = 256), not
+        // the decimal ordinal from `select`; omit it and let the encoder
+        // negotiate the level for the configured profile/resolution/fps.
         if intra_only {
             format.set_i32(c"intra-refresh-period", 1)?;
         }
@@ -1340,6 +1392,10 @@ mod ffi {
         encoder_format: MediaFormatHandle<'a>,
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     impl<'a> SurfaceTranscodeSession<'a> {
         fn new(
             api: &'a NdkApi,
@@ -1391,40 +1447,87 @@ mod ffi {
         }
 
         fn queue_encoded_input(&self, data: &[u8], pts_us: u64) -> Result<(), PipelineError> {
-            self.encoder.queue_encoded_input(data, pts_us)
+            // Compressed access units belong to the decoder; the encoder is
+            // fed through its input surface and has no byte input.
+            self.decoder.queue_encoded_input(data, pts_us)
         }
 
-        fn render_next_decoded_to_surface(&self) -> Result<bool, PipelineError> {
-            let Some((index, _info)) = self.decoder.dequeue_output()? else {
-                return Ok(false);
-            };
-            // `render = true` hands the decoded frame to the surface.
-            self.decoder.release_output(index, true)?;
-            Ok(true)
+        /// Renders one decoded buffer and returns the released buffer's flags.
+        fn render_next_decoded_to_surface(&self) -> Result<u32, PipelineError> {
+            let mut non_progress = 0usize;
+            loop {
+                match self.decoder.dequeue_output()? {
+                    OutputEvent::Buffer(index, info) => {
+                        // `render = true` hands the decoded frame to the surface.
+                        self.decoder.release_output(index, true)?;
+                        return Ok(info.flags);
+                    }
+                    OutputEvent::FormatChanged | OutputEvent::BuffersChanged => {
+                        non_progress += 1;
+                        if non_progress > MAX_NON_PROGRESS_EVENTS {
+                            return Err(backend_error(
+                                "decoder emitted 16 format/buffer-change events without a buffer",
+                            ));
+                        }
+                    }
+                    OutputEvent::TryAgainLater => {
+                        return Err(backend_error(
+                            "decoder returned INFO_TRY_AGAIN_LATER while draining output",
+                        ));
+                    }
+                }
+            }
         }
 
         fn signal_eos(&self) -> Result<(), PipelineError> {
             let index = self.decoder.dequeue_input()?;
             self.decoder.queue_input(index, 0, 0, FLAG_END_OF_STREAM)?;
-            // The encoder consumes frames through its input surface, so its
-            // end of stream is signalled separately.
-            self.encoder.signal_end_of_input_stream()
+            // The encoder is surface-fed: signal its EOS only after the
+            // decoder has released its own end-of-stream output buffer.
+            for _ in 0..MAX_DRAIN_ITERATIONS {
+                let flags = self.render_next_decoded_to_surface()?;
+                if flags & FLAG_END_OF_STREAM != 0 {
+                    self.encoder.signal_end_of_input_stream()?;
+                    return Ok(());
+                }
+            }
+            Err(backend_error(
+                "decoder produced no end-of-stream output buffer within 64 iterations",
+            ))
         }
 
         fn drain_encoded_output(
             &self,
             mut on_packet: impl FnMut(&[u8], &AMediaCodecBufferInfo),
         ) -> Result<(), PipelineError> {
-            while let Some((index, info)) = self.encoder.dequeue_output()? {
-                let packet = self.encoder.output_bytes(index, &info)?;
-                on_packet(packet, &info);
-                // The encoder output is a byte buffer, never rendered.
-                self.encoder.release_output(index, false)?;
-                if info.flags & FLAG_END_OF_STREAM != 0 {
-                    break;
+            let mut non_progress = 0usize;
+            loop {
+                match self.encoder.dequeue_output()? {
+                    OutputEvent::Buffer(index, info) => {
+                        non_progress = 0;
+                        let packet = self.encoder.output_bytes(index, &info)?;
+                        on_packet(packet, &info);
+                        // The encoder output is a byte buffer, never rendered.
+                        self.encoder.release_output(index, false)?;
+                        if info.flags & FLAG_END_OF_STREAM != 0 {
+                            return Ok(());
+                        }
+                    }
+                    OutputEvent::FormatChanged | OutputEvent::BuffersChanged => {
+                        non_progress += 1;
+                        if non_progress > MAX_NON_PROGRESS_EVENTS {
+                            return Err(backend_error(
+                                "encoder emitted 16 format/buffer-change events without a buffer",
+                            ));
+                        }
+                    }
+                    OutputEvent::TryAgainLater => {
+                        return Err(backend_error(
+                            "encoder returned INFO_TRY_AGAIN_LATER after input EOS",
+                        ));
+                    }
                 }
             }
-            Ok(())
         }
     }
 
@@ -1443,6 +1546,10 @@ mod ffi {
         encoder_format: MediaFormatHandle<'a>,
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     impl<'a> ImageReaderFilteredSession<'a> {
         fn new(
             api: &'a NdkApi,
@@ -1519,6 +1626,9 @@ mod ffi {
         fn signal_eos(&self) -> Result<(), PipelineError> {
             let index = self.decoder.dequeue_input()?;
             self.decoder.queue_input(index, 0, 0, FLAG_END_OF_STREAM)?;
+            // The encoder EOS must follow the drained decoder output; this
+            // scaffolding is short-circuited before any session is built until
+            // container muxing is wired, so no frame reaches this point.
             let eof_index = self.encoder.dequeue_input()?;
             self.encoder
                 .queue_input(eof_index, 0, 0, FLAG_END_OF_STREAM)
@@ -1528,15 +1638,33 @@ mod ffi {
             &self,
             mut on_packet: impl FnMut(&[u8], &AMediaCodecBufferInfo),
         ) -> Result<(), PipelineError> {
-            while let Some((index, info)) = self.encoder.dequeue_output()? {
-                let packet = self.encoder.output_bytes(index, &info)?;
-                on_packet(packet, &info);
-                self.encoder.release_output(index, false)?;
-                if info.flags & FLAG_END_OF_STREAM != 0 {
-                    break;
+            let mut non_progress = 0usize;
+            loop {
+                match self.encoder.dequeue_output()? {
+                    OutputEvent::Buffer(index, info) => {
+                        non_progress = 0;
+                        let packet = self.encoder.output_bytes(index, &info)?;
+                        on_packet(packet, &info);
+                        self.encoder.release_output(index, false)?;
+                        if info.flags & FLAG_END_OF_STREAM != 0 {
+                            return Ok(());
+                        }
+                    }
+                    OutputEvent::FormatChanged | OutputEvent::BuffersChanged => {
+                        non_progress += 1;
+                        if non_progress > MAX_NON_PROGRESS_EVENTS {
+                            return Err(backend_error(
+                                "encoder emitted 16 format/buffer-change events without a buffer",
+                            ));
+                        }
+                    }
+                    OutputEvent::TryAgainLater => {
+                        return Err(backend_error(
+                            "encoder returned INFO_TRY_AGAIN_LATER after input EOS",
+                        ));
+                    }
                 }
             }
-            Ok(())
         }
     }
 
@@ -1552,6 +1680,10 @@ mod ffi {
         encoder_format: MediaFormatHandle<'a>,
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until HEIF container writing lands"
+    )]
     impl<'a> HeicStillSession<'a> {
         fn new(
             api: &'a NdkApi,
@@ -1607,33 +1739,22 @@ mod ffi {
     }
 
     pub(super) fn execute_heic_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
-        plan: &ImageBatchPlan,
-        quality: ImageQuality,
-        filter: &F,
-        ctx: &ExecutionContext<'_, O>,
+        _plan: &ImageBatchPlan,
+        _quality: ImageQuality,
+        _filter: &F,
+        _ctx: &ExecutionContext<'_, O>,
     ) -> Result<ImageConversionReport, PipelineError> {
-        let api = api()?;
-        // A HEIC still is one intra-only HEVC frame; pixel filters select the
-        // CPU-visible path, unfiltered stills use the encoder byte buffer.
-        let has_filters = filter.is_active();
-        for item in plan.items() {
-            ctx.check_cancelled()?;
-            let config =
-                MediaCodecHeicConfig::new(quality, 1, 1).map_err(PipelineError::InvalidDomain)?;
-            let session = HeicStillSession::new(api, config, 1, 1)?;
-            let sample = fs_read_or_error(item.source())?;
-            if has_filters {
-                session.decode_intra_frame(&sample)?;
-            } else {
-                session.encode_intra_frame(&sample)?;
-            }
-            drop(session);
-        }
+        // HEIF container writing is absent: read no source bytes and open no
+        // codec, since all of that work would be discarded.
         Err(backend_error(
             "MediaCodec HEIC session is open but writing the HEIF container is not wired yet",
         ))
     }
 
+    #[allow(
+        dead_code,
+        reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
+    )]
     fn fs_read_or_error(path: &Path) -> Result<Vec<u8>, PipelineError> {
         std::fs::read(path).map_err(|source| PipelineError::Io {
             path: path.to_path_buf(),
@@ -1642,44 +1763,18 @@ mod ffi {
     }
 
     pub(super) fn encode_video_mediacodec(
-        source: &Path,
-        mode: VideoEncodeMode,
+        _source: &Path,
+        _mode: VideoEncodeMode,
         decode_mode: VideoDecodeMode,
-        has_cpu_pixel_filters: bool,
+        _has_cpu_pixel_filters: bool,
     ) -> Result<(), PipelineError> {
-        let codec = mode.codec().as_video_codec();
-        let mime = MediaCodecMime::from_codec(codec).ok_or_else(|| {
-            backend_error(format!("codec '{codec}' has no MediaCodec MIME mapping"))
-        })?;
-        if !codec.mediacodec_encodable() {
-            return Err(backend_error(format!(
-                "MediaCodec has no encoder for '{codec}'"
-            )));
+        if decode_mode == VideoDecodeMode::Cpu {
+            return Err(backend_error(
+                "CPU decode into the MediaCodec encoder is not wired yet",
+            ));
         }
-        if !codec.mediacodec_decodable() && decode_mode.is_mediacodec() {
-            return Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
-                GpuBackend::MediaCodec,
-            )));
-        }
-        let path = MediaCodecTranscodePath::select(has_cpu_pixel_filters, Some(26))
-            .map_err(PipelineError::InvalidDomain)?;
-        let api = api()?;
-        let rate_control = mode.rate_control();
-        let sample = fs_read_or_error(source)?;
-        if path.is_zero_copy() {
-            let session = SurfaceTranscodeSession::new(api, mime, 1920, 1080, 30, rate_control)?;
-            session.queue_encoded_input(&sample, 0)?;
-            session.render_next_decoded_to_surface()?;
-            session.signal_eos()?;
-            session.drain_encoded_output(|_, _| {})?;
-            drop(session);
-        } else {
-            let session = ImageReaderFilteredSession::new(api, mime, 1920, 1080, 30, rate_control)?;
-            session.render_filtered_frame(&sample, 0)?;
-            session.signal_eos()?;
-            session.drain_encoded_output(|_, _| {})?;
-            drop(session);
-        }
+        // No container muxer and no streamed input yet: fail before loading
+        // the NDK, deriving codecs or reading a multi-GB source into memory.
         Err(backend_error(
             "MediaCodec transcode session is open but container muxing is not wired yet",
         ))

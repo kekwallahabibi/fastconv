@@ -1,6 +1,11 @@
 # Rust build artifacts
 /target
-# The isolated UniFFI workspace owns its own lockfile and build cache.
+# The isolated UniFFI workspace owns its own build cache. Its lockfile is
+# intentionally not checked in for this change: the feature handoff requires
+# the root Cargo.lock to remain untouched and no crates/ffi/Cargo.lock to be
+# staged. The FFI crate therefore resolves from its manifest on each build,
+# while the root Cargo.lock stays the single pinned lockfile for the workspace.
+# Build cache is always local and must never be committed.
 /crates/ffi/Cargo.lock
 /crates/ffi/target
 
