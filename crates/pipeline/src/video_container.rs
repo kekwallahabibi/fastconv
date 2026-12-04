@@ -2371,6 +2371,19 @@ pub(crate) fn validate_mux_request(
     if media.tracks.is_empty() {
         return Err(container_error(path, "no tracks to mux"));
     }
+    // `mux_mkv` rejects big-endian float PCM as unrepresentable. Run that
+    // refusal here too, before an FD caller's destination is truncated.
+    if format == VideoContainerFormat::Mkv
+        && media
+            .tracks
+            .iter()
+            .any(|track| track.pcm_format == Some(PcmFormat::F32Be))
+    {
+        return Err(container_error(
+            path,
+            "big-endian float PCM cannot be stored in Matroska",
+        ));
+    }
     match format {
         VideoContainerFormat::Gif
         | VideoContainerFormat::Webp
@@ -4091,6 +4104,33 @@ mod tests {
         }
         assert_eq!(path_retained, 32 * 40);
         Ok(())
+    }
+
+    #[test]
+    fn mux_preflight_rejects_big_endian_float_pcm_for_matroska() {
+        let media = ContainerMedia {
+            tracks: vec![ContainerTrack {
+                codec: VideoCodec::Pcm,
+                width: None,
+                height: None,
+                channels: Some(2),
+                sample_rate: Some(48_000),
+                config: Vec::new(),
+                timescale: US_TIMESCALE,
+                presentation_edit: None,
+                pcm_format: Some(PcmFormat::F32Be),
+            }],
+            packets: Vec::new(),
+        };
+        let path = Path::new("float.mkv");
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mkv, &media, path).is_err(),
+            "MKV preflight accepted big-endian float PCM"
+        );
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mov, &media, path).is_ok(),
+            "MOV has a v2 `lpcm` entry and must stay remuxable"
+        );
     }
 
     #[test]
