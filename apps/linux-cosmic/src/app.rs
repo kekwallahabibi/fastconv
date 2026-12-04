@@ -212,13 +212,14 @@ impl Gui {
                 JobOutcome::Failed("job was removed before it could start".to_owned()),
             );
         };
-        let (source, target, kind, backend) = {
+        let (source, target, kind, backend, status) = {
             let job = &self.jobs[index];
             (
                 job.source.clone(),
                 job.target.clone(),
                 job.kind,
                 job.backend,
+                job.status.clone(),
             )
         };
         let format = if self.format.media_kind() == kind {
@@ -228,9 +229,13 @@ impl Gui {
         };
         // The format can change while a job is running, and a finished job can
         // be retried later. Validate the target here so a retry can never send
-        // a request format that disagrees with the stored extension.
-        let target = if target.extension().and_then(|ext| ext.to_str()) == Some(format.extension())
-        {
+        // a request format that disagrees with the stored extension. A finished
+        // row's own output is kept on disk: a retry needs a fresh name, while
+        // an ordinary queued job with an occupied destination is still rejected.
+        let extension_matches =
+            target.extension().and_then(|ext| ext.to_str()) == Some(format.extension());
+        let finished_retry = status.is_finished() && std::fs::symlink_metadata(&target).is_ok();
+        let target = if extension_matches && !finished_retry {
             target
         } else {
             let output_dir = self.output_dir.clone();
@@ -1616,6 +1621,25 @@ mod tests {
             Some("png")
         );
         assert!(gui.running);
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_a_completed_job_chooses_a_fresh_destination()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        let old_target = gui.jobs[0].target.clone();
+        std::fs::write(&old_target, b"previous output")?;
+        gui.jobs[0].status = JobStatus::Completed;
+        gui.selected = Some(0);
+
+        let _task = gui.start();
+        assert!(gui.running);
+        assert_ne!(gui.jobs[0].target, old_target);
+        assert_eq!(std::fs::read(&old_target)?, b"previous output");
+        assert_eq!(std::fs::metadata(&gui.jobs[0].target)?.len(), 0);
         Ok(())
     }
 
