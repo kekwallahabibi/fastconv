@@ -1103,10 +1103,19 @@ pub fn probe_audio_track(path: &Path, track_index: usize) -> Result<ProbedAudio,
         return Err(invalid_audio(path, "audio file is empty"));
     }
 
-    let mut file = File::open(path).map_err(|source| ProbeError::Io {
+    let file = File::open(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    probe_audio_track_opened(path, track_index, file)
+}
+
+/// Shared bounded audio probe for path- and FD-based entry points.
+pub(crate) fn probe_audio_track_opened(
+    path: &Path,
+    track_index: usize,
+    mut file: File,
+) -> Result<ProbedAudio, ProbeError> {
     let prefix = read_magic_prefix(&mut file, path)?;
 
     // Pure audio containers (including the fast `ftypM4A` path) always carry
@@ -1282,6 +1291,25 @@ pub fn probe_audio(path: &Path) -> Result<ProbedAudio, ProbeError> {
     probe_audio_track(path, 0)
 }
 
+/// Rejects a requested audio target codec that this build compiled out.
+fn reject_disabled_audio_output(path: &Path, format: AudioOutputFormat) -> Result<(), ProbeError> {
+    match format {
+        AudioOutputFormat::Aiff => {
+            ProbeError::require_feature(path, "AIFF", "audio-aiff", cfg!(feature = "audio-aiff"))
+        }
+        AudioOutputFormat::Alac => {
+            ProbeError::require_feature(path, "ALAC", "audio-alac", cfg!(feature = "audio-alac"))
+        }
+        AudioOutputFormat::Wav
+        | AudioOutputFormat::Flac
+        | AudioOutputFormat::Mp3
+        | AudioOutputFormat::Aac
+        | AudioOutputFormat::M4a
+        | AudioOutputFormat::Opus
+        | AudioOutputFormat::Ogg => Ok(()),
+    }
+}
+
 fn resolve_single_target(
     source: &Path,
     target: &Path,
@@ -1293,6 +1321,7 @@ fn resolve_single_target(
             .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'));
     if target_is_dir {
         let format = to.unwrap_or(AudioOutputFormat::Flac);
+        reject_disabled_audio_output(target, format)?;
         let stem = source
             .file_stem()
             .ok_or_else(|| invalid_audio(source, "source path has no file stem"))?;
@@ -1321,8 +1350,10 @@ fn resolve_single_target(
                 expected: explicit.extension(),
             });
         }
+        reject_disabled_audio_output(target, explicit)?;
         return Ok((target.to_path_buf(), explicit));
     }
+    reject_disabled_audio_output(target, inferred)?;
     Ok((target.to_path_buf(), inferred))
 }
 
@@ -1510,6 +1541,12 @@ pub fn prepare_audio_batch(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use fastconv_domain::AudioOptionBitrate;
@@ -1635,6 +1672,7 @@ mod tests {
         assert_eq!(detect_audio_magic(b"UNKNOWN"), None);
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn still_image_and_generic_isobmff_brands_are_not_audio_magic() {
         for brand in [
@@ -1689,6 +1727,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn probe_rejects_silent_video_and_out_of_range_tracks() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1837,6 +1876,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn detects_new_audio_magic_formats() {
         assert_eq!(
@@ -1865,6 +1905,7 @@ mod tests {
         assert_eq!(detect_audio_magic(&mp3), Some(AudioInputFormat::Mp3));
     }
 
+    #[cfg(all(feature = "audio-aiff", feature = "audio-alac"))]
     #[test]
     fn resolves_new_target_formats_and_explicit_alac() {
         let source = Path::new("track.wav");
@@ -2255,6 +2296,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn probes_canonical_pcm_wav_layout_and_rejects_noncanonical_headers() -> Result<(), String> {
         let dir = probe_temp_dir("wav-layout");
@@ -2329,6 +2371,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-aiff")]
     fn add_chunk(bytes: &mut Vec<u8>, id: [u8; 4], body: &[u8]) {
         bytes.extend_from_slice(&id);
         bytes.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_be_bytes());
@@ -2338,6 +2381,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "audio-aiff")]
     fn aiff_pcm_bytes(
         compression: Option<&[u8; 4]>,
         data: &[u8],
@@ -2376,6 +2420,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn probes_32bit_integer_and_float_wav_and_aiff() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("fastconv-probe-32bit-{}", std::process::id()));
@@ -2480,6 +2525,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn parses_codec_tokens_at_the_boundary() -> Result<(), DomainError> {
         for (raw, expected) in [
@@ -2699,6 +2745,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn resolves_codec_specific_modes_for_batches_and_directory_targets() -> Result<(), String> {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -9,6 +9,7 @@ use fastconv_domain::{
     ChromaSubsampling, CompressionLevel, ExecutionPlan, HardwareBackend, ImageBatchItem,
     ImageBatchPlan, ImageCompression, ImageConversionReport, ImageQuality, TiffCompression,
 };
+#[cfg(feature = "img-jxl")]
 use jixel::{
     EncodeConfig, EncodeError as JixelEncodeError, Speed, distance_from_quality, encode_image,
     encode_image_gray, encode_image_gray_alpha, encode_image_with_alpha,
@@ -17,7 +18,9 @@ use jpeg_encoder::{
     ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, ImageBuffer,
     JpegColorType as PlanarColorType, SamplingFactor,
 };
+#[cfg(feature = "img-tiff")]
 use tiff::encoder::{Compression as TiffEncoderCompression, DeflateLevel, TiffEncoder, colortype};
+#[cfg(feature = "img-tiff")]
 use tiff::tags::{ExtraSamples, Predictor, Tag};
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
@@ -34,19 +37,53 @@ use crate::decode::{
 };
 use crate::filter_hook::{PackedSource, SpatialFilter};
 use crate::gif::encode_gif_into;
+#[cfg(any(feature = "img-heic-dec", feature = "img-heic-enc"))]
 use crate::heic::encode_heic_into;
+#[cfg(feature = "img-ico")]
 use crate::ico::encode_ico_into;
 use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
 use crate::pnm::encode_pnm_to_writer;
 use crate::qoi::encode_qoi_into;
 use crate::staging::StagingTarget;
 
+#[cfg(not(any(feature = "img-heic-dec", feature = "img-heic-enc")))]
+fn encode_heic_into(
+    target: &Path,
+    _quality: ImageQuality,
+    _threads: usize,
+    _pixels: &[u8],
+    _decoded: DecodedFrameMeta,
+    _aux_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, PipelineError> {
+    Err(PipelineError::feature_disabled(
+        target,
+        "HEIC encoding",
+        "img-heic-enc",
+    ))
+}
+
+#[cfg(not(feature = "img-ico"))]
+fn encode_ico_into(
+    target: &Path,
+    _pixels: &[u8],
+    _decoded: DecodedFrameMeta,
+    _encoded_buf: &mut Vec<u8>,
+) -> Result<(), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        target,
+        "ICO encoding",
+        "img-ico",
+    ))
+}
+
 const STREAM_IO_BUF_BYTES: usize = 512 * 1024;
 const PNG_IDAT_CHUNK_BYTES: usize = 256 * 1024;
 // The worker's reusable TIFF sink is capped so a batch of large uncompressed
 // images cannot pin one full encoded copy per worker. 2x the decoded bytes is
 // a conservative worst case for PackBits/LZW expansion.
+#[cfg(feature = "img-tiff")]
 const MAX_TIFF_BUFFERED_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(feature = "img-tiff")]
 const TIFF_ENCODE_OVERHEAD_BOUND: usize = 1024 * 1024;
 
 /// Concrete CPU execution backend entry point.
@@ -462,7 +499,11 @@ pub(crate) struct EncodeBuffers<'a> {
 // One shared dispatch takes the target, source, encoder mode, pixels, decoded
 // metadata, reusable buffers, inner thread count, and the BMP write lock: all
 // eight are required by at least one of the twelve encoder backends.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one shared dispatch covers twelve encoder backends including their FeatureDisabled arms"
+)]
 pub(crate) fn encode_frame_pixels<O: ExecutionObserver>(
     target: &Path,
     source: &Path,
@@ -516,6 +557,7 @@ pub(crate) fn encode_frame_pixels<O: ExecutionObserver>(
             bmp_write_lock,
             observer,
         ),
+        #[cfg(feature = "img-tiff")]
         CpuImageEncoder::Tiff { compression } => encode_tiff_streaming(
             target,
             compression,
@@ -525,11 +567,24 @@ pub(crate) fn encode_frame_pixels<O: ExecutionObserver>(
             buffers.encoded,
             observer,
         ),
+        #[cfg(not(feature = "img-tiff"))]
+        CpuImageEncoder::Tiff { .. } => Err(PipelineError::feature_disabled(
+            target,
+            "TIFF encoding",
+            "img-tiff",
+        )),
+        #[cfg(feature = "img-jxl")]
         CpuImageEncoder::Jxl { compression, level } => {
             let jxl_output =
                 encode_jxl_into(target, compression, level, pixels, decoded, encode_threads)?;
             write_encoded_buffer(target, observer, &jxl_output)
         }
+        #[cfg(not(feature = "img-jxl"))]
+        CpuImageEncoder::Jxl { .. } => Err(PipelineError::feature_disabled(
+            target,
+            "JPEG XL encoding",
+            "img-jxl",
+        )),
         CpuImageEncoder::Avif {
             quality,
             level,
@@ -571,6 +626,206 @@ pub(crate) fn encode_frame_pixels<O: ExecutionObserver>(
             buffers.aux,
             observer,
         ),
+    }
+}
+
+/// Encodes one decoded image directly into a caller-owned seekable writer.
+///
+/// The FD execution boundary uses this instead of the path/staging API so it
+/// never creates a temporary file and never touches `std::env::temp_dir()`.
+/// Every format reuses the same encoder helpers as the path-based pipeline.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one shared writer sink covers twelve encoder backends including their FeatureDisabled arms"
+)]
+pub(crate) fn encode_image_to_writer<W: Write + Seek, O: ExecutionObserver>(
+    target: &Path,
+    source: &Path,
+    encoder: CpuImageEncoder,
+    pixels: &mut [u8],
+    decoded: DecodedFrameMeta,
+    buffers: &mut EncodeBuffers<'_>,
+    encode_threads: usize,
+    bmp_write_lock: &Mutex<()>,
+    observer: &O,
+    writer: &mut W,
+) -> Result<u64, PipelineError> {
+    if observer.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
+    let flush = |writer: &mut W| -> Result<(), PipelineError> {
+        writer.flush().map_err(|source| PipelineError::Io {
+            path: target.to_path_buf(),
+            source,
+        })
+    };
+    let write_buf = |writer: &mut W, bytes: &[u8]| -> Result<u64, PipelineError> {
+        if bytes.is_empty() {
+            return Err(PipelineError::EmptyOutput(target.to_path_buf()));
+        }
+        writer
+            .write_all(bytes)
+            .map_err(|source| PipelineError::Io {
+                path: target.to_path_buf(),
+                source,
+            })?;
+        flush(writer)?;
+        Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    };
+    match encoder {
+        CpuImageEncoder::Webp { compression, level } => {
+            buffers.encoded.clear();
+            encode_webp_into(target, compression, level, pixels, decoded, buffers.encoded)?;
+            write_buf(writer, buffers.encoded)
+        }
+        CpuImageEncoder::Jpeg { quality, chroma } => {
+            buffers.encoded.clear();
+            encode_jpeg_into(
+                target,
+                source,
+                quality,
+                chroma,
+                pixels,
+                decoded,
+                buffers.aux,
+                buffers.encoded,
+            )?;
+            write_buf(writer, buffers.encoded)
+        }
+        CpuImageEncoder::Qoi => {
+            buffers.encoded.clear();
+            encode_qoi_into(target, pixels, decoded, buffers.encoded)?;
+            write_buf(writer, buffers.encoded)
+        }
+        CpuImageEncoder::Png { level } => {
+            let bytes = encode_png_to_writer(target, pixels, decoded, level, &mut *writer)?;
+            flush(writer)?;
+            Ok(bytes)
+        }
+        CpuImageEncoder::Bmp => {
+            let in_place = prepare_bmp_in_place(target, pixels, decoded, buffers.aux)?;
+            let _guard = bmp_write_lock
+                .lock()
+                .map_err(|_| PipelineError::WorkerPanicked)?;
+            if let Some(header) = in_place {
+                writer
+                    .write_all(&header.bytes[..header.len])
+                    .and_then(|()| writer.write_all(pixels))
+                    .map_err(|source| PipelineError::Io {
+                        path: target.to_path_buf(),
+                        source,
+                    })?;
+                flush(writer)?;
+                Ok(header.total_bytes)
+            } else {
+                let bytes = encode_bmp_into_frame(target, pixels, decoded, buffers.bmp_frame)?;
+                let len = usize::try_from(bytes)
+                    .map_err(|_| PipelineError::EmptyOutput(target.to_path_buf()))?;
+                writer
+                    .write_all(&buffers.bmp_frame.bytes()[..len])
+                    .map_err(|source| PipelineError::Io {
+                        path: target.to_path_buf(),
+                        source,
+                    })?;
+                flush(writer)?;
+                Ok(bytes)
+            }
+        }
+        #[cfg(feature = "img-tiff")]
+        CpuImageEncoder::Tiff { compression } => {
+            // The TIFF encoder seeks backwards to patch IFD offsets, so the
+            // final stream position is the true byte length of the output file.
+            let start = writer
+                .stream_position()
+                .map_err(|source| PipelineError::Io {
+                    path: target.to_path_buf(),
+                    source,
+                })?;
+            write_tiff_image(
+                target,
+                compression,
+                pixels,
+                decoded,
+                buffers.aux,
+                &mut *writer,
+            )?;
+            flush(writer)?;
+            let end = writer
+                .stream_position()
+                .map_err(|source| PipelineError::Io {
+                    path: target.to_path_buf(),
+                    source,
+                })?;
+            let bytes = end.saturating_sub(start);
+            if bytes == 0 {
+                return Err(PipelineError::EmptyOutput(target.to_path_buf()));
+            }
+            Ok(bytes)
+        }
+        #[cfg(not(feature = "img-tiff"))]
+        CpuImageEncoder::Tiff { .. } => Err(PipelineError::feature_disabled(
+            target,
+            "TIFF encoding",
+            "img-tiff",
+        )),
+        #[cfg(feature = "img-jxl")]
+        CpuImageEncoder::Jxl { compression, level } => {
+            let bytes =
+                encode_jxl_into(target, compression, level, pixels, decoded, encode_threads)?;
+            write_buf(writer, &bytes)
+        }
+        #[cfg(not(feature = "img-jxl"))]
+        CpuImageEncoder::Jxl { .. } => Err(PipelineError::feature_disabled(
+            target,
+            "JPEG XL encoding",
+            "img-jxl",
+        )),
+        CpuImageEncoder::Avif {
+            quality,
+            level,
+            chroma,
+            threads,
+        } => {
+            buffers.encoded.clear();
+            encode_avif_into(AvifEncodeRequest {
+                target,
+                quality,
+                level,
+                chroma,
+                threads: threads.max(encode_threads),
+                pixels,
+                decoded,
+                encoded_buf: buffers.encoded,
+            })?;
+            write_buf(writer, buffers.encoded)
+        }
+        CpuImageEncoder::Gif => {
+            buffers.encoded.clear();
+            encode_gif_into(target, pixels, decoded, buffers.aux, buffers.encoded)?;
+            write_buf(writer, buffers.encoded)
+        }
+        CpuImageEncoder::Ico => {
+            buffers.encoded.clear();
+            encode_ico_into(target, pixels, decoded, buffers.encoded)?;
+            write_buf(writer, buffers.encoded)
+        }
+        CpuImageEncoder::Pnm => {
+            let bytes = encode_pnm_to_writer(target, pixels, decoded, buffers.aux, &mut *writer)?;
+            flush(writer)?;
+            Ok(bytes)
+        }
+        CpuImageEncoder::Heic { quality } => {
+            let bytes = encode_heic_into(
+                target,
+                quality,
+                encode_threads,
+                pixels,
+                decoded,
+                buffers.aux,
+            )?;
+            write_buf(writer, &bytes)
+        }
     }
 }
 
@@ -1179,6 +1434,7 @@ fn encode_jpeg_into(
     }
 }
 
+#[cfg(feature = "img-tiff")]
 fn expand_la8_to_rgba(
     target: &Path,
     pixels: &[u8],
@@ -1209,6 +1465,7 @@ fn expand_la8_to_rgba(
     Ok(needed)
 }
 
+#[cfg(feature = "img-tiff")]
 fn tiff_encoder_settings(compression: TiffCompression) -> (TiffEncoderCompression, Predictor) {
     match compression {
         TiffCompression::Deflate { level } => {
@@ -1228,6 +1485,7 @@ fn tiff_encoder_settings(compression: TiffCompression) -> (TiffEncoderCompressio
     }
 }
 
+#[cfg(feature = "img-tiff")]
 const fn tiff_use_buffered_sink(pixels_len: usize) -> bool {
     pixels_len
         .saturating_mul(2)
@@ -1235,6 +1493,7 @@ const fn tiff_use_buffered_sink(pixels_len: usize) -> bool {
         <= MAX_TIFF_BUFFERED_BYTES
 }
 
+#[cfg(feature = "img-tiff")]
 fn write_tiff_image<W: Write + Seek>(
     target: &Path,
     compression: TiffCompression,
@@ -1301,6 +1560,7 @@ fn write_tiff_image<W: Write + Seek>(
     Ok(())
 }
 
+#[cfg(feature = "img-tiff")]
 fn encode_tiff_streaming<O: ExecutionObserver>(
     target: &Path,
     compression: TiffCompression,
@@ -1364,6 +1624,7 @@ fn encode_tiff_streaming<O: ExecutionObserver>(
     Ok(bytes)
 }
 
+#[cfg(feature = "img-jxl")]
 const fn jxl_speed(level: CompressionLevel) -> Speed {
     match level {
         CompressionLevel::Fast => Speed::Fastest,
@@ -1372,6 +1633,7 @@ const fn jxl_speed(level: CompressionLevel) -> Speed {
     }
 }
 
+#[cfg(feature = "img-jxl")]
 fn encode_jxl_into(
     target: &Path,
     compression: ImageCompression,
@@ -1411,13 +1673,21 @@ fn encode_jxl_into(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{encode_bmp_streaming, encode_png_streaming, encode_png_to_writer};
     use crate::PipelineError;
     use crate::bmp::BmpFrameScratch;
     use crate::decode::{DecodedFrameMeta, DecodedPixelFormat};
     use crate::observer::NoopObserver;
-    use fastconv_domain::{CompressionLevel, ImageQuality, TiffCompression};
+    #[cfg(feature = "img-tiff")]
+    use fastconv_domain::TiffCompression;
+    use fastconv_domain::{CompressionLevel, ImageQuality};
     use std::env;
     use std::fs;
     use std::io::{self, Write};
@@ -1428,6 +1698,7 @@ mod tests {
 
     static CPU_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(feature = "img-tiff")]
     #[test]
     fn tiff_sink_budget_keeps_4k_buffered_and_streams_8k() {
         // 4K RGB/RGBA must keep the fast cursor path used by the benchmark.
@@ -1538,6 +1809,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn staged_png_and_bmp_outputs_do_not_widen_private_permissions()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1595,6 +1867,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn failed_png_and_bmp_streaming_preserves_existing_destination()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1658,6 +1931,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-tiff")]
     #[test]
     fn tiff_streaming_roundtrips_through_zero_copy_decoder()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1766,6 +2040,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-tiff")]
     #[test]
     fn tiff_rejects_a_pixel_buffer_shorter_than_declared() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1801,6 +2076,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-tiff")]
     #[test]
     fn tiff_all_compression_modes_roundtrip_and_declare_their_tag()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1896,6 +2172,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn jxl_encodes_lossless_and_lossy_roundtrips() -> Result<(), Box<dyn std::error::Error>> {
         use super::encode_jxl_into;

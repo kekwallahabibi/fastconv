@@ -535,6 +535,12 @@ pub fn prepare_frame_sequence_with_hardware_and_scale(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{natural_cmp_bytes, natural_cmp_str};
     use crate::ProbeError;
@@ -662,6 +668,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn probes_alpha_signals_across_image_formats() -> Result<(), ProbeError> {
         let root = temp_dir("alpha")?;

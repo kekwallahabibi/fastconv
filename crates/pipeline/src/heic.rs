@@ -13,6 +13,7 @@
 use std::path::Path;
 
 use fastconv_domain::ImageQuality;
+#[cfg(feature = "img-heic-enc")]
 use heifer::EncodeOptions;
 use heifer::heifer_isobmff::boxes::FileType;
 
@@ -22,6 +23,7 @@ use crate::decode::{DecodeTargetHint, DecodedFrameMeta, DecodedPixelFormat};
 // Half of heifer's default 2^28-pixel limit, matching the probe budget.
 const MAX_HEIC_DECODE_PIXELS: u64 = 128 * 1024 * 1024;
 
+#[cfg(feature = "img-heic-enc")]
 const fn pixel_channels(format: DecodedPixelFormat) -> u64 {
     match format {
         DecodedPixelFormat::L8 => 1,
@@ -31,6 +33,7 @@ const fn pixel_channels(format: DecodedPixelFormat) -> u64 {
     }
 }
 
+#[cfg(feature = "img-heic-enc")]
 fn encode_error(target: &Path, reason: impl Into<String>) -> PipelineError {
     PipelineError::EncodeFailed {
         path: target.to_path_buf(),
@@ -38,6 +41,7 @@ fn encode_error(target: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
+#[cfg(feature = "img-heic-enc")]
 /// Validates decoder output before handing pixels to `heifer`. Geometry admission
 /// (pixel and per-worker expansion budgets) is checked once in `probe` on the media
 /// header; here we only verify the decoder produced a buffer matching its metadata.
@@ -70,6 +74,7 @@ fn validate_input(
     Ok(())
 }
 
+#[cfg(feature = "img-heic-enc")]
 /// Expands grayscale into RGB in `aux_buf`, reusing the allocation across images.
 fn expand_l8_to_rgb(
     target: &Path,
@@ -92,6 +97,7 @@ fn expand_l8_to_rgb(
     Ok(needed)
 }
 
+#[cfg(feature = "img-heic-enc")]
 /// Expands grayscale-alpha into RGBA in `aux_buf`, reusing the allocation across images.
 fn expand_la8_to_rgba(
     target: &Path,
@@ -121,6 +127,7 @@ fn expand_la8_to_rgba(
     Ok(needed)
 }
 
+#[cfg(feature = "img-heic-enc")]
 /// Encodes one decoded image into a HEIC file. The returned buffer is non-empty
 /// and starts with the ISOBMFF `ftypheic` box written by `heifer`.
 ///
@@ -170,6 +177,22 @@ pub(crate) fn encode_heic_into(
         return Err(PipelineError::EmptyOutput(target.to_path_buf()));
     }
     Ok(encoded)
+}
+
+#[cfg(not(feature = "img-heic-enc"))]
+pub(crate) fn encode_heic_into(
+    target: &Path,
+    _quality: ImageQuality,
+    _threads: usize,
+    _pixels: &[u8],
+    _decoded: DecodedFrameMeta,
+    _aux_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, PipelineError> {
+    Err(PipelineError::feature_disabled(
+        target,
+        "HEIC encoding",
+        "img-heic-enc",
+    ))
 }
 
 fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
@@ -338,6 +361,12 @@ pub(crate) fn decode_heic_slice_into(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{decode_heic_slice_into, encode_heic_into};
     use crate::decode::{
@@ -429,6 +458,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn rgb_and_opaque_rgba_roundtrip_without_expansion() -> Result<(), PipelineError> {
         let (width, height) = (64_u32, 48_u32);
@@ -470,6 +500,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn l8_and_la8_expand_and_preserve_alpha() -> Result<(), PipelineError> {
         let (width, height) = (53_u32, 37_u32);
@@ -537,6 +568,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn odd_and_tiled_dimensions_with_monotonic_quality() -> Result<(), PipelineError> {
         let mut aux = Vec::new();
@@ -566,6 +598,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn rejects_zero_dimensions_and_mismatched_buffer() {
         let mut aux = Vec::new();
@@ -719,6 +752,8 @@ mod tests {
         Ok(total / samples)
     }
 
+    #[cfg(feature = "img-tiff")]
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn heic_roundtrips_to_every_cpu_still_format() -> Result<(), Box<dyn std::error::Error>> {
         let root = e2e_temp_dir()?;
@@ -772,6 +807,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-tiff")]
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn heic_alpha_roundtrips_with_odd_clap_dimensions_and_jpeg_rejects_alpha()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -851,6 +888,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn heic_decode_rejects_animated_and_sequence_brands() -> Result<(), PipelineError> {
         let mut aux = Vec::new();

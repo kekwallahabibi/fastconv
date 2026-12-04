@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod fd;
 pub mod frames;
 pub mod hardware;
 pub mod image;
@@ -10,6 +11,10 @@ pub use audio::{
     AudioEncodingRequest, ProbedAudio, parse_audio_bit_depth, parse_audio_bitrate,
     parse_audio_codec, parse_audio_encoding_request, parse_audio_track, prepare_audio_batch,
     probe_audio, probe_audio_track,
+};
+pub use fd::{
+    ValidatedInputFd, ValidatedOutputFd, probe_audio_fd, probe_image_fd, probe_image_with_alpha_fd,
+    probe_video_fd, validate_fd_pair,
 };
 pub use frames::prepare_frame_extraction;
 pub use hardware::detect_host_hardware;
@@ -87,6 +92,14 @@ pub enum ProbeError {
         path: PathBuf,
         expected: &'static str,
     },
+    /// A format/container is recognised but was compiled out of this build.
+    /// Carries the Cargo feature that must be enabled instead of pretending the
+    /// input is corrupt or silently choosing another decoder.
+    FeatureDisabled {
+        path: PathBuf,
+        format: &'static str,
+        feature: &'static str,
+    },
     UnresolvedParentComponent(PathBuf),
     /// A `convert` invocation does not map to exactly one explicit pipeline.
     SmartConvertAmbiguous {
@@ -109,6 +122,10 @@ pub enum ProbeError {
 }
 
 impl fmt::Display for ProbeError {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one explicit diagnostic arm per boundary error variant"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
@@ -187,6 +204,15 @@ impl fmt::Display for ProbeError {
                 "unsupported target extension for '{}' (expected {expected})",
                 path.display()
             ),
+            Self::FeatureDisabled {
+                path,
+                format,
+                feature,
+            } => write!(
+                f,
+                "{format} support is not compiled into this build of fastconv; rebuild with the '{feature}' feature to process '{}'",
+                path.display()
+            ),
             Self::UnresolvedParentComponent(path) => write!(
                 f,
                 "cannot resolve '..' through a missing directory in '{}'",
@@ -226,6 +252,7 @@ impl Error for ProbeError {
             | Self::EmptyVideoDirectory(_)
             | Self::InvalidAudio { .. }
             | Self::UnsupportedTargetFormat { .. }
+            | Self::FeatureDisabled { .. }
             | Self::StackTargetIsDirectory(_)
             | Self::ConflictingStackTargetFormat { .. }
             | Self::StackFrameDimensionMismatch { .. }
@@ -238,6 +265,50 @@ impl Error for ProbeError {
 }
 
 impl ProbeError {
+    /// Rejects a format that was detected or requested but compiled out.
+    ///
+    /// `enabled` must be a `cfg!(feature = "...")` expression at the call site
+    /// so the check folds to a constant in release builds.
+    pub(crate) fn require_feature(
+        path: &Path,
+        format: &'static str,
+        feature: &'static str,
+        enabled: bool,
+    ) -> Result<(), Self> {
+        if enabled {
+            Ok(())
+        } else {
+            Err(Self::feature_disabled(path, format, feature))
+        }
+    }
+
+    /// Builds the explicit "compiled out" error used whenever a recognised
+    /// format is unavailable in this build. Never a silent fallback.
+    #[cfg_attr(
+        all(
+            feature = "img-ico",
+            feature = "img-bmp",
+            feature = "img-pnm",
+            feature = "img-tiff",
+            feature = "img-qoi",
+            feature = "img-jxl",
+            feature = "img-avif",
+            feature = "img-heic"
+        ),
+        allow(dead_code, reason = "called only by compiled-out format stubs")
+    )]
+    pub(crate) fn feature_disabled(
+        path: &Path,
+        format: &'static str,
+        feature: &'static str,
+    ) -> Self {
+        Self::FeatureDisabled {
+            path: path.to_path_buf(),
+            format,
+            feature,
+        }
+    }
+
     pub(crate) fn requires_to_for_video_directory() -> Self {
         Self::InvalidVideo {
             path: PathBuf::new(),
@@ -354,6 +425,12 @@ pub fn prepare_request(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{ProbeError, available_cpu_threads, canonical_or_parent, validate_source_file};
     use std::path::Path;

@@ -30,17 +30,20 @@ use fastconv_domain::{
 };
 
 use crate::PipelineError;
+#[cfg(feature = "img-avif-dec")]
 use crate::avif_anim::decode_avif_frames_streaming_pixels_ctrl;
 use crate::bmp::BmpFrameScratch;
 use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_frame_pixels};
 use crate::decode::DecodedPixelFormat;
 use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
+#[cfg(feature = "img-heic-dec")]
 use crate::heic_anim::decode_heic_frames_streaming_pixels_ctrl;
 use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+#[cfg(feature = "img-jxl")]
+use crate::video_anim::decode_jxl_frames_streaming_pixels_ctrl;
 use crate::video_anim::{
     decode_apng_frames_streaming_pixels_ctrl, decode_gif_frames_streaming_pixels_ctrl,
-    decode_jxl_frames_streaming_pixels_ctrl, decode_webp_frames_streaming_pixels_ctrl,
-    nv12_to_rgb8_into,
+    decode_webp_frames_streaming_pixels_ctrl, nv12_to_rgb8_into,
 };
 use crate::video_codecs::{decode_video_track_streaming_ctrl, nv12_buffer_len};
 use crate::video_container::demux_video;
@@ -1381,10 +1384,13 @@ fn decode_animation<O: ExecutionObserver>(
     // frame buffer. Both must coexist with an emitted frame, so charge a
     // quarter and a half of the pool respectively.
     let max_apng_canvas_bytes = pool.limit / 4;
+    #[cfg_attr(not(feature = "img-jxl"), allow(unused_variables))]
     let max_jxl_frame_bytes = pool.limit / 2;
     // AVIF/HEIC decode into a reusable packed frame, so one frame buffer must
     // coexist with an emitted frame: charge half the pool like JXL.
+    #[cfg_attr(not(feature = "img-avif-dec"), allow(unused_variables))]
     let max_avif_frame_bytes = pool.limit / 2;
+    #[cfg_attr(not(feature = "img-heic-dec"), allow(unused_variables))]
     let max_heic_frame_bytes = pool.limit / 2;
     let mut frame_index = 0_u64;
     let mut anim_canvas_hold: Option<ExternalHold<'_>> = None;
@@ -1502,11 +1508,19 @@ fn decode_animation<O: ExecutionObserver>(
                 emit_anim_frame(info, pixels, false)
             },
         ),
+        #[cfg(feature = "img-jxl")]
         VideoContainerFormat::Jxl => {
             decode_jxl_frames_streaming_pixels_ctrl(source, max_jxl_frame_bytes, |info, pixels| {
                 emit_anim_frame(info, pixels, true)
             })
         }
+        #[cfg(not(feature = "img-jxl"))]
+        VideoContainerFormat::Jxl => Err(PipelineError::feature_disabled(
+            source,
+            "JPEG XL frame extraction",
+            "img-jxl",
+        )),
+        #[cfg(feature = "img-avif-dec")]
         VideoContainerFormat::Avif => {
             // A tiled still AVIF reports composed dimensions in `ftyp`/`ispe`,
             // but the sequence decoder's still branch would hand the grid
@@ -1571,11 +1585,24 @@ fn decode_animation<O: ExecutionObserver>(
                 |info, pixels| emit_anim_frame(info, pixels, true),
             )
         }
+        #[cfg(not(feature = "img-avif-dec"))]
+        VideoContainerFormat::Avif => Err(PipelineError::feature_disabled(
+            source,
+            "AVIF frame extraction",
+            "img-avif-dec",
+        )),
+        #[cfg(feature = "img-heic-dec")]
         VideoContainerFormat::Heic => decode_heic_frames_streaming_pixels_ctrl(
             source,
             max_heic_frame_bytes,
             |info, pixels| emit_anim_frame(info, pixels, true),
         ),
+        #[cfg(not(feature = "img-heic-dec"))]
+        VideoContainerFormat::Heic => Err(PipelineError::feature_disabled(
+            source,
+            "HEIC frame extraction",
+            "img-heic-dec",
+        )),
         _ => Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: "not an animation container".to_owned(),
@@ -2362,6 +2389,12 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{
         EncodedDims, FilterAdmission, FrameEmitter, FrameExtractionPlan, FrameJob,
@@ -2532,6 +2565,7 @@ mod tests {
         ]
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn extracts_mp4_frames_with_deterministic_names() -> Result<(), Box<dyn Error>> {
         let root = temp_root("mp4")?;
@@ -2761,6 +2795,7 @@ mod tests {
         assert_eq!(*guard, Some((1009, (32, 24))));
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn filtered_extraction_reports_encoded_dimensions() -> Result<(), Box<dyn Error>> {
         let root = temp_root("filtered-dims")?;
@@ -2804,6 +2839,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-jxl", feature = "img-tiff", feature = "img-ico"))]
     #[test]
     fn extracts_all_twelve_image_formats_from_mkv() -> Result<(), Box<dyn Error>> {
         let root = temp_root("formats")?;
@@ -2832,6 +2868,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn extracts_every_fps_and_range_selections() -> Result<(), Box<dyn Error>> {
         let root = temp_root("selection")?;
@@ -2980,6 +3017,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn extracts_apng_and_jxl_animations_into_png() -> Result<(), Box<dyn Error>> {
         let root = temp_root("apng-jxl-frames")?;
@@ -3018,6 +3057,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn decode_animation_enforces_apng_and_jxl_pool_budgets() -> Result<(), Box<dyn Error>> {
         let root = temp_root("apng-jxl-budget")?;
@@ -3155,6 +3196,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn extracts_frames_from_all_six_video_containers() -> Result<(), Box<dyn Error>> {
         let root = temp_root("all-containers")?;
@@ -3762,6 +3805,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn decode_video_enforces_pooled_nv12_and_rgb_budget_end_to_end() -> Result<(), Box<dyn Error>> {
         let root = temp_root("video-budget")?;
@@ -3835,6 +3879,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn decode_video_charges_mjpeg_decoder_rgb_to_aggregate_budget() -> Result<(), Box<dyn Error>> {
         let root = temp_root("mjpeg-budget")?;
@@ -3909,6 +3954,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn ctrl_decode_stops_after_callback_break() -> Result<(), Box<dyn Error>> {
         let root = temp_root("ctrl-stop")?;
@@ -3942,6 +3988,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn end_zero_extracts_only_the_first_frame() -> Result<(), Box<dyn Error>> {
         let root = temp_root("end-zero")?;

@@ -6,16 +6,36 @@
 //! between codecs or bit depths.
 
 use std::borrow::Cow;
+#[cfg(feature = "video-cpu-h265-dec")]
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
+#[cfg_attr(
+    not(any(
+        feature = "video-cpu-h264-enc",
+        feature = "video-cpu-vp9-enc",
+        feature = "video-cpu-av1-enc"
+    )),
+    allow(
+        unused_imports,
+        reason = "quality type is used by gated encoders and shared test helpers"
+    )
+)]
 use fastconv_domain::{VideoCodec, VideoQuality};
 #[cfg(test)]
+#[allow(
+    unused_imports,
+    reason = "rate-control helper is used only by feature-gated video tests"
+)]
 use fastconv_domain::{VideoEncodeMode, VideoRateControl};
+#[cfg(feature = "video-cpu-av1-dec")]
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
+#[cfg(feature = "video-cpu-h264-dec")]
 use rusty_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
+#[cfg(feature = "video-cpu-h265-dec")]
 use rusty_h265::Decoder as HevcDecoder;
+#[cfg(feature = "video-cpu-vp9-dec")]
 use rusty_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 use yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 use zune_jpeg::JpegDecoder;
@@ -26,11 +46,17 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use crate::PipelineError;
 #[cfg(test)]
 use crate::filter_hook::RationalFps;
+#[cfg(feature = "video-cpu-h264-enc")]
+use crate::video_bitstream::is_h264_keyframe_annex_b;
 use crate::video_bitstream::{
     avcc_to_annex_b, extract_av1c_from_obu, extract_avcc_from_annex_b, extract_hvcc_from_annex_b,
-    hvcc_to_annex_b, is_h264_keyframe_annex_b,
+    hvcc_to_annex_b,
 };
 #[cfg(test)]
+#[allow(
+    unused_imports,
+    reason = "test-only timescale helper is used by feature-gated video tests"
+)]
 use crate::video_container::US_TIMESCALE;
 use crate::video_container::{ContainerPacket, ContainerTrack};
 
@@ -93,6 +119,27 @@ fn encode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
+/// A recognised codec that is not compiled in must never look like a corrupt
+/// bitstream or silently fall back to another decoder.
+fn disabled_video_codec(path: &Path, codec: VideoCodec) -> PipelineError {
+    let feature = match codec {
+        VideoCodec::H264 => "video-cpu-h264-dec",
+        VideoCodec::Hevc => "video-cpu-h265-dec",
+        VideoCodec::Av1 => "video-cpu-av1-dec",
+        VideoCodec::Vp9 => "video-cpu-vp9-dec",
+        VideoCodec::Jxl => "img-jxl",
+        VideoCodec::Avif => "img-avif-dec",
+        VideoCodec::Heic => "img-heic-dec",
+        _ => {
+            return decode_error(
+                path,
+                format!("codec {codec} is not a supported video decoder"),
+            );
+        }
+    };
+    PipelineError::feature_disabled(path, "video decoding", feature)
+}
+
 /// Decode order: increasing DTS, then PTS as a tie-breaker.
 fn decode_order(packets: &[ContainerPacket]) -> Vec<&ContainerPacket> {
     let mut ordered: Vec<&ContainerPacket> = packets.iter().collect();
@@ -100,6 +147,12 @@ fn decode_order(packets: &[ContainerPacket]) -> Vec<&ContainerPacket> {
     ordered
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 fn median_duration(packets: &[ContainerPacket]) -> u64 {
     let mut durations: Vec<u64> = packets
         .iter()
@@ -135,6 +188,13 @@ fn require_even(path: &Path, width: u32, height: u32) -> Result<(), PipelineErro
 // Every plane's geometry is passed explicitly so extraction needs no wrapper type.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(test, feature = "video-cpu-av1-dec"))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 fn copy_plane_u16(
     src: &[u16],
     stride: usize,
@@ -171,6 +231,7 @@ fn copy_plane_u16(
 // Every plane's geometry is passed explicitly so extraction needs no wrapper type.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(test, feature = "video-cpu-vp9-dec"))]
 fn copy_plane_u8(
     src: &[u8],
     stride: usize,
@@ -433,7 +494,7 @@ fn mjpeg_decode_rgb(
     Ok((info.width, info.height))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "video-cpu-h264-dec"))]
 fn h264_frame(frame: H264YuvFrame, pts_us: i64, duration_us: u64) -> Yuv420Frame {
     Yuv420Frame {
         width: u32::try_from(frame.width).unwrap_or(u32::MAX),
@@ -447,7 +508,7 @@ fn h264_frame(frame: H264YuvFrame, pts_us: i64, duration_us: u64) -> Yuv420Frame
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "video-cpu-h265-dec"))]
 fn hevc_frame(
     frame: &rusty_h265::Frame,
     pts_us: i64,
@@ -525,6 +586,7 @@ fn hevc_frame(
 /// Maps a picture's presentation timestamp to the source packet that produced
 /// it. A reordered picture can surface while a different access unit is being
 /// pushed, so the current packet is not necessarily its source.
+#[cfg(feature = "video-cpu-h265-dec")]
 fn hevc_pts_to_packet(packets: &[ContainerPacket]) -> HashMap<i64, usize> {
     let mut mapping = HashMap::with_capacity(packets.len());
     for (index, packet) in packets.iter().enumerate() {
@@ -536,10 +598,12 @@ fn hevc_pts_to_packet(packets: &[ContainerPacket]) -> HashMap<i64, usize> {
 /// Uses the decoded picture's own timestamp when the decoder supplies one,
 /// falling back to the access unit being pushed (or the next expected
 /// presentation time while flushing) only when the picture has none.
+#[cfg(feature = "video-cpu-h265-dec")]
 fn hevc_picture_pts(frame: &rusty_h265::Frame, fallback: i64) -> i64 {
     frame.pts.unwrap_or(fallback)
 }
 
+#[cfg(feature = "video-cpu-h265-dec")]
 fn hevc_picture_duration(
     pts: i64,
     packets: &[ContainerPacket],
@@ -552,7 +616,13 @@ fn hevc_picture_duration(
         .map_or(fallback, |packet| packet.duration)
 }
 
-#[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
+#[cfg(all(test, feature = "video-cpu-av1-dec"))]
 fn av1_frame(
     frame: &rav1d_safe::src::managed::Frame,
     pts_us: i64,
@@ -653,7 +723,7 @@ fn av1_frame(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "video-cpu-vp9-dec"))]
 fn vp9_plane(
     src: &[u8],
     stride: usize,
@@ -685,7 +755,7 @@ fn vp9_plane(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "video-cpu-vp9-dec"))]
 fn vp9_frame(
     frame: &Vp9DecodedFrame,
     duration_us: u64,
@@ -731,6 +801,7 @@ fn vp9_frame(
 /// Used by the H.264 reorder buffer so a buffered frame is emitted only once no
 /// later decode-order packet (including open-GOP leading pictures after a
 /// sync-marked frame) can precede it in presentation order.
+#[cfg(feature = "video-cpu-h264-dec")]
 fn suffix_min_pts(ordered: &[&ContainerPacket]) -> Vec<i64> {
     let mut suffix = vec![0_i64; ordered.len()];
     let mut running_min = i64::MAX;
@@ -745,7 +816,7 @@ fn suffix_min_pts(ordered: &[&ContainerPacket]) -> Vec<i64> {
 /// any remaining decode-order packet. At the 16-frame DPB cap an unproven
 /// order is rejected explicitly instead of emitting a frame a later picture
 /// could still precede.
-#[cfg(test)]
+#[cfg(all(test, feature = "video-cpu-h264-dec"))]
 fn drain_ready_h264_reorder_vec(
     path: &Path,
     reorder: &mut Vec<Yuv420Frame>,
@@ -775,12 +846,13 @@ fn drain_ready_h264_reorder_vec(
 }
 
 /// Emits remaining buffered H.264 frames in presentation order at EOF.
-#[cfg(test)]
+#[cfg(all(test, feature = "video-cpu-h264-dec"))]
 fn flush_h264_reorder_vec(reorder: &mut Vec<Yuv420Frame>, frames: &mut Vec<Yuv420Frame>) {
     reorder.sort_by_key(|frame| frame.pts_us);
     frames.append(reorder);
 }
 
+#[cfg(feature = "video-cpu-h264-dec")]
 fn has_b_frame_reordering(ordered: &[&ContainerPacket]) -> bool {
     ordered.windows(2).any(|pair| pair[1].pts < pair[0].pts)
 }
@@ -789,6 +861,12 @@ fn has_b_frame_reordering(ordered: &[&ContainerPacket]) -> bool {
 /// frames. Every failure is explicit; unsupported codecs are rejected.
 // One branch per codec keeps decode-order and timestamp handling explicit.
 #[allow(clippy::too_many_lines)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_video_track(
     path: &Path,
@@ -798,6 +876,7 @@ pub(crate) fn decode_video_track(
     let ordered = decode_order(packets);
     let track_color = source_color(track, &ordered);
     let decoded = match track.codec {
+        #[cfg(feature = "video-cpu-h264-dec")]
         VideoCodec::H264 => {
             let mut decoder = H264Decoder::new();
             let mut frames = Vec::with_capacity(ordered.len());
@@ -831,6 +910,7 @@ pub(crate) fn decode_video_track(
             }
             Ok(frames)
         }
+        #[cfg(feature = "video-cpu-h265-dec")]
         VideoCodec::Hevc => {
             let mut decoder = HevcDecoder::new();
             let mut frames = Vec::with_capacity(ordered.len());
@@ -877,6 +957,7 @@ pub(crate) fn decode_video_track(
             }
             Ok(frames)
         }
+        #[cfg(feature = "video-cpu-av1-dec")]
         VideoCodec::Av1 => {
             // `Av1Decoder::new()` uses rav1d-safe's default settings, which are
             // `Strictness::Strict` since 0.6 (0.5 defaulted to lenient). Keep it:
@@ -914,6 +995,7 @@ pub(crate) fn decode_video_track(
             }
             Ok(frames)
         }
+        #[cfg(feature = "video-cpu-vp9-dec")]
         VideoCodec::Vp9 => {
             let mut decoder = Vp9Decoder::new();
             let mut frames = Vec::with_capacity(ordered.len());
@@ -983,22 +1065,36 @@ pub(crate) fn decode_video_track(
             path,
             crate::video_anim::ANIM_DECODED_BUDGET,
         ),
+        #[cfg(feature = "img-jxl")]
         VideoCodec::Jxl => crate::video_anim::decode_jxl_frames_yuv420(
             path,
             crate::video_anim::ANIM_DECODED_BUDGET,
         ),
+        #[cfg(feature = "img-avif-dec")]
         VideoCodec::Avif => crate::avif_anim::decode_avif_frames_yuv420(
             path,
             crate::video_anim::ANIM_DECODED_BUDGET,
         ),
+        #[cfg(feature = "img-heic-dec")]
         VideoCodec::Heic => crate::heic_anim::decode_heic_frames_yuv420(
             path,
             crate::video_anim::ANIM_DECODED_BUDGET,
         ),
-        other => Err(decode_error(
-            path,
-            format!("codec {other} is not a supported video decoder"),
-        )),
+        #[cfg(not(feature = "video-cpu-h264-dec"))]
+        VideoCodec::H264 => Err(disabled_video_codec(path, VideoCodec::H264)),
+        #[cfg(not(feature = "video-cpu-h265-dec"))]
+        VideoCodec::Hevc => Err(disabled_video_codec(path, VideoCodec::Hevc)),
+        #[cfg(not(feature = "video-cpu-av1-dec"))]
+        VideoCodec::Av1 => Err(disabled_video_codec(path, VideoCodec::Av1)),
+        #[cfg(not(feature = "video-cpu-vp9-dec"))]
+        VideoCodec::Vp9 => Err(disabled_video_codec(path, VideoCodec::Vp9)),
+        #[cfg(not(feature = "img-jxl"))]
+        VideoCodec::Jxl => Err(disabled_video_codec(path, VideoCodec::Jxl)),
+        #[cfg(not(feature = "img-avif-dec"))]
+        VideoCodec::Avif => Err(disabled_video_codec(path, VideoCodec::Avif)),
+        #[cfg(not(feature = "img-heic-dec"))]
+        VideoCodec::Heic => Err(disabled_video_codec(path, VideoCodec::Heic)),
+        other => Err(disabled_video_codec(path, other)),
     };
     let mut frames = decoded?;
     // The streaming path applies the signalled track colour to every frame;
@@ -1018,13 +1114,29 @@ pub(crate) fn decode_video_track(
 mod streaming {
     use std::ops::ControlFlow;
 
+    #[cfg(feature = "video-cpu-h264-dec")]
+    use super::avcc_to_annex_b;
+    #[cfg(feature = "video-cpu-h264-dec")]
+    use super::has_b_frame_reordering;
+    #[cfg(feature = "video-cpu-h265-dec")]
+    use super::hvcc_to_annex_b;
+    #[cfg(feature = "video-cpu-av1-dec")]
+    use super::{Av1Decoder, Av1Planes, PixelLayout};
+    #[allow(
+        unused_imports,
+        reason = "video helpers are used only by feature-gated tests"
+    )]
     use super::{
-        Av1Decoder, Av1Planes, ContainerPacket, ContainerTrack, DecodedFrameInfo, H264Decoder,
-        H264YuvFrame, HevcDecoder, Path, PipelineError, PixelLayout, VideoCodec, Vp9DecodedFrame,
-        Vp9Decoder, Vp9Error, YuvColor, YuvMatrix, YuvRange, avcc_to_annex_b, decode_error,
-        decode_order, has_b_frame_reordering, hevc_picture_duration, hevc_picture_pts,
-        hevc_pts_to_packet, hvcc_to_annex_b, median_duration, mjpeg_decode_rgb, source_color,
+        ContainerPacket, ContainerTrack, DecodedFrameInfo, Path, PipelineError, VideoCodec,
+        YuvColor, YuvMatrix, YuvRange, decode_error, decode_order, disabled_video_codec,
+        median_duration, mjpeg_decode_rgb, source_color,
     };
+    #[cfg(feature = "video-cpu-h264-dec")]
+    use super::{H264Decoder, H264YuvFrame};
+    #[cfg(feature = "video-cpu-h265-dec")]
+    use super::{HevcDecoder, hevc_picture_duration, hevc_picture_pts, hevc_pts_to_packet};
+    #[cfg(feature = "video-cpu-vp9-dec")]
+    use super::{Vp9DecodedFrame, Vp9Decoder, Vp9Error};
 
     type PackFn<'a> = dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError> + 'a;
 
@@ -1034,6 +1146,12 @@ mod streaming {
     /// Kept as a pure helper so the streaming GPU path and CPU path share one
     /// definition of "fps" derived from container timing. Only the optional
     /// NVENC backend consumes it in a non-test build.
+    #[allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+    )]
     #[cfg(test)]
     pub(crate) fn estimate_video_fps_from_packets(packets: &[ContainerPacket]) -> u32 {
         let duration = median_duration(packets).max(1);
@@ -1077,6 +1195,12 @@ mod streaming {
     /// Rows are written sequentially into `dst` and padding bytes past `width`
     /// are never touched; the caller zeroes the buffer once at allocation. Every
     /// row writer receives a slice covering exactly `width` bytes.
+    #[allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+    )]
     fn write_nv12<FY, FUV>(
         dst: &mut [u8],
         pitch: usize,
@@ -1125,6 +1249,12 @@ mod streaming {
     }
 
     /// Validates a decoded plane is large enough for the requested crop window.
+    #[allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+    )]
     fn require_plane_dims(
         path: &Path,
         name: &str,
@@ -1142,6 +1272,12 @@ mod streaming {
 
     /// Packs one decoded frame through the caller's callback. Geometry is checked
     /// once here so every codec's row writer can rely on even, non-zero dimensions.
+    #[allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+    )]
     fn emit_nv12_frame<FY, FUV>(
         path: &Path,
         on_frame: &mut impl FnMut(
@@ -1175,6 +1311,7 @@ mod streaming {
         on_frame(info, &mut pack)
     }
 
+    #[cfg(feature = "video-cpu-av1-dec")]
     fn emit_av1_depth8<F>(
         path: &Path,
         planes: &rav1d_safe::src::managed::Planes8<'_>,
@@ -1246,6 +1383,7 @@ mod streaming {
         emit_nv12_frame(path, on_frame, info, write_y, write_uv)
     }
 
+    #[cfg(feature = "video-cpu-av1-dec")]
     fn emit_av1_depth16<F>(
         path: &Path,
         planes: &rav1d_safe::src::managed::Planes16<'_>,
@@ -1323,6 +1461,7 @@ mod streaming {
     /// Maps the AV1 signal description onto our RGB matrix/range model. The
     /// range is independent of the matrix: an AV1 frame can be full range with
     /// no matrix description at all.
+    #[cfg(feature = "video-cpu-av1-dec")]
     pub(super) fn av1_color(
         matrix: rav1d_safe::src::managed::MatrixCoefficients,
         range: YuvRange,
@@ -1338,6 +1477,7 @@ mod streaming {
         }
     }
 
+    #[cfg(feature = "video-cpu-av1-dec")]
     fn emit_av1_frame<F>(
         path: &Path,
         frame: &rav1d_safe::src::managed::Frame,
@@ -1396,6 +1536,7 @@ mod streaming {
         }
     }
 
+    #[cfg(feature = "video-cpu-h264-dec")]
     fn emit_h264_frame<F>(
         path: &Path,
         frame: &H264YuvFrame,
@@ -1462,6 +1603,7 @@ mod streaming {
         emit_nv12_frame(path, on_frame, info, write_y, write_uv)
     }
 
+    #[cfg(feature = "video-cpu-h265-dec")]
     fn emit_hevc_frame<F>(
         path: &Path,
         frame: &rusty_h265::Frame,
@@ -1559,6 +1701,7 @@ mod streaming {
         emit_nv12_frame(path, on_frame, info, write_y, write_uv)
     }
 
+    #[cfg(feature = "video-cpu-vp9-dec")]
     fn vp9_sample(
         plane: &[u8],
         stride: usize,
@@ -1592,6 +1735,7 @@ mod streaming {
         }
     }
 
+    #[cfg(feature = "video-cpu-vp9-dec")]
     fn emit_vp9_frame<F>(
         path: &Path,
         frame: &Vp9DecodedFrame,
@@ -1656,6 +1800,7 @@ mod streaming {
         emit_nv12_frame(path, on_frame, info, write_y, write_uv)
     }
 
+    #[cfg(feature = "video-cpu-h264-dec")]
     fn drain_ready_stream_h264_reorder<F>(
         path: &Path,
         reorder: &mut Vec<(H264YuvFrame, i64, u64)>,
@@ -1691,6 +1836,7 @@ mod streaming {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-dec")]
     fn flush_stream_h264_reorder<F>(
         path: &Path,
         reorder: &mut Vec<(H264YuvFrame, i64, u64)>,
@@ -1709,6 +1855,7 @@ mod streaming {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-dec")]
     fn stream_h264(
         path: &Path,
         track: &ContainerTrack,
@@ -1749,6 +1896,7 @@ mod streaming {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h265-dec")]
     fn stream_hevc(
         path: &Path,
         track: &ContainerTrack,
@@ -1803,6 +1951,7 @@ mod streaming {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-av1-dec")]
     fn stream_av1(
         path: &Path,
         ordered: &[&ContainerPacket],
@@ -1850,6 +1999,7 @@ mod streaming {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-vp9-dec")]
     fn stream_vp9(
         path: &Path,
         ordered: &[&ContainerPacket],
@@ -1961,9 +2111,13 @@ mod streaming {
                 on_frame(info, pack)
             };
         match track.codec {
+            #[cfg(feature = "video-cpu-h264-dec")]
             VideoCodec::H264 => stream_h264(path, track, &ordered, &mut deliver),
+            #[cfg(feature = "video-cpu-h265-dec")]
             VideoCodec::Hevc => stream_hevc(path, track, &ordered, packets, &mut deliver),
+            #[cfg(feature = "video-cpu-av1-dec")]
             VideoCodec::Av1 => stream_av1(path, &ordered, packets, &mut deliver),
+            #[cfg(feature = "video-cpu-vp9-dec")]
             VideoCodec::Vp9 => stream_vp9(path, &ordered, packets, &mut deliver),
             VideoCodec::Mjpeg => stream_mjpeg(path, &ordered, &mut deliver),
             VideoCodec::Gif => {
@@ -2008,6 +2162,7 @@ mod streaming {
                     )
                 })
             }
+            #[cfg(feature = "img-jxl")]
             VideoCodec::Jxl => {
                 crate::video_anim::decode_jxl_frames_streaming_nv12(path, |info, pack| {
                     deliver(
@@ -2022,6 +2177,7 @@ mod streaming {
                     )
                 })
             }
+            #[cfg(feature = "img-avif-dec")]
             VideoCodec::Avif => {
                 crate::avif_anim::decode_avif_frames_streaming_nv12(path, |info, pack| {
                     deliver(
@@ -2036,6 +2192,7 @@ mod streaming {
                     )
                 })
             }
+            #[cfg(feature = "img-heic-dec")]
             VideoCodec::Heic => {
                 crate::heic_anim::decode_heic_frames_streaming_nv12(path, |info, pack| {
                     deliver(
@@ -2050,10 +2207,21 @@ mod streaming {
                     )
                 })
             }
-            other => Err(decode_error(
-                path,
-                format!("codec {other} is not a supported video decoder"),
-            )),
+            #[cfg(not(feature = "video-cpu-h264-dec"))]
+            VideoCodec::H264 => Err(disabled_video_codec(path, VideoCodec::H264)),
+            #[cfg(not(feature = "video-cpu-h265-dec"))]
+            VideoCodec::Hevc => Err(disabled_video_codec(path, VideoCodec::Hevc)),
+            #[cfg(not(feature = "video-cpu-av1-dec"))]
+            VideoCodec::Av1 => Err(disabled_video_codec(path, VideoCodec::Av1)),
+            #[cfg(not(feature = "video-cpu-vp9-dec"))]
+            VideoCodec::Vp9 => Err(disabled_video_codec(path, VideoCodec::Vp9)),
+            #[cfg(not(feature = "img-jxl"))]
+            VideoCodec::Jxl => Err(disabled_video_codec(path, VideoCodec::Jxl)),
+            #[cfg(not(feature = "img-avif-dec"))]
+            VideoCodec::Avif => Err(disabled_video_codec(path, VideoCodec::Avif)),
+            #[cfg(not(feature = "img-heic-dec"))]
+            VideoCodec::Heic => Err(disabled_video_codec(path, VideoCodec::Heic)),
+            other => Err(disabled_video_codec(path, other)),
         }
     }
 
@@ -2145,6 +2313,10 @@ fn source_color(track: &ContainerTrack, packets: &[&ContainerPacket]) -> YuvColo
 }
 
 #[cfg(test)]
+#[allow(
+    unused_imports,
+    reason = "FPS estimator is used only by feature-gated video tests"
+)]
 pub(crate) use streaming::estimate_video_fps_from_packets;
 pub(crate) use streaming::{
     decode_video_track_streaming, decode_video_track_streaming_ctrl, nv12_buffer_len,
@@ -2261,6 +2433,12 @@ where
 
 /// Deep-copies one decoded frame, used only for frames that survive the
 /// temporal filter.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn clone_yuv420_frame(frame: &Yuv420Frame) -> Yuv420Frame {
     Yuv420Frame {
@@ -2277,6 +2455,15 @@ pub(crate) fn clone_yuv420_frame(frame: &Yuv420Frame) -> Yuv420Frame {
 
 /// Splits an Annex-B byte stream into one packet per coded access unit,
 /// grouping parameter sets and SEI with the VCL NAL that follows them.
+#[cfg(any(
+    feature = "video-cpu-h264-enc",
+    feature = "video-cpu-vp9-enc",
+    feature = "video-cpu-av1-enc"
+))]
+#[allow(
+    dead_code,
+    reason = "helper used only by feature-gated CPU video encoders"
+)]
 fn split_annex_b_access_units(data: &[u8], hevc: bool) -> Vec<Vec<u8>> {
     let mut starts = Vec::new();
     let mut idx = 0_usize;
@@ -2332,6 +2519,7 @@ fn split_annex_b_access_units(data: &[u8], hevc: bool) -> Vec<Vec<u8>> {
     units
 }
 
+#[cfg(feature = "video-cpu-h264-enc")]
 fn quality_to_h264_qp(quality: VideoQuality) -> u8 {
     let inv = u32::from(100_u8.saturating_sub(quality.get()));
     // Higher quality must mean a lower QP, matching the NVENC curve.
@@ -2339,6 +2527,7 @@ fn quality_to_h264_qp(quality: VideoQuality) -> u8 {
     u8::try_from(qp.clamp(1, 51)).unwrap_or(51)
 }
 
+#[cfg(feature = "video-cpu-vp9-enc")]
 fn quality_to_vp9_qindex(quality: VideoQuality) -> u32 {
     let inv = u32::from(100_u8.saturating_sub(quality.get()));
     8_u32
@@ -2347,8 +2536,10 @@ fn quality_to_vp9_qindex(quality: VideoQuality) -> u32 {
 }
 
 /// One H.264 access unit paired with its keyframe flag.
+#[cfg(feature = "video-cpu-h264-enc")]
 type H264Units = Vec<(Vec<u8>, bool)>;
 
+#[cfg(feature = "video-cpu-h264-enc")]
 fn h264_access_units(annex_b: &[u8]) -> H264Units {
     split_annex_b_access_units(annex_b, false)
         .into_iter()
@@ -2359,6 +2550,7 @@ fn h264_access_units(annex_b: &[u8]) -> H264Units {
         .collect()
 }
 
+#[cfg(feature = "video-cpu-av1-enc")]
 fn quality_to_av1_quantizer(quality: VideoQuality) -> usize {
     usize::from(
         (100_u8.saturating_sub(quality.get()))
@@ -2439,7 +2631,13 @@ pub(crate) fn encode_video_cpu_with_fps(
     video_streaming_enc::encode_frames_cpu(path, frames, mode, track_index, fps_num, fps_den)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "mobile-99-hw")))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -2883,6 +3081,7 @@ mod tests {
         assert!(matches!(result, Err(PipelineError::EncodeFailed { .. })));
     }
 
+    #[cfg(feature = "video-cpu-h265-dec")]
     #[test]
     fn hevc_reordered_b_frame_uses_its_own_timestamp_and_duration() {
         let packet = |pts: i64, duration: u64| ContainerPacket {
@@ -3244,6 +3443,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-dec")]
     #[test]
     fn h264_reorder_preserves_presentation_order_for_open_gop_leading_pictures()
     -> Result<(), PipelineError> {
@@ -3298,6 +3498,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-dec")]
     #[test]
     fn h264_reorder_rejects_unprovable_order_at_dpb_cap() {
         // 17 buffered frames with a later decode-order PTS of 0: the earliest
@@ -3619,6 +3820,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "video-cpu-av1-dec")]
     #[test]
     fn av1_color_preserves_range_when_matrix_is_unspecified() {
         use rav1d_safe::src::managed::MatrixCoefficients as Mc;

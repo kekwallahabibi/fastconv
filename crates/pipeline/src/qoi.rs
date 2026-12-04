@@ -839,6 +839,12 @@ fn decode_qoi_rgba_stream(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{
         QOI_END_MARKER, decode_qoi_slice_into, encode_qoi_into, pack_rgba, qoi_hash_rgb_opaque,
@@ -961,6 +967,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn staged_encoder_is_bit_identical_to_direct_reference()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1022,6 +1029,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn reserves_full_input_length_for_compressible_frames() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1052,6 +1060,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn roundtrips_rgb_rgba_luma_and_la_losslessly() -> Result<(), Box<dyn std::error::Error>> {
         let p = Path::new("test.qoi");
@@ -1159,6 +1168,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn rejects_truncated_or_overflowing_qoi_streams() {
         let p = Path::new("bad.qoi");
@@ -1206,6 +1216,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn updates_color_index_on_initial_run_and_validates_alpha_regardless_of_header_channels()
     -> Result<(), Box<dyn std::error::Error>> {

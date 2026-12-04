@@ -1,29 +1,101 @@
 #![cfg_attr(not(feature = "nvenc"), forbid(unsafe_code))]
 
+#[cfg(feature = "audio-aiff")]
+mod aiff;
+#[cfg(not(feature = "audio-aiff"))]
+#[path = "aiff_disabled.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod aiff;
 pub mod audio;
+#[cfg(feature = "container-avi")]
+mod avi;
+#[cfg(not(feature = "container-avi"))]
+#[path = "avi_disabled.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod avi;
 mod avif;
+#[cfg(any(feature = "img-avif-dec", feature = "img-avif-enc"))]
 mod avif_anim;
+#[cfg(feature = "img-bmp")]
+mod bmp;
+#[cfg(not(feature = "img-bmp"))]
+#[path = "bmp_disabled.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod bmp;
 #[cfg(test)]
 #[path = "budget_observer_test.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod budget_observer_test;
 pub mod cpu;
 mod decode;
+pub mod fd;
 pub mod filter_hook;
 mod frames;
 mod gif;
 pub mod gpu;
+#[cfg(any(feature = "img-heic-dec", feature = "img-heic-enc"))]
 mod heic;
+#[cfg(feature = "img-heic-dec")]
 mod heic_anim;
+#[cfg(feature = "img-ico")]
 mod ico;
+#[cfg_attr(
+    not(any(feature = "img-avif-enc", feature = "img-heic-enc")),
+    allow(
+        dead_code,
+        reason = "ISOBMFF sequence writer is used only by gated animation encoders; the dimension reader stays shared by decoders"
+    )
+)]
 mod isobmff_seq;
 mod m4a;
+#[cfg(feature = "container-mpegts")]
+mod mpegts;
+#[cfg(not(feature = "container-mpegts"))]
+#[path = "mpegts_disabled.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod mpegts;
 pub mod observer;
 mod ogg_flac;
+#[cfg(feature = "img-pnm")]
 mod pnm;
+#[cfg(not(feature = "img-pnm"))]
+#[path = "pnm_disabled.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
+mod pnm;
+#[cfg(feature = "img-qoi")]
+mod qoi;
+#[cfg(not(feature = "img-qoi"))]
+#[path = "qoi_disabled.rs"]
 mod qoi;
 pub mod remux;
 pub mod stack;
@@ -39,6 +111,10 @@ pub use audio::execute_audio_batch_with_context;
 pub use audio::execute_audio_batch_with_filter;
 pub use audio::execute_audio_batch_with_filter_and_observer;
 pub use audio::execute_audio_batch_with_observer;
+pub use fd::{
+    AudioFdRequest, ImageFdRequest, VideoRemuxFdRequest, execute_audio_fd, execute_image_fd,
+    execute_video_remux_fd,
+};
 pub use filter_hook::{
     AudioPcmFilter, DecodedPixelFormat, NoopAudioPcmFilter, NoopSpatialFilter, NoopTemporalFilter,
     Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat, PackedSource, RationalFps,
@@ -68,10 +144,26 @@ pub const fn nvenc_compiled_in() -> bool {
     cfg!(feature = "nvenc")
 }
 
+impl PipelineError {
+    /// Builds the explicit "compiled out" error for a requested/detected codec.
+    /// Used instead of any silent fallback when a feature is disabled.
+    pub(crate) fn feature_disabled(
+        path: &Path,
+        component: &'static str,
+        feature: &'static str,
+    ) -> Self {
+        Self::FeatureDisabled {
+            path: path.to_path_buf(),
+            component,
+            feature,
+        }
+    }
+}
+
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cpu::CpuImageEncoder;
 
@@ -137,6 +229,15 @@ pub enum PipelineError {
     AudioFilterFailed {
         reason: String,
     },
+    /// A domain constructor rejected a caller-supplied FD request.
+    InvalidDomain(fastconv_domain::DomainError),
+    /// A codec/format was requested or detected but compiled out of this build.
+    /// Carries the Cargo feature required, so no silent fallback is possible.
+    FeatureDisabled {
+        path: PathBuf,
+        component: &'static str,
+        feature: &'static str,
+    },
     /// The caller's observer requested cancellation at an item/frame boundary.
     Cancelled,
 }
@@ -195,6 +296,16 @@ impl fmt::Display for PipelineError {
             Self::AudioFilterFailed { reason } => {
                 write!(f, "audio filter failed: {reason}")
             }
+            Self::InvalidDomain(err) => write!(f, "{err}"),
+            Self::FeatureDisabled {
+                path,
+                component,
+                feature,
+            } => write!(
+                f,
+                "{component} support is not compiled into this build of fastconv; rebuild with the '{feature}' feature to process '{}'",
+                path.display()
+            ),
             Self::Cancelled => f.write_str("conversion cancelled"),
         }
     }
@@ -204,6 +315,7 @@ impl Error for PipelineError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } | Self::WorkerStartFailed(source) => Some(source),
+            Self::InvalidDomain(err) => Some(err),
             Self::BackendNotImplemented(_)
             | Self::GpuBackendFailed { .. }
             | Self::DecodeFailed { .. }
@@ -217,6 +329,7 @@ impl Error for PipelineError {
             | Self::SpatialFilterFailed { .. }
             | Self::TemporalFilterFailed { .. }
             | Self::AudioFilterFailed { .. }
+            | Self::FeatureDisabled { .. }
             | Self::Cancelled => None,
         }
     }
@@ -385,13 +498,20 @@ pub fn execute_image_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{PipelineError, execute, execute_image_batch};
+    #[cfg(feature = "img-tiff")]
+    use fastconv_domain::TiffCompression;
     use fastconv_domain::{
         ChromaSubsampling, CompressionLevel, ConversionRequest, DomainError, ExecutionPlan,
         GpuBackend, HardwareBackend, ImageBatchItem, ImageBatchPlan, ImageCompression,
-        ImageDimensions, ImageExecutionMode, ImageInputFormat, ImageQuality, MediaKind,
-        TiffCompression, u64_to_f64,
+        ImageDimensions, ImageExecutionMode, ImageInputFormat, ImageQuality, MediaKind, u64_to_f64,
     };
     use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
     use std::env;
@@ -976,6 +1096,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "img-qoi")]
     #[test]
     fn roundtrips_png_qoi_webp_png_losslessly() -> Result<(), Box<dyn std::error::Error>> {
         let root = create_temp_dir("nm-lossless-chain")?;
@@ -1056,6 +1177,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn converts_bmp_to_jpeg_and_rejects_transparent_bmp_for_jpeg()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1134,6 +1256,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn converts_mixed_five_format_batch_to_webp() -> Result<(), Box<dyn std::error::Error>> {
         let root = create_temp_dir("nm-mixed-five")?;
@@ -1236,6 +1359,7 @@ mod tests {
     }
 
     #[cfg(feature = "nvenc")]
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn converts_mixed_all_five_input_formats_to_valid_heic_via_nvenc_hardware()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1356,6 +1480,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-enc")]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn roundtrips_png_avif_png_through_the_avif_decoder() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1488,6 +1614,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-ico")]
     #[test]
     fn roundtrips_png_ico_png_and_rejects_oversized_icons() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1571,6 +1698,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-pnm")]
     #[test]
     fn roundtrips_png_all_pnm_variants_losslessly() -> Result<(), Box<dyn std::error::Error>> {
         let root = create_temp_dir("pnm-read")?;
@@ -1721,6 +1849,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-tiff")]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn dispatches_explicit_encoder_controls_to_the_cpu_backends()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1791,6 +1921,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic")]
     fn decode_cpu_heic(
         bytes: &[u8],
         width: u32,
@@ -1961,6 +2092,7 @@ mod tests {
         Ok(heic_sources(&rgb, gray_rgb, rgba_alpha, la_alpha))
     }
 
+    #[cfg(feature = "img-heic")]
     fn check_cpu_heic_output(
         root: &Path,
         source: &HeicSource,
@@ -2003,6 +2135,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn converts_png_jpeg_webp_and_every_pixel_layout_to_cpu_heic()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2040,6 +2173,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic-enc")]
     #[test]
     fn cpu_heic_quality_is_monotonic_on_odd_and_tiled_dimensions()
     -> Result<(), Box<dyn std::error::Error>> {

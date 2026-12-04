@@ -217,6 +217,12 @@ fn write_aiff_pcm(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use std::fs;
@@ -247,6 +253,7 @@ mod tests {
         assert_eq!(encode_ieee80_u32(0), [0; 10]);
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn writes_aifc_fl32_header_and_big_endian_samples() -> Result<(), PipelineError> {
         let path = temp_aiff("fl32-header");
@@ -291,6 +298,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn writes_32bit_integer_aiff_with_four_byte_samples() -> Result<(), PipelineError> {
         let path = temp_aiff("int32");

@@ -157,7 +157,7 @@ fn monotonic_dts_ticks(raw_ticks: i64, previous: Option<i64>) -> i64 {
 }
 
 /// A windowed reader that keeps containr's absolute seeks cheap.
-struct WindowedFileReader {
+pub(crate) struct WindowedFileReader {
     file: File,
     file_len: u64,
     pos: u64,
@@ -168,7 +168,12 @@ struct WindowedFileReader {
 
 impl WindowedFileReader {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Wraps an already-opened handle without ever re-opening a path. The FD
+    /// execution boundary uses this to demux straight from the caller's file.
+    pub(crate) fn from_file(file: File) -> io::Result<Self> {
         let file_len = file.metadata()?.len();
         let capacity = usize::try_from(file_len.min(1024 * 1024)).unwrap_or(1024 * 1024);
         Ok(Self {
@@ -870,11 +875,26 @@ fn demux_mp4_with_format(
     format: VideoContainerFormat,
     audio_track: Option<usize>,
 ) -> Result<ContainerMedia, PipelineError> {
-    let mut audio_ordinal = 0_usize;
     let reader = WindowedFileReader::open(path).map_err(|source| PipelineError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    demux_mp4_reader(reader, path, format, audio_track)
+}
+
+/// MP4/MOV demux over a reader supplied by the caller (a cloned FD handle in
+/// the file-descriptor execution path). `path` is a diagnostic label only.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one canonical demuxer walk shared by the path and FD entry points"
+)]
+pub(crate) fn demux_mp4_reader(
+    reader: WindowedFileReader,
+    path: &Path,
+    format: VideoContainerFormat,
+    audio_track: Option<usize>,
+) -> Result<ContainerMedia, PipelineError> {
+    let mut audio_ordinal = 0_usize;
     let mut input =
         containr::mp4::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
     let mut media = ContainerMedia::default();
@@ -1144,6 +1164,20 @@ fn demux_mkv(path: &Path, audio_track: Option<usize>) -> Result<ContainerMedia, 
         path: path.to_path_buf(),
         source,
     })?;
+    demux_mkv_reader(reader, path, audio_track)
+}
+
+/// Matroska/WebM demux over a caller-supplied reader (a cloned FD handle in the
+/// file-descriptor execution path). `path` is a diagnostic label only.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one canonical demuxer walk shared by the path and FD entry points"
+)]
+pub(crate) fn demux_mkv_reader(
+    reader: WindowedFileReader,
+    path: &Path,
+    audio_track: Option<usize>,
+) -> Result<ContainerMedia, PipelineError> {
     let mut input =
         containr::mkv::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
     if input.truncated() {
@@ -1380,9 +1414,60 @@ pub(crate) fn demux_video(
         VideoContainerFormat::Gif => crate::video_anim::demux_gif_metadata(path),
         VideoContainerFormat::Webp => crate::video_anim::demux_webp_metadata(path),
         VideoContainerFormat::Apng => crate::video_anim::demux_apng_metadata(path),
+        #[cfg(feature = "img-jxl")]
         VideoContainerFormat::Jxl => crate::video_anim::demux_jxl_metadata(path),
+        #[cfg(feature = "img-avif-dec")]
         VideoContainerFormat::Avif => crate::avif_anim::demux_avif_metadata(path),
+        #[cfg(feature = "img-heic-dec")]
         VideoContainerFormat::Heic => crate::heic_anim::demux_heic_metadata(path),
+        #[cfg(not(feature = "img-jxl"))]
+        VideoContainerFormat::Jxl => Err(PipelineError::feature_disabled(
+            path,
+            "JPEG XL demux",
+            "img-jxl",
+        )),
+        #[cfg(not(feature = "img-avif-dec"))]
+        VideoContainerFormat::Avif => Err(PipelineError::feature_disabled(
+            path,
+            "AVIF demux",
+            "img-avif-dec",
+        )),
+        #[cfg(not(feature = "img-heic-dec"))]
+        VideoContainerFormat::Heic => Err(PipelineError::feature_disabled(
+            path,
+            "HEIC demux",
+            "img-heic-dec",
+        )),
+    }
+}
+
+/// Demuxes a container from an already-opened handle without creating or
+/// re-opening any path. `path` is a diagnostic label only.
+///
+/// The file-descriptor execution boundary uses this for MP4/MOV/MKV/WebM;
+/// animation containers need frame decoding and are rejected explicitly.
+pub(crate) fn demux_video_from_file(
+    file: File,
+    path: &Path,
+    format: VideoContainerFormat,
+) -> Result<ContainerMedia, PipelineError> {
+    let reader = WindowedFileReader::from_file(file).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match format {
+        VideoContainerFormat::Mp4 | VideoContainerFormat::Mov => {
+            demux_mp4_reader(reader, path, format, None)
+        }
+        VideoContainerFormat::Mkv | VideoContainerFormat::Webm => {
+            demux_mkv_reader(reader, path, None)
+        }
+        _ => Err(PipelineError::RemuxFailed {
+            path: path.to_path_buf(),
+            reason: format!(
+                "{format} input cannot be demuxed from a file descriptor; use the path API"
+            ),
+        }),
     }
 }
 
@@ -2263,6 +2348,7 @@ pub(crate) fn mux_video(
 
 /// Converts canonical AVCC/HVCC samples into Annex-B with parameter sets when
 /// the source container needs them for random access.
+#[allow(dead_code, reason = "annex-B helper used only by feature-gated codecs")]
 pub(crate) fn video_payload_for_annex_b(
     track: &ContainerTrack,
     packet: &ContainerPacket,
@@ -2276,6 +2362,7 @@ pub(crate) fn video_payload_for_annex_b(
 
 /// Converts an Annex-B sample into canonical AVCC/HVCC and extracts its config
 /// when the track has none yet.
+#[allow(dead_code, reason = "annex-B helper used only by feature-gated codecs")]
 pub(crate) fn video_packet_from_annex_b(
     track: &mut ContainerTrack,
     data: &[u8],
@@ -2320,6 +2407,12 @@ pub(crate) fn video_packet_from_annex_b(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use crate::video_bitstream::pack_xiph_laced_vorbis_headers;
@@ -2783,6 +2876,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn mkv_b_frame_roundtrip_preserves_decode_order() -> Result<(), String> {
         const D: u64 = 25_000;
@@ -2849,6 +2943,7 @@ mod tests {
     /// sorts the tied B-frames by PTS and decodes them before their P reference.
     /// Feed the real NVENC DTS assignment through the TS muxer to prove the
     /// reordered reference picture still decodes first after reopening.
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn ts_b_frame_roundtrip_preserves_reference_decode_order() -> Result<(), String> {
         let timings = [

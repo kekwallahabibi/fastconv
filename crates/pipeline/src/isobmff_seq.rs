@@ -1333,6 +1333,12 @@ pub(crate) fn write_image_sequence(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
 
@@ -1384,6 +1390,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn stts_collapses_consecutive_equal_durations() {
         let codec = SeqCodecConfig::Avif(vec![0; 4]);
@@ -1442,6 +1449,7 @@ mod tests {
         parse_full_box(b"elst", edts).map_or(0, |(_, flags, _)| flags)
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn finite_loops_use_one_repeating_edit_entry() {
         let once = AnimationLoop::Times(std::num::NonZeroU16::MIN);
@@ -1531,6 +1539,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn ispe_is_coded_size_and_clap_carries_display_size() {
         let samples = [SeqSample {
@@ -1603,6 +1612,7 @@ mod tests {
         Some((u32::from(width), u32::from(height)))
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn stsd_uses_coded_dimensions_for_color_and_alpha() {
         let samples = [SeqSample {
@@ -1664,6 +1674,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mdat_copy_is_charged_against_the_memory_limit() {
         let codec = SeqCodecConfig::Avif(vec![0; 4]);

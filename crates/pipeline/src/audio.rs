@@ -2,7 +2,7 @@
 //! `opus-pure`, a dependency-free pure-Rust RFC 6716/Ogg Opus implementation. C-backed crates
 //! such as `libopus`/`vorbis_rs` are deliberately avoided so CI needs no system audio libraries.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -704,6 +704,24 @@ fn decode_symphonia(
         path: path.to_path_buf(),
         source,
     })?;
+    decode_symphonia_from_file(file, path, format, codec, options, buf)
+}
+
+/// Same bounded Symphonia decode as [`decode_symphonia`], consuming a caller's
+/// already-opened handle. `path` is only a diagnostic label for error messages;
+/// no path is opened here.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one explicit bounded decode loop shared by the path and FD entry points"
+)]
+pub(crate) fn decode_symphonia_from_file(
+    file: File,
+    path: &Path,
+    format: AudioInputFormat,
+    codec: AudioTargetCodec,
+    options: &AudioEncodingOptions,
+    buf: &mut AudioWorkerBuffer,
+) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension(format.extension());
@@ -1881,6 +1899,23 @@ fn encode_wav(
     depth: AudioBitDepth,
     buf: &AudioWorkerBuffer,
 ) -> Result<(), PipelineError> {
+    let mut file = File::create(path).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    encode_wav_to_writer(path, rate, channels, depth, buf, &mut file)
+}
+
+/// Writes a WAV stream into any seekable sink. The FD entry point passes the
+/// caller's output handle directly, so no staging or temporary file is needed.
+pub(crate) fn encode_wav_to_writer<W: Read + Write + Seek>(
+    path: &Path,
+    rate: u32,
+    channels: usize,
+    depth: AudioBitDepth,
+    buf: &AudioWorkerBuffer,
+    sink: &mut W,
+) -> Result<(), PipelineError> {
     let channel_count = u16::try_from(channels).map_err(|_| PipelineError::EncodeFailed {
         path: path.to_path_buf(),
         reason: format!("WAV supports at most 65535 channels, got {channels}"),
@@ -1895,15 +1930,14 @@ fn encode_wav(
             SampleFormat::Int
         },
     };
-    let file = File::create(path).map_err(|source| PipelineError::Io {
+    let mut writer = WavWriter::new(
+        BufWriter::with_capacity(WAV_WRITE_BUF_BYTES, &mut *sink),
+        spec,
+    )
+    .map_err(|err| PipelineError::EncodeFailed {
         path: path.to_path_buf(),
-        source,
+        reason: format!("failed to create WAV writer: {err}"),
     })?;
-    let mut writer = WavWriter::new(BufWriter::with_capacity(WAV_WRITE_BUF_BYTES, file), spec)
-        .map_err(|err| PipelineError::EncodeFailed {
-            path: path.to_path_buf(),
-            reason: format!("failed to create WAV writer: {err}"),
-        })?;
     let write_err = |err: hound::Error| PipelineError::EncodeFailed {
         path: path.to_path_buf(),
         reason: format!("WAV sample write failed: {err}"),
@@ -1947,37 +1981,33 @@ fn encode_wav(
     if depth == AudioBitDepth::Int8 && buf.samples_i16.len() % 2 == 1 {
         // Hound writes one byte per 8-bit sample but does not pad an odd-sized
         // `data` chunk. RIFF requires word alignment, so append the pad byte and
-        // grow the RIFF size while leaving the data chunk length at the sample count.
+        // set the RIFF size from the final length (the data-chunk length stays
+        // at the sample count). This needs no read, so it works on a write-only
+        // caller FD as well as on a staging file.
         let io_err = |source| PipelineError::Io {
             path: path.to_path_buf(),
             source,
         };
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(io_err)?;
-        let mut riff_size = [0_u8; 4];
-        file.seek(SeekFrom::Start(4)).map_err(io_err)?;
-        file.read_exact(&mut riff_size).map_err(io_err)?;
-        let size = u32::from_le_bytes(riff_size)
+        let len = sink.seek(SeekFrom::End(0)).map_err(io_err)?;
+        sink.write_all(&[0]).map_err(io_err)?;
+        let riff_size = len
             .checked_add(1)
+            .and_then(|total| total.checked_sub(8))
+            .and_then(|size| u32::try_from(size).ok())
             .ok_or_else(|| PipelineError::EncodeFailed {
                 path: path.to_path_buf(),
                 reason: "WAV RIFF size overflows".to_owned(),
             })?;
-        file.seek(SeekFrom::End(0)).map_err(io_err)?;
-        file.write_all(&[0]).map_err(io_err)?;
-        file.seek(SeekFrom::Start(4)).map_err(io_err)?;
-        file.write_all(&size.to_le_bytes()).map_err(io_err)?;
-        file.flush().map_err(io_err)?;
+        sink.seek(SeekFrom::Start(4)).map_err(io_err)?;
+        sink.write_all(&riff_size.to_le_bytes()).map_err(io_err)?;
+        sink.flush().map_err(io_err)?;
     }
     Ok(())
 }
 
 // The resampler state, chunk buffer and output accumulation form one linear pipeline.
 #[allow(clippy::too_many_lines)]
-fn resample_f32(
+pub(crate) fn resample_f32(
     from_rate: u32,
     to_rate: u32,
     channels: usize,
@@ -2398,7 +2428,7 @@ fn aac_rate(rate: u32) -> u32 {
 
 /// Single source of truth for the rate fed to the encoder. Explicit options win;
 /// otherwise every format keeps the codec default it used before these options existed.
-fn effective_sample_rate(
+pub(crate) fn effective_sample_rate(
     codec: AudioTargetCodec,
     rate: u32,
     options: &AudioEncodingOptions,
@@ -4478,6 +4508,12 @@ pub fn execute_audio_batch_with_context<F: AudioPcmFilter, O: ExecutionObserver>
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use crate::observer::NoopObserver;
@@ -5472,6 +5508,7 @@ mod tests {
         write_raw_wav(path, &wav_bytes(&fmt_pcm(channels, rate, 24), &data, &[]))
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn roundtrips_wav_aiff_wav_16bit_and_24bit_bit_identically() -> Result<(), PipelineError> {
         let dir = temp_dir("wav-aiff-wav");
@@ -5534,6 +5571,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn roundtrips_wav_alac_wav_bit_identically() -> Result<(), PipelineError> {
         let dir = temp_dir("wav-alac-wav");
@@ -6954,6 +6992,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn float32_wav_aifc_wav_roundtrip_is_bit_exact() -> Result<(), PipelineError> {
         let dir = temp_dir("f32-wav-aifc-wav");
@@ -7101,6 +7140,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn int32_wav_aiff_wav_roundtrip_preserves_low_bits() -> Result<(), PipelineError> {
         let dir = temp_dir("i32-wav-aiff-wav");
@@ -7198,6 +7238,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn sixteen_bit_wav_honors_explicit_integer_depths() -> Result<(), PipelineError> {
         let dir = temp_dir("i16-explicit-int");
@@ -7232,6 +7273,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn sixteen_bit_wav_honors_explicit_float_depths() -> Result<(), PipelineError> {
         let dir = temp_dir("i16-explicit-f32");
@@ -7324,6 +7366,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn float_wav_converts_to_alac_without_explicit_depth() -> Result<(), PipelineError> {
         let dir = temp_dir("f32-default-alac");
@@ -7477,6 +7520,7 @@ mod tests {
         assert_eq!(direct.i16_capacity, 4_000);
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn direct_wav_alac_discards_buffers_retained_by_an_earlier_item() -> Result<(), PipelineError> {
         let dir = temp_dir("alac-generic-to-direct");
@@ -7731,6 +7775,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn roundtrips_wav_m4a_alac_wav_bit_identically_with_explicit_depth() -> Result<(), PipelineError>
     {
@@ -7833,6 +7878,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "audio-alac")]
     #[test]
     fn codec_batch_and_resampling_remixing_reach_lossless_containers() -> Result<(), PipelineError>
     {
@@ -8098,6 +8144,8 @@ mod tests {
         Ok(buf.samples_f32.len() + buf.samples_i16.len() + buf.samples_i32.len())
     }
 
+    #[cfg(feature = "audio-alac")]
+    #[cfg(feature = "audio-aiff")]
     #[test]
     fn extracts_mp4_aac_into_every_audio_output() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("video-extract-all-outputs");
@@ -8151,6 +8199,8 @@ mod tests {
         codec.unwrap_or_else(|| format.default_codec())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn extracts_from_every_video_container() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("video-extract-containers");
@@ -8174,6 +8224,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "mobile-99-hw"))]
     #[test]
     fn extracts_requested_track_from_multitrack_video() -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_dir("video-extract-multitrack");

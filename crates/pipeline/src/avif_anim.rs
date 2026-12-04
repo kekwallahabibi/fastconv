@@ -7,32 +7,38 @@
 //! for the whole sequence (plus a monochrome context for alpha) and muxes the
 //! compressed packets through the shared ISOBMFF sequence writer.
 
+#[cfg(feature = "img-avif-enc")]
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use fastconv_domain::{AnimationLoop, VideoCodec, VideoQuality};
+use fastconv_domain::VideoCodec;
+#[cfg(feature = "img-avif-enc")]
+use fastconv_domain::{AnimationLoop, VideoQuality};
 use rav1d_safe::src::managed::{
     ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
     MatrixCoefficients as Rav1dMatrix, PixelLayout, Planes as Rav1dPlanes,
     Settings as Rav1dSettings,
 };
+#[cfg(feature = "img-avif-enc")]
 use rav1e::color::{
     ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
 };
+#[cfg(feature = "img-avif-enc")]
 use rav1e::prelude::{
     ChromaSampling, Config, EncoderConfig, SceneDetectionSpeed, SpeedSettings, Tune,
 };
+#[cfg(feature = "img-avif-enc")]
+use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, rgb_to_yuv420, rgba_to_yuv420};
 use yuv::{
-    BufferStoreMut, YuvConversionMode, YuvGrayImage, YuvPlanarImage, YuvPlanarImageMut,
-    YuvRange as SimdRange, YuvStandardMatrix, gbr_to_rgb, gbr_to_rgba, rgb_to_yuv420,
-    rgba_to_yuv420, yuv400_to_rgb, yuv420_to_rgb, yuv422_to_rgb, yuv444_to_rgb,
+    YuvGrayImage, YuvPlanarImage, YuvRange as SimdRange, YuvStandardMatrix, gbr_to_rgb,
+    gbr_to_rgba, yuv400_to_rgb, yuv420_to_rgb, yuv422_to_rgb, yuv444_to_rgb,
 };
 
 use crate::PipelineError;
-use crate::isobmff_seq::{
-    ImageSequence, SeqCodecConfig, SeqSample, primary_dimensions, write_image_sequence,
-};
+use crate::isobmff_seq::primary_dimensions;
+#[cfg(feature = "img-avif-enc")]
+use crate::isobmff_seq::{ImageSequence, SeqCodecConfig, SeqSample, write_image_sequence};
 use crate::video_anim::{
     ANIM_MEMORY_LIMIT, AnimFrameInfo, AnimPixelMode, FRAMES_EARLY_STOP, MAX_ANIM_FRAMES,
     animation_media, byte_len, even_dim, read_bounded_animation_file, rgb_to_rgba, rgba_to_rgb,
@@ -49,6 +55,7 @@ fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn encode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     PipelineError::EncodeFailed {
         path: path.to_path_buf(),
@@ -890,6 +897,12 @@ where
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn decode_avif_frames_streaming_rgb<F>(
     path: &Path,
     on_frame: F,
@@ -986,6 +999,12 @@ where
     )
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_avif_frames_yuv420(
     path: &Path,
@@ -1030,6 +1049,7 @@ pub(crate) fn decode_avif_frames_yuv420(
     clippy::too_many_lines,
     reason = "frame admission, colour+alpha encoders and packet assembly share one pass"
 )]
+#[cfg(feature = "img-avif-enc")]
 pub(crate) fn encode_avif_animation_stream<P>(
     quality: VideoQuality,
     worker_threads: usize,
@@ -1203,12 +1223,14 @@ where
     Ok(u64::try_from(samples.len()).unwrap_or(u64::MAX))
 }
 
+#[cfg(feature = "img-avif-enc")]
 struct EncodedPacket {
     data: Vec<u8>,
     keyframe: bool,
     index: usize,
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn encoder_config(
     width: u32,
     height: u32,
@@ -1257,6 +1279,7 @@ fn encoder_config(
 /// Charges one more simultaneously-live working buffer to the shared encoder
 /// budget, rejecting before allocation when the combined working set would
 /// exceed `ANIM_MEMORY_LIMIT`.
+#[cfg(feature = "img-avif-enc")]
 fn charge_avif_memory(path: &Path, live_bytes: &mut u64, bytes: u64) -> Result<(), PipelineError> {
     let next = live_bytes
         .checked_add(bytes)
@@ -1274,6 +1297,7 @@ fn charge_avif_memory(path: &Path, live_bytes: &mut u64, bytes: u64) -> Result<(
 /// Releases a charge once its buffer is dropped. Charge/release pairs in this
 /// module are balanced; saturating subtraction is a defensive guard against a
 /// future bookkeeping mistake so the counter can never underflow or panic.
+#[cfg(feature = "img-avif-enc")]
 fn release_avif_memory(live_bytes: &mut u64, bytes: u64) {
     *live_bytes = live_bytes.saturating_sub(bytes);
 }
@@ -1282,6 +1306,7 @@ fn release_avif_memory(live_bytes: &mut u64, bytes: u64) {
     clippy::too_many_arguments,
     reason = "source/coded geometry, quality, threads, frames, layout, alpha mode and shared live-byte budget are one encoder pass"
 )]
+#[cfg(feature = "img-avif-enc")]
 fn encode_av1_sequence(
     path: &Path,
     src_width: u32,
@@ -1373,6 +1398,7 @@ fn encode_av1_sequence(
     clippy::too_many_arguments,
     reason = "source/destination geometry, layout and the reusable padded buffer are one explicit copy"
 )]
+#[cfg(feature = "img-avif-enc")]
 fn pad_pixels(
     src: &[u8],
     src_width: u32,
@@ -1420,6 +1446,7 @@ fn pad_pixels(
     clippy::many_single_char_names,
     reason = "w/h/y/u/v are canonical geometry and plane names"
 )]
+#[cfg(feature = "img-avif-enc")]
 fn fill_color_plane(
     path: &Path,
     frame: &mut rav1e::prelude::Frame<u8>,
@@ -1533,6 +1560,7 @@ fn fill_color_plane(
     Ok(())
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn drain_packets(
     path: &Path,
     ctx: &mut rav1e::Context<u8>,
@@ -1569,6 +1597,12 @@ fn drain_packets(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "img-avif-enc"))]
 #[path = "avif_anim_test.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests;

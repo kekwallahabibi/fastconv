@@ -338,6 +338,12 @@ pub(crate) fn extract_avcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn is_h264_keyframe_annex_b(annex_b: &[u8]) -> bool {
     annex_b_nalus(annex_b)
         .iter()
@@ -345,6 +351,12 @@ pub(crate) fn is_h264_keyframe_annex_b(annex_b: &[u8]) -> bool {
 }
 
 /// Reads the coded dimensions from the first H.264 SPS in an Annex-B stream.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn h264_dimensions_from_annex_b(data: &[u8]) -> Option<(u16, u16)> {
     parse_h264_sps(data)?.dimensions
 }
@@ -637,6 +649,7 @@ pub(crate) fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
 
 /// Colour metadata from the first HEVC SPS VUI. `None` means the source did
 /// not signal colour range or matrix.
+#[cfg(feature = "video-cpu-h265-dec")]
 pub(crate) fn hevc_color_from_annex_b(data: &[u8]) -> Option<BitstreamColor> {
     let sps = annex_b_nalus(data)
         .into_iter()
@@ -655,6 +668,17 @@ pub(crate) fn hevc_color_from_annex_b(data: &[u8]) -> Option<BitstreamColor> {
     })
 }
 
+#[cfg(not(feature = "video-cpu-h265-dec"))]
+pub(crate) fn hevc_color_from_annex_b(_data: &[u8]) -> Option<BitstreamColor> {
+    None
+}
+
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn is_hevc_keyframe_annex_b(annex_b: &[u8]) -> bool {
     annex_b_nalus(annex_b)
         .iter()
@@ -662,6 +686,12 @@ pub(crate) fn is_hevc_keyframe_annex_b(annex_b: &[u8]) -> bool {
 }
 
 /// Reads the luma dimensions from the first HEVC SPS in an Annex-B stream.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn hevc_dimensions_from_annex_b(data: &[u8]) -> Option<(u16, u16)> {
     let sps = annex_b_nalus(data)
         .into_iter()
@@ -785,6 +815,12 @@ fn obus(data: &[u8]) -> Vec<Obu> {
     result
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn ensure_av1_temporal_delimiter(obu_data: &[u8]) -> Vec<u8> {
     let first_kind = obus(obu_data).first().map(|obu| obu.kind);
     if first_kind == Some(2) {
@@ -915,6 +951,12 @@ pub(crate) fn extract_av1c_from_obu(obu_data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn is_av1_keyframe(obu_data: &[u8]) -> bool {
     let frames = obus(obu_data);
     // With reduced_still_picture_header the frame header omits both fields and
@@ -1091,6 +1133,12 @@ pub(crate) fn wrap_adts(asc: &[u8], raw_aac: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn unwrap_adts(adts_stream: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     let mut idx = 0_usize;
@@ -1207,6 +1255,12 @@ pub(crate) fn default_opus_head(channels: u16, pre_skip: u16) -> Vec<u8> {
     out
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn wrap_ts_opus(raw_opus: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw_opus.len() + 4);
     out.extend_from_slice(&[0x7F, 0xE0]);
@@ -1217,6 +1271,12 @@ pub(crate) fn wrap_ts_opus(raw_opus: &[u8]) -> Vec<u8> {
     out
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn unwrap_ts_opus(pes_payload: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut idx = 0_usize;
@@ -1252,6 +1312,12 @@ pub(crate) fn unwrap_ts_opus(pes_payload: &[u8]) -> Vec<Vec<u8>> {
 ///
 /// Returns the number of 48 kHz samples, rejecting malformed packets and
 /// durations above the 120 ms (5760 samples) packet cap.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn opus_packet_samples_48k(packet: &[u8]) -> Option<u32> {
     let toc = *packet.first()?;
     let config = toc >> 3;
@@ -1918,6 +1984,12 @@ pub(crate) fn build_pcm_mp4_sample_entry(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
 

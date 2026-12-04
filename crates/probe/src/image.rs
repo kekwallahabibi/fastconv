@@ -1,6 +1,12 @@
+#[allow(
+    unused_imports,
+    reason = "HEIC-only collections are unused when all codec features are off"
+)]
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+#[cfg(feature = "img-ico")]
+use std::io::Cursor;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
@@ -9,8 +15,11 @@ use fastconv_domain::{
     ImageDimensions, ImageEncodeOptions, ImageExecutionMode, ImageInputFormat, ImageOutputFormat,
     PathRole,
 };
+#[cfg(feature = "img-heic")]
 use heifer::heifer_isobmff::boxes::{ConstructionMethod, FileType, HevcConfig, Property};
+#[cfg(feature = "img-heic")]
 use heifer::heifer_isobmff::{BoxIter, HeifFile, Item, ItemId, read_box_header};
+#[cfg(feature = "img-jxl")]
 use jxl::api::JxlBitstreamInput;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -30,6 +39,7 @@ const BMP_MAGIC: [u8; 2] = *b"BM";
 const TIFF_LE_MAGIC: [u8; 4] = *b"II*\0";
 const TIFF_BE_MAGIC: [u8; 4] = *b"MM\0*";
 // 512 Mi samples = 512 MiB RGBA8; keeps a hostile JXL header from forcing huge allocations.
+#[cfg(feature = "img-jxl")]
 const MAX_JXL_SAMPLES: usize = 512 * 1024 * 1024;
 const GIF87A_MAGIC: [u8; 6] = *b"GIF87a";
 const GIF89A_MAGIC: [u8; 6] = *b"GIF89a";
@@ -44,11 +54,14 @@ const MAX_HEIC_PIXELS: u64 = 128 * 1024 * 1024;
 // grid tiles use per-worker scratch and are not retained. This is deliberately a
 // cumulative-work budget: every visited item (plain tiles included) is charged so a
 // hostile reference tree cannot multiply probe/decode work past one image's pixels.
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_RETAINED_PIXELS: u64 = 128 * 1024 * 1024;
 // Repeatable `dimg` references can fan out exponentially while the final budget is
 // still small. Bound total visits so probing stays cheap regardless of fan-out.
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_ITEM_VISITS: u64 = 8192;
 // Only the iovl descriptor prefix (version/flags/fill/canvas) is needed in the probe.
+#[cfg(feature = "img-heic")]
 const IOVL_DESCRIPTOR_MAX_BYTES: usize = 32;
 const MAX_HEIC_EXPANSION_BYTES: u64 = 128 * 1024 * 1024;
 // `heifer` encodes images as a grid of 512x512 tiles capped at 256 columns/rows;
@@ -56,19 +69,27 @@ const MAX_HEIC_EXPANSION_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_HEIC_DIMENSION: u32 = 256 * 512;
 // Header-only HEIC probing reads `ftyp`, `meta` and `moov` but seeks over `mdat`.
 // These caps bound a hostile container's box count, metadata tables and buffered header bytes.
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_TOP_LEVEL_BOXES: usize = 4096;
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_HEADER_BYTES: usize = 64 * 1024 * 1024;
 // `heifer_isobmff::HeifFile::parse` joins `iinf`, `iloc` and `ipma` via linear scans and
 // clones `auxC` subtype bytes per associated item; bound these tables before calling it.
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_META_ITEMS: usize = 16_384;
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_AUXL_REFS: usize = 65_536;
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_AUXC_BYTES: usize = 4096;
 // `heifer_isobmff::track::parse_tracks` scans `stsc` runs per `stco`/`co64` chunk; still
 // images carry at most single-sample tracks, so large track tables are never needed.
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_MOOV_TRACKS: usize = 256;
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_TRACK_TABLE_ENTRIES: usize = 1024;
 // Derived HEIF images (`grid`/`iovl`/`iden`) may nest, but far deeper than this is
 // pathological; heifer itself caps decoding at 4 levels.
+#[cfg(feature = "img-heic")]
 const MAX_HEIC_ITEM_DEPTH: u32 = 4;
 const MAX_GIF_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PNM_HEADER_BYTES: usize = 64 * 1024;
@@ -77,6 +98,45 @@ const KNOWN_IMAGE_EXTENSIONS: &[&str] = &[
     "gif", "ico", "pnm", "pbm", "pgm", "ppm", "pam",
 ];
 const UNRECOGNIZED_MAGIC_REASON: &str = "unrecognized image magic bytes (expected PNG, JPEG, WebP, BMP, QOI, TIFF, JPEG XL, AVIF, HEIC, GIF, ICO, or PNM)";
+
+/// Detects a JPEG XL signature without linking the decoder. Kept in the probe
+/// so a compiled-out JXL input is reported as [`ProbeError::FeatureDisabled`]
+/// instead of an unrecognised/corrupt file.
+fn is_jxl_header(header: &[u8]) -> bool {
+    const CODESTREAM: [u8; 2] = [0xFF, 0x0A];
+    const CONTAINER: [u8; 12] = [
+        0, 0, 0, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+    ];
+    header.starts_with(&CODESTREAM) || header.starts_with(&CONTAINER)
+}
+
+/// Minimal ISOBMFF box header used by the shared `ftyp` scan. `read_box_header`
+/// from `heifer` is only available with `img-heic`, but routing HEIC/AVIF
+/// sniffing must work in every build.
+fn ftyp_box_header(prefix: &[u8]) -> Option<(u64, u64)> {
+    if prefix.len() < 8 || &prefix[4..8] != b"ftyp" {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    let (header_size, size) = match size32 {
+        0 => (8_u64, None),
+        1 => {
+            if prefix.len() < 16 {
+                return None;
+            }
+            let largesize = u64::from_be_bytes([
+                prefix[8], prefix[9], prefix[10], prefix[11], prefix[12], prefix[13], prefix[14],
+                prefix[15],
+            ]);
+            (16_u64, Some(largesize))
+        }
+        n => (8_u64, Some(u64::from(n))),
+    };
+    if size.is_some_and(|declared| declared < header_size) {
+        return None;
+    }
+    Some((header_size, size.unwrap_or(0)))
+}
 
 /// Detected input container format and validated pixel dimensions from image headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,20 +324,21 @@ fn read_bounded_ftyp(file: &mut File, path: &Path) -> Result<Option<Vec<u8>>, Pr
     if filled < prefix.len() {
         return Ok(None);
     }
-    let Ok(header) = read_box_header(&prefix) else {
+    let Some((header_size, declared_size)) = ftyp_box_header(&prefix) else {
         return Ok(None);
     };
-    if header.box_type.0 != *b"ftyp" {
-        return Ok(None);
-    }
     let file_len = file
         .seek(SeekFrom::End(0))
         .map_err(|source| ProbeError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-    let declared = header.size.unwrap_or(file_len);
-    if declared < header.header_size {
+    let declared = if declared_size == 0 {
+        file_len
+    } else {
+        declared_size
+    };
+    if declared < header_size {
         return Ok(None);
     }
     let len = declared.min(MAX_FTYP_SCAN_BYTES).min(file_len);
@@ -437,10 +498,7 @@ pub(crate) fn sniff_magic_format(
         is_known_bmp_dib_size(dib_size).then_some(ImageInputFormat::Bmp)
     } else if header.starts_with(&TIFF_LE_MAGIC) || header.starts_with(&TIFF_BE_MAGIC) {
         Some(ImageInputFormat::Tiff)
-    } else if matches!(
-        jxl::api::check_signature(header),
-        jxl::api::JxlSignature::Codestream | jxl::api::JxlSignature::Container
-    ) {
+    } else if is_jxl_header(header) {
         Some(ImageInputFormat::Jxl)
     } else if is_avif_ftyp(header) {
         Some(ImageInputFormat::Avif)
@@ -1104,6 +1162,7 @@ fn probe_qoi(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), Pr
     Ok((dims, channels == 4))
 }
 
+#[cfg(feature = "img-avif")]
 fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let config = zenavif_parse::DecodeConfig::default()
         .lenient(true)
@@ -1149,6 +1208,7 @@ fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
 
 /// Finds one child box of a container box. Malformed children are ignored so the
 /// caller can fall back to the full parser, which reports the real error.
+#[cfg(feature = "img-heic")]
 fn heif_child_content(parent: &[u8], wanted: [u8; 4]) -> Option<&[u8]> {
     BoxIter::new(parent)
         .filter_map(Result::ok)
@@ -1160,6 +1220,7 @@ fn heif_child_content(parent: &[u8], wanted: [u8; 4]) -> Option<&[u8]> {
 /// runs: rejects multi-sample tracks (before `stsz` materialises millions of samples)
 /// and caps track / `stco` / `co64` / `stsc` table counts (preventing quadratic
 /// chunk-to-run lookups inside `parse_tracks`).
+#[cfg(feature = "img-heic")]
 fn screen_heic_moov_tracks(header_buf: &[u8], path: &Path) -> Result<(), ProbeError> {
     let mut track_count = 0_usize;
     for moov in BoxIter::new(header_buf).filter_map(Result::ok) {
@@ -1226,6 +1287,7 @@ fn screen_heic_moov_tracks(header_buf: &[u8], path: &Path) -> Result<(), ProbeEr
     Ok(())
 }
 
+#[cfg(feature = "img-heic")]
 fn screen_heic_iinf(content: &[u8], total_infe: &mut usize, path: &Path) -> Result<(), ProbeError> {
     let Some(&version) = content.first() else {
         return Ok(());
@@ -1269,6 +1331,7 @@ fn screen_heic_iinf(content: &[u8], total_infe: &mut usize, path: &Path) -> Resu
     Ok(())
 }
 
+#[cfg(feature = "img-heic")]
 fn screen_heic_iprp(content: &[u8], total_ipma: &mut usize, path: &Path) -> Result<(), ProbeError> {
     for iprp_child in BoxIter::new(content).filter_map(Result::ok) {
         match &iprp_child.header.box_type.0 {
@@ -1308,6 +1371,7 @@ fn screen_heic_iprp(content: &[u8], total_ipma: &mut usize, path: &Path) -> Resu
 /// matching `HeifFile::parse`), rejects duplicate item IDs, and caps `iinf`/`iloc`/`ipma`
 /// entry counts and `auxC` property sizes so `HeifFile::parse` cannot spend quadratic
 /// CPU time or multiply cloned buffers on crafted metadata.
+#[cfg(feature = "img-heic")]
 fn inspect_heic_meta<'a>(
     header_buf: &'a [u8],
     path: &Path,
@@ -1366,6 +1430,7 @@ fn inspect_heic_meta<'a>(
     Ok(idat)
 }
 
+#[cfg(feature = "img-heic")]
 fn is_alpha_auxiliary_urn(urn: &str) -> bool {
     matches!(
         urn,
@@ -1375,6 +1440,7 @@ fn is_alpha_auxiliary_urn(urn: &str) -> bool {
 
 /// O(1) lookup index over a parsed [`HeifFile`], built once in linear time so
 /// the graph walk never hits `heifer_isobmff`'s linear scans over `items` or `references`.
+#[cfg(feature = "img-heic")]
 struct HeicIndex<'a> {
     properties: &'a [Property],
     items: HashMap<ItemId, &'a Item>,
@@ -1386,6 +1452,7 @@ struct HeicIndex<'a> {
     alpha_or_invalid_auxl: HashMap<ItemId, Vec<ItemId>>,
 }
 
+#[cfg(feature = "img-heic")]
 impl<'a> HeicIndex<'a> {
     fn build(container: &'a HeifFile<'a>, path: &Path) -> Result<Self, ProbeError> {
         let mut items = HashMap::with_capacity(container.items.len());
@@ -1506,6 +1573,7 @@ impl<'a> HeicIndex<'a> {
 /// Canvas width/height from an `iovl` overlay descriptor, mirroring heifer's
 /// `decode_overlay` byte layout: version, flags (bit 0 selects 32-bit fields),
 /// four u16 fill values, then width and height.
+#[cfg(feature = "img-heic")]
 fn heic_overlay_canvas(data: &[u8]) -> Option<(u32, u32)> {
     let mut bytes = data.iter().copied();
     if bytes.next()? != 0 {
@@ -1530,6 +1598,7 @@ fn heic_overlay_canvas(data: &[u8]) -> Option<(u32, u32)> {
 /// Canvas and tile geometry from a `grid` descriptor, mirroring heifer's `Grid::parse`:
 /// version, flags (bit 0 selects 32-bit output dimensions), rows-1, columns-1,
 /// then output width/height. Heifer uses the descriptor canvas, not `ispe`.
+#[cfg(feature = "img-heic")]
 fn heic_grid_canvas(data: &[u8]) -> Option<(u32, u32, u16, u16)> {
     let mut bytes = data.iter().copied();
     if bytes.next()? != 0 {
@@ -1558,6 +1627,7 @@ fn heic_grid_canvas(data: &[u8]) -> Option<(u32, u32, u16, u16)> {
 
 /// Total byte length of an item's extents, matching how heifer concatenates them.
 /// Extent bounds were already checked for every item before the graph walk.
+#[cfg(feature = "img-heic")]
 fn heic_item_data_len(
     path: &Path,
     item: &Item,
@@ -1590,6 +1660,7 @@ fn heic_item_data_len(
 
 /// Shared traversal state: visit cap, retained-pixel tally, active recursion path,
 /// pre-resolved `idat` slice, and lazy derived-canvas caches.
+#[cfg(feature = "img-heic")]
 struct HeicWalk<'a> {
     visits: u64,
     retained: u64,
@@ -1601,6 +1672,7 @@ struct HeicWalk<'a> {
     grid_canvases: HashMap<ItemId, (u32, u32)>,
 }
 
+#[cfg(feature = "img-heic")]
 fn charge_heic_visit(visits: &mut u64, path: &Path) -> Result<(), ProbeError> {
     *visits = visits
         .checked_add(1)
@@ -1618,6 +1690,7 @@ fn charge_heic_visit(visits: &mut u64, path: &Path) -> Result<(), ProbeError> {
 /// its real storage. File-backed extents are read from the original file and
 /// idat-backed extents from the pre-resolved `idat` slice. No full item data is
 /// ever materialised and `header_buf` is never re-scanned.
+#[cfg(feature = "img-heic")]
 fn read_heic_item_descriptor(
     file: &mut File,
     path: &Path,
@@ -1705,6 +1778,7 @@ fn read_heic_item_descriptor(
 /// Lazily resolves and caches the canvas dimensions of a reachable `iovl` item.
 /// Unreachable `iovl` items are never read, and repeatedly referenced `iovl` items
 /// are read from storage at most once.
+#[cfg(feature = "img-heic")]
 fn resolve_heic_overlay_canvas(
     walk: &mut HeicWalk<'_>,
     item: &Item,
@@ -1744,6 +1818,7 @@ fn resolve_heic_overlay_canvas(
 /// Lazily resolves and caches the descriptor canvas and tile geometry of a `grid`
 /// item. Heifer sizes the canvas from the descriptor, so a mismatch with `ispe`
 /// or a stale tile count is rejected here rather than at decode time.
+#[cfg(feature = "img-heic")]
 fn resolve_heic_grid_canvas(
     walk: &mut HeicWalk<'_>,
     item: &Item,
@@ -1774,6 +1849,7 @@ fn resolve_heic_grid_canvas(
 /// then applies its transformative properties in the same order as
 /// `heifer::decode_rgba8` (clean aperture, rotation, mirroring).
 #[allow(clippy::too_many_lines)] // One explicit branch per HEIF item type / transform property.
+#[cfg(feature = "img-heic")]
 fn heic_item_dimensions(
     index: &HeicIndex<'_>,
     id: ItemId,
@@ -1997,6 +2073,7 @@ fn heic_item_dimensions(
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
+#[cfg(feature = "img-heic")]
 fn heic_clean_aperture_dimensions(
     path: &Path,
     width: u32,
@@ -2030,6 +2107,7 @@ fn heic_clean_aperture_dimensions(
 /// with bounded count/byte budgets; only `ftyp`, `meta` and `moov` are buffered,
 /// while `mdat` is skipped by seeking. No pixel data is decoded here.
 #[allow(clippy::too_many_lines)] // Explicit box, brand, track, extent and item validation steps.
+#[cfg(feature = "img-heic")]
 fn probe_heic(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let file_len = file
         .seek(SeekFrom::End(0))
@@ -2254,6 +2332,21 @@ fn probe_heic(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), P
     Ok((ImageDimensions::new(width, height)?, has_alpha))
 }
 
+#[cfg(not(feature = "img-heic"))]
+fn probe_heic(_file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
+    Err(ProbeError::feature_disabled(path, "HEIC", "img-heic"))
+}
+
+#[cfg(not(feature = "img-avif"))]
+fn probe_avif(_file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
+    Err(ProbeError::feature_disabled(path, "AVIF", "img-avif"))
+}
+
+#[cfg(not(feature = "img-ico"))]
+fn probe_ico(_file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
+    Err(ProbeError::feature_disabled(path, "ICO", "img-ico"))
+}
+
 fn probe_gif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let mut options = gif::DecodeOptions::new();
     options.set_memory_limit(gif::MemoryLimit::Bytes(
@@ -2301,6 +2394,7 @@ fn probe_gif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
     Ok((dims, has_alpha))
 }
 
+#[cfg(feature = "img-ico")]
 fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let icon_dir = ico::IconDir::read(BufReader::new(file))
         .map_err(|err| invalid_image(path, format!("invalid ICO container: {err}")))?;
@@ -2711,6 +2805,74 @@ fn probe_pnm(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), Pr
     }
 }
 
+/// Rejects a detected image format that this build compiled out.
+fn reject_disabled_image_input(path: &Path, format: ImageInputFormat) -> Result<(), ProbeError> {
+    match format {
+        ImageInputFormat::Bmp => {
+            ProbeError::require_feature(path, "BMP", "img-bmp", cfg!(feature = "img-bmp"))
+        }
+        ImageInputFormat::Qoi => {
+            ProbeError::require_feature(path, "QOI", "img-qoi", cfg!(feature = "img-qoi"))
+        }
+        ImageInputFormat::Pnm => {
+            ProbeError::require_feature(path, "PNM", "img-pnm", cfg!(feature = "img-pnm"))
+        }
+        ImageInputFormat::Tiff => {
+            ProbeError::require_feature(path, "TIFF", "img-tiff", cfg!(feature = "img-tiff"))
+        }
+        ImageInputFormat::Jxl => {
+            ProbeError::require_feature(path, "JPEG XL", "img-jxl", cfg!(feature = "img-jxl"))
+        }
+        ImageInputFormat::Avif => {
+            ProbeError::require_feature(path, "AVIF", "img-avif", cfg!(feature = "img-avif"))
+        }
+        ImageInputFormat::Heic => {
+            ProbeError::require_feature(path, "HEIC", "img-heic", cfg!(feature = "img-heic"))
+        }
+        ImageInputFormat::Ico => {
+            ProbeError::require_feature(path, "ICO", "img-ico", cfg!(feature = "img-ico"))
+        }
+        ImageInputFormat::Png
+        | ImageInputFormat::Jpeg
+        | ImageInputFormat::Webp
+        | ImageInputFormat::Gif => Ok(()),
+    }
+}
+
+/// Rejects a requested image target format that this build compiled out.
+fn reject_disabled_image_output(path: &Path, format: ImageOutputFormat) -> Result<(), ProbeError> {
+    match format {
+        ImageOutputFormat::Bmp => {
+            ProbeError::require_feature(path, "BMP", "img-bmp", cfg!(feature = "img-bmp"))
+        }
+        ImageOutputFormat::Qoi => {
+            ProbeError::require_feature(path, "QOI", "img-qoi", cfg!(feature = "img-qoi"))
+        }
+        ImageOutputFormat::Pnm => {
+            ProbeError::require_feature(path, "PNM", "img-pnm", cfg!(feature = "img-pnm"))
+        }
+        ImageOutputFormat::Tiff => {
+            ProbeError::require_feature(path, "TIFF", "img-tiff", cfg!(feature = "img-tiff"))
+        }
+        ImageOutputFormat::Jxl => {
+            ProbeError::require_feature(path, "JPEG XL", "img-jxl", cfg!(feature = "img-jxl"))
+        }
+        ImageOutputFormat::Avif => {
+            ProbeError::require_feature(path, "AVIF", "img-avif", cfg!(feature = "img-avif"))
+        }
+        ImageOutputFormat::Heic => {
+            ProbeError::require_feature(path, "HEIC", "img-heic", cfg!(feature = "img-heic"))
+        }
+        ImageOutputFormat::Ico => {
+            ProbeError::require_feature(path, "ICO", "img-ico", cfg!(feature = "img-ico"))
+        }
+        ImageOutputFormat::Png
+        | ImageOutputFormat::Jpeg
+        | ImageOutputFormat::Webp
+        | ImageOutputFormat::Gif => Ok(()),
+    }
+}
+
 fn probe_opened_image(
     file: File,
     path: &Path,
@@ -2732,6 +2894,7 @@ fn probe_opened_image_with_alpha(
             source,
         })?;
 
+    reject_disabled_image_input(path, format)?;
     let (dimensions, has_alpha) = match format {
         ImageInputFormat::Png => {
             let mut decoder = png::Decoder::new(BufReader::new(file));
@@ -2791,6 +2954,7 @@ fn probe_opened_image_with_alpha(
     })
 }
 
+#[cfg(feature = "img-tiff")]
 fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file))
         .map_err(|err| invalid_image(path, format!("invalid TIFF header: {err}")))?;
@@ -2830,6 +2994,7 @@ fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
     Ok((ImageDimensions::new(width, height)?, has_alpha))
 }
 
+#[cfg(feature = "img-jxl")]
 fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let mut reader = BufReader::new(file);
     let mut options = jxl::api::JxlDecoderOptions::default();
@@ -2898,10 +3063,16 @@ fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
 /// if magic bytes, headers, or pixel/color encodings are not valid/supported, or
 /// [`ProbeError::InvalidDomain`] if dimensions are zero.
 pub fn probe_image(path: &Path) -> Result<ProbedImage, ProbeError> {
-    let mut file = File::open(path).map_err(|source| ProbeError::Io {
+    let file = File::open(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    probe_image_opened(file, path)
+}
+
+/// Shared bounded header probe for path- and FD-based entry points. The FD
+/// boundary hands a cloned handle here so both paths run identical logic.
+pub(crate) fn probe_image_opened(mut file: File, path: &Path) -> Result<ProbedImage, ProbeError> {
     let (prefix, len) = read_magic_prefix(&mut file, path)?;
     let header_slice = prefix.get(..len).unwrap_or(&prefix);
     let sniffed = sniff_magic_format(header_slice, false)
@@ -2911,14 +3082,32 @@ pub fn probe_image(path: &Path) -> Result<ProbedImage, ProbeError> {
     probe_opened_image(file, path, format)
 }
 
+#[cfg(not(feature = "img-tiff"))]
+fn probe_tiff(_file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
+    Err(ProbeError::feature_disabled(path, "TIFF", "img-tiff"))
+}
+
+#[cfg(not(feature = "img-jxl"))]
+fn probe_jxl(_file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
+    Err(ProbeError::feature_disabled(path, "JPEG XL", "img-jxl"))
+}
+
 fn probe_image_with_alpha_inner(
     path: &Path,
     reject_animated_png: bool,
 ) -> Result<ProbedImageWithAlpha, ProbeError> {
-    let mut file = File::open(path).map_err(|source| ProbeError::Io {
+    let file = File::open(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    probe_image_with_alpha_opened(file, path, reject_animated_png)
+}
+
+pub(crate) fn probe_image_with_alpha_opened(
+    mut file: File,
+    path: &Path,
+    reject_animated_png: bool,
+) -> Result<ProbedImageWithAlpha, ProbeError> {
     let (prefix, len) = read_magic_prefix(&mut file, path)?;
     let header_slice = prefix.get(..len).unwrap_or(&prefix);
     let sniffed = sniff_magic_format(header_slice, false)
@@ -3327,6 +3516,7 @@ fn resolve_single_target(
     let inferred = infer_format_from_extension(target);
     match (explicit_format, inferred) {
         (Some(expected), Some(actual)) if expected == actual => {
+            reject_disabled_image_output(target, expected)?;
             Ok((target.to_path_buf(), expected))
         }
         (Some(expected), _) => Err(ProbeError::UnsupportedTargetFormat {
@@ -3346,7 +3536,10 @@ fn resolve_single_target(
                 ImageOutputFormat::Pnm => ".pnm, .ppm, .pgm, .pbm, or .pam",
             },
         }),
-        (None, Some(actual)) => Ok((target.to_path_buf(), actual)),
+        (None, Some(actual)) => {
+            reject_disabled_image_output(target, actual)?;
+            Ok((target.to_path_buf(), actual))
+        }
         (None, None) => Err(ProbeError::UnsupportedTargetFormat {
             path: target.to_path_buf(),
             expected: ".webp, .heic, .heif, .jpg, .jpeg, .png, .bmp, .qoi, .tif, .tiff, .jxl, .avif, .gif, .ico, .pnm, .ppm, .pgm, .pbm, or .pam",
@@ -3419,13 +3612,24 @@ fn reject_canonical_same_path(source: &Path, target: &Path) -> Result<(), ProbeE
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
+    use super::probe_directory_entry;
+    #[cfg(feature = "img-heic")]
     use super::{
-        HeicBrandKind, ImageBatchRequest, MAX_HEIC_AUXC_BYTES, MAX_HEIC_ITEM_VISITS,
-        MAX_HEIC_META_ITEMS, MAX_HEIC_TRACK_TABLE_ENTRIES, ProbedImage, charge_heic_visit,
-        heic_grid_canvas, heic_overlay_canvas, inspect_heic_meta, is_alpha_auxiliary_urn,
-        prepare_image_batch, prepare_image_batch_inner, prepare_image_batch_with_options,
-        probe_directory_entry, probe_image, resolve_sniffed_input, screen_heic_moov_tracks,
+        HeicBrandKind, MAX_HEIC_AUXC_BYTES, MAX_HEIC_ITEM_VISITS, MAX_HEIC_META_ITEMS,
+        MAX_HEIC_TRACK_TABLE_ENTRIES, charge_heic_visit, heic_grid_canvas, heic_overlay_canvas,
+        inspect_heic_meta, is_alpha_auxiliary_urn, screen_heic_moov_tracks,
+    };
+    use super::{
+        ImageBatchRequest, ProbedImage, prepare_image_batch, prepare_image_batch_inner,
+        prepare_image_batch_with_options, probe_image, resolve_sniffed_input,
         validate_cpu_heic_admission,
     };
     use crate::ProbeError;
@@ -3585,6 +3789,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "img-ico")]
     fn make_tiny_png_bytes(width: u32, height: u32) -> Result<Vec<u8>, ProbeError> {
         let mut bytes = Vec::new();
         {
@@ -3712,6 +3917,7 @@ mod tests {
     }
 
     /// Builds an ICO/CUR from `(width_byte, height_byte, bits_per_pixel, payload)` entries.
+    #[cfg(feature = "img-ico")]
     fn write_tiny_ico(
         path: &Path,
         entries: &[(u8, u8, u16, Vec<u8>)],
@@ -3789,6 +3995,7 @@ mod tests {
         Ok(HostHardware::new(cpu, vec![adapter], backends))
     }
 
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn prepares_single_image_targets() -> Result<(), ProbeError> {
         let root = create_temp_dir("single")?;
@@ -3899,6 +4106,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-pnm")]
     #[test]
     fn cpu_heic_admission_bounds_pixels_and_expansion() -> Result<(), ProbeError> {
         let path = Path::new("oversized.heic");
@@ -3984,6 +4192,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn prepares_mixed_directory_batches() -> Result<(), ProbeError> {
         let root = create_temp_dir("batch")?;
@@ -4080,6 +4289,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn probes_webp_bmp_qoi_via_magic_bytes_and_rejects_corrupt_or_animated()
     -> Result<(), ProbeError> {
@@ -4647,6 +4857,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-bmp", feature = "img-qoi"))]
     #[test]
     fn rejects_oversized_qoi_and_short_bmp_palettes() -> Result<(), ProbeError> {
         let root = create_temp_dir("strict-qoi-bmp")?;
@@ -4721,6 +4932,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn probes_avif_and_rejects_animated_avif_and_video_containers() -> Result<(), ProbeError> {
         let root = create_temp_dir("avif")?;
@@ -4804,6 +5016,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     fn write_heic_still(
         path: &Path,
         width: u32,
@@ -4849,6 +5062,7 @@ mod tests {
         })
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     fn patch_ispe(bytes: &mut [u8], width: u32, height: u32) -> bool {
         let Some(pos) = bytes.windows(4).position(|window| window == b"ispe") else {
             return false;
@@ -4864,6 +5078,7 @@ mod tests {
         true
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn probes_heic_stills_rgb_rgba_odd_clap_and_mif1() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-stills")?;
@@ -4906,6 +5121,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn rejects_animated_heic_and_non_hevc_heif() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-reject")?;
@@ -4954,6 +5170,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn rejects_corrupt_truncated_zero_and_oversized_heic() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-corrupt")?;
@@ -4990,6 +5207,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn heic_transform_ordering_matches_clean_aperture_then_rotation() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-transforms")?;
@@ -5040,6 +5258,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn sniffs_heic_brands_extended_sizes_and_avif_precedence() {
         let mut extended = vec![0_u8; 32];
@@ -5091,6 +5310,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     fn patch_all_ispe(bytes: &mut [u8], width: u32, height: u32) -> usize {
         let mut pos = 0_usize;
         let mut patched = 0_usize;
@@ -5105,6 +5325,7 @@ mod tests {
         patched
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn generic_heif_brands_skip_failed_directory_entries() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-generic")?;
@@ -5157,6 +5378,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn rejects_grid_retained_pixel_budget() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-retained")?;
@@ -5208,6 +5430,7 @@ mod tests {
         isobmff_box(kind, &content)
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn screens_heic_sample_tables_idat_and_overlay_descriptors() -> Result<(), ProbeError> {
         let path = Path::new("synthetic.heic");
@@ -5304,6 +5527,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn rejects_heic_meta_table_dos_vectors_before_parsing() {
         let path = Path::new("hostile.heic");
@@ -5614,6 +5838,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn routes_late_avif_brand_to_avif_decoder() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-avif-route")?;
@@ -5652,6 +5877,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn heic_item_visit_budget_is_bounded() -> Result<(), ProbeError> {
         let path = Path::new("budget.heic");
@@ -5666,6 +5892,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-heic")]
     #[test]
     fn resolves_extended_ftyp_brand_past_the_prefix() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-extended-ftyp")?;
@@ -5699,6 +5926,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-heic", not(feature = "mobile-99-hw")))]
     #[test]
     fn probes_large_transparent_heic_with_grid_alpha() -> Result<(), ProbeError> {
         let root = create_temp_dir("heic-grid-alpha")?;
@@ -5791,6 +6019,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-ico")]
     #[test]
     fn probes_ico_entries_and_rejects_cursor_empty_and_corrupt() -> Result<(), ProbeError> {
         let root = create_temp_dir("ico")?;
@@ -5856,6 +6085,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-pnm")]
     #[test]
     fn probes_all_pnm_variants_and_rejects_malformed_headers() -> Result<(), ProbeError> {
         let root = create_temp_dir("pnm")?;
@@ -5934,6 +6164,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-pnm")]
     #[test]
     fn rejects_malformed_and_truncated_pnm_headers() -> Result<(), ProbeError> {
         let root = create_temp_dir("pnm-invalid")?;
@@ -5983,6 +6214,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "img-ico", feature = "img-tiff", feature = "img-jxl"))]
+    #[cfg(all(feature = "container-avi", feature = "img-pnm"))]
     #[test]
     fn prepares_mixed_new_format_directory_and_rejects_video_source() -> Result<(), ProbeError> {
         let root = create_temp_dir("new-formats")?;
@@ -6057,6 +6290,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn threads_encoder_options_through_the_probe_boundary() -> Result<(), ProbeError> {
         let root = create_temp_dir("encode-options")?;

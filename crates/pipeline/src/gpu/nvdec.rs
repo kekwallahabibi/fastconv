@@ -1256,6 +1256,12 @@ mod enabled {
 pub(crate) use enabled::{decode_packets_to_gpu, validate_decode_caps};
 
 #[cfg(all(test, feature = "nvenc"))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use std::fs;
     use std::num::NonZeroUsize;

@@ -5,8 +5,49 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["all-codecs"]
 nvenc = ["fastconv-pipeline/nvenc"]
+
+# Forward every feature so the default `fastconv` binary is byte-for-byte the
+# same as before granular features, while stripped Stage-2 binaries can be
+# measured per feature/profile.
+all-codecs = ["fastconv-probe/all-codecs", "fastconv-pipeline/all-codecs"]
+mobile-99 = ["fastconv-probe/mobile-99", "fastconv-pipeline/mobile-99"]
+mobile-99-jxl = [
+    "fastconv-probe/mobile-99-jxl",
+    "fastconv-pipeline/mobile-99-jxl",
+]
+mobile-99-hw = ["fastconv-probe/mobile-99-hw", "fastconv-pipeline/mobile-99-hw"]
+img-ico = ["fastconv-probe/img-ico", "fastconv-pipeline/img-ico"]
+img-bmp = ["fastconv-probe/img-bmp", "fastconv-pipeline/img-bmp"]
+img-pnm = ["fastconv-probe/img-pnm", "fastconv-pipeline/img-pnm"]
+img-tiff = ["fastconv-probe/img-tiff", "fastconv-pipeline/img-tiff"]
+img-qoi = ["fastconv-probe/img-qoi", "fastconv-pipeline/img-qoi"]
+img-jxl = ["fastconv-probe/img-jxl", "fastconv-pipeline/img-jxl"]
+img-avif = ["fastconv-probe/img-avif", "fastconv-pipeline/img-avif"]
+img-avif-dec = ["fastconv-probe/img-avif", "fastconv-pipeline/img-avif-dec"]
+img-avif-enc = ["fastconv-probe/img-avif", "fastconv-pipeline/img-avif-enc"]
+img-heic = ["fastconv-probe/img-heic", "fastconv-pipeline/img-heic"]
+img-heic-dec = ["fastconv-probe/img-heic", "fastconv-pipeline/img-heic-dec"]
+img-heic-enc = ["fastconv-probe/img-heic", "fastconv-pipeline/img-heic-enc"]
+audio-aiff = ["fastconv-probe/audio-aiff", "fastconv-pipeline/audio-aiff"]
+audio-alac = ["fastconv-probe/audio-alac", "fastconv-pipeline/audio-alac"]
+container-avi = ["fastconv-probe/container-avi", "fastconv-pipeline/container-avi"]
+container-mpegts = [
+    "fastconv-probe/container-mpegts",
+    "fastconv-pipeline/container-mpegts",
+]
+video-cpu-h264 = ["fastconv-pipeline/video-cpu-h264"]
+video-cpu-h264-dec = ["fastconv-pipeline/video-cpu-h264-dec"]
+video-cpu-h264-enc = ["fastconv-pipeline/video-cpu-h264-enc"]
+video-cpu-h265 = ["fastconv-pipeline/video-cpu-h265"]
+video-cpu-h265-dec = ["fastconv-pipeline/video-cpu-h265-dec"]
+video-cpu-av1 = ["fastconv-pipeline/video-cpu-av1"]
+video-cpu-av1-dec = ["fastconv-pipeline/video-cpu-av1-dec"]
+video-cpu-av1-enc = ["fastconv-pipeline/video-cpu-av1-enc"]
+video-cpu-vp9 = ["fastconv-pipeline/video-cpu-vp9"]
+video-cpu-vp9-dec = ["fastconv-pipeline/video-cpu-vp9-dec"]
+video-cpu-vp9-enc = ["fastconv-pipeline/video-cpu-vp9-enc"]
 
 [[bin]]
 name = "fastconv"
@@ -14,8 +55,8 @@ path = "src/main.rs"
 
 [dependencies]
 fastconv-domain.workspace = true
-fastconv-probe.workspace = true
-fastconv-pipeline.workspace = true
+fastconv-probe = { workspace = true, default-features = false }
+fastconv-pipeline = { workspace = true, default-features = false }
 
 [dev-dependencies]
 png.workspace = true

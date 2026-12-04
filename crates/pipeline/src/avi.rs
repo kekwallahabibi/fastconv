@@ -1033,6 +1033,12 @@ fn track_duration_us(media: &ContainerMedia, track: &ContainerTrack) -> u32 {
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1075,6 +1081,7 @@ mod tests {
         Ok(out)
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_rejects_pcm_chunks_that_are_not_whole_frames() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1115,6 +1122,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_rejects_pcm_timestamp_gaps() -> Result<(), Box<dyn std::error::Error>> {
         // 480 stereo S16 frames are 10 ms at 48 kHz; the AVI timeline comes
@@ -1163,6 +1171,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_accepts_pcm_timestamps_rounded_to_source_tick() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1204,6 +1213,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_h264_aac_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let asc = [0x12, 0x10];
@@ -1282,6 +1292,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_hevc_mp3_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let media = ContainerMedia {
@@ -1337,6 +1348,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_vp9_opus_and_av1_aac_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let media = ContainerMedia {
@@ -1440,6 +1452,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_file_relative_idx1_offsets_preserve_later_vp9_keyframes()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1503,6 +1516,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_unsupported_strl_does_not_shift_stream_numbers() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1559,6 +1573,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_audio_frame_duration_survives_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let media = ContainerMedia {
@@ -1617,6 +1632,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_fixed_size_mp3_chunks_use_chunk_bytes_for_duration()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1677,6 +1693,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_idx1_uses_one_offset_base_when_numbers_overlap() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1756,6 +1773,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_ten_ms_opus_packets_derive_scale_from_durations()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1866,6 +1884,7 @@ mod tests {
         Ok(path)
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_rational_scale_avoids_cumulative_truncation() -> Result<(), Box<dyn std::error::Error>> {
         // 160 chunks of 100 one-byte samples at dwScale=1/dwRate=16000 is
@@ -1893,6 +1912,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_aac_chunk_timing_uses_original_adts_bytes() -> Result<(), Box<dyn std::error::Error>> {
         let asc = [0x12, 0x10];
@@ -1916,6 +1936,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_single_opus_packet_with_placeholder_duration_uses_toc()
     -> Result<(), Box<dyn std::error::Error>> {

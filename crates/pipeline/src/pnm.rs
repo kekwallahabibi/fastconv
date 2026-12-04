@@ -686,6 +686,12 @@ pub(crate) fn encode_pnm_to_writer<W: Write>(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -908,6 +914,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-pnm")]
     #[test]
     fn roundtrips_pnm_ppm_pgm_pbm_and_pam_losslessly() -> Result<(), PipelineError> {
         let l8: Vec<u8> = (0..8_u32 * 5)
@@ -1041,6 +1048,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-pnm")]
     #[test]
     fn rejects_malformed_headers_and_truncated_rasters() {
         for bytes in [

@@ -57,6 +57,7 @@ fn frames(width: u32, height: u32, count: u32, alpha: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_sequence_roundtrip() -> Result<(), PipelineError> {
     let path = temp_path("roundtrip");
@@ -114,6 +115,7 @@ fn avif_sequence_roundtrip() -> Result<(), PipelineError> {
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_sequence_odd_dimensions_and_alpha() -> Result<(), PipelineError> {
     let path = temp_path("odd-alpha");
@@ -170,6 +172,7 @@ fn avif_sequence_odd_dimensions_and_alpha() -> Result<(), PipelineError> {
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_three_distinct_frames() -> Result<(), PipelineError> {
     let path = temp_path("three-distinct");
@@ -223,6 +226,7 @@ fn avif_three_distinct_frames() -> Result<(), PipelineError> {
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_small_frame_alpha_survives() -> Result<(), PipelineError> {
     let path = temp_path("small-alpha");
@@ -279,6 +283,7 @@ fn avif_small_frame_alpha_survives() -> Result<(), PipelineError> {
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_variable_delays_and_still_rejection() -> Result<(), PipelineError> {
     let path = temp_path("variable-delays");
@@ -322,6 +327,7 @@ fn avif_variable_delays_and_still_rejection() -> Result<(), PipelineError> {
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_rejects_empty_and_malformed() -> Result<(), PipelineError> {
     let path = temp_path("empty");
@@ -350,6 +356,7 @@ fn avif_rejects_empty_and_malformed() -> Result<(), PipelineError> {
 
 /// Animated AVIF signals full-range BT.601, so the RGB->YUV420 conversion must
 /// not crush near-black or wash out near-white the way limited range would.
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_full_range_extremes_round_trip() -> Result<(), PipelineError> {
     let path = temp_path("full-range-extremes");
@@ -399,6 +406,7 @@ fn avif_full_range_extremes_round_trip() -> Result<(), PipelineError> {
 
 /// Identity-matrix planes already carry G/B/R; they must never be fed through
 /// a YUV matrix, and matrices without a converter must fail explicitly.
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_colour_matrix_mapping() -> Result<(), PipelineError> {
     assert_eq!(
@@ -443,6 +451,7 @@ fn avif_colour_matrix_mapping() -> Result<(), PipelineError> {
 /// every frame must still come out exactly once and in input order. The order
 /// is encoded as five high-contrast bits (0 vs 255) so an adjacent swap cannot
 /// hide inside lossy-decode noise as a narrow level sequence could.
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_many_narrow_frames_keep_packet_order() -> Result<(), PipelineError> {
     let path = temp_path("many-narrow-frames");
@@ -526,6 +535,7 @@ fn avif_many_narrow_frames_keep_packet_order() -> Result<(), PipelineError> {
 /// sequence crossed `ANIM_MEMORY_LIMIT` even though only one scratch set is
 /// live at a time. Start the shared budget just below the cap with tiny frames
 /// so the accounting path is exercised without encoding megapixel images.
+#[cfg(feature = "container-avi")]
 #[test]
 fn avif_frames_release_scratch_charge() -> Result<(), PipelineError> {
     let path = temp_path("scratch-charge");

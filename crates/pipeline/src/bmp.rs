@@ -1518,6 +1518,12 @@ fn decode_bmp_indexed(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{
         BmpFrameScratch, decode_bmp_slice_into, encode_bmp_into_frame, encode_bmp_to_writer,
@@ -1526,6 +1532,7 @@ mod tests {
     use crate::decode::{DecodeTargetHint, DecodedFrameMeta, DecodedPixelFormat};
     use std::path::Path;
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn in_place_bmp_matches_full_frame_byte_for_byte() -> Result<(), Box<dyn std::error::Error>> {
         let p = Path::new("parity.bmp");
@@ -1575,6 +1582,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn roundtrips_odd_width_rgb24_rgba32_and_gray8_bmp() -> Result<(), Box<dyn std::error::Error>> {
         let p = Path::new("test.bmp");
@@ -1677,6 +1685,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn decodes_32bit_bi_rgb_as_opaque_bgrx_ignoring_zero_high_byte()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1714,6 +1723,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn enforces_declared_palette_size_for_indexed_bmp() {
         let p = Path::new("indexed.bmp");
@@ -1747,6 +1757,7 @@ mod tests {
         assert!(res.is_ok());
     }
 
+    #[cfg(feature = "img-bmp")]
     #[test]
     fn enforces_16bit_and_high_bitdepth_alpha_opacity_for_nvenc()
     -> Result<(), Box<dyn std::error::Error>> {
