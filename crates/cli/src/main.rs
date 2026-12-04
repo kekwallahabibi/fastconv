@@ -1,5 +1,6 @@
 mod audio;
 mod frames;
+mod image;
 mod stack;
 mod video;
 
@@ -7,16 +8,26 @@ use std::env;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
 
-use fastconv_domain::{
-    ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
-    ImageEncodeOptions, ImageOutputFormat, ImageQuality, TiffCompressionKind, u64_to_f64,
+use fastconv_domain::{GpuBackend, HardwareBackend, ImageOutputFormat};
+
+use fastconv_probe::SmartConvertRoute;
+
+// The image pipeline is implemented in its own module; `convert` dispatches to
+// the same parser, which keeps the historical `convert` flags working.
+#[cfg(test)]
+pub(crate) use image::{
+    ImageArgs as ConvertArgs, ImageCommand as ConvertCommand,
+    parse_image_args as parse_convert_args,
 };
 
 const GLOBAL_HELP: &str = r"Usage:
   fastconv probe
-  fastconv convert <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
+  fastconv convert <sources...> <target> [options]
+                 Smart dispatch: infers image, audio, video, frames or stack
+                 from the source type, target path and --to. Options belong
+                 to the resolved subcommand; see `fastconv convert --help`.
+  fastconv image <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
                  [--compression-level <fast|balanced|best>] [--tiff-compression <deflate|lzw|packbits|none>]
                  [--chroma <420|444>] [--threads <N>] [--backend <name>]
   fastconv audio <source> <target> [--to <format>] [--codec <codec>]
@@ -47,7 +58,8 @@ const GLOBAL_HELP: &str = r"Usage:
 
 Commands:
   probe    Inspect CPU, GPU adapters, and GPU media backends
-  convert  Convert still images (lossy/lossless; CPU or NVENC HEIC)
+  convert  Smart dispatch to image/audio/video/frames/stack from source and target
+  image    Convert still images (lossy/lossless; CPU or NVENC HEIC)
   frames   Extract still image frames from video or animated GIF/WebP/APNG/JXL/AVIF/HEIC
   stack    Encode a stack of still images into GIF/WebP/APNG/JXL/AVIF/HEIC or a video container
   audio    Convert audio files or extract audio tracks from video containers
@@ -78,59 +90,31 @@ Prints the hardware available to conversion pipelines:
 Options:
   -h, --help  Print this help";
 
-const CONVERT_HELP: &str = r"fastconv convert - convert still images
+const CONVERT_HELP: &str = r"fastconv convert - smart dispatch to an explicit conversion pipeline
 
 Usage:
-  fastconv convert <source> <target> [--to <format>] [--quality <0..=100> | --lossless]
-                 [--compression-level <fast|balanced|best>] [--tiff-compression <deflate|lzw|packbits|none>]
-                 [--chroma <420|444>] [--threads <N>] [--backend <name>]
+  fastconv convert <sources...> <target> [options]
 
-Arguments:
-  <source>              Source image file or directory
-  <target>              Target file or directory
+  The source media, the target path and --to decide which pipeline runs:
+
+    image   a still image (or an image directory) into an image file/directory
+    audio   an audio file, or a video file with an audio target/--to
+    video   a video or animated image into a video/animation file
+    frames  a video or animated image into a directory of still frames
+    stack   two or more still images (or an image directory) into one file
+
+  Every flag belongs to the resolved subcommand. Both `--flag value` and
+  `--flag=value` are accepted. Use `fastconv <subcommand> --help` for the full
+  flag list of `image`, `audio`, `video`, `frames` or `stack`. An ambiguous or
+  unsupported route fails with a diagnostic naming all six explicit commands
+  (image, audio, video, remux, frames, stack); there is no silent fallback.
+
+  Backwards compatibility: `fastconv convert <image> <image>` and
+  `fastconv convert <image-dir> <out-dir> --to <fmt> --backend <cpu|nvenc>`
+  dispatch to `image` exactly as before.
 
 Options:
-  --to <format>         Output format; directory batches default to webp, single
-                        files infer it from the target extension: webp, heic/heif,
-                        jpeg, png, bmp, qoi, tiff, jxl, avif, gif, ico, pnm
-  --quality <0..=100>   Lossy encoding quality (default 80); mutually exclusive
-                        with --lossless. Supported: webp, jpeg, jxl, avif, heic.
-                        Rejected: png, bmp, qoi, tiff, ico, pnm (lossless-only)
-                        and gif.
-  --lossless            Lossless encoding; mutually exclusive with --quality.
-                        Supported: webp, jxl, and the lossless-only formats
-                        png, bmp, qoi, tiff, ico, pnm (lossless by default).
-                        Rejected: jpeg, avif, heic, gif.
-  --compression-level <fast|balanced|best>
-                        Effort/speed tradeoff (default: fast for png/tiff/jxl/avif,
-                        balanced for webp). Supported: png, webp (lossy and
-                        lossless), jxl (lossy and lossless), avif, and tiff with
-                        --tiff-compression deflate (or no --tiff-compression).
-                        Rejected: bmp, qoi, ico, pnm, jpeg, gif, heic, and tiff
-                        with lzw/packbits/none; CPU only.
-  --tiff-compression <deflate|lzw|packbits|none>
-                        TIFF compression family (default: deflate level=fast).
-                        Supported only for .tiff on the cpu backend; rejected for
-                        every other format and on gpu backends. Combine with
-                        --compression-level only for deflate.
-  --chroma <420|444>    Chroma subsampling (default: 4:2:0 for jpeg quality <90
-                        and avif, 4:4:4 for jpeg quality >=90). Supported only for
-                        jpeg and avif on the cpu backend; rejected for webp, png,
-                        bmp, qoi, tiff, jxl, gif, ico, pnm and heic.
-  --threads <N>         Number of parallel workers
-  --backend <name>      cpu (default) uses the pure Rust HEVC-Intra encoder for
-                        .heic (and the native encoders for every other format);
-                        nvenc is GPU-accelerated HEIC only and requires NVIDIA
-                        NVENC hardware. vaapi, qsv, amf, videotoolbox, and vulkan
-                        are rejected explicitly - no silent CPU fallback when a
-                        GPU backend is requested.
-  -h, --help            Print this help
-
-Supported input formats:
-  png, jpeg, webp, bmp, qoi, tiff, jxl, avif, heic, gif, ico, pnm
-  Aliases: jpg -> jpeg, tif -> tiff, heif -> heic, ppm/pgm/pbm/pam -> pnm
-  GIF uses a fixed 256-color palette quantization and accepts neither --quality
-  nor --lossless.";
+  -h, --help  Print this help";
 
 fn print_global_help() {
     println!("fastconv {}", env!("CARGO_PKG_VERSION"));
@@ -151,6 +135,7 @@ fn help_text(topic: &str) -> Option<&'static str> {
     match topic {
         "probe" => Some(PROBE_HELP),
         "convert" => Some(CONVERT_HELP),
+        "image" => Some(image::IMAGE_HELP),
         "frames" => Some(frames::FRAMES_HELP),
         "stack" => Some(stack::STACK_HELP),
         "audio" => Some(audio::AUDIO_HELP),
@@ -169,23 +154,6 @@ fn print_help_topic(topic: &str) -> bool {
         }
         None => false,
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConvertArgs {
-    source: PathBuf,
-    target: PathBuf,
-    compression: Option<ImageCompression>,
-    options: ImageEncodeOptions,
-    to: Option<ImageOutputFormat>,
-    threads: Option<NonZeroUsize>,
-    backend: HardwareBackend,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConvertCommand {
-    Help,
-    Run(ConvertArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,53 +212,6 @@ pub(crate) fn parse_target_format(value: &str) -> Result<ImageOutputFormat, Stri
     }
 }
 
-fn parse_compression_level(value: &str) -> Result<CompressionLevel, String> {
-    match value {
-        "fast" => Ok(CompressionLevel::Fast),
-        "balanced" => Ok(CompressionLevel::Balanced),
-        "best" => Ok(CompressionLevel::Best),
-        other => Err(format!(
-            "invalid --compression-level '{other}' (expected fast, balanced, or best)"
-        )),
-    }
-}
-
-fn parse_tiff_compression(value: &str) -> Result<TiffCompressionKind, String> {
-    match value {
-        "deflate" => Ok(TiffCompressionKind::Deflate),
-        "lzw" => Ok(TiffCompressionKind::Lzw),
-        "packbits" => Ok(TiffCompressionKind::Packbits),
-        "none" => Ok(TiffCompressionKind::None),
-        other => Err(format!(
-            "invalid --tiff-compression '{other}' (expected deflate, lzw, packbits, or none)"
-        )),
-    }
-}
-
-fn parse_chroma(value: &str) -> Result<ChromaSubsampling, String> {
-    match value {
-        "420" => Ok(ChromaSubsampling::Yuv420),
-        "444" => Ok(ChromaSubsampling::Yuv444),
-        other => Err(format!("invalid --chroma '{other}' (expected 420 or 444)")),
-    }
-}
-
-#[derive(Default)]
-struct ConvertParse<'a> {
-    positional: Vec<&'a str>,
-    quality_arg: Option<ImageQuality>,
-    lossless: bool,
-    to: Option<ImageOutputFormat>,
-    threads: Option<NonZeroUsize>,
-    backend: Option<HardwareBackend>,
-    options: ImageEncodeOptions,
-}
-
-enum FlagStep {
-    Help,
-    Next(usize),
-}
-
 /// Shared next-argument lookup: every command reports a missing value identically.
 pub(crate) fn flag_value<'a>(
     args: &'a [&str],
@@ -330,148 +251,6 @@ pub(crate) fn parse_threads(
         .parse::<NonZeroUsize>()
         .map_err(|err| format!("invalid --threads '{raw}': {err}"))?;
     Ok((threads, index + 2))
-}
-
-fn apply_core_flag<'a>(
-    state: &mut ConvertParse<'a>,
-    args: &'a [&'a str],
-    i: usize,
-) -> Result<FlagStep, String> {
-    let next = match args[i] {
-        "--lossless" => {
-            if state.lossless {
-                return Err("duplicate flag '--lossless'".to_owned());
-            }
-            if state.quality_arg.is_some() {
-                return Err("cannot combine --lossless with --quality".to_owned());
-            }
-            state.lossless = true;
-            i + 1
-        }
-        "--quality" => {
-            if state.quality_arg.is_some() {
-                return Err("duplicate flag '--quality'".to_owned());
-            }
-            if state.lossless {
-                return Err("cannot combine --quality with --lossless".to_owned());
-            }
-            let (raw, next) = flag_value_with_next(args, i, "--quality")?;
-            let parsed = raw
-                .parse::<u8>()
-                .map_err(|err| format!("invalid --quality '{raw}': {err}"))?;
-            state.quality_arg = Some(ImageQuality::new(parsed).map_err(|err| err.to_string())?);
-            next
-        }
-        "--to" => {
-            if state.to.is_some() {
-                return Err("duplicate flag '--to'".to_owned());
-            }
-            let (raw, next) = flag_value_with_next(args, i, "--to")?;
-            state.to = Some(parse_target_format(raw)?);
-            next
-        }
-        "--threads" => {
-            let (threads, next) = parse_threads(args, i, state.threads.is_some())?;
-            state.threads = Some(threads);
-            next
-        }
-        _ => {
-            if state.backend.is_some() {
-                return Err("duplicate flag '--backend'".to_owned());
-            }
-            let (raw, next) = flag_value_with_next(args, i, "--backend")?;
-            state.backend = Some(parse_backend(raw)?);
-            next
-        }
-    };
-    Ok(FlagStep::Next(next))
-}
-
-fn apply_encoder_flag<'a>(
-    state: &mut ConvertParse<'a>,
-    args: &'a [&'a str],
-    i: usize,
-) -> Result<FlagStep, String> {
-    let next = match args[i] {
-        "--compression-level" => {
-            if state.options.compression_level.is_some() {
-                return Err("duplicate flag '--compression-level'".to_owned());
-            }
-            let (raw, next) = flag_value_with_next(args, i, "--compression-level")?;
-            state.options.compression_level = Some(parse_compression_level(raw)?);
-            next
-        }
-        "--tiff-compression" => {
-            if state.options.tiff_compression.is_some() {
-                return Err("duplicate flag '--tiff-compression'".to_owned());
-            }
-            let (raw, next) = flag_value_with_next(args, i, "--tiff-compression")?;
-            state.options.tiff_compression = Some(parse_tiff_compression(raw)?);
-            next
-        }
-        _ => {
-            if state.options.chroma.is_some() {
-                return Err("duplicate flag '--chroma'".to_owned());
-            }
-            let (raw, next) = flag_value_with_next(args, i, "--chroma")?;
-            state.options.chroma = Some(parse_chroma(raw)?);
-            next
-        }
-    };
-    Ok(FlagStep::Next(next))
-}
-
-fn apply_convert_flag<'a>(
-    state: &mut ConvertParse<'a>,
-    args: &'a [&'a str],
-    i: usize,
-) -> Result<FlagStep, String> {
-    match args[i] {
-        "-h" | "--help" => Ok(FlagStep::Help),
-        "--lossless" | "--quality" | "--to" | "--threads" | "--backend" => {
-            apply_core_flag(state, args, i)
-        }
-        "--compression-level" | "--tiff-compression" | "--chroma" => {
-            apply_encoder_flag(state, args, i)
-        }
-        flag if flag.starts_with('-') => Err(format!("unknown flag '{flag}'")),
-        value => {
-            state.positional.push(value);
-            Ok(FlagStep::Next(i + 1))
-        }
-    }
-}
-
-fn parse_convert_args(args: &[&str]) -> Result<ConvertCommand, String> {
-    let mut state = ConvertParse::default();
-    let mut i = 0_usize;
-    while i < args.len() {
-        match apply_convert_flag(&mut state, args, i)? {
-            FlagStep::Help => return Ok(ConvertCommand::Help),
-            FlagStep::Next(next) => i = next,
-        }
-    }
-
-    let [source, target] = state.positional.as_slice() else {
-        return Err("expected `fastconv convert <source> <target> [options]`".to_owned());
-    };
-    let compression = if state.lossless {
-        Some(ImageCompression::Lossless)
-    } else {
-        state
-            .quality_arg
-            .map(|quality| ImageCompression::Lossy { quality })
-    };
-
-    Ok(ConvertCommand::Run(ConvertArgs {
-        source: PathBuf::from(source),
-        target: PathBuf::from(target),
-        compression,
-        options: state.options,
-        to: state.to,
-        threads: state.threads,
-        backend: state.backend.unwrap_or(HardwareBackend::Cpu),
-    }))
 }
 
 fn run_probe() -> Result<(), String> {
@@ -529,46 +308,6 @@ fn run_probe() -> Result<(), String> {
     Ok(())
 }
 
-fn run_convert(args: &ConvertArgs) -> Result<(), String> {
-    let plan = fastconv_probe::prepare_image_batch_with_options(
-        &args.source,
-        &args.target,
-        args.compression,
-        args.options,
-        args.to,
-        args.threads,
-        args.backend,
-    )
-    .map_err(|err| err.to_string())?;
-
-    let start = Instant::now();
-    let report = fastconv_pipeline::execute_image_batch(&plan).map_err(|err| err.to_string())?;
-    let elapsed = start.elapsed();
-
-    let secs = elapsed.as_secs_f64().max(1e-9);
-    let ms = secs * 1_000.0;
-    let in_mb = u64_to_f64(report.total_input_bytes().get()) / 1_000_000.0;
-    let out_mb = u64_to_f64(report.total_output_bytes().get()) / 1_000_000.0;
-    let throughput_mbps = in_mb / secs;
-
-    let backend_desc = match report.hardware_device() {
-        Some(device) => format!("{} on {device}", report.backend()),
-        None => report.backend().to_string(),
-    };
-
-    println!(
-        "converted {} image(s) [{backend_desc} | {} | {} thread(s)]: {:.2} MB -> {:.2} MB in {:.1} ms ({:.2} MB/s)",
-        report.files_converted(),
-        plan.mode(),
-        report.worker_threads_used(),
-        in_mb,
-        out_mb,
-        ms,
-        throughput_mbps
-    );
-    Ok(())
-}
-
 fn fail(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     ExitCode::FAILURE
@@ -585,6 +324,184 @@ fn run_with_failure(result: Result<(), String>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => fail(&message),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConvertFlagKind {
+    Bool,
+    Value,
+}
+
+/// Every flag accepted by any subcommand that `convert` can dispatch to.
+/// Smart convert only needs to know whether a flag consumes a value; the
+/// resolved subcommand still performs the authoritative parsing and validation.
+fn convert_flag_kind(flag: &str) -> Option<ConvertFlagKind> {
+    match flag {
+        "-h" | "--help" | "--lossless" | "--replace-audio" => Some(ConvertFlagKind::Bool),
+        "--to"
+        | "--quality"
+        | "--backend"
+        | "--threads"
+        | "--compression-level"
+        | "--tiff-compression"
+        | "--chroma"
+        | "--codec"
+        | "--bitrate"
+        | "--sample-rate"
+        | "--channels"
+        | "--bit-depth"
+        | "--track"
+        | "--fps"
+        | "--every"
+        | "--start"
+        | "--end"
+        | "--vcodec"
+        | "--vbitrate"
+        | "--loop"
+        | "--acodec"
+        | "--abitrate"
+        | "--asample-rate"
+        | "--achannels"
+        | "--add-audio"
+        | "--hwdecode" => Some(ConvertFlagKind::Value),
+        _ => None,
+    }
+}
+
+/// Expands `--flag=value` into `--flag`, `value` before dispatching to the
+/// subcommand parsers, which deliberately accept only the split spelling.
+fn normalize_convert_args(args: &[&str]) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.starts_with("--") && arg.contains('=') {
+            let (flag, value) = arg
+                .split_once('=')
+                .ok_or_else(|| format!("invalid flag '{arg}'"))?;
+            match convert_flag_kind(flag) {
+                Some(ConvertFlagKind::Value) => {
+                    normalized.push(flag.to_owned());
+                    normalized.push(value.to_owned());
+                }
+                Some(ConvertFlagKind::Bool) => {
+                    return Err(format!("flag '{flag}' does not take a value"));
+                }
+                None => return Err(format!("unknown flag '{flag}'")),
+            }
+        } else {
+            normalized.push((*arg).to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Extracts `sources... + target` and the raw `--to` value without touching the
+/// filesystem; the probe boundary owns all media classification.
+fn extract_convert_positionals(
+    args: &[&str],
+) -> Result<(Vec<PathBuf>, PathBuf, Option<String>), String> {
+    let mut positional = Vec::new();
+    let mut to = None;
+    let mut index = 0_usize;
+    while let Some(&arg) = args.get(index) {
+        if arg.starts_with('-') {
+            let kind = convert_flag_kind(arg).ok_or_else(|| format!("unknown flag '{arg}'"))?;
+            if kind == ConvertFlagKind::Value {
+                let value = flag_value(args, index, arg)?;
+                if arg == "--to" {
+                    if to.is_some() {
+                        return Err(duplicate_flag("--to"));
+                    }
+                    to = Some((*value).to_owned());
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+        } else {
+            positional.push(PathBuf::from(arg));
+            index += 1;
+        }
+    }
+    if positional.len() < 2 {
+        return Err("expected `fastconv convert <sources...> <target> [options]`".to_owned());
+    }
+    let target = positional
+        .pop()
+        .ok_or_else(|| "missing convert target".to_owned())?;
+    Ok((positional, target, to))
+}
+
+fn route_context(route: SmartConvertRoute, error: &str) -> String {
+    format!(
+        "`convert` resolved to `{route}` (`{}`): {error}",
+        route.cli_name()
+    )
+}
+
+/// Hands the original (normalized) convert arguments to the resolved command's
+/// parser and runner, so every flag is validated by exactly one implementation.
+fn dispatch_smart_convert(route: SmartConvertRoute, args: &[&str]) -> Result<(), String> {
+    match route {
+        SmartConvertRoute::Image => match image::parse_image_args(args) {
+            Ok(image::ImageCommand::Help) => {
+                println!("{}", image::IMAGE_HELP);
+                Ok(())
+            }
+            Ok(image::ImageCommand::Run(parsed)) => {
+                image::run_image(&parsed).map_err(|err| route_context(route, &err))
+            }
+            Err(err) => Err(route_context(route, &err)),
+        },
+        SmartConvertRoute::Audio => match audio::parse_audio_args(args) {
+            Ok(audio::AudioCommand::Help) => {
+                audio::print_audio_help();
+                Ok(())
+            }
+            Ok(audio::AudioCommand::Run(parsed)) => {
+                audio::run_audio(&parsed).map_err(|err| route_context(route, &err))
+            }
+            Err(err) => Err(route_context(route, &err)),
+        },
+        SmartConvertRoute::Video => match video::parse_video_args(args) {
+            Ok(video::VideoCommand::Help) => {
+                println!("{}", video::VIDEO_HELP);
+                Ok(())
+            }
+            Ok(video::VideoCommand::Run(parsed)) => {
+                video::run_video(&parsed).map_err(|err| route_context(route, &err))
+            }
+            Err(err) => Err(route_context(route, &err)),
+        },
+        SmartConvertRoute::Frames => match frames::parse_frames_args(args) {
+            Ok(frames::FramesCommand::Help) => {
+                println!("{}", frames::FRAMES_HELP);
+                Ok(())
+            }
+            Ok(frames::FramesCommand::Run(parsed)) => {
+                frames::run_frames(&parsed).map_err(|err| route_context(route, &err))
+            }
+            Err(err) => Err(route_context(route, &err)),
+        },
+        SmartConvertRoute::Stack => match stack::parse_stack_args(args) {
+            Ok(stack::StackCommand::Help) => {
+                println!("{}", stack::STACK_HELP);
+                Ok(())
+            }
+            Ok(stack::StackCommand::Run(parsed)) => {
+                stack::run_stack(&parsed).map_err(|err| route_context(route, &err))
+            }
+            Err(err) => Err(route_context(route, &err)),
+        },
+    }
+}
+
+fn run_smart_convert(args: &[&str]) -> Result<(), String> {
+    let normalized = normalize_convert_args(args)?;
+    let refs = normalized.iter().map(String::as_str).collect::<Vec<_>>();
+    let (sources, target, to) = extract_convert_positionals(&refs)?;
+    let route = fastconv_probe::resolve_smart_convert_route(&sources, &target, to.as_deref())
+        .map_err(|err| err.to_string())?;
+    dispatch_smart_convert(route, &refs)
 }
 
 fn main() -> ExitCode {
@@ -666,14 +583,22 @@ fn main() -> ExitCode {
             Ok(video::VideoCommand::Run(parsed)) => run_with_failure(video::run_video(&parsed)),
             Err(message) => fail(&message),
         },
-        ["convert", rest @ ..] => match parse_convert_args(rest) {
-            Ok(ConvertCommand::Help) => {
-                print_convert_help();
+        ["image", rest @ ..] => match image::parse_image_args(rest) {
+            Ok(image::ImageCommand::Help) => {
+                println!("{}", image::IMAGE_HELP);
                 ExitCode::SUCCESS
             }
-            Ok(ConvertCommand::Run(parsed)) => run_with_failure(run_convert(&parsed)),
+            Ok(image::ImageCommand::Run(parsed)) => run_with_failure(image::run_image(&parsed)),
             Err(message) => fail(&message),
         },
+        ["convert", rest @ ..] => {
+            if rest.iter().any(|arg| *arg == "-h" || *arg == "--help") {
+                print_convert_help();
+                ExitCode::SUCCESS
+            } else {
+                run_with_failure(run_smart_convert(rest))
+            }
+        }
         _ => fail_with_hint("invalid arguments", "Run `fastconv --help` for usage."),
     }
 }
@@ -681,7 +606,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConvertArgs, ConvertCommand, ProbeCommand, help_text, parse_convert_args, parse_probe_args,
+        ConvertArgs, ConvertCommand, ProbeCommand, convert_flag_kind, extract_convert_positionals,
+        help_text, normalize_convert_args, parse_convert_args, parse_probe_args,
     };
     use fastconv_domain::{
         ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
@@ -714,7 +640,7 @@ mod tests {
     #[test]
     fn every_command_has_dedicated_help_text() -> Result<(), String> {
         for topic in [
-            "probe", "convert", "frames", "stack", "audio", "remux", "video",
+            "probe", "convert", "image", "frames", "stack", "audio", "remux", "video",
         ] {
             let text = help_text(topic).ok_or_else(|| format!("missing help for {topic}"))?;
             assert!(text.contains("Usage:"), "missing usage for {topic}");
@@ -928,5 +854,75 @@ mod tests {
         ] {
             assert!(parse_convert_args(args).is_err(), "must reject {args:?}");
         }
+    }
+
+    #[test]
+    fn normalizes_equals_syntax_and_extracts_convert_positionals() -> Result<(), String> {
+        let normalized = normalize_convert_args(&[
+            "a.png",
+            "b.webp",
+            "--to=webp",
+            "--quality=85",
+            "--backend=cpu",
+            "--lossless",
+        ])?;
+        let refs = normalized.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(
+            refs,
+            [
+                "a.png",
+                "b.webp",
+                "--to",
+                "webp",
+                "--quality",
+                "85",
+                "--backend",
+                "cpu",
+                "--lossless"
+            ]
+        );
+        let (sources, target, to) = extract_convert_positionals(&refs)?;
+        assert_eq!(sources, [PathBuf::from("a.png")]);
+        assert_eq!(target, PathBuf::from("b.webp"));
+        assert_eq!(to.as_deref(), Some("webp"));
+
+        assert_eq!(
+            convert_flag_kind("--replace-audio"),
+            Some(super::ConvertFlagKind::Bool)
+        );
+        assert_eq!(
+            convert_flag_kind("--vcodec"),
+            Some(super::ConvertFlagKind::Value)
+        );
+        assert_eq!(convert_flag_kind("--unknown"), None);
+        assert!(normalize_convert_args(&["a.png", "b.webp", "--lossless=1"]).is_err());
+        assert!(normalize_convert_args(&["a.png", "b.webp", "--unknown=x"]).is_err());
+        assert!(extract_convert_positionals(&["a.png", "--to"]).is_err());
+        assert!(extract_convert_positionals(&["a.png", "--surprise", "b.webp"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_equals_syntax_through_the_image_parser() -> Result<(), String> {
+        let normalized = normalize_convert_args(&[
+            "in.png",
+            "out.webp",
+            "--to=webp",
+            "--quality=80",
+            "--backend=cpu",
+        ])?;
+        let refs = normalized.iter().map(String::as_str).collect::<Vec<_>>();
+        let ConvertCommand::Run(parsed) = parse_convert_args(&refs)? else {
+            return Err("expected ConvertCommand::Run".to_owned());
+        };
+        assert_eq!(parsed.to, Some(ImageOutputFormat::Webp));
+        assert_eq!(parsed.backend, HardwareBackend::Cpu);
+        assert_eq!(
+            parsed.compression,
+            Some(ImageCompression::Lossy {
+                quality: ImageQuality::new(80).map_err(|err| err.to_string())?
+            })
+        );
+        Ok(())
     }
 }

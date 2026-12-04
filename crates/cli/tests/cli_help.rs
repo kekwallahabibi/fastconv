@@ -49,6 +49,7 @@ fn global_help_is_available_through_all_entry_points() -> Result<(), String> {
         "Commands:",
         "probe ",
         "convert ",
+        "image ",
         "frames ",
         "stack ",
         "audio ",
@@ -90,7 +91,7 @@ fn version_flag_reports_version() -> Result<(), String> {
 fn every_subcommand_has_dedicated_help() -> Result<(), String> {
     let global = stdout(&["--help"])?;
     for command in [
-        "probe", "convert", "frames", "stack", "audio", "remux", "video",
+        "probe", "convert", "image", "frames", "stack", "audio", "remux", "video",
     ] {
         let by_flag = stdout(&[command, "--help"])?;
         assert_eq!(stdout(&[command, "-h"])?, by_flag, "{command} -h differs");
@@ -137,9 +138,36 @@ fn probe_help_documents_detected_hardware() -> Result<(), String> {
 }
 
 #[test]
-fn convert_help_documents_accepted_flags_and_rules() -> Result<(), String> {
+fn convert_help_documents_smart_dispatch() -> Result<(), String> {
     let text = stdout(&["convert", "--help"])?;
     for needle in [
+        "<sources...> <target>",
+        "image",
+        "audio",
+        "video",
+        "frames",
+        "stack",
+        "remux",
+        "--flag=value",
+        "resolved subcommand",
+        "no silent fallback",
+        "Backwards compatibility",
+        "-h, --help",
+    ] {
+        assert!(text.contains(needle), "convert help missing '{needle}'");
+    }
+    assert!(
+        !text.contains("Commands:\n"),
+        "convert help fell back to global help"
+    );
+    Ok(())
+}
+
+#[test]
+fn image_help_documents_accepted_flags_and_rules() -> Result<(), String> {
+    let text = stdout(&["image", "--help"])?;
+    for needle in [
+        "fastconv image <source> <target>",
         "[--compression-level <fast|balanced|best>]",
         "[--tiff-compression <deflate|lzw|packbits|none>]",
         "[--chroma <420|444>]",
@@ -189,15 +217,15 @@ fn convert_help_documents_accepted_flags_and_rules() -> Result<(), String> {
         "jpeg and avif on the cpu backend",
         "bmp, qoi, tiff, jxl, gif, ico, pnm and heic",
     ] {
-        assert!(text.contains(needle), "convert help missing '{needle}'");
+        assert!(text.contains(needle), "image help missing '{needle}'");
     }
     assert!(
         !text.contains("required for directory batches"),
-        "convert --to is optional for directory batches (defaults to webp)"
+        "image --to is optional for directory batches (defaults to webp)"
     );
     assert!(
         !text.contains("CPU has no native HEIC encoder"),
-        "convert help must not claim the CPU backend lacks a HEIC encoder"
+        "image help must not claim the CPU backend lacks a HEIC encoder"
     );
     Ok(())
 }

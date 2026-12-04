@@ -157,7 +157,7 @@ fn is_avif_ftyp(header: &[u8]) -> bool {
 /// ISOBMFF files, so a directory entry whose classification rests only on those
 /// brands may be skipped when probing fails. Specific brands confirm an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeicBrandKind {
+pub(crate) enum HeicBrandKind {
     None,
     Generic,
     Specific,
@@ -302,12 +302,12 @@ fn read_bounded_ftyp(file: &mut File, path: &Path) -> Result<Option<Vec<u8>>, Pr
 
 /// Resolves a prefix sniff that identified HEIC: a full `ftyp` may list `avif`
 /// beyond the prefix, in which case the AVIF decoder owns the file.
-struct ResolvedSniff {
-    format: ImageInputFormat,
-    brands: HeicBrandKind,
+pub(crate) struct ResolvedSniff {
+    pub(crate) format: ImageInputFormat,
+    pub(crate) brands: HeicBrandKind,
 }
 
-fn resolve_sniffed_input(
+pub(crate) fn resolve_sniffed_input(
     file: &mut File,
     path: &Path,
     sniffed: ImageInputFormat,
@@ -414,7 +414,10 @@ fn is_pnm_header(header: &[u8], strict_ambiguous: bool) -> bool {
     header.get(pos).is_some_and(u8::is_ascii_digit)
 }
 
-fn sniff_magic_format(header: &[u8], strict_ambiguous: bool) -> Option<ImageInputFormat> {
+pub(crate) fn sniff_magic_format(
+    header: &[u8],
+    strict_ambiguous: bool,
+) -> Option<ImageInputFormat> {
     if header.starts_with(&PNG_MAGIC) {
         Some(ImageInputFormat::Png)
     } else if header.starts_with(&JPEG_MAGIC) {
