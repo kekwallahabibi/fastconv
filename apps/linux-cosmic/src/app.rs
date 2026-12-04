@@ -227,15 +227,13 @@ impl Gui {
         } else {
             default_format(kind)
         };
-        // The format can change while a job is running, and a finished job can
-        // be retried later. Validate the target here so a retry can never send
-        // a request format that disagrees with the stored extension. A finished
-        // row's own output is kept on disk: a retry needs a fresh name, while
-        // an ordinary queued job with an occupied destination is still rejected.
+        // A finished row is a retry: resolve its destination against the
+        // *current* format and output folder regardless of its old extension or
+        // whether the old name is still occupied. A queued job keeps its
+        // assigned target but is rejected if its extension is stale.
         let extension_matches =
             target.extension().and_then(|ext| ext.to_str()) == Some(format.extension());
-        let finished_retry = status.is_finished() && std::fs::symlink_metadata(&target).is_ok();
-        let target = if extension_matches && !finished_retry {
+        let target = if !status.is_finished() && extension_matches {
             target
         } else {
             let output_dir = self.output_dir.clone();
@@ -1620,6 +1618,37 @@ mod tests {
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
             Some("png")
         );
+        assert!(gui.running);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_uses_the_output_folder_selected_during_the_previous_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let old_out = dir.path().join("old");
+        let new_out = dir.path().join("new");
+        std::fs::create_dir_all(&old_out)?;
+        std::fs::create_dir_all(&new_out)?;
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("clip.png"),
+            old_out.join("clip.webp"),
+            JobMediaKind::Image,
+            BackendChoice::Cpu,
+        ));
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.jobs[0].status = JobStatus::Running;
+
+        let _task = update(&mut gui, Message::OutputPicked(Some(new_out.clone())));
+        assert_eq!(gui.jobs[0].target, old_out.join("clip.webp"));
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
+        gui.selected = Some(0);
+        let _task = gui.start();
+        assert_eq!(gui.jobs[0].target.parent(), Some(new_out.as_path()));
         assert!(gui.running);
         Ok(())
     }
