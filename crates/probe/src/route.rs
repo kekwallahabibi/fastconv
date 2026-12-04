@@ -13,8 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use fastconv_domain::{
-    AnimationMeta, AudioOutputFormat, ImageInputFormat, VideoContainerFormat, VideoStreamInfo,
-    VideoStreamKind,
+    AudioOutputFormat, ImageInputFormat, VideoContainerFormat, VideoStreamInfo, VideoStreamKind,
 };
 
 use crate::ProbeError;
@@ -517,14 +516,13 @@ fn animation_capable(format: ImageInputFormat) -> bool {
 }
 
 /// The JXL probe attaches a frame count only for streams whose codestream
-/// declares animation; still images carry the same duration default as a very
-/// short animation, so the frame count is the reliable signal.
+/// declares animation; a declared one-frame animation is still an animation,
+/// while still images leave the count unset despite sharing the 100 ms default.
 fn jxl_stream_is_animated(stream: &VideoStreamInfo) -> bool {
     stream.kind() == VideoStreamKind::Video
         && stream
             .animation()
-            .and_then(AnimationMeta::frame_count)
-            .is_some_and(|count| count.get() > 1)
+            .is_some_and(|animation| animation.frame_count().is_some())
 }
 
 /// Byte-level animation detectors. They only look for container-level signals
@@ -1418,6 +1416,12 @@ mod tests {
             )
         };
         let two_frames = Some(2_u64);
+        // A declared one-frame animation is still an animation.
+        assert!(jxl_stream_is_animated(&stream(
+            VideoStreamKind::Video,
+            Some(1),
+            100,
+        )));
         assert!(jxl_stream_is_animated(&stream(
             VideoStreamKind::Video,
             two_frames,
