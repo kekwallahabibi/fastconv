@@ -16,10 +16,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoContainerFormat, VideoQuality};
+#[cfg(feature = "img-jxl")]
 use jxl::api::{
     Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat,
 };
+#[cfg(feature = "img-jxl")]
 use jxl_encoder::{
     AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
     LosslessConfig as JxlLosslessConfig, LossyConfig as JxlLossyConfig,
@@ -1063,6 +1065,7 @@ pub(crate) fn demux_apng_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
 
 /// Lightweight animated-JXL metadata scan. `scan_frames_only` parses frame
 /// headers and never allocates decoded pixels.
+#[cfg(feature = "img-jxl")]
 pub(crate) fn demux_jxl_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
     let mut input = bytes.as_slice();
@@ -1187,6 +1190,7 @@ fn apng_duration_us(control: &png::FrameControl) -> u64 {
     clippy::cast_sign_loss,
     reason = "the finite/range guard makes the f64-to-u64 cast defined"
 )]
+#[cfg(feature = "img-jxl")]
 fn jxl_duration_us(ms: f64) -> u64 {
     if !ms.is_finite() || ms <= 0.0 {
         return 100_000;
@@ -1629,6 +1633,12 @@ where
 }
 
 /// Decodes all GIF frames into display-ordered planar YUV420 frames.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_gif_frames_yuv420(
     path: &Path,
@@ -1917,6 +1927,12 @@ where
 }
 
 /// Decodes all WebP frames into display-ordered planar YUV420 frames.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_webp_frames_yuv420(
     path: &Path,
@@ -2489,6 +2505,12 @@ where
 }
 
 /// Decodes all APNG frames into display-ordered planar YUV420 frames.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_apng_frames_yuv420(
     path: &Path,
@@ -2534,6 +2556,7 @@ pub(crate) fn decode_apng_frames_yuv420(
     clippy::too_many_lines,
     reason = "libjxl decoder setup/event loop/emission are one borrow-sensitive state machine"
 )]
+#[cfg(feature = "img-jxl")]
 fn jxl_streaming_pixels_impl<F>(
     path: &Path,
     mode: AnimPixelMode,
@@ -2692,6 +2715,7 @@ where
 
 /// Streams flattened RGB8 frames from a still or animated JPEG XL file.
 #[cfg(test)]
+#[cfg(feature = "img-jxl")]
 pub(crate) fn decode_jxl_frames_streaming_rgb<F>(
     path: &Path,
     on_frame: F,
@@ -2709,6 +2733,7 @@ where
 
 /// Streams JPEG XL frames as RGBA8 so transparency survives animation
 /// re-encoding.
+#[cfg(feature = "img-jxl")]
 pub(crate) fn decode_jxl_frames_streaming_pixels<F>(
     path: &Path,
     on_frame: F,
@@ -2720,6 +2745,7 @@ where
 }
 
 /// `ControlFlow`-returning JPEG XL variant used by frame extraction.
+#[cfg(feature = "img-jxl")]
 pub(crate) fn decode_jxl_frames_streaming_pixels_ctrl<F>(
     path: &Path,
     max_frame_bytes: usize,
@@ -2753,6 +2779,7 @@ where
 }
 
 /// Streams JPEG XL frames directly into a caller-supplied pitched NV12 buffer.
+#[cfg(feature = "img-jxl")]
 pub(crate) fn decode_jxl_frames_streaming_nv12<F>(
     path: &Path,
     mut on_frame: F,
@@ -2788,7 +2815,7 @@ where
 }
 
 /// Decodes all JPEG XL frames into display-ordered planar YUV420 frames.
-#[cfg(test)]
+#[cfg(all(test, feature = "img-jxl"))]
 pub(crate) fn decode_jxl_frames_yuv420(
     path: &Path,
     max_decoded_bytes: u64,
@@ -2946,6 +2973,7 @@ fn apng_delay_rational(duration_us: u64) -> (u16, u16) {
 }
 
 /// JXL animation ticks use a 1000 Hz clock: one tick is one millisecond.
+#[cfg(feature = "img-jxl")]
 fn jxl_duration_ticks(duration_us: u64) -> u32 {
     u32::try_from((duration_us.saturating_add(500) / 1_000).clamp(1, u64::from(u32::MAX)))
         .unwrap_or(u32::MAX)
@@ -3100,6 +3128,7 @@ fn spawn_animation_workers<'scope>(
 /// Butteraugli distance used for lossy animated JXL, matching the curve the
 /// still-image path uses via `jixel::distance_from_quality` in `cpu.rs`.
 /// Quality 100 is never passed here: the caller selects `JxlLosslessConfig`.
+#[cfg(feature = "img-jxl")]
 fn jxl_animation_distance(quality: u8) -> f32 {
     let q = f32::from(quality).clamp(0.0, 100.0);
     let distance = if q >= 99.0 {
@@ -3129,6 +3158,7 @@ fn jxl_animation_distance(quality: u8) -> f32 {
     clippy::too_many_arguments,
     reason = "JXL collects the whole animation, so quality, timing, worker cap, budgets, observer and writer are all explicit"
 )]
+#[cfg(feature = "img-jxl")]
 fn encode_jxl_animation_stream<P, O: ExecutionObserver>(
     quality: VideoQuality,
     worker_threads: usize,
@@ -3575,7 +3605,7 @@ pub(crate) fn encode_animation_stream_bounded<P, O: ExecutionObserver>(
     file: &File,
     max_inflight_bytes: u64,
     bytes_per_frame: u64,
-    decoded_budget: u64,
+    #[cfg_attr(not(feature = "img-jxl"), allow(unused_variables))] decoded_budget: u64,
     worker_cap: usize,
     observer: &O,
     produce: P,
@@ -3585,6 +3615,7 @@ where
         &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
+    #[cfg(feature = "img-avif-enc")]
     if format == VideoContainerFormat::Avif {
         return crate::avif_anim::encode_avif_animation_stream(
             quality,
@@ -3595,6 +3626,15 @@ where
             produce,
         );
     }
+    #[cfg(not(feature = "img-avif-enc"))]
+    if format == VideoContainerFormat::Avif {
+        return Err(PipelineError::feature_disabled(
+            std::path::Path::new(format.extension()),
+            "AVIF animation encoding",
+            "img-avif-enc",
+        ));
+    }
+    #[cfg(feature = "img-heic-enc")]
     if format == VideoContainerFormat::Heic {
         return crate::heic_anim::encode_heic_animation_stream(
             quality,
@@ -3605,6 +3645,15 @@ where
             produce,
         );
     }
+    #[cfg(not(feature = "img-heic-enc"))]
+    if format == VideoContainerFormat::Heic {
+        return Err(PipelineError::feature_disabled(
+            std::path::Path::new(format.extension()),
+            "HEIC animation encoding",
+            "img-heic-enc",
+        ));
+    }
+    #[cfg(feature = "img-jxl")]
     if format == VideoContainerFormat::Jxl {
         return encode_jxl_animation_stream(
             quality,
@@ -3616,6 +3665,14 @@ where
             observer,
             produce,
         );
+    }
+    #[cfg(not(feature = "img-jxl"))]
+    if format == VideoContainerFormat::Jxl {
+        return Err(PipelineError::feature_disabled(
+            std::path::Path::new(format.extension()),
+            "JPEG XL animation encoding",
+            "img-jxl",
+        ));
     }
     let workers = worker_threads.clamp(1, worker_cap);
     // Two admission slots per worker (one queued, one being prepared) plus one
@@ -4186,6 +4243,12 @@ fn write_animation_frames(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use std::fs;
@@ -5185,6 +5248,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn temporal_clock_24fps_240_frames_preserves_container_duration() -> Result<(), PipelineError> {
         let path = Path::new("animation-temporal-test");
@@ -5778,6 +5842,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn jxl_roundtrip_rgb_rgba_lossy_lossless_loops_and_delays() -> Result<(), PipelineError> {
         let dir = temp_anim_dir("jxl-roundtrip")?;
@@ -5838,6 +5903,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn jxl_alpha_survives_lossless_roundtrip() -> Result<(), PipelineError> {
         let dir = temp_anim_dir("jxl-alpha")?;
@@ -5876,6 +5942,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn jxl_invalid_and_truncated_inputs_are_rejected() -> Result<(), PipelineError> {
         let dir = temp_anim_dir("jxl-invalid")?;
@@ -5909,6 +5976,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn jxl_encode_rejects_empty_stream_and_budget_overrun() -> Result<(), PipelineError> {
         let dir = temp_anim_dir("jxl-budget")?;
@@ -5954,6 +6022,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn apng_jxl_delay_rational_and_tick_conversion() {
         assert_eq!(apng_delay_rational(100_000), (100, 1_000));

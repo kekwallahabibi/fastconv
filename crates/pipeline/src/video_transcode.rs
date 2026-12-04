@@ -8,6 +8,10 @@
 use std::borrow::{Borrow, Cow};
 use std::fs;
 #[cfg(test)]
+#[allow(
+    unused_imports,
+    reason = "file helpers are used only by feature-gated tests"
+)]
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Write};
 use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -59,12 +63,20 @@ use crate::video_bitstream::{
     vorbis_ident_info, wrap_adts,
 };
 #[cfg(test)]
+#[allow(
+    unused_imports,
+    reason = "CPU encoder is used only by feature-gated tests"
+)]
 use crate::video_codecs::encode_video_cpu;
 use crate::video_codecs::{
     CpuVideoStreamEncoder, DecodedFrameInfo, STREAMING_VIDEO_MEMORY_CAP_BYTES, Yuv420FrameRef,
     decode_video_track_streaming, decode_video_track_yuv420_streaming, nv12_buffer_len,
 };
 #[cfg(test)]
+#[allow(
+    unused_imports,
+    reason = "video helpers are used only by feature-gated tests"
+)]
 use crate::video_codecs::{Yuv420Frame, clone_yuv420_frame, decode_video_track};
 use crate::video_container::{
     ContainerMedia, ContainerPacket, ContainerTrack, TrackPresentation, US_TIMESCALE, demux_video,
@@ -928,6 +940,12 @@ where
 }
 
 /// Decodes one audio track to interleaved `f32` PCM at its native rate.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_audio_track_pcm(
     path: &Path,
@@ -3448,6 +3466,12 @@ fn enforce_live_pcm_budget(
 /// Source planes are retained by the decoder before any filter runs, while an
 /// active spatial filter allocates a second set at the target geometry. Both
 /// working sets must fit the per-track budget independently.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DecodedByteEstimates {
@@ -3474,6 +3498,12 @@ fn streaming_source_working_bytes(width: u32, height: u32) -> u64 {
         .saturating_mul(8)
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 fn estimated_decoded_bytes<F: SpatialFilter>(
     track: &ContainerTrack,
@@ -4381,24 +4411,45 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
                     sink(info, rgb, emission)
                 })
             }
+            #[cfg(feature = "img-jxl")]
             VideoContainerFormat::Jxl => {
                 video_anim::decode_jxl_frames_streaming_pixels(source, |info, rgb| {
                     let emission = next_emission(info.pts_us, info.duration_us)?;
                     sink(info, rgb, emission)
                 })
             }
+            #[cfg(feature = "img-avif-dec")]
             VideoContainerFormat::Avif => {
                 crate::avif_anim::decode_avif_frames_streaming_pixels(source, |info, rgb| {
                     let emission = next_emission(info.pts_us, info.duration_us)?;
                     sink(info, rgb, emission)
                 })
             }
+            #[cfg(feature = "img-heic-dec")]
             VideoContainerFormat::Heic => {
                 crate::heic_anim::decode_heic_frames_streaming_pixels(source, |info, rgb| {
                     let emission = next_emission(info.pts_us, info.duration_us)?;
                     sink(info, rgb, emission)
                 })
             }
+            #[cfg(not(feature = "img-jxl"))]
+            VideoContainerFormat::Jxl => Err(PipelineError::feature_disabled(
+                source,
+                "JPEG XL transcode",
+                "img-jxl",
+            )),
+            #[cfg(not(feature = "img-avif-dec"))]
+            VideoContainerFormat::Avif => Err(PipelineError::feature_disabled(
+                source,
+                "AVIF transcode",
+                "img-avif-dec",
+            )),
+            #[cfg(not(feature = "img-heic-dec"))]
+            VideoContainerFormat::Heic => Err(PipelineError::feature_disabled(
+                source,
+                "HEIC transcode",
+                "img-heic-dec",
+            )),
             _ => decode_video_track_streaming(source, track, decode_packets, |info, pack| {
                 // The edit only gates visibility and clips duration; the clock
                 // must see the raw source PTS minus the file origin (see
@@ -4519,6 +4570,12 @@ fn file_timeline_origin(
 /// Applies an active spatial filter to every decoded YUV420 frame, preserving
 /// colour and timing. One reusable destination is shared by the whole stream.
 /// Sum of one frame's three planar YUV420 buffers.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 fn frame_yuv_bytes(frame: &Yuv420Frame) -> u64 {
     u64::try_from(frame.y.len())
@@ -4530,6 +4587,12 @@ fn frame_yuv_bytes(frame: &Yuv420Frame) -> u64 {
 /// Resizes one decoded frame in place with a caller-owned reusable destination.
 /// Used by the streaming temporal path, where the source frame is cloned only
 /// after the temporal decision has kept it.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 fn scale_single_yuv420_frame<F: SpatialFilter>(
     source: &Path,
@@ -4579,6 +4642,12 @@ fn scale_single_yuv420_frame<F: SpatialFilter>(
 /// the destination's resolved growth. Charging only the current source and the
 /// destination's pre-resize size lets a near-limit upscale exceed the
 /// per-track budget while the final resize is in flight.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 fn scale_yuv420_frames<F: SpatialFilter>(
     source: &Path,
@@ -4644,6 +4713,12 @@ fn frame_yuv_bytes_destination(dst: &Yuv420Destination) -> u64 {
 #[allow(
     clippy::too_many_lines,
     reason = "edit trimming, streaming memory budgeting and per-emission admission share one decode loop"
+)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
 )]
 fn decode_temporal_frames<F: SpatialFilter, T: VideoTemporalFilter>(
     source: &Path,
@@ -6286,7 +6361,13 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "mobile-99-hw")))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use crate::video_codecs::{Yuv420Frame, YuvColor};
@@ -6602,6 +6683,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn gapped_pcm_timeline_rewrite_is_rejected_before_workers() {
         let edit = TrackPresentation {
@@ -6977,6 +7059,7 @@ mod tests {
         execute_video_transcode_batch(&plan)
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mjpeg_transcodes_from_h264_with_audio() -> Result<(), PipelineError> {
         let dir = temp_dir("mjpeg-transcode-from")?;
@@ -7027,6 +7110,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mjpeg_transcodes_to_other_codecs() -> Result<(), PipelineError> {
         let dir = temp_dir("mjpeg-transcode-to")?;
@@ -7436,6 +7520,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn webm_vp9_opus_to_avi_h264_mp3() -> Result<(), PipelineError> {
         let dir = temp_dir("webm-avi")?;
@@ -7472,6 +7557,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn avi_h264_mp3_to_ts_av1_aac() -> Result<(), PipelineError> {
         let dir = temp_dir("avi-ts")?;
@@ -7508,6 +7594,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn ts_av1_aac_to_mov_copy_video_mp3_audio() -> Result<(), PipelineError> {
         let dir = temp_dir("ts-mov")?;
@@ -8763,6 +8850,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn nvenc_source_rebase_preserves_inter_track_presentation_offset() {
         // MPEG-TS style timestamps: audio starts at 1.40 s, video presents 80 ms
@@ -9261,6 +9349,7 @@ mod tests {
                     media.packets,
                 )
             }
+            #[cfg(feature = "img-jxl")]
             VideoContainerFormat::Jxl => {
                 let media = crate::video_anim::demux_jxl_metadata(path)?;
                 (
@@ -9270,6 +9359,7 @@ mod tests {
                     media.packets,
                 )
             }
+            #[cfg(feature = "img-avif-dec")]
             VideoContainerFormat::Avif => {
                 let media = crate::avif_anim::demux_avif_metadata(path)?;
                 (
@@ -9279,6 +9369,7 @@ mod tests {
                     media.packets,
                 )
             }
+            #[cfg(feature = "img-heic-dec")]
             VideoContainerFormat::Heic => {
                 let media = crate::heic_anim::demux_heic_metadata(path)?;
                 (
@@ -9288,6 +9379,12 @@ mod tests {
                     media.packets,
                 )
             }
+            #[cfg(not(feature = "img-jxl"))]
+            VideoContainerFormat::Jxl => return Ok(()),
+            #[cfg(not(feature = "img-avif-dec"))]
+            VideoContainerFormat::Avif => return Ok(()),
+            #[cfg(not(feature = "img-heic-dec"))]
+            VideoContainerFormat::Heic => return Ok(()),
             _ => return Err(decode_error(path, "expected an animation container")),
         };
         assert_eq!(media_codec, format.default_video_codec().as_video_codec());
@@ -9341,6 +9438,7 @@ mod tests {
                     Ok(())
                 })?;
             }
+            #[cfg(feature = "img-jxl")]
             VideoContainerFormat::Jxl => {
                 crate::video_anim::decode_jxl_frames_streaming_rgb(path, |info, rgb| {
                     assert_eq!((info.width, info.height), (width, height));
@@ -9354,6 +9452,7 @@ mod tests {
                     Ok(())
                 })?;
             }
+            #[cfg(feature = "img-avif-dec")]
             VideoContainerFormat::Avif => {
                 crate::avif_anim::decode_avif_frames_streaming_rgb(path, |info, _rgb| {
                     assert_eq!((info.width, info.height), (width, height));
@@ -9361,6 +9460,7 @@ mod tests {
                     Ok(())
                 })?;
             }
+            #[cfg(feature = "img-heic-dec")]
             VideoContainerFormat::Heic => {
                 crate::heic_anim::decode_heic_frames_streaming_rgb(path, |info, _rgb| {
                     assert_eq!((info.width, info.height), (width, height));
@@ -9368,6 +9468,12 @@ mod tests {
                     Ok(())
                 })?;
             }
+            #[cfg(not(feature = "img-jxl"))]
+            VideoContainerFormat::Jxl => return Ok(()),
+            #[cfg(not(feature = "img-avif-dec"))]
+            VideoContainerFormat::Avif => return Ok(()),
+            #[cfg(not(feature = "img-heic-dec"))]
+            VideoContainerFormat::Heic => return Ok(()),
             _ => return Err(decode_error(path, "expected an animation container")),
         }
         assert_eq!(decoded, count, "decoded animation frame count");
@@ -9383,6 +9489,8 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "img-jxl")]
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn all_video_containers_to_animation_formats_drop_audio() -> Result<(), PipelineError> {
         let dir = temp_dir("anim-targets")?;
@@ -9450,6 +9558,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
+    #[cfg(all(
+        feature = "container-avi",
+        feature = "container-mpegts",
+        feature = "img-avif",
+        feature = "img-heic"
+    ))]
     #[test]
     fn animations_to_all_video_containers_on_cpu() -> Result<(), PipelineError> {
         let dir = temp_dir("anim-sources")?;
@@ -9502,6 +9617,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
+    #[cfg(feature = "container-avi")]
+    #[cfg(feature = "img-avif")]
+    #[cfg(feature = "img-heic")]
     #[test]
     fn animation_bidirectional_roundtrip_including_apng_jxl() -> Result<(), PipelineError> {
         let dir = temp_dir("anim-bidirectional")?;
@@ -10323,6 +10442,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn aac_source_transcodes_to_pcm_in_mkv_avi_and_mov() -> Result<(), PipelineError> {
         let dir = temp_dir("to-pcm")?;
@@ -10496,6 +10616,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn lossless_audio_remux_roundtrips() -> Result<(), PipelineError> {
         let dir = temp_dir("lossless-remux")?;
@@ -10847,6 +10968,7 @@ mod tests {
         execute_video_transcode_batch(&plan)
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     // The container/codec matrix is checked in one pass so each container's
     // muxed track count and added codec stay directly comparable.
@@ -11001,6 +11123,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn external_audio_rebases_copied_video_with_nonzero_timestamps() -> Result<(), PipelineError> {
         let dir = temp_dir("external-rebase")?;
@@ -11171,6 +11294,7 @@ mod tests {
     // Every container/codec pair that can carry an added audio track is muxed
     // and reopened here, including its codec-private configuration blob.
     #[allow(clippy::too_many_lines)]
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn external_audio_private_data_survives_every_container_codec_pair() -> Result<(), PipelineError>
     {
@@ -11264,6 +11388,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn external_audio_opus_tail_uses_constant_duration_for_avi() -> Result<(), PipelineError> {
         let dir = temp_dir("external-avi-opus-tail")?;
@@ -11418,6 +11543,7 @@ mod tests {
     // The copy-only and added-track timelines are compared in one pass so
     // every visible start stays directly comparable.
     #[allow(clippy::too_many_lines)]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn external_audio_keeps_copy_only_visible_starts_with_edit_preroll() -> Result<(), PipelineError>
     {

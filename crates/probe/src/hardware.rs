@@ -878,6 +878,12 @@ fn push_vaapi_backends(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{
         LinuxProbeFacts, classify_linux_gpu_backends, classify_performance_cores,

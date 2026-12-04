@@ -111,6 +111,28 @@ fn container_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
+/// Charges a freshly read payload against the cumulative retained-packet cap.
+///
+/// A container may reference the same payload more than once; a per-packet
+/// range check alone cannot bound the sum of the retained copies.
+fn charge_retained_packet_bytes(
+    path: &Path,
+    retained: &mut u64,
+    added: usize,
+    cap: u64,
+) -> Result<(), PipelineError> {
+    let added = u64::try_from(added).unwrap_or(u64::MAX);
+    let next = retained.saturating_add(added);
+    if next > cap {
+        return Err(container_error(
+            path,
+            format!("demuxed packet data would exceed the {cap}-byte scratch budget"),
+        ));
+    }
+    *retained = next;
+    Ok(())
+}
+
 fn containr_error(path: &Path, err: &containr::Error) -> PipelineError {
     container_error(path, format!("container error: {err}"))
 }
@@ -157,7 +179,7 @@ fn monotonic_dts_ticks(raw_ticks: i64, previous: Option<i64>) -> i64 {
 }
 
 /// A windowed reader that keeps containr's absolute seeks cheap.
-struct WindowedFileReader {
+pub(crate) struct WindowedFileReader {
     file: File,
     file_len: u64,
     pos: u64,
@@ -168,7 +190,12 @@ struct WindowedFileReader {
 
 impl WindowedFileReader {
     fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Wraps an already-opened handle without ever re-opening a path. The FD
+    /// execution boundary uses this to demux straight from the caller's file.
+    pub(crate) fn from_file(file: File) -> io::Result<Self> {
         let file_len = file.metadata()?.len();
         let capacity = usize::try_from(file_len.min(1024 * 1024)).unwrap_or(1024 * 1024);
         Ok(Self {
@@ -870,11 +897,29 @@ fn demux_mp4_with_format(
     format: VideoContainerFormat,
     audio_track: Option<usize>,
 ) -> Result<ContainerMedia, PipelineError> {
-    let mut audio_ordinal = 0_usize;
     let reader = WindowedFileReader::open(path).map_err(|source| PipelineError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    // Path APIs keep their historical admission contract: no cumulative
+    // retained-packet cap. Only the FD boundary applies the caller's budget.
+    demux_mp4_reader(reader, path, format, audio_track, u64::MAX)
+}
+
+/// MP4/MOV demux over a reader supplied by the caller (a cloned FD handle in
+/// the file-descriptor execution path). `path` is a diagnostic label only.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one canonical demuxer walk shared by the path and FD entry points"
+)]
+pub(crate) fn demux_mp4_reader(
+    reader: WindowedFileReader,
+    path: &Path,
+    format: VideoContainerFormat,
+    audio_track: Option<usize>,
+    retained_cap: u64,
+) -> Result<ContainerMedia, PipelineError> {
+    let mut audio_ordinal = 0_usize;
     let mut input =
         containr::mp4::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
     let mut media = ContainerMedia::default();
@@ -951,6 +996,7 @@ fn demux_mp4_with_format(
     // so an hour of 48 kHz audio never holds 172.8M per-frame packets in RAM.
     let mut coalescer = (format == VideoContainerFormat::Mov).then(|| MovPcmCoalescer::new(&media));
     let mut buf = Vec::new();
+    let mut retained = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| containr_error(path, &err))?;
         let Some(&track) = id_to_index.get(&packet.track_id) else {
@@ -1019,14 +1065,24 @@ fn demux_mp4_with_format(
             if let Some(completed) =
                 coalescer.push(track, converted, packet.pts, source_end, timescale, path)?
             {
+                charge_retained_packet_bytes(
+                    path,
+                    &mut retained,
+                    completed.data.len(),
+                    retained_cap,
+                )?;
                 media.packets.push(completed);
             }
         } else {
+            charge_retained_packet_bytes(path, &mut retained, converted.data.len(), retained_cap)?;
             media.packets.push(converted);
         }
     }
     if let Some(coalescer) = coalescer {
-        media.packets.extend(coalescer.finish());
+        for packet in coalescer.finish() {
+            charge_retained_packet_bytes(path, &mut retained, packet.data.len(), retained_cap)?;
+            media.packets.push(packet);
+        }
     }
     Ok(media)
 }
@@ -1144,6 +1200,22 @@ fn demux_mkv(path: &Path, audio_track: Option<usize>) -> Result<ContainerMedia, 
         path: path.to_path_buf(),
         source,
     })?;
+    // Path APIs keep their historical admission contract; see demux_mp4_with_format.
+    demux_mkv_reader(reader, path, audio_track, u64::MAX)
+}
+
+/// Matroska/WebM demux over a caller-supplied reader (a cloned FD handle in the
+/// file-descriptor execution path). `path` is a diagnostic label only.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one canonical demuxer walk shared by the path and FD entry points"
+)]
+pub(crate) fn demux_mkv_reader(
+    reader: WindowedFileReader,
+    path: &Path,
+    audio_track: Option<usize>,
+    retained_cap: u64,
+) -> Result<ContainerMedia, PipelineError> {
     let mut input =
         containr::mkv::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
     if input.truncated() {
@@ -1264,6 +1336,7 @@ fn demux_mkv(path: &Path, audio_track: Option<usize>) -> Result<ContainerMedia, 
         ));
     }
     let mut buf = Vec::new();
+    let mut retained = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| containr_error(path, &err))?;
         let Some(&track) = id_to_index.get(&packet.track_id) else {
@@ -1272,6 +1345,7 @@ fn demux_mkv(path: &Path, audio_track: Option<usize>) -> Result<ContainerMedia, 
         input
             .read_packet_into(&packet, &mut buf)
             .map_err(|err| containr_error(path, &err))?;
+        charge_retained_packet_bytes(path, &mut retained, buf.len(), retained_cap)?;
         let (num, den) = scales[track];
         let pts = rescale_ticks(
             packet.pts,
@@ -1380,9 +1454,61 @@ pub(crate) fn demux_video(
         VideoContainerFormat::Gif => crate::video_anim::demux_gif_metadata(path),
         VideoContainerFormat::Webp => crate::video_anim::demux_webp_metadata(path),
         VideoContainerFormat::Apng => crate::video_anim::demux_apng_metadata(path),
+        #[cfg(feature = "img-jxl")]
         VideoContainerFormat::Jxl => crate::video_anim::demux_jxl_metadata(path),
+        #[cfg(feature = "img-avif-dec")]
         VideoContainerFormat::Avif => crate::avif_anim::demux_avif_metadata(path),
+        #[cfg(feature = "img-heic-dec")]
         VideoContainerFormat::Heic => crate::heic_anim::demux_heic_metadata(path),
+        #[cfg(not(feature = "img-jxl"))]
+        VideoContainerFormat::Jxl => Err(PipelineError::feature_disabled(
+            path,
+            "JPEG XL demux",
+            "img-jxl",
+        )),
+        #[cfg(not(feature = "img-avif-dec"))]
+        VideoContainerFormat::Avif => Err(PipelineError::feature_disabled(
+            path,
+            "AVIF demux",
+            "img-avif-dec",
+        )),
+        #[cfg(not(feature = "img-heic-dec"))]
+        VideoContainerFormat::Heic => Err(PipelineError::feature_disabled(
+            path,
+            "HEIC demux",
+            "img-heic-dec",
+        )),
+    }
+}
+
+/// Demuxes a container from an already-opened handle without creating or
+/// re-opening any path. `path` is a diagnostic label only.
+///
+/// The file-descriptor execution boundary uses this for MP4/MOV/MKV/WebM;
+/// animation containers need frame decoding and are rejected explicitly.
+pub(crate) fn demux_video_from_file(
+    file: File,
+    path: &Path,
+    format: VideoContainerFormat,
+    retained_cap: u64,
+) -> Result<ContainerMedia, PipelineError> {
+    let reader = WindowedFileReader::from_file(file).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match format {
+        VideoContainerFormat::Mp4 | VideoContainerFormat::Mov => {
+            demux_mp4_reader(reader, path, format, None, retained_cap)
+        }
+        VideoContainerFormat::Mkv | VideoContainerFormat::Webm => {
+            demux_mkv_reader(reader, path, None, retained_cap)
+        }
+        _ => Err(PipelineError::RemuxFailed {
+            path: path.to_path_buf(),
+            reason: format!(
+                "{format} input cannot be demuxed from a file descriptor; use the path API"
+            ),
+        }),
     }
 }
 
@@ -2220,17 +2346,20 @@ fn audio_element(
     })
 }
 
-/// Muxes the canonical representation into any supported output container.
-pub(crate) fn mux_video(
-    target: &File,
-    target_path: &Path,
+/// Side-effect-free admission checks for the generic muxer.
+///
+/// Callers that truncate an output before muxing must run these checks first,
+/// so an invalid request cannot leave the caller's file emptied. `mux_video`
+/// calls them itself too, keeping the path API behaviour unchanged.
+pub(crate) fn validate_mux_request(
     format: VideoContainerFormat,
     media: &ContainerMedia,
+    path: &Path,
 ) -> Result<(), PipelineError> {
     for track in &media.tracks {
         if !track.codec.supported_in(format) {
             return Err(container_error(
-                target_path,
+                path,
                 DomainError::UnsupportedVideoCodec {
                     codec: track.codec,
                     container: format,
@@ -2240,8 +2369,52 @@ pub(crate) fn mux_video(
         }
     }
     if media.tracks.is_empty() {
-        return Err(container_error(target_path, "no tracks to mux"));
+        return Err(container_error(path, "no tracks to mux"));
     }
+    // `mux_mkv` rejects big-endian float PCM as unrepresentable. Run that
+    // refusal here too, before an FD caller's destination is truncated.
+    if format == VideoContainerFormat::Mkv
+        && media
+            .tracks
+            .iter()
+            .any(|track| track.pcm_format == Some(PcmFormat::F32Be))
+    {
+        return Err(container_error(
+            path,
+            "big-endian float PCM cannot be stored in Matroska",
+        ));
+    }
+    match format {
+        VideoContainerFormat::Gif
+        | VideoContainerFormat::Webp
+        | VideoContainerFormat::Apng
+        | VideoContainerFormat::Jxl
+        | VideoContainerFormat::Avif
+        | VideoContainerFormat::Heic => Err(container_error(
+            path,
+            "animation frames must be written by the animation path, not the generic muxer",
+        )),
+        // Matroska has no edit list. Reject an unrepresentable presentation
+        // window here so the FD path cannot truncate a caller's output before
+        // `mux_mkv` refuses the same edit.
+        VideoContainerFormat::Mkv | VideoContainerFormat::Webm => {
+            validate_mkv_presentation_edits(media, path)
+        }
+        VideoContainerFormat::Mp4
+        | VideoContainerFormat::Mov
+        | VideoContainerFormat::Avi
+        | VideoContainerFormat::Ts => Ok(()),
+    }
+}
+
+/// Muxes the canonical representation into any supported output container.
+pub(crate) fn mux_video(
+    target: &File,
+    target_path: &Path,
+    format: VideoContainerFormat,
+    media: &ContainerMedia,
+) -> Result<(), PipelineError> {
+    validate_mux_request(format, media, target_path)?;
     match format {
         VideoContainerFormat::Mp4 => mux_mp4(target, target_path, media, Brand::Isom),
         VideoContainerFormat::Mov => mux_mp4(target, target_path, media, Brand::QuickTime),
@@ -2263,6 +2436,7 @@ pub(crate) fn mux_video(
 
 /// Converts canonical AVCC/HVCC samples into Annex-B with parameter sets when
 /// the source container needs them for random access.
+#[allow(dead_code, reason = "annex-B helper used only by feature-gated codecs")]
 pub(crate) fn video_payload_for_annex_b(
     track: &ContainerTrack,
     packet: &ContainerPacket,
@@ -2276,6 +2450,7 @@ pub(crate) fn video_payload_for_annex_b(
 
 /// Converts an Annex-B sample into canonical AVCC/HVCC and extracts its config
 /// when the track has none yet.
+#[allow(dead_code, reason = "annex-B helper used only by feature-gated codecs")]
 pub(crate) fn video_packet_from_annex_b(
     track: &mut ContainerTrack,
     data: &[u8],
@@ -2320,6 +2495,12 @@ pub(crate) fn video_packet_from_annex_b(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use crate::video_bitstream::pack_xiph_laced_vorbis_headers;
@@ -2783,6 +2964,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn mkv_b_frame_roundtrip_preserves_decode_order() -> Result<(), String> {
         const D: u64 = 25_000;
@@ -2849,6 +3031,7 @@ mod tests {
     /// sorts the tied B-frames by PTS and decodes them before their P reference.
     /// Feed the real NVENC DTS assignment through the TS muxer to prove the
     /// reordered reference picture still decodes first after reopening.
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn ts_b_frame_roundtrip_preserves_reference_decode_order() -> Result<(), String> {
         let timings = [
@@ -3896,5 +4079,100 @@ mod tests {
         )
         .map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    #[test]
+    fn retained_packet_bytes_are_bounded_across_repeated_payloads() -> Result<(), String> {
+        let mut retained = 0_u64;
+        let path = Path::new("repeated.mp4");
+        let cap = 120_u64;
+        for _ in 0..3 {
+            charge_retained_packet_bytes(path, &mut retained, 40, cap)
+                .map_err(|e| e.to_string())?;
+        }
+        assert_eq!(retained, 120);
+        assert!(
+            charge_retained_packet_bytes(path, &mut retained, 1, cap).is_err(),
+            "a fourth copy of the same payload must exceed the cumulative cap"
+        );
+        // The path API deliberately passes `u64::MAX`: it keeps accepting the
+        // large inputs it accepted before this cap existed.
+        let mut path_retained = 0_u64;
+        for _ in 0..32 {
+            charge_retained_packet_bytes(path, &mut path_retained, 40, u64::MAX)
+                .map_err(|e| e.to_string())?;
+        }
+        assert_eq!(path_retained, 32 * 40);
+        Ok(())
+    }
+
+    #[test]
+    fn mux_preflight_rejects_big_endian_float_pcm_for_matroska() {
+        let media = ContainerMedia {
+            tracks: vec![ContainerTrack {
+                codec: VideoCodec::Pcm,
+                width: None,
+                height: None,
+                channels: Some(2),
+                sample_rate: Some(48_000),
+                config: Vec::new(),
+                timescale: US_TIMESCALE,
+                presentation_edit: None,
+                pcm_format: Some(PcmFormat::F32Be),
+            }],
+            packets: Vec::new(),
+        };
+        let path = Path::new("float.mkv");
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mkv, &media, path).is_err(),
+            "MKV preflight accepted big-endian float PCM"
+        );
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mov, &media, path).is_ok(),
+            "MOV has a v2 `lpcm` entry and must stay remuxable"
+        );
+    }
+
+    #[test]
+    fn mux_preflight_rejects_unrepresentable_matroska_edits() {
+        let media = ContainerMedia {
+            tracks: vec![ContainerTrack {
+                codec: VideoCodec::H264,
+                width: Some(16),
+                height: Some(16),
+                channels: None,
+                sample_rate: None,
+                config: Vec::new(),
+                timescale: US_TIMESCALE,
+                // A pruning edit keeps a preroll packet before the visible
+                // window, which Matroska cannot express.
+                presentation_edit: Some(TrackPresentation {
+                    start_us: 1_000,
+                    duration_us: Some(1_000),
+                }),
+                pcm_format: None,
+            }],
+            packets: vec![ContainerPacket {
+                track: 0,
+                pts: 0,
+                dts: 0,
+                duration: 1_000,
+                keyframe: true,
+                data: Vec::new(),
+            }],
+        };
+        let path = Path::new("edit.mkv");
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mkv, &media, path).is_err(),
+            "MKV preflight accepted a pruned presentation edit"
+        );
+        assert!(
+            validate_mux_request(VideoContainerFormat::Webm, &media, path).is_err(),
+            "WebM preflight accepted a pruned presentation edit"
+        );
+        assert!(
+            validate_mux_request(VideoContainerFormat::Mp4, &media, path).is_ok(),
+            "MP4 can represent the edit and must stay remuxable"
+        );
     }
 }

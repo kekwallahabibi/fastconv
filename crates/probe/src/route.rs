@@ -862,6 +862,12 @@ fn classify_extension(ext: &str) -> Option<TargetKind> {
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use std::fs::{self, File};
@@ -989,6 +995,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn distinguishes_animated_from_still_images() -> Result<(), ProbeError> {
         let root = temp_dir("animated")?;
@@ -1051,6 +1058,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn classifies_isobmff_audio_video_and_still() -> Result<(), ProbeError> {
         let root = temp_dir("isobmff")?;

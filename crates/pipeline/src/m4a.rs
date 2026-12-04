@@ -14,6 +14,7 @@ use crate::PipelineError;
 const IN_MEMORY_MUX_LIMIT: u64 = 64 * 1024 * 1024;
 /// Same per-file decoded PCM allowance the pipeline enforces, expressed here so
 /// the byte-oriented ALAC entry point can reject an oversized WAV before a copy.
+#[cfg(feature = "audio-alac")]
 const MAX_PCM_BYTES_PER_FILE: u64 = 512 * 1024 * 1024;
 
 /// Sum of all packet payloads, saturating so an absurd input cannot wrap the budget.
@@ -44,11 +45,13 @@ fn write_muxed_bytes(path: &Path, bytes: &[u8]) -> Result<(), PipelineError> {
 }
 
 /// Packets, largest encoded packet and cookie from one ALAC shard.
+#[cfg(feature = "audio-alac")]
 type AlacShard = (Vec<(Vec<u8>, u32)>, u32, Vec<u8>);
 
 /// Encodes one contiguous shard of whole ALAC frames supplied as little-endian
 /// PCM bytes with a private encoder. Working on bytes avoids a per-sample i16
 /// bounds check and copy for every shard.
+#[cfg(feature = "audio-alac")]
 fn encode_alac_shard(
     shard: &[u8],
     channels: usize,
@@ -113,6 +116,7 @@ fn mux_packets<W: Read + Write + io::Seek>(
     muxer.finish().map_err(|err| encode_err(path, &err))
 }
 
+#[cfg(feature = "audio-alac")]
 fn mux_alac_packets(
     path: &Path,
     sample_rate: u32,
@@ -179,6 +183,7 @@ fn build_aac_esds(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
 }
 
 /// Builds a complete `alac` `AudioSampleEntry` box around the encoder magic cookie.
+#[cfg(feature = "audio-alac")]
 fn build_alac_sample_entry(
     channels: u16,
     sample_rate: u32,
@@ -300,6 +305,7 @@ pub(crate) fn write_m4a_aac(
 /// ALAC predictor state stays local and only the final packet of the whole stream
 /// can be partial. The global `max_frame_bytes` in the magic cookie is patched from
 /// all shards; the remaining cookie fields are identical for every worker.
+#[cfg(feature = "audio-alac")]
 pub(crate) fn encode_alac_m4a(
     path: &Path,
     sample_rate: u32,
@@ -336,6 +342,7 @@ pub(crate) fn encode_alac_m4a(
 /// chunk) as ALAC in an M4A file. Each worker owns a contiguous run of whole
 /// `DEFAULT_FRAME_SIZE` packets, so the ALAC predictor state stays local and
 /// only the final packet of the stream can be partial.
+#[cfg(feature = "audio-alac")]
 pub(crate) fn encode_alac_m4a_le_bytes(
     path: &Path,
     sample_rate: u32,
@@ -434,7 +441,43 @@ pub(crate) fn encode_alac_m4a_le_bytes(
     mux_alac_packets(path, sample_rate, entry, &packets)
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "audio-alac"))]
+pub(crate) fn encode_alac_m4a(
+    path: &Path,
+    _sample_rate: u32,
+    _channels: usize,
+    _samples_i16: &[i16],
+    _inner_threads: usize,
+) -> Result<(), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        path,
+        "ALAC encoding",
+        "audio-alac",
+    ))
+}
+
+#[cfg(not(feature = "audio-alac"))]
+pub(crate) fn encode_alac_m4a_le_bytes(
+    path: &Path,
+    _sample_rate: u32,
+    _channels: usize,
+    _pcm_bytes: &[u8],
+    _inner_threads: usize,
+) -> Result<(), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        path,
+        "ALAC encoding",
+        "audio-alac",
+    ))
+}
+
+#[cfg(all(test, feature = "audio-alac"))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
 

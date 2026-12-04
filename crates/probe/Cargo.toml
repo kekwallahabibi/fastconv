@@ -4,19 +4,62 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["all-codecs"]
+
+# Granular formats/containers. An optional dependency is pulled in only by the
+# feature that actually needs it, so stripped builds link no dead codecs.
+img-ico = ["dep:ico"]
+img-bmp = []
+img-pnm = []
+img-tiff = ["dep:tiff"]
+img-qoi = []
+img-jxl = ["dep:jxl"]
+img-avif = ["dep:zenavif-parse"]
+img-heic = ["dep:heifer"]
+# Test-only encoder opt-in: the HEIC fixture helpers in probe's test module need
+# heifer's encoder. Presets stay decode-only; `all-codecs` opts in so standalone
+# `-p fastconv-probe` runs the same fixtures as a full workspace build.
+img-heic-enc = ["img-heic", "heifer/encoder"]
+audio-aiff = ["symphonia/aiff"]
+audio-alac = ["symphonia/alac"]
+container-avi = []
+container-mpegts = []
+
+# Mobile baseline: PNG, JPEG, WebP, HEIC, AVIF, GIF; WAV/PCM, FLAC, MP3,
+# AAC/M4A, Opus, Ogg Vorbis; MP4, MOV, MKV, WebM. Drops the niche still-image
+# codecs (ICO/BMP/PNM/TIFF/QOI/JXL), AIFF/ALAC and AVI/MPEG-TS.
+mobile-99 = ["img-avif", "img-heic"]
+mobile-99-jxl = ["mobile-99", "img-jxl"]
+mobile-99-hw = ["mobile-99"]
+all-codecs = [
+    "mobile-99",
+    "img-ico",
+    "img-bmp",
+    "img-pnm",
+    "img-tiff",
+    "img-qoi",
+    "img-jxl",
+    "img-heic-enc",
+    "audio-aiff",
+    "audio-alac",
+    "container-avi",
+    "container-mpegts",
+]
+
 [dependencies]
 containr.workspace = true
 gif.workspace = true
-heifer.workspace = true
-ico.workspace = true
-zenavif-parse.workspace = true
+heifer = { workspace = true, optional = true }
+ico = { workspace = true, optional = true }
+zenavif-parse = { workspace = true, optional = true }
 opus-pure.workspace = true
 png.workspace = true
 rusty_aac.workspace = true
 symphonia.workspace = true
 fastconv-domain.workspace = true
-jxl.workspace = true
-tiff.workspace = true
+jxl = { workspace = true, optional = true }
+tiff = { workspace = true, optional = true }
 zune-jpeg.workspace = true
 
 [dev-dependencies]

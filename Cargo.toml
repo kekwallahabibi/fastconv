@@ -33,7 +33,9 @@ flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
 # default feature (`heifer-av1-dec`) out of the dependency tree.
-heifer = { version = "0.10.2", default-features = false, features = ["encoder"] }
+# No `encoder` feature here: `img-heic-dec` pulls heifer without the HEVC
+# encoder; `img-heic-enc` opts into `heifer/encoder` explicitly.
+heifer = { version = "0.10.2", default-features = false }
 hound = "3.5.1"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 # JPEG XL decode is the pure-Rust `jxl` (jxl-rs) port; encode is the pure-Rust
@@ -72,7 +74,9 @@ zenavif = "0.1.6"
 zenavif-parse = "0.6.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "aiff", "flac", "vorbis", "mp3", "ogg", "aac", "alac", "isomp4", "id3v2"] }
+# `aiff`/`alac` are NOT enabled here: the `audio-aiff`/`audio-alac` features
+# in each crate turn on `symphonia/aiff` and `symphonia/alac` individually.
+symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "flac", "vorbis", "mp3", "ogg", "aac", "isomp4", "id3v2"] }
 tiff = { version = "0.11.3", default-features = false, features = ["deflate", "lzw"] }
 vorbis-enc = "0.1.1"
 # SIMD RGB/RGBA -> YUV420/NV12 conversion (BSD-3-Clause OR Apache-2.0).
@@ -88,6 +92,64 @@ codegen-units = 1
 strip = true
 # `panic = "abort"` is intentionally omitted: NVENC remux and animation workers
 # use std::panic::catch_unwind to convert a codec panic into PipelineError.
+
+# Size-optimised release profile for mobile packaging. Inherits `release` (fat
+# LTO, one codegen unit, stripped) but optimises globally for size; codec hot
+# paths are pinned back to `opt-level = 3` so throughput is preserved.
+[profile.release-mobile]
+inherits = "release"
+opt-level = "s"
+
+[profile.release-mobile.package.fast_image_resize]
+opt-level = 3
+[profile.release-mobile.package.yuv]
+opt-level = 3
+[profile.release-mobile.package.zune-jpeg]
+opt-level = 3
+[profile.release-mobile.package.jpeg-encoder]
+opt-level = 3
+[profile.release-mobile.package.png]
+opt-level = 3
+[profile.release-mobile.package.fdeflate]
+opt-level = 3
+[profile.release-mobile.package.flate2]
+opt-level = 3
+[profile.release-mobile.package.zlib-rs]
+opt-level = 3
+[profile.release-mobile.package.zenwebp]
+opt-level = 3
+[profile.release-mobile.package.rav1d-safe]
+opt-level = 3
+[profile.release-mobile.package.rav1e]
+opt-level = 3
+[profile.release-mobile.package.heifer]
+opt-level = 3
+[profile.release-mobile.package.heifer-hevc-dec]
+opt-level = 3
+[profile.release-mobile.package.heifer-hevc-enc]
+opt-level = 3
+[profile.release-mobile.package.rusty_h264]
+opt-level = 3
+[profile.release-mobile.package.rusty_h264-decoder]
+opt-level = 3
+[profile.release-mobile.package.rusty_h264-encoder]
+opt-level = 3
+[profile.release-mobile.package.rusty_h265]
+opt-level = 3
+[profile.release-mobile.package.rusty_vp9]
+opt-level = 3
+[profile.release-mobile.package.opus-pure]
+opt-level = 3
+[profile.release-mobile.package.rusty_aac]
+opt-level = 3
+[profile.release-mobile.package.rusty_mp3]
+opt-level = 3
+[profile.release-mobile.package.flacenc]
+opt-level = 3
+[profile.release-mobile.package.vorbis-enc]
+opt-level = 3
+[profile.release-mobile.package.symphonia]
+opt-level = 3
 
 [profile.dev.package.alac-encoder]
 opt-level = 3

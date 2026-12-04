@@ -1961,6 +1961,10 @@ fn probe_webp_video(
 }
 
 /// Hard ceiling for bounded reads of the new animation containers (512 MiB).
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 const ANIMATION_PROBE_BYTE_LIMIT: u64 = 512 * 1024 * 1024;
 /// Pixel ceiling matching the still-image pipeline's decoded-frame budget.
 const ANIMATION_PROBE_PIXEL_LIMIT: u64 = 128 * 1024 * 1024;
@@ -1974,6 +1978,10 @@ const ANIMATION_PROBE_PIXEL_LIMIT: u64 = 128 * 1024 * 1024;
     clippy::cast_sign_loss,
     reason = "duration is checked finite, non-negative and below 1e18 before conversion"
 )]
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 fn animation_duration_ms(value: f64) -> u64 {
     if !value.is_finite() || value <= 0.0 || value >= 1.0e18 {
         return 100;
@@ -1984,6 +1992,10 @@ fn animation_duration_ms(value: f64) -> u64 {
 /// Reads exactly `file_len` bytes, rejecting files beyond the probe cap before
 /// any allocation. The reserved capacity comes from the validated length so a
 /// hostile size cannot trigger a huge `Vec::resize`.
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 fn read_bounded_file(
     path: &Path,
     file: File,
@@ -2038,6 +2050,10 @@ fn validate_animation_dimensions(
 }
 
 /// One top-level ISOBMFF box, with its four-byte type and its content slice.
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 struct IsoBoxIter<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -2092,12 +2108,20 @@ impl<'a> Iterator for IsoBoxIter<'a> {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 fn isobmff_child(parent: &[u8], wanted: [u8; 4]) -> Option<&[u8]> {
     IsoBoxIter::new(parent)
         .find(|(kind, _)| *kind == wanted)
         .map(|(_, content)| content)
 }
 
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 const ALPHA_AUX_URNS: [&[u8]; 2] = [
     b"urn:mpeg:hevc:2015:auxid:1",
     b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
@@ -2109,6 +2133,10 @@ const ALPHA_AUX_URNS: [&[u8]; 2] = [
 /// `zenavif-parse` derives `loop_count == 0` from the repeat flag alone, so the
 /// track/edit durations must be read before concluding that playback is
 /// infinite: a finite `--loop N` AVIF also sets that repeat flag.
+#[allow(
+    dead_code,
+    reason = "animation probe helper used only by feature-gated containers"
+)]
 fn isobmff_loop_and_alpha(
     bytes: &[u8],
     parser_loop_count: Option<u32>,
@@ -2427,6 +2455,7 @@ fn probe_apng_video(
 
 /// Probes animated and still JPEG XL streams. Frame scanning reads headers
 /// only (`scan_frames_only`), never allocating decoded pixel buffers.
+#[cfg(feature = "img-jxl")]
 fn probe_jxl_video(
     path: &Path,
     file: File,
@@ -2532,6 +2561,7 @@ fn probe_jxl_video(
 
 /// AVIF dimensions come from the primary item, or from the derived grid when
 /// the image is tiled.
+#[cfg(feature = "img-avif")]
 fn avif_dimensions(parser: &zenavif_parse::AvifParser<'_>) -> Result<(u32, u32), String> {
     if let Some(grid) = parser.grid_config() {
         return Ok((grid.output_width, grid.output_height));
@@ -2543,6 +2573,7 @@ fn avif_dimensions(parser: &zenavif_parse::AvifParser<'_>) -> Result<(u32, u32),
 }
 
 /// Probes animated and still AVIF from a bounded in-memory parse of the boxes.
+#[cfg(feature = "img-avif")]
 fn probe_avif_video(
     path: &Path,
     file: File,
@@ -2607,6 +2638,7 @@ fn probe_avif_video(
 /// is the same order `decode_sequence*()` decodes, so timing and images stay
 /// paired. A leading empty edit is start delay, not part of the first play's
 /// duration; an empty edit with nothing shown before it contributes nothing.
+#[cfg(feature = "img-heic")]
 fn first_pass_presentation(track: &heifer::heifer_isobmff::track::Track) -> Vec<(usize, u64)> {
     let times = track.composition_times();
     let order = track.display_order();
@@ -2671,6 +2703,7 @@ fn first_pass_presentation(track: &heifer::heifer_isobmff::track::Track) -> Vec<
 /// API. `first_pass_presentation` is heifer's edit-aware order for a single
 /// play, matching decoder output order; keeping its first pass preserves the
 /// pre-0.10 one-frame-per-sample duration and leaves the loop count separate.
+#[cfg(feature = "img-heic")]
 fn heic_one_pass_video(
     bytes: &[u8],
     path: &Path,
@@ -2711,11 +2744,19 @@ fn heic_one_pass_video(
 }
 
 /// Probes HEIC image sequences and still HEIC headers with bounded reads.
+#[cfg(feature = "img-heic")]
 fn probe_heic_video(
     path: &Path,
     file: File,
     file_len: u64,
 ) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    // Keep a handle to the same file for the still-image fallback: FD callers
+    // pass a diagnostic label that need not exist, so the still HEIC header and
+    // alpha must be read from this handle, never from `path`.
+    let mut still_file = file.try_clone().map_err(|source| ProbeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let bytes = read_bounded_file(path, file, file_len, "HEIC")?;
     if let Some((track_id, width, height, total)) = heic_one_pass_video(&bytes, path)? {
         validate_animation_dimensions(path, "HEIC", width, height)?;
@@ -2738,8 +2779,16 @@ fn probe_heic_video(
     } else {
         // A still HEIC has no sequence track; reuse the still-image header
         // probe (which parses the primary item with heifer) for dimensions
-        // and alpha, then describe it as one 100 ms frame.
-        let still = crate::probe_image_with_alpha(path)
+        // and alpha, then describe it as one 100 ms frame. The clone shares
+        // the file offset, which `read_bounded_file` advanced to EOF, so rewind
+        // before the shared header probe reads the magic prefix.
+        still_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| ProbeError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let still = crate::image::probe_image_with_alpha_opened(still_file, path, false)
             .map_err(|err| invalid_video(path, format!("invalid still HEIC header: {err}")))?;
         let width = still.dimensions.width().get();
         let height = still.dimensions.height().get();
@@ -2890,6 +2939,42 @@ fn probe_containr(
 /// # Errors
 ///
 /// Returns [`ProbeError`] for I/O failures, unrecognised magic bytes, or malformed containers.
+#[cfg(not(feature = "img-jxl"))]
+fn probe_jxl_video(
+    path: &Path,
+    _file: File,
+    _file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    Err(ProbeError::feature_disabled(
+        path,
+        "JPEG XL video",
+        "img-jxl",
+    ))
+}
+
+#[cfg(not(feature = "img-avif"))]
+fn probe_avif_video(
+    path: &Path,
+    _file: File,
+    _file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    Err(ProbeError::feature_disabled(path, "AVIF video", "img-avif"))
+}
+
+#[cfg(not(feature = "img-heic"))]
+fn probe_heic_video(
+    path: &Path,
+    _file: File,
+    _file_len: u64,
+) -> Result<Vec<VideoStreamInfo>, ProbeError> {
+    Err(ProbeError::feature_disabled(path, "HEIC video", "img-heic"))
+}
+
+/// Probes a video file with magic-byte detection and extracts stream metadata.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for I/O failures, unrecognised magic bytes, or malformed containers.
 pub fn probe_video(path: &Path) -> Result<ProbedVideo, ProbeError> {
     let metadata = fs::metadata(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
@@ -2902,10 +2987,68 @@ pub fn probe_video(path: &Path) -> Result<ProbedVideo, ProbeError> {
         return Err(invalid_video(path, "video file is empty"));
     }
 
-    let mut file = File::open(path).map_err(|source| ProbeError::Io {
+    let file = File::open(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    probe_video_opened(path, file, metadata.len())
+}
+
+/// Shared bounded container probe for path- and FD-based entry points.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for I/O failures, unrecognised magic bytes, or malformed containers.
+/// Rejects a detected video container that this build compiled out.
+fn reject_disabled_video_input(
+    path: &Path,
+    format: VideoContainerFormat,
+) -> Result<(), ProbeError> {
+    match format {
+        VideoContainerFormat::Avi => ProbeError::require_feature(
+            path,
+            "AVI",
+            "container-avi",
+            cfg!(feature = "container-avi"),
+        ),
+        VideoContainerFormat::Ts => ProbeError::require_feature(
+            path,
+            "MPEG-TS",
+            "container-mpegts",
+            cfg!(feature = "container-mpegts"),
+        ),
+        VideoContainerFormat::Jxl => {
+            ProbeError::require_feature(path, "JPEG XL video", "img-jxl", cfg!(feature = "img-jxl"))
+        }
+        VideoContainerFormat::Avif => {
+            ProbeError::require_feature(path, "AVIF video", "img-avif", cfg!(feature = "img-avif"))
+        }
+        VideoContainerFormat::Heic => {
+            ProbeError::require_feature(path, "HEIC video", "img-heic", cfg!(feature = "img-heic"))
+        }
+        VideoContainerFormat::Mp4
+        | VideoContainerFormat::Mov
+        | VideoContainerFormat::Mkv
+        | VideoContainerFormat::Webm
+        | VideoContainerFormat::Gif
+        | VideoContainerFormat::Webp
+        | VideoContainerFormat::Apng => Ok(()),
+    }
+}
+
+/// Rejects a requested video container that this build compiled out.
+fn reject_disabled_video_output(
+    path: &Path,
+    format: VideoContainerFormat,
+) -> Result<(), ProbeError> {
+    reject_disabled_video_input(path, format)
+}
+
+pub(crate) fn probe_video_opened(
+    path: &Path,
+    mut file: File,
+    file_len: u64,
+) -> Result<ProbedVideo, ProbeError> {
     let (prefix, filled) = read_magic_prefix(&mut file, path)?;
     file.seek(SeekFrom::Start(0))
         .map_err(|source| ProbeError::Io {
@@ -2918,7 +3061,8 @@ pub fn probe_video(path: &Path) -> Result<ProbedVideo, ProbeError> {
             "unrecognized container magic bytes (expected MP4, MKV, WebM, MOV, AVI, TS, GIF, WebP, APNG, JXL, AVIF, or HEIC)",
         )
     })?;
-    let streams = probe_containr(path, format, file, metadata.len())?;
+    reject_disabled_video_input(path, format)?;
+    let streams = probe_containr(path, format, file, file_len)?;
     if streams.is_empty() {
         return Err(invalid_video(path, "container has no tracks"));
     }
@@ -2968,6 +3112,7 @@ fn resolve_single_target(
             .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'));
     if target_is_dir {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_disabled_video_output(target, format)?;
         let stem = source
             .file_stem()
             .ok_or_else(|| invalid_video(source, "source path has no file stem"))?;
@@ -2997,6 +3142,7 @@ fn resolve_single_target(
             expected: explicit.extension(),
         });
     }
+    reject_disabled_video_output(target, inferred)?;
     Ok((target.to_path_buf(), inferred))
 }
 
@@ -3236,6 +3382,7 @@ pub fn prepare_video_batch(
 
     if source_meta.is_dir() {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_disabled_video_output(target, format)?;
         if !format.supports_remux() {
             return Err(ProbeError::UnsupportedTargetFormat {
                 path: target.to_path_buf(),
@@ -3549,6 +3696,7 @@ pub fn prepare_video_transcode_batch_with_options(
     let mut specs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let output_format = if source_meta.is_dir() {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_disabled_video_output(target, format)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
         if !target.is_dir() {
             if fs::metadata(target).is_ok() {
@@ -3782,6 +3930,12 @@ pub fn prepare_video_transcode_batch_with_options(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use fastconv_domain::{AudioBitrate, AudioChannels, AudioSampleRate, VideoBitrate};
@@ -4102,6 +4256,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn detects_magic_without_extension_help() {
         let mut mkv = vec![0_u8; 8];
@@ -4158,6 +4313,7 @@ mod tests {
         assert_eq!(detect_video_magic(&tiny), Some(VideoContainerFormat::Mkv));
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn isobmff_brands_split_mp4_mov_and_reject_images() {
         fn ftyp(brand: [u8; 4]) -> Vec<u8> {
@@ -4412,6 +4568,7 @@ mod tests {
         iso_box(*b"moov", &iso_box(*b"trak", &trak_body))
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn finite_avif_track_duration_beats_zero_parser_loop_count()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -4626,6 +4783,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn synthetic_avi_probe_extracts_streams() -> Result<(), Box<dyn std::error::Error>> {
         let path = temp_file("synthetic-avi", &minimal_avi())?;
@@ -4654,6 +4812,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn truncated_avi_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let path = temp_file("truncated-avi", b"RIFF\x04\0\0\0AVI ")?;
@@ -4711,6 +4870,7 @@ mod tests {
         assert_eq!(adts_facts(&header(0)), None);
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn synthetic_ts_probe_assembles_multi_packet_pmt() -> Result<(), Box<dyn std::error::Error>> {
         let mut association_body = vec![0x00, 0x01, 0xC1, 0x00, 0x00];
@@ -4849,6 +5009,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn synthetic_ts_probe_extracts_tables_and_audio_facts() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -4890,6 +5051,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn ts_pmt_first_byte_alone_is_reassembled() -> Result<(), Box<dyn std::error::Error>> {
         let mut association_body = vec![0x00, 0x01, 0xC1, 0x00, 0x00];
@@ -4911,6 +5073,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn ts_pmt_header_ending_in_ff_is_not_trimmed() -> Result<(), Box<dyn std::error::Error>> {
         let mut association_body = vec![0x00, 0x01, 0xC1, 0x00, 0x00];
@@ -4945,6 +5108,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn ts_without_pat_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let path = temp_file("ts-no-pat", &ts_stream(4, 188))?;
@@ -5068,6 +5232,7 @@ mod tests {
         NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN)
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transcode_batch_defaults_depend_on_output_container()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5118,6 +5283,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transcode_batch_rejects_cpu_hevc_and_nvenc_copy() -> Result<(), Box<dyn std::error::Error>> {
         let source = temp_file("transcode-backend", &minimal_avi())?;
@@ -5168,6 +5334,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn transcode_batch_rejects_container_codec_mismatches() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -5220,6 +5387,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn transcode_batch_directory_uses_magic_instead_of_extensions()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5247,6 +5415,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transcode_batch_ignores_still_poster_beside_video() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -5318,6 +5487,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn auto_decode_resolves_against_all_video_tracks() -> Result<(), Box<dyn std::error::Error>> {
         let quality = VideoQuality::DEFAULT;
@@ -5531,6 +5701,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn detects_gif_and_webp_magic() {
         assert_eq!(
@@ -5839,6 +6010,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn remux_rejects_animation_sources_and_targets() -> Result<(), Box<dyn std::error::Error>> {
         let gif = temp_file("remux-gif", &synthetic_gif(8, 8, &[(5, 8, 8)]))?;
@@ -5954,6 +6126,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transcode_options_carry_video_bitrate() -> Result<(), Box<dyn std::error::Error>> {
         let source = temp_file("rate-bitrate", &minimal_avi())?;
@@ -5983,6 +6156,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transcode_options_reject_vbitrate_with_copy_and_animation()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6083,6 +6257,7 @@ mod tests {
         bytes
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mjpeg_is_detected_in_avi_mov_and_mkv() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(avi_video_codec(*b"MJPG", None), VideoCodec::Mjpeg);
@@ -6137,6 +6312,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mjpeg_rejects_vbitrate_and_gpu_at_probe_boundary() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -6197,6 +6373,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transcode_options_validate_audio_overrides() -> Result<(), Box<dyn std::error::Error>> {
         let source = temp_file("audio-options", &minimal_avi())?;
@@ -6483,6 +6660,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn avi_probe_accepts_only_supported_pcm_bit_depths() {
         let strl = |tag: u16, channels: u16, rate: u32, bits: u16| -> Vec<u8> {
@@ -6623,6 +6801,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn external_audio_rejects_empty_path_and_conflicting_acodec()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6706,6 +6885,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn external_audio_animation_target_reports_no_audio_container()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6737,6 +6917,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn external_audio_plan_selects_default_codec_and_respects_mode()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6790,6 +6971,7 @@ mod tests {
     /// Builds a minimal ISOBMFF file with one `pict` track and a custom edit list,
     /// so `parse_tracks` (and thus `first_pass_presentation`) can be exercised
     /// without constructing heifer's non-exhaustive `Edit`/`Sample` types directly.
+    #[cfg(feature = "img-heic")]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::too_many_lines,
@@ -6959,6 +7141,7 @@ mod tests {
 
     /// C029-style: one pass presents [0, 1, 0, 1, 2, 3]; duplicates within the
     /// pass must be kept, not cut at the first repeated sample.
+    #[cfg(feature = "img-heic")]
     #[test]
     fn first_pass_keeps_duplicates_within_pass() -> Result<(), ProbeError> {
         let bytes = build_test_heic(
@@ -6993,6 +7176,7 @@ mod tests {
     }
 
     /// A leading empty edit is start delay, not part of the first play's duration.
+    #[cfg(feature = "img-heic")]
     #[test]
     fn first_pass_leading_empty_edit_is_start_delay() -> Result<(), ProbeError> {
         let bytes = build_test_heic(
@@ -7022,6 +7206,7 @@ mod tests {
     }
 
     /// A non-repeating list that dwells on A then plays A,B,C yields [A,A,B,C].
+    #[cfg(feature = "img-heic")]
     #[test]
     fn first_pass_dwell_then_sequence() -> Result<(), ProbeError> {
         let bytes = build_test_heic(
@@ -7049,6 +7234,7 @@ mod tests {
     }
 
     /// Without an edit list, all samples are shown in display order.
+    #[cfg(feature = "img-heic")]
     #[test]
     fn first_pass_no_edit_shows_all_samples() -> Result<(), ProbeError> {
         let bytes = build_test_heic(100, 32, 32, &[], &[1, 1, 1], &[0, 1, 2]);

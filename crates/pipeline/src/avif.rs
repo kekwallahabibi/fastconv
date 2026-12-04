@@ -7,23 +7,30 @@
 
 use std::path::Path;
 
+#[cfg(feature = "img-avif-enc")]
 use avif_serialize::Aviffy;
 use fastconv_domain::{ChromaSubsampling, CompressionLevel, ImageQuality};
+#[cfg(feature = "img-avif-enc")]
 use rav1e::color::{
     ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
 };
+#[cfg(feature = "img-avif-enc")]
 use rav1e::prelude::{
     BlockSize, ChromaSampling, Config, EncoderConfig, Frame, PartitionRange, SceneDetectionSpeed,
     SegmentationLevel, SpeedSettings, Tune,
 };
+#[cfg(feature = "img-avif-enc")]
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     rgb_to_yuv420, rgb_to_yuv444, rgba_to_yuv420, rgba_to_yuv444,
 };
 
 use crate::PipelineError;
-use crate::decode::{DecodedFrameMeta, DecodedPixelFormat};
+use crate::decode::DecodedFrameMeta;
+#[cfg(any(feature = "img-avif-dec", feature = "img-avif-enc"))]
+use crate::decode::DecodedPixelFormat;
 
+#[cfg(feature = "img-avif-enc")]
 /// 1..=100 quality to AV1 quantizer. Matches ravif 0.13's transfer curve so
 /// high-quality settings keep the same encoder quality as the previous backend.
 pub(crate) fn quality_to_quantizer(quality: u8) -> usize {
@@ -41,6 +48,7 @@ pub(crate) fn quality_to_quantizer(quality: u8) -> usize {
     result
 }
 
+#[cfg(feature = "img-avif-enc")]
 #[allow(clippy::too_many_arguments)] // All fields configure one still AV1 frame.
 fn encode_av1_frame(
     target: &Path,
@@ -159,6 +167,7 @@ fn encode_av1_frame(
     Ok(packet_data)
 }
 
+#[cfg(feature = "img-avif-enc")]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Explicitly clamped to 0..=255.
 const fn clamp_u8(value: i32) -> u8 {
     if value < 0 {
@@ -170,11 +179,13 @@ const fn clamp_u8(value: i32) -> u8 {
     }
 }
 
+#[cfg(feature = "img-avif-enc")]
 #[allow(clippy::many_single_char_names)] // r/g/b are canonical color-component names.
 const fn luma_bt601(r: i32, g: i32, b: i32) -> u8 {
     clamp_u8((19_595 * r + 38_470 * g + 7_471 * b + 32_768) >> 16)
 }
 
+#[cfg(feature = "img-avif-enc")]
 #[allow(clippy::many_single_char_names)] // r/g/b are canonical color-component names.
 const fn chroma_bt601(r: i32, g: i32, b: i32) -> (u8, u8) {
     let cb = 128 + ((-11_058 * r - 21_710 * g + 32_768 * b + 32_768) >> 16);
@@ -184,6 +195,7 @@ const fn chroma_bt601(r: i32, g: i32, b: i32) -> (u8, u8) {
 
 #[allow(clippy::many_single_char_names)] // r/g/b are canonical color-component names.
 #[inline]
+#[cfg(feature = "img-avif-enc")]
 fn chroma_from_opaque_block(r_sum: i32, g_sum: i32, b_sum: i32) -> (u8, u8) {
     // Four opaque pixels: (sum * 255 + 510) / 1020 == (sum + 2) / 4.
     chroma_bt601((r_sum + 2) / 4, (g_sum + 2) / 4, (b_sum + 2) / 4)
@@ -192,6 +204,7 @@ fn chroma_from_opaque_block(r_sum: i32, g_sum: i32, b_sum: i32) -> (u8, u8) {
 /// Fused two-row luma + chroma pass for opaque RGB8: no alpha weighting or
 /// division, and independent row slices let LLVM auto-vectorize the luma loop.
 #[allow(clippy::many_single_char_names)]
+#[cfg(feature = "img-avif-enc")]
 fn fill_yuv420_rgb(frame: &mut Frame<u8>, pixels: &[u8], width: usize, height: usize) {
     let cw = width.div_ceil(2);
     let [y_plane, u_plane, v_plane] = &mut frame.planes;
@@ -259,6 +272,7 @@ fn fill_yuv420_rgb(frame: &mut Frame<u8>, pixels: &[u8], width: usize, height: u
 /// Same fused pass for RGBA8; a fully opaque 2x2 block takes the division-free
 /// path, while partially transparent blocks keep alpha-weighted chroma.
 #[allow(clippy::many_single_char_names)]
+#[cfg(feature = "img-avif-enc")]
 fn fill_yuv420_rgba(frame: &mut Frame<u8>, pixels: &[u8], width: usize, height: usize) {
     let cw = width.div_ceil(2);
     let [y_plane, u_plane, v_plane] = &mut frame.planes;
@@ -352,6 +366,7 @@ fn fill_yuv420_rgba(frame: &mut Frame<u8>, pixels: &[u8], width: usize, height: 
 }
 
 #[allow(clippy::many_single_char_names)] // x/y and r/g/b are canonical image coordinates/components.
+#[cfg(feature = "img-avif-enc")]
 fn fill_yuv420(
     frame: &mut Frame<u8>,
     pixels: &[u8],
@@ -391,6 +406,7 @@ fn fill_yuv420(
 /// their luma but contribute neutral chroma so hidden colours cannot bleed into
 /// neighbouring visible pixels.
 #[allow(clippy::many_single_char_names)] // r/g/b/a are canonical colour components.
+#[cfg(feature = "img-avif-enc")]
 fn fill_yuv444(
     frame: &mut Frame<u8>,
     pixels: &[u8],
@@ -449,6 +465,7 @@ fn fill_yuv444(
 /// SIMD RGB→YUV conversion written straight into rav1e's padded planes. Only
 /// opaque RGB8/RGBA8 use this path: the scalar path's alpha-weighted chroma is
 /// required for partially transparent blocks, and grayscale needs no RGB matrix.
+#[cfg(feature = "img-avif-enc")]
 fn fill_yuv_simd(
     target: &Path,
     frame: &mut Frame<u8>,
@@ -560,6 +577,7 @@ fn fill_yuv_simd(
     result.map_err(|err| encode_error(format!("SIMD RGB to YUV conversion failed: {err}")))
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn fill_alpha(
     frame: &mut Frame<u8>,
     pixels: &[u8],
@@ -576,8 +594,10 @@ fn fill_alpha(
     }
 }
 
+#[cfg(feature = "img-avif-enc")]
 type FillYuv = fn(&mut Frame<u8>, &[u8], usize, usize, DecodedPixelFormat);
 
+#[cfg(feature = "img-avif-enc")]
 struct AvifColorPlan {
     sampling: ChromaSampling,
     fill: FillYuv,
@@ -585,6 +605,7 @@ struct AvifColorPlan {
     subsampled_xy: (bool, bool),
 }
 
+#[cfg(feature = "img-avif-enc")]
 impl AvifColorPlan {
     fn new(chroma: ChromaSubsampling) -> Self {
         // Color frames always carry three planes: avif-serialize 0.8.9 hardcodes a
@@ -613,12 +634,20 @@ impl AvifColorPlan {
     }
 }
 
+#[cfg(feature = "img-avif-enc")]
 struct AvifFrameSettings {
     quantizer: usize,
     level: CompressionLevel,
     threads: usize,
 }
 
+#[cfg_attr(
+    not(feature = "img-avif-enc"),
+    allow(
+        dead_code,
+        reason = "encoder-only fields consumed by the gated AVIF encoder"
+    )
+)]
 pub(crate) struct AvifEncodeRequest<'a> {
     pub(crate) target: &'a Path,
     pub(crate) quality: ImageQuality,
@@ -630,6 +659,7 @@ pub(crate) struct AvifEncodeRequest<'a> {
     pub(crate) encoded_buf: &'a mut Vec<u8>,
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn validated_avif_layout(
     target: &Path,
     decoded: DecodedFrameMeta,
@@ -674,6 +704,7 @@ fn validated_avif_layout(
     Ok((width, height, bpp))
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn encode_avif_alpha(
     target: &Path,
     pixels: &[u8],
@@ -704,6 +735,7 @@ fn encode_avif_alpha(
     .map(Some)
 }
 
+#[cfg(feature = "img-avif-enc")]
 fn serialize_avif(
     target: &Path,
     encoded_buf: &mut Vec<u8>,
@@ -741,6 +773,7 @@ fn serialize_avif(
     Ok(())
 }
 
+#[cfg(feature = "img-avif-enc")]
 pub(crate) fn encode_avif_into(request: AvifEncodeRequest<'_>) -> Result<(), PipelineError> {
     let AvifEncodeRequest {
         target,
@@ -804,6 +837,20 @@ pub(crate) fn encode_avif_into(request: AvifEncodeRequest<'_>) -> Result<(), Pip
     )
 }
 
+#[cfg(not(feature = "img-avif-enc"))]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "signature must match the gated real encoder"
+)]
+pub(crate) fn encode_avif_into(request: AvifEncodeRequest<'_>) -> Result<(), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        request.target,
+        "AVIF encoding",
+        "img-avif-enc",
+    ))
+}
+
+#[cfg(feature = "img-avif-dec")]
 /// Decodes a still AVIF into `pixel_buf`, reusing its allocation when large enough.
 pub(crate) fn decode_avif_slice_into(
     source: &Path,
@@ -885,7 +932,13 @@ pub(crate) fn decode_avif_slice_into(
     Ok((width, height, format, expected_len))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "img-avif-enc"))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use fastconv_domain::ImageQuality;
@@ -978,6 +1031,7 @@ mod tests {
         avif.windows(4).any(|window| window == b"auxC")
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn encodes_rgb8_and_opaque_rgba8_without_alpha_plane() -> Result<(), PipelineError> {
         let rgb = encode_test_avif(DecodedPixelFormat::Rgb8, 53, 37, false)?;
@@ -987,6 +1041,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn encodes_transparent_and_grayscale_variants() -> Result<(), PipelineError> {
         let transparent_rgba = encode_test_avif(DecodedPixelFormat::Rgba8, 16, 16, true)?;
@@ -1000,6 +1055,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn encodes_1x1_and_odd_dimensions() -> Result<(), PipelineError> {
         encode_test_avif(DecodedPixelFormat::Rgb8, 1, 1, false)?;
@@ -1009,6 +1065,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn transparent_pixels_do_not_shift_shared_chroma() -> Result<(), PipelineError> {
         // rav1e requires at least 16x16; the pattern lives in the first 2x2 block.
@@ -1054,6 +1111,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn simd_yuv_matches_scalar_within_one_step() -> Result<(), PipelineError> {
         let target = Path::new("test.avif");
@@ -1153,6 +1211,7 @@ mod tests {
         assert!(quality_to_quantizer(50) < quality_to_quantizer(10));
     }
 
+    #[cfg(feature = "img-avif-dec")]
     fn assert_decode_roundtrip(
         format: DecodedPixelFormat,
         width: u32,
@@ -1196,6 +1255,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_rgb8_and_opaque_rgba8_roundtrip() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::Rgb8, 53, 37, false)?;
@@ -1203,11 +1263,13 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_transparent_rgba8_roundtrip() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::Rgba8, 16, 16, true)
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_grayscale_and_grayscale_alpha_roundtrip() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::L8, 16, 16, false)?;
@@ -1216,6 +1278,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn decodes_1x1_and_odd_dimensions() -> Result<(), PipelineError> {
         assert_decode_roundtrip(DecodedPixelFormat::Rgb8, 1, 1, false)?;
@@ -1224,6 +1287,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     fn assert_level_chroma_roundtrip(
         level: CompressionLevel,
         chroma: ChromaSubsampling,
@@ -1260,6 +1324,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-avif-dec")]
     #[test]
     fn encodes_and_decodes_every_level_and_chroma_mode() -> Result<(), PipelineError> {
         for level in [
@@ -1297,6 +1362,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn yuv444_keeps_full_resolution_chroma_and_neutralizes_transparent_samples()
     -> Result<(), PipelineError> {

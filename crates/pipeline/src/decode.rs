@@ -4,11 +4,14 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
+#[cfg(feature = "img-jxl")]
 use jxl::api::{
     Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat,
 };
+#[cfg(feature = "img-tiff")]
 use tiff::decoder::Decoder as TiffDecoder;
+#[cfg(feature = "img-tiff")]
 use tiff::tags::Tag;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -16,19 +19,101 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::PipelineError;
+#[cfg(feature = "img-avif-dec")]
 use crate::avif::decode_avif_slice_into;
 use crate::bmp::decode_bmp_slice_into;
 use crate::gif::decode_gif_slice_into;
+#[cfg(feature = "img-heic-dec")]
 use crate::heic::decode_heic_slice_into;
+#[cfg(feature = "img-ico")]
 use crate::ico::decode_ico_slice_into;
 use crate::pnm::decode_pnm_slice_into;
 use crate::qoi::decode_qoi_slice_into;
 
+// Compiled-out decoders still have a callable name so the format dispatch stays
+// exhaustive; each returns an explicit FeatureDisabled instead of a silent
+// fallback or a bogus "corrupt input" error.
+#[cfg(not(feature = "img-avif-dec"))]
+fn decode_avif_slice_into(
+    source: &Path,
+    _bytes: &[u8],
+    _buf: &mut Vec<u8>,
+) -> Result<(u32, u32, DecodedPixelFormat, usize), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        source,
+        "AVIF decoding",
+        "img-avif-dec",
+    ))
+}
+
+#[cfg(not(feature = "img-heic-dec"))]
+fn decode_heic_slice_into(
+    source: &Path,
+    _bytes: &[u8],
+    _hint: DecodeTargetHint,
+    _buf: &mut Vec<u8>,
+) -> Result<(u32, u32, DecodedPixelFormat, usize), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        source,
+        "HEIC decoding",
+        "img-heic-dec",
+    ))
+}
+
+#[cfg(not(feature = "img-ico"))]
+fn decode_ico_slice_into(
+    source: &Path,
+    _bytes: &[u8],
+    _buf: &mut Vec<u8>,
+) -> Result<(u32, u32, DecodedPixelFormat, usize), PipelineError> {
+    Err(PipelineError::feature_disabled(
+        source,
+        "ICO decoding",
+        "img-ico",
+    ))
+}
+
+#[cfg(not(feature = "img-tiff"))]
+fn decode_tiff_slice_into(
+    source: &Path,
+    _expected: ImageDimensions,
+    _bytes: &[u8],
+    _input_file_bytes: u64,
+    _buf: &mut Vec<u8>,
+    _hint: DecodeTargetHint,
+) -> Result<DecodedFrameMeta, PipelineError> {
+    Err(PipelineError::feature_disabled(
+        source,
+        "TIFF decoding",
+        "img-tiff",
+    ))
+}
+
+#[cfg(not(feature = "img-jxl"))]
+fn decode_jxl_slice_into(
+    source: &Path,
+    _expected: ImageDimensions,
+    _bytes: &[u8],
+    _input_file_bytes: u64,
+    _buf: &mut Vec<u8>,
+) -> Result<DecodedFrameMeta, PipelineError> {
+    Err(PipelineError::feature_disabled(
+        source,
+        "JPEG XL decoding",
+        "img-jxl",
+    ))
+}
+
 // 512 MiB decoded RGBA8, matching the probe budget for hostile headers.
+#[cfg(feature = "img-tiff")]
 const MAX_TIFF_DECODED_BYTES: usize = 512 * 1024 * 1024;
 // Hostile metadata may claim an arbitrarily large file length; reserve at most
 // this much up front and let `read_to_end` grow the buffer for anything larger.
 const MAX_FILE_RESERVE_BYTES: usize = 512 * 1024 * 1024;
+// Hard cap on the raw source image read shared by the batch and file-descriptor
+// paths. `take(MAX + 1)` bounds growth before `read_to_end`; anything larger is
+// rejected explicitly instead of being streamed into an unbounded `Vec`.
+const MAX_FD_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Decoded 8-bit pixel format supported across CPU and GPU image pipelines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +135,7 @@ pub(crate) enum DecodeTargetHint {
 }
 
 /// Only NVENC inspects native alpha before 8-bit scaling.
+#[cfg(feature = "img-tiff")]
 const fn needs_native_alpha_scan(hint: DecodeTargetHint) -> bool {
     #[cfg(feature = "nvenc")]
     {
@@ -123,11 +209,35 @@ pub(crate) fn decode_source_image_into(
     file_bytes: &mut Vec<u8>,
     pixel_buf: &mut Vec<u8>,
 ) -> Result<DecodedFrameMeta, PipelineError> {
-    file_bytes.clear();
     let mut file = File::open(source).map_err(|err| PipelineError::Io {
         path: source.to_path_buf(),
         source: err,
     })?;
+    decode_source_image_from_file(
+        &mut file,
+        source,
+        input_format,
+        expected,
+        hint,
+        file_bytes,
+        pixel_buf,
+    )
+}
+
+/// Same bounded decode as [`decode_source_image_into`], reading from an
+/// already-opened handle. `source` is only a diagnostic label; the caller owns
+/// the file and is responsible for rewinding it before this call.
+#[allow(clippy::too_many_lines)] // One explicit decoding arm per validated input container.
+pub(crate) fn decode_source_image_from_file(
+    file: &mut File,
+    source: &Path,
+    input_format: ImageInputFormat,
+    expected: ImageDimensions,
+    hint: DecodeTargetHint,
+    file_bytes: &mut Vec<u8>,
+    pixel_buf: &mut Vec<u8>,
+) -> Result<DecodedFrameMeta, PipelineError> {
+    file_bytes.clear();
     // Reusing the worker's buffer avoids reallocating each image, but `read_to_end`
     // still grows it in small steps on the first image. One bounded reservation
     // from the file metadata removes those copies for every subsequent frame.
@@ -153,11 +263,24 @@ pub(crate) fn decode_source_image_into(
                 ),
             })?;
     }
-    file.read_to_end(file_bytes)
+    let read_limit = u64::try_from(MAX_FD_IMAGE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(file_bytes)
         .map_err(|err| PipelineError::Io {
             path: source.to_path_buf(),
             source: err,
         })?;
+    if file_bytes.len() > MAX_FD_IMAGE_BYTES {
+        return Err(PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: format!(
+                "source image exceeds the {MAX_FD_IMAGE_BYTES}-byte read cap (got {} bytes)",
+                file_bytes.len()
+            ),
+        });
+    }
     let input_file_bytes = u64::try_from(file_bytes.len()).unwrap_or(u64::MAX);
 
     match input_format {
@@ -561,6 +684,7 @@ fn decode_jpeg_slice_into(
     })
 }
 
+#[cfg(feature = "img-tiff")]
 fn unpremultiply_native_u16(samples: &mut [u16], color_samples: usize, max_sample: u32) {
     let stride = color_samples + 1;
     for pixel in samples.chunks_exact_mut(stride) {
@@ -582,6 +706,7 @@ fn unpremultiply_native_u16(samples: &mut [u16], color_samples: usize, max_sampl
     }
 }
 
+#[cfg(feature = "img-tiff")]
 fn unpremultiply_native_u8(samples: &mut [u8], color_samples: usize) {
     let stride = color_samples + 1;
     for pixel in samples.chunks_exact_mut(stride) {
@@ -602,6 +727,7 @@ fn unpremultiply_native_u8(samples: &mut [u8], color_samples: usize) {
 }
 
 #[allow(clippy::too_many_lines)] // TIFF decoding validates headers and converts all supported sample widths in one cohesive path.
+#[cfg(feature = "img-tiff")]
 fn decode_tiff_slice_into(
     source: &Path,
     expected: ImageDimensions,
@@ -919,6 +1045,7 @@ fn decode_tiff_slice_into(
 }
 
 #[allow(clippy::too_many_lines)] // JPEG XL decoding drives the full libjxl event loop and output-buffer setup.
+#[cfg(feature = "img-jxl")]
 fn decode_jxl_slice_into(
     source: &Path,
     expected: ImageDimensions,
@@ -1073,6 +1200,12 @@ fn decode_jxl_slice_into(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::{DecodeTargetHint, DecodedPixelFormat, decode_image_into, decode_png_slice_into};
     use crate::PipelineError;
@@ -1234,6 +1367,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "img-jxl")]
     #[test]
     fn still_conversion_rejects_animated_apng_and_jxl() -> Result<(), Box<dyn std::error::Error>> {
         use crate::video_anim::{AnimFrameInfo, encode_animation_stream};

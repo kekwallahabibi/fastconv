@@ -951,17 +951,44 @@ fn execute_animation_sequence<F: SpatialFilter>(
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::execute_frame_sequence;
     use crate::PipelineError;
+    #[cfg(all(
+        feature = "img-jxl",
+        feature = "img-avif-dec",
+        feature = "img-heic-dec"
+    ))]
     use crate::avif_anim::decode_avif_frames_streaming_pixels;
+    #[cfg(all(
+        feature = "img-jxl",
+        feature = "img-avif-dec",
+        feature = "img-heic-dec"
+    ))]
     use crate::heic_anim::decode_heic_frames_streaming_pixels;
+    #[cfg(all(
+        feature = "img-jxl",
+        feature = "img-avif-dec",
+        feature = "img-heic-dec"
+    ))]
+    use crate::video_anim::decode_apng_frames_streaming_pixels;
+    #[cfg(feature = "img-jxl")]
+    use crate::video_anim::decode_jxl_frames_streaming_pixels;
     use crate::video_anim::{
-        decode_apng_frames_streaming_pixels, decode_gif_frames_streaming_pixels,
-        decode_jxl_frames_streaming_pixels, decode_webp_frames_streaming_pixels,
+        decode_gif_frames_streaming_pixels, decode_webp_frames_streaming_pixels,
     };
     #[cfg(feature = "nvenc")]
     use fastconv_domain::TargetVideoCodec;
+    #[allow(
+        unused_imports,
+        reason = "HardwareBackend is used only by feature-gated GPU tests"
+    )]
     use fastconv_domain::{
         AnimationLoop, FrameSequencePlan, GpuBackend, HardwareBackend, ImageDimensions,
         ImageInputFormat, StackExecutionMode, StackFps, StackFrame, StackTargetFormat,
@@ -1164,6 +1191,14 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(
+        feature = "img-jxl",
+        feature = "img-avif-dec",
+        feature = "img-heic-dec",
+        feature = "img-avif-enc",
+        feature = "img-heic-enc"
+    ))]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn encodes_ordered_three_frame_apng_and_jxl_stacks() -> Result<(), PipelineError> {
         let root = temp_dir("ordered-apng-jxl")?;
@@ -1235,6 +1270,14 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(
+        feature = "img-jxl",
+        feature = "img-avif-dec",
+        feature = "img-heic-dec",
+        feature = "img-avif-enc",
+        feature = "img-heic-enc"
+    ))]
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mixed_rgb_and_alpha_frames_preserve_transparency() -> Result<(), PipelineError> {
         let root = temp_dir("alpha")?;
@@ -1419,6 +1462,13 @@ mod tests {
         })
     }
 
+    #[cfg(all(
+        feature = "container-avi",
+        feature = "container-mpegts",
+        feature = "video-cpu-h264",
+        feature = "video-cpu-av1",
+        feature = "video-cpu-vp9"
+    ))]
     #[test]
     fn encodes_cpu_video_stacks_into_every_container_and_roundtrips() -> Result<(), PipelineError> {
         let root = temp_dir("cpu-video")?;
@@ -1506,6 +1556,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264")]
     #[test]
     fn video_stacks_flatten_translucent_and_grayscale_sources() -> Result<(), PipelineError> {
         let root = temp_dir("video-alpha")?;

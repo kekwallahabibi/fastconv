@@ -6,24 +6,30 @@
 //! for colour and a monochrome one for alpha, producing length-prefixed NAL
 //! samples that the shared ISOBMFF muxer writes alongside the primary still.
 
+#[cfg(feature = "img-heic-enc")]
 use std::fs::File;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use fastconv_domain::{AnimationLoop, VideoCodec, VideoQuality};
+use fastconv_domain::VideoCodec;
+#[cfg(feature = "img-heic-enc")]
+use fastconv_domain::{AnimationLoop, VideoQuality};
+#[cfg(feature = "img-heic-enc")]
 use heifer::heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncoderConfig, Planes16, SequenceEncoder, SpeedPreset,
 };
 use heifer::heifer_isobmff::{HeifFile, boxes::Property};
+#[cfg(feature = "img-heic-enc")]
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     rgb_to_yuv420, rgba_to_yuv420,
 };
 
 use crate::PipelineError;
+use crate::isobmff_seq::primary_dimensions;
+#[cfg(feature = "img-heic-enc")]
 use crate::isobmff_seq::{
-    HevcConfigData, ImageSequence, SeqCodecConfig, SeqSample, primary_dimensions,
-    write_image_sequence,
+    HevcConfigData, ImageSequence, SeqCodecConfig, SeqSample, write_image_sequence,
 };
 use crate::video_anim::{
     ANIM_MEMORY_LIMIT, AnimFrameInfo, AnimPixelMode, FRAMES_EARLY_STOP, MAX_ANIM_FRAMES,
@@ -41,6 +47,7 @@ fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
+#[cfg(feature = "img-heic-enc")]
 fn encode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
     PipelineError::EncodeFailed {
         path: path.to_path_buf(),
@@ -500,6 +507,12 @@ where
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 pub(crate) fn decode_heic_frames_streaming_rgb<F>(
     path: &Path,
     on_frame: F,
@@ -596,6 +609,12 @@ where
     )
 }
 
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn decode_heic_frames_yuv420(
     path: &Path,
@@ -635,12 +654,14 @@ pub(crate) fn decode_heic_frames_yuv420(
     Ok(frames)
 }
 
+#[cfg(feature = "img-heic-enc")]
 struct EncodedFrame {
     samples: Vec<u8>,
     keyframe: bool,
     config: HevcConfigData,
 }
 
+#[cfg(feature = "img-heic-enc")]
 fn hevc_config(
     picture: &heifer::heifer_hevc_enc::encoder::EncodedPicture,
     bit_depth: u8,
@@ -655,6 +676,7 @@ fn hevc_config(
     }
 }
 
+#[cfg(feature = "img-heic-enc")]
 fn prefix_nals(
     path: &Path,
     picture: &heifer::heifer_hevc_enc::encoder::EncodedPicture,
@@ -684,6 +706,7 @@ fn prefix_nals(
 /// Charge each compressed packet against the single combined live-buffer
 /// counter so NAL samples share `ANIM_MEMORY_LIMIT` with the raw frames, the
 /// u16 planes and the conversion scratch instead of getting a separate ceiling.
+#[cfg(feature = "img-heic-enc")]
 fn account_encoded_packet(
     path: &Path,
     live_bytes: &mut u64,
@@ -702,6 +725,7 @@ fn account_encoded_packet(
     Ok(())
 }
 
+#[cfg(feature = "img-heic-enc")]
 fn quality_qp(quality: VideoQuality) -> u8 {
     let q = f64::from(quality.get().min(100));
     #[allow(
@@ -719,6 +743,7 @@ fn quality_qp(quality: VideoQuality) -> u8 {
     clippy::too_many_arguments,
     reason = "canonical luma/chroma plane names and the shared scratch buffers"
 )]
+#[cfg(feature = "img-heic-enc")]
 fn convert_planes(
     path: &Path,
     pixels: &[u8],
@@ -834,6 +859,7 @@ fn convert_planes(
     clippy::too_many_lines,
     reason = "frame admission, colour+alpha encoders and packet assembly share one pass"
 )]
+#[cfg(feature = "img-heic-enc")]
 pub(crate) fn encode_heic_animation_stream<P>(
     quality: VideoQuality,
     // heifer's `SequenceEncoder` has no thread-configuration hook; each frame
@@ -1093,6 +1119,12 @@ where
     Ok(u64::try_from(samples.len()).unwrap_or(u64::MAX))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "img-heic-enc"))]
 #[path = "heic_anim_test.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests;

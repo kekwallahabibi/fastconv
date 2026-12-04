@@ -1256,6 +1256,12 @@ mod enabled {
 pub(crate) use enabled::{decode_packets_to_gpu, validate_decode_caps};
 
 #[cfg(all(test, feature = "nvenc"))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use std::fs;
     use std::num::NonZeroUsize;
@@ -1367,6 +1373,7 @@ mod tests {
         assert!(validate_decode_caps(VideoCodec::Av1, 8, 320, 240).is_err());
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_decodes_h264_surfaces_with_preserved_timestamps() -> Result<(), PipelineError> {
         let Ok(ctx) = CudaContext::new(0) else {
@@ -1414,6 +1421,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "video-cpu-vp9-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_vp9_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1445,6 +1453,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_hevc_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1515,6 +1524,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_zero_copy_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1617,6 +1627,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_nvenc_temporal_zero_copy_drop_and_duplicate() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {
@@ -1702,6 +1713,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_temporal_plan_keeps_zero_copy_decode_mode() -> Result<(), PipelineError> {
         if CudaContext::new(0).is_err() {

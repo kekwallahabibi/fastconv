@@ -1031,6 +1031,12 @@ fn input_size(path: &Path) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1115,6 +1121,12 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod container_tests {
     use super::*;
     use crate::video_container::{
@@ -1492,6 +1504,7 @@ mod container_tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn mp4_avi_ts_mkv_mp4_chain_preserves_codecs_and_payloads()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1543,6 +1556,7 @@ mod container_tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn webm_and_ts_reject_unsupported_codecs_explicitly() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1702,6 +1716,7 @@ mod container_tests {
         );
     }
 
+    #[cfg(all(feature = "container-avi", feature = "container-mpegts"))]
     #[test]
     fn one_second_h264_aac_timing_survives_every_container_hop()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1864,6 +1879,7 @@ mod container_tests {
         })
     }
 
+    #[cfg(feature = "container-avi")]
     #[test]
     fn mjpeg_remux_roundtrips_avi_mov_mkv() -> Result<(), Box<dyn std::error::Error>> {
         let media = mjpeg_media()?;

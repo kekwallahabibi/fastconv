@@ -7,26 +7,41 @@
 //! frame the instant it has been consumed, and are joined on both success and
 //! failure. No raw frame ever accumulates for the length of a clip.
 
-use std::collections::{BTreeMap, VecDeque};
+#[cfg(feature = "video-cpu-h264-enc")]
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+#[cfg(any(feature = "video-cpu-h264-enc", feature = "video-cpu-av1-enc"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
+#[cfg_attr(
+    not(any(
+        feature = "video-cpu-h264-enc",
+        feature = "video-cpu-av1-enc",
+        feature = "video-cpu-vp9-enc"
+    )),
+    allow(unused_imports, reason = "used by gated encoder arms and shared tests")
+)]
 use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoQuality, VideoRateControl};
+#[cfg(feature = "video-cpu-av1-enc")]
 use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
+#[cfg(feature = "video-cpu-h264-enc")]
 use rusty_h264::{
     Encoder as H264Encoder, EncoderConfig as H264EncoderConfig, Preset as H264Preset,
     YuvPlanes as H264YuvPlanes,
 };
+#[cfg(feature = "video-cpu-vp9-enc")]
 use rusty_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
 
+#[cfg(feature = "video-cpu-h264-enc")]
+use super::h264_access_units;
 use super::{
     ContainerPacket, ContainerTrack, EncodedVideoStream, MJPEG_MAX_DIMENSION, MJPEG_MAX_PIXELS,
     MJPEG_PACKET_CAP, Yuv420Frame, YuvColor, decode_error, encode_error, extract_av1c_from_obu,
-    extract_avcc_from_annex_b, extract_hvcc_from_annex_b, h264_access_units, mjpeg_color,
-    require_even,
+    extract_avcc_from_annex_b, extract_hvcc_from_annex_b, mjpeg_color, require_even,
 };
 use crate::PipelineError;
 use crate::video_bitstream::{annex_b_to_avcc, annex_b_to_hvcc};
@@ -40,6 +55,7 @@ pub(crate) const STREAMING_VIDEO_MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// (`rav1e`, `rusty_vp9`, `jpeg-encoder`). Keeping this explicit makes the cap
 /// check reproducible instead of relying on luck. Four megabytes is enough for
 /// their scratch buffers without falsely rejecting tight-cap streams.
+#[cfg(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc"))]
 const CODEC_WORKING_HEADROOM_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Compressed GOP output scratch charged per H.264 parallel worker on top of
@@ -47,6 +63,7 @@ const CODEC_WORKING_HEADROOM_BYTES: u64 = 4 * 1024 * 1024;
 /// frames, picture planes, MB arrays and coder state. A 60-frame 1080p60
 /// Quality GOP is ~4 MiB at quality 80; 8 MiB bounds the live access units a
 /// worker holds while handing a GOP back without rejecting ordinary streams.
+#[cfg(feature = "video-cpu-h264-enc")]
 const H264_WORKER_OUTPUT_HEADROOM_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A borrowed view of one decoded 8-bit planar 4:2:0 frame. No allocation and
@@ -97,10 +114,29 @@ struct EncodeMessage {
 }
 
 type EncoderOutput = Result<(FrameTiming, Units), PipelineError>;
+#[cfg(feature = "video-cpu-h264-enc")]
 type GopOutput = Result<(usize, Units, Vec<FrameTiming>), PipelineError>;
 
 fn wide(value: usize) -> u128 {
     u128::try_from(value).unwrap_or(u128::MAX)
+}
+
+#[cfg_attr(
+    all(
+        feature = "video-cpu-h264-enc",
+        feature = "video-cpu-av1-enc",
+        feature = "video-cpu-vp9-enc"
+    ),
+    allow(dead_code, reason = "called only by compiled-out encoder arms")
+)]
+fn disabled_video_encode(path: &Path, mode: &VideoEncodeMode) -> PipelineError {
+    let feature = match mode {
+        VideoEncodeMode::CpuH264 { .. } => "video-cpu-h264-enc",
+        VideoEncodeMode::CpuAv1 { .. } => "video-cpu-av1-enc",
+        VideoEncodeMode::CpuVp9 { .. } => "video-cpu-vp9-enc",
+        _ => return encode_error(path, "unsupported video encode mode"),
+    };
+    PipelineError::feature_disabled(path, "video encoding", feature)
 }
 
 fn budget_error(path: &Path, needed: u128, cap: u64) -> PipelineError {
@@ -595,17 +631,16 @@ impl StreamPacketAssembler {
     reason = "inline codec contexts avoid per-frame indirection"
 )]
 enum SerialCodec {
-    H264Bitrate {
-        encoder: H264Encoder,
-    },
+    #[cfg(feature = "video-cpu-h264-enc")]
+    H264Bitrate { encoder: H264Encoder },
+    #[cfg(feature = "video-cpu-av1-enc")]
     Av1 {
         ctx: rav1e::Context<u8>,
         width: usize,
         height: usize,
     },
-    Vp9 {
-        encoder: Vp9Encoder,
-    },
+    #[cfg(feature = "video-cpu-vp9-enc")]
+    Vp9 { encoder: Vp9Encoder },
     Mjpeg {
         quality: u8,
         width: usize,
@@ -623,6 +658,7 @@ impl SerialCodec {
     )]
     fn encode(&mut self, frame: &Yuv420Frame, path: &Path) -> Result<Units, PipelineError> {
         match self {
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Bitrate { encoder } => {
                 let geometry = FrameGeometry::new(path, frame.width, frame.height)?;
                 geometry.reject_plane_sizes(path, &frame.as_ref())?;
@@ -639,6 +675,7 @@ impl SerialCodec {
                     .map_err(|err| encode_error(path, format!("H.264 encode failed: {err}")))?;
                 Ok(h264_access_units(&bytes))
             }
+            #[cfg(feature = "video-cpu-av1-enc")]
             Self::Av1 { ctx, width, height } => {
                 let w = *width;
                 let h = *height;
@@ -666,6 +703,7 @@ impl SerialCodec {
                     .map_err(|err| encode_error(path, format!("AV1 send failed: {err:?}")))?;
                 drain_av1(ctx, path)
             }
+            #[cfg(feature = "video-cpu-vp9-enc")]
             Self::Vp9 { encoder } => {
                 let w = usize::try_from(frame.width)
                     .map_err(|_| encode_error(path, "VP9 width exceeds usize"))?;
@@ -757,13 +795,30 @@ impl SerialCodec {
         }
     }
 
+    #[cfg_attr(
+        not(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc")),
+        allow(
+            unused_variables,
+            reason = "path is used only by the gated codec flushers"
+        )
+    )]
+    #[cfg_attr(
+        not(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc")),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "the shared Result signature is required by the gated codec flushers"
+        )
+    )]
     fn flush(&mut self, path: &Path) -> Result<Units, PipelineError> {
         match self {
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Bitrate { encoder } => Ok(h264_access_units(&encoder.flush())),
+            #[cfg(feature = "video-cpu-av1-enc")]
             Self::Av1 { ctx, .. } => {
                 ctx.flush();
                 drain_av1(ctx, path)
             }
+            #[cfg(feature = "video-cpu-vp9-enc")]
             Self::Vp9 { encoder } => {
                 encoder.flush();
                 drain_vp9(encoder, path)
@@ -773,6 +828,7 @@ impl SerialCodec {
     }
 }
 
+#[cfg(feature = "video-cpu-av1-enc")]
 fn drain_av1(ctx: &mut rav1e::Context<u8>, path: &Path) -> Result<Units, PipelineError> {
     let mut units = Vec::new();
     loop {
@@ -786,6 +842,7 @@ fn drain_av1(ctx: &mut rav1e::Context<u8>, path: &Path) -> Result<Units, Pipelin
     Ok(units)
 }
 
+#[cfg(feature = "video-cpu-vp9-enc")]
 fn drain_vp9(encoder: &mut Vp9Encoder, path: &Path) -> Result<Units, PipelineError> {
     let mut units = Vec::new();
     loop {
@@ -949,11 +1006,13 @@ fn serial_worker(
 }
 
 /// One GOP job: a private receiver of frames and the worker that owns it.
+#[cfg(feature = "video-cpu-h264-enc")]
 struct GopJob {
     gop_index: usize,
     frames: mpsc::Receiver<EncodeMessage>,
 }
 
+#[cfg(feature = "video-cpu-h264-enc")]
 struct H264ParallelState {
     pool: Yuv420FramePool,
     job_tx: Option<mpsc::Sender<GopJob>>,
@@ -970,6 +1029,7 @@ struct H264ParallelState {
     path: PathBuf,
 }
 
+#[cfg(feature = "video-cpu-h264-enc")]
 impl H264ParallelState {
     fn push(
         &mut self,
@@ -1117,6 +1177,7 @@ impl H264ParallelState {
     }
 }
 
+#[cfg(feature = "video-cpu-h264-enc")]
 fn h264_gop_worker(
     path: &Path,
     config: &H264EncoderConfig,
@@ -1223,6 +1284,7 @@ fn h264_gop_worker(
 enum Backend {
     Uninitialized,
     Serial(SerialState),
+    #[cfg(feature = "video-cpu-h264-enc")]
     H264Parallel(H264ParallelState),
     Failed(String),
 }
@@ -1231,6 +1293,7 @@ impl Backend {
     fn pool_peak_bytes(&self) -> u64 {
         match self {
             Self::Serial(state) => state.peak_pool_bytes(),
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Parallel(state) => state.peak_pool_bytes(),
             Self::Uninitialized | Self::Failed(_) => 0,
         }
@@ -1239,6 +1302,7 @@ impl Backend {
     fn pool_peak_frames(&self) -> usize {
         match self {
             Self::Serial(state) => state.peak_pool_frames(),
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Parallel(state) => state.peak_pool_frames(),
             Self::Uninitialized | Self::Failed(_) => 0,
         }
@@ -1248,6 +1312,7 @@ impl Backend {
     fn max_pool_slots(&self) -> usize {
         match self {
             Self::Serial(state) => state.pool.max_slots(),
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Parallel(state) => state.pool.max_slots(),
             Self::Uninitialized | Self::Failed(_) => 0,
         }
@@ -1257,6 +1322,7 @@ impl Backend {
     fn join(&mut self, path: &Path) -> Result<(), PipelineError> {
         match self {
             Self::Serial(state) => state.join(),
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Parallel(state) => state.join(),
             Self::Uninitialized => Ok(()),
             Self::Failed(reason) => Err(encode_error(path, reason.clone())),
@@ -1267,6 +1333,7 @@ impl Backend {
     fn abort(&mut self) {
         match self {
             Self::Serial(state) => state.abort(),
+            #[cfg(feature = "video-cpu-h264-enc")]
             Self::H264Parallel(state) => state.abort(),
             Self::Uninitialized | Self::Failed(_) => {}
         }
@@ -1459,6 +1526,7 @@ impl CpuVideoStreamEncoder {
         }
         let pushed = match &mut self.backend {
             Backend::Serial(state) => state.push(frame, geometry),
+            #[cfg(feature = "video-cpu-h264-enc")]
             Backend::H264Parallel(state) => state.push(frame, geometry),
             Backend::Uninitialized | Backend::Failed(_) => Err(encode_error(
                 &self.path,
@@ -1536,6 +1604,7 @@ impl CpuVideoStreamEncoder {
     )]
     fn initialize(&mut self, geometry: FrameGeometry) -> Result<(), PipelineError> {
         match self.mode {
+            #[cfg(feature = "video-cpu-h264-enc")]
             VideoEncodeMode::CpuH264 { rate_control } => {
                 let w = usize::try_from(geometry.width)
                     .map_err(|_| encode_error(&self.path, "H.264 width overflow"))?;
@@ -1586,6 +1655,7 @@ impl CpuVideoStreamEncoder {
                     )?;
                 }
             }
+            #[cfg(feature = "video-cpu-av1-enc")]
             VideoEncodeMode::CpuAv1 { rate_control } => {
                 let w = usize::try_from(geometry.width)
                     .map_err(|_| encode_error(&self.path, "AV1 width overflow"))?;
@@ -1659,6 +1729,7 @@ impl CpuVideoStreamEncoder {
                     slots,
                 )?;
             }
+            #[cfg(feature = "video-cpu-vp9-enc")]
             VideoEncodeMode::CpuVp9 { rate_control } => {
                 let fps = f64::from(self.fps_num) / f64::from(self.fps_den.max(1));
                 let (qindex, bitrate_bps) = match rate_control {
@@ -1697,6 +1768,18 @@ impl CpuVideoStreamEncoder {
                     working,
                     slots,
                 )?;
+            }
+            #[cfg(not(feature = "video-cpu-h264-enc"))]
+            VideoEncodeMode::CpuH264 { .. } => {
+                return Err(disabled_video_encode(&self.path, &self.mode));
+            }
+            #[cfg(not(feature = "video-cpu-av1-enc"))]
+            VideoEncodeMode::CpuAv1 { .. } => {
+                return Err(disabled_video_encode(&self.path, &self.mode));
+            }
+            #[cfg(not(feature = "video-cpu-vp9-enc"))]
+            VideoEncodeMode::CpuVp9 { .. } => {
+                return Err(disabled_video_encode(&self.path, &self.mode));
             }
             VideoEncodeMode::CpuMjpeg { quality } => {
                 let w = usize::try_from(geometry.width)
@@ -1838,6 +1921,7 @@ impl CpuVideoStreamEncoder {
         Ok(())
     }
 
+    #[cfg(feature = "video-cpu-h264-enc")]
     #[allow(
         clippy::too_many_lines,
         reason = "worker admission, spawn cleanup and backend ownership must be admitted together"
@@ -1983,6 +2067,7 @@ impl CpuVideoStreamEncoder {
             /// paired with pushed frames through the timing queue.
             Serial(Units),
             /// Parallel H.264 GOPs know exactly which frames produced them.
+            #[cfg(feature = "video-cpu-h264-enc")]
             Timed(FrameTiming, Units),
         }
         let mut ready: Vec<Ready> = Vec::new();
@@ -2008,6 +2093,7 @@ impl CpuVideoStreamEncoder {
                     }
                 }
             }
+            #[cfg(feature = "video-cpu-h264-enc")]
             Backend::H264Parallel(state) => match state.drain() {
                 Ok(items) => ready.extend(
                     items
@@ -2054,6 +2140,7 @@ impl CpuVideoStreamEncoder {
                             }
                         }
                     }
+                    #[cfg(feature = "video-cpu-h264-enc")]
                     Ready::Timed(timing, units) => {
                         for (data, keyframe) in units {
                             if let Err(err) = assembler.push(
@@ -2116,6 +2203,12 @@ impl Drop for CpuVideoStreamEncoder {
 }
 
 /// Test-only geometry accessor for the pool-recycling invariant proof.
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn test_geometry(
     path: &Path,

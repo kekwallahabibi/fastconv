@@ -5,22 +5,84 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["all-codecs"]
 nvenc = ["dep:cudarc", "dep:libloading", "dep:nvidia-video-codec-sdk"]
 
+# Granular image codecs.
+img-ico = ["dep:ico"]
+img-bmp = []
+img-pnm = []
+img-tiff = ["dep:tiff"]
+img-qoi = []
+img-jxl = ["dep:jxl", "dep:jxl-encoder", "dep:jixel"]
+img-avif-dec = ["dep:zenavif", "dep:zenavif-parse", "dep:rav1d-safe"]
+img-avif-enc = ["dep:avif-serialize", "dep:rav1e"]
+img-avif = ["img-avif-dec", "img-avif-enc"]
+img-heic-dec = ["dep:heifer"]
+img-heic-enc = ["img-heic-dec", "heifer/encoder"]
+img-heic = ["img-heic-dec", "img-heic-enc"]
+
+# Granular audio/container codecs.
+audio-aiff = ["symphonia/aiff"]
+audio-alac = ["dep:alac-encoder", "symphonia/alac"]
+container-avi = []
+container-mpegts = []
+
+# Pure-Rust CPU video codecs. Decoders and encoders are separate so hardware
+# builds can keep only the decode half.
+video-cpu-h264-dec = ["dep:rusty_h264"]
+video-cpu-h264-enc = ["dep:rusty_h264"]
+video-cpu-h264 = ["video-cpu-h264-dec", "video-cpu-h264-enc"]
+video-cpu-h265-dec = ["dep:rusty_h265"]
+video-cpu-h265 = ["video-cpu-h265-dec"]
+video-cpu-vp9-dec = ["dep:rusty_vp9"]
+video-cpu-vp9-enc = ["dep:rusty_vp9"]
+video-cpu-vp9 = ["video-cpu-vp9-dec", "video-cpu-vp9-enc"]
+video-cpu-av1-dec = ["dep:rav1d-safe"]
+video-cpu-av1-enc = ["dep:rav1e"]
+video-cpu-av1 = ["video-cpu-av1-dec", "video-cpu-av1-enc"]
+
+# Mobile baseline: every mobile-99 format plus all pure-Rust CPU video codecs.
+mobile-99 = [
+    "img-avif",
+    "img-heic",
+    "video-cpu-h264",
+    "video-cpu-h265",
+    "video-cpu-vp9",
+    "video-cpu-av1",
+]
+mobile-99-jxl = ["mobile-99", "img-jxl"]
+# Pure-Rust decode-only mobile build: image/audio/remux plus AVIF/HEIC/AV1
+# decode. Drops the heavy CPU encoders (rav1e, heifer/encoder, rusty_h264,
+# rusty_h265, rusty_vp9).
+mobile-99-hw = ["img-avif-dec", "img-heic-dec", "video-cpu-av1-dec"]
+all-codecs = [
+    "mobile-99",
+    "img-ico",
+    "img-bmp",
+    "img-pnm",
+    "img-tiff",
+    "img-qoi",
+    "img-jxl",
+    "audio-aiff",
+    "audio-alac",
+    "container-avi",
+    "container-mpegts",
+]
+
 [dependencies]
-alac-encoder.workspace = true
+alac-encoder = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
 fastconv-domain.workspace = true
 containr.workspace = true
 crossbeam-channel.workspace = true
 flacenc = { workspace = true, features = ["par"] }
-heifer.workspace = true
+heifer = { workspace = true, optional = true }
 hound.workspace = true
 jpeg-encoder.workspace = true
-jxl.workspace = true
-jxl-encoder.workspace = true
-jixel.workspace = true
+jxl = { workspace = true, optional = true }
+jxl-encoder = { workspace = true, optional = true }
+jixel = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 nvidia-video-codec-sdk = { workspace = true, optional = true }
 ogg.workspace = true
@@ -30,18 +92,18 @@ rubato.workspace = true
 rusty_aac.workspace = true
 rusty_mp3.workspace = true
 symphonia.workspace = true
-avif-serialize.workspace = true
+avif-serialize = { workspace = true, optional = true }
 gif.workspace = true
-ico.workspace = true
-rav1e.workspace = true
-rav1d-safe.workspace = true
-rusty_h264.workspace = true
-rusty_h265.workspace = true
-rusty_vp9.workspace = true
-tiff.workspace = true
+ico = { workspace = true, optional = true }
+rav1e = { workspace = true, optional = true }
+rav1d-safe = { workspace = true, optional = true }
+rusty_h264 = { workspace = true, optional = true }
+rusty_h265 = { workspace = true, optional = true }
+rusty_vp9 = { workspace = true, optional = true }
+tiff = { workspace = true, optional = true }
 vorbis-enc.workspace = true
-zenavif.workspace = true
-zenavif-parse.workspace = true
+zenavif = { workspace = true, optional = true }
+zenavif-parse = { workspace = true, optional = true }
 zenwebp.workspace = true
 zune-jpeg.workspace = true
 yuv.workspace = true

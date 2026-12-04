@@ -3649,6 +3649,13 @@ mod enabled {
     }
 
     #[cfg(test)]
+    #[allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+    )]
+    #[cfg(feature = "img-heic-enc")]
     mod heic_decode_tests {
         use super::decode_to_rgba_frame;
         use crate::PipelineError;
@@ -4065,6 +4072,12 @@ pub fn execute_heic_batch_with_context<
 /// Returns [`PipelineError::GpuBackendFailed`] without NVENC support, or a
 /// pipeline error when decoding, filtering, encoding or staging fails.
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 #[cfg(test)]
 pub(crate) fn encode_video_nvenc_streaming_with_filter<F, S>(
     path: &Path,
@@ -4341,6 +4354,12 @@ where
 }
 
 #[cfg(test)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod unit_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4492,6 +4511,7 @@ mod unit_tests {
         Ok(())
     }
 
+    #[cfg(feature = "container-mpegts")]
     #[test]
     fn reordered_timestamps_ibbp() -> Result<(), PipelineError> {
         // Decode order I0 P3 B1 B2; B1 and B2 present before P3.
@@ -4685,6 +4705,12 @@ mod unit_tests {
 }
 
 #[cfg(all(test, feature = "nvenc"))]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_variables,
+    reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
+)]
 mod tests {
     use std::path::Path;
     use std::sync::mpsc;

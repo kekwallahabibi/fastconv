@@ -308,6 +308,7 @@ fn audio_batch_reports_progress_and_cancels_cleanly() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn remux_reports_monotonic_progress() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("remux-progress")?;
@@ -442,6 +443,7 @@ fn video_transcode_reports_progress_and_mobile_budget_caps_file_workers()
     Ok(())
 }
 
+#[cfg(feature = "container-avi")]
 #[test]
 fn video_transcode_cancellation_leaves_no_staging_files() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("transcode-cancel")?;
