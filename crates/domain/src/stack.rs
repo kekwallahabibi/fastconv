@@ -143,6 +143,8 @@ impl StackBackendRequest {
             Self::Explicit(HardwareBackend::Gpu(GpuBackend::Amf)) => "amf",
             Self::Explicit(HardwareBackend::Gpu(GpuBackend::VideoToolbox)) => "videotoolbox",
             Self::Explicit(HardwareBackend::Gpu(GpuBackend::Vulkan)) => "vulkan",
+            Self::Explicit(HardwareBackend::Gpu(GpuBackend::MediaCodec)) => "mediacodec",
+            Self::Explicit(HardwareBackend::Gpu(GpuBackend::V4l2)) => "v4l2",
         }
     }
 
@@ -159,6 +161,8 @@ impl StackBackendRequest {
                 GpuBackend::VideoToolbox,
             ))),
             "vulkan" => Some(Self::Explicit(HardwareBackend::Gpu(GpuBackend::Vulkan))),
+            "mediacodec" => Some(Self::Explicit(HardwareBackend::Gpu(GpuBackend::MediaCodec))),
+            "v4l2" => Some(Self::Explicit(HardwareBackend::Gpu(GpuBackend::V4l2))),
             _ => None,
         }
     }

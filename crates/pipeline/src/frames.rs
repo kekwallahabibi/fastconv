@@ -967,6 +967,11 @@ fn encoder_for_mode(mode: ImageExecutionMode) -> Result<CpuImageEncoder, Pipelin
                 reason: "GPU frame extraction is rejected by the validated plan".to_owned(),
             });
         }
+        ImageExecutionMode::MediaCodecHeic { .. } => {
+            return Err(PipelineError::BackendNotImplemented(
+                fastconv_domain::HardwareBackend::Gpu(fastconv_domain::GpuBackend::MediaCodec),
+            ));
+        }
     })
 }
 

@@ -1483,6 +1483,11 @@ impl CpuVideoStreamEncoder {
                     "NVENC modes must be encoded on the NVENC backend",
                 ))
             }
+            VideoEncodeMode::MediaCodecH264 { .. }
+            | VideoEncodeMode::MediaCodecHevc { .. }
+            | VideoEncodeMode::MediaCodecAv1 { .. } => Err(PipelineError::BackendNotImplemented(
+                fastconv_domain::HardwareBackend::Gpu(fastconv_domain::GpuBackend::MediaCodec),
+            )),
         }
     }
 
@@ -1845,7 +1850,10 @@ impl CpuVideoStreamEncoder {
             | VideoEncodeMode::CpuAvif { .. }
             | VideoEncodeMode::CpuHeic { .. }
             | VideoEncodeMode::NvencH264 { .. }
-            | VideoEncodeMode::NvencHevc { .. } => {
+            | VideoEncodeMode::NvencHevc { .. }
+            | VideoEncodeMode::MediaCodecH264 { .. }
+            | VideoEncodeMode::MediaCodecHevc { .. }
+            | VideoEncodeMode::MediaCodecAv1 { .. } => {
                 return Err(encode_error(
                     &self.path,
                     "unsupported streaming video encoder mode",

@@ -156,7 +156,9 @@ fn image_mode_disabled(mode: ImageExecutionMode) -> Option<&'static str> {
         }
         ImageExecutionMode::CpuIco => (!cfg!(feature = "img-ico")).then_some("img-ico"),
         ImageExecutionMode::CpuPnm => (!cfg!(feature = "img-pnm")).then_some("img-pnm"),
-        ImageExecutionMode::CpuHeic { .. } | ImageExecutionMode::NvencHeic { .. } => {
+        ImageExecutionMode::CpuHeic { .. }
+        | ImageExecutionMode::NvencHeic { .. }
+        | ImageExecutionMode::MediaCodecHeic { .. } => {
             if !cfg!(feature = "img-heic-enc") {
                 Some("img-heic-enc")
             } else if matches!(mode, ImageExecutionMode::NvencHeic { .. })
@@ -269,6 +271,11 @@ fn cpu_encoder_for(mode: ImageExecutionMode) -> Result<CpuImageEncoder, Pipeline
                 backend: fastconv_domain::GpuBackend::Nvenc,
                 reason: "NVENC execution is not available on the file-descriptor path".to_owned(),
             });
+        }
+        ImageExecutionMode::MediaCodecHeic { .. } => {
+            return Err(PipelineError::BackendNotImplemented(
+                fastconv_domain::HardwareBackend::Gpu(fastconv_domain::GpuBackend::MediaCodec),
+            ));
         }
     })
 }

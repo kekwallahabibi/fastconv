@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 default = ["all-codecs"]
 nvenc = ["dep:cudarc", "dep:libloading", "dep:nvidia-video-codec-sdk"]
+# Android MediaCodec/NDK path. `libloading` is already an optional workspace dep,
+# so this adds no new crate to the root lockfile.
+mediacodec = ["dep:libloading"]
 
 # Granular image codecs.
 img-ico = ["dep:ico"]

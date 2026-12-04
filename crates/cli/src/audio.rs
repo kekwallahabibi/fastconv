@@ -54,8 +54,8 @@ Options:
                         pure-audio files with --track 1 are rejected.
   --threads <N>         Number of parallel workers
   --backend <name>      cpu (default). Audio runs on CPU only; GPU backends
-                        nvenc, vaapi, qsv, amf, videotoolbox, and vulkan are
-                        rejected explicitly - no silent CPU fallback.
+                        nvenc, vaapi, qsv, amf, videotoolbox, vulkan,
+                        mediacodec and v4l2 are rejected explicitly - no silent CPU fallback.
   -h, --help            Print this help
 
 Supported input formats:

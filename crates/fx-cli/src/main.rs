@@ -72,7 +72,7 @@ const GLOBAL_HELP: &str = r"Usage:
                  [--scale <WxH|Wx?|?xH|fit:WxH>] [--scale-algo <bilinear|bicubic|lanczos3>]
                  [--crop <WxH+X+Y>] [--pad <WxH[:X:Y][:color]>]
                  [--rotate <90|180|270>] [--flip <h|v>]
-                 [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
+                 [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec|mediacodec|v4l2|videotoolbox>]
                     [--speed <factor>] [--fps <rate>] [--fps-mode <resample|conform>]
                      [--audio-speed <preserve-pitch|resample>]
                      [--trim <start..end>] [--volume <factor|+/-XdB>]
@@ -109,7 +109,7 @@ Prints the hardware available to conversion pipelines:
              and total memory
   GPU        detected gpu adapters (name, vendor, device id, and kernel driver)
   GPU media  detected media backends with capability and device name: nvenc,
-             vaapi, qsv, amf, videotoolbox, vulkan
+             vaapi, qsv, amf, videotoolbox, vulkan, mediacodec, v4l2
 
 Options:
   -h, --help  Print this help";
@@ -221,8 +221,10 @@ pub(crate) fn parse_backend(value: &str) -> Result<HardwareBackend, String> {
         "amf" => Ok(HardwareBackend::Gpu(GpuBackend::Amf)),
         "videotoolbox" => Ok(HardwareBackend::Gpu(GpuBackend::VideoToolbox)),
         "vulkan" => Ok(HardwareBackend::Gpu(GpuBackend::Vulkan)),
+        "mediacodec" => Ok(HardwareBackend::Gpu(GpuBackend::MediaCodec)),
+        "v4l2" => Ok(HardwareBackend::Gpu(GpuBackend::V4l2)),
         other => Err(format!(
-            "unknown backend '{other}' (expected cpu, nvenc, vaapi, qsv, amf, videotoolbox, or vulkan)"
+            "unknown backend '{other}' (expected cpu, nvenc, vaapi, qsv, amf, videotoolbox, vulkan, mediacodec, or v4l2)"
         )),
     }
 }

@@ -37,8 +37,8 @@ Options:
   --end <N>             Last zero-based frame index to consider (inclusive)
   --threads <N>         Number of parallel image encoders
   --backend <name>      Only cpu (default) and auto are accepted. GPU backends
-                        (nvenc, vaapi, qsv, amf, videotoolbox, vulkan) are
-                        rejected explicitly: no silent CPU fallback
+                        (nvenc, vaapi, qsv, amf, videotoolbox, vulkan,
+                        mediacodec, v4l2) are rejected explicitly: no silent CPU fallback
   -h, --help            Print this help";
 
 #[derive(Debug, Clone, PartialEq)]

@@ -750,6 +750,13 @@ pub fn execute_frame_sequence_with_context<F: SpatialFilter, O: ExecutionObserve
                 VideoEncodeMode::NvencH264 { .. } | VideoEncodeMode::NvencHevc { .. } => {
                     execute_nvenc_video_sequence(plan, encode_mode, filter, ctx)
                 }
+                VideoEncodeMode::MediaCodecH264 { .. }
+                | VideoEncodeMode::MediaCodecHevc { .. }
+                | VideoEncodeMode::MediaCodecAv1 { .. } => Err(
+                    PipelineError::BackendNotImplemented(fastconv_domain::HardwareBackend::Gpu(
+                        fastconv_domain::GpuBackend::MediaCodec,
+                    )),
+                ),
                 VideoEncodeMode::CpuGif { .. }
                 | VideoEncodeMode::CpuWebp { .. }
                 | VideoEncodeMode::CpuApng { .. }

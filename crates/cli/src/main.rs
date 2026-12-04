@@ -51,7 +51,7 @@ const GLOBAL_HELP: &str = r"Usage:
   fastconv video <source> <target> [--to <format>] [--vcodec <codec>]
                  [--acodec <codec>] [--quality <0..=100> | --vbitrate <rate>]
                  [--abitrate <rate>] [--asample-rate <Hz>] [--achannels <N>] [--add-audio <path>] [--replace-audio]
-                 [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec>]
+                 [--threads <N>] [--backend <name>] [--hwdecode <auto|cpu|nvdec|mediacodec|v4l2|videotoolbox>]
   fastconv help [command]
   fastconv -V, --version
   fastconv -h, --help
@@ -85,7 +85,7 @@ Prints the hardware available to conversion pipelines:
              and total memory
   GPU        detected gpu adapters (name, vendor, device id, and kernel driver)
   GPU media  detected media backends with capability and device name: nvenc,
-             vaapi, qsv, amf, videotoolbox, vulkan
+             vaapi, qsv, amf, videotoolbox, vulkan, mediacodec, v4l2
 
 Options:
   -h, --help  Print this help";
@@ -110,7 +110,8 @@ Usage:
   (image, audio, video, remux, frames, stack); there is no silent fallback.
 
   Backwards compatibility: `fastconv convert <image> <image>` and
-  `fastconv convert <image-dir> <out-dir> --to <fmt> --backend <cpu|nvenc>`
+  `fastconv convert <image-dir> <out-dir> --to <fmt> --backend <name>`
+  where <name> is any backend the resolved subcommand accepts (see its help)
   dispatch to `image` exactly as before.
 
 Options:
@@ -186,8 +187,10 @@ pub(crate) fn parse_backend(value: &str) -> Result<HardwareBackend, String> {
         "amf" => Ok(HardwareBackend::Gpu(GpuBackend::Amf)),
         "videotoolbox" => Ok(HardwareBackend::Gpu(GpuBackend::VideoToolbox)),
         "vulkan" => Ok(HardwareBackend::Gpu(GpuBackend::Vulkan)),
+        "mediacodec" => Ok(HardwareBackend::Gpu(GpuBackend::MediaCodec)),
+        "v4l2" => Ok(HardwareBackend::Gpu(GpuBackend::V4l2)),
         other => Err(format!(
-            "unknown backend '{other}' (expected cpu, nvenc, vaapi, qsv, amf, videotoolbox, or vulkan)"
+            "unknown backend '{other}' (expected cpu, nvenc, vaapi, qsv, amf, videotoolbox, vulkan, mediacodec, or v4l2)"
         )),
     }
 }
@@ -607,7 +610,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         ConvertArgs, ConvertCommand, ProbeCommand, convert_flag_kind, extract_convert_positionals,
-        help_text, normalize_convert_args, parse_convert_args, parse_probe_args,
+        help_text, normalize_convert_args, parse_backend, parse_convert_args, parse_probe_args,
     };
     use fastconv_domain::{
         ChromaSubsampling, CompressionLevel, GpuBackend, HardwareBackend, ImageCompression,
@@ -734,6 +737,27 @@ mod tests {
             vulkan_webp.backend,
             HardwareBackend::Gpu(GpuBackend::Vulkan)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_mediacodec_and_v4l2_backends() -> Result<(), String> {
+        for (raw, expected) in [
+            ("mediacodec", HardwareBackend::Gpu(GpuBackend::MediaCodec)),
+            ("v4l2", HardwareBackend::Gpu(GpuBackend::V4l2)),
+        ] {
+            let ConvertCommand::Run(parsed) =
+                parse_convert_args(&["a.png", "b.webp", "--backend", raw])?
+            else {
+                return Err("expected ConvertCommand::Run".to_owned());
+            };
+            assert_eq!(parsed.backend, expected, "--backend {raw}");
+            assert_eq!(parse_backend(raw)?, expected);
+        }
+        let err = parse_backend("magic")
+            .err()
+            .ok_or("expected backend error")?;
+        assert!(err.contains("mediacodec") && err.contains("v4l2"));
         Ok(())
     }
 

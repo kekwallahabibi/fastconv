@@ -1,4 +1,5 @@
 pub mod heic;
+pub mod mediacodec;
 #[cfg(feature = "nvenc")]
 pub(crate) mod nvdec;
 pub mod nvenc;

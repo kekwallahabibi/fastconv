@@ -478,6 +478,22 @@ impl VideoCodec {
     pub const fn nvdec_decodable(self) -> bool {
         matches!(self, Self::H264 | Self::Hevc | Self::Vp9)
     }
+
+    /// Whether Android `MediaCodec` has a decoder for this bitstream on a modern
+    /// device. AV1 is included: platform decoders for it are mandatory from
+    /// Android 12 (API 31), while H.264/HEVC/VP9 are available earlier.
+    #[must_use]
+    pub const fn mediacodec_decodable(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc | Self::Vp9 | Self::Av1)
+    }
+
+    /// Whether Android `MediaCodec` has a platform encoder for this bitstream.
+    /// VP9 encoding is deliberately excluded: platform VP9 encoders are not
+    /// universally available, so requesting one would risk a silent fallback.
+    #[must_use]
+    pub const fn mediacodec_encodable(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc | Self::Av1)
+    }
 }
 
 impl fmt::Display for VideoCodec {
@@ -1315,6 +1331,9 @@ pub enum HardwareDecodeBackend {
     Auto,
     Cpu,
     Nvdec,
+    MediaCodec,
+    V4l2,
+    VideoToolbox,
 }
 
 impl HardwareDecodeBackend {
@@ -1324,6 +1343,9 @@ impl HardwareDecodeBackend {
             Self::Auto => "auto",
             Self::Cpu => "cpu",
             Self::Nvdec => "nvdec",
+            Self::MediaCodec => "mediacodec",
+            Self::V4l2 => "v4l2",
+            Self::VideoToolbox => "videotoolbox",
         }
     }
 
@@ -1333,6 +1355,9 @@ impl HardwareDecodeBackend {
             "auto" => Some(Self::Auto),
             "cpu" | "software" => Some(Self::Cpu),
             "nvdec" | "cuda" | "gpu" => Some(Self::Nvdec),
+            "mediacodec" => Some(Self::MediaCodec),
+            "v4l2" | "v4l2m2m" => Some(Self::V4l2),
+            "videotoolbox" | "vt" => Some(Self::VideoToolbox),
             _ => None,
         }
     }
@@ -1351,23 +1376,75 @@ impl HardwareDecodeBackend {
         source_codec: VideoCodec,
         encode_backend: HardwareBackend,
     ) -> Result<VideoDecodeMode, DomainError> {
-        let nvenc = matches!(encode_backend, HardwareBackend::Gpu(GpuBackend::Nvenc));
-        match (self, nvenc, source_codec.nvdec_decodable()) {
-            (Self::Nvdec | Self::Auto, true, true) => Ok(VideoDecodeMode::Nvdec),
-            (Self::Nvdec, false, _) => Err(DomainError::UnsupportedVideoPipeline {
+        let gpu = match encode_backend {
+            HardwareBackend::Gpu(gpu) => Some(gpu),
+            HardwareBackend::Cpu => None,
+        };
+        match self {
+            Self::Auto => match gpu {
+                Some(GpuBackend::Nvenc) if source_codec.nvdec_decodable() => {
+                    Ok(VideoDecodeMode::Nvdec)
+                }
+                // Auto may pick CPU decode explicitly; a forced MediaCodec request
+                // never degrades to it.
+                Some(GpuBackend::MediaCodec) if source_codec.mediacodec_decodable() => {
+                    Ok(VideoDecodeMode::MediaCodec)
+                }
+                _ => Ok(VideoDecodeMode::Cpu),
+            },
+            Self::Cpu => Ok(VideoDecodeMode::Cpu),
+            Self::Nvdec => {
+                if gpu != Some(GpuBackend::Nvenc) {
+                    return Err(DomainError::UnsupportedVideoPipeline {
+                        codec: source_codec,
+                        backend: encode_backend,
+                        reason:
+                            "--hwdecode nvdec requires --backend nvenc; no silent CPU decode fallback"
+                                .to_owned(),
+                    });
+                }
+                if !source_codec.nvdec_decodable() {
+                    return Err(DomainError::UnsupportedVideoPipeline {
+                        codec: source_codec,
+                        backend: encode_backend,
+                        reason: format!(
+                            "NVDEC cannot decode {source_codec}; use --hwdecode cpu or --hwdecode auto"
+                        ),
+                    });
+                }
+                Ok(VideoDecodeMode::Nvdec)
+            }
+            Self::MediaCodec => {
+                if gpu != Some(GpuBackend::MediaCodec) {
+                    return Err(DomainError::UnsupportedVideoPipeline {
+                        codec: source_codec,
+                        backend: encode_backend,
+                        reason: "--hwdecode mediacodec requires --backend mediacodec; no silent CPU decode fallback".to_owned(),
+                    });
+                }
+                if !source_codec.mediacodec_decodable() {
+                    return Err(DomainError::UnsupportedVideoPipeline {
+                        codec: source_codec,
+                        backend: encode_backend,
+                        reason: format!(
+                            "MediaCodec cannot decode {source_codec}; use --hwdecode cpu or --hwdecode auto"
+                        ),
+                    });
+                }
+                Ok(VideoDecodeMode::MediaCodec)
+            }
+            Self::V4l2 => Err(DomainError::UnsupportedVideoPipeline {
                 codec: source_codec,
                 backend: encode_backend,
-                reason: "--hwdecode nvdec requires --backend nvenc; no silent CPU decode fallback"
+                reason: "--hwdecode v4l2 is not implemented; no silent CPU decode fallback"
                     .to_owned(),
             }),
-            (Self::Nvdec, true, false) => Err(DomainError::UnsupportedVideoPipeline {
+            Self::VideoToolbox => Err(DomainError::UnsupportedVideoPipeline {
                 codec: source_codec,
                 backend: encode_backend,
-                reason: format!(
-                    "NVDEC cannot decode {source_codec}; use --hwdecode cpu or --hwdecode auto"
-                ),
+                reason: "--hwdecode videotoolbox is not implemented; no silent CPU decode fallback"
+                    .to_owned(),
             }),
-            (Self::Cpu | Self::Auto, _, _) => Ok(VideoDecodeMode::Cpu),
         }
     }
 }
@@ -1384,6 +1461,7 @@ impl fmt::Display for HardwareDecodeBackend {
 pub enum VideoDecodeMode {
     Cpu,
     Nvdec,
+    MediaCodec,
 }
 
 impl VideoDecodeMode {
@@ -1392,6 +1470,7 @@ impl VideoDecodeMode {
         match self {
             Self::Cpu => "cpu decode",
             Self::Nvdec => "nvdec",
+            Self::MediaCodec => "mediacodec",
         }
     }
 
@@ -1400,16 +1479,28 @@ impl VideoDecodeMode {
         matches!(self, Self::Nvdec)
     }
 
+    #[must_use]
+    pub const fn is_mediacodec(self) -> bool {
+        matches!(self, Self::MediaCodec)
+    }
+
     /// Exact executed hardware path, surfaced in reports and the CLI summary.
     #[must_use]
     pub const fn path(self, encode_backend: HardwareBackend) -> &'static str {
         match (self, encode_backend) {
             (Self::Nvdec, HardwareBackend::Gpu(GpuBackend::Nvenc)) => "gpu:nvdec+nvenc",
             (Self::Cpu, HardwareBackend::Gpu(GpuBackend::Nvenc)) => "gpu:nvenc (cpu decode)",
+            (Self::MediaCodec, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                "gpu:mediacodec+mediacodec"
+            }
+            (Self::Cpu, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                "gpu:mediacodec (cpu decode)"
+            }
             (Self::Cpu, HardwareBackend::Cpu) => "cpu",
-            // Forced NVDEC with a CPU encoder is rejected at the boundary; these
-            // arms only exist to keep the match exhaustive without a panic.
+            // Forced hardware decode with a mismatched encoder is rejected at the
+            // boundary; these arms keep the match exhaustive without a panic.
             (Self::Nvdec, _) => "invalid:nvdec+cpu",
+            (Self::MediaCodec, _) => "invalid:mediacodec+cpu",
             (Self::Cpu, _) => "cpu (unsupported encoder)",
         }
     }
@@ -1421,6 +1512,31 @@ impl fmt::Display for VideoDecodeMode {
     }
 }
 
+/// Rejects CPU pixel filters on a strict `MediaCodec` Surface zero-copy path.
+///
+/// A Surface-backed `MediaCodec` decoder hands GPU buffers directly to the
+/// encoder. Inserting a CPU pixel filter would force a GPU -> CPU round trip,
+/// which is rejected rather than silently downgrading to CPU decode.
+///
+/// # Errors
+///
+/// Returns [`DomainError::UnsupportedVideoPipeline`] when zero-copy `MediaCodec`
+/// decode is active alongside CPU pixel filters. There is no silent CPU fallback.
+pub fn validate_mediacodec_zero_copy_filters(
+    decode_mode: VideoDecodeMode,
+    has_cpu_pixel_filters: bool,
+) -> Result<(), DomainError> {
+    if decode_mode.is_mediacodec() && has_cpu_pixel_filters {
+        return Err(DomainError::UnsupportedVideoPipeline {
+            codec: VideoCodec::Unknown,
+            backend: HardwareBackend::Gpu(GpuBackend::MediaCodec),
+            reason: "pixel filters are incompatible with MediaCodec Surface zero-copy; use --hwdecode cpu (no silent CPU fallback)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Decode paths actually executed by a whole batch. Under `--hwdecode auto`
 /// each item is resolved separately, so one batch may use both paths. `NoVideo`
 /// means no item dispatched a video decode (e.g. an audio-only copy batch).
@@ -1430,49 +1546,82 @@ pub enum VideoDecodePaths {
     NoVideo,
     Cpu,
     Nvdec,
+    MediaCodec,
     Mixed {
         nvdec_files: NonZeroUsize,
+        cpu_files: NonZeroUsize,
+    },
+    MixedMediaCodec {
+        mediacodec_files: NonZeroUsize,
         cpu_files: NonZeroUsize,
     },
 }
 
 impl VideoDecodePaths {
     /// Collapses per-item modes into one batch-level value. `None` means the
-    /// batch had no items; mixed counts are non-zero by construction.
+    /// batch had no items; mixed counts are non-zero by construction. A batch
+    /// never mixes NVENC and `MediaCodec` encoders ([`crate::VideoTranscodePlan`]
+    /// rejects that), so the two hardware families are reported separately.
     #[must_use]
     pub fn from_modes(modes: impl IntoIterator<Item = VideoDecodeMode>) -> Option<Self> {
-        let (mut nvdec, mut cpu) = (0_usize, 0_usize);
+        let (mut nvdec, mut mediacodec, mut cpu) = (0_usize, 0_usize, 0_usize);
         for mode in modes {
             match mode {
                 VideoDecodeMode::Nvdec => nvdec = nvdec.saturating_add(1),
+                VideoDecodeMode::MediaCodec => mediacodec = mediacodec.saturating_add(1),
                 VideoDecodeMode::Cpu => cpu = cpu.saturating_add(1),
             }
         }
-        match (NonZeroUsize::new(nvdec), NonZeroUsize::new(cpu)) {
-            (Some(nvdec_files), Some(cpu_files)) => Some(Self::Mixed {
+        let nvdec_files = NonZeroUsize::new(nvdec);
+        let mediacodec_files = NonZeroUsize::new(mediacodec);
+        let cpu_files = NonZeroUsize::new(cpu);
+        match (nvdec_files, mediacodec_files, cpu_files) {
+            (Some(nvdec_files), _, Some(cpu_files)) => Some(Self::Mixed {
                 nvdec_files,
                 cpu_files,
             }),
-            (Some(_), None) => Some(Self::Nvdec),
-            (None, Some(_)) => Some(Self::Cpu),
-            (None, None) => None,
+            (_, Some(mediacodec_files), Some(cpu_files)) => Some(Self::MixedMediaCodec {
+                mediacodec_files,
+                cpu_files,
+            }),
+            // Unreachable for a validated plan (mixed encoder backends are
+            // rejected), but stay total: report a hardware path, never "no video".
+            (Some(nvdec_files), Some(mediacodec_files), None) => {
+                if mediacodec_files >= nvdec_files {
+                    Some(Self::MediaCodec)
+                } else {
+                    Some(Self::Nvdec)
+                }
+            }
+            (Some(_), None, None) => Some(Self::Nvdec),
+            (None, Some(_), None) => Some(Self::MediaCodec),
+            (None, None, Some(_)) => Some(Self::Cpu),
+            (None, None, None) => None,
         }
     }
 
     /// Exact executed paths for reports and the CLI summary. Homogeneous
     /// batches keep the single-path labels; mixed batches name both paths
-    /// (counts remain available through [`Self::Mixed`]).
+    /// (counts remain available through [`Self::Mixed`] /
+    /// [`Self::MixedMediaCodec`]).
     #[must_use]
     pub const fn path(self, encode_backend: HardwareBackend) -> &'static str {
         match self {
             Self::NoVideo => "no video decoded",
             Self::Cpu => VideoDecodeMode::Cpu.path(encode_backend),
             Self::Nvdec => VideoDecodeMode::Nvdec.path(encode_backend),
+            Self::MediaCodec => VideoDecodeMode::MediaCodec.path(encode_backend),
             Self::Mixed { .. } => match encode_backend {
                 HardwareBackend::Gpu(GpuBackend::Nvenc) => {
                     "mixed: gpu:nvdec+nvenc + gpu:nvenc (cpu decode)"
                 }
                 _ => "mixed: invalid:nvdec+cpu + cpu",
+            },
+            Self::MixedMediaCodec { .. } => match encode_backend {
+                HardwareBackend::Gpu(GpuBackend::MediaCodec) => {
+                    "mixed: gpu:mediacodec+mediacodec + gpu:mediacodec (cpu decode)"
+                }
+                _ => "mixed: invalid:mediacodec+cpu + cpu",
             },
         }
     }
@@ -1482,6 +1631,7 @@ impl From<VideoDecodeMode> for VideoDecodePaths {
     fn from(mode: VideoDecodeMode) -> Self {
         match mode {
             VideoDecodeMode::Nvdec => Self::Nvdec,
+            VideoDecodeMode::MediaCodec => Self::MediaCodec,
             VideoDecodeMode::Cpu => Self::Cpu,
         }
     }
@@ -1540,6 +1690,9 @@ pub enum VideoEncodeMode {
     CpuHeic { quality: VideoQuality },
     NvencH264 { rate_control: VideoRateControl },
     NvencHevc { rate_control: VideoRateControl },
+    MediaCodecH264 { rate_control: VideoRateControl },
+    MediaCodecHevc { rate_control: VideoRateControl },
+    MediaCodecAv1 { rate_control: VideoRateControl },
 }
 
 impl VideoEncodeMode {
@@ -1551,6 +1704,9 @@ impl VideoEncodeMode {
     /// has no encoder on the selected backend, when bitrate targeting is
     /// requested for animation codecs/MJPEG (no bitrate-aware encoder), or
     /// when a CPU-only codec is paired with a GPU backend.
+    // Each backend/codec pair has its own explicit rejection reason; keeping
+    // them in one exhaustive match is the no-silent-fallback invariant.
+    #[allow(clippy::too_many_lines)]
     pub fn resolve(
         codec: TargetVideoCodec,
         rate_control: VideoRateControl,
@@ -1639,6 +1795,24 @@ impl VideoEncodeMode {
                 reason: "NVENC supports H.264 and HEVC encoding; use --backend cpu for AV1/VP9"
                     .to_owned(),
             }),
+            (TargetVideoCodec::H264, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                Ok(Self::MediaCodecH264 { rate_control })
+            }
+            (TargetVideoCodec::Hevc, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                Ok(Self::MediaCodecHevc { rate_control })
+            }
+            (TargetVideoCodec::Av1, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                Ok(Self::MediaCodecAv1 { rate_control })
+            }
+            (TargetVideoCodec::Vp9, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
+                Err(DomainError::UnsupportedVideoPipeline {
+                    codec: VideoCodec::Vp9,
+                    backend,
+                    reason:
+                        "MediaCodec has no universally available VP9 encoder; use --backend cpu"
+                            .to_owned(),
+                })
+            }
             (_, HardwareBackend::Gpu(other)) => Err(DomainError::UnsupportedVideoPipeline {
                 codec: codec.as_video_codec(),
                 backend: HardwareBackend::Gpu(other),
@@ -1652,8 +1826,10 @@ impl VideoEncodeMode {
     #[must_use]
     pub const fn codec(self) -> TargetVideoCodec {
         match self {
-            Self::CpuH264 { .. } | Self::NvencH264 { .. } => TargetVideoCodec::H264,
-            Self::CpuAv1 { .. } => TargetVideoCodec::Av1,
+            Self::CpuH264 { .. } | Self::NvencH264 { .. } | Self::MediaCodecH264 { .. } => {
+                TargetVideoCodec::H264
+            }
+            Self::CpuAv1 { .. } | Self::MediaCodecAv1 { .. } => TargetVideoCodec::Av1,
             Self::CpuVp9 { .. } => TargetVideoCodec::Vp9,
             Self::CpuMjpeg { .. } => TargetVideoCodec::Mjpeg,
             Self::CpuGif { .. } => TargetVideoCodec::Gif,
@@ -1662,7 +1838,7 @@ impl VideoEncodeMode {
             Self::CpuJxl { .. } => TargetVideoCodec::Jxl,
             Self::CpuAvif { .. } => TargetVideoCodec::Avif,
             Self::CpuHeic { .. } => TargetVideoCodec::Heic,
-            Self::NvencHevc { .. } => TargetVideoCodec::Hevc,
+            Self::NvencHevc { .. } | Self::MediaCodecHevc { .. } => TargetVideoCodec::Hevc,
         }
     }
 
@@ -1675,7 +1851,10 @@ impl VideoEncodeMode {
             | Self::CpuAv1 { rate_control }
             | Self::CpuVp9 { rate_control }
             | Self::NvencH264 { rate_control }
-            | Self::NvencHevc { rate_control } => Some(rate_control),
+            | Self::NvencHevc { rate_control }
+            | Self::MediaCodecH264 { rate_control }
+            | Self::MediaCodecHevc { rate_control }
+            | Self::MediaCodecAv1 { rate_control } => Some(rate_control),
             Self::CpuMjpeg { .. }
             | Self::CpuGif { .. }
             | Self::CpuWebp { .. }
@@ -1703,7 +1882,10 @@ impl VideoEncodeMode {
             | Self::CpuAv1 { rate_control }
             | Self::CpuVp9 { rate_control }
             | Self::NvencH264 { rate_control }
-            | Self::NvencHevc { rate_control } => match rate_control {
+            | Self::NvencHevc { rate_control }
+            | Self::MediaCodecH264 { rate_control }
+            | Self::MediaCodecHevc { rate_control }
+            | Self::MediaCodecAv1 { rate_control } => match rate_control {
                 VideoRateControl::Quality(quality) => quality,
                 VideoRateControl::Bitrate(_) => VideoQuality::DEFAULT,
             },
@@ -1726,6 +1908,9 @@ impl VideoEncodeMode {
             Self::NvencH264 { .. } | Self::NvencHevc { .. } => {
                 HardwareBackend::Gpu(GpuBackend::Nvenc)
             }
+            Self::MediaCodecH264 { .. }
+            | Self::MediaCodecHevc { .. }
+            | Self::MediaCodecAv1 { .. } => HardwareBackend::Gpu(GpuBackend::MediaCodec),
         }
     }
 }
@@ -2457,6 +2642,34 @@ impl VideoTranscodeItem {
                     codec: unsupported.unwrap_or(VideoCodec::Unknown),
                     backend: video_action.backend(),
                     reason: "NVDEC supports H.264, HEVC and VP9 sources only; use --hwdecode cpu"
+                        .to_owned(),
+                });
+            }
+        }
+
+        if decode_mode.is_mediacodec() {
+            if video_action.backend() != HardwareBackend::Gpu(GpuBackend::MediaCodec) {
+                return Err(DomainError::UnsupportedVideoPipeline {
+                    codec: VideoCodec::Unknown,
+                    backend: video_action.backend(),
+                    reason:
+                        "MediaCodec decode requires --backend mediacodec; no silent CPU fallback"
+                            .to_owned(),
+                });
+            }
+            let video_streams: Vec<&VideoStreamInfo> = streams
+                .iter()
+                .filter(|s| s.kind() == VideoStreamKind::Video)
+                .collect();
+            let unsupported = video_streams
+                .iter()
+                .find(|s| !s.codec().mediacodec_decodable())
+                .map(|s| s.codec());
+            if video_streams.is_empty() || unsupported.is_some() {
+                return Err(DomainError::UnsupportedVideoPipeline {
+                    codec: unsupported.unwrap_or(VideoCodec::Unknown),
+                    backend: video_action.backend(),
+                    reason: "MediaCodec supports H.264, HEVC, VP9 and AV1 sources only; use --hwdecode cpu"
                         .to_owned(),
                 });
             }
@@ -4005,6 +4218,108 @@ mod tests {
             HardwareDecodeBackend::Nvdec.resolve(VideoCodec::Hevc, nvenc),
             Ok(VideoDecodeMode::Nvdec)
         );
+    }
+
+    #[test]
+    fn hwdecode_mediacodec_never_silently_falls_back() {
+        let mediacodec = HardwareBackend::Gpu(GpuBackend::MediaCodec);
+        for codec in [
+            VideoCodec::H264,
+            VideoCodec::Hevc,
+            VideoCodec::Vp9,
+            VideoCodec::Av1,
+        ] {
+            assert_eq!(
+                HardwareDecodeBackend::MediaCodec.resolve(codec, mediacodec),
+                Ok(VideoDecodeMode::MediaCodec)
+            );
+            assert_eq!(
+                HardwareDecodeBackend::Auto.resolve(codec, mediacodec),
+                Ok(VideoDecodeMode::MediaCodec)
+            );
+        }
+        assert_eq!(
+            HardwareDecodeBackend::Auto.resolve(VideoCodec::Mjpeg, mediacodec),
+            Ok(VideoDecodeMode::Cpu)
+        );
+        assert!(matches!(
+            HardwareDecodeBackend::MediaCodec.resolve(VideoCodec::H264, HardwareBackend::Cpu),
+            Err(DomainError::UnsupportedVideoPipeline { .. })
+        ));
+        assert!(matches!(
+            HardwareDecodeBackend::MediaCodec.resolve(VideoCodec::Mjpeg, mediacodec),
+            Err(DomainError::UnsupportedVideoPipeline { .. })
+        ));
+        for backend in [
+            HardwareDecodeBackend::V4l2,
+            HardwareDecodeBackend::VideoToolbox,
+        ] {
+            assert!(matches!(
+                backend.resolve(VideoCodec::H264, mediacodec),
+                Err(DomainError::UnsupportedVideoPipeline { .. })
+            ));
+        }
+        assert_eq!(
+            HardwareDecodeBackend::from_name("v4l2m2m"),
+            Some(HardwareDecodeBackend::V4l2)
+        );
+        assert_eq!(
+            HardwareDecodeBackend::from_name("vt"),
+            Some(HardwareDecodeBackend::VideoToolbox)
+        );
+        assert_eq!(
+            VideoDecodeMode::MediaCodec.path(mediacodec),
+            "gpu:mediacodec+mediacodec"
+        );
+        assert_eq!(
+            VideoDecodeMode::MediaCodec.path(HardwareBackend::Cpu),
+            "invalid:mediacodec+cpu"
+        );
+        assert_eq!(
+            VideoDecodePaths::from_modes([VideoDecodeMode::MediaCodec, VideoDecodeMode::Cpu]),
+            Some(VideoDecodePaths::MixedMediaCodec {
+                mediacodec_files: NonZeroUsize::MIN,
+                cpu_files: NonZeroUsize::MIN,
+            })
+        );
+    }
+
+    #[test]
+    fn mediacodec_encode_modes_reject_vp9_and_unimplemented_backends() {
+        let mediacodec = HardwareBackend::Gpu(GpuBackend::MediaCodec);
+        let rc = VideoRateControl::DEFAULT;
+        assert_eq!(
+            VideoEncodeMode::resolve(TargetVideoCodec::H264, rc, mediacodec),
+            Ok(VideoEncodeMode::MediaCodecH264 { rate_control: rc })
+        );
+        assert_eq!(
+            VideoEncodeMode::resolve(TargetVideoCodec::Hevc, rc, mediacodec),
+            Ok(VideoEncodeMode::MediaCodecHevc { rate_control: rc })
+        );
+        assert_eq!(
+            VideoEncodeMode::resolve(TargetVideoCodec::Av1, rc, mediacodec),
+            Ok(VideoEncodeMode::MediaCodecAv1 { rate_control: rc })
+        );
+        for codec in [TargetVideoCodec::Vp9, TargetVideoCodec::Mjpeg] {
+            assert!(matches!(
+                VideoEncodeMode::resolve(codec, rc, mediacodec),
+                Err(DomainError::UnsupportedVideoPipeline { .. })
+            ));
+        }
+        assert!(matches!(
+            VideoEncodeMode::resolve(
+                TargetVideoCodec::H264,
+                rc,
+                HardwareBackend::Gpu(GpuBackend::V4l2)
+            ),
+            Err(DomainError::UnsupportedVideoPipeline { .. })
+        ));
+        assert!(VideoCodec::H264.mediacodec_decodable());
+        assert!(VideoCodec::Av1.mediacodec_encodable());
+        assert!(!VideoCodec::Vp9.mediacodec_encodable());
+        assert!(validate_mediacodec_zero_copy_filters(VideoDecodeMode::MediaCodec, true).is_err());
+        assert!(validate_mediacodec_zero_copy_filters(VideoDecodeMode::MediaCodec, false).is_ok());
+        assert!(validate_mediacodec_zero_copy_filters(VideoDecodeMode::Cpu, true).is_ok());
     }
 
     #[test]
