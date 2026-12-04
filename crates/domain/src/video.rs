@@ -1966,6 +1966,9 @@ pub enum AnimationLoop {
 pub struct AnimationMeta {
     loop_count: AnimationLoop,
     has_alpha: bool,
+    /// Number of frames when the container declares animation. Still images
+    /// leave this unset; a single-frame animation is not a still image.
+    frame_count: Option<NonZeroU64>,
 }
 
 impl AnimationMeta {
@@ -1974,7 +1977,20 @@ impl AnimationMeta {
         Self {
             loop_count,
             has_alpha,
+            frame_count: None,
         }
+    }
+
+    /// Attaches the probed frame count of a genuinely animated stream.
+    #[must_use]
+    pub const fn with_frame_count(mut self, frame_count: Option<NonZeroU64>) -> Self {
+        self.frame_count = frame_count;
+        self
+    }
+
+    #[must_use]
+    pub const fn frame_count(self) -> Option<NonZeroU64> {
+        self.frame_count
     }
 
     #[must_use]

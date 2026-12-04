@@ -12,7 +12,10 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use fastconv_domain::{AudioOutputFormat, ImageInputFormat, VideoContainerFormat, VideoStreamKind};
+use fastconv_domain::{
+    AnimationMeta, AudioOutputFormat, ImageInputFormat, VideoContainerFormat, VideoStreamInfo,
+    VideoStreamKind,
+};
 
 use crate::ProbeError;
 use crate::audio::detect_audio_magic;
@@ -25,8 +28,9 @@ const ROUTE_PREFIX_BYTES: usize = 576;
 /// Animation markers (acTL, VP8X/ANIM, ftyp brands) live near the file header.
 const ANIMATION_SCAN_BYTES: u64 = 1024 * 1024;
 const ISOBMFF_BRAND_SCAN_BYTES: u64 = 64 * 1024;
-/// A single still frame is described as 100 ms by every animation probe.
-const STILL_FRAME_MS: u64 = 100;
+/// Bounded GIF structure scan; a second frame beyond this budget is diagnosed
+/// instead of being mistaken for a still image.
+const GIF_ROUTE_SCAN_BYTES: u64 = ANIMATION_SCAN_BYTES;
 
 /// Which explicit pipeline a smart `convert` invocation resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +140,17 @@ enum TargetDesc {
     File(TargetKind),
 }
 
+/// A file extension alone cannot express APNG when the target ends in `.png`;
+/// `--to apng` is the authoritative animation signal in that case.
+fn target_is_animation(target: TargetDesc, to_kind: Option<TargetKind>) -> bool {
+    match target {
+        TargetDesc::File(kind) => {
+            kind.is_video_family() || to_kind.is_some_and(TargetKind::is_video_family)
+        }
+        TargetDesc::Directory => to_kind.is_some_and(TargetKind::is_video_family),
+    }
+}
+
 const STILL_IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "bmp", "qoi", "tif", "tiff", "ico", "pnm", "ppm", "pgm", "pbm", "pam",
 ];
@@ -241,10 +256,7 @@ fn resolve_multi_source(
             ));
         }
     }
-    let stack_target = match target_desc {
-        TargetDesc::File(kind) => kind.is_video_family(),
-        TargetDesc::Directory => false,
-    } || to_kind.is_some_and(TargetKind::is_video_family);
+    let stack_target = target_is_animation(target_desc, to_kind);
     if stack_target && target_desc != TargetDesc::Directory {
         Ok(SmartConvertRoute::Stack)
     } else {
@@ -302,10 +314,14 @@ fn resolve_single_source(
         SourceKind::Video(_) => match (target_desc, to_kind) {
             (TargetDesc::File(TargetKind::Audio), _)
             | (TargetDesc::Directory, Some(TargetKind::Audio)) => Ok(SmartConvertRoute::Audio),
-            (TargetDesc::File(TargetKind::StillImage), _) => Err(unsupported(
-                target,
-                "cannot write video frames to one still-image file; use a directory for `frames`",
-            )),
+            (TargetDesc::File(TargetKind::StillImage), _)
+                if !to_kind.is_some_and(TargetKind::is_video_family) =>
+            {
+                Err(unsupported(
+                    target,
+                    "cannot write video frames to one still-image file; use a directory for `frames`",
+                ))
+            }
             (TargetDesc::File(_), _) => Ok(SmartConvertRoute::Video),
             (TargetDesc::Directory, Some(kind)) if kind.group() == MediaGroup::Video => {
                 Ok(SmartConvertRoute::Video)
@@ -374,7 +390,9 @@ fn resolve_source_directory(
     let group = kinds[0].group();
 
     match (group, target_desc, to_kind) {
-        (MediaGroup::Image, TargetDesc::File(kind), _) if kind.is_video_family() => {
+        (MediaGroup::Image, TargetDesc::File(_), _)
+            if target_is_animation(target_desc, to_kind) =>
+        {
             Ok(SmartConvertRoute::Stack)
         }
         (MediaGroup::Image, TargetDesc::Directory, Some(TargetKind::Video)) => Err(ambiguous(
@@ -432,8 +450,27 @@ fn classify_source_file(path: &Path) -> Result<SourceKind, ProbeError> {
         }
         // Read-only validation at the boundary: a malformed video container is
         // reported here rather than being silently dispatched to `video`.
-        probe_video(path)?;
-        return Ok(SourceKind::Video(container));
+        // Generic `isom` brands are shared by audio-only MP4s, so the probed
+        // stream kinds decide the route rather than the container brand.
+        let probed = probe_video(path)?;
+        if probed
+            .streams
+            .iter()
+            .any(|stream| stream.kind() == VideoStreamKind::Video)
+        {
+            return Ok(SourceKind::Video(container));
+        }
+        if probed
+            .streams
+            .iter()
+            .any(|stream| stream.kind() == VideoStreamKind::Audio)
+        {
+            return Ok(SourceKind::Audio);
+        }
+        return Err(unsupported(
+            path,
+            "container has no video or audio track to route",
+        ));
     }
 
     Err(unsupported(
@@ -472,6 +509,17 @@ fn animation_capable(format: ImageInputFormat) -> bool {
     )
 }
 
+/// The JXL probe attaches a frame count only for streams whose codestream
+/// declares animation; still images carry the same duration default as a very
+/// short animation, so the frame count is the reliable signal.
+fn jxl_stream_is_animated(stream: &VideoStreamInfo) -> bool {
+    stream.kind() == VideoStreamKind::Video
+        && stream
+            .animation()
+            .and_then(AnimationMeta::frame_count)
+            .is_some_and(|count| count.get() > 1)
+}
+
 /// Byte-level animation detectors. They only look for container-level signals
 /// (APNG `acTL`, WebP animation flags, animated ISOBMFF brands) and never
 /// decode pixels; full validation stays in the existing probe/pipeline paths.
@@ -481,10 +529,7 @@ fn detect_animated(path: &Path, format: ImageInputFormat) -> Result<bool, ProbeE
             let bytes = read_bounded(path, ANIMATION_SCAN_BYTES, "PNG")?;
             Ok(png_frame_count(&bytes) > 1)
         }
-        ImageInputFormat::Gif => {
-            let bytes = read_bounded(path, ANIMATION_SCAN_BYTES, "GIF")?;
-            Ok(gif_frame_count(&bytes) > 1)
-        }
+        ImageInputFormat::Gif => Ok(gif_frame_count(path)? > 1),
         ImageInputFormat::Webp => {
             let bytes = read_bounded(path, ANIMATION_SCAN_BYTES, "WebP")?;
             Ok(webp_is_animated(&bytes))
@@ -494,13 +539,8 @@ fn detect_animated(path: &Path, format: ImageInputFormat) -> Result<bool, ProbeE
             Ok(has_isobmff_brand(path, *b"heis")? || has_isobmff_brand(path, *b"msf1")?)
         }
         ImageInputFormat::Jxl => {
-            // JXL animation lives in the codestream, so reuse the real video
-            // probe: still images always report the 100 ms single-frame default.
             let probed = probe_video(path)?;
-            Ok(probed.streams.iter().any(|stream| {
-                stream.kind() == VideoStreamKind::Video
-                    && stream.duration().is_some_and(|ms| ms > STILL_FRAME_MS)
-            }))
+            Ok(probed.streams.iter().any(jxl_stream_is_animated))
         }
         _ => Ok(false),
     }
@@ -555,53 +595,120 @@ fn png_frame_count(bytes: &[u8]) -> u32 {
     0
 }
 
-fn gif_frame_count(bytes: &[u8]) -> u32 {
-    if !bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a") {
-        return 0;
+/// Bounded, seek-based GIF structure scan. Payload bytes are skipped rather
+/// than buffered, so a large first frame cannot hide a second frame behind a
+/// one-megabyte snapshot of the file.
+struct GifScanner<'a> {
+    path: &'a Path,
+    file: File,
+    pos: u64,
+    end: u64,
+}
+
+impl<'a> GifScanner<'a> {
+    fn new(path: &'a Path) -> Result<Self, ProbeError> {
+        let file = File::open(path).map_err(|err| io_error(path, err))?;
+        let end = file
+            .metadata()
+            .map_err(|err| io_error(path, err))?
+            .len()
+            .min(GIF_ROUTE_SCAN_BYTES);
+        Ok(Self {
+            path,
+            file,
+            pos: 0,
+            end,
+        })
     }
-    let packed = bytes.get(10).copied().unwrap_or(0);
-    let mut pos = 13_usize;
-    if packed & 0x80 != 0 {
-        pos = pos.saturating_add(3_usize << ((packed & 0x07) + 1));
+
+    fn advance(&mut self, count: u64) -> Result<u64, ProbeError> {
+        let next = self
+            .pos
+            .checked_add(count)
+            .ok_or_else(|| unsupported(self.path, "GIF scan offset overflow"))?;
+        if next > self.end {
+            return Err(unsupported(
+                self.path,
+                "GIF animation scan budget exhausted before the trailer",
+            ));
+        }
+        self.pos = next;
+        Ok(next)
     }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<(), ProbeError> {
+        let count = u64::try_from(buf.len())
+            .map_err(|_| unsupported(self.path, "GIF read length exceeds u64"))?;
+        self.advance(count)?;
+        self.file
+            .read_exact(buf)
+            .map_err(|err| io_error(self.path, err))
+    }
+
+    fn byte(&mut self) -> Result<u8, ProbeError> {
+        let mut byte = [0_u8; 1];
+        self.read(&mut byte)?;
+        Ok(byte[0])
+    }
+
+    fn skip(&mut self, count: u64) -> Result<(), ProbeError> {
+        let offset = self.advance(count)?;
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|err| io_error(self.path, err))?;
+        Ok(())
+    }
+
+    fn skip_sub_blocks(&mut self) -> Result<(), ProbeError> {
+        loop {
+            let size = u64::from(self.byte()?);
+            if size == 0 {
+                return Ok(());
+            }
+            self.skip(size)?;
+        }
+    }
+}
+
+fn gif_frame_count(path: &Path) -> Result<u32, ProbeError> {
+    let mut scan = GifScanner::new(path)?;
+    let mut header = [0_u8; 13];
+    scan.read(&mut header)?;
+    if &header[..6] != b"GIF87a" && &header[..6] != b"GIF89a" {
+        return Err(unsupported(path, "invalid GIF header"));
+    }
+    let global = header[10];
+    if global & 0x80 != 0 {
+        scan.skip(3_u64 << ((global & 0x07) + 1))?;
+    }
+
     let mut frames = 0_u32;
-    while let Some(&marker) = bytes.get(pos) {
-        match marker {
+    loop {
+        match scan.byte()? {
             0x21 => {
-                // Extension: label byte, then data sub-blocks up to a zero byte.
-                pos = pos.saturating_add(2);
-                while let Some(&size) = bytes.get(pos) {
-                    pos = pos.saturating_add(1);
-                    if size == 0 {
-                        break;
-                    }
-                    pos = pos.saturating_add(usize::from(size));
-                }
+                scan.byte()?; // extension label
+                scan.skip_sub_blocks()?;
             }
             0x2C => {
                 frames = frames.saturating_add(1);
-                let local = bytes.get(pos + 9).copied().unwrap_or(0);
-                pos = pos.saturating_add(10);
+                let mut descriptor = [0_u8; 9];
+                scan.read(&mut descriptor)?;
+                let local = descriptor[8];
                 if local & 0x80 != 0 {
-                    pos = pos.saturating_add(3_usize << ((local & 0x07) + 1));
+                    scan.skip(3_u64 << ((local & 0x07) + 1))?;
                 }
-                if bytes.get(pos).is_none() {
-                    break;
-                }
-                pos = pos.saturating_add(1); // LZW minimum code size
-                while let Some(&size) = bytes.get(pos) {
-                    pos = pos.saturating_add(1);
-                    if size == 0 {
-                        break;
-                    }
-                    pos = pos.saturating_add(usize::from(size));
-                }
+                scan.byte()?; // LZW minimum code size
+                scan.skip_sub_blocks()?;
             }
-            0x3B => break,
-            _ => pos = pos.saturating_add(1),
+            0x3B => return Ok(frames),
+            marker => {
+                return Err(unsupported(
+                    path,
+                    format!("invalid GIF block marker 0x{marker:02X}"),
+                ));
+            }
         }
     }
-    frames
 }
 
 fn webp_is_animated(bytes: &[u8]) -> bool {
@@ -748,22 +855,41 @@ mod tests {
     use super::*;
     use std::fs::{self, File};
     use std::io::Write;
+    use std::ops::Deref;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    struct TempDir {
+        path: PathBuf,
+    }
 
-    fn temp_dir(label: &str) -> Result<PathBuf, ProbeError> {
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "fastconv-route-{label}-{}-{id}",
+    impl Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                eprintln!("failed to clean up temp dir {}: {err}", self.path.display());
+            }
+        }
+    }
+
+    fn temp_dir(label: &str) -> Result<TempDir, ProbeError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|err| unsupported(Path::new(label), format!("system time error: {err}")))?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "fastconv-route-{label}-{}-{nanos}",
             std::process::id()
         ));
-        if root.exists() {
-            fs::remove_dir_all(&root).map_err(|err| io_error(&root, err))?;
-        }
-        fs::create_dir_all(&root).map_err(|err| io_error(&root, err))?;
-        Ok(root)
+        fs::create_dir(&path).map_err(|err| io_error(&path, err))?;
+        Ok(TempDir { path })
     }
 
     fn write(path: &Path, bytes: &[u8]) -> Result<(), ProbeError> {
@@ -800,7 +926,7 @@ mod tests {
         for _ in 0..frames {
             bytes.push(0x2C);
             bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0, 0]);
-            bytes.extend_from_slice(&[2, 0, 0, 0]);
+            bytes.extend_from_slice(&[2, 0]); // LZW minimum code size + block terminator
         }
         bytes.push(0x3B);
         bytes
@@ -1126,5 +1252,116 @@ mod tests {
         assert!(text.contains(&target.display().to_string()), "{text}");
         assert!(!text.contains("<file>"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn to_apng_overrides_png_extension_for_animation_routes() -> Result<(), ProbeError> {
+        let root = temp_dir("apng-override")?;
+        let source = root.join("clip.mp4");
+        let target = root.join("out.png");
+        assert_eq!(
+            resolve_single_source(
+                SourceKind::Video(VideoContainerFormat::Mp4),
+                &source,
+                &target,
+                TargetDesc::File(TargetKind::StillImage),
+                Some(TargetKind::AnimatedImage),
+            )?,
+            SmartConvertRoute::Video
+        );
+        assert!(matches!(
+            resolve_single_source(
+                SourceKind::Video(VideoContainerFormat::Mp4),
+                &source,
+                &target,
+                TargetDesc::File(TargetKind::StillImage),
+                None,
+            ),
+            Err(ProbeError::SmartConvertUnsupported { .. })
+        ));
+
+        let images = root.join("images");
+        fs::create_dir(&images).map_err(|err| io_error(&images, err))?;
+        write(&images.join("01.png"), &png_bytes())?;
+        write(&images.join("02.png"), &png_bytes())?;
+        assert_eq!(
+            resolve_smart_convert_route(std::slice::from_ref(&images), &target, Some("apng"))?,
+            SmartConvertRoute::Stack
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gif_scan_budget_exhaustion_is_diagnosed() -> Result<(), ProbeError> {
+        let root = temp_dir("gif-budget")?;
+        let path = root.join("large.gif");
+        let mut file = File::create(&path).map_err(|err| io_error(&path, err))?;
+        let mut emit = |bytes: &[u8]| file.write_all(bytes).map_err(|err| io_error(&path, err));
+        emit(b"GIF89a")?;
+        emit(&[1, 0, 1, 0, 0, 0, 0])?; // logical screen descriptor
+        emit(&[0x2C])?; // first frame
+        emit(&[0, 0, 0, 0, 1, 0, 1, 0, 0])?;
+        emit(&[2])?; // LZW minimum code size
+        let block = [0xFF_u8; 255];
+        let blocks = GIF_ROUTE_SCAN_BYTES / 255 + 1;
+        for _ in 0..blocks {
+            emit(&[255])?;
+            emit(&block)?;
+        }
+        emit(&[0])?; // terminator before a second frame beyond the budget
+        emit(&[0x2C])?;
+        emit(&[0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 0, 0x3B])?;
+        drop(file);
+
+        assert!(matches!(
+            gif_frame_count(&path),
+            Err(ProbeError::SmartConvertUnsupported { .. })
+        ));
+        assert!(matches!(
+            resolve_smart_convert_route(std::slice::from_ref(&path), &root, None),
+            Err(ProbeError::SmartConvertUnsupported { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_animation_uses_probed_frame_count_not_duration() {
+        use fastconv_domain::{AnimationLoop, AnimationMeta, VideoCodec};
+        use std::num::NonZeroU64;
+
+        let stream = |kind: VideoStreamKind, frames: Option<u64>, duration: u64| {
+            VideoStreamInfo::new(
+                VideoCodec::Jxl,
+                kind,
+                Some(2),
+                Some(2),
+                None,
+                None,
+                1,
+                1000,
+                Some(duration),
+                None,
+            )
+            .with_animation(
+                AnimationMeta::new(AnimationLoop::Infinite, false)
+                    .with_frame_count(frames.and_then(NonZeroU64::new)),
+            )
+        };
+        let two_frames = Some(2_u64);
+        assert!(jxl_stream_is_animated(&stream(
+            VideoStreamKind::Video,
+            two_frames,
+            50,
+        )));
+        assert!(!jxl_stream_is_animated(&stream(
+            VideoStreamKind::Video,
+            None,
+            100,
+        )));
+        assert!(!jxl_stream_is_animated(&stream(
+            VideoStreamKind::Audio,
+            two_frames,
+            50,
+        )));
     }
 }

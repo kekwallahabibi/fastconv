@@ -1,12 +1,12 @@
 //! Smart `convert` auto-dispatch and spatial-filter forwarding in `fastconv-fx`.
 
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const BIN: &str = env!("CARGO_BIN_EXE_fastconv-fx");
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn run(args: &[&str]) -> Result<Output, String> {
     Command::new(BIN)
@@ -38,14 +38,39 @@ fn failure(args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stderr).map_err(|err| err.to_string())
 }
 
-fn temp_root(label: &str) -> Result<PathBuf, String> {
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "fastconv-fx-smart-{label}-{}-{id}",
+/// Owns its temporary directory so every test cleans up, including on failure.
+/// Exclusive creation prevents a reused PID from inheriting stale fixtures.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.path) {
+            eprintln!("failed to clean up temp dir {}: {err}", self.path.display());
+        }
+    }
+}
+
+fn temp_root(label: &str) -> Result<TempDir, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "fastconv-fx-smart-{label}-{}-{nanos}",
         std::process::id()
     ));
-    fs::create_dir_all(&root).map_err(|err| err.to_string())?;
-    Ok(root)
+    fs::create_dir(&path).map_err(|err| err.to_string())?;
+    Ok(TempDir { path })
 }
 
 fn str_path(path: &Path) -> Result<&str, String> {
