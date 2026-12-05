@@ -1,4 +1,5 @@
 [Desktop Entry]
+# Template: install.sh rewrites Exec to the absolute installed binary path.
 Type=Application
 Version=1.0
 Name=fastconv

@@ -16,9 +16,24 @@ fi
 
 prefix=${PREFIX:-$HOME/.local}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+launcher=$prefix/bin/fastconv-cosmic
 
-install -Dm755 "$binary" "$prefix/bin/fastconv-cosmic"
-install -Dm644 "$root/assets/$app_id.desktop" "$data_home/applications/$app_id.desktop"
+install -Dm755 "$binary" "$launcher"
+
+# Desktop launchers resolve a bare Exec name through their own PATH, not the
+# installer's. Rewrite it to the absolute path we just installed, using the
+# Desktop Entry Exec escaping (backslash first, then the characters it escapes).
+escaped=$(printf '%s' "$launcher" | sed \
+    -e 's/\\/\\\\/g' -e 's/ /\\ /g' -e 's/"/\\"/g' -e 's/\$/\\\$/g' -e 's/`/\\`/g')
+tmp=$(mktemp "${TMPDIR:-/tmp}/fastconv-desktop.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+{
+    sed '/^Exec=/d' "$root/assets/$app_id.desktop"
+    printf 'Exec=%s\n' "$escaped"
+} > "$tmp"
+install -Dm644 "$tmp" "$data_home/applications/$app_id.desktop"
+rm -f "$tmp"
+
 install -Dm644 "$root/assets/fastconv-icon.png" \
     "$data_home/icons/hicolor/128x128/apps/$app_id.png"
 
