@@ -18,7 +18,7 @@ use fastconv_domain::{
 };
 use fastconv_probe::ProbeError;
 
-use crate::model::{HardwareBadgeState, JobMediaKind};
+use crate::model::{HardwareBadgeState, HardwareProbeReport, JobMediaKind};
 
 /// Hard cap on queued jobs. Going over is an explicit error, never a silent
 /// truncation (a dropped file would produce a silently wrong batch).
@@ -148,11 +148,22 @@ pub fn probe_host_badge() -> HardwareBadgeState {
     }
 }
 
+/// Build the full, structured hardware report for the details inspector.
+/// A failed probe is preserved as an explicit error instead of an empty report.
+#[must_use]
+pub fn probe_hardware_report() -> HardwareProbeReport {
+    let compiled = fastconv_pipeline::nvenc_compiled_in();
+    match fastconv_probe::detect_host_hardware() {
+        Ok(hw) => HardwareProbeReport::from_hardware(&hw, compiled),
+        Err(err) => HardwareProbeReport::failed(format!("hardware probe failed: {err}"), compiled),
+    }
+}
+
 /// One-line hardware summary for the sidebar probe card.
 #[must_use]
 pub fn host_summary(hw: &HostHardware) -> String {
     let cpu = hw.cpu();
-    let simd = format!("{:?}", cpu.simd_level());
+    let simd = cpu.simd_level().to_string();
     let gpu_count = hw.gpu_adapters().len();
     format!(
         "{} · {} physical cores · {simd} · {gpu_count} GPU adapter(s)",
@@ -910,8 +921,49 @@ mod tests {
     fn host_summary_mentions_cpu_and_gpu_count() -> TestResult {
         let summary = host_summary(&host(true)?);
         assert!(summary.contains("Test CPU"));
+        assert!(
+            summary.contains("x86:avx2"),
+            "SIMD must use Display, not Debug"
+        );
         assert!(summary.contains("1 GPU adapter"));
         Ok(())
+    }
+
+    #[test]
+    fn hardware_report_captures_cpu_adapters_and_backend_capabilities() -> TestResult {
+        let report = HardwareProbeReport::from_hardware(&host(true)?, true);
+        assert_eq!(report.cpu_model, "Test CPU");
+        assert_eq!(report.architecture, "x86_64");
+        assert_eq!(report.physical_cores, 4);
+        assert_eq!(report.logical_threads, 8);
+        assert_eq!(report.simd, "x86:avx2");
+        assert_eq!(report.total_memory, "unknown");
+        assert_eq!(report.adapters.len(), 1);
+        assert_eq!(report.adapters[0].name, "Test GPU");
+        assert_eq!(report.adapters[0].device_id, 0x1234);
+        assert_eq!(report.backends.len(), 1);
+        assert_eq!(report.backends[0].backend, "nvenc");
+        assert!(report.backends[0].supports_encode);
+        assert!(report.backends[0].supports_decode);
+        assert!(report.backends[0].compiled_in);
+        assert_eq!(report.error, None);
+        assert!(report.summary().contains("4 cores / 8 threads"));
+
+        let uncompiled = HardwareProbeReport::from_hardware(&host(true)?, false);
+        assert!(!uncompiled.backends[0].compiled_in);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_hardware_report_is_explicit_not_an_empty_claim() {
+        let report = HardwareProbeReport::failed("no sysfs", false);
+        assert_eq!(report.error.as_deref(), Some("no sysfs"));
+        assert!(report.summary().contains("Hardware probe failed"));
+        assert_eq!(report.adapters, []);
+        assert_eq!(
+            probe_hardware_report().nvenc_compiled,
+            fastconv_pipeline::nvenc_compiled_in()
+        );
     }
 
     #[test]

@@ -18,8 +18,15 @@ use crate::branding;
 use crate::fx_bridge;
 use crate::icons;
 use crate::model::{
-    BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, JobEntry, JobMediaKind,
-    JobStatus, SidebarFilter, TargetFormat,
+    BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, HardwareProbeReport, JobEntry,
+    JobMediaKind, JobStatus, SidebarFilter, TargetFormat,
+};
+use crate::options::{
+    AudioBitDepthChoice, AudioCodecChoice, AudioRateMode, ChromaChoice, CompressionChoice,
+    EncodingOptions, HwDecodeChoice, OptionField, RemuxContext, ThreadChoice,
+    TiffCompressionChoice, VideoAudioCodecChoice, VideoCodecChoice, VideoOptionsDraft,
+    VideoRateMode, parse_audio, parse_image, parse_threads, parse_video,
+    validate_backend_available, validate_remux,
 };
 use crate::probe_bridge;
 use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest};
@@ -36,6 +43,10 @@ pub enum FxField {
     Speed,
     Volume,
     Algorithm,
+    Rotate,
+    Flip,
+    FpsMode,
+    AudioSpeedMode,
 }
 
 /// Every message the GUI can process.
@@ -60,6 +71,28 @@ pub enum Message {
     SetFormat(TargetFormat),
     SetBackend(BackendChoice),
     FxInput(FxField, String),
+    ToggleOptions,
+    ToggleHardware,
+    OptionText(OptionField, String),
+    SetThreadChoice(ThreadChoice),
+    SetCompression(CompressionChoice),
+    ToggleLossless(bool),
+    SetTiffCompression(TiffCompressionChoice),
+    SetChroma(ChromaChoice),
+    SetAudioCodec(AudioCodecChoice),
+    SetAudioRateMode(AudioRateMode),
+    SetAudioBitDepth(AudioBitDepthChoice),
+    SetVideoCodec(VideoCodecChoice),
+    SetVideoAudioCodec(VideoAudioCodecChoice),
+    SetVideoRateMode(VideoRateMode),
+    SetHwDecode(HwDecodeChoice),
+    ToggleRemux(bool),
+    PickAddAudio,
+    PickReplaceAudio,
+    AddAudioPicked(Option<PathBuf>),
+    ReplaceAudioPicked(Option<PathBuf>),
+    ClearAddAudio,
+    ClearReplaceAudio,
     Tick,
     JobFinished {
         job_id: u64,
@@ -73,6 +106,12 @@ pub enum Message {
 }
 
 /// Application state. Only display/selection concerns live here.
+// The booleans are independent UI toggles (drawer visibility, hover, running),
+// not a state machine: collapsing them would hide which surface is open.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent drawer-visibility and interaction flags"
+)]
 pub struct Gui {
     jobs: Vec<JobEntry>,
     selected: Option<usize>,
@@ -84,6 +123,14 @@ pub struct Gui {
     fx: FxDraft,
     fx_open: bool,
     fx_state: FxValidationState,
+    /// Editing drafts for all per-category encoding options.
+    options: EncodingOptions,
+    options_open: bool,
+    options_state: Option<String>,
+    /// Full host probe report backing the clickable hardware inspector.
+    hw_report: HardwareProbeReport,
+    hw_available: Option<fastconv_domain::HostHardware>,
+    hw_open: bool,
     output_dir: Option<PathBuf>,
     badge: HardwareBadgeState,
     host_info: String,
@@ -101,15 +148,48 @@ pub struct Gui {
     intake_generation: u64,
 }
 
+/// Transcode-only video fields that conflict with stream-copy (Remux) mode.
+fn has_remux_transcode_flags(draft: &VideoOptionsDraft) -> bool {
+    draft.vcodec != VideoCodecChoice::Auto
+        || draft.acodec != VideoAudioCodecChoice::Auto
+        || draft.rate != VideoRateMode::Default
+        || !draft.abitrate.trim().is_empty()
+        || !draft.asample_rate.trim().is_empty()
+        || !draft.achannels.trim().is_empty()
+        || draft.add_audio.is_some()
+        || draft.replace_audio.is_some()
+        || draft.hwdecode.is_forced()
+}
+
+/// Audio-in-video fields that only apply when the audio track is re-encoded.
+fn clear_audio_in_video_fields(draft: &mut VideoOptionsDraft) {
+    draft.abitrate.clear();
+    draft.asample_rate.clear();
+    draft.achannels.clear();
+    draft.add_audio = None;
+    draft.replace_audio = None;
+}
+
 impl Gui {
     /// Boot state: probe the host once and derive the honest badge.
     #[must_use]
     pub fn new() -> Self {
-        let badge = probe_bridge::probe_host_badge();
-        let host_info = match fastconv_probe::detect_host_hardware() {
-            Ok(hw) => probe_bridge::host_summary(&hw),
-            Err(err) => format!("hardware probe unavailable: {err}"),
-        };
+        let hardware = fastconv_probe::detect_host_hardware().ok();
+        let compiled = fastconv_pipeline::nvenc_compiled_in();
+        let badge = hardware.as_ref().map_or_else(
+            || HardwareBadgeState::CpuOnly {
+                reason: "hardware probe unavailable".to_owned(),
+            },
+            |hw| probe_bridge::derive_badge_state(hw, compiled),
+        );
+        let host_info = hardware.as_ref().map_or_else(
+            || "hardware probe unavailable".to_owned(),
+            probe_bridge::host_summary,
+        );
+        let hw_report = hardware.as_ref().map_or_else(
+            || HardwareProbeReport::failed("hardware probe unavailable", compiled),
+            |hw| HardwareProbeReport::from_hardware(hw, compiled),
+        );
         Self {
             jobs: Vec::new(),
             selected: None,
@@ -121,6 +201,12 @@ impl Gui {
             fx: FxDraft::default(),
             fx_open: false,
             fx_state: FxValidationState::Idle,
+            options: EncodingOptions::default(),
+            options_open: false,
+            options_state: None,
+            hw_report,
+            hw_available: hardware,
+            hw_open: false,
             output_dir: None,
             badge,
             host_info,
@@ -139,6 +225,73 @@ impl Gui {
 
     fn refresh_fx(&mut self) {
         self.fx_state = fx_bridge::validate_draft(&self.fx);
+    }
+
+    /// Re-validate every option draft for the active category. The indicator
+    /// is live: malformed numbers and unsupported combinations show at once.
+    fn refresh_options(&mut self) {
+        let mut errors = Vec::new();
+        if let Err(err) = parse_threads(
+            self.options.shared.threads,
+            &self.options.shared.threads_value,
+        ) {
+            errors.push(err);
+        }
+        let scope = self.active_format_scope();
+        if scope == JobMediaKind::Image
+            && let Some(format) = self.image_format.image()
+            && let Err(err) = parse_image(format, &self.options.image)
+        {
+            errors.push(err);
+        }
+        if let Some(format) = self.audio_format_for_scope(scope)
+            && let Err(err) = parse_audio(format, &self.options.audio)
+        {
+            errors.push(err);
+        }
+        if scope == JobMediaKind::Video
+            && let Some(container) = self.video_format.video()
+            && self.video_format.audio().is_none()
+            && let Err(err) = parse_video(container, &self.options.video)
+        {
+            errors.push(err);
+        }
+        if scope == JobMediaKind::Video
+            && self.options.video.remux
+            && let Some(container) = self.video_format.video()
+        {
+            let context = RemuxContext {
+                // Compare with an empty parse so whitespace-only FX fields do
+                // not count as an active filter stage.
+                has_fx: !fx_bridge::parse_draft(&self.fx)
+                    .is_ok_and(|parsed| parsed == fx_bridge::ParsedFx::default()),
+                video_to_audio: self.video_format.audio().is_some(),
+                explicit_gpu_backend: self.options.shared.backend.is_explicit_gpu(),
+                transcode_flags: has_remux_transcode_flags(&self.options.video),
+            };
+            if let Err(err) = validate_remux(container, &context) {
+                errors.push(err);
+            }
+        }
+        if let Err(err) = validate_backend_available(
+            self.options.shared.backend,
+            fastconv_pipeline::nvenc_compiled_in(),
+            self.hw_available.as_ref(),
+        ) {
+            errors.push(err);
+        }
+        self.options_state = (!errors.is_empty()).then(|| errors.join(" · "));
+    }
+
+    fn audio_format_for_scope(
+        &self,
+        scope: JobMediaKind,
+    ) -> Option<fastconv_domain::AudioOutputFormat> {
+        match scope {
+            JobMediaKind::Audio => self.audio_format.audio(),
+            JobMediaKind::Video => self.video_format.audio(),
+            JobMediaKind::Image => None,
+        }
     }
 
     fn format_for_kind(&self, kind: JobMediaKind) -> TargetFormat {
@@ -228,6 +381,10 @@ impl Gui {
         }
         if let FxValidationState::Invalid { field, message } = &self.fx_state {
             self.status = format!("Invalid FX ({field}): {message}");
+            return Task::none();
+        }
+        if let Some(errors) = &self.options_state {
+            self.status = format!("Invalid encoding options: {errors}");
             return Task::none();
         }
 
@@ -330,6 +487,7 @@ impl Gui {
             backend,
             format,
             fx: self.fx.clone(),
+            options: self.options.clone(),
         };
         self.observer = GuiExecutionObserver::new();
         let observer = self.observer.clone();
@@ -387,7 +545,10 @@ impl Gui {
     /// true when any job is queued or the selected row can be (re)started.
     #[must_use]
     pub fn can_start(&self) -> bool {
-        if self.running || matches!(self.fx_state, FxValidationState::Invalid { .. }) {
+        if self.running
+            || matches!(self.fx_state, FxValidationState::Invalid { .. })
+            || self.options_state.is_some()
+        {
             return false;
         }
         let has_queued = self.jobs.iter().any(|job| job.status == JobStatus::Queued);
@@ -579,8 +740,116 @@ fn set_format(state: &mut Gui, format: TargetFormat) {
         Ok(updates) => {
             apply_target_updates(state, updates);
             state.set_format_for_kind(scope, format);
+            clamp_options_for_format(&mut state.options, scope, format);
+            state.refresh_options();
         }
         Err(err) => state.status.clone_from(&err),
+    }
+}
+
+/// Drop stale codec/remux choices when the active format changes so the
+/// encoding drawer never advertises an option the new format cannot accept.
+fn clamp_options_for_format(
+    options: &mut EncodingOptions,
+    scope: JobMediaKind,
+    format: TargetFormat,
+) {
+    match scope {
+        JobMediaKind::Image => {
+            if let Some(image) = format.image() {
+                use fastconv_domain::ImageOutputFormat;
+                let supports_quality = matches!(
+                    image,
+                    ImageOutputFormat::Webp
+                        | ImageOutputFormat::Jpeg
+                        | ImageOutputFormat::Jxl
+                        | ImageOutputFormat::Avif
+                        | ImageOutputFormat::Heic
+                );
+                if !supports_quality && !options.image.quality.is_empty() {
+                    options.image.quality.clear();
+                }
+                if options.image.compression.level().is_some()
+                    && !matches!(
+                        image,
+                        fastconv_domain::ImageOutputFormat::Png
+                            | fastconv_domain::ImageOutputFormat::Webp
+                            | fastconv_domain::ImageOutputFormat::Jxl
+                            | fastconv_domain::ImageOutputFormat::Avif
+                            | fastconv_domain::ImageOutputFormat::Tiff
+                    )
+                {
+                    options.image.compression = CompressionChoice::Auto;
+                }
+                if options.image.tiff.kind().is_some()
+                    && image != fastconv_domain::ImageOutputFormat::Tiff
+                {
+                    options.image.tiff = TiffCompressionChoice::Auto;
+                }
+                if options.image.chroma.chroma().is_some()
+                    && !matches!(
+                        image,
+                        fastconv_domain::ImageOutputFormat::Jpeg
+                            | fastconv_domain::ImageOutputFormat::Avif
+                    )
+                {
+                    options.image.chroma = ChromaChoice::Auto;
+                }
+                if options.image.lossless
+                    && !matches!(
+                        image,
+                        fastconv_domain::ImageOutputFormat::Webp
+                            | fastconv_domain::ImageOutputFormat::Jxl
+                            | fastconv_domain::ImageOutputFormat::Png
+                            | fastconv_domain::ImageOutputFormat::Bmp
+                            | fastconv_domain::ImageOutputFormat::Qoi
+                            | fastconv_domain::ImageOutputFormat::Tiff
+                            | fastconv_domain::ImageOutputFormat::Ico
+                            | fastconv_domain::ImageOutputFormat::Pnm
+                    )
+                {
+                    options.image.lossless = false;
+                }
+            }
+        }
+        JobMediaKind::Audio => {
+            if let Some(audio) = format.audio()
+                && !options.audio.codec.supported_for(audio)
+            {
+                options.audio.codec = AudioCodecChoice::Auto;
+            }
+        }
+        JobMediaKind::Video => {
+            if let Some(container) = format.video() {
+                if !options.video.vcodec.supported_for(container) {
+                    options.video.vcodec = VideoCodecChoice::Auto;
+                }
+                if !options.video.acodec.supported_for(container) {
+                    options.video.acodec = VideoAudioCodecChoice::Auto;
+                }
+                if !container.supports_remux() || format.audio().is_some() {
+                    options.video.remux = false;
+                }
+                if container.is_animation() {
+                    // Animation containers have no audio track and accept only
+                    // quality rate control; drop every stale audio/bitrate
+                    // field so the drawer cannot advertise an illegal option.
+                    options.video.remux = false;
+                    options.video.acodec = VideoAudioCodecChoice::Auto;
+                    clear_audio_in_video_fields(&mut options.video);
+                    if options.video.rate == VideoRateMode::Bitrate {
+                        options.video.rate = VideoRateMode::Default;
+                        options.video.rate_value.clear();
+                    }
+                }
+                if matches!(
+                    options.video.acodec,
+                    VideoAudioCodecChoice::Copy | VideoAudioCodecChoice::None
+                ) {
+                    clear_audio_in_video_fields(&mut options.video);
+                }
+            }
+        }
     }
 }
 
@@ -612,6 +881,18 @@ fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
         async {
             rfd::AsyncFileDialog::new()
                 .pick_folder()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        },
+        map,
+    )
+}
+
+fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
+    Task::perform(
+        async {
+            rfd::AsyncFileDialog::new()
+                .pick_file()
                 .await
                 .map(|handle| handle.path().to_path_buf())
         },
@@ -666,8 +947,35 @@ fn apply_fx_input(state: &mut Gui, field: FxField, value: String) {
         FxField::Speed => state.fx.speed = value,
         FxField::Volume => state.fx.volume = value,
         FxField::Algorithm => state.fx.algorithm = value,
+        FxField::Rotate => state.fx.rotate = value,
+        FxField::Flip => state.fx.flip = value,
+        FxField::FpsMode => state.fx.fps_mode = value,
+        FxField::AudioSpeedMode => state.fx.audio_speed_mode = value,
     }
     state.refresh_fx();
+}
+
+fn apply_option_text(state: &mut Gui, field: OptionField, value: String) {
+    let options = &mut state.options;
+    match field {
+        OptionField::Threads => {
+            options.shared.threads = if value.trim().is_empty() {
+                ThreadChoice::Auto
+            } else {
+                ThreadChoice::Explicit
+            };
+            options.shared.threads_value = value;
+        }
+        OptionField::ImageQuality => options.image.quality = value,
+        OptionField::AudioRateValue => options.audio.rate_value = value,
+        OptionField::AudioSampleRate => options.audio.sample_rate = value,
+        OptionField::AudioChannels => options.audio.channels = value,
+        OptionField::AudioTrack => options.audio.track = value,
+        OptionField::VideoRateValue => options.video.rate_value = value,
+        OptionField::AudioInBitrate => options.video.abitrate = value,
+        OptionField::AudioInSampleRate => options.video.asample_rate = value,
+        OptionField::AudioInChannels => options.video.achannels = value,
+    }
 }
 
 fn tick(state: &mut Gui) {
@@ -803,6 +1111,9 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
 }
 
 /// Elm `update`.
+// Each Elm message variant is handled explicitly; splitting the dispatcher
+// would obscure which state mutation belongs to which user action.
+#[allow(clippy::too_many_lines, reason = "explicit Elm message dispatcher")]
 pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
     match message {
         Message::AddFiles => pick_files_task(),
@@ -849,6 +1160,10 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::SetFilter(filter) => {
             state.filter = filter;
+            let scope = state.active_format_scope();
+            let format = state.format_for_kind(scope);
+            clamp_options_for_format(&mut state.options, scope, format);
+            state.refresh_options();
             Task::none()
         }
         Message::SelectJob(index) => {
@@ -865,6 +1180,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::SetBackend(backend) => {
             state.backend = backend;
+            state.options.shared.backend = backend;
+            state.refresh_options();
             if backend == BackendChoice::Nvenc && !state.badge.is_nvenc_ready() {
                 state.status = state.badge.detail();
             }
@@ -877,10 +1194,147 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::FxInput(field, value) => {
             apply_fx_input(state, field, value);
+            // FX fields and pick-lists all arrive here; re-check option
+            // conflicts (notably Remux + FX) so Start blocks immediately.
+            state.refresh_options();
             Task::none()
         }
         Message::ToggleFx => {
             state.fx_open = !state.fx_open;
+            Task::none()
+        }
+        Message::ToggleOptions => {
+            state.options_open = !state.options_open;
+            if state.options_open {
+                state.refresh_options();
+            }
+            Task::none()
+        }
+        Message::ToggleHardware => {
+            state.hw_open = !state.hw_open;
+            Task::none()
+        }
+        Message::OptionText(field, value) => {
+            apply_option_text(state, field, value);
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetThreadChoice(choice) => {
+            state.options.shared.threads = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetCompression(choice) => {
+            state.options.image.compression = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::ToggleLossless(enabled) => {
+            state.options.image.lossless = enabled;
+            if enabled {
+                // Lossless and --quality are mutually exclusive.
+                state.options.image.quality.clear();
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetTiffCompression(choice) => {
+            state.options.image.tiff = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetChroma(choice) => {
+            state.options.image.chroma = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetAudioCodec(choice) => {
+            state.options.audio.codec = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetAudioRateMode(mode) => {
+            state.options.audio.rate = mode;
+            if mode == AudioRateMode::Default {
+                state.options.audio.rate_value.clear();
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetAudioBitDepth(choice) => {
+            state.options.audio.bit_depth = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetVideoCodec(choice) => {
+            state.options.video.vcodec = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetVideoAudioCodec(choice) => {
+            state.options.video.acodec = choice;
+            if matches!(
+                choice,
+                VideoAudioCodecChoice::Copy | VideoAudioCodecChoice::None
+            ) {
+                clear_audio_in_video_fields(&mut state.options.video);
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetVideoRateMode(mode) => {
+            state.options.video.rate = mode;
+            if mode == VideoRateMode::Default {
+                state.options.video.rate_value.clear();
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetHwDecode(choice) => {
+            state.options.video.hwdecode = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::ToggleRemux(enabled) => {
+            state.options.video.remux = enabled;
+            if enabled {
+                // Stream copy cannot carry transcode-only choices; clear them
+                // so enabling Remux never leaves the drawer in an invalid state.
+                let video = &mut state.options.video;
+                video.vcodec = VideoCodecChoice::Auto;
+                video.acodec = VideoAudioCodecChoice::Auto;
+                video.rate = VideoRateMode::Default;
+                video.rate_value.clear();
+                clear_audio_in_video_fields(video);
+                video.hwdecode = HwDecodeChoice::Auto;
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::PickAddAudio => pick_file_task(Message::AddAudioPicked),
+        Message::PickReplaceAudio => pick_file_task(Message::ReplaceAudioPicked),
+        Message::AddAudioPicked(Some(path)) => {
+            // Picking one mode clears the other: the parser also rejects both.
+            state.options.video.add_audio = Some(path);
+            state.options.video.replace_audio = None;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::ReplaceAudioPicked(Some(path)) => {
+            state.options.video.replace_audio = Some(path);
+            state.options.video.add_audio = None;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::AddAudioPicked(None) | Message::ReplaceAudioPicked(None) => Task::none(),
+        Message::ClearAddAudio => {
+            state.options.video.add_audio = None;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::ClearReplaceAudio => {
+            state.options.video.replace_audio = None;
+            state.refresh_options();
             Task::none()
         }
         Message::Start => state.start(),
@@ -1071,6 +1525,17 @@ fn top_bar(state: &Gui) -> Element<'_, Message> {
                 theme::badge_cpu as fn(&Theme) -> container::Style
             }),
             button(
+                row![
+                    icon(icons::SLIDERS, IconTint::Neutral),
+                    text("Encoding").size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding([7, 10])
+            .on_press(Message::ToggleOptions)
+            .style(theme::tool_button),
+            button(
                 row![icon(icons::SLIDERS, IconTint::Neutral), text("FX").size(13)]
                     .spacing(6)
                     .align_y(iced::alignment::Vertical::Center),
@@ -1117,9 +1582,24 @@ fn sidebar(state: &Gui) -> Element<'_, Message> {
             ),
             space().height(Length::Fill),
             rule::horizontal(1).style(theme::rule_style),
-            text("Hardware").size(12).color(theme::MUTED),
-            text(&state.host_info).size(11).color(theme::MUTED),
-            text(&state.budget_info).size(11).color(theme::MUTED),
+            button(
+                column![
+                    row![
+                        text("Hardware").size(12).color(theme::MUTED),
+                        text(if state.hw_open { "▾" } else { "▸" })
+                            .size(11)
+                            .color(theme::ACCENT),
+                    ]
+                    .spacing(6),
+                    text(&state.host_info).size(11).color(theme::MUTED),
+                    text(&state.budget_info).size(11).color(theme::MUTED),
+                ]
+                .spacing(4),
+            )
+            .on_press(Message::ToggleHardware)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::tool_button),
             text(state.badge.detail()).size(11).color(theme::MUTED),
         ]
         .spacing(9)
@@ -1384,8 +1864,14 @@ pub fn view(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(0);
 
+    if state.options_open {
+        main_column = main_column.push(options_drawer(state));
+    }
     if state.fx_open {
         main_column = main_column.push(fx_drawer(state));
+    }
+    if state.hw_open {
+        main_column = main_column.push(hardware_inspector(state));
     }
 
     container(main_column)
@@ -1413,18 +1899,41 @@ fn fx_drawer(state: &Gui) -> Element<'_, Message> {
     container(
         column![
             row![text("fastconv-fx").size(15).color(theme::TEXT), status].spacing(12),
+            // Spatial group: geometry, cropping and orientation.
+            text("Spatial").size(13).color(theme::ACCENT),
             row![
                 fx_input("Scale (WxH / fit:WxH)", FxField::Scale, &state.fx.scale),
                 fx_input("Crop (WxH+X+Y)", FxField::Crop, &state.fx.crop),
                 fx_input("Pad (WxH:X:Y:#RRGGBB)", FxField::Pad, &state.fx.pad),
+                fx_input("Rotate (90/180/270)", FxField::Rotate, &state.fx.rotate),
+                fx_input("Flip (h/v)", FxField::Flip, &state.fx.flip),
+                fx_input("Algorithm", FxField::Algorithm, &state.fx.algorithm),
             ]
             .spacing(8),
+            rule::horizontal(1).style(theme::rule_style),
+            // Temporal group: trimming, frame rate and playback speed.
+            text("Temporal").size(13).color(theme::ACCENT),
             row![
                 fx_input("Trim (start..end)", FxField::Trim, &state.fx.trim),
                 fx_input("FPS", FxField::Fps, &state.fx.fps),
+                fx_input(
+                    "FPS mode (resample/conform)",
+                    FxField::FpsMode,
+                    &state.fx.fps_mode
+                ),
                 fx_input("Speed", FxField::Speed, &state.fx.speed),
+            ]
+            .spacing(8),
+            rule::horizontal(1).style(theme::rule_style),
+            // Audio group: PCM retiming and gain.
+            text("Audio").size(13).color(theme::ACCENT),
+            row![
                 fx_input("Volume", FxField::Volume, &state.fx.volume),
-                fx_input("Algorithm", FxField::Algorithm, &state.fx.algorithm),
+                fx_input(
+                    "Speed mode (preserve-pitch/resample)",
+                    FxField::AudioSpeedMode,
+                    &state.fx.audio_speed_mode
+                ),
             ]
             .spacing(8),
         ]
@@ -1434,6 +1943,360 @@ fn fx_drawer(state: &Gui) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(theme::card_surface)
     .into()
+}
+
+fn option_text<'a>(
+    label: &'static str,
+    field: OptionField,
+    value: &'a str,
+    placeholder: &'static str,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(12).color(theme::MUTED),
+        text_input(placeholder, value)
+            .on_input(move |value| Message::OptionText(field, value))
+            .padding(8)
+            .size(13)
+            .style(theme::text_input_style),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn choice_row<'a, T>(
+    label: &'static str,
+    choices: Vec<T>,
+    selected: T,
+    on_change: fn(T) -> Message,
+) -> Element<'a, Message>
+where
+    T: Copy + Eq + std::fmt::Display + 'static,
+{
+    row![
+        text(label)
+            .size(12)
+            .color(theme::MUTED)
+            .width(Length::Fixed(150.0)),
+        pick_list(choices, Some(selected), on_change)
+            .style(theme::pick_list_style)
+            .width(Length::Fixed(150.0)),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center)
+    .into()
+}
+
+/// Encoding options drawer. Only controls valid for the active category and
+/// format are shown; shared Backend/Threads stay visible in every scope.
+// The per-category controls are laid out inline so their order mirrors the
+// CLI flag order; extracting them would scatter one drawer across three helpers.
+#[allow(clippy::too_many_lines, reason = "single flat options-drawer layout")]
+fn options_drawer(state: &Gui) -> Element<'_, Message> {
+    let scope = state.active_format_scope();
+    let status = match &state.options_state {
+        None => text("Valid options").size(12).color(theme::ACCENT),
+        Some(errors) => text(errors.clone()).size(12).color(theme::ERROR),
+    };
+    let mut body = column![
+        row![text("Encoding Options").size(15).color(theme::TEXT), status].spacing(12),
+        text("Shared").size(13).color(theme::ACCENT),
+        choice_row(
+            "Threads",
+            ThreadChoice::ALL.to_vec(),
+            state.options.shared.threads,
+            Message::SetThreadChoice,
+        ),
+        option_text(
+            "Worker count (when Fixed)",
+            OptionField::Threads,
+            &state.options.shared.threads_value,
+            "e.g. 4"
+        ),
+        choice_row(
+            "Backend",
+            BackendChoice::ALL.to_vec(),
+            state.options.shared.backend,
+            Message::SetBackend,
+        ),
+    ]
+    .spacing(8);
+
+    match scope {
+        JobMediaKind::Image => {
+            body = body
+                .push(text("Image").size(13).color(theme::ACCENT))
+                .push(option_text(
+                    "Quality (0-100)",
+                    OptionField::ImageQuality,
+                    &state.options.image.quality,
+                    "80",
+                ))
+                .push(choice_row(
+                    "Lossless (toggle)",
+                    vec![false, true],
+                    state.options.image.lossless,
+                    Message::ToggleLossless,
+                ))
+                .push(choice_row(
+                    "Compression level",
+                    CompressionChoice::ALL.to_vec(),
+                    state.options.image.compression,
+                    Message::SetCompression,
+                ))
+                .push(choice_row(
+                    "TIFF compression",
+                    TiffCompressionChoice::ALL.to_vec(),
+                    state.options.image.tiff,
+                    Message::SetTiffCompression,
+                ))
+                .push(choice_row(
+                    "Chroma subsampling",
+                    ChromaChoice::ALL.to_vec(),
+                    state.options.image.chroma,
+                    Message::SetChroma,
+                ));
+        }
+        JobMediaKind::Audio => {
+            let codec = state
+                .audio_format
+                .audio()
+                .unwrap_or(fastconv_domain::AudioOutputFormat::Wav);
+            body = body
+                .push(text("Audio").size(13).color(theme::ACCENT))
+                .push(choice_row(
+                    "Codec",
+                    AudioCodecChoice::supported_choices(codec),
+                    state.options.audio.codec,
+                    Message::SetAudioCodec,
+                ))
+                .push(choice_row(
+                    "Rate control",
+                    AudioRateMode::ALL.to_vec(),
+                    state.options.audio.rate,
+                    Message::SetAudioRateMode,
+                ))
+                .push(option_text(
+                    "Bitrate (kbps) / Quality (0-100)",
+                    OptionField::AudioRateValue,
+                    &state.options.audio.rate_value,
+                    "192",
+                ))
+                .push(option_text(
+                    "Sample rate (Hz)",
+                    OptionField::AudioSampleRate,
+                    &state.options.audio.sample_rate,
+                    "48000",
+                ))
+                .push(option_text(
+                    "Channels (1-8)",
+                    OptionField::AudioChannels,
+                    &state.options.audio.channels,
+                    "2",
+                ))
+                .push(choice_row(
+                    "Bit depth",
+                    AudioBitDepthChoice::ALL.to_vec(),
+                    state.options.audio.bit_depth,
+                    Message::SetAudioBitDepth,
+                ))
+                .push(option_text(
+                    "Audio track (video extraction)",
+                    OptionField::AudioTrack,
+                    &state.options.audio.track,
+                    "0",
+                ));
+        }
+        JobMediaKind::Video => {
+            let container = state
+                .video_format
+                .video()
+                .unwrap_or(fastconv_domain::VideoContainerFormat::Mp4);
+            let extraction = state.video_format.audio().is_some();
+            body = body.push(text("Video / Remux").size(13).color(theme::ACCENT));
+            if !extraction {
+                body = body
+                    .push(choice_row(
+                        "Remux (stream copy)",
+                        vec![false, true],
+                        state.options.video.remux,
+                        Message::ToggleRemux,
+                    ))
+                    .push(choice_row(
+                        "Video codec",
+                        VideoCodecChoice::supported_choices(container),
+                        state.options.video.vcodec,
+                        Message::SetVideoCodec,
+                    ))
+                    .push(choice_row(
+                        "Rate control",
+                        VideoRateMode::ALL.to_vec(),
+                        state.options.video.rate,
+                        Message::SetVideoRateMode,
+                    ))
+                    .push(option_text(
+                        "Quality / bitrate",
+                        OptionField::VideoRateValue,
+                        &state.options.video.rate_value,
+                        "80 or 500k",
+                    ))
+                    .push(choice_row(
+                        "Hardware decode",
+                        HwDecodeChoice::ALL.to_vec(),
+                        state.options.video.hwdecode,
+                        Message::SetHwDecode,
+                    ));
+                if container.supports_audio() {
+                    body = body.push(choice_row(
+                        "Audio codec",
+                        VideoAudioCodecChoice::supported_choices(container),
+                        state.options.video.acodec,
+                        Message::SetVideoAudioCodec,
+                    ));
+                    // Copy/None drop or stream-copy the audio track: there is
+                    // no re-encode for these fields to configure.
+                    if !matches!(
+                        state.options.video.acodec,
+                        VideoAudioCodecChoice::Copy | VideoAudioCodecChoice::None
+                    ) {
+                        body = body
+                            .push(option_text(
+                                "Audio-in-video bitrate (kbps)",
+                                OptionField::AudioInBitrate,
+                                &state.options.video.abitrate,
+                                "128",
+                            ))
+                            .push(option_text(
+                                "Audio-in-video sample rate",
+                                OptionField::AudioInSampleRate,
+                                &state.options.video.asample_rate,
+                                "48000",
+                            ))
+                            .push(option_text(
+                                "Audio-in-video channels",
+                                OptionField::AudioInChannels,
+                                &state.options.video.achannels,
+                                "2",
+                            ))
+                            .push(external_audio_row(
+                                "Add audio",
+                                state.options.video.add_audio.as_deref(),
+                                Message::PickAddAudio,
+                                Message::ClearAddAudio,
+                            ))
+                            .push(external_audio_row(
+                                "Replace audio",
+                                state.options.video.replace_audio.as_deref(),
+                                Message::PickReplaceAudio,
+                                Message::ClearReplaceAudio,
+                            ));
+                    }
+                }
+            }
+        }
+    }
+
+    container(scrollable(body).style(theme::scrollable_style))
+        .padding(12)
+        .max_height(380.0)
+        .width(Length::Fill)
+        .style(theme::card_surface)
+        .into()
+}
+
+fn external_audio_row<'a>(
+    label: &'static str,
+    path: Option<&'a std::path::Path>,
+    pick: Message,
+    clear: Message,
+) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(12)
+            .color(theme::MUTED)
+            .width(Length::Fixed(150.0)),
+        text(path.map_or_else(
+            || "none".to_owned(),
+            |path| path.to_string_lossy().into_owned()
+        ))
+        .size(12)
+        .width(Length::Fill),
+        button(text("Pick").size(12))
+            .on_press(pick)
+            .style(theme::tool_button),
+        button(text("Clear").size(12))
+            .on_press(clear)
+            .style(theme::tool_button),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center)
+    .into()
+}
+
+fn hardware_inspector(state: &Gui) -> Element<'_, Message> {
+    let report = &state.hw_report;
+    let mut details = column![
+        text("Hardware Probe Details").size(15).color(theme::TEXT),
+        text(format!("CPU: {}", report.cpu_model)).size(12),
+        text(format!(
+            "Architecture: {} · {} physical cores · {} logical threads",
+            report.architecture, report.physical_cores, report.logical_threads
+        ))
+        .size(12),
+        text(format!(
+            "Performance cores: {}",
+            report
+                .performance_cores
+                .map_or_else(|| "unknown".to_owned(), |cores| cores.to_string())
+        ))
+        .size(12),
+        text(format!("SIMD: {}", report.simd)).size(12),
+        text(format!("Memory: {}", report.total_memory)).size(12),
+        text(format!("NVENC compiled in: {}", report.nvenc_compiled)).size(12),
+    ]
+    .spacing(5);
+    if let Some(error) = &report.error {
+        details = details.push(
+            text(format!("Probe error: {error}"))
+                .color(theme::ERROR)
+                .size(12),
+        );
+    }
+    details = details.push(text("GPU adapters").size(13).color(theme::ACCENT));
+    for adapter in &report.adapters {
+        details = details.push(
+            text(format!(
+                "{} · vendor {} · device 0x{:04x} · driver {} ({})",
+                adapter.name,
+                adapter.vendor,
+                adapter.device_id,
+                adapter.driver,
+                adapter.driver_info
+            ))
+            .size(11),
+        );
+    }
+    details = details.push(text("GPU media backends").size(13).color(theme::ACCENT));
+    for backend in &report.backends {
+        details = details.push(
+            text(format!(
+                "{} · {} · encode {} / decode {} · compiled {} · {} · {}",
+                backend.backend,
+                backend.capability,
+                backend.supports_encode,
+                backend.supports_decode,
+                backend.compiled_in,
+                backend.device_name,
+                backend.evidence
+            ))
+            .size(11),
+        );
+    }
+    container(scrollable(details).style(theme::scrollable_style))
+        .padding(12)
+        .max_height(260.0)
+        .width(Length::Fill)
+        .style(theme::card_surface)
+        .into()
 }
 
 /// Window geometry plus the embedded fastconv taskbar icon.
@@ -1491,6 +2354,12 @@ mod tests {
             fx: FxDraft::default(),
             fx_open: false,
             fx_state: FxValidationState::Idle,
+            options: EncodingOptions::default(),
+            options_open: false,
+            options_state: None,
+            hw_report: HardwareProbeReport::failed("test", false),
+            hw_available: None,
+            hw_open: false,
             output_dir: None,
             badge: HardwareBadgeState::CpuOnly {
                 reason: "test".to_owned(),
@@ -1507,6 +2376,80 @@ mod tests {
             next_id: 1,
             intake_generation: 0,
         }
+    }
+
+    #[test]
+    fn hardware_inspector_toggles_from_the_sidebar_summary() {
+        let mut gui = test_gui();
+        assert!(!gui.hw_open);
+        assert!(gui.hw_report.summary().contains("Hardware probe failed"));
+        let _task = update(&mut gui, Message::ToggleHardware);
+        assert!(gui.hw_open);
+        let _task = update(&mut gui, Message::ToggleHardware);
+        assert!(!gui.hw_open);
+    }
+
+    #[test]
+    fn encoding_options_drawer_toggles_and_validates_live() {
+        let mut gui = test_gui();
+        assert!(!gui.options_open);
+        let _task = update(&mut gui, Message::ToggleOptions);
+        assert!(gui.options_open);
+        assert_eq!(gui.options_state, None);
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::Threads, "0".to_owned()),
+        );
+        assert!(
+            gui.options_state.is_some(),
+            "0 workers must be rejected live"
+        );
+        assert!(!gui.can_start());
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::Threads, "2".to_owned()),
+        );
+        assert_eq!(gui.options_state, None);
+    }
+
+    #[test]
+    fn add_and_replace_audio_pickers_are_mutually_exclusive_in_ui_state() {
+        let mut gui = test_gui();
+        let first = PathBuf::from("first.flac");
+        let second = PathBuf::from("second.flac");
+        let _task = update(&mut gui, Message::AddAudioPicked(Some(first.clone())));
+        assert_eq!(
+            gui.options.video.add_audio.as_deref(),
+            Some(first.as_path())
+        );
+        assert_eq!(gui.options.video.replace_audio, None);
+        let _task = update(&mut gui, Message::ReplaceAudioPicked(Some(second.clone())));
+        assert_eq!(gui.options.video.add_audio, None);
+        assert_eq!(
+            gui.options.video.replace_audio.as_deref(),
+            Some(second.as_path())
+        );
+        let _task = update(&mut gui, Message::ClearReplaceAudio);
+        assert_eq!(gui.options.video.replace_audio, None);
+    }
+
+    #[test]
+    fn format_change_clamps_stale_video_options() {
+        let mut gui = test_gui();
+        gui.set_format_for_kind(JobMediaKind::Video, TargetFormat::Webm);
+        let _task = update(&mut gui, Message::SetVideoCodec(VideoCodecChoice::Vp9));
+        gui.set_format_for_kind(JobMediaKind::Video, TargetFormat::Mp4);
+        clamp_options_for_format(&mut gui.options, JobMediaKind::Video, TargetFormat::Mp4);
+        // VP9 is legal in MP4, so the choice stays; an animation codec would not.
+        assert_eq!(gui.options.video.vcodec, VideoCodecChoice::Vp9);
+        gui.set_format_for_kind(JobMediaKind::Video, TargetFormat::AnimatedGif);
+        clamp_options_for_format(
+            &mut gui.options,
+            JobMediaKind::Video,
+            TargetFormat::AnimatedGif,
+        );
+        assert_eq!(gui.options.video.vcodec, VideoCodecChoice::Auto);
+        assert!(!gui.options.video.remux);
     }
 
     fn add_test_job(gui: &mut Gui, id: u64) {
@@ -2301,5 +3244,177 @@ mod tests {
         assert_eq!(observer.completed(), 0);
         assert_eq!(observer.total(), 0);
         assert_eq!(observer.progress_fraction(), 0.0);
+    }
+
+    fn video_gui() -> Gui {
+        let mut gui = test_gui();
+        gui.filter = SidebarFilter::Video;
+        gui.video_format = TargetFormat::Mkv;
+        gui
+    }
+
+    #[test]
+    fn remux_plus_fx_is_rejected_live_and_blocks_start() {
+        let mut gui = video_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("in.mkv"),
+            PathBuf::from("out.mkv"),
+            JobMediaKind::Video,
+            TargetFormat::Mkv,
+            BackendChoice::Cpu,
+        ));
+        let _task = update(&mut gui, Message::ToggleRemux(true));
+        assert_eq!(gui.options_state, None);
+
+        // Editing an FX field must re-check option conflicts immediately.
+        let _task = update(
+            &mut gui,
+            Message::FxInput(FxField::Scale, "64x64".to_owned()),
+        );
+        assert!(matches!(gui.fx_state, FxValidationState::Valid { .. }));
+        let state = gui.options_state.as_deref().unwrap_or("");
+        assert!(state.contains("FX"), "{state}");
+        assert!(!gui.can_start());
+
+        // Clearing the FX field restores the legal remux state.
+        let _task = update(&mut gui, Message::FxInput(FxField::Scale, String::new()));
+        assert_eq!(gui.options_state, None);
+    }
+
+    #[test]
+    fn remux_plus_explicit_gpu_backend_is_rejected_live() {
+        let mut gui = video_gui();
+        let _task = update(&mut gui, Message::ToggleRemux(true));
+        assert_eq!(gui.options_state, None);
+
+        // Setting a GPU backend must re-check remux compatibility immediately.
+        let _task = update(&mut gui, Message::SetBackend(BackendChoice::Nvenc));
+        let state = gui.options_state.as_deref().unwrap_or("");
+        assert!(state.contains("CPU-only"), "{state}");
+        assert!(!gui.can_start());
+
+        let _task = update(&mut gui, Message::SetBackend(BackendChoice::Cpu));
+        assert_eq!(gui.options_state, None);
+    }
+
+    #[test]
+    fn remux_plus_transcode_flags_is_rejected_live() {
+        let mut gui = video_gui();
+        let _task = update(&mut gui, Message::ToggleRemux(true));
+        assert_eq!(gui.options_state, None);
+
+        let _task = update(&mut gui, Message::SetVideoCodec(VideoCodecChoice::H264));
+        let state = gui.options_state.as_deref().unwrap_or("");
+        assert!(state.contains("transcode-only"), "{state}");
+        assert!(!gui.can_start());
+    }
+
+    #[test]
+    fn toggling_remux_on_clears_stale_transcode_fields() {
+        let mut gui = video_gui();
+        gui.options.video.vcodec = VideoCodecChoice::H264;
+        gui.options.video.acodec = VideoAudioCodecChoice::Aac;
+        gui.options.video.rate = VideoRateMode::Bitrate;
+        gui.options.video.rate_value = "500k".to_owned();
+        gui.options.video.abitrate = "128".to_owned();
+        gui.options.video.asample_rate = "48000".to_owned();
+        gui.options.video.achannels = "2".to_owned();
+        gui.options.video.add_audio = Some(PathBuf::from("extra.flac"));
+        gui.options.video.hwdecode = HwDecodeChoice::Nvdec;
+
+        let _task = update(&mut gui, Message::ToggleRemux(true));
+        let video = &gui.options.video;
+        assert!(video.remux);
+        assert_eq!(video.vcodec, VideoCodecChoice::Auto);
+        assert_eq!(video.acodec, VideoAudioCodecChoice::Auto);
+        assert_eq!(video.rate, VideoRateMode::Default);
+        assert_eq!(video.rate_value, "");
+        assert_eq!(video.abitrate, "");
+        assert_eq!(video.asample_rate, "");
+        assert_eq!(video.achannels, "");
+        assert_eq!(video.add_audio, None);
+        assert_eq!(video.replace_audio, None);
+        assert_eq!(video.hwdecode, HwDecodeChoice::Auto);
+        assert_eq!(gui.options_state, None);
+    }
+
+    #[test]
+    fn toggling_lossless_and_format_switches_clear_stale_fields() {
+        let mut gui = test_gui();
+        gui.options.image.quality = "80".to_owned();
+        let _task = update(&mut gui, Message::ToggleLossless(true));
+        assert!(gui.options.image.lossless);
+        assert_eq!(gui.options.image.quality, "");
+
+        // BMP is lossless-only: quality, compression-level, TIFF compression
+        // and chroma are all inapplicable and must be cleared on switch.
+        gui.options.image.quality = "80".to_owned();
+        gui.options.image.compression = CompressionChoice::Best;
+        gui.options.image.tiff = TiffCompressionChoice::Lzw;
+        gui.options.image.chroma = ChromaChoice::Yuv420;
+        clamp_options_for_format(&mut gui.options, JobMediaKind::Image, TargetFormat::Bmp);
+        assert_eq!(gui.options.image.quality, "");
+        assert_eq!(gui.options.image.compression, CompressionChoice::Auto);
+        assert_eq!(gui.options.image.tiff, TiffCompressionChoice::Auto);
+        assert_eq!(gui.options.image.chroma, ChromaChoice::Auto);
+        assert!(gui.options.image.lossless, "BMP supports lossless output");
+
+        // Animation video containers have no audio track and reject bitrate.
+        let mut gui = video_gui();
+        gui.options.video.remux = true;
+        gui.options.video.acodec = VideoAudioCodecChoice::Aac;
+        gui.options.video.abitrate = "128".to_owned();
+        gui.options.video.asample_rate = "48000".to_owned();
+        gui.options.video.achannels = "2".to_owned();
+        gui.options.video.add_audio = Some(PathBuf::from("extra.flac"));
+        gui.options.video.rate = VideoRateMode::Bitrate;
+        gui.options.video.rate_value = "500k".to_owned();
+        clamp_options_for_format(
+            &mut gui.options,
+            JobMediaKind::Video,
+            TargetFormat::AnimatedGif,
+        );
+        let video = &gui.options.video;
+        assert!(!video.remux);
+        assert_eq!(video.acodec, VideoAudioCodecChoice::Auto);
+        assert_eq!(video.abitrate, "");
+        assert_eq!(video.asample_rate, "");
+        assert_eq!(video.achannels, "");
+        assert_eq!(video.add_audio, None);
+        assert_eq!(video.replace_audio, None);
+        assert_eq!(video.rate, VideoRateMode::Default);
+        assert_eq!(video.rate_value, "");
+    }
+
+    #[test]
+    fn copy_or_none_audio_codec_clears_audio_in_video_fields() {
+        let mut gui = video_gui();
+        gui.options.video.acodec = VideoAudioCodecChoice::Aac;
+        gui.options.video.abitrate = "128".to_owned();
+        gui.options.video.asample_rate = "48000".to_owned();
+        gui.options.video.achannels = "2".to_owned();
+        gui.options.video.add_audio = Some(PathBuf::from("extra.flac"));
+
+        let _task = update(
+            &mut gui,
+            Message::SetVideoAudioCodec(VideoAudioCodecChoice::Copy),
+        );
+        assert_eq!(gui.options.video.abitrate, "");
+        assert_eq!(gui.options.video.asample_rate, "");
+        assert_eq!(gui.options.video.achannels, "");
+        assert_eq!(gui.options.video.add_audio, None);
+        assert_eq!(gui.options_state, None);
+
+        gui.options.video.abitrate = "128".to_owned();
+        let _task = update(
+            &mut gui,
+            Message::SetVideoAudioCodec(VideoAudioCodecChoice::None),
+        );
+        assert_eq!(gui.options.video.abitrate, "");
+
+        gui.options.video.rate_value = "500k".to_owned();
+        let _task = update(&mut gui, Message::SetVideoRateMode(VideoRateMode::Default));
+        assert_eq!(gui.options.video.rate_value, "");
     }
 }

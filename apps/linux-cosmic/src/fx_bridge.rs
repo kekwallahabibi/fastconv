@@ -9,9 +9,9 @@ use std::fmt;
 
 use fastconv_domain::filters::TargetFps as FilterTargetFps;
 use fastconv_domain::{
-    AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FpsMode, ImageFilterChain, PadSpec,
-    ResizeAlgorithm, ScaleSpec, SpeedFactor, TemporalFilter, TrimRange, VideoFilterChain,
-    VolumeGain,
+    AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FlipAxis, FpsMode, ImageFilterChain,
+    PadSpec, ResizeAlgorithm, RotateAngle, ScaleSpec, SpeedFactor, TemporalFilter, TrimRange,
+    VideoFilterChain, VolumeGain,
 };
 use fastconv_filters::scale::PackedPixelFormat;
 use fastconv_filters::{
@@ -67,17 +67,28 @@ pub struct ParsedFx {
     pub algorithm: ResizeAlgorithm,
     pub crop: Option<CropSpec>,
     pub pad: Option<PadSpec>,
+    pub rotate: Option<RotateAngle>,
+    pub flip: Option<FlipAxis>,
     pub trim: Option<TrimRange>,
     pub speed: Option<SpeedFactor>,
     pub fps: Option<FilterTargetFps>,
+    pub fps_mode: FpsMode,
+    pub audio_speed_mode: AudioSpeedMode,
     pub volume: Option<VolumeGain>,
 }
 
 impl ParsedFx {
-    /// Image chain used for image batches.
+    /// Image chain used for image batches. Stages follow the canonical domain
+    /// order: crop → rotate/flip → scale → pad.
     #[must_use]
     pub fn image_chain(&self) -> ImageFilterChain {
         let mut chain = ImageFilterChain::new(self.scale, self.algorithm);
+        if let Some(rotate) = self.rotate {
+            chain = chain.with_rotate(rotate);
+        }
+        if let Some(flip) = self.flip {
+            chain = chain.with_flip(flip);
+        }
         if let Some(crop) = self.crop {
             chain = chain.with_crop(crop);
         }
@@ -95,13 +106,9 @@ impl ParsedFx {
     /// valid temporal filter.
     pub fn video_chain(&self) -> Result<VideoFilterChain, FxError> {
         let temporal = self.temporal()?;
-        let mut chain = VideoFilterChain::new(
-            self.scale,
-            self.algorithm,
-            temporal,
-            AudioSpeedMode::PreservePitch,
-        )
-        .with_image_filters(self.image_chain());
+        let mut chain =
+            VideoFilterChain::new(self.scale, self.algorithm, temporal, self.audio_speed_mode)
+                .with_image_filters(self.image_chain());
         if let Some(trim) = self.trim {
             chain = chain.with_trim(trim);
         }
@@ -121,13 +128,12 @@ impl ParsedFx {
         // the shared validator reject a video with audio (audio chain says
         // "speed", video chain does not), even though playback is unchanged.
         let speed = self.speed.filter(|speed| !speed.is_unity());
-        let mut chain =
-            AudioFilterChain::new(speed, AudioSpeedMode::PreservePitch).map_err(|source| {
-                FxError::Parse {
-                    field: "speed",
-                    source,
-                }
-            })?;
+        let mut chain = AudioFilterChain::new(speed, self.audio_speed_mode).map_err(|source| {
+            FxError::Parse {
+                field: "audio_speed_mode",
+                source,
+            }
+        })?;
         if let Some(trim) = self.trim {
             chain = chain.with_trim(trim);
         }
@@ -145,12 +151,13 @@ impl ParsedFx {
     /// one temporal filter.
     pub fn temporal(&self) -> Result<Option<TemporalFilter>, FxError> {
         let speed = self.speed.filter(|speed| !speed.is_unity());
-        TemporalFilter::from_options(speed, self.fps, FpsMode::Resample).map_err(|source| {
-            FxError::Parse {
-                field: "fps",
-                source,
-            }
-        })
+        let field = if self.fps_mode == FpsMode::Conform {
+            "fps_mode"
+        } else {
+            "fps"
+        };
+        TemporalFilter::from_options(speed, self.fps, self.fps_mode)
+            .map_err(|source| FxError::Parse { field, source })
     }
 
     /// Whether any spatial stage is active.
@@ -203,14 +210,34 @@ pub fn parse_draft(draft: &FxDraft) -> Result<ParsedFx, FxError> {
             source,
         })?
     };
+    let fps_mode = if draft.fps_mode.trim().is_empty() {
+        FpsMode::default()
+    } else {
+        FpsMode::parse(draft.fps_mode.trim()).map_err(|source| FxError::Parse {
+            field: "fps_mode",
+            source,
+        })?
+    };
+    let audio_speed_mode = if draft.audio_speed_mode.trim().is_empty() {
+        AudioSpeedMode::default()
+    } else {
+        AudioSpeedMode::parse(draft.audio_speed_mode.trim()).map_err(|source| FxError::Parse {
+            field: "audio_speed_mode",
+            source,
+        })?
+    };
     Ok(ParsedFx {
         scale: parse_field(&draft.scale, "scale", ScaleSpec::parse)?,
         algorithm,
         crop: parse_field(&draft.crop, "crop", CropSpec::parse)?,
         pad: parse_field(&draft.pad, "pad", PadSpec::parse)?,
+        rotate: parse_field(&draft.rotate, "rotate", RotateAngle::parse)?,
+        flip: parse_field(&draft.flip, "flip", FlipAxis::parse)?,
         trim: parse_field(&draft.trim, "trim", TrimRange::parse)?,
         speed: parse_field(&draft.speed, "speed", SpeedFactor::parse)?,
         fps: parse_field(&draft.fps, "fps", FilterTargetFps::parse)?,
+        fps_mode,
+        audio_speed_mode,
         volume: parse_field(&draft.volume, "volume", VolumeGain::parse)?,
     })
 }
@@ -223,6 +250,18 @@ pub fn validate_draft(draft: &FxDraft) -> FxValidationState {
     }
     match parse_draft(draft) {
         Ok(parsed) => {
+            // Derived chains must be buildable from the draft alone so the
+            // live indicator catches Conform-without-FPS and Resample-without-
+            // speed before execution, not just malformed field syntax.
+            if let Err(err) = parsed.temporal() {
+                return invalid_state(&err);
+            }
+            if let Err(err) = parsed.video_chain() {
+                return invalid_state(&err);
+            }
+            if let Err(err) = parsed.audio_chain() {
+                return invalid_state(&err);
+            }
             let mut stages = Vec::new();
             if parsed.has_spatial() {
                 stages.push("spatial");
@@ -240,14 +279,16 @@ pub fn validate_draft(draft: &FxDraft) -> FxValidationState {
             };
             FxValidationState::Valid { summary }
         }
-        Err(err) => {
-            let (field, message) = match &err {
-                FxError::Parse { field, source } => (*field, source.to_string()),
-                FxError::Validation(reason) => ("plan", reason.clone()),
-            };
-            FxValidationState::Invalid { field, message }
-        }
+        Err(err) => invalid_state(&err),
     }
+}
+
+fn invalid_state(err: &FxError) -> FxValidationState {
+    let (field, message) = match err {
+        FxError::Parse { field, source } => (*field, source.to_string()),
+        FxError::Validation(reason) => ("plan", reason.clone()),
+    };
+    FxValidationState::Invalid { field, message }
 }
 
 /// Validate a prepared image plan against the parsed FX chain.
@@ -694,6 +735,7 @@ impl GuiAudioFilter {
         trim: Option<TrimRange>,
         volume: Option<VolumeGain>,
         speed: Option<SpeedFactor>,
+        mode: AudioSpeedMode,
     ) -> Self {
         Self {
             trim,
@@ -701,7 +743,7 @@ impl GuiAudioFilter {
             pipeline_trim: false,
             video_dynamic: false,
             speed: speed.map(SpeedFactor::get),
-            mode: AudioSpeedMode::PreservePitch,
+            mode,
         }
     }
 
@@ -712,11 +754,12 @@ impl GuiAudioFilter {
         trim: Option<TrimRange>,
         volume: Option<VolumeGain>,
         speed: Option<SpeedFactor>,
+        mode: AudioSpeedMode,
     ) -> Self {
         Self {
             pipeline_trim: true,
             video_dynamic: true,
-            ..Self::for_audio(trim, volume, speed)
+            ..Self::for_audio(trim, volume, speed, mode)
         }
     }
 
@@ -936,6 +979,7 @@ mod tests {
             fps: "30".to_owned(),
             volume: "-6dB".to_owned(),
             algorithm: "lanczos3".to_owned(),
+            ..FxDraft::default()
         };
         let state = validate_draft(&draft);
         assert!(
@@ -1069,7 +1113,12 @@ mod tests {
             ..FxDraft::default()
         };
         let parsed = parse_draft(&draft)?;
-        let audio = GuiAudioFilter::for_audio(parsed.trim, parsed.volume, parsed.speed);
+        let audio = GuiAudioFilter::for_audio(
+            parsed.trim,
+            parsed.volume,
+            parsed.speed,
+            parsed.audio_speed_mode,
+        );
         assert!(AudioPcmFilter::is_active(&audio));
         let temporal = GuiTemporalFilter::new(parsed.temporal()?, parsed.trim);
         assert!(VideoTemporalFilter::is_active(&temporal));
@@ -1084,8 +1133,18 @@ mod tests {
         let trim = TrimRange::parse("1..2")?;
         let volume = VolumeGain::new(0.5)?;
         let speed = SpeedFactor::new(2.0)?;
-        let audio = GuiAudioFilter::for_audio(Some(trim), Some(volume), Some(speed));
-        let video = GuiAudioFilter::for_video(Some(trim), Some(volume), Some(speed));
+        let audio = GuiAudioFilter::for_audio(
+            Some(trim),
+            Some(volume),
+            Some(speed),
+            AudioSpeedMode::default(),
+        );
+        let video = GuiAudioFilter::for_video(
+            Some(trim),
+            Some(volume),
+            Some(speed),
+            AudioSpeedMode::Resample,
+        );
 
         // Standalone audio trims internally; video reports trim to the pipeline.
         assert_eq!(AudioPcmFilter::trim(&audio), None);
@@ -1099,9 +1158,14 @@ mod tests {
     #[test]
     fn video_audio_filter_bounds_worst_case_scratch_bytes() {
         let channels = 2;
-        let idle_audio = GuiAudioFilter::for_audio(None, None, None);
-        let idle_video = GuiAudioFilter::for_video(None, None, None);
-        let explicit_audio = GuiAudioFilter::for_audio(None, None, SpeedFactor::new(8.0).ok());
+        let idle_audio = GuiAudioFilter::for_audio(None, None, None, AudioSpeedMode::default());
+        let idle_video = GuiAudioFilter::for_video(None, None, None, AudioSpeedMode::default());
+        let explicit_audio = GuiAudioFilter::for_audio(
+            None,
+            None,
+            SpeedFactor::new(8.0).ok(),
+            AudioSpeedMode::default(),
+        );
 
         assert_eq!(
             AudioPcmFilter::scratch_bytes_upper_bound(&idle_audio, 48_000, channels),
@@ -1151,6 +1215,126 @@ mod tests {
             .is_ok()
         );
         assert_eq!(ImageOutputFormat::Png.extension(), "png");
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_flip_fps_mode_and_audio_speed_mode_parse_into_chains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = parse_draft(&FxDraft {
+            rotate: "90".to_owned(),
+            flip: "horizontal".to_owned(),
+            fps: "30".to_owned(),
+            fps_mode: "conform".to_owned(),
+            ..FxDraft::default()
+        })?;
+        assert_eq!(parsed.rotate, Some(RotateAngle::Deg90));
+        assert_eq!(parsed.flip, Some(FlipAxis::Horizontal));
+        assert_eq!(parsed.fps_mode, FpsMode::Conform);
+
+        // A 90° rotation swaps width/height; the shared spatial kernel owns the
+        // rotated canvas, so the adapter resolves the swapped target dimensions.
+        let filter = GuiSpatialFilter::new(parsed.image_chain(), 1);
+        assert!(SpatialFilter::is_active(&filter));
+        assert_eq!(SpatialFilter::target_dimensions(&filter, 16, 8)?, (8, 16));
+
+        let temporal = parsed.temporal()?.ok_or("conform fps")?;
+        assert!(matches!(temporal, TemporalFilter::ConformFps { .. }));
+
+        let resampled = parse_draft(&FxDraft {
+            speed: "2.0".to_owned(),
+            audio_speed_mode: "resample".to_owned(),
+            ..FxDraft::default()
+        })?;
+        assert_eq!(resampled.audio_speed_mode, AudioSpeedMode::Resample);
+        assert_eq!(
+            resampled.audio_chain()?.speed_mode(),
+            AudioSpeedMode::Resample
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_new_fx_fields_are_rejected_live() {
+        let conform_without_fps = FxDraft {
+            fps_mode: "conform".to_owned(),
+            ..FxDraft::default()
+        };
+        assert!(matches!(
+            validate_draft(&conform_without_fps),
+            FxValidationState::Invalid {
+                field: "fps_mode",
+                ..
+            }
+        ));
+
+        let conform_with_speed = FxDraft {
+            fps: "30".to_owned(),
+            speed: "2.0".to_owned(),
+            fps_mode: "conform".to_owned(),
+            ..FxDraft::default()
+        };
+        assert!(
+            validate_draft(&conform_with_speed)
+                .label()
+                .contains("fps_mode")
+        );
+
+        let resample_without_speed = FxDraft {
+            audio_speed_mode: "resample".to_owned(),
+            ..FxDraft::default()
+        };
+        assert!(matches!(
+            validate_draft(&resample_without_speed),
+            FxValidationState::Invalid {
+                field: "audio_speed_mode",
+                ..
+            }
+        ));
+
+        for (field, value) in [
+            ("rotate", "45"),
+            ("flip", "diagonal"),
+            ("fps_mode", "magic"),
+        ] {
+            let draft = FxDraft {
+                rotate: if field == "rotate" {
+                    value.to_owned()
+                } else {
+                    String::new()
+                },
+                flip: if field == "flip" {
+                    value.to_owned()
+                } else {
+                    String::new()
+                },
+                fps_mode: if field == "fps_mode" {
+                    value.to_owned()
+                } else {
+                    String::new()
+                },
+                ..FxDraft::default()
+            };
+            assert!(
+                matches!(validate_draft(&draft), FxValidationState::Invalid { .. }),
+                "invalid {field} must be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn gui_audio_filter_passes_the_selected_speed_mode_to_the_processor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let speed = SpeedFactor::new(2.0)?;
+        let preserve =
+            GuiAudioFilter::for_audio(None, None, Some(speed), AudioSpeedMode::PreservePitch);
+        let resample = GuiAudioFilter::for_audio(None, None, Some(speed), AudioSpeedMode::Resample);
+        let state_preserve = AudioPcmFilter::new_state(&preserve, 48_000, 2, None)?;
+        let state_resample = AudioPcmFilter::new_state(&resample, 48_000, 2, None)?;
+        let processor_preserve = state_preserve.speed.ok_or("speed processor")?;
+        let processor_resample = state_resample.speed.ok_or("speed processor")?;
+        assert_eq!(processor_preserve.mode(), AudioSpeedMode::PreservePitch);
+        assert_eq!(processor_resample.mode(), AudioSpeedMode::Resample);
         Ok(())
     }
 }
