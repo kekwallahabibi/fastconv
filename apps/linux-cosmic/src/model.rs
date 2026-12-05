@@ -4,9 +4,13 @@
 //! [`crate::probe_bridge`] / [`crate::fx_bridge`] before it reaches this module.
 
 use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
-use fastconv_domain::{AudioOutputFormat, ImageOutputFormat, VideoContainerFormat};
+use fastconv_domain::{
+    AudioOutputFormat, GpuBackend, HardwareBackend, HostHardware, ImageOutputFormat,
+    VideoContainerFormat,
+};
 
 /// Which subset of the job table the sidebar is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +56,13 @@ pub enum BackendChoice {
     Auto,
     Cpu,
     Nvenc,
+    Vaapi,
+    Qsv,
+    Amf,
+    VideoToolbox,
+    Vulkan,
+    MediaCodec,
+    V4l2,
 }
 
 impl BackendChoice {
@@ -62,11 +73,51 @@ impl BackendChoice {
             Self::Auto => "Auto",
             Self::Cpu => "CPU",
             Self::Nvenc => "NVENC",
+            Self::Vaapi => "VA-API",
+            Self::Qsv => "QSV",
+            Self::Amf => "AMF",
+            Self::VideoToolbox => "VideoToolbox",
+            Self::Vulkan => "Vulkan",
+            Self::MediaCodec => "MediaCodec",
+            Self::V4l2 => "V4L2",
         }
     }
 
     /// All selectable backends in display order.
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Cpu, Self::Nvenc];
+    pub const ALL: [Self; 10] = [
+        Self::Auto,
+        Self::Cpu,
+        Self::Nvenc,
+        Self::Vaapi,
+        Self::Qsv,
+        Self::Amf,
+        Self::VideoToolbox,
+        Self::Vulkan,
+        Self::MediaCodec,
+        Self::V4l2,
+    ];
+
+    /// The concrete GPU backend for an explicit choice.
+    #[must_use]
+    pub const fn to_gpu_backend(self) -> Option<GpuBackend> {
+        match self {
+            Self::Nvenc => Some(GpuBackend::Nvenc),
+            Self::Vaapi => Some(GpuBackend::Vaapi),
+            Self::Qsv => Some(GpuBackend::Qsv),
+            Self::Amf => Some(GpuBackend::Amf),
+            Self::VideoToolbox => Some(GpuBackend::VideoToolbox),
+            Self::Vulkan => Some(GpuBackend::Vulkan),
+            Self::MediaCodec => Some(GpuBackend::MediaCodec),
+            Self::V4l2 => Some(GpuBackend::V4l2),
+            Self::Auto | Self::Cpu => None,
+        }
+    }
+
+    /// Whether this is an explicit request for hardware acceleration.
+    #[must_use]
+    pub const fn is_explicit_gpu(self) -> bool {
+        self.to_gpu_backend().is_some()
+    }
 }
 
 impl fmt::Display for BackendChoice {
@@ -116,6 +167,158 @@ impl HardwareBadgeState {
     pub const fn is_nvenc_ready(&self) -> bool {
         matches!(self, Self::NvencReady { .. })
     }
+}
+
+/// One detected GPU adapter as shown in the hardware inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterReport {
+    pub name: String,
+    pub vendor: String,
+    pub device_id: u32,
+    pub driver: String,
+    pub driver_info: String,
+}
+
+/// One detected GPU media backend and its honest capability flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuBackendReport {
+    pub backend: String,
+    pub capability: String,
+    pub supports_encode: bool,
+    pub supports_decode: bool,
+    pub device_name: String,
+    pub evidence: String,
+    pub compiled_in: bool,
+}
+
+/// Complete, headless view of the host probe used by the details inspector.
+///
+/// Built from `detect_host_hardware()` plus `nvenc_compiled_in()`. A failed
+/// probe is an explicit `error`, never an empty "CPU only" claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwareProbeReport {
+    pub cpu_model: String,
+    pub architecture: String,
+    pub physical_cores: usize,
+    pub logical_threads: usize,
+    pub performance_cores: Option<usize>,
+    pub simd: String,
+    pub total_memory: String,
+    pub adapters: Vec<GpuAdapterReport>,
+    pub backends: Vec<GpuBackendReport>,
+    pub nvenc_compiled: bool,
+    pub error: Option<String>,
+}
+
+/// Encoder build support for `backend`. Detection is a separate fact: a host
+/// may report QSV, but this build has no encoder for it
+/// (`VideoEncodeMode::resolve` rejects every backend except CPU and NVENC on
+/// Linux). CPU is always available; NVENC follows its compile-time feature.
+#[must_use]
+fn encoder_compiled_in(backend: HardwareBackend, nvenc_compiled: bool) -> bool {
+    match backend {
+        HardwareBackend::Cpu => true,
+        HardwareBackend::Gpu(GpuBackend::Nvenc) => nvenc_compiled,
+        HardwareBackend::Gpu(_) => false,
+    }
+}
+
+impl HardwareProbeReport {
+    /// Build a report from already-probed domain data. No I/O happens here.
+    #[must_use]
+    pub fn from_hardware(hardware: &HostHardware, nvenc_compiled: bool) -> Self {
+        let cpu = hardware.cpu();
+        Self {
+            cpu_model: cpu.model_name().to_owned(),
+            architecture: cpu.architecture().to_owned(),
+            physical_cores: cpu.physical_cores().get(),
+            logical_threads: cpu.logical_threads().get(),
+            performance_cores: cpu.performance_cores().map(NonZeroUsize::get),
+            simd: cpu.simd_level().to_string(),
+            total_memory: cpu
+                .total_memory_bytes()
+                .map_or_else(|| "unknown".to_owned(), format_memory),
+            adapters: hardware
+                .gpu_adapters()
+                .iter()
+                .map(|adapter| GpuAdapterReport {
+                    name: adapter.name().to_owned(),
+                    vendor: adapter.vendor().to_string(),
+                    device_id: adapter.device_id(),
+                    driver: adapter.driver().to_owned(),
+                    driver_info: adapter.driver_info().to_owned(),
+                })
+                .collect(),
+            backends: hardware
+                .gpu_backends()
+                .iter()
+                .map(|backend| GpuBackendReport {
+                    backend: backend.backend().to_string(),
+                    capability: backend.capability().to_string(),
+                    supports_encode: backend.capability().supports_video_encode(),
+                    supports_decode: backend.capability().supports_video_decode(),
+                    device_name: backend.device_name().to_owned(),
+                    evidence: backend.evidence().to_owned(),
+                    compiled_in: encoder_compiled_in(
+                        HardwareBackend::Gpu(backend.backend()),
+                        nvenc_compiled,
+                    ),
+                })
+                .collect(),
+            nvenc_compiled,
+            error: None,
+        }
+    }
+
+    /// Report used when the hardware probe itself failed.
+    #[must_use]
+    pub fn failed(reason: impl Into<String>, nvenc_compiled: bool) -> Self {
+        Self {
+            cpu_model: "unknown".to_owned(),
+            architecture: "unknown".to_owned(),
+            physical_cores: 0,
+            logical_threads: 0,
+            performance_cores: None,
+            simd: "unknown".to_owned(),
+            total_memory: "unknown".to_owned(),
+            adapters: Vec::new(),
+            backends: Vec::new(),
+            nvenc_compiled,
+            error: Some(reason.into()),
+        }
+    }
+
+    /// One-line summary for the clickable sidebar hardware card.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("Hardware probe failed: {error}");
+        }
+        format!(
+            "{} · {} cores / {} threads · {} · {} GPU adapter(s)",
+            self.cpu_model,
+            self.physical_cores,
+            self.logical_threads,
+            self.simd,
+            self.adapters.len()
+        )
+    }
+}
+
+/// Human-readable byte count using binary units, with no floating point.
+#[must_use]
+fn format_memory(bytes: NonZeroU64) -> String {
+    let value = bytes.get();
+    if value < 1024 {
+        return format!("{value} B");
+    }
+    if value < 1024 * 1024 {
+        return format!("{} KiB", value / 1024);
+    }
+    if value < 1024 * 1024 * 1024 {
+        return format!("{} MiB", value / (1024 * 1024));
+    }
+    format!("{} GiB", value / (1024 * 1024 * 1024))
 }
 
 /// Media classification of a queued job.
@@ -640,6 +843,14 @@ pub struct FxDraft {
     pub speed: String,
     pub volume: String,
     pub algorithm: String,
+    /// Raw rotation choice: empty, `90`, `180` or `270`.
+    pub rotate: String,
+    /// Raw flip choice: empty, `h`/`horizontal` or `v`/`vertical`.
+    pub flip: String,
+    /// Raw FPS mode: empty, `resample` or `conform`.
+    pub fps_mode: String,
+    /// Raw audio-speed mode: empty, `preserve-pitch` or `resample`.
+    pub audio_speed_mode: String,
 }
 
 impl FxDraft {
@@ -655,6 +866,10 @@ impl FxDraft {
             &self.speed,
             &self.volume,
             &self.algorithm,
+            &self.rotate,
+            &self.flip,
+            &self.fps_mode,
+            &self.audio_speed_mode,
         ]
         .iter()
         .all(|value| value.trim().is_empty())
@@ -691,6 +906,8 @@ impl FxValidationState {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
     fn sidebar_filter_matches_media_kinds() {
         assert!(SidebarFilter::All.matches(JobMediaKind::Image));
@@ -716,6 +933,53 @@ mod tests {
         };
         assert_eq!(cpu.label(), "CPU");
         assert!(!cpu.is_nvenc_ready());
+    }
+
+    #[test]
+    fn compiled_in_flag_reports_encoder_support_not_detection() -> TestResult {
+        let cores = NonZeroUsize::new(4).ok_or("nonzero cores")?;
+        let cpu = fastconv_domain::CpuInfo::new(
+            "Test CPU",
+            "x86_64",
+            cores,
+            cores,
+            fastconv_domain::SimdLevel::X86Avx2,
+            None,
+        )?;
+        let qsv = fastconv_domain::DetectedGpuBackend::new(
+            GpuBackend::Qsv,
+            fastconv_domain::GpuCapability::VideoEncodeAndDecode,
+            "Test iGPU",
+            "test evidence",
+        )?;
+        let nvenc = fastconv_domain::DetectedGpuBackend::new(
+            GpuBackend::Nvenc,
+            fastconv_domain::GpuCapability::VideoEncodeOnly,
+            "Test dGPU",
+            "test evidence",
+        )?;
+        let hardware = HostHardware::new(cpu, Vec::new(), vec![qsv, nvenc]);
+
+        assert!(encoder_compiled_in(HardwareBackend::Cpu, false));
+        assert!(encoder_compiled_in(HardwareBackend::Cpu, true));
+        assert!(!encoder_compiled_in(
+            HardwareBackend::Gpu(GpuBackend::Qsv),
+            true
+        ));
+
+        let compiled = HardwareProbeReport::from_hardware(&hardware, true);
+        assert_eq!(compiled.backends.len(), 2);
+        assert_eq!(compiled.backends[0].backend, GpuBackend::Qsv.to_string());
+        assert!(
+            !compiled.backends[0].compiled_in,
+            "detected QSV must not claim build support"
+        );
+        assert_eq!(compiled.backends[1].backend, GpuBackend::Nvenc.to_string());
+        assert!(compiled.backends[1].compiled_in);
+
+        let uncompiled = HardwareProbeReport::from_hardware(&hardware, false);
+        assert!(!uncompiled.backends[1].compiled_in);
+        Ok(())
     }
 
     #[test]
