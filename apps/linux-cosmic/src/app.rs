@@ -22,8 +22,8 @@ use crate::model::{
     JobMediaKind, JobStatus, SidebarFilter, TargetFormat,
 };
 use crate::options::{
-    AudioBitDepthChoice, AudioCodecChoice, AudioRateMode, ChromaChoice, CompressionChoice,
-    EncodingOptions, HwDecodeChoice, OptionField, RemuxContext, ThreadChoice,
+    AudioBitDepthChoice, AudioCodecChoice, AudioOptionsDraft, AudioRateMode, ChromaChoice,
+    CompressionChoice, EncodingOptions, HwDecodeChoice, OptionField, RemuxContext, ThreadChoice,
     TiffCompressionChoice, VideoAudioCodecChoice, VideoCodecChoice, VideoOptionsDraft,
     VideoRateMode, parse_audio, parse_image, parse_threads, parse_video,
     validate_backend_available, validate_remux,
@@ -82,6 +82,10 @@ pub enum Message {
     SetAudioCodec(AudioCodecChoice),
     SetAudioRateMode(AudioRateMode),
     SetAudioBitDepth(AudioBitDepthChoice),
+    SetExtractionAudioCodec(AudioCodecChoice),
+    SetExtractionAudioRateMode(AudioRateMode),
+    SetExtractionAudioBitDepth(AudioBitDepthChoice),
+    ExtractionAudioText(OptionField, String),
     SetVideoCodec(VideoCodecChoice),
     SetVideoAudioCodec(VideoAudioCodecChoice),
     SetVideoRateMode(VideoRateMode),
@@ -125,6 +129,9 @@ pub struct Gui {
     fx_state: FxValidationState,
     /// Editing drafts for all per-category encoding options.
     options: EncodingOptions,
+    /// Video-to-audio extraction keeps its own audio draft so changing the
+    /// Audio tab target cannot invalidate an extraction job and vice versa.
+    extraction_audio: AudioOptionsDraft,
     options_open: bool,
     options_state: Option<String>,
     /// Full host probe report backing the clickable hardware inspector.
@@ -146,6 +153,26 @@ pub struct Gui {
     /// Invalidated by Clear so a probe already in flight cannot repopulate the
     /// queue after the user emptied it.
     intake_generation: u64,
+}
+
+/// Backends this Linux GUI can actually use for video encoding. A probe
+/// result only reports what the host exposes, not what this binary implements:
+/// `VideoEncodeMode::resolve` supports CPU and NVENC here (`MediaCodec` is an
+/// Android-only build), so offering QSV/VAAPI/AMF/... would promise a pipeline
+/// the planner rejects.
+#[must_use]
+fn supported_backend_choices() -> Vec<BackendChoice> {
+    let mut choices = vec![BackendChoice::Auto, BackendChoice::Cpu];
+    if fastconv_pipeline::nvenc_compiled_in() {
+        choices.push(BackendChoice::Nvenc);
+    }
+    choices
+}
+
+#[must_use]
+fn backend_supported(choice: BackendChoice) -> bool {
+    matches!(choice, BackendChoice::Auto | BackendChoice::Cpu)
+        || (choice == BackendChoice::Nvenc && fastconv_pipeline::nvenc_compiled_in())
 }
 
 /// Transcode-only video fields that conflict with stream-copy (Remux) mode.
@@ -202,6 +229,7 @@ impl Gui {
             fx_open: false,
             fx_state: FxValidationState::Idle,
             options: EncodingOptions::default(),
+            extraction_audio: AudioOptionsDraft::default(),
             options_open: false,
             options_state: None,
             hw_report,
@@ -231,6 +259,14 @@ impl Gui {
     /// is live: malformed numbers and unsupported combinations show at once.
     fn refresh_options(&mut self) {
         let mut errors = Vec::new();
+        // A backend the planner cannot honour must never survive in the drawer,
+        // even if it arrived from a message outside the picker.
+        if !backend_supported(self.options.shared.backend) {
+            self.options.shared.backend = BackendChoice::Auto;
+        }
+        if !backend_supported(self.backend) {
+            self.backend = BackendChoice::Auto;
+        }
         if let Err(err) = parse_threads(
             self.options.shared.threads,
             &self.options.shared.threads_value,
@@ -246,6 +282,13 @@ impl Gui {
         }
         if let Some(format) = self.audio_format_for_scope(scope)
             && let Err(err) = parse_audio(format, &self.options.audio)
+        {
+            errors.push(err);
+        }
+        if scope == JobMediaKind::Video
+            && self.video_format.audio().is_some()
+            && let Some(format) = self.video_format.audio()
+            && let Err(err) = parse_audio(format, &self.extraction_audio)
         {
             errors.push(err);
         }
@@ -374,20 +417,10 @@ impl Gui {
         )
     }
 
-    fn start(&mut self) -> Task<Message> {
-        if self.running {
-            "A job is already running".clone_into(&mut self.status);
-            return Task::none();
-        }
-        if let FxValidationState::Invalid { field, message } = &self.fx_state {
-            self.status = format!("Invalid FX ({field}): {message}");
-            return Task::none();
-        }
-        if let Some(errors) = &self.options_state {
-            self.status = format!("Invalid encoding options: {errors}");
-            return Task::none();
-        }
-
+    /// Rows Start will actually launch: filtered queued jobs, or (when none
+    /// are queued) the selected restartable row.
+    #[must_use]
+    fn launch_candidates(&self) -> VecDeque<u64> {
         let mut batch: VecDeque<u64> = self
             .jobs
             .iter()
@@ -408,12 +441,108 @@ impl Gui {
         {
             batch.push_back(self.jobs[index].id);
         }
+        batch
+    }
+
+    /// Validate the candidate rows themselves, not the live toolbar. A
+    /// finished row keeps its own format/backend after the toolbar changes, so
+    /// toolbar-scoped errors must not disable a legal retry (and vice versa).
+    #[must_use]
+    fn launch_validation_error(&self, candidates: &VecDeque<u64>) -> Option<String> {
+        let mut errors = Vec::new();
+        if let Err(err) = parse_threads(
+            self.options.shared.threads,
+            &self.options.shared.threads_value,
+        ) {
+            errors.push(err);
+        }
+        let compiled = fastconv_pipeline::nvenc_compiled_in();
+        for id in candidates {
+            let Some(job) = self.jobs.iter().find(|job| job.id == *id) else {
+                continue;
+            };
+            match job.kind {
+                JobMediaKind::Image => {
+                    if let Some(format) = job.format.image()
+                        && let Err(err) = parse_image(format, &self.options.image)
+                    {
+                        errors.push(err);
+                    }
+                }
+                JobMediaKind::Audio => {
+                    if let Some(format) = job.format.audio()
+                        && let Err(err) = parse_audio(format, &self.options.audio)
+                    {
+                        errors.push(err);
+                    }
+                }
+                JobMediaKind::Video => {
+                    if job.format.audio().is_some() {
+                        if let Some(format) = job.format.audio()
+                            && let Err(err) = parse_audio(format, &self.extraction_audio)
+                        {
+                            errors.push(err);
+                        }
+                    } else if let Some(container) = job.format.video() {
+                        if let Err(err) = parse_video(container, &self.options.video) {
+                            errors.push(err);
+                        }
+                        if self.options.video.remux {
+                            let context = RemuxContext {
+                                has_fx: !fx_bridge::parse_draft(&self.fx)
+                                    .is_ok_and(|parsed| parsed == fx_bridge::ParsedFx::default()),
+                                video_to_audio: false,
+                                explicit_gpu_backend: job.backend.is_explicit_gpu(),
+                                transcode_flags: has_remux_transcode_flags(&self.options.video),
+                            };
+                            if let Err(err) = validate_remux(container, &context) {
+                                errors.push(err);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Err(err) =
+                validate_backend_available(job.backend, compiled, self.hw_available.as_ref())
+            {
+                errors.push(err);
+            }
+        }
+        (!errors.is_empty()).then(|| errors.join(" · "))
+    }
+
+    fn start(&mut self) -> Task<Message> {
+        if self.running {
+            "A job is already running".clone_into(&mut self.status);
+            return Task::none();
+        }
+        if let FxValidationState::Invalid { field, message } = &self.fx_state {
+            self.status = format!("Invalid FX ({field}): {message}");
+            return Task::none();
+        }
+        let batch = self.launch_candidates();
+        if let Some(errors) = self.launch_validation_error(&batch) {
+            self.status = format!("Invalid encoding options: {errors}");
+            return Task::none();
+        }
+
         self.pending_batch = batch;
         let Some(job_id) = self.pending_batch.pop_front() else {
             "Add or select a job to start".clone_into(&mut self.status);
             return Task::none();
         };
         self.launch_job(job_id)
+    }
+
+    /// Options for one job. Extraction carries its own audio draft so the
+    /// standalone Audio tab settings stay independent.
+    #[must_use]
+    fn options_for(&self, kind: JobMediaKind, format: TargetFormat) -> EncodingOptions {
+        let mut options = self.options.clone();
+        if kind == JobMediaKind::Video && format.audio().is_some() {
+            options.audio = self.extraction_audio.clone();
+        }
+        options
     }
 
     /// Start one job with a brand-new observer, never a reused cancelled one.
@@ -449,10 +578,9 @@ impl Gui {
             self.pending_batch.clear();
             return Task::none();
         }
-        // A finished row is a retry: resolve its destination against the
-        // *current* format and output folder regardless of its old extension or
-        // whether the old name is still occupied. A queued job keeps its
-        // assigned target but is rejected if its extension is stale.
+        // A finished row is a retry: retarget against the current format and
+        // output folder. A queued job keeps its target but rejects a stale
+        // extension.
         let extension_matches =
             target.extension().and_then(|ext| ext.to_str()) == Some(format.extension());
         let target = if !status.is_finished() && extension_matches {
@@ -480,6 +608,7 @@ impl Gui {
             let reason = format!("destination is no longer free: {err}");
             return finish_job(self, job_id, JobOutcome::Failed(reason));
         }
+        let options = self.options_for(kind, format);
         let request = JobRequest {
             source: source.clone(),
             target: target.clone(),
@@ -487,7 +616,7 @@ impl Gui {
             backend,
             format,
             fx: self.fx.clone(),
-            options: self.options.clone(),
+            options,
         };
         self.observer = GuiExecutionObserver::new();
         let observer = self.observer.clone();
@@ -541,14 +670,12 @@ impl Gui {
 
     /// Whether the Start action can do meaningful work right now.
     ///
-    /// False while a batch runs and while the FX draft is invalid; otherwise
-    /// true when any job is queued or the selected row can be (re)started.
+    /// False while a batch runs, while the FX draft is invalid, or when a
+    /// candidate job's own options are invalid. Toolbar-only errors do not
+    /// block a legal retry of a finished row with its saved backend.
     #[must_use]
     pub fn can_start(&self) -> bool {
-        if self.running
-            || matches!(self.fx_state, FxValidationState::Invalid { .. })
-            || self.options_state.is_some()
-        {
+        if self.running || matches!(self.fx_state, FxValidationState::Invalid { .. }) {
             return false;
         }
         let has_queued = self.jobs.iter().any(|job| job.status == JobStatus::Queued);
@@ -556,7 +683,10 @@ impl Gui {
             .selected
             .filter(|index| *index < self.jobs.len())
             .is_some_and(|index| self.jobs[index].status != JobStatus::Running);
-        has_queued || selected_restartable
+        (has_queued || selected_restartable)
+            && self
+                .launch_validation_error(&self.launch_candidates())
+                .is_none()
     }
 }
 
@@ -741,6 +871,12 @@ fn set_format(state: &mut Gui, format: TargetFormat) {
             apply_target_updates(state, updates);
             state.set_format_for_kind(scope, format);
             clamp_options_for_format(&mut state.options, scope, format);
+            if scope == JobMediaKind::Video
+                && let Some(audio) = format.audio()
+                && !state.extraction_audio.codec.supported_for(audio)
+            {
+                state.extraction_audio.codec = AudioCodecChoice::Auto;
+            }
             state.refresh_options();
         }
         Err(err) => state.status.clone_from(&err),
@@ -820,6 +956,11 @@ fn clamp_options_for_format(
             }
         }
         JobMediaKind::Video => {
+            // Extraction has no video container to remux; clear the flag before
+            // the container branch below (which cannot see audio-only targets).
+            if format.audio().is_some() {
+                options.video.remux = false;
+            }
             if let Some(container) = format.video() {
                 if !options.video.vcodec.supported_for(container) {
                     options.video.vcodec = VideoCodecChoice::Auto;
@@ -1108,6 +1249,8 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
         parts.push(note);
     }
     state.status = parts.join(" — ");
+    // Intake may change which category the toolbar is showing.
+    state.refresh_options();
 }
 
 /// Elm `update`.
@@ -1168,10 +1311,14 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::SelectJob(index) => {
             state.selected = Some(index);
+            // In an All-filter queue the active category follows the selected
+            // row, so the drawer's error text belongs to a different format now.
+            state.refresh_options();
             Task::none()
         }
         Message::RemoveJob(index) => {
             remove_job(state, index);
+            state.refresh_options();
             Task::none()
         }
         Message::SetFormat(format) => {
@@ -1266,6 +1413,40 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.refresh_options();
             Task::none()
         }
+        Message::SetExtractionAudioCodec(choice) => {
+            state.extraction_audio.codec = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetExtractionAudioRateMode(mode) => {
+            state.extraction_audio.rate = mode;
+            if mode == AudioRateMode::Default {
+                state.extraction_audio.rate_value.clear();
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::SetExtractionAudioBitDepth(choice) => {
+            state.extraction_audio.bit_depth = choice;
+            state.refresh_options();
+            Task::none()
+        }
+        Message::ExtractionAudioText(field, value) => {
+            match field {
+                OptionField::AudioRateValue => state.extraction_audio.rate_value = value,
+                OptionField::AudioSampleRate => state.extraction_audio.sample_rate = value,
+                OptionField::AudioChannels => state.extraction_audio.channels = value,
+                OptionField::AudioTrack => state.extraction_audio.track = value,
+                // Only audio fields are routed here; every other field is a
+                // programming error that must not silently mutate a draft.
+                other => {
+                    state.status = format!("Invalid extraction field: {other:?}");
+                    return Task::none();
+                }
+            }
+            state.refresh_options();
+            Task::none()
+        }
         Message::SetVideoCodec(choice) => {
             state.options.video.vcodec = choice;
             state.refresh_options();
@@ -1344,6 +1525,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::Clear => {
             clear_jobs(state);
+            state.refresh_options();
             Task::none()
         }
         Message::Tick => {
@@ -1990,7 +2172,11 @@ where
 /// format are shown; shared Backend/Threads stay visible in every scope.
 // The per-category controls are laid out inline so their order mirrors the
 // CLI flag order; extracting them would scatter one drawer across three helpers.
-#[allow(clippy::too_many_lines, reason = "single flat options-drawer layout")]
+#[allow(
+    clippy::too_many_lines,
+    clippy::if_not_else,
+    reason = "single flat drawer layout; the common video-transcode branch stays first"
+)]
 fn options_drawer(state: &Gui) -> Element<'_, Message> {
     let scope = state.active_format_scope();
     let status = match &state.options_state {
@@ -2014,7 +2200,7 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
         ),
         choice_row(
             "Backend",
-            BackendChoice::ALL.to_vec(),
+            supported_backend_choices(),
             state.options.shared.backend,
             Message::SetBackend,
         ),
@@ -2023,38 +2209,83 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
 
     match scope {
         JobMediaKind::Image => {
-            body = body
-                .push(text("Image").size(13).color(theme::ACCENT))
-                .push(option_text(
+            use fastconv_domain::ImageOutputFormat;
+            let image = state.image_format.image();
+            body = body.push(text("Image").size(13).color(theme::ACCENT));
+            // Render exactly the controls the format can accept; showing a
+            // control that validation rejects leaves a dead-end drawer.
+            if image.is_some_and(|format| {
+                matches!(
+                    format,
+                    ImageOutputFormat::Webp
+                        | ImageOutputFormat::Jpeg
+                        | ImageOutputFormat::Jxl
+                        | ImageOutputFormat::Avif
+                        | ImageOutputFormat::Heic
+                )
+            }) {
+                body = body.push(option_text(
                     "Quality (0-100)",
                     OptionField::ImageQuality,
                     &state.options.image.quality,
                     "80",
-                ))
-                .push(choice_row(
+                ));
+            }
+            if image.is_some_and(|format| {
+                matches!(
+                    format,
+                    ImageOutputFormat::Webp
+                        | ImageOutputFormat::Jxl
+                        | ImageOutputFormat::Png
+                        | ImageOutputFormat::Bmp
+                        | ImageOutputFormat::Qoi
+                        | ImageOutputFormat::Tiff
+                        | ImageOutputFormat::Ico
+                        | ImageOutputFormat::Pnm
+                )
+            }) {
+                body = body.push(choice_row(
                     "Lossless (toggle)",
                     vec![false, true],
                     state.options.image.lossless,
                     Message::ToggleLossless,
-                ))
-                .push(choice_row(
+                ));
+            }
+            if image.is_some_and(|format| {
+                matches!(
+                    format,
+                    ImageOutputFormat::Png
+                        | ImageOutputFormat::Webp
+                        | ImageOutputFormat::Jxl
+                        | ImageOutputFormat::Avif
+                        | ImageOutputFormat::Tiff
+                )
+            }) {
+                body = body.push(choice_row(
                     "Compression level",
                     CompressionChoice::ALL.to_vec(),
                     state.options.image.compression,
                     Message::SetCompression,
-                ))
-                .push(choice_row(
+                ));
+            }
+            if image == Some(ImageOutputFormat::Tiff) {
+                body = body.push(choice_row(
                     "TIFF compression",
                     TiffCompressionChoice::ALL.to_vec(),
                     state.options.image.tiff,
                     Message::SetTiffCompression,
-                ))
-                .push(choice_row(
+                ));
+            }
+            if image.is_some_and(|format| {
+                matches!(format, ImageOutputFormat::Jpeg | ImageOutputFormat::Avif)
+            }) {
+                body = body.push(choice_row(
                     "Chroma subsampling",
                     ChromaChoice::ALL.to_vec(),
                     state.options.image.chroma,
                     Message::SetChroma,
                 ));
+            }
         }
         JobMediaKind::Audio => {
             let codec = state
@@ -2114,13 +2345,17 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
             let extraction = state.video_format.audio().is_some();
             body = body.push(text("Video / Remux").size(13).color(theme::ACCENT));
             if !extraction {
-                body = body
-                    .push(choice_row(
+                // Animation containers cannot stream-copy; hiding the toggle
+                // keeps the drawer consistent with validate_remux.
+                if container.supports_remux() && !container.is_animation() {
+                    body = body.push(choice_row(
                         "Remux (stream copy)",
                         vec![false, true],
                         state.options.video.remux,
                         Message::ToggleRemux,
-                    ))
+                    ));
+                }
+                body = body
                     .push(choice_row(
                         "Video codec",
                         VideoCodecChoice::supported_choices(container),
@@ -2191,6 +2426,57 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
                             ));
                     }
                 }
+            } else {
+                // Extraction re-encodes the audio track: show the same audio
+                // controls, bound to the extraction-only draft so the Audio
+                // tab's settings stay independent.
+                let audio = state
+                    .video_format
+                    .audio()
+                    .unwrap_or(fastconv_domain::AudioOutputFormat::Wav);
+                body = body
+                    .push(choice_row(
+                        "Extracted audio codec",
+                        AudioCodecChoice::supported_choices(audio),
+                        state.extraction_audio.codec,
+                        Message::SetExtractionAudioCodec,
+                    ))
+                    .push(choice_row(
+                        "Rate control",
+                        AudioRateMode::ALL.to_vec(),
+                        state.extraction_audio.rate,
+                        Message::SetExtractionAudioRateMode,
+                    ))
+                    .push(option_text(
+                        "Bitrate (kbps) / Quality (0-100)",
+                        OptionField::AudioRateValue,
+                        &state.extraction_audio.rate_value,
+                        "192",
+                    ))
+                    .push(option_text(
+                        "Sample rate (Hz)",
+                        OptionField::AudioSampleRate,
+                        &state.extraction_audio.sample_rate,
+                        "48000",
+                    ))
+                    .push(option_text(
+                        "Channels (1-8)",
+                        OptionField::AudioChannels,
+                        &state.extraction_audio.channels,
+                        "2",
+                    ))
+                    .push(choice_row(
+                        "Bit depth",
+                        AudioBitDepthChoice::ALL.to_vec(),
+                        state.extraction_audio.bit_depth,
+                        Message::SetExtractionAudioBitDepth,
+                    ))
+                    .push(option_text(
+                        "Audio track (extraction)",
+                        OptionField::AudioTrack,
+                        &state.extraction_audio.track,
+                        "0",
+                    ));
             }
         }
     }
@@ -2355,6 +2641,7 @@ mod tests {
             fx_open: false,
             fx_state: FxValidationState::Idle,
             options: EncodingOptions::default(),
+            extraction_audio: AudioOptionsDraft::default(),
             options_open: false,
             options_state: None,
             hw_report: HardwareProbeReport::failed("test", false),
@@ -3289,10 +3576,17 @@ mod tests {
         assert_eq!(gui.options_state, None);
 
         // Setting a GPU backend must re-check remux compatibility immediately.
+        // On a build without NVENC the picker (and refresh clamp) cannot hold
+        // that backend, so the conflict scenario only exists in NVENC builds.
         let _task = update(&mut gui, Message::SetBackend(BackendChoice::Nvenc));
-        let state = gui.options_state.as_deref().unwrap_or("");
-        assert!(state.contains("CPU-only"), "{state}");
-        assert!(!gui.can_start());
+        if fastconv_pipeline::nvenc_compiled_in() {
+            let state = gui.options_state.as_deref().unwrap_or("");
+            assert!(state.contains("CPU-only"), "{state}");
+            assert!(!gui.can_start());
+        } else {
+            assert_eq!(gui.options.shared.backend, BackendChoice::Auto);
+            assert_eq!(gui.options_state, None);
+        }
 
         let _task = update(&mut gui, Message::SetBackend(BackendChoice::Cpu));
         assert_eq!(gui.options_state, None);
@@ -3416,5 +3710,96 @@ mod tests {
         gui.options.video.rate_value = "500k".to_owned();
         let _task = update(&mut gui, Message::SetVideoRateMode(VideoRateMode::Default));
         assert_eq!(gui.options.video.rate_value, "");
+    }
+
+    #[test]
+    fn category_change_refreshes_drawer_validation() {
+        let mut gui = test_gui();
+        gui.filter = SidebarFilter::All;
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("a.png"),
+            PathBuf::from("a.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        ));
+        gui.jobs.push(JobEntry::new(
+            2,
+            PathBuf::from("b.wav"),
+            PathBuf::from("b.flac"),
+            JobMediaKind::Audio,
+            TargetFormat::Flac,
+            BackendChoice::Cpu,
+        ));
+        let _task = update(&mut gui, Message::SelectJob(0));
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::ImageQuality, "101".to_owned()),
+        );
+        assert!(
+            gui.options_state.is_some(),
+            "image quality 101 must be rejected"
+        );
+        let _task = update(&mut gui, Message::SelectJob(1));
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+        assert_eq!(
+            gui.options_state, None,
+            "an image error must not follow the user into the Audio drawer"
+        );
+    }
+
+    #[test]
+    fn start_validates_candidate_jobs_not_the_toolbar() {
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("a.png"),
+            PathBuf::from("a.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        ));
+        // A toolbar-only error must not disable a valid queued CPU retry.
+        gui.options_state = Some("toolbar backend unavailable".to_owned());
+        assert!(gui.can_start());
+        // A candidate that itself asks for an unavailable backend is blocked.
+        gui.jobs[0].backend = BackendChoice::Nvenc;
+        gui.hw_available = None;
+        assert!(!gui.can_start());
+    }
+
+    #[test]
+    fn extraction_target_clears_remux_and_uses_its_own_audio_draft() {
+        let mut gui = video_gui();
+        let _task = update(&mut gui, Message::ToggleRemux(true));
+        assert!(gui.options.video.remux);
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Flac));
+        assert!(
+            !gui.options.video.remux,
+            "video-to-audio extraction cannot stream-copy"
+        );
+
+        // Live extraction validation reads the extraction draft, not the one
+        // used by the standalone Audio tab.
+        gui.extraction_audio.rate_value = "not-a-number".to_owned();
+        gui.options.audio.rate_value.clear();
+        gui.refresh_options();
+        assert!(gui.options_state.is_some());
+        let _task = update(&mut gui, Message::SetAudioCodec(AudioCodecChoice::Auto));
+        assert_eq!(gui.extraction_audio.rate_value, "not-a-number");
+    }
+
+    #[test]
+    fn backend_picker_offers_only_build_supported_encoders() {
+        let choices = supported_backend_choices();
+        assert!(choices.contains(&BackendChoice::Auto));
+        assert!(choices.contains(&BackendChoice::Cpu));
+        assert!(!choices.contains(&BackendChoice::Qsv));
+        assert!(!choices.contains(&BackendChoice::Vulkan));
+        assert_eq!(
+            choices.contains(&BackendChoice::Nvenc),
+            fastconv_pipeline::nvenc_compiled_in()
+        );
     }
 }

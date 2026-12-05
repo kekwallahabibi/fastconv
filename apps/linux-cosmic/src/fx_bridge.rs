@@ -143,6 +143,48 @@ impl ParsedFx {
         Ok(chain)
     }
 
+    /// Audio chain used to validate a video job.
+    ///
+    /// A Conform FPS filter derives the audio speed from the video temporal
+    /// clock, so the standalone explicit-speed rule of [`Self::audio_chain`]
+    /// does not apply here: the video chain carries both the retiming and the
+    /// audio speed mode, as in the FX CLI. Plain Resample without either an
+    /// explicit speed or a Conform clock still has no speed source and is
+    /// rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`FxError::Parse`] when a speed mode has no speed source.
+    pub fn audio_chain_for_video(&self) -> Result<AudioFilterChain, FxError> {
+        let speed = self.speed.filter(|speed| !speed.is_unity());
+        let mode = if speed.is_none() && self.conform_supplies_speed() {
+            // The video chain keeps the Resample mode; this standalone chain
+            // only carries stages that execute independently of the clock.
+            AudioSpeedMode::PreservePitch
+        } else {
+            self.audio_speed_mode
+        };
+        let mut chain = AudioFilterChain::new(speed, mode).map_err(|source| FxError::Parse {
+            field: "audio_speed_mode",
+            source,
+        })?;
+        if let Some(trim) = self.trim {
+            chain = chain.with_trim(trim);
+        }
+        if let Some(volume) = self.volume {
+            chain = chain.with_volume(volume);
+        }
+        Ok(chain)
+    }
+
+    /// Whether the video temporal clock supplies a speed for audio retiming.
+    fn conform_supplies_speed(&self) -> bool {
+        self.fps_mode == FpsMode::Conform
+            && self.fps.is_some()
+            && self.speed.is_none()
+            && matches!(self.temporal(), Ok(Some(TemporalFilter::ConformFps { .. })))
+    }
+
     /// Resolved temporal filter (speed / FPS), if any was typed.
     ///
     /// # Errors
@@ -259,7 +301,9 @@ pub fn validate_draft(draft: &FxDraft) -> FxValidationState {
             if let Err(err) = parsed.video_chain() {
                 return invalid_state(&err);
             }
-            if let Err(err) = parsed.audio_chain() {
+            // Video Conform derives audio speed from the temporal clock, so a
+            // video draft with Conform + Resample is valid without `--speed`.
+            if let Err(err) = parsed.audio_chain_for_video() {
                 return invalid_state(&err);
             }
             let mut stages = Vec::new();
@@ -331,7 +375,9 @@ pub fn validate_video(
     decode: fastconv_domain::HardwareDecodeBackend,
 ) -> Result<(), FxError> {
     let video_chain = parsed.video_chain()?;
-    let audio_chain = parsed.audio_chain()?;
+    // Video audio retiming is driven by the temporal clock, which Conform FPS
+    // supplies implicitly. The standalone chain would reject that valid case.
+    let audio_chain = parsed.audio_chain_for_video()?;
     fastconv_filters::validate_forced_nvdec(decode, &video_chain, target)?;
     fastconv_filters::validate_video_transcode_plan(plan, &video_chain, &audio_chain)?;
     Ok(())
@@ -1320,6 +1366,48 @@ mod tests {
                 "invalid {field} must be reported"
             );
         }
+    }
+
+    #[test]
+    fn conform_fps_supplies_video_resample_speed_without_an_explicit_speed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let draft = FxDraft {
+            fps: "30".to_owned(),
+            fps_mode: "conform".to_owned(),
+            audio_speed_mode: "resample".to_owned(),
+            ..FxDraft::default()
+        };
+        let parsed = parse_draft(&draft)?;
+        assert_eq!(
+            parsed.video_chain()?.audio_speed_mode(),
+            AudioSpeedMode::Resample
+        );
+        assert!(matches!(
+            parsed.temporal()?,
+            Some(TemporalFilter::ConformFps { .. })
+        ));
+        assert!(parsed.audio_chain_for_video().is_ok());
+        assert!(matches!(
+            validate_draft(&draft),
+            FxValidationState::Valid { .. }
+        ));
+        // Standalone audio still needs an explicit speed factor.
+        assert!(parsed.audio_chain().is_err());
+
+        let plain_resample = FxDraft {
+            audio_speed_mode: "resample".to_owned(),
+            ..FxDraft::default()
+        };
+        let parsed_plain = parse_draft(&plain_resample)?;
+        assert!(parsed_plain.audio_chain_for_video().is_err());
+        assert!(matches!(
+            validate_draft(&plain_resample),
+            FxValidationState::Invalid {
+                field: "audio_speed_mode",
+                ..
+            }
+        ));
+        Ok(())
     }
 
     #[test]

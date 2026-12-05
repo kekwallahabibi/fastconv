@@ -8,7 +8,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use fastconv_domain::{
-    AudioOutputFormat, GpuBackend, HostHardware, ImageOutputFormat, VideoContainerFormat,
+    AudioOutputFormat, GpuBackend, HardwareBackend, HostHardware, ImageOutputFormat,
+    VideoContainerFormat,
 };
 
 /// Which subset of the job table the sidebar is showing.
@@ -209,6 +210,19 @@ pub struct HardwareProbeReport {
     pub error: Option<String>,
 }
 
+/// Encoder build support for `backend`. Detection is a separate fact: a host
+/// may report QSV, but this build has no encoder for it
+/// (`VideoEncodeMode::resolve` rejects every backend except CPU and NVENC on
+/// Linux). CPU is always available; NVENC follows its compile-time feature.
+#[must_use]
+fn encoder_compiled_in(backend: HardwareBackend, nvenc_compiled: bool) -> bool {
+    match backend {
+        HardwareBackend::Cpu => true,
+        HardwareBackend::Gpu(GpuBackend::Nvenc) => nvenc_compiled,
+        HardwareBackend::Gpu(_) => false,
+    }
+}
+
 impl HardwareProbeReport {
     /// Build a report from already-probed domain data. No I/O happens here.
     #[must_use]
@@ -245,7 +259,10 @@ impl HardwareProbeReport {
                     supports_decode: backend.capability().supports_video_decode(),
                     device_name: backend.device_name().to_owned(),
                     evidence: backend.evidence().to_owned(),
-                    compiled_in: backend.backend() != GpuBackend::Nvenc || nvenc_compiled,
+                    compiled_in: encoder_compiled_in(
+                        HardwareBackend::Gpu(backend.backend()),
+                        nvenc_compiled,
+                    ),
                 })
                 .collect(),
             nvenc_compiled,
@@ -889,6 +906,8 @@ impl FxValidationState {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
     fn sidebar_filter_matches_media_kinds() {
         assert!(SidebarFilter::All.matches(JobMediaKind::Image));
@@ -914,6 +933,53 @@ mod tests {
         };
         assert_eq!(cpu.label(), "CPU");
         assert!(!cpu.is_nvenc_ready());
+    }
+
+    #[test]
+    fn compiled_in_flag_reports_encoder_support_not_detection() -> TestResult {
+        let cores = NonZeroUsize::new(4).ok_or("nonzero cores")?;
+        let cpu = fastconv_domain::CpuInfo::new(
+            "Test CPU",
+            "x86_64",
+            cores,
+            cores,
+            fastconv_domain::SimdLevel::X86Avx2,
+            None,
+        )?;
+        let qsv = fastconv_domain::DetectedGpuBackend::new(
+            GpuBackend::Qsv,
+            fastconv_domain::GpuCapability::VideoEncodeAndDecode,
+            "Test iGPU",
+            "test evidence",
+        )?;
+        let nvenc = fastconv_domain::DetectedGpuBackend::new(
+            GpuBackend::Nvenc,
+            fastconv_domain::GpuCapability::VideoEncodeOnly,
+            "Test dGPU",
+            "test evidence",
+        )?;
+        let hardware = HostHardware::new(cpu, Vec::new(), vec![qsv, nvenc]);
+
+        assert!(encoder_compiled_in(HardwareBackend::Cpu, false));
+        assert!(encoder_compiled_in(HardwareBackend::Cpu, true));
+        assert!(!encoder_compiled_in(
+            HardwareBackend::Gpu(GpuBackend::Qsv),
+            true
+        ));
+
+        let compiled = HardwareProbeReport::from_hardware(&hardware, true);
+        assert_eq!(compiled.backends.len(), 2);
+        assert_eq!(compiled.backends[0].backend, GpuBackend::Qsv.to_string());
+        assert!(
+            !compiled.backends[0].compiled_in,
+            "detected QSV must not claim build support"
+        );
+        assert_eq!(compiled.backends[1].backend, GpuBackend::Nvenc.to_string());
+        assert!(compiled.backends[1].compiled_in);
+
+        let uncompiled = HardwareProbeReport::from_hardware(&hardware, false);
+        assert!(!uncompiled.backends[1].compiled_in);
+        Ok(())
     }
 
     #[test]

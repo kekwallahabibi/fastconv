@@ -10,11 +10,12 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use fastconv_domain::{
-    AudioBitDepth, AudioBitrate, AudioChannels, AudioEncodeOptions, AudioOutputFormat,
-    AudioSampleRate, AudioTargetCodec, ChromaSubsampling, CompressionLevel, ExternalAudioMode,
-    GpuBackend, HardwareBackend, HardwareDecodeBackend, HostHardware, ImageCompression,
-    ImageEncodeOptions, ImageOutputFormat, ImageQuality, TargetAudioCodec, TargetVideoCodec,
-    TiffCompressionKind, VideoBitrate, VideoContainerFormat, VideoQuality, VideoRateControl,
+    AudioBitDepth, AudioBitrate, AudioChannels, AudioEncodeOptions, AudioEncodingOptions,
+    AudioOutputFormat, AudioSampleRate, AudioTargetCodec, ChromaSubsampling, CompressionLevel,
+    ExternalAudioMode, GpuBackend, HardwareBackend, HardwareDecodeBackend, HostHardware,
+    ImageCompression, ImageEncodeOptions, ImageOutputFormat, ImageQuality, TargetAudioCodec,
+    TargetVideoCodec, TiffCompressionKind, VideoBitrate, VideoContainerFormat, VideoQuality,
+    VideoRateControl,
 };
 use fastconv_probe::{
     AudioEncodingRequest, ExternalAudioRequest, RequestedAudioCodec, RequestedVideoCodec,
@@ -1005,6 +1006,22 @@ pub fn parse_audio(
         channels,
         bit_depth,
     )?;
+    // The probe parser checks each field in isolation; compatibility with the
+    // output format's resolved codec is otherwise checked only once planning
+    // starts. Surface it here so live validation catches e.g. WAV + Auto +
+    // bitrate before the job is queued, with the planner's own diagnostic.
+    let resolved = format
+        .resolve_codec(request.codec)
+        .map_err(|err| err.to_string())?;
+    AudioEncodingOptions::for_codec(
+        format,
+        resolved,
+        request.rate_control,
+        request.sample_rate,
+        request.channels,
+        request.bit_depth,
+    )
+    .map_err(|err| err.to_string())?;
     let track = non_empty(&draft.track)
         .map(parse_audio_track)
         .transpose()
@@ -1526,6 +1543,42 @@ mod tests {
             "WAV cannot carry FLAC"
         );
         Ok(())
+    }
+
+    #[test]
+    fn parse_audio_rejects_bitrate_for_lossless_targets_before_planning() {
+        let with_bitrate = AudioOptionsDraft {
+            rate: AudioRateMode::Bitrate,
+            rate_value: "192".to_owned(),
+            ..AudioOptionsDraft::default()
+        };
+        let error = match parse_audio(AudioOutputFormat::Wav, &with_bitrate) {
+            Ok(_) => "WAV + Auto + bitrate must be rejected".to_owned(),
+            Err(error) => error,
+        };
+        assert!(error.contains("--bitrate"), "{error}");
+        assert!(error.contains("lossless"), "{error}");
+
+        let explicit_pcm = AudioOptionsDraft {
+            codec: AudioCodecChoice::Pcm,
+            ..with_bitrate.clone()
+        };
+        assert!(parse_audio(AudioOutputFormat::Wav, &explicit_pcm).is_err());
+        assert!(parse_audio(AudioOutputFormat::Flac, &with_bitrate).is_err());
+        assert!(parse_audio(AudioOutputFormat::Aiff, &with_bitrate).is_err());
+
+        assert!(
+            parse_audio(AudioOutputFormat::Wav, &AudioOptionsDraft::default()).is_ok(),
+            "WAV without a bitrate is valid"
+        );
+        assert!(
+            parse_audio(AudioOutputFormat::Mp3, &with_bitrate).is_ok(),
+            "lossy targets still accept a bitrate"
+        );
+        assert!(
+            parse_audio(AudioOutputFormat::Opus, &with_bitrate).is_ok(),
+            "lossy targets still accept a bitrate"
+        );
     }
 
     #[test]

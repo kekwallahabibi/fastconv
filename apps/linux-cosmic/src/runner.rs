@@ -192,9 +192,11 @@ fn resolved_video_codec(
 /// Resolve a backend choice without ever silently falling back after failure.
 ///
 /// `Auto` picks NVENC only for a non-remux video transcode whose resolved
-/// codec is NVENC-encodable and whose host is genuinely ready. Explicit GPU
-/// choices map straight to their GPU backend; availability and codec
-/// compatibility are rejected by the validators instead of being downgraded.
+/// codec is NVENC-encodable and whose host is genuinely ready. A copied video
+/// track has no encode step, so it stays on CPU even when the container's
+/// default codec would otherwise be NVENC-encodable. Explicit GPU choices map
+/// straight to their GPU backend; availability and codec compatibility are
+/// rejected by the validators instead of being downgraded.
 #[must_use]
 fn backend_for(
     choice: BackendChoice,
@@ -203,12 +205,17 @@ fn backend_for(
     nvenc_ready: bool,
     resolved: Option<TargetVideoCodec>,
     remux: bool,
+    copy: bool,
 ) -> HardwareBackend {
     let nvenc_can_encode = resolved
         .is_some_and(|codec| matches!(codec, TargetVideoCodec::H264 | TargetVideoCodec::Hevc));
     match choice {
         BackendChoice::Auto
-            if kind == JobMediaKind::Video && !remux && nvenc_ready && nvenc_can_encode =>
+            if kind == JobMediaKind::Video
+                && !remux
+                && !copy
+                && nvenc_ready
+                && nvenc_can_encode =>
         {
             HardwareBackend::Gpu(GpuBackend::Nvenc)
         }
@@ -481,6 +488,18 @@ pub fn execute_job(
         .format
         .validate_for_source_path(request.kind, &request.source)
         .map_err(|err| decode_error(&request.source, err))?;
+    // Video options are deliberately not prepared for a video-to-audio target,
+    // so the raw draft flag must be checked here: an explicit remux request
+    // must never be reinterpreted as an ordinary extraction.
+    if request.kind == JobMediaKind::Video
+        && request.format.audio().is_some()
+        && request.options.video.remux
+    {
+        return Err(decode_error(
+            &request.source,
+            "remux (stream copy) is not available for video-to-audio extraction",
+        ));
+    }
     let budget = ResourceBudget::desktop_default();
     let context = ExecutionContext::new(budget, observer);
     context.check_cancelled()?;
@@ -546,6 +565,7 @@ pub fn execute_job(
         nvenc_ready,
         resolved,
         remux,
+        copy,
     );
 
     match (request.kind, request.format.audio().is_some()) {
@@ -861,6 +881,7 @@ mod tests {
                 JobMediaKind::Video,
                 false,
                 vp9,
+                false,
                 false
             ),
             HardwareBackend::Gpu(GpuBackend::Nvenc),
@@ -873,6 +894,7 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 vp9,
+                false,
                 false
             ),
             HardwareBackend::Cpu,
@@ -886,6 +908,7 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 h264,
+                false,
                 false
             ),
             HardwareBackend::Gpu(GpuBackend::Nvenc)
@@ -897,6 +920,7 @@ mod tests {
                 JobMediaKind::Video,
                 false,
                 h264,
+                false,
                 false
             ),
             HardwareBackend::Cpu
@@ -908,6 +932,7 @@ mod tests {
                 JobMediaKind::Image,
                 true,
                 None,
+                false,
                 false
             ),
             HardwareBackend::Cpu
@@ -919,6 +944,7 @@ mod tests {
                 JobMediaKind::Audio,
                 true,
                 None,
+                false,
                 false
             ),
             HardwareBackend::Cpu
@@ -930,6 +956,7 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 h264,
+                false,
                 false
             ),
             HardwareBackend::Cpu
@@ -947,7 +974,8 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 h264,
-                true
+                true,
+                false
             ),
             HardwareBackend::Cpu
         );
@@ -960,7 +988,40 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 h264,
+                true,
+                false
+            ),
+            HardwareBackend::Gpu(GpuBackend::Nvenc)
+        );
+    }
+
+    #[test]
+    fn auto_stays_on_cpu_when_the_video_track_is_copied() {
+        let h264 = Some(TargetVideoCodec::H264);
+        // A copied track has no encode step: Auto must not report NVENC even
+        // though the container default codec is NVENC-encodable.
+        assert_eq!(
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Mp4,
+                JobMediaKind::Video,
+                true,
+                h264,
+                false,
                 true
+            ),
+            HardwareBackend::Cpu
+        );
+        // The same request without Copy still takes the NVENC-ready path.
+        assert_eq!(
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Mp4,
+                JobMediaKind::Video,
+                true,
+                h264,
+                false,
+                false
             ),
             HardwareBackend::Gpu(GpuBackend::Nvenc)
         );
@@ -975,6 +1036,7 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 None,
+                false,
                 false
             ),
             HardwareBackend::Cpu
@@ -986,6 +1048,7 @@ mod tests {
                 JobMediaKind::Video,
                 true,
                 Some(TargetVideoCodec::Gif),
+                false,
                 false
             ),
             HardwareBackend::Cpu
@@ -1704,6 +1767,35 @@ mod tests {
     }
 
     #[test]
+    fn execute_job_rejects_remux_for_video_to_audio_extraction_before_io() {
+        // The source does not exist: the only acceptable error is the explicit
+        // remux/extraction rejection, not a later probe failure.
+        let request = JobRequest {
+            source: PathBuf::from("missing-video.mkv"),
+            target: PathBuf::from("extracted.flac"),
+            kind: JobMediaKind::Video,
+            backend: BackendChoice::Cpu,
+            format: TargetFormat::Flac,
+            fx: FxDraft::default(),
+            options: EncodingOptions {
+                video: VideoOptionsDraft {
+                    remux: true,
+                    ..VideoOptionsDraft::default()
+                },
+                ..EncodingOptions::default()
+            },
+        };
+        let error = match execute_job(&request, &GuiExecutionObserver::new()) {
+            Ok(_) => "video-to-audio remux unexpectedly succeeded".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            error.contains("remux (stream copy) is not available for video-to-audio extraction"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn remux_stream_copies_a_video_without_reencoding() -> TestResult {
         let dir = TempDir::new()?;
         let source = dir.path().join("source.avi");
@@ -1733,14 +1825,21 @@ mod tests {
 
     #[test]
     fn remux_rejects_animation_targets_and_fx_before_io() {
-        for (format, fx) in [
-            (TargetFormat::AnimatedGif, FxDraft::default()),
+        // Each case names its own rejection reason: a later source-probe error
+        // for the missing `input.mkv` must not masquerade as a validation win.
+        for (format, fx, expected) in [
+            (
+                TargetFormat::AnimatedGif,
+                FxDraft::default(),
+                "animation targets cannot be stream-copied",
+            ),
             (
                 TargetFormat::Mkv,
                 FxDraft {
                     scale: "4x4".to_owned(),
                     ..FxDraft::default()
                 },
+                "remux (stream copy) cannot apply FX filters",
             ),
         ] {
             let request = JobRequest {
@@ -1758,10 +1857,11 @@ mod tests {
                     ..EncodingOptions::default()
                 },
             };
-            assert!(
-                execute_job(&request, &GuiExecutionObserver::new()).is_err(),
-                "{format:?}"
-            );
+            let error = match execute_job(&request, &GuiExecutionObserver::new()) {
+                Ok(_) => format!("{format:?}: remux request unexpectedly succeeded"),
+                Err(err) => err.to_string(),
+            };
+            assert!(error.contains(expected), "{format:?}: {error}");
         }
     }
 
