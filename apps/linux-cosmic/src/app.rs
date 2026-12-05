@@ -175,6 +175,28 @@ fn backend_supported(choice: BackendChoice) -> bool {
         || (choice == BackendChoice::Nvenc && fastconv_pipeline::nvenc_compiled_in())
 }
 
+/// Mirror the runner's media/codec backend legality checks at preflight so a
+/// job is not reserved before the pipeline rejects its explicit GPU choice.
+/// `Auto`/CPU are always legal; explicit GPU is video-transcode only.
+#[must_use]
+fn backend_media_error(job: &JobEntry, video: &VideoOptionsDraft) -> Option<String> {
+    let gpu = job.backend.to_gpu_backend()?;
+    if job.kind != JobMediaKind::Video || job.format.audio().is_some() {
+        return Some(format!(
+            "{} encodes video only; choose CPU for this job",
+            job.backend.label()
+        ));
+    }
+    if video.remux || video.vcodec == VideoCodecChoice::Copy {
+        return Some("stream copy cannot use a GPU encoder".to_owned());
+    }
+    let container = job.format.video()?;
+    if container.is_animation() || video.vcodec == VideoCodecChoice::Mjpeg {
+        return Some(format!("{gpu} has no hardware encoder for this codec"));
+    }
+    None
+}
+
 /// Transcode-only video fields that conflict with stream-copy (Remux) mode.
 fn has_remux_transcode_flags(draft: &VideoOptionsDraft) -> bool {
     draft.vcodec != VideoCodecChoice::Auto
@@ -280,7 +302,12 @@ impl Gui {
         {
             errors.push(err);
         }
-        if let Some(format) = self.audio_format_for_scope(scope)
+        // Exactly one audio draft belongs to each scope: standalone Audio uses
+        // `options.audio`, video extraction uses `extraction_audio`. Validating
+        // the standalone draft against an extraction target reports an error
+        // that has nothing to do with the visible controls.
+        if scope == JobMediaKind::Audio
+            && let Some(format) = self.audio_format.audio()
             && let Err(err) = parse_audio(format, &self.options.audio)
         {
             errors.push(err);
@@ -324,17 +351,6 @@ impl Gui {
             errors.push(err);
         }
         self.options_state = (!errors.is_empty()).then(|| errors.join(" · "));
-    }
-
-    fn audio_format_for_scope(
-        &self,
-        scope: JobMediaKind,
-    ) -> Option<fastconv_domain::AudioOutputFormat> {
-        match scope {
-            JobMediaKind::Audio => self.audio_format.audio(),
-            JobMediaKind::Video => self.video_format.audio(),
-            JobMediaKind::Image => None,
-        }
     }
 
     fn format_for_kind(&self, kind: JobMediaKind) -> TargetFormat {
@@ -502,6 +518,9 @@ impl Gui {
                     }
                 }
             }
+            if let Some(err) = backend_media_error(job, &self.options.video) {
+                errors.push(err);
+            }
             if let Err(err) =
                 validate_backend_available(job.backend, compiled, self.hw_available.as_ref())
             {
@@ -541,6 +560,9 @@ impl Gui {
         let mut options = self.options.clone();
         if kind == JobMediaKind::Video && format.audio().is_some() {
             options.audio = self.extraction_audio.clone();
+            // The toolbar may have switched to a remux-capable container while
+            // this extraction row was running; its flag cannot apply here.
+            options.video.remux = false;
         }
         options
     }
@@ -1171,9 +1193,23 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
         return Task::none();
     }
     while let Some(next_id) = state.pending_batch.pop_front() {
-        if state.jobs.iter().any(|job| job.id == next_id) {
-            return state.launch_job(next_id);
+        let Some(position) = state.jobs.iter().position(|job| job.id == next_id) else {
+            continue;
+        };
+        // Drafts can change while the batch runs. Re-validate each pending
+        // candidate before `launch_job` reserves an output, so an edit made
+        // mid-batch cannot silently change a job that already passed Start.
+        let rejection = if let FxValidationState::Invalid { field, message } = &state.fx_state {
+            Some(format!("Invalid FX ({field}): {message}"))
+        } else {
+            state.launch_validation_error(&VecDeque::from([next_id]))
+        };
+        if let Some(errors) = rejection {
+            state.jobs[position].status = JobStatus::Failed(errors.clone());
+            state.status = format!("Pending job not started: {errors}");
+            continue;
         }
+        return state.launch_job(next_id);
     }
     state.running = false;
     state.active_job_id = None;
@@ -2145,6 +2181,26 @@ fn option_text<'a>(
     .into()
 }
 
+/// Text input bound to the extraction-only audio draft, not the standalone
+/// Audio tab draft.
+fn extraction_option_text<'a>(
+    label: &'static str,
+    field: OptionField,
+    value: &'a str,
+    placeholder: &'static str,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(12).color(theme::MUTED),
+        text_input(placeholder, value)
+            .on_input(move |value| Message::ExtractionAudioText(field, value))
+            .padding(8)
+            .size(13)
+            .style(theme::text_input_style),
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn choice_row<'a, T>(
     label: &'static str,
     choices: Vec<T>,
@@ -2447,19 +2503,19 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
                         state.extraction_audio.rate,
                         Message::SetExtractionAudioRateMode,
                     ))
-                    .push(option_text(
+                    .push(extraction_option_text(
                         "Bitrate (kbps) / Quality (0-100)",
                         OptionField::AudioRateValue,
                         &state.extraction_audio.rate_value,
                         "192",
                     ))
-                    .push(option_text(
+                    .push(extraction_option_text(
                         "Sample rate (Hz)",
                         OptionField::AudioSampleRate,
                         &state.extraction_audio.sample_rate,
                         "48000",
                     ))
-                    .push(option_text(
+                    .push(extraction_option_text(
                         "Channels (1-8)",
                         OptionField::AudioChannels,
                         &state.extraction_audio.channels,
@@ -2471,7 +2527,7 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
                         state.extraction_audio.bit_depth,
                         Message::SetExtractionAudioBitDepth,
                     ))
-                    .push(option_text(
+                    .push(extraction_option_text(
                         "Audio track (extraction)",
                         OptionField::AudioTrack,
                         &state.extraction_audio.track,
@@ -3801,5 +3857,127 @@ mod tests {
             choices.contains(&BackendChoice::Nvenc),
             fastconv_pipeline::nvenc_compiled_in()
         );
+    }
+
+    #[test]
+    fn extraction_scope_does_not_validate_the_standalone_audio_draft() {
+        let mut gui = video_gui();
+        gui.video_format = TargetFormat::Flac;
+        // MP3 @ 192 is valid for the standalone Audio target but not for FLAC.
+        gui.audio_format = TargetFormat::Mp3;
+        gui.refresh_options();
+        assert_eq!(
+            gui.options_state, None,
+            "the Audio tab's settings must not be checked against FLAC"
+        );
+        // A bad extraction draft is still reported.
+        gui.extraction_audio.rate_value = "bogus".to_owned();
+        gui.refresh_options();
+        assert!(gui.options_state.is_some());
+    }
+
+    #[test]
+    fn explicit_gpu_is_blocked_for_non_video_candidates() {
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("in.png"),
+            PathBuf::from("out.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Nvenc,
+        ));
+        // Force an NVENC-ready host so only media compatibility can reject it.
+        let reason = gui.launch_validation_error(&gui.launch_candidates());
+        assert!(
+            reason
+                .as_ref()
+                .is_some_and(|reason| reason.contains("video only")),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn extraction_request_drops_a_stale_remux_flag() {
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("in.mkv"),
+            PathBuf::from("out.flac"),
+            JobMediaKind::Video,
+            TargetFormat::Flac,
+            BackendChoice::Cpu,
+        ));
+        gui.options.video.remux = true;
+        let options = gui.options_for(JobMediaKind::Video, TargetFormat::Flac);
+        assert!(!options.video.remux);
+        // Non-extraction video keeps the flag so MKV-to-MKV stream copy works.
+        assert!(
+            gui.options_for(JobMediaKind::Video, TargetFormat::Mkv)
+                .video
+                .remux
+        );
+    }
+
+    #[test]
+    fn extraction_text_edits_go_to_the_extraction_draft() {
+        let mut gui = test_gui();
+        let _task = update(
+            &mut gui,
+            Message::ExtractionAudioText(OptionField::AudioTrack, "1".to_owned()),
+        );
+        assert_eq!(gui.extraction_audio.track, "1");
+        assert_eq!(gui.options.audio.track, "");
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::AudioTrack, "2".to_owned()),
+        );
+        assert_eq!(gui.extraction_audio.track, "1");
+        assert_eq!(gui.options.audio.track, "2");
+    }
+
+    #[test]
+    fn pending_job_is_revalidated_before_a_late_draft_edit_launches_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("a.png"),
+            dir.path().join("a.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        ));
+        gui.jobs.push(JobEntry::new(
+            2,
+            dir.path().join("b.png"),
+            dir.path().join("b.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        ));
+        let _task = gui.start();
+        assert_eq!(gui.pending_batch.len(), 1);
+        assert_eq!(gui.pending_batch[0], 2);
+        // Editing quality after Start must not silently apply to job 2.
+        gui.options.image.quality = "101".to_owned();
+        assert!(
+            gui.launch_validation_error(&VecDeque::from([2])).is_some(),
+            "the edited draft must be invalid for the pending job"
+        );
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+        assert!(
+            matches!(&gui.jobs[1].status, JobStatus::Failed(reason) if reason.contains("quality")),
+            "job 2 must be skipped, not launched with the edited draft: {:?}",
+            gui.jobs[1].status
+        );
+        assert!(
+            gui.status.contains("Pending job not started"),
+            "{}",
+            gui.status
+        );
+        assert!(!gui.running);
+        Ok(())
     }
 }

@@ -179,9 +179,10 @@ impl ParsedFx {
 
     /// Whether the video temporal clock supplies a speed for audio retiming.
     fn conform_supplies_speed(&self) -> bool {
+        // Decide from the resolved temporal filter: `temporal()` already drops
+        // a unity `1x` speed, so Conform is just as valid with an explicit 1x
+        // as when the speed field is empty.
         self.fps_mode == FpsMode::Conform
-            && self.fps.is_some()
-            && self.speed.is_none()
             && matches!(self.temporal(), Ok(Some(TemporalFilter::ConformFps { .. })))
     }
 
@@ -1406,6 +1407,28 @@ mod tests {
                 field: "audio_speed_mode",
                 ..
             }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unity_speed_does_not_hide_a_conform_clock() -> Result<(), Box<dyn std::error::Error>> {
+        let draft = FxDraft {
+            fps: "30".to_owned(),
+            fps_mode: "conform".to_owned(),
+            speed: "1x".to_owned(),
+            audio_speed_mode: "resample".to_owned(),
+            ..FxDraft::default()
+        };
+        let parsed = parse_draft(&draft)?;
+        assert!(matches!(
+            parsed.temporal()?,
+            Some(TemporalFilter::ConformFps { .. })
+        ));
+        assert!(parsed.audio_chain_for_video().is_ok());
+        assert!(matches!(
+            validate_draft(&draft),
+            FxValidationState::Valid { .. }
         ));
         Ok(())
     }
