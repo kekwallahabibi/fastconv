@@ -27,6 +27,7 @@ fastconv-domain = { path = "../../crates/domain" }
 fastconv-filters = { path = "../../crates/filters" }
 fastconv-pipeline = { path = "../../crates/pipeline" }
 fastconv-probe = { path = "../../crates/probe" }
+gif = "0.13"
 # `image-without-codecs` pulls in `iced::widget::image` (and the `image` data
 # types) without any extra image codecs: all PNG decoding happens once through
 # the `png` crate below.

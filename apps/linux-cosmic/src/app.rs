@@ -19,10 +19,10 @@ use crate::fx_bridge;
 use crate::icons;
 use crate::model::{
     BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, JobEntry, JobMediaKind,
-    JobStatus, SidebarFilter,
+    JobStatus, SidebarFilter, TargetFormat,
 };
 use crate::probe_bridge;
-use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest, TargetFormat};
+use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest};
 use crate::theme;
 
 /// Editable FX field currently focused by the drawer.
@@ -77,7 +77,9 @@ pub struct Gui {
     jobs: Vec<JobEntry>,
     selected: Option<usize>,
     filter: SidebarFilter,
-    format: TargetFormat,
+    image_format: TargetFormat,
+    audio_format: TargetFormat,
+    video_format: TargetFormat,
     backend: BackendChoice,
     fx: FxDraft,
     fx_open: bool,
@@ -112,7 +114,9 @@ impl Gui {
             jobs: Vec::new(),
             selected: None,
             filter: SidebarFilter::All,
-            format: TargetFormat::Webp,
+            image_format: TargetFormat::Webp,
+            audio_format: TargetFormat::Flac,
+            video_format: TargetFormat::Mkv,
             backend: BackendChoice::Auto,
             fx: FxDraft::default(),
             fx_open: false,
@@ -135,6 +139,59 @@ impl Gui {
 
     fn refresh_fx(&mut self) {
         self.fx_state = fx_bridge::validate_draft(&self.fx);
+    }
+
+    fn format_for_kind(&self, kind: JobMediaKind) -> TargetFormat {
+        match kind {
+            JobMediaKind::Image => self.image_format,
+            JobMediaKind::Audio => self.audio_format,
+            JobMediaKind::Video => self.video_format,
+        }
+    }
+
+    fn set_format_for_kind(&mut self, kind: JobMediaKind, format: TargetFormat) {
+        match kind {
+            JobMediaKind::Image => self.image_format = format,
+            JobMediaKind::Audio => self.audio_format = format,
+            JobMediaKind::Video => self.video_format = format,
+        }
+    }
+
+    /// Category whose format list and preference are active in the toolbar.
+    #[must_use]
+    pub fn active_format_scope(&self) -> JobMediaKind {
+        match self.filter {
+            SidebarFilter::Image => JobMediaKind::Image,
+            SidebarFilter::Audio => JobMediaKind::Audio,
+            SidebarFilter::Video => JobMediaKind::Video,
+            SidebarFilter::All => {
+                let Some(first) = self.jobs.first() else {
+                    return JobMediaKind::Image;
+                };
+                if self.jobs.iter().all(|job| job.kind == first.kind) {
+                    return first.kind;
+                }
+                self.selected
+                    .and_then(|index| self.jobs.get(index))
+                    .map_or(first.kind, |job| job.kind)
+            }
+        }
+    }
+
+    /// Valid outputs for the currently active tab / queue category.
+    #[must_use]
+    pub fn available_formats(&self) -> &'static [TargetFormat] {
+        TargetFormat::for_source_kind(self.active_format_scope())
+    }
+
+    /// Clear label for the tab-aware target picker.
+    #[must_use]
+    pub fn format_picker_label(&self) -> &'static str {
+        match self.active_format_scope() {
+            JobMediaKind::Image => "Image target",
+            JobMediaKind::Audio => "Audio target",
+            JobMediaKind::Video => "Video target",
+        }
     }
 
     /// Probe paths off the UI thread. Only the bounded result crosses back.
@@ -213,7 +270,7 @@ impl Gui {
                 JobOutcome::Failed("job was removed before it could start".to_owned()),
             );
         };
-        let (source, target, kind, backend, status) = {
+        let (source, target, kind, backend, status, format) = {
             let job = &self.jobs[index];
             (
                 job.source.clone(),
@@ -221,13 +278,20 @@ impl Gui {
                 job.kind,
                 job.backend,
                 job.status.clone(),
+                job.format,
             )
         };
-        let format = if self.format.media_kind() == kind {
-            self.format
-        } else {
-            default_format(kind)
-        };
+        if let Err(err) = format.validate_for_source_path(kind, &source) {
+            if let Some(job) = self.jobs.get_mut(index) {
+                job.status = JobStatus::Failed(err.clone());
+            }
+            self.status = format!("Failed: {err}");
+            self.running = false;
+            self.active_job_id = None;
+            self.progress = 0.0;
+            self.pending_batch.clear();
+            return Task::none();
+        }
         // A finished row is a retry: resolve its destination against the
         // *current* format and output folder regardless of its old extension or
         // whether the old name is still occupied. A queued job keeps its
@@ -338,14 +402,6 @@ impl Gui {
 impl Default for Gui {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn default_format(kind: JobMediaKind) -> TargetFormat {
-    match kind {
-        JobMediaKind::Image => TargetFormat::Webp,
-        JobMediaKind::Audio => TargetFormat::Flac,
-        JobMediaKind::Video => TargetFormat::Mkv,
     }
 }
 
@@ -468,8 +524,8 @@ fn plan_target_updates(
     jobs: &[JobEntry],
     kind_filter: Option<JobMediaKind>,
     output_dir: Option<&Path>,
-    global_format: TargetFormat,
-) -> Result<Vec<(usize, PathBuf)>, probe_bridge::InputError> {
+    format_override: Option<(JobMediaKind, TargetFormat)>,
+) -> Result<Vec<(usize, TargetFormat, PathBuf)>, String> {
     let mut working: Vec<JobEntry> = jobs.to_vec();
     let mut updates = Vec::new();
     for index in 0..working.len() {
@@ -479,26 +535,28 @@ fn plan_target_updates(
         }
         let kind = job.kind;
         let source = job.source.clone();
-        let format = if global_format.media_kind() == kind {
-            global_format
-        } else {
-            default_format(kind)
-        };
+        let format = format_override
+            .filter(|(override_kind, _)| *override_kind == kind)
+            .map_or(job.format, |(_, format)| format);
+        format.validate_for_source_path(kind, &source)?;
         let target = unique_output_target(
             &working,
             Some(index),
             &source,
             output_dir,
             format.extension(),
-        )?;
+        )
+        .map_err(|err| err.to_string())?;
+        working[index].format = format;
         working[index].target.clone_from(&target);
-        updates.push((index, target));
+        updates.push((index, format, target));
     }
     Ok(updates)
 }
 
-fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, PathBuf)>) {
-    for (index, target) in updates {
+fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, TargetFormat, PathBuf)>) {
+    for (index, format, target) in updates {
+        state.jobs[index].format = format;
         state.jobs[index].target = target;
     }
 }
@@ -506,13 +564,23 @@ fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, PathBuf)>) {
 /// Commit a new format only after every target has been planned: a partial
 /// retarget would pair a new request format with an old extension on Start.
 fn set_format(state: &mut Gui, format: TargetFormat) {
+    let scope = state.active_format_scope();
+    if let Err(err) = format.validate_for_source(scope) {
+        state.status = err;
+        return;
+    }
     let output_dir = state.output_dir.clone();
-    match plan_target_updates(&state.jobs, None, output_dir.as_deref(), format) {
+    match plan_target_updates(
+        &state.jobs,
+        Some(scope),
+        output_dir.as_deref(),
+        Some((scope, format)),
+    ) {
         Ok(updates) => {
             apply_target_updates(state, updates);
-            state.format = format;
+            state.set_format_for_kind(scope, format);
         }
-        Err(err) => state.status = err.to_string(),
+        Err(err) => state.status.clone_from(&err),
     }
 }
 
@@ -687,11 +755,11 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
         {
             continue;
         }
-        let format = if state.format.media_kind() == kind {
-            state.format
-        } else {
-            default_format(kind)
-        };
+        let format = state.format_for_kind(kind);
+        if let Err(err) = format.validate_for_source_path(kind, &source) {
+            warning = Some(err);
+            continue;
+        }
         let target = match unique_output_target(
             &state.jobs,
             None,
@@ -707,9 +775,14 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
         };
         let id = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
-        state
-            .jobs
-            .push(JobEntry::new(id, source, target, kind, state.backend));
+        state.jobs.push(JobEntry::new(
+            id,
+            source,
+            target,
+            kind,
+            format,
+            state.backend,
+        ));
         if state.selected.is_none() {
             state.selected = Some(state.jobs.len() - 1);
         }
@@ -741,7 +814,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::FolderPicked(Some(path)) => state.queue_paths_task(vec![path]),
         Message::OutputPicked(Some(path)) => {
-            match plan_target_updates(&state.jobs, None, Some(&path), state.format) {
+            match plan_target_updates(&state.jobs, None, Some(&path), None) {
                 Ok(updates) => {
                     state.output_dir = Some(path.clone());
                     apply_target_updates(state, updates);
@@ -840,6 +913,18 @@ pub fn subscription(state: &Gui) -> Subscription<Message> {
     }
     let ticks = iced::time::every(Duration::from_millis(150)).map(|_| Message::Tick);
     Subscription::batch([drops, ticks])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FormatPickerEntry {
+    format: TargetFormat,
+    scope: JobMediaKind,
+}
+
+impl std::fmt::Display for FormatPickerEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.format.label_for(self.scope))
+    }
 }
 
 /// Semantic foreground tint for monochrome SVG icons.
@@ -1056,12 +1141,29 @@ const fn start_tint(can_start: bool) -> IconTint {
 }
 
 fn toolbar(state: &Gui) -> Element<'_, Message> {
+    let format_scope = state.active_format_scope();
+    let format_options: Vec<FormatPickerEntry> = state
+        .available_formats()
+        .iter()
+        .map(|&format| FormatPickerEntry {
+            format,
+            scope: format_scope,
+        })
+        .collect();
+    let selected_format = FormatPickerEntry {
+        format: state.format_for_kind(format_scope),
+        scope: format_scope,
+    };
     container(
         row![
-            text("Target").size(13).color(theme::MUTED),
-            pick_list(TargetFormat::ALL, Some(state.format), Message::SetFormat)
-                .style(theme::pick_list_style)
-                .width(Length::Fixed(110.0)),
+            text(state.format_picker_label())
+                .size(13)
+                .color(theme::MUTED),
+            pick_list(format_options, Some(selected_format), |entry| {
+                Message::SetFormat(entry.format)
+            })
+            .style(theme::pick_list_style)
+            .width(Length::Fixed(180.0)),
             text("Backend").size(13).color(theme::MUTED),
             pick_list(
                 &BackendChoice::ALL[..],
@@ -1119,6 +1221,71 @@ fn toolbar(state: &Gui) -> Element<'_, Message> {
     .into()
 }
 
+fn table_row(index: usize, job: &JobEntry, selected: bool) -> Element<'_, Message> {
+    let row_style = theme::row_style(selected, false);
+    let cells = row![
+        text(&job.name)
+            .size(12)
+            .width(Length::FillPortion(3))
+            .color(if selected {
+                theme::SELECTED_TEXT
+            } else {
+                theme::TEXT
+            }),
+        text(JobEntry::display_path(&job.source))
+            .size(11)
+            .width(Length::FillPortion(3))
+            .color(if selected {
+                theme::SELECTED_TEXT
+            } else {
+                theme::MUTED
+            }),
+        text(JobEntry::display_path(&job.target))
+            .size(11)
+            .width(Length::FillPortion(3))
+            .color(if selected {
+                theme::SELECTED_TEXT
+            } else {
+                theme::MUTED
+            }),
+        text(job.format.label_for(job.kind))
+            .size(11)
+            .width(Length::Fixed(165.0))
+            .color(if selected {
+                theme::SELECTED_TEXT
+            } else {
+                theme::MUTED
+            }),
+        text(job.backend.label())
+            .size(11)
+            .width(Length::Fixed(70.0))
+            .color(if selected {
+                theme::SELECTED_TEXT
+            } else {
+                theme::MUTED
+            }),
+        text(job.status.label())
+            .size(11)
+            .width(Length::Fixed(110.0))
+            .color(if selected {
+                theme::SELECTED_TEXT
+            } else {
+                theme::TEXT
+            }),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center);
+    mouse_area(
+        container(cells)
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(row_style),
+    )
+    .on_press(Message::SelectJob(index))
+    .on_right_press(Message::RemoveJob(index))
+    .into()
+}
+
 fn table(state: &Gui) -> Element<'_, Message> {
     let headers = row![
         text("Name")
@@ -1132,6 +1299,10 @@ fn table(state: &Gui) -> Element<'_, Message> {
         text("Target")
             .size(12)
             .width(Length::FillPortion(3))
+            .color(theme::MUTED),
+        text("Format")
+            .size(12)
+            .width(Length::Fixed(165.0))
             .color(theme::MUTED),
         text("Backend")
             .size(12)
@@ -1148,63 +1319,7 @@ fn table(state: &Gui) -> Element<'_, Message> {
     let visible = state.visible_jobs();
     let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(visible.len());
     for (index, job) in visible {
-        let selected = state.selected == Some(index);
-        let row_style = theme::row_style(selected, false);
-        let cells = row![
-            text(&job.name)
-                .size(12)
-                .width(Length::FillPortion(3))
-                .color(if selected {
-                    theme::SELECTED_TEXT
-                } else {
-                    theme::TEXT
-                }),
-            text(JobEntry::display_path(&job.source))
-                .size(11)
-                .width(Length::FillPortion(3))
-                .color(if selected {
-                    theme::SELECTED_TEXT
-                } else {
-                    theme::MUTED
-                }),
-            text(JobEntry::display_path(&job.target))
-                .size(11)
-                .width(Length::FillPortion(3))
-                .color(if selected {
-                    theme::SELECTED_TEXT
-                } else {
-                    theme::MUTED
-                }),
-            text(job.backend.label())
-                .size(11)
-                .width(Length::Fixed(70.0))
-                .color(if selected {
-                    theme::SELECTED_TEXT
-                } else {
-                    theme::MUTED
-                }),
-            text(job.status.label())
-                .size(11)
-                .width(Length::Fixed(110.0))
-                .color(if selected {
-                    theme::SELECTED_TEXT
-                } else {
-                    theme::TEXT
-                }),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center);
-        rows.push(
-            mouse_area(
-                container(cells)
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .style(row_style),
-            )
-            .on_press(Message::SelectJob(index))
-            .on_right_press(Message::RemoveJob(index))
-            .into(),
-        );
+        rows.push(table_row(index, job, state.selected == Some(index)));
     }
 
     scrollable(column![
@@ -1369,7 +1484,9 @@ mod tests {
             jobs: Vec::new(),
             selected: None,
             filter: SidebarFilter::All,
-            format: TargetFormat::Webp,
+            image_format: TargetFormat::Webp,
+            audio_format: TargetFormat::Flac,
+            video_format: TargetFormat::Mkv,
             backend: BackendChoice::Auto,
             fx: FxDraft::default(),
             fx_open: false,
@@ -1400,6 +1517,7 @@ mod tests {
             source,
             target,
             JobMediaKind::Image,
+            TargetFormat::Webp,
             BackendChoice::Cpu,
         ));
     }
@@ -1510,6 +1628,255 @@ mod tests {
             assert_ne!(format.label(), "");
             assert_ne!(format.extension(), "");
         }
+    }
+
+    #[test]
+    fn tab_format_catalogs_are_complete_and_disjoint() {
+        let mut gui = test_gui();
+        gui.filter = SidebarFilter::Image;
+        assert_eq!(gui.available_formats(), TargetFormat::IMAGE_FORMATS);
+        assert_eq!(gui.available_formats().len(), 12);
+        assert!(!gui.available_formats().iter().any(|format| matches!(
+            format,
+            TargetFormat::Wav | TargetFormat::Flac | TargetFormat::Mp4
+        )));
+
+        gui.filter = SidebarFilter::Audio;
+        assert_eq!(gui.available_formats(), TargetFormat::AUDIO_FORMATS);
+        assert_eq!(gui.available_formats().len(), 9);
+        assert!(!gui.available_formats().iter().any(|format| matches!(
+            format,
+            TargetFormat::Png | TargetFormat::Webp | TargetFormat::Mp4
+        )));
+
+        gui.filter = SidebarFilter::Video;
+        assert_eq!(gui.available_formats(), TargetFormat::VIDEO_TARGETS);
+        assert_eq!(gui.available_formats().len(), 21);
+        for format in [
+            TargetFormat::AnimatedGif,
+            TargetFormat::AnimatedWebp,
+            TargetFormat::Apng,
+            TargetFormat::AnimatedJxl,
+            TargetFormat::AnimatedAvif,
+            TargetFormat::AnimatedHeic,
+        ] {
+            assert!(format.label().starts_with("Animated ") || format == TargetFormat::Apng);
+            assert!(gui.available_formats().contains(&format));
+        }
+        for format in TargetFormat::AUDIO_FORMATS {
+            assert!(
+                format
+                    .label_for(JobMediaKind::Video)
+                    .contains("Extract audio")
+            );
+        }
+        assert_eq!(
+            FormatPickerEntry {
+                format: TargetFormat::Wav,
+                scope: JobMediaKind::Video,
+            }
+            .to_string(),
+            "WAV (Extract audio)"
+        );
+        assert_eq!(
+            FormatPickerEntry {
+                format: TargetFormat::Wav,
+                scope: JobMediaKind::Audio,
+            }
+            .to_string(),
+            "WAV"
+        );
+        assert!(
+            !gui.available_formats()
+                .iter()
+                .any(|format| format.image().is_some())
+        );
+    }
+
+    #[test]
+    fn all_jobs_scope_to_homogeneous_or_selected_kind() {
+        let dir = Path::new("/tmp");
+        let mut gui = test_gui();
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Image);
+        assert_eq!(gui.format_picker_label(), "Image target");
+
+        add_job_in(&mut gui, dir, 1, JobMediaKind::Audio, "flac");
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+        assert_eq!(gui.format_picker_label(), "Audio target");
+        assert_eq!(gui.available_formats(), TargetFormat::AUDIO_FORMATS);
+
+        add_job_in(&mut gui, dir, 2, JobMediaKind::Video, "mkv");
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+        gui.selected = Some(1);
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Video);
+        assert_eq!(gui.format_picker_label(), "Video target");
+        assert_eq!(gui.available_formats(), TargetFormat::VIDEO_TARGETS);
+
+        gui.selected = Some(99);
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+    }
+
+    #[test]
+    fn category_format_changes_do_not_modify_other_job_formats() {
+        let mut gui = test_gui();
+        add_job_in(&mut gui, Path::new("/tmp"), 1, JobMediaKind::Image, "webp");
+        add_job_in(&mut gui, Path::new("/tmp"), 2, JobMediaKind::Audio, "flac");
+        add_job_in(&mut gui, Path::new("/tmp"), 3, JobMediaKind::Video, "mkv");
+        gui.filter = SidebarFilter::Image;
+
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Tiff));
+        assert_eq!(gui.jobs[0].format, TargetFormat::Tiff);
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("tiff")
+        );
+        assert_eq!(gui.jobs[1].format, TargetFormat::Flac);
+        assert_eq!(
+            gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
+            Some("flac")
+        );
+        assert_eq!(gui.jobs[2].format, TargetFormat::Mkv);
+        assert_eq!(
+            gui.jobs[2].target.extension().and_then(|ext| ext.to_str()),
+            Some("mkv")
+        );
+        assert_eq!(gui.image_format, TargetFormat::Tiff);
+        assert_eq!(gui.audio_format, TargetFormat::Flac);
+        assert_eq!(gui.video_format, TargetFormat::Mkv);
+    }
+
+    #[test]
+    fn output_folder_retargets_each_job_using_its_own_validated_format()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let output = dir.path().join("output");
+        std::fs::create_dir_all(&output)?;
+        let mut gui = test_gui();
+        for (id, kind, format) in [
+            (1, JobMediaKind::Image, TargetFormat::Tiff),
+            (2, JobMediaKind::Audio, TargetFormat::Alac),
+            (3, JobMediaKind::Video, TargetFormat::AnimatedWebp),
+        ] {
+            gui.jobs.push(JobEntry::new(
+                id,
+                dir.path().join(format!("source-{id}")),
+                dir.path().join(format!("old-{id}.{}", format.extension())),
+                kind,
+                format,
+                BackendChoice::Cpu,
+            ));
+        }
+
+        let _task = update(&mut gui, Message::OutputPicked(Some(output.clone())));
+
+        for job in &gui.jobs {
+            assert_eq!(job.target.parent(), Some(output.as_path()));
+            assert_eq!(
+                job.target
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some(job.format.extension())
+            );
+        }
+        assert_eq!(gui.jobs[0].format, TargetFormat::Tiff);
+        assert_eq!(gui.jobs[1].format, TargetFormat::Alac);
+        assert_eq!(gui.jobs[2].format, TargetFormat::AnimatedWebp);
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_format_selection_changes_no_formats_or_targets() {
+        let mut gui = test_gui();
+        add_job_in(&mut gui, Path::new("/tmp"), 1, JobMediaKind::Image, "webp");
+        let original_target = gui.jobs[0].target.clone();
+
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Wav));
+
+        assert_eq!(gui.image_format, TargetFormat::Webp);
+        assert_eq!(gui.jobs[0].format, TargetFormat::Webp);
+        assert_eq!(gui.jobs[0].target, original_target);
+        assert!(gui.status.contains("Cannot convert"));
+    }
+
+    #[test]
+    fn probed_paths_reject_an_incompatible_category_preference_without_fallback() {
+        let mut gui = test_gui();
+        gui.image_format = TargetFormat::Wav;
+
+        apply_probed_paths(
+            &mut gui,
+            vec![(PathBuf::from("source.webp"), JobMediaKind::Image)],
+            None,
+        );
+
+        assert_eq!(gui.jobs.len(), 0);
+        assert!(
+            gui.status
+                .contains("Cannot convert WebP (image) to WAV (audio)")
+        );
+    }
+
+    #[test]
+    fn launch_rejects_incompatible_job_before_reserving_or_retargeting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("source.webp");
+        let target = dir.path().join("target.webp");
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            source,
+            target.clone(),
+            JobMediaKind::Image,
+            TargetFormat::Wav,
+            BackendChoice::Cpu,
+        ));
+
+        let _task = gui.launch_job(1);
+
+        assert!(
+            matches!(&gui.jobs[0].status, JobStatus::Failed(message) if message.contains("Cannot convert WebP (image) to WAV (audio)"))
+        );
+        assert!(
+            gui.status
+                .contains("Cannot convert WebP (image) to WAV (audio)")
+        );
+        assert!(!target.exists());
+        assert!(!gui.running);
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_next_job_does_not_leave_the_batch_running()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        gui.jobs.push(JobEntry::new(
+            2,
+            dir.path().join("bad.webp"),
+            dir.path().join("bad.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Wav,
+            BackendChoice::Cpu,
+        ));
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.jobs[0].status = JobStatus::Running;
+        gui.jobs[1].status = JobStatus::Queued;
+        gui.pending_batch.push_back(2);
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+
+        assert!(!gui.running);
+        assert_eq!(gui.active_job_id, None);
+        assert!(matches!(gui.jobs[1].status, JobStatus::Failed(_)));
+        assert!(
+            gui.status
+                .contains("Cannot convert WebP (image) to WAV (audio)")
+        );
+        assert!(!gui.jobs[1].target.exists());
+        Ok(())
     }
 
     #[test]
@@ -1664,6 +2031,7 @@ mod tests {
             dir_a.join("clip.png"),
             PathBuf::from("/tmp/old-a.webp"),
             JobMediaKind::Image,
+            TargetFormat::Webp,
             BackendChoice::Cpu,
         ));
         gui.jobs.push(JobEntry::new(
@@ -1671,6 +2039,7 @@ mod tests {
             dir_b.join("clip.png"),
             PathBuf::from("/tmp/old-b.webp"),
             JobMediaKind::Image,
+            TargetFormat::Webp,
             BackendChoice::Cpu,
         ));
 
@@ -1692,20 +2061,23 @@ mod tests {
             dir.join(format!("in-{id}.bin")),
             dir.join(format!("out-{id}.{ext}")),
             kind,
+            match kind {
+                JobMediaKind::Image => TargetFormat::Webp,
+                JobMediaKind::Audio => TargetFormat::Flac,
+                JobMediaKind::Video => TargetFormat::Mkv,
+            },
             BackendChoice::Cpu,
         ));
     }
 
     #[test]
-    fn format_change_retargets_jobs_of_other_media_kinds() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn format_change_updates_only_the_active_category() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let mut gui = test_gui();
         add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
         add_job_in(&mut gui, dir.path(), 2, JobMediaKind::Audio, "flac");
 
-        // The image format does not match the audio job; launch_job would send
-        // default_format(Audio) = FLAC, so its target must stay .flac.
+        // The mixed queue scopes to its first job until the user selects a row.
         let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
         assert_eq!(
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
@@ -1716,15 +2088,27 @@ mod tests {
             Some("flac")
         );
 
-        // Conversely, an audio format must not retarget the image job to .flac.
+        // A direct incompatible message is rejected in the Image scope.
         let _task = update(&mut gui, Message::SetFormat(TargetFormat::Flac));
         assert_eq!(
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
-            Some("webp")
+            Some("png")
         );
         assert_eq!(
             gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
             Some("flac")
+        );
+        assert!(gui.status.contains("Cannot convert"));
+
+        gui.filter = SidebarFilter::Audio;
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Ogg));
+        assert_eq!(
+            gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+        assert_eq!(
+            gui.jobs[1].target.extension().and_then(|ext| ext.to_str()),
+            Some("ogg")
         );
         Ok(())
     }
@@ -1784,20 +2168,21 @@ mod tests {
             dir.path().join("clip.webp"),
             out.join("clip.webp"),
             JobMediaKind::Image,
+            TargetFormat::Webp,
             BackendChoice::Cpu,
         ));
         gui.output_dir = Some(out);
         let old_target = gui.jobs[0].target.clone();
 
         let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
-        assert_eq!(gui.format, TargetFormat::Webp);
+        assert_eq!(gui.image_format, TargetFormat::Webp);
         assert_eq!(gui.jobs[0].target, old_target);
         assert!(gui.status.contains("too many existing output files"));
         Ok(())
     }
 
     #[test]
-    fn retry_after_a_runtime_format_change_uses_the_new_extension()
+    fn running_job_keeps_its_format_when_category_preference_changes()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let mut gui = test_gui();
@@ -1806,21 +2191,21 @@ mod tests {
         gui.active_job_id = Some(1);
         gui.jobs[0].status = JobStatus::Running;
 
-        // The running row is skipped by the planner, so its target still has
-        // the old extension when the format changes.
+        // The running row is skipped by the planner and retains its own format.
         let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
-        assert_eq!(gui.format, TargetFormat::Png);
+        assert_eq!(gui.image_format, TargetFormat::Png);
         assert_eq!(
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
             Some("webp")
         );
+        assert_eq!(gui.jobs[0].format, TargetFormat::Webp);
 
         let _task = finish_job(&mut gui, 1, JobOutcome::Failed("boom".to_owned()));
         gui.selected = Some(0);
         let _task = update(&mut gui, Message::Start);
         assert_eq!(
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
-            Some("png")
+            Some("webp")
         );
         assert!(gui.running);
         Ok(())
@@ -1840,6 +2225,7 @@ mod tests {
             dir.path().join("clip.png"),
             old_out.join("clip.webp"),
             JobMediaKind::Image,
+            TargetFormat::Webp,
             BackendChoice::Cpu,
         ));
         gui.running = true;

@@ -6,6 +6,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use fastconv_domain::{AudioOutputFormat, ImageOutputFormat, VideoContainerFormat};
+
 /// Which subset of the job table the sidebar is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarFilter {
@@ -136,6 +138,410 @@ impl JobMediaKind {
     }
 }
 
+/// One of the output formats exposed by the CLI and the GUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetFormat {
+    Png,
+    Webp,
+    Jpeg,
+    Avif,
+    Jxl,
+    Tiff,
+    Bmp,
+    Qoi,
+    Gif,
+    Ico,
+    Heic,
+    Pnm,
+    Wav,
+    Flac,
+    Opus,
+    Ogg,
+    Mp3,
+    Aac,
+    M4a,
+    Alac,
+    Aiff,
+    Mp4,
+    Mkv,
+    Webm,
+    Mov,
+    Avi,
+    Ts,
+    AnimatedGif,
+    AnimatedWebp,
+    Apng,
+    AnimatedJxl,
+    AnimatedAvif,
+    AnimatedHeic,
+}
+
+impl TargetFormat {
+    /// All 33 supported outputs, in category and UI display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Png,
+        Self::Webp,
+        Self::Jpeg,
+        Self::Avif,
+        Self::Jxl,
+        Self::Tiff,
+        Self::Bmp,
+        Self::Qoi,
+        Self::Gif,
+        Self::Ico,
+        Self::Heic,
+        Self::Pnm,
+        Self::Wav,
+        Self::Flac,
+        Self::Opus,
+        Self::Ogg,
+        Self::Mp3,
+        Self::Aac,
+        Self::M4a,
+        Self::Alac,
+        Self::Aiff,
+        Self::Mp4,
+        Self::Mkv,
+        Self::Webm,
+        Self::Mov,
+        Self::Avi,
+        Self::Ts,
+        Self::AnimatedGif,
+        Self::AnimatedWebp,
+        Self::Apng,
+        Self::AnimatedJxl,
+        Self::AnimatedAvif,
+        Self::AnimatedHeic,
+    ];
+
+    pub const IMAGE_FORMATS: &'static [Self] = &[
+        Self::Png,
+        Self::Webp,
+        Self::Jpeg,
+        Self::Avif,
+        Self::Jxl,
+        Self::Tiff,
+        Self::Bmp,
+        Self::Qoi,
+        Self::Gif,
+        Self::Ico,
+        Self::Heic,
+        Self::Pnm,
+    ];
+
+    pub const AUDIO_FORMATS: &'static [Self] = &[
+        Self::Wav,
+        Self::Flac,
+        Self::Opus,
+        Self::Ogg,
+        Self::Mp3,
+        Self::Aac,
+        Self::M4a,
+        Self::Alac,
+        Self::Aiff,
+    ];
+
+    /// Video containers, animations and video-to-audio extraction targets.
+    pub const VIDEO_TARGETS: &'static [Self] = &[
+        Self::Mp4,
+        Self::Mkv,
+        Self::Webm,
+        Self::Mov,
+        Self::Avi,
+        Self::Ts,
+        Self::AnimatedGif,
+        Self::AnimatedWebp,
+        Self::Apng,
+        Self::AnimatedJxl,
+        Self::AnimatedAvif,
+        Self::AnimatedHeic,
+        Self::Wav,
+        Self::Flac,
+        Self::Opus,
+        Self::Ogg,
+        Self::Mp3,
+        Self::Aac,
+        Self::M4a,
+        Self::Alac,
+        Self::Aiff,
+    ];
+
+    #[must_use]
+    pub const fn for_source_kind(kind: JobMediaKind) -> &'static [Self] {
+        match kind {
+            JobMediaKind::Image => Self::IMAGE_FORMATS,
+            JobMediaKind::Audio => Self::AUDIO_FORMATS,
+            JobMediaKind::Video => Self::VIDEO_TARGETS,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Webp => "WebP",
+            Self::Jpeg => "JPEG",
+            Self::Avif => "AVIF",
+            Self::AnimatedAvif => "Animated AVIF",
+            Self::Jxl => "JXL",
+            Self::Tiff => "TIFF",
+            Self::Bmp => "BMP",
+            Self::Qoi => "QOI",
+            Self::Gif => "GIF",
+            Self::Ico => "ICO",
+            Self::Heic => "HEIC",
+            Self::Pnm => "PNM",
+            Self::Wav => "WAV",
+            Self::Flac => "FLAC",
+            Self::Opus => "Opus",
+            Self::Ogg => "Ogg Vorbis",
+            Self::Mp3 => "MP3",
+            Self::Aac => "AAC",
+            Self::M4a => "M4A (AAC)",
+            Self::Alac => "ALAC (M4A)",
+            Self::Aiff => "AIFF",
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+            Self::Webm => "WebM",
+            Self::AnimatedWebp => "Animated WebP",
+            Self::Mov => "MOV",
+            Self::Avi => "AVI",
+            Self::Ts => "TS",
+            Self::AnimatedGif => "Animated GIF",
+            Self::AnimatedJxl => "Animated JXL",
+            Self::Apng => "APNG",
+            Self::AnimatedHeic => "Animated HEIC",
+        }
+    }
+
+    /// Label adjusted for extraction targets in the Video tab and video rows.
+    #[must_use]
+    pub fn label_for(self, source_kind: JobMediaKind) -> String {
+        if source_kind == JobMediaKind::Video && self.audio().is_some() {
+            format!("{} (Extract audio)", self.label())
+        } else {
+            self.label().to_owned()
+        }
+    }
+
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => ImageOutputFormat::Png.extension(),
+            Self::Webp => ImageOutputFormat::Webp.extension(),
+            Self::Jpeg => ImageOutputFormat::Jpeg.extension(),
+            Self::Avif => ImageOutputFormat::Avif.extension(),
+            Self::Jxl => ImageOutputFormat::Jxl.extension(),
+            Self::Tiff => ImageOutputFormat::Tiff.extension(),
+            Self::Bmp => ImageOutputFormat::Bmp.extension(),
+            Self::Qoi => ImageOutputFormat::Qoi.extension(),
+            Self::Gif => ImageOutputFormat::Gif.extension(),
+            Self::Ico => ImageOutputFormat::Ico.extension(),
+            Self::Heic => ImageOutputFormat::Heic.extension(),
+            Self::Pnm => ImageOutputFormat::Pnm.extension(),
+            Self::Wav => AudioOutputFormat::Wav.extension(),
+            Self::Flac => AudioOutputFormat::Flac.extension(),
+            Self::Opus => AudioOutputFormat::Opus.extension(),
+            Self::Ogg => AudioOutputFormat::Ogg.extension(),
+            Self::Mp3 => AudioOutputFormat::Mp3.extension(),
+            Self::Aac => AudioOutputFormat::Aac.extension(),
+            Self::M4a => AudioOutputFormat::M4a.extension(),
+            Self::Alac => AudioOutputFormat::Alac.extension(),
+            Self::Aiff => AudioOutputFormat::Aiff.extension(),
+            Self::Mp4 => VideoContainerFormat::Mp4.extension(),
+            Self::Mkv => VideoContainerFormat::Mkv.extension(),
+            Self::Webm => VideoContainerFormat::Webm.extension(),
+            Self::Mov => VideoContainerFormat::Mov.extension(),
+            Self::Avi => VideoContainerFormat::Avi.extension(),
+            Self::Ts => VideoContainerFormat::Ts.extension(),
+            Self::AnimatedGif => VideoContainerFormat::Gif.extension(),
+            Self::AnimatedWebp => VideoContainerFormat::Webp.extension(),
+            Self::Apng => VideoContainerFormat::Apng.extension(),
+            Self::AnimatedJxl => VideoContainerFormat::Jxl.extension(),
+            Self::AnimatedAvif => VideoContainerFormat::Avif.extension(),
+            Self::AnimatedHeic => VideoContainerFormat::Heic.extension(),
+        }
+    }
+
+    #[must_use]
+    pub const fn image(self) -> Option<ImageOutputFormat> {
+        match self {
+            Self::Png => Some(ImageOutputFormat::Png),
+            Self::Webp => Some(ImageOutputFormat::Webp),
+            Self::Jpeg => Some(ImageOutputFormat::Jpeg),
+            Self::Avif => Some(ImageOutputFormat::Avif),
+            Self::Jxl => Some(ImageOutputFormat::Jxl),
+            Self::Tiff => Some(ImageOutputFormat::Tiff),
+            Self::Bmp => Some(ImageOutputFormat::Bmp),
+            Self::Qoi => Some(ImageOutputFormat::Qoi),
+            Self::Gif => Some(ImageOutputFormat::Gif),
+            Self::Ico => Some(ImageOutputFormat::Ico),
+            Self::Heic => Some(ImageOutputFormat::Heic),
+            Self::Pnm => Some(ImageOutputFormat::Pnm),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn audio(self) -> Option<AudioOutputFormat> {
+        match self {
+            Self::Wav => Some(AudioOutputFormat::Wav),
+            Self::Flac => Some(AudioOutputFormat::Flac),
+            Self::Opus => Some(AudioOutputFormat::Opus),
+            Self::Ogg => Some(AudioOutputFormat::Ogg),
+            Self::Mp3 => Some(AudioOutputFormat::Mp3),
+            Self::Aac => Some(AudioOutputFormat::Aac),
+            Self::M4a => Some(AudioOutputFormat::M4a),
+            Self::Alac => Some(AudioOutputFormat::Alac),
+            Self::Aiff => Some(AudioOutputFormat::Aiff),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn video(self) -> Option<VideoContainerFormat> {
+        match self {
+            Self::Mp4 => Some(VideoContainerFormat::Mp4),
+            Self::Mkv => Some(VideoContainerFormat::Mkv),
+            Self::Webm => Some(VideoContainerFormat::Webm),
+            Self::Mov => Some(VideoContainerFormat::Mov),
+            Self::Avi => Some(VideoContainerFormat::Avi),
+            Self::Ts => Some(VideoContainerFormat::Ts),
+            Self::AnimatedGif => Some(VideoContainerFormat::Gif),
+            Self::AnimatedWebp => Some(VideoContainerFormat::Webp),
+            Self::Apng => Some(VideoContainerFormat::Apng),
+            Self::AnimatedJxl => Some(VideoContainerFormat::Jxl),
+            Self::AnimatedAvif => Some(VideoContainerFormat::Avif),
+            Self::AnimatedHeic => Some(VideoContainerFormat::Heic),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn output_kind(self) -> JobMediaKind {
+        match self {
+            Self::Png
+            | Self::Webp
+            | Self::Jpeg
+            | Self::Avif
+            | Self::Jxl
+            | Self::Tiff
+            | Self::Bmp
+            | Self::Qoi
+            | Self::Gif
+            | Self::Ico
+            | Self::Heic
+            | Self::Pnm => JobMediaKind::Image,
+            Self::Wav
+            | Self::Flac
+            | Self::Opus
+            | Self::Ogg
+            | Self::Mp3
+            | Self::Aac
+            | Self::M4a
+            | Self::Alac
+            | Self::Aiff => JobMediaKind::Audio,
+            Self::Mp4
+            | Self::Mkv
+            | Self::Webm
+            | Self::Mov
+            | Self::Avi
+            | Self::Ts
+            | Self::AnimatedGif
+            | Self::AnimatedWebp
+            | Self::Apng
+            | Self::AnimatedJxl
+            | Self::AnimatedAvif
+            | Self::AnimatedHeic => JobMediaKind::Video,
+        }
+    }
+
+    /// Validate the complete source/output compatibility matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error when the output category is incompatible.
+    pub fn validate_for_source(self, source_kind: JobMediaKind) -> Result<(), String> {
+        let valid = match source_kind {
+            JobMediaKind::Image => self.image().is_some(),
+            JobMediaKind::Audio => self.audio().is_some(),
+            JobMediaKind::Video => self.video().is_some() || self.audio().is_some(),
+        };
+        if valid {
+            return Ok(());
+        }
+        Err(format!(
+            "Cannot convert {} to {} ({})",
+            source_kind.label().to_ascii_lowercase(),
+            self.label_for(source_kind),
+            self.output_kind().label().to_ascii_lowercase()
+        ))
+    }
+
+    /// Path-aware compatibility check used immediately before execution.
+    ///
+    /// A recognised source extension yields a specific format label; otherwise
+    /// the plain [`Self::validate_for_source`] message is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive compatibility error.
+    pub fn validate_for_source_path(
+        self,
+        source_kind: JobMediaKind,
+        source: &Path,
+    ) -> Result<(), String> {
+        if self.validate_for_source(source_kind).is_ok() {
+            return Ok(());
+        }
+        let source_label = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .and_then(|extension| match source_kind {
+                JobMediaKind::Image => image_input_label(&extension),
+                JobMediaKind::Audio => {
+                    AudioOutputFormat::from_extension(&extension).map(AudioOutputFormat::label)
+                }
+                JobMediaKind::Video => VideoContainerFormat::from_extension(&extension)
+                    .map(VideoContainerFormat::label),
+            });
+        let Some(source_label) = source_label else {
+            return self.validate_for_source(source_kind);
+        };
+        Err(format!(
+            "Cannot convert {source_label} ({}) to {} ({})",
+            source_kind.label().to_ascii_lowercase(),
+            self.label_for(source_kind),
+            self.output_kind().label().to_ascii_lowercase()
+        ))
+    }
+}
+
+fn image_input_label(extension: &str) -> Option<&'static str> {
+    match extension {
+        "png" => Some("PNG"),
+        "jpg" | "jpeg" | "jfif" => Some("JPEG"),
+        "webp" => Some("WebP"),
+        "bmp" => Some("BMP"),
+        "qoi" => Some("QOI"),
+        "tif" | "tiff" => Some("TIFF"),
+        "jxl" => Some("JXL"),
+        "avif" => Some("AVIF"),
+        "heic" | "heif" | "heics" | "heifs" => Some("HEIC"),
+        "gif" => Some("GIF"),
+        "ico" => Some("ICO"),
+        "pnm" | "pam" | "ppm" | "pgm" | "pbm" => Some("PNM"),
+        _ => None,
+    }
+}
+
+impl fmt::Display for TargetFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Lifecycle of one job. Failures keep their message for the status column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobStatus {
@@ -174,6 +580,7 @@ pub struct JobEntry {
     pub source: PathBuf,
     pub target: PathBuf,
     pub kind: JobMediaKind,
+    pub format: TargetFormat,
     pub backend: BackendChoice,
     pub status: JobStatus,
     /// Integer percent in `0..=100` (avoids float equality in tests).
@@ -188,6 +595,7 @@ impl JobEntry {
         source: PathBuf,
         target: PathBuf,
         kind: JobMediaKind,
+        format: TargetFormat,
         backend: BackendChoice,
     ) -> Self {
         let name = source.file_name().map_or_else(
@@ -200,6 +608,7 @@ impl JobEntry {
             source,
             target,
             kind,
+            format,
             backend,
             status: JobStatus::Queued,
             progress: 0,
@@ -316,6 +725,7 @@ mod tests {
             PathBuf::from("/tmp/clip.png"),
             PathBuf::from("/tmp/out/clip.webp"),
             JobMediaKind::Image,
+            TargetFormat::Webp,
             BackendChoice::Auto,
         );
         assert_eq!(entry.name, "clip.png");
@@ -323,6 +733,97 @@ mod tests {
         assert_eq!(entry.progress, 0);
         assert_eq!(JobEntry::clamped_progress(250), 100);
         assert_eq!(entry.status.label(), "Queued");
+        assert_eq!(entry.format, TargetFormat::Webp);
+    }
+
+    #[test]
+    fn target_catalog_is_complete_and_category_safe() {
+        assert_eq!(TargetFormat::ALL.len(), 33);
+        assert_eq!(TargetFormat::IMAGE_FORMATS.len(), 12);
+        assert_eq!(TargetFormat::AUDIO_FORMATS.len(), 9);
+        assert_eq!(TargetFormat::VIDEO_TARGETS.len(), 21);
+        assert_eq!(
+            TargetFormat::for_source_kind(JobMediaKind::Image),
+            TargetFormat::IMAGE_FORMATS
+        );
+        assert_eq!(
+            TargetFormat::for_source_kind(JobMediaKind::Audio),
+            TargetFormat::AUDIO_FORMATS
+        );
+        assert_eq!(
+            TargetFormat::for_source_kind(JobMediaKind::Video),
+            TargetFormat::VIDEO_TARGETS
+        );
+
+        assert!(
+            TargetFormat::IMAGE_FORMATS
+                .iter()
+                .all(|format| format.validate_for_source(JobMediaKind::Image).is_ok())
+        );
+        assert!(
+            TargetFormat::AUDIO_FORMATS
+                .iter()
+                .all(|format| format.validate_for_source(JobMediaKind::Audio).is_ok())
+        );
+        assert!(
+            TargetFormat::VIDEO_TARGETS
+                .iter()
+                .all(|format| format.validate_for_source(JobMediaKind::Video).is_ok())
+        );
+        assert!(
+            TargetFormat::AUDIO_FORMATS
+                .iter()
+                .all(|format| format.validate_for_source(JobMediaKind::Image).is_err())
+        );
+        assert!(
+            TargetFormat::VIDEO_TARGETS
+                .iter()
+                .filter(|format| format.video().is_some())
+                .all(|format| format.validate_for_source(JobMediaKind::Audio).is_err())
+        );
+    }
+
+    #[test]
+    fn target_extensions_and_labels_come_from_domain_formats() {
+        assert_eq!(TargetFormat::Jpeg.extension(), "jpg");
+        assert_eq!(TargetFormat::Tiff.extension(), "tiff");
+        assert_eq!(TargetFormat::Alac.extension(), "m4a");
+        assert_eq!(TargetFormat::Apng.extension(), "apng");
+        assert_eq!(TargetFormat::AnimatedGif.label(), "Animated GIF");
+        assert_eq!(TargetFormat::AnimatedWebp.label(), "Animated WebP");
+        assert_eq!(TargetFormat::Apng.label(), "APNG");
+        assert_eq!(TargetFormat::AnimatedJxl.label(), "Animated JXL");
+        assert_eq!(TargetFormat::AnimatedAvif.label(), "Animated AVIF");
+        assert_eq!(TargetFormat::AnimatedHeic.label(), "Animated HEIC");
+        assert_eq!(
+            TargetFormat::Wav.label_for(JobMediaKind::Video),
+            "WAV (Extract audio)"
+        );
+        assert_eq!(TargetFormat::Wav.label_for(JobMediaKind::Audio), "WAV");
+    }
+
+    #[test]
+    fn path_aware_compatibility_errors_name_both_formats() {
+        let error = match TargetFormat::Wav
+            .validate_for_source_path(JobMediaKind::Image, Path::new("source.webp"))
+        {
+            Ok(()) => "compatibility validation unexpectedly succeeded".to_owned(),
+            Err(error) => error,
+        };
+        assert_eq!(error, "Cannot convert WebP (image) to WAV (audio)");
+
+        let generic = match TargetFormat::Wav.validate_for_source(JobMediaKind::Image) {
+            Ok(()) => "compatibility validation unexpectedly succeeded".to_owned(),
+            Err(error) => error,
+        };
+        assert_eq!(generic, "Cannot convert image to WAV (audio)");
+        let unknown_extension = match TargetFormat::Wav
+            .validate_for_source_path(JobMediaKind::Image, Path::new("source.unknown"))
+        {
+            Ok(()) => "compatibility validation unexpectedly succeeded".to_owned(),
+            Err(error) => error,
+        };
+        assert_eq!(unknown_extension, generic);
     }
 
     #[test]
