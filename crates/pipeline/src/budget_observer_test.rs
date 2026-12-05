@@ -928,7 +928,11 @@ impl ExecutionObserver for PairProbe {
     }
 }
 
-fn assert_intra_progress(seen: &[(u64, Option<u64>)], total: u64) {
+/// Asserts strictly monotonic completion, every report carrying `Some(total)`,
+/// and a final `(total, Some(total))`. Unlike `assert_intra_progress`, this does
+/// not require an intermediate update: with multiple workers, completion 2 can
+/// be reported before 1 and the monotonic gate suppresses the intermediate.
+fn assert_progress_monotonic_final(seen: &[(u64, Option<u64>)], total: u64) {
     assert_ne!(seen, &[], "observer received no progress");
     assert!(
         seen.windows(2).all(|pair| pair[0].0 < pair[1].0),
@@ -938,12 +942,16 @@ fn assert_intra_progress(seen: &[(u64, Option<u64>)], total: u64) {
         seen.iter().all(|&(_, t)| t == Some(total)),
         "intra-file reports must carry the file total: {seen:?}"
     );
+    assert_eq!(seen.last().map(|&(completed, _)| completed), Some(total));
+}
+
+fn assert_intra_progress(seen: &[(u64, Option<u64>)], total: u64) {
+    assert_progress_monotonic_final(seen, total);
     assert!(
         seen.iter()
             .any(|&(completed, _)| completed > 0 && completed < total),
         "no intermediate update before the file total: {seen:?}"
     );
-    assert_eq!(seen.last().map(|&(completed, _)| completed), Some(total));
 }
 
 /// Builds the canonical WAV layout the probe would have attached, so the
@@ -1009,7 +1017,9 @@ fn single_file_stack_reports_intra_file_progress() -> Result<(), Box<dyn Error>>
             VideoQuality::new(90)?,
             AnimationLoop::Times(NonZeroU16::new(1).ok_or("nonzero")?),
         ),
-        NonZeroUsize::new(2).ok_or("nonzero")?,
+        // One worker guarantees an intermediate update: with two, completion 2
+        // can overtake 1 and the monotonic gate suppresses the middle report.
+        NonZeroUsize::new(1).ok_or("nonzero")?,
     )?;
     let observer = PairProbe::default();
     execute_frame_sequence_with_observer(&plan, &observer)?;
@@ -1022,6 +1032,7 @@ fn intra_extraction_plan(
     root: &Path,
     selection: FrameSelection,
     range: FrameRange,
+    workers: NonZeroUsize,
 ) -> Result<FrameExtractionPlan, Box<dyn Error>> {
     Ok(FrameExtractionPlan::new(
         source,
@@ -1032,12 +1043,15 @@ fn intra_extraction_plan(
         ImageExecutionMode::resolve_cpu(ImageOutputFormat::Png, None)?,
         selection,
         range,
-        NonZeroUsize::new(2).ok_or("nonzero")?,
+        workers,
     )?)
 }
 
 #[test]
 fn single_file_frames_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
+    // One worker makes the intermediate update deterministic: with two workers
+    // on a two-frame range, completion 2 can overtake 1 and the monotonic gate
+    // suppresses the middle report.
     let root = temp_dir("intra-frames")?;
     let source = root.join("source.mkv");
     write_video(&source, VideoContainerFormat::Mkv, 4)?;
@@ -1047,6 +1061,7 @@ fn single_file_frames_reports_intra_file_progress() -> Result<(), Box<dyn Error>
         &root,
         FrameSelection::All,
         FrameRange::new(0, None)?,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
     )?;
     execute_frame_extraction_with_observer(&plan, &observer)?;
     assert_intra_progress(&observer.reports(), 4);
@@ -1061,11 +1076,33 @@ fn single_file_frames_reports_intra_file_progress() -> Result<(), Box<dyn Error>
         &ranged,
         FrameSelection::Every(NonZeroU32::new(2).ok_or("nonzero")?),
         FrameRange::new(2, Some(5))?,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
     )?;
     let observer = PairProbe::default();
     execute_frame_extraction_with_observer(&plan, &observer)?;
     assert_intra_progress(&observer.reports(), 2);
     let _ = source;
+    Ok(())
+}
+
+/// Parallel extraction must still end at `(total, Some(total))` with monotonic
+/// reports. An intermediate update is deliberately not required: completion 2
+/// can be reported before 1, and the monotonic gate suppresses the middle one.
+#[test]
+fn parallel_frames_reports_monotonic_completion() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-frames-parallel")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 4)?;
+    let plan = intra_extraction_plan(
+        source,
+        &root,
+        FrameSelection::All,
+        FrameRange::new(0, None)?,
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+    )?;
+    let observer = PairProbe::default();
+    execute_frame_extraction_with_observer(&plan, &observer)?;
+    assert_progress_monotonic_final(&observer.reports(), 4);
     Ok(())
 }
 

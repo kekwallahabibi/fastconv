@@ -1734,6 +1734,58 @@ impl<S: Source> Source for EofTolerantFlacSource<S> {
     }
 }
 
+/// Reports frames actually consumed from a FLAC source at the read boundary.
+/// Reporting the probed total up front would show 100% throughout encoding and
+/// leave `finish()` unable to correct it (the monotonic gate suppresses it).
+struct ProgressFlacSource<'p, 'a, S, O: ExecutionObserver> {
+    inner: S,
+    progress: Option<&'p ThrottledProgress<'a, O>>,
+    frames_done: u64,
+}
+
+impl<'p, 'a, S: Source, O: ExecutionObserver> ProgressFlacSource<'p, 'a, S, O> {
+    fn new(inner: S, progress: Option<&'p ThrottledProgress<'a, O>>) -> Self {
+        Self {
+            inner,
+            progress,
+            frames_done: 0,
+        }
+    }
+}
+
+impl<S: Source, O: ExecutionObserver> Source for ProgressFlacSource<'_, '_, S, O> {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+
+    fn bits_per_sample(&self) -> usize {
+        self.inner.bits_per_sample()
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.inner.sample_rate()
+    }
+
+    fn len_hint(&self) -> Option<usize> {
+        self.inner.len_hint()
+    }
+
+    fn read_samples<F: Fill>(
+        &mut self,
+        block_size: usize,
+        dest: &mut F,
+    ) -> Result<usize, SourceError> {
+        let frames = self.inner.read_samples(block_size, dest)?;
+        self.frames_done = self
+            .frames_done
+            .saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
+        if let Some(progress) = self.progress {
+            progress.update(self.frames_done);
+        }
+        Ok(frames)
+    }
+}
+
 /// Encodes a validated FLAC `Source` into native FLAC component frames shared
 /// by the native `.flac` writer and the Xiph Ogg-FLAC mapper.
 fn build_flac_stream<S: Source>(
@@ -2958,11 +3010,6 @@ fn convert_pcm_wav_to_flac<O: ExecutionObserver>(
     progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<u64, PipelineError> {
     buf.reset();
-    // The FLAC encoder pulls from a source it owns, so the only safe boundary
-    // is the probed frame count; `finish()` publishes the final value.
-    if let Some(progress) = progress {
-        progress.update(u64::try_from(stream.total_samples).unwrap_or(u64::MAX));
-    }
     encode_staged(item, observer, |temp| {
         let PcmWavStream {
             reader,
@@ -2986,6 +3033,7 @@ fn convert_pcm_wav_to_flac<O: ExecutionObserver>(
         };
         let failed = Arc::new(AtomicBool::new(false));
         let source = EofTolerantFlacSource::new(source, Arc::clone(&failed));
+        let source = ProgressFlacSource::new(source, progress);
         if mode == AudioExecutionMode::CpuOggFlac {
             encode_ogg_flac_from_source(temp, source, batch_workers, Some(&failed))
         } else {

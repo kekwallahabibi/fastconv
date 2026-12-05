@@ -4073,7 +4073,7 @@ fn copy_track<O: ExecutionObserver>(
     tracks: &mut [Option<ContainerTrack>],
     packets: &mut Vec<ContainerPacket>,
     progress: Option<&ThrottledProgress<'_, O>>,
-    packets_done: &mut u64,
+    work_done: &AtomicU64,
 ) -> Result<(), PipelineError> {
     // Compatibility was already checked in `transcode_file` before any worker
     // started; do not validate the same codec/format pair twice here.
@@ -4088,8 +4088,10 @@ fn copy_track<O: ExecutionObserver>(
     for packet in &mut copied {
         packet.track = new_index;
         if let Some(progress) = progress {
-            *packets_done = packets_done.saturating_add(1);
-            progress.update(*packets_done);
+            // One file-wide counter: copied packets and decoded/encoded frames
+            // must advance the same progress bar, not restart per track.
+            let done = work_done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            progress.update(done);
         }
     }
     if let Some(origin) = rebase {
@@ -4370,10 +4372,19 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
     };
     let mut temporal_state = temporal.new_state_for_fps(src_fps)?;
     let emitted_frames = std::cell::Cell::new(0_u64);
+    let mut consumed_frames = 0_u64;
     let mut next_emission =
         |source_pts_us: i64, duration_us: u64| -> Result<Option<TemporalEmission>, PipelineError> {
             if observer.is_cancelled() {
                 return Err(PipelineError::Cancelled);
+            }
+            // Every decoded source frame advances file progress, whether or
+            // not the temporal filter emits one. This also covers the no-op
+            // temporal filter used by plain animation conversions, and keeps
+            // the count in the same (source-frame) units as the file total.
+            if let Some(progress) = progress {
+                consumed_frames = consumed_frames.saturating_add(1);
+                progress.update(consumed_frames);
             }
             if temporal_active {
                 // `--trim` compares against the shared file timeline, so feed
@@ -4387,9 +4398,6 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
                             .get()
                             .saturating_add(u64::from(emission.count())),
                     );
-                    if let Some(progress) = progress {
-                        progress.update(emitted_frames.get());
-                    }
                 }
                 Ok(Some(emission))
             } else {
@@ -4519,9 +4527,6 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
         });
     }
     staging.commit_if(observer)?;
-    if let Some(progress) = progress {
-        progress.update(written);
-    }
     // Animation output decodes frames even though it has no video encode job.
     decoded_video.push(item.decode_mode());
     Ok((written, input_size(source), input_size(target), None))
@@ -4939,13 +4944,16 @@ fn transcode_file<
     let format = item.output_format();
     let media = demux_video(source, item.input_format())?;
     // Single-file batches with an active observer get frame/packet-level
-    // progress; multi-item batches keep item-level reporting only.
-    let intra_storage = intra_reporter.map(|reporter| {
-        ThrottledProgress::new(
-            reporter,
-            u64::try_from(media.packets.len()).unwrap_or(u64::MAX),
-        )
-    });
+    // progress; multi-item batches keep item-level reporting only. Temporal
+    // retiming changes the frame/packet count, so a demux-derived total would
+    // clamp progress at a misleading value — leave it unknown in that case.
+    let intra_total = if temporal.is_active() {
+        0
+    } else {
+        u64::try_from(media.packets.len()).unwrap_or(u64::MAX)
+    };
+    let intra_storage =
+        intra_reporter.map(|reporter| ThrottledProgress::new(reporter, intra_total));
     let intra_progress = intra_storage.as_ref();
     // One file-level origin for every track: a temporal clock must see the
     // same file-relative position on the animation path as on the video path.
@@ -5144,7 +5152,9 @@ fn transcode_file<
     let mut audio_jobs: Vec<AudioJob> = Vec::new();
     let mut video_jobs = Vec::new();
 
-    let mut packets_done = 0_u64;
+    // Shared by copied packets and video decode/encode callbacks so intra-file
+    // progress is cumulative across every track of this one file.
+    let work_done = AtomicU64::new(0);
     for (index, source_track) in media.tracks.iter().enumerate() {
         let track_packets = std::mem::take(&mut per_track[index]);
         let new_index = index;
@@ -5168,7 +5178,7 @@ fn transcode_file<
                     &mut tracks,
                     &mut packets,
                     intra_progress,
-                    &mut packets_done,
+                    &work_done,
                 )?,
                 VideoTrackAction::Encode(mode) => {
                     video_jobs.push(VideoEncodeJob {
@@ -5191,7 +5201,7 @@ fn transcode_file<
                     &mut tracks,
                     &mut packets,
                     intra_progress,
-                    &mut packets_done,
+                    &work_done,
                 )?,
                 AudioTrackAction::Encode(config) => {
                     audio_jobs.push(AudioJob::Source(AudioEncodeJob {
@@ -5216,7 +5226,7 @@ fn transcode_file<
                 &mut tracks,
                 &mut packets,
                 intra_progress,
-                &mut packets_done,
+                &work_done,
             )?,
         }
     }
@@ -5411,9 +5421,6 @@ fn transcode_file<
             drop(audio_tx);
 
             let mut frames_processed = 0_u64;
-            // NVENC reports one drained picture per callback; `Cell` lets both
-            // decode-mode arms share the counter without an atomic in hot loops.
-            let gpu_frames_done = std::cell::Cell::new(0_u64);
             let mut hardware_device = None;
             let mut video_error = None;
             'video: for job in &video_jobs {
@@ -5447,9 +5454,10 @@ fn transcode_file<
                                         if observer.is_cancelled() {
                                             return Err(PipelineError::Cancelled);
                                         }
-                                        let done = gpu_frames_done.get().saturating_add(1);
-                                        gpu_frames_done.set(done);
                                         if let Some(progress) = intra_progress {
+                                            let done = work_done
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .saturating_add(1);
                                             progress.update(done);
                                         }
                                         drain_audio_nonblocking(
@@ -5481,9 +5489,10 @@ fn transcode_file<
                                         if observer.is_cancelled() {
                                             return Err(PipelineError::Cancelled);
                                         }
-                                        let done = gpu_frames_done.get().saturating_add(1);
-                                        gpu_frames_done.set(done);
                                         if let Some(progress) = intra_progress {
+                                            let done = work_done
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .saturating_add(1);
                                             progress.update(done);
                                         }
                                         drain_audio_nonblocking(
@@ -5774,7 +5783,9 @@ fn transcode_file<
                                 encoder.charge_external_bytes(combined_working_bytes)?;
                                 decoded_frames = decoded_frames.saturating_add(1);
                                 if let Some(progress) = intra_progress {
-                                    progress.update(decoded_frames);
+                                    let done =
+                                        work_done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                                    progress.update(done);
                                 }
                                 if decoded_frames.is_multiple_of(16) {
                                     drain_audio_nonblocking(
@@ -8514,7 +8525,7 @@ mod tests {
             &mut tracks,
             &mut out,
             None::<&crate::observer::ThrottledProgress<'_, crate::observer::NoopObserver>>,
-            &mut 0_u64,
+            &AtomicU64::new(0),
         )?;
         assert_eq!(tracks.len(), 1);
         assert_eq!(

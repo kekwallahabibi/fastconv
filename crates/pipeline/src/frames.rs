@@ -944,14 +944,24 @@ fn expected_selection_count<I: Iterator<Item = i64>>(
         FrameSelection::All => bounded,
         FrameSelection::Every(n) => bounded.div_ceil(u64::from(n.get())),
         FrameSelection::TargetFps(_) => {
-            // Replay the selector's exact clock over the in-range frames.
+            // The decoder emits in presentation order: with B-frames the
+            // demuxer's decode-order timestamps must be sorted by PTS before
+            // replaying the selector clock, or the estimate undercounts and
+            // clamps progress at a total the decoder later exceeds.
+            let mut presentation_pts: Vec<i64> = pts.collect();
+            presentation_pts.sort_unstable();
             let mut selector = Selector::new(mode, start);
             let limit = usize::try_from(bounded).unwrap_or(usize::MAX);
-            // Skip packets before the inclusive range start: the first
+            // Skip frames before the inclusive range start: the first
             // timestamp the selector sees must be that of frame `start`.
             let skip = usize::try_from(start).unwrap_or(usize::MAX);
             let mut count = 0_u64;
-            for (offset, pts_us) in pts.skip(skip).take(limit).enumerate() {
+            for (offset, pts_us) in presentation_pts
+                .into_iter()
+                .skip(skip)
+                .take(limit)
+                .enumerate()
+            {
                 let index = start.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
                 if range.is_past_end(index) {
                     break;
@@ -2611,6 +2621,18 @@ mod tests {
             (0..10_i64).map(|index| index * 20_000),
         );
         assert!(timed > 0 && timed <= 5, "time-based count was {timed}");
+        // B-frame reordering: decode-order PTS must be estimated in the
+        // decoder's presentation (emission) order, not demux order.
+        let reordered = expected_selection_count(
+            4,
+            FrameRange::new(0, None)?,
+            FrameSelection::target_fps(25.0)?,
+            [0_i64, 120_000, 40_000, 80_000].into_iter(),
+        );
+        assert_eq!(
+            reordered, 4,
+            "time-based estimate ignored presentation order"
+        );
         Ok(())
     }
 
