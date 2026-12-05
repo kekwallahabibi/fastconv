@@ -254,8 +254,17 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
 
     let mut position = 8_u64;
     for _ in 0..4096 {
-        if position.saturating_add(8) > length || position > SCAN_CAP {
-            return Ok(false);
+        if position > SCAN_CAP {
+            return Err(invalid_animation_probe(
+                path,
+                "APNG animation scan exceeded its byte budget",
+            ));
+        }
+        if position.saturating_add(8) > length {
+            return Err(invalid_animation_probe(
+                path,
+                "PNG chunk header is truncated",
+            ));
         }
         let mut header = [0_u8; 8];
         file.read_exact(&mut header)
@@ -277,6 +286,10 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
             // matching the probe crate's `png_frame_count(&bytes) > 1` contract.
             return Ok(u32::from_be_bytes(frames) > 1);
         }
+        if &header[4..] == b"IEND" {
+            // A completed scan that reaches IEND without acTL is a still image.
+            return Ok(false);
+        }
         let next = position
             .checked_add(12)
             .and_then(|value| value.checked_add(chunk_length))
@@ -291,7 +304,12 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
             .map_err(|source| io_error(path, source))?;
         position = next;
     }
-    Ok(false)
+    // Exhausting either budget never proves the file is a still image: the
+    // animation header may be just beyond the last chunk examined.
+    Err(invalid_animation_probe(
+        path,
+        "APNG animation scan exceeded its chunk budget",
+    ))
 }
 
 fn gif_has_multiple_frames(path: &Path) -> Result<bool, InputError> {
@@ -361,7 +379,12 @@ fn webp_declares_animation(path: &Path) -> Result<bool, InputError> {
             ));
         }
     }
-    Ok(false)
+    // Same invariant as the APNG scan: exhausting the chunk budget cannot prove
+    // the file has no animation signal.
+    Err(invalid_animation_probe(
+        path,
+        "WebP animation scan exceeded its chunk budget",
+    ))
 }
 
 /// Look for an ISOBMFF brand in the `ftyp` box of the first 4 KiB of a file.
@@ -952,6 +975,24 @@ mod tests {
     }
 
     #[test]
+    fn webp_scan_budget_exhaustion_is_an_error_not_a_still() -> TestResult {
+        let dir = TempDir::new()?;
+        let late = dir.path().join("late.webp");
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        for _ in 0..64 {
+            bytes.extend_from_slice(b"JUNK");
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"ANIM");
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        fs::write(&late, bytes)?;
+        assert!(webp_declares_animation(&late).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn apng_animation_requires_more_than_one_frame() -> TestResult {
         let dir = TempDir::new()?;
         let still = dir.path().join("one-frame.png");
@@ -960,6 +1001,48 @@ mod tests {
         let animated = dir.path().join("two-frames.png");
         write_apng_with_frames(&animated, 2)?;
         assert!(apng_declares_animation(&animated)?);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_png_scan_without_actl_is_a_still_image() -> TestResult {
+        let dir = TempDir::new()?;
+        let still = dir.path().join("still.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = vec![0_u8; 13];
+        ihdr[0..4].copy_from_slice(&2_u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2_u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        bytes.extend_from_slice(&png_chunk(*b"IHDR", &ihdr));
+        bytes.extend_from_slice(&png_chunk(*b"IEND", &[]));
+        fs::write(&still, bytes)?;
+        assert!(!apng_declares_animation(&still)?);
+        Ok(())
+    }
+
+    #[test]
+    fn apng_scan_budget_exhaustion_is_an_error_not_a_still() -> TestResult {
+        let dir = TempDir::new()?;
+        let late = dir.path().join("late-apng.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = vec![0_u8; 13];
+        ihdr[0..4].copy_from_slice(&2_u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2_u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        bytes.extend_from_slice(&png_chunk(*b"IHDR", &ihdr));
+        // The scanner examines 4096 chunks; put acTL immediately beyond that.
+        for _ in 0..4095 {
+            bytes.extend_from_slice(&png_chunk(*b"tEXt", &[]));
+        }
+        let mut actl = Vec::with_capacity(8);
+        actl.extend_from_slice(&2_u32.to_be_bytes());
+        actl.extend_from_slice(&0_u32.to_be_bytes());
+        bytes.extend_from_slice(&png_chunk(*b"acTL", &actl));
+        bytes.extend_from_slice(&png_chunk(*b"IEND", &[]));
+        fs::write(&late, bytes)?;
+        assert!(apng_declares_animation(&late).is_err());
         Ok(())
     }
 

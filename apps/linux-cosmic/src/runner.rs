@@ -192,6 +192,26 @@ fn decode_for(has_spatial: bool) -> HardwareDecodeBackend {
     }
 }
 
+/// Pixel alignment of an output container's default video codec.
+///
+/// Must mirror `fastconv_filters::video_codec_limits` (used by plan validation):
+/// only 4:2:0 video requires even dimensions; animation and MJPEG codecs do not.
+fn video_alignment(container: VideoContainerFormat) -> u32 {
+    match container.default_video_codec() {
+        TargetVideoCodec::H264
+        | TargetVideoCodec::Hevc
+        | TargetVideoCodec::Av1
+        | TargetVideoCodec::Vp9 => 2,
+        TargetVideoCodec::Mjpeg
+        | TargetVideoCodec::Gif
+        | TargetVideoCodec::Webp
+        | TargetVideoCodec::Apng
+        | TargetVideoCodec::Jxl
+        | TargetVideoCodec::Avif
+        | TargetVideoCodec::Heic => 1,
+    }
+}
+
 /// Reject an explicit NVENC request that this build or media kind cannot honour.
 fn validate_nvenc_request(request: &JobRequest) -> Result<(), PipelineError> {
     if request.backend != BackendChoice::Nvenc {
@@ -485,7 +505,7 @@ fn execute_video_job(
     crate::fx_bridge::validate_video(parsed, &plan, &request.target, decode)
         .map_err(|err| decode_error(&request.source, err.to_string()))?;
     let spatial = parsed.image_chain();
-    let alignment = 2;
+    let alignment = video_alignment(container);
     let temporal_filter = parsed
         .temporal()
         .map_err(|err| decode_error(&request.source, err.to_string()))?;
@@ -662,6 +682,30 @@ mod tests {
     fn spatial_filters_select_cpu_decode_without_touching_the_encoder() {
         assert_eq!(decode_for(true), HardwareDecodeBackend::Cpu);
         assert_eq!(decode_for(false), HardwareDecodeBackend::Auto);
+    }
+
+    #[test]
+    fn video_alignment_matches_plan_validation_codec_rules() {
+        for container in [
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mkv,
+            VideoContainerFormat::Webm,
+            VideoContainerFormat::Mov,
+            VideoContainerFormat::Avi,
+            VideoContainerFormat::Ts,
+        ] {
+            assert_eq!(video_alignment(container), 2, "{container:?}");
+        }
+        for container in [
+            VideoContainerFormat::Gif,
+            VideoContainerFormat::Webp,
+            VideoContainerFormat::Apng,
+            VideoContainerFormat::Jxl,
+            VideoContainerFormat::Avif,
+            VideoContainerFormat::Heic,
+        ] {
+            assert_eq!(video_alignment(container), 1, "{container:?}");
+        }
     }
 
     #[test]
@@ -970,6 +1014,30 @@ mod tests {
             fastconv_probe::probe_video(&target)
                 .map_err(|error| format!("{format:?} output did not probe: {error}"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn animated_target_accepts_an_odd_exact_scale() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("two-frames.gif");
+        crate::test_support::write_tiny_animated_gif(&source)?;
+        let target = dir.path().join("scaled.gif");
+        let request = JobRequest {
+            source,
+            target: target.clone(),
+            kind: JobMediaKind::Video,
+            backend: BackendChoice::Cpu,
+            format: TargetFormat::AnimatedGif,
+            fx: FxDraft {
+                scale: "3x3".to_owned(),
+                ..FxDraft::default()
+            },
+        };
+        // Plan validation allows 3x3 for the GIF codec, so execution must use
+        // the same alignment instead of the 4:2:0 even-dimension rule.
+        execute_job(&request, &GuiExecutionObserver::new())?;
+        assert!(std::fs::metadata(&target)?.len() > 0);
         Ok(())
     }
 
