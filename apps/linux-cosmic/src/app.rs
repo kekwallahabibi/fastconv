@@ -2333,6 +2333,13 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 "Stack encoding is already running".clone_into(&mut state.stack_status);
                 return Task::none();
             }
+            // A pending folder scan or file batch can still change the frame
+            // list; encoding now would clone an incomplete draft.
+            if state.stack_intake_next != state.stack_intake_seq {
+                "Wait for folder intake to finish before encoding"
+                    .clone_into(&mut state.stack_status);
+                return Task::none();
+            }
             if let Err(error) = state.stack.validate() {
                 format!("Invalid stack options: {error}").clone_into(&mut state.stack_status);
                 return Task::none();
@@ -3342,14 +3349,19 @@ fn stack_view(state: &Gui) -> Element<'_, Message> {
             .align_y(iced::alignment::Vertical::Center),
         );
 
+    let intake_settled = state.stack_intake_next == state.stack_intake_seq;
     let start = if state.stack_running {
         button(text("Encoding…").size(13))
             .padding([7, 14])
             .style(theme::start_button)
-    } else {
+    } else if intake_settled {
         button(text("Encode stack").size(13))
             .padding([7, 14])
             .on_press(Message::StackStart)
+            .style(theme::start_button)
+    } else {
+        button(text("Waiting for frames…").size(13))
+            .padding([7, 14])
             .style(theme::start_button)
     };
     body = body.push(row![start].spacing(8));
@@ -5696,6 +5708,48 @@ mod tests {
             },
         );
         assert_eq!(gui.stack.sources, vec![folder_image, loose_image]);
+        Ok(())
+    }
+
+    #[test]
+    fn stack_start_waits_for_pending_intake() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let seed = dir.path().join("seed.png");
+        crate::test_support::write_tiny_png(&seed, 2, 2)?;
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        crate::test_support::write_tiny_png(&folder.join("extra.png"), 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let _task = update(
+            &mut gui,
+            Message::StackTargetText(dir.path().join("out.gif").to_string_lossy().into_owned()),
+        );
+        let _task = update(&mut gui, Message::StackAddSource(seed));
+        assert_eq!(gui.stack.sources.len(), 1);
+
+        let seq = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder.clone()));
+        assert_ne!(gui.stack_intake_next, gui.stack_intake_seq);
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(!gui.stack_running);
+        assert!(gui.stack_status.contains("intake"), "{}", gui.stack_status);
+
+        let scanned = stack::scan_image_folder_with_limit(&folder, stack::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.stack_folder_generation;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq,
+                path: folder,
+                scanned: Ok(scanned),
+            },
+        );
+        assert_eq!(gui.stack_intake_next, gui.stack_intake_seq);
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(gui.stack_running, "{}", gui.stack_status);
         Ok(())
     }
 
