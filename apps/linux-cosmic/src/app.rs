@@ -14,6 +14,8 @@ use iced::widget::{
 };
 use iced::{ContentFit, Element, Length, Size, Subscription, Task, Theme, window};
 
+use fastconv_domain::{GpuBackend, TargetVideoCodec};
+
 use crate::branding;
 use crate::fx_bridge;
 use crate::icons;
@@ -179,7 +181,11 @@ fn backend_supported(choice: BackendChoice) -> bool {
 /// job is not reserved before the pipeline rejects its explicit GPU choice.
 /// `Auto`/CPU are always legal; explicit GPU is video-transcode only.
 #[must_use]
-fn backend_media_error(job: &JobEntry, video: &VideoOptionsDraft) -> Option<String> {
+fn backend_media_error(
+    job: &JobEntry,
+    video: &VideoOptionsDraft,
+    resolved: Option<TargetVideoCodec>,
+) -> Option<String> {
     let gpu = job.backend.to_gpu_backend()?;
     if job.kind != JobMediaKind::Video || job.format.audio().is_some() {
         return Some(format!(
@@ -193,6 +199,14 @@ fn backend_media_error(job: &JobEntry, video: &VideoOptionsDraft) -> Option<Stri
     let container = job.format.video()?;
     if container.is_animation() || video.vcodec == VideoCodecChoice::Mjpeg {
         return Some(format!("{gpu} has no hardware encoder for this codec"));
+    }
+    if gpu == GpuBackend::Nvenc
+        && let Some(codec) = resolved
+        && !matches!(codec, TargetVideoCodec::H264 | TargetVideoCodec::Hevc)
+    {
+        // Mirrors validate_nvenc_request: NVENC has no VP9/AV1 encoder and a
+        // silent CPU fallback is forbidden.
+        return Some(format!("NVENC does not support the {codec} codec"));
     }
     None
 }
@@ -477,6 +491,7 @@ impl Gui {
             let Some(job) = self.jobs.iter().find(|job| job.id == *id) else {
                 continue;
             };
+            let mut resolved = None;
             match job.kind {
                 JobMediaKind::Image => {
                     if let Some(format) = job.format.image()
@@ -500,8 +515,11 @@ impl Gui {
                             errors.push(err);
                         }
                     } else if let Some(container) = job.format.video() {
-                        if let Err(err) = parse_video(container, &self.options.video) {
-                            errors.push(err);
+                        match parse_video(container, &self.options.video) {
+                            Ok(prepared) => {
+                                resolved = runner::resolved_video_codec(job.format, &prepared);
+                            }
+                            Err(err) => errors.push(err),
                         }
                         if self.options.video.remux {
                             let context = RemuxContext {
@@ -518,7 +536,7 @@ impl Gui {
                     }
                 }
             }
-            if let Some(err) = backend_media_error(job, &self.options.video) {
+            if let Some(err) = backend_media_error(job, &self.options.video, resolved) {
                 errors.push(err);
             }
             if let Err(err) =
@@ -3865,6 +3883,8 @@ mod tests {
         gui.video_format = TargetFormat::Flac;
         // MP3 @ 192 is valid for the standalone Audio target but not for FLAC.
         gui.audio_format = TargetFormat::Mp3;
+        gui.options.audio.rate = AudioRateMode::Bitrate;
+        gui.options.audio.rate_value = "192".to_owned();
         gui.refresh_options();
         assert_eq!(
             gui.options_state, None,
@@ -3894,6 +3914,37 @@ mod tests {
                 .as_ref()
                 .is_some_and(|reason| reason.contains("video only")),
             "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn nvenc_preflight_rejects_codecs_it_cannot_encode() {
+        let mut gui = video_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("in.mkv"),
+            PathBuf::from("out.webm"),
+            JobMediaKind::Video,
+            TargetFormat::Webm,
+            BackendChoice::Nvenc,
+        ));
+        // WebM resolves to VP9 by default, which NVENC cannot encode.
+        let reason = gui.launch_validation_error(&gui.launch_candidates());
+        assert!(
+            reason
+                .as_ref()
+                .is_some_and(|reason| reason.contains("NVENC does not support the VP9 codec")),
+            "{reason:?}"
+        );
+        // H.264 must not hit the codec rejection. A build without NVENC may
+        // still report the unrelated compile-time error.
+        gui.jobs[0].format = TargetFormat::Mp4;
+        gui.options.video.vcodec = VideoCodecChoice::H264;
+        let h264 = gui.launch_validation_error(&gui.launch_candidates());
+        assert!(
+            h264.as_ref()
+                .is_none_or(|reason| !reason.contains("does not support")),
+            "{h264:?}"
         );
     }
 

@@ -177,7 +177,7 @@ fn decode_error(path: &std::path::Path, reason: impl Into<String>) -> PipelineEr
 /// the container's default. Backend and alignment checks must use this value,
 /// not merely the container default (`WebM` + `--vcodec h264` is one example).
 #[must_use]
-fn resolved_video_codec(
+pub(crate) fn resolved_video_codec(
     format: TargetFormat,
     prepared: &crate::options::PreparedVideoOptions,
 ) -> Option<TargetVideoCodec> {
