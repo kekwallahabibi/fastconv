@@ -919,6 +919,52 @@ impl Selector {
     }
 }
 
+/// Predicts how many frames a range/selection will emit from `decoded` frames.
+///
+/// `pts` is only consulted for time-based selectors, whose exact output depends
+/// on timestamps. Returning `0` means "unknown" and suppresses intra-file
+/// totals; a wrong nonzero hint is still safe because the worker reports
+/// `total.max(finished)` and clamps visually to the known frame count.
+fn expected_selection_count<I: Iterator<Item = i64>>(
+    decoded: usize,
+    range: FrameRange,
+    mode: FrameSelection,
+    pts: I,
+) -> u64 {
+    let Some(decoded) = u64::try_from(decoded).ok() else {
+        return 0;
+    };
+    let start = range.start();
+    let available = decoded.saturating_sub(start);
+    let bounded = match range.end() {
+        Some(end) => available.min(end.saturating_sub(start).saturating_add(1)),
+        None => available,
+    };
+    match mode {
+        FrameSelection::All => bounded,
+        FrameSelection::Every(n) => bounded.div_ceil(u64::from(n.get())),
+        FrameSelection::TargetFps(_) => {
+            // Replay the selector's exact clock over the in-range frames.
+            let mut selector = Selector::new(mode, start);
+            let limit = usize::try_from(bounded).unwrap_or(usize::MAX);
+            // Skip packets before the inclusive range start: the first
+            // timestamp the selector sees must be that of frame `start`.
+            let skip = usize::try_from(start).unwrap_or(usize::MAX);
+            let mut count = 0_u64;
+            for (offset, pts_us) in pts.skip(skip).take(limit).enumerate() {
+                let index = start.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
+                if range.is_past_end(index) {
+                    break;
+                }
+                if range.contains(index) && selector.should_emit(index, pts_us) {
+                    count = count.saturating_add(1);
+                }
+            }
+            count
+        }
+    }
+}
+
 /// Converts a validated FPS into a microsecond interval. `fps` is finite and
 /// positive by construction; clamping before the lossy narrowing keeps the
 /// result total and avoids overflow for pathological tiny rates.
@@ -1210,6 +1256,9 @@ struct FrameEmitter<'ctx, 'pool, O: ExecutionObserver> {
     failed: &'ctx AtomicBool,
     /// Cancellation sink shared with encoder workers; checked per frame.
     observer: &'ctx O,
+    /// Expected selected-frame count published for the progress observer;
+    /// `None` in direct-decode tests that have no observer.
+    expected_frames: Option<&'ctx AtomicU64>,
     sequence: u64,
     last_dims: Option<(u32, u32)>,
     /// `None` on the no-filter path; no bytes are charged there.
@@ -1397,6 +1446,24 @@ fn decode_animation<O: ExecutionObserver>(
     let max_avif_frame_bytes = pool.limit / 2;
     #[cfg_attr(not(feature = "img-heic-dec"), allow(unused_variables))]
     let max_heic_frame_bytes = pool.limit / 2;
+    if emitter.observer.is_active()
+        && let Some(total) = emitter.expected_frames
+    {
+        // Animation demuxers expose one packet per frame. This metadata pass
+        // is paid only by an active observer; a demuxer that cannot describe
+        // the container simply leaves the total unknown.
+        if let Ok(media) = demux_video(source, container) {
+            total.store(
+                expected_selection_count(
+                    media.packets.len(),
+                    emitter.range,
+                    emitter.selector.mode,
+                    media.packets.iter().map(|packet| packet.pts),
+                ),
+                Ordering::Release,
+            );
+        }
+    }
     let mut frame_index = 0_u64;
     let mut anim_canvas_hold: Option<ExternalHold<'_>> = None;
     // APNG keeps four full-size decoder buffers live while a frame is emitted
@@ -1635,6 +1702,21 @@ fn decode_video<O: ExecutionObserver>(
         .into_iter()
         .filter(|packet| packet.track == track_index)
         .collect();
+    // Only an active observer pays for the count calculation. The video track
+    // is already demuxed here, so no additional I/O is needed.
+    if emitter.observer.is_active()
+        && let Some(total) = emitter.expected_frames
+    {
+        total.store(
+            expected_selection_count(
+                packets.len(),
+                emitter.range,
+                emitter.selector.mode,
+                packets.iter().map(|packet| packet.pts),
+            ),
+            Ordering::Release,
+        );
+    }
     let mut frame_index = 0_u64;
     // `stream_mjpeg` keeps its decoded RGB buffer alive while the callback
     // packs NV12 and the emission buffers are live. Charge that decoder-owned
@@ -1801,6 +1883,11 @@ struct WorkerContext<'ctx, 'pool, F: SpatialFilter, O: ExecutionObserver> {
     total_bytes: &'ctx AtomicU64,
     /// Number of successfully encoded frames, independent of queue order.
     completed: &'ctx AtomicU64,
+    /// Expected selected-frame count published by the decode thread; zero
+    /// until known, so an unknown total keeps the historical `None` reports.
+    expected_frames: &'ctx AtomicU64,
+    /// Shared high-water mark that caps intra-file reports at ~100 per file.
+    next_report: &'ctx AtomicU64,
     bmp_write_lock: &'ctx Mutex<()>,
     encoder: &'ctx CpuImageEncoder,
     filter: &'ctx F,
@@ -2002,7 +2089,35 @@ fn run_worker<F: SpatialFilter, O: ExecutionObserver>(ctx: &WorkerContext<'_, '_
                 // high-water gate would otherwise stall on a later frame's
                 // larger sequence number.
                 let finished = completed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                ctx.reporter.report(finished, None);
+                // Intra-file reporting is entirely skipped for an inactive
+                // observer. The shared high-water mark keeps the number of
+                // callbacks at ~100 per file even with many worker threads.
+                if ctx.observer.is_active() {
+                    let total = ctx.expected_frames.load(Ordering::Acquire);
+                    let stride = (total / 100).max(1);
+                    let mut next = ctx.next_report.load(Ordering::Acquire);
+                    loop {
+                        if !(finished >= next || (total > 0 && finished >= total)) {
+                            break;
+                        }
+                        match ctx.next_report.compare_exchange_weak(
+                            next,
+                            finished.saturating_add(stride),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                if total > 0 {
+                                    ctx.reporter.report(finished, Some(total.max(finished)));
+                                } else {
+                                    ctx.reporter.report(finished, None);
+                                }
+                                break;
+                            }
+                            Err(actual) => next = actual,
+                        }
+                    }
+                }
             }
             Err(err) => {
                 if !report_worker_error(error_tx, failed, pool, err) {
@@ -2245,6 +2360,10 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
     let active_workers = AtomicUsize::new(workers);
     let total_bytes = AtomicU64::new(0);
     let completed = AtomicU64::new(0);
+    // Published by the decode thread once it knows how many frames the
+    // range/selection will emit; zero until then means "total unknown".
+    let expected_frames = AtomicU64::new(0);
+    let next_report = AtomicU64::new(1);
     let filter_charge = AtomicUsize::new(0);
     let resolve_target = |width, height| filter.target_dimensions(width, height);
     let filter_workspace = |src_width: u32, src_height: u32, dst_width: u32, dst_height: u32| {
@@ -2287,6 +2406,8 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
                     reporter: &reporter,
                     total_bytes: &total_bytes,
                     completed: &completed,
+                    expected_frames: &expected_frames,
+                    next_report: &next_report,
                     bmp_write_lock: &bmp_write_lock,
                     encoder: &encoder,
                     filter,
@@ -2323,6 +2444,7 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
             error_rx: &error_rx,
             failed: &failed,
             observer: ctx.observer,
+            expected_frames: Some(&expected_frames),
             sequence: 0,
             last_dims: None,
             filter_admission,
@@ -2405,9 +2527,9 @@ mod tests {
         EncodedDims, FilterAdmission, FrameEmitter, FrameExtractionPlan, FrameJob,
         LeaseReservation, MAX_IN_FLIGHT_BYTES, PipelineError, PixelPool, Selector, WorkerExitGuard,
         compact_cropped_rgb, copy_cropped_rows, decode_animation, decode_video,
-        execute_frame_extraction, execute_frame_extraction_with_filter, filter_budget,
-        filter_worker_limit, frame_byte_len, frame_error, frame_reserve_bytes, output_dimensions,
-        publish_encoded_dims,
+        execute_frame_extraction, execute_frame_extraction_with_filter, expected_selection_count,
+        filter_budget, filter_worker_limit, frame_byte_len, frame_error, frame_reserve_bytes,
+        output_dimensions, publish_encoded_dims,
     };
     use crate::decode::DecodedPixelFormat;
     use crate::filter_hook::NoopSpatialFilter;
@@ -2443,6 +2565,53 @@ mod tests {
         let path = env::temp_dir().join(format!("fastconv-frames-{label}-{}-{id}", process::id()));
         fs::create_dir_all(&path)?;
         Ok(path)
+    }
+
+    #[test]
+    fn expected_selection_count_handles_ranges_every_nth_and_time_selectors()
+    -> Result<(), Box<dyn Error>> {
+        let no_pts = std::iter::empty::<i64>();
+        assert_eq!(
+            expected_selection_count(10, FrameRange::new(0, None)?, FrameSelection::All, no_pts),
+            10
+        );
+        assert_eq!(
+            expected_selection_count(
+                10,
+                FrameRange::new(2, Some(5))?,
+                FrameSelection::All,
+                std::iter::empty()
+            ),
+            4
+        );
+        assert_eq!(
+            expected_selection_count(
+                10,
+                FrameRange::new(2, Some(5))?,
+                FrameSelection::Every(NonZeroU32::new(2).ok_or("nonzero")?),
+                std::iter::empty()
+            ),
+            2
+        );
+        assert_eq!(
+            expected_selection_count(
+                10,
+                FrameRange::new(20, None)?,
+                FrameSelection::All,
+                std::iter::empty()
+            ),
+            0
+        );
+        // Time-based replay must start at the range's first frame, and a
+        // bounded range can never produce more frames than its length.
+        let timed = expected_selection_count(
+            10,
+            FrameRange::new(4, Some(8))?,
+            FrameSelection::target_fps(25.0)?,
+            (0..10_i64).map(|index| index * 20_000),
+        );
+        assert!(timed > 0 && timed <= 5, "time-based count was {timed}");
+        Ok(())
     }
 
     fn solid_frames(count: u32, width: u32, height: u32) -> Vec<Yuv420Frame> {
@@ -3099,6 +3268,7 @@ mod tests {
                 error_rx: &error_rx,
                 failed: &failed,
                 observer: &NoopObserver,
+                expected_frames: None,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3639,6 +3809,7 @@ mod tests {
                 error_rx: &error_rx,
                 failed: &failed,
                 observer: &NoopObserver,
+                expected_frames: None,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3665,6 +3836,7 @@ mod tests {
             error_rx: &error_rx,
             failed: &failed,
             observer: &NoopObserver,
+            expected_frames: None,
             sequence: 0,
             last_dims: None,
             filter_admission: None,
@@ -3719,6 +3891,7 @@ mod tests {
                 error_rx: &error_rx,
                 failed: &failed,
                 observer: &NoopObserver,
+                expected_frames: None,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3796,6 +3969,7 @@ mod tests {
                 error_rx: &error_rx,
                 failed: &failed,
                 observer: &NoopObserver,
+                expected_frames: None,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3821,6 +3995,7 @@ mod tests {
             error_rx: &error_rx,
             failed: &failed,
             observer: &NoopObserver,
+            expected_frames: None,
             sequence: 0,
             last_dims: None,
             filter_admission: None,
@@ -3874,6 +4049,7 @@ mod tests {
                 error_rx: &error_rx,
                 failed: &failed,
                 observer: &NoopObserver,
+                expected_frames: None,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3900,6 +4076,7 @@ mod tests {
             error_rx: &error_rx,
             failed: &failed,
             observer: &NoopObserver,
+            expected_frames: None,
             sequence: 0,
             last_dims: None,
             filter_admission: None,
@@ -3949,6 +4126,7 @@ mod tests {
                 error_rx: &error_rx,
                 failed: &failed,
                 observer: &NoopObserver,
+                expected_frames: None,
                 sequence: 0,
                 last_dims: None,
                 filter_admission: None,
@@ -3976,6 +4154,7 @@ mod tests {
             error_rx: &error_rx,
             failed: &failed,
             observer: &NoopObserver,
+            expected_frames: None,
             sequence: 0,
             last_dims: None,
             filter_admission: None,

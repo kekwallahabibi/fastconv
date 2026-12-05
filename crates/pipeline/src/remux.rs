@@ -25,7 +25,7 @@ use fastconv_domain::{
 };
 
 use crate::PipelineError;
-use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter, ThrottledProgress};
 use crate::staging::StagingTarget;
 use crate::video_container::{demux_video, mux_video};
 
@@ -328,7 +328,11 @@ fn reject_unrepresentable_mp4_metadata(source: &Path, target: &Path) -> Result<(
 }
 
 /// Remuxes a single file without re-encoding, rejecting unsupported codecs.
-fn remux_file(item: &VideoRemuxItem, target: &File) -> Result<(), PipelineError> {
+fn remux_file<O: ExecutionObserver>(
+    item: &VideoRemuxItem,
+    target: &File,
+    progress: Option<&ThrottledProgress<'_, O>>,
+) -> Result<(), PipelineError> {
     let source = item.source();
     let output = item.output_format();
     // Select the route first: only the canonical path loses attachments, and
@@ -380,6 +384,16 @@ fn remux_file(item: &VideoRemuxItem, target: &File) -> Result<(), PipelineError>
             check_canonical_mjpeg_source_size(source, input_size(source))?;
         }
         let media = demux_video(source, item.input_format())?;
+        if let Some(progress) = progress {
+            // The canonical route muxes a fully demuxed graph in one call;
+            // walk its packets to report byte progress before that call.
+            let mut bytes_done = 0_u64;
+            for packet in &media.packets {
+                bytes_done =
+                    bytes_done.saturating_add(u64::try_from(packet.data.len()).unwrap_or(u64::MAX));
+                progress.update(bytes_done);
+            }
+        }
         return mux_video(target, item.target(), output, &media);
     }
     let brand = if output == VideoContainerFormat::Mov {
@@ -396,19 +410,19 @@ fn remux_file(item: &VideoRemuxItem, target: &File) -> Result<(), PipelineError>
         (
             VideoContainerFormat::Mp4 | VideoContainerFormat::Mov,
             VideoContainerFormat::Mp4 | VideoContainerFormat::Mov,
-        ) => mp4_to_mp4(source, target, item.target(), brand),
+        ) => mp4_to_mp4(source, target, item.target(), brand, progress),
         (
             VideoContainerFormat::Mp4 | VideoContainerFormat::Mov,
             VideoContainerFormat::Mkv | VideoContainerFormat::Webm,
-        ) => mp4_to_mkv(source, target, item.target(), doc_type),
+        ) => mp4_to_mkv(source, target, item.target(), doc_type, progress),
         (
             VideoContainerFormat::Mkv | VideoContainerFormat::Webm,
             VideoContainerFormat::Mp4 | VideoContainerFormat::Mov,
-        ) => mkv_to_mp4(source, target, item.target(), brand),
+        ) => mkv_to_mp4(source, target, item.target(), brand, progress),
         (
             VideoContainerFormat::Mkv | VideoContainerFormat::Webm,
             VideoContainerFormat::Mkv | VideoContainerFormat::Webm,
-        ) => mkv_to_mkv(source, target, item.target(), doc_type),
+        ) => mkv_to_mkv(source, target, item.target(), doc_type, progress),
         _ => Err(remux_failed(
             item.target(),
             format!(
@@ -429,11 +443,25 @@ fn read_packets(
         .map_err(|err| container_err(path, &err))
 }
 
-fn mp4_to_mkv(
+/// Advances byte-based intra-file progress without touching the observer when
+/// progress is disabled or the observer is inactive.
+fn track_remux_bytes<O: ExecutionObserver>(
+    progress: Option<&ThrottledProgress<'_, O>>,
+    bytes_done: &mut u64,
+    chunk: usize,
+) {
+    if let Some(progress) = progress {
+        *bytes_done = bytes_done.saturating_add(u64::try_from(chunk).unwrap_or(u64::MAX));
+        progress.update(*bytes_done);
+    }
+}
+
+fn mp4_to_mkv<O: ExecutionObserver>(
     source: &Path,
     target: &File,
     target_path: &Path,
     doc_type: DocType,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let reader = WindowedFileReader::open(source).map_err(|source_err| PipelineError::Io {
         path: source.to_path_buf(),
@@ -492,6 +520,7 @@ fn mp4_to_mkv(
         .map_err(|err| container_err(target_path, &err))?;
 
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut bytes_done = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| container_err(source, &err))?;
         let Some(slot) = ids.iter().position(|(id, _)| *id == packet.track_id) else {
@@ -500,6 +529,7 @@ fn mp4_to_mkv(
         input
             .read_packet_into(&packet, &mut packet_buf)
             .map_err(|err| container_err(source, &err))?;
+        track_remux_bytes(progress, &mut bytes_done, packet_buf.len());
         if let Some(block) = plans[slot]
             .packet(&packet, &packet_buf)
             .map_err(|err| container_err(source, &err))?
@@ -519,12 +549,17 @@ fn mp4_to_mkv(
     Ok(())
 }
 
-fn mux_mkv_to_mp4<R: io::Read + io::Seek, W: io::Read + io::Write + io::Seek>(
+fn mux_mkv_to_mp4<
+    R: io::Read + io::Seek,
+    W: io::Read + io::Write + io::Seek,
+    O: ExecutionObserver,
+>(
     source: &Path,
     reader: R,
     target: W,
     target_path: &Path,
     brand: Brand,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let mut input =
         containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
@@ -601,6 +636,7 @@ fn mux_mkv_to_mp4<R: io::Read + io::Seek, W: io::Read + io::Write + io::Seek>(
         .map_err(|err| container_err(target_path, &err))?;
 
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut bytes_done = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| container_err(source, &err))?;
         let Some(entry) = plans.iter().find(|(id, _, _)| *id == packet.track_id) else {
@@ -609,6 +645,7 @@ fn mux_mkv_to_mp4<R: io::Read + io::Seek, W: io::Read + io::Write + io::Seek>(
         input
             .read_packet_into(&packet, &mut packet_buf)
             .map_err(|err| container_err(source, &err))?;
+        track_remux_bytes(progress, &mut bytes_done, packet_buf.len());
         let block = entry
             .1
             .packet(&packet, &packet_buf)
@@ -623,11 +660,12 @@ fn mux_mkv_to_mp4<R: io::Read + io::Seek, W: io::Read + io::Write + io::Seek>(
     Ok(())
 }
 
-fn mkv_to_mp4(
+fn mkv_to_mp4<O: ExecutionObserver>(
     source: &Path,
     target: &File,
     target_path: &Path,
     brand: Brand,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let source_len = input_size(source);
     if source_len <= IN_MEMORY_MP4_FASTSTART_LIMIT {
@@ -641,14 +679,21 @@ fn mkv_to_mp4(
                 path: source.to_path_buf(),
                 source: source_err,
             })?;
-            mux_mkv_to_mp4(source, io::Cursor::new(bytes), &mut mem, target_path, brand)?;
+            mux_mkv_to_mp4(
+                source,
+                io::Cursor::new(bytes),
+                &mut mem,
+                target_path,
+                brand,
+                progress,
+            )?;
         } else {
             let reader =
                 WindowedFileReader::open(source).map_err(|source_err| PipelineError::Io {
                     path: source.to_path_buf(),
                     source: source_err,
                 })?;
-            mux_mkv_to_mp4(source, reader, &mut mem, target_path, brand)?;
+            mux_mkv_to_mp4(source, reader, &mut mem, target_path, brand, progress)?;
         }
         let mut writer: &File = target;
         writer
@@ -667,15 +712,16 @@ fn mkv_to_mp4(
             path: source.to_path_buf(),
             source: source_err,
         })?;
-        mux_mkv_to_mp4(source, reader, target, target_path, brand)
+        mux_mkv_to_mp4(source, reader, target, target_path, brand, progress)
     }
 }
 
-fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek>(
+fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek, O: ExecutionObserver>(
     source: &Path,
     target: W,
     target_path: &Path,
     brand: Brand,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let reader = WindowedFileReader::open(source).map_err(|source_err| PipelineError::Io {
         path: source.to_path_buf(),
@@ -717,6 +763,7 @@ fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek>(
         .set_chapters(containr::mp4::StreamCopy::chapters(input.chapters()))
         .map_err(|err| container_err(target_path, &err))?;
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut bytes_done = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| container_err(source, &err))?;
         let Some(entry) = plans.iter().find(|(id, _, _)| *id == packet.track_id) else {
@@ -725,6 +772,7 @@ fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek>(
         input
             .read_packet_into(&packet, &mut packet_buf)
             .map_err(|err| container_err(source, &err))?;
+        track_remux_bytes(progress, &mut bytes_done, packet_buf.len());
         let block = entry
             .1
             .packet(&packet, &packet_buf)
@@ -739,11 +787,12 @@ fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek>(
     Ok(())
 }
 
-fn mp4_to_mp4(
+fn mp4_to_mp4<O: ExecutionObserver>(
     source: &Path,
     target: &File,
     target_path: &Path,
     brand: Brand,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let source_len = input_size(source);
     if source_len <= IN_MEMORY_MP4_FASTSTART_LIMIT {
@@ -752,7 +801,7 @@ fn mp4_to_mp4(
                 .unwrap_or(0)
                 .saturating_add(256 * 1024),
         ));
-        mux_mp4_to_mp4(source, &mut mem, target_path, brand)?;
+        mux_mp4_to_mp4(source, &mut mem, target_path, brand, progress)?;
         let mut writer: &File = target;
         writer
             .write_all(mem.get_ref())
@@ -766,15 +815,16 @@ fn mp4_to_mp4(
         })?;
         Ok(())
     } else {
-        mux_mp4_to_mp4(source, target, target_path, brand)
+        mux_mp4_to_mp4(source, target, target_path, brand, progress)
     }
 }
 
-fn mkv_to_mkv(
+fn mkv_to_mkv<O: ExecutionObserver>(
     source: &Path,
     target: &File,
     target_path: &Path,
     doc_type: DocType,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let reader = WindowedFileReader::open(source).map_err(|source_err| PipelineError::Io {
         path: source.to_path_buf(),
@@ -843,6 +893,7 @@ fn mkv_to_mkv(
     }
 
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut bytes_done = 0_u64;
     for packet in input.packets() {
         let packet = packet.map_err(|err| container_err(source, &err))?;
         let Some(slot) = ids.iter().position(|(id, _)| *id == packet.track_id) else {
@@ -851,6 +902,7 @@ fn mkv_to_mkv(
         input
             .read_packet_into(&packet, &mut packet_buf)
             .map_err(|err| container_err(source, &err))?;
+        track_remux_bytes(progress, &mut bytes_done, packet_buf.len());
         if let Some(block) = plans[slot]
             .packet(&packet, &packet_buf)
             .map_err(|err| container_err(source, &err))?
@@ -874,9 +926,10 @@ fn remux_with_staging<O: ExecutionObserver>(
     item: &VideoRemuxItem,
     tag: usize,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let staging = StagingTarget::create_with_handle(item.target(), tag)?;
-    remux_file(item, staging.file()?)?;
+    remux_file(item, staging.file()?, progress)?;
     staging.commit_if(observer)
 }
 
@@ -919,6 +972,10 @@ pub fn execute_video_batch_with_observer<O: ExecutionObserver>(
 /// # Errors
 ///
 /// Returns [`PipelineError`] if a container fails or the observer cancels.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-item intra-file progress and multi-item worker dispatch share one batch lifecycle"
+)]
 pub fn execute_video_batch_with_context<O: ExecutionObserver>(
     plan: &VideoRemuxPlan,
     ctx: &ExecutionContext<'_, O>,
@@ -945,12 +1002,21 @@ pub fn execute_video_batch_with_context<O: ExecutionObserver>(
     // spawn and keeps the I/O window and packet buffer on the calling stack.
     if plan.items().len() == 1 {
         ctx.check_cancelled()?;
+        let item = &plan.items()[0];
+        let single = ctx.observer.is_active();
+        let intra_progress = ThrottledProgress::new(
+            &reporter,
+            if single { input_size(item.source()) } else { 0 },
+        );
+        let intra = single.then_some(&intra_progress);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            remux_with_staging(&plan.items()[0], 0, ctx.observer)
+            remux_with_staging(item, 0, ctx.observer, intra)
         }))
         .map_err(|_| PipelineError::WorkerPanicked)?;
         result?;
-        reporter.report(total, Some(total));
+        if !intra_progress.finish() {
+            reporter.report(total, Some(total));
+        }
     } else {
         thread::scope(|scope| -> Result<(), PipelineError> {
             let mut handles = Vec::with_capacity(workers);
@@ -979,7 +1045,9 @@ pub fn execute_video_batch_with_context<O: ExecutionObserver>(
                             break;
                         }
                         let my_tag = tag.fetch_add(1, Ordering::Relaxed);
-                        if let Err(err) = remux_with_staging(&items[index], my_tag, ctx.observer) {
+                        if let Err(err) =
+                            remux_with_staging(&items[index], my_tag, ctx.observer, None)
+                        {
                             if let Ok(mut guard) = failure.lock()
                                 && guard.is_none()
                             {
