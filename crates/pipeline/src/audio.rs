@@ -41,7 +41,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::PipelineError;
 use crate::filter_hook::{AudioPcmFilter, NoopAudioPcmFilter};
-use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter, ThrottledProgress};
 use crate::staging::StagingTarget;
 use crate::video_bitstream::{
     PcmFormat, extract_flac_streaminfo_from_mkv_codec_private, parse_flac_streaminfo,
@@ -1734,6 +1734,58 @@ impl<S: Source> Source for EofTolerantFlacSource<S> {
     }
 }
 
+/// Reports frames actually consumed from a FLAC source at the read boundary.
+/// Reporting the probed total up front would show 100% throughout encoding and
+/// leave `finish()` unable to correct it (the monotonic gate suppresses it).
+struct ProgressFlacSource<'p, 'a, S, O: ExecutionObserver> {
+    inner: S,
+    progress: Option<&'p ThrottledProgress<'a, O>>,
+    frames_done: u64,
+}
+
+impl<'p, 'a, S: Source, O: ExecutionObserver> ProgressFlacSource<'p, 'a, S, O> {
+    fn new(inner: S, progress: Option<&'p ThrottledProgress<'a, O>>) -> Self {
+        Self {
+            inner,
+            progress,
+            frames_done: 0,
+        }
+    }
+}
+
+impl<S: Source, O: ExecutionObserver> Source for ProgressFlacSource<'_, '_, S, O> {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+
+    fn bits_per_sample(&self) -> usize {
+        self.inner.bits_per_sample()
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.inner.sample_rate()
+    }
+
+    fn len_hint(&self) -> Option<usize> {
+        self.inner.len_hint()
+    }
+
+    fn read_samples<F: Fill>(
+        &mut self,
+        block_size: usize,
+        dest: &mut F,
+    ) -> Result<usize, SourceError> {
+        let frames = self.inner.read_samples(block_size, dest)?;
+        self.frames_done = self
+            .frames_done
+            .saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
+        if let Some(progress) = self.progress {
+            progress.update(self.frames_done);
+        }
+        Ok(frames)
+    }
+}
+
 /// Encodes a validated FLAC `Source` into native FLAC component frames shared
 /// by the native `.flac` writer and the Xiph Ogg-FLAC mapper.
 fn build_flac_stream<S: Source>(
@@ -2894,10 +2946,20 @@ fn encode_audio<O: ExecutionObserver>(
     buf: &mut AudioWorkerBuffer,
     settings: &AudioEncodeSettings<'_>,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<u64, PipelineError> {
     let options = settings.options;
     let batch_workers = settings.batch_workers;
     let codec = mode.codec();
+    if let Some(progress) = progress {
+        let available = buf
+            .samples_f32
+            .len()
+            .max(buf.samples_i16.len())
+            .max(buf.samples_i32.len());
+        let frames = u64::try_from(available / channels.max(1)).unwrap_or(u64::MAX);
+        progress.update(frames);
+    }
     let depth = resolve_target_depth(
         item.source(),
         codec,
@@ -2945,6 +3007,7 @@ fn convert_pcm_wav_to_flac<O: ExecutionObserver>(
     buf: &mut AudioWorkerBuffer,
     batch_workers: usize,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<u64, PipelineError> {
     buf.reset();
     encode_staged(item, observer, |temp| {
@@ -2970,6 +3033,7 @@ fn convert_pcm_wav_to_flac<O: ExecutionObserver>(
         };
         let failed = Arc::new(AtomicBool::new(false));
         let source = EofTolerantFlacSource::new(source, Arc::clone(&failed));
+        let source = ProgressFlacSource::new(source, progress);
         if mode == AudioExecutionMode::CpuOggFlac {
             encode_ogg_flac_from_source(temp, source, batch_workers, Some(&failed))
         } else {
@@ -3094,6 +3158,7 @@ fn convert_pcm_wav_to_aiff<O: ExecutionObserver>(
     stream: PcmWavStream,
     _options: &AudioEncodingOptions,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<u64, PipelineError> {
     let depth = match stream.bits {
         16 => AudioBitDepth::Int16,
@@ -3129,6 +3194,7 @@ fn convert_pcm_wav_to_aiff<O: ExecutionObserver>(
             source,
         };
         writer.write_all(&header).map_err(io_err)?;
+        let mut frames_done = 0_u64;
         while let Some(chunk) = reader.next_frame_chunk_mut()? {
             match depth {
                 AudioBitDepth::Int16 => {
@@ -3154,6 +3220,12 @@ fn convert_pcm_wav_to_aiff<O: ExecutionObserver>(
                 }
             }
             writer.write_all(chunk).map_err(io_err)?;
+            let chunk_frames =
+                u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
+            frames_done = frames_done.saturating_add(chunk_frames);
+            if let Some(progress) = progress {
+                progress.update(frames_done);
+            }
         }
         if pad == 1 {
             writer.write_all(&[0_u8]).map_err(io_err)?;
@@ -3194,6 +3266,7 @@ fn convert_pcm_wav_to_alac<O: ExecutionObserver>(
     pcm_cap: u64,
     batch_workers: usize,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<Option<u64>, PipelineError> {
     let mut reader = PcmWavChunkReader::new(item.source(), stream);
     if reader.bits != 16 || !(1..=8).contains(&reader.channels) {
@@ -3212,6 +3285,11 @@ fn convert_pcm_wav_to_alac<O: ExecutionObserver>(
     let mut pcm_bytes = Vec::with_capacity(usize::try_from(byte_len).unwrap_or(usize::MAX));
     while let Some(chunk) = reader.next_frame_chunk()? {
         pcm_bytes.extend_from_slice(chunk);
+        if let Some(progress) = progress {
+            let frames_done =
+                u64::try_from(pcm_bytes.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
+            progress.update(frames_done);
+        }
     }
     let available = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
@@ -3233,6 +3311,7 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
     stream: PcmWavStream,
     options: &AudioEncodingOptions,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<Option<u64>, PipelineError> {
     let target_rate = stream.rate;
     if target_rate < 32_000
@@ -3269,10 +3348,17 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
             reason: format!("MP3 encoding failed: {err}"),
         };
         let mut encoder = rusty_mp3::Mp3Encoder::new(config);
+        let mut frames_done = 0_u64;
         while let Some(chunk) = reader.next_frame_chunk()? {
             encoder
                 .push_pcm_s16le(chunk, ch_u16, target_rate)
                 .map_err(encode_err)?;
+            let chunk_frames =
+                u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
+            frames_done = frames_done.saturating_add(chunk_frames);
+            if let Some(progress) = progress {
+                progress.update(frames_done);
+            }
         }
         encoder.finish();
         loop {
@@ -3286,11 +3372,16 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
     })?))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Vorbis plane filling, block emission and throttled progress share one bounded streaming loop"
+)]
 fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
     options: &AudioEncodingOptions,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<Option<u64>, PipelineError> {
     let mut reader = PcmWavChunkReader::new(item.source(), stream);
     if reader.bits != 16 {
@@ -3333,7 +3424,9 @@ fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
             reason: format!("failed to create Ogg Vorbis encoder: {err}"),
         })?;
         let mut planes: Vec<Vec<f32>> = vec![Vec::with_capacity(OGG_CHUNK_FRAMES); channels];
+        let mut frames_done = 0_u64;
         while let Some(chunk) = reader.next_frame_chunk()? {
+            let chunk_frames = u64::try_from(chunk.len() / frame_bytes.max(1)).unwrap_or(u64::MAX);
             let mut offset = 0_usize;
             while offset < chunk.len() {
                 let space = OGG_CHUNK_FRAMES.saturating_sub(planes[0].len());
@@ -3372,6 +3465,10 @@ fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
                     }
                 }
             }
+            frames_done = frames_done.saturating_add(chunk_frames);
+            if let Some(progress) = progress {
+                progress.update(frames_done);
+            }
         }
         if !planes[0].is_empty() {
             encoder.encode_audio_block(planes.iter()).map_err(|err| {
@@ -3403,6 +3500,7 @@ fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
     options: &AudioEncodingOptions,
     pcm_cap: u64,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<Option<u64>, PipelineError> {
     let mut reader = PcmWavChunkReader::new(item.source(), stream);
     if reader.bits != 16 {
@@ -3425,6 +3523,7 @@ fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
         .map(|_| Vec::with_capacity(frames))
         .collect();
     let frame_bytes = reader.frame_bytes;
+    let mut frames_done = 0_u64;
     while let Some(chunk) = reader.next_frame_chunk()? {
         if let [left, right] = planes.as_mut_slice() {
             for frame in chunk.as_chunks::<4>().0 {
@@ -3445,6 +3544,11 @@ fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
                     plane.push(f32::from(sample) / 32_768.0_f32);
                 }
             }
+        }
+        let chunk_frames = u64::try_from(chunk.len() / frame_bytes.max(1)).unwrap_or(u64::MAX);
+        frames_done = frames_done.saturating_add(chunk_frames);
+        if let Some(progress) = progress {
+            progress.update(frames_done);
         }
     }
     let aac_bitrate = aac_bitrate_bps(options.rate_control());
@@ -3484,6 +3588,10 @@ fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
 
 /// Dispatches a canonical PCM WAV to a codec-specific fast path. Returns `None`
 /// when the combination needs the generic decode/transform pipeline.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each codec fast path needs the stream, options, reusable buffer, worker width, observer and progress sink explicitly"
+)]
 fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
@@ -3492,6 +3600,7 @@ fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
     buf: &mut AudioWorkerBuffer,
     batch_workers: usize,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<Option<u64>, PipelineError> {
     let codec = mode.codec();
     if !wav_fast_eligible(&stream, codec, options) {
@@ -3499,7 +3608,7 @@ fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
     }
     if stream.bits != 16 && mode == AudioExecutionMode::CpuAiff {
         return Ok(Some(convert_pcm_wav_to_aiff(
-            item, stream, options, observer,
+            item, stream, options, observer, progress,
         )?));
     }
     if stream.bits != 16 {
@@ -3507,16 +3616,31 @@ fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
     }
     match mode {
         AudioExecutionMode::CpuAiff => Ok(Some(convert_pcm_wav_to_aiff(
-            item, stream, options, observer,
+            item, stream, options, observer, progress,
         )?)),
-        AudioExecutionMode::CpuAlac | AudioExecutionMode::CpuM4aAlac => {
-            convert_pcm_wav_to_alac(item, stream, buf.pcm_cap(), batch_workers, observer)
+        AudioExecutionMode::CpuAlac | AudioExecutionMode::CpuM4aAlac => convert_pcm_wav_to_alac(
+            item,
+            stream,
+            buf.pcm_cap(),
+            batch_workers,
+            observer,
+            progress,
+        ),
+        AudioExecutionMode::CpuMp3 => {
+            convert_pcm_wav_to_mp3(item, stream, options, observer, progress)
         }
-        AudioExecutionMode::CpuMp3 => convert_pcm_wav_to_mp3(item, stream, options, observer),
-        AudioExecutionMode::CpuOgg => convert_pcm_wav_to_vorbis(item, stream, options, observer),
-        AudioExecutionMode::CpuAac | AudioExecutionMode::CpuM4a => {
-            convert_pcm_wav_to_aac(item, stream, mode, options, buf.pcm_cap(), observer)
+        AudioExecutionMode::CpuOgg => {
+            convert_pcm_wav_to_vorbis(item, stream, options, observer, progress)
         }
+        AudioExecutionMode::CpuAac | AudioExecutionMode::CpuM4a => convert_pcm_wav_to_aac(
+            item,
+            stream,
+            mode,
+            options,
+            buf.pcm_cap(),
+            observer,
+            progress,
+        ),
         AudioExecutionMode::CpuOpus | AudioExecutionMode::CpuOggOpus => {
             let mut reader = PcmWavChunkReader::new(item.source(), stream);
             let rate = reader.rate;
@@ -3524,6 +3648,9 @@ fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
             buf.reset();
             let pcm_cap = buf.pcm_cap();
             read_wav_s16le_f32(&mut reader, &mut buf.samples_f32, pcm_cap)?;
+            if let Some(progress) = progress {
+                progress.update(u64::try_from(reader.total_samples).unwrap_or(u64::MAX));
+            }
             let bytes = encode_staged(item, observer, |temp| {
                 encode_opus(temp, rate, channels, buf, batch_workers, options)
             })?;
@@ -3552,6 +3679,7 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
     filter: &F,
     max_scratch_bytes: usize,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(u64, u64), PipelineError> {
     let input_bytes = fs::metadata(item.source())
         .map_err(|source| PipelineError::Io {
@@ -3593,13 +3721,27 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
             )
             && stream.bits <= 24
         {
-            let output_bytes =
-                convert_pcm_wav_to_flac(item, stream, mode, buf, batch_workers, observer)?;
+            let output_bytes = convert_pcm_wav_to_flac(
+                item,
+                stream,
+                mode,
+                buf,
+                batch_workers,
+                observer,
+                progress,
+            )?;
             return Ok((input_bytes, output_bytes));
         }
-        if let Some(output_bytes) =
-            convert_pcm_wav_to_encoded(item, stream, mode, options, buf, batch_workers, observer)?
-        {
+        if let Some(output_bytes) = convert_pcm_wav_to_encoded(
+            item,
+            stream,
+            mode,
+            options,
+            buf,
+            batch_workers,
+            observer,
+            progress,
+        )? {
             return Ok((input_bytes, output_bytes));
         }
     }
@@ -3705,6 +3847,7 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
         let chunk = AUDIO_FILTER_CHUNK_FRAMES
             .saturating_mul(current_channels)
             .max(1);
+        let mut frames_done = 0_u64;
         for input in buf.samples_f32.chunks(chunk) {
             filter
                 .push(&mut state, input, &mut buf.resampled_f32)
@@ -3712,6 +3855,12 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
                     reason: err.to_string(),
                 })?;
             check_filtered_capacity(buf, item.target())?;
+            if let Some(progress) = progress {
+                frames_done = frames_done.saturating_add(
+                    u64::try_from(input.len() / current_channels.max(1)).unwrap_or(u64::MAX),
+                );
+                progress.update(frames_done);
+            }
         }
         filter
             .finish(&mut state, &mut buf.resampled_f32)
@@ -3771,6 +3920,7 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
             batch_workers,
         },
         observer,
+        progress,
     )?;
     Ok((input_bytes, output_bytes))
 }
@@ -4267,6 +4417,9 @@ struct AudioWorkerShared<'a, O: ExecutionObserver> {
     output_total: &'a AtomicU64,
     observer: &'a O,
     reporter: &'a ProgressReporter<'a, O>,
+    /// Intra-file frame progress. Inactive unless this is a single-item batch
+    /// with an active observer and a known total frame count.
+    intra_progress: Option<&'a ThrottledProgress<'a, O>>,
 }
 
 /// Drains the shared work queue for one worker until it is empty or another worker fails.
@@ -4306,20 +4459,28 @@ fn run_audio_worker<F: AudioPcmFilter, O: ExecutionObserver>(
             filter,
             max_scratch_bytes,
             shared.observer,
+            shared.intra_progress,
         ) {
             Ok((in_bytes, out_bytes)) => {
                 shared.input_total.fetch_add(in_bytes, Ordering::Relaxed);
                 shared.output_total.fetch_add(out_bytes, Ordering::Relaxed);
-                // `index` is a queue claim, so a later item can finish first.
-                // Report the number of finished items instead.
-                let finished = shared
-                    .completed
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                shared.reporter.report(
-                    u64::try_from(finished).unwrap_or(u64::MAX),
-                    Some(u64::try_from(items.len()).unwrap_or(u64::MAX)),
-                );
+                if let Some(progress) = shared.intra_progress
+                    && progress.finish()
+                {
+                    // Intra-file frame progress already reached `total`.
+                    // Reporting `(1, Some(1))` here would regress the bar.
+                } else {
+                    // `index` is a queue claim, so a later item can finish
+                    // first. Report the number of finished items instead.
+                    let finished = shared
+                        .completed
+                        .fetch_add(1, Ordering::Relaxed)
+                        .saturating_add(1);
+                    shared.reporter.report(
+                        u64::try_from(finished).unwrap_or(u64::MAX),
+                        Some(u64::try_from(items.len()).unwrap_or(u64::MAX)),
+                    );
+                }
             }
             Err(err) => {
                 if let Ok(mut guard) = shared.first_error.lock()
@@ -4413,6 +4574,15 @@ pub fn execute_audio_batch_with_context<F: AudioPcmFilter, O: ExecutionObserver>
     let output_total = AtomicU64::new(0);
     let options = plan.options();
     let reporter = ProgressReporter::from_context(ctx);
+    // Single-file conversions report frame-level progress; multi-item batches
+    // keep the historical one-report-per-item behaviour unchanged.
+    let intra_total = if items.len() == 1 {
+        items[0].stream().total_samples().unwrap_or(0)
+    } else {
+        0
+    };
+    let intra_progress = ThrottledProgress::new(&reporter, intra_total);
+    let single_item = intra_progress.is_active();
     let shared = AudioWorkerShared {
         next: &next,
         completed: &completed,
@@ -4422,6 +4592,7 @@ pub fn execute_audio_batch_with_context<F: AudioPcmFilter, O: ExecutionObserver>
         output_total: &output_total,
         observer: ctx.observer,
         reporter: &reporter,
+        intra_progress: single_item.then_some(&intra_progress),
     };
     let requested = plan
         .effective_workers()
@@ -6262,6 +6433,7 @@ mod tests {
             &CopyFilter,
             fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
             &NoopObserver,
+            None,
         )?;
         assert_eq!(wav_spec(&out)?.channels, 2);
         assert!(
@@ -7551,6 +7723,7 @@ mod tests {
             &NoopAudioPcmFilter,
             fastconv_domain::ResourceBudget::desktop_default().max_scratch_bytes_usize(),
             &NoopObserver,
+            None,
         )?;
         assert_eq!(buf.samples_f32.capacity(), 0);
         assert_eq!(buf.samples_i16.capacity(), 0);

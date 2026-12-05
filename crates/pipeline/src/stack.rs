@@ -21,7 +21,7 @@ use crate::PipelineError;
 use crate::decode::{DecodeTargetHint, DecodedPixelFormat, decode_source_image_into};
 use crate::filter_hook::{NoopSpatialFilter, PackedSource, SpatialFilter};
 use crate::gpu::nvenc::encode_stack_nvenc_streaming;
-use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter, ThrottledProgress};
 use crate::staging::StagingTarget;
 use crate::video_anim::{AnimFrameInfo, encode_animation_stream_bounded, pixels_to_yuv420};
 use crate::video_codecs::STREAMING_VIDEO_MEMORY_CAP_BYTES;
@@ -425,6 +425,10 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
         });
     }
     let reporter = ProgressReporter::from_context(ctx);
+    let progress = ThrottledProgress::new(
+        &reporter,
+        u64::try_from(plan.frames().len()).unwrap_or(u64::MAX),
+    );
 
     // Charge the stack's reusable decode/filter buffers to the same per-track
     // cap as the streaming encoder's pool, so a packed upscale cannot allocate
@@ -591,8 +595,9 @@ fn execute_cpu_video_sequence<F: SpatialFilter>(
             usize::from(channels),
         )?;
         encoder.push_frame(frame.as_ref())?;
-        reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), None);
+        progress.update(u64::try_from(index + 1).unwrap_or(u64::MAX));
     }
+    progress.finish();
 
     let stream = encoder.finish()?;
     let staging = StagingTarget::create_with_handle(plan.target_path(), 0)?;
@@ -622,6 +627,14 @@ fn execute_nvenc_video_sequence<F: SpatialFilter>(
     ctx.check_cancelled()?;
     let frame_pool_cap =
         RAW_PIXEL_BUDGET.min(ctx.budget.max_decoded_video_frame_pool_bytes().get());
+    let reporter = ProgressReporter::from_context(ctx);
+    let progress = ThrottledProgress::new(
+        &reporter,
+        u64::try_from(plan.frames().len()).unwrap_or(u64::MAX),
+    );
+    // The callback fires once per drained bitstream (display order), so its
+    // running count is the encoded frame count expected by the plan.
+    let mut encoded = 0_u64;
     let (stream, frames_encoded, device) = encode_stack_nvenc_streaming(
         plan.frames(),
         plan.dimensions(),
@@ -630,8 +643,14 @@ fn execute_nvenc_video_sequence<F: SpatialFilter>(
         filter,
         ctx.budget.max_scratch_bytes_usize(),
         frame_pool_cap,
-        || ctx.check_cancelled(),
+        || {
+            ctx.check_cancelled()?;
+            encoded = encoded.saturating_add(1);
+            progress.update(encoded);
+            Ok(())
+        },
     )?;
+    progress.finish();
     let expected = plan.frame_count().get();
     if frames_encoded != expected {
         return Err(PipelineError::EncodeFailed {
@@ -809,6 +828,10 @@ fn execute_animation_sequence<F: SpatialFilter>(
         .min(memory_workers)
         .clamp(1, anim_cap);
     let reporter = ProgressReporter::from_context(ctx);
+    let progress = ThrottledProgress::new(
+        &reporter,
+        u64::try_from(plan.frames().len()).unwrap_or(u64::MAX),
+    );
 
     let staging = StagingTarget::create_with_handle(plan.target_path(), 0)?;
     let mut file_bytes = Vec::new();
@@ -934,12 +957,13 @@ fn execute_animation_sequence<F: SpatialFilter>(
                         channels: target_channels,
                     };
                     push(info, pixels)?;
-                    reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), None);
+                    progress.update(u64::try_from(index + 1).unwrap_or(u64::MAX));
                 }
                 Ok(())
             },
         )?
     };
+    progress.finish();
 
     let expected = u64::try_from(plan.frames().len()).unwrap_or(u64::MAX);
     if written != expected {

@@ -155,6 +155,84 @@ impl<'a, O: ExecutionObserver> ProgressReporter<'a, O> {
     }
 }
 
+/// Throttles intra-file progress to at most ~100 updates per file.
+///
+/// Construction is cheap and allocation-free: an inactive observer or an
+/// unknown (`0`) total short-circuits every call before the mutex is touched,
+/// so `NoopObserver` runs pay only one inlined `false` check per item.
+pub(crate) struct ThrottledProgress<'a, O: ExecutionObserver = NoopObserver> {
+    reporter: &'a ProgressReporter<'a, O>,
+    total: u64,
+    stride: u64,
+    active: bool,
+    state: Mutex<ThrottleState>,
+}
+
+#[derive(Debug, Default)]
+struct ThrottleState {
+    last_emitted: u64,
+    next_emit: u64,
+}
+
+impl<'a, O: ExecutionObserver> ThrottledProgress<'a, O> {
+    /// Creates a throttled reporter for `total` units of work.
+    #[must_use]
+    pub(crate) fn new(reporter: &'a ProgressReporter<'a, O>, total: u64) -> Self {
+        // With no listener, or with an unknown total, there is nothing to
+        // throttle: keep the hot path free of locks and allocations.
+        let active = reporter.observer.is_active() && total > 0;
+        Self {
+            reporter,
+            total,
+            stride: (total / 100).max(1),
+            active,
+            state: Mutex::new(ThrottleState::default()),
+        }
+    }
+
+    /// Whether intra-file reporting is active for this file.
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Reports `completed` units, throttled and clamped to `[0, total]`.
+    #[inline]
+    pub(crate) fn update(&self, completed: u64) {
+        if !self.active {
+            return;
+        }
+        let clamped = completed.min(self.total);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if clamped <= state.last_emitted || (clamped < state.next_emit && clamped != self.total) {
+            return;
+        }
+        state.last_emitted = clamped;
+        state.next_emit = clamped.saturating_add(self.stride);
+        // Forward through the shared gate so item-level and intra-file reports
+        // can never regress one another under concurrent delivery.
+        self.reporter.report(clamped, Some(self.total));
+    }
+
+    /// Emits the final `(total, Some(total))` when needed and returns whether
+    /// intra-file reporting was active.
+    ///
+    /// Callers use the return value to decide whether the usual trailing
+    /// `(1, Some(1))` item-level report must be skipped: emitting it after
+    /// `total` would regress the visible progress bar back to 1.
+    pub(crate) fn finish(&self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.reporter.report(self.total, Some(self.total));
+        true
+    }
+}
+
 #[cfg(test)]
 #[allow(
     dead_code,
@@ -259,5 +337,96 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             0
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct PairRecordingObserver {
+        seen: Mutex<Vec<(u64, Option<u64>)>>,
+    }
+
+    impl ExecutionObserver for PairRecordingObserver {
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn on_progress(&self, completed: u64, total: Option<u64>) {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push((completed, total));
+            }
+        }
+
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    fn seen_pairs(observer: &PairRecordingObserver) -> Vec<(u64, Option<u64>)> {
+        observer.seen.lock().map_or(Vec::new(), |seen| seen.clone())
+    }
+
+    #[test]
+    fn throttled_progress_throttles_and_stays_monotonic() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 1_000);
+        assert!(progress.is_active());
+        for step in 1..=1_000_u64 {
+            progress.update(step);
+        }
+        assert!(progress.finish());
+        let seen = seen_pairs(&observer);
+        assert_ne!(seen, Vec::new());
+        assert!(
+            seen.len() <= 101,
+            "expected at most ~100 updates, got {}",
+            seen.len()
+        );
+        assert!(seen.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(seen.iter().all(|&(completed, total)| total == Some(1_000)));
+        assert_eq!(seen.last(), Some(&(1_000, Some(1_000))));
+    }
+
+    #[test]
+    fn throttled_progress_clamps_and_never_regresses() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 10);
+        progress.update(5);
+        progress.update(3); // regression must be ignored
+        progress.update(u64::MAX); // clamped to total
+        progress.update(9); // regression must be ignored
+        assert!(progress.finish());
+        assert_eq!(seen_pairs(&observer), vec![(5, Some(10)), (10, Some(10))]);
+    }
+
+    #[test]
+    fn throttled_progress_finish_emits_total_on_untouched_file() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 7);
+        assert!(progress.finish());
+        assert_eq!(seen_pairs(&observer), vec![(7, Some(7))]);
+    }
+
+    #[test]
+    fn throttled_progress_with_zero_total_is_inert() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 0);
+        assert!(!progress.is_active());
+        progress.update(4);
+        progress.update(u64::MAX);
+        assert!(!progress.finish());
+        assert_eq!(seen_pairs(&observer), Vec::new());
+    }
+
+    #[test]
+    fn throttled_progress_with_inactive_observer_is_inert() {
+        let observer = NoopObserver;
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 100);
+        assert!(!progress.is_active());
+        progress.update(50);
+        assert!(!progress.finish());
     }
 }

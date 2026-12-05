@@ -17,10 +17,11 @@ use fastconv_domain::{
     AnimationLoop, AudioBatchItem, AudioBatchPlan, AudioExecutionMode, AudioInputFormat,
     AudioStreamInfo, AudioTrackAction, CompressionLevel, FrameExtractionPlan, FrameRange,
     FrameSelection, FrameSequencePlan, ImageBatchItem, ImageBatchPlan, ImageDimensions,
-    ImageExecutionMode, ImageInputFormat, ImageOutputFormat, ResourceBudget, StackExecutionMode,
-    StackFps, StackFrame, StackTargetFormat, VideoContainerFormat, VideoDecodeMode,
-    VideoEncodeMode, VideoQuality, VideoRemuxItem, VideoRemuxPlan, VideoStreamInfo,
-    VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
+    ImageExecutionMode, ImageInputFormat, ImageOutputFormat, PcmWavLayout, ResourceBudget,
+    StackExecutionMode, StackFps, StackFrame, StackTargetFormat, VideoContainerFormat,
+    VideoDecodeMode, VideoEncodeMode, VideoQuality, VideoRemuxItem, VideoRemuxPlan,
+    VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
+    fnv1a64,
 };
 use std::error::Error;
 use std::fs::{self, File};
@@ -895,5 +896,310 @@ fn tight_decoded_frame_pool_budget_is_enforced_everywhere() -> Result<(), Box<dy
         result.is_err(),
         "a 1 KiB frame-pool cap must reject frame extraction: {result:?}"
     );
+    Ok(())
+}
+
+/// Observer that retains `(completed, total)` pairs, unlike `Probe` which only
+/// keeps the completion count.
+#[derive(Debug, Default)]
+struct PairProbe {
+    seen: Mutex<Vec<(u64, Option<u64>)>>,
+}
+
+impl PairProbe {
+    fn reports(&self) -> Vec<(u64, Option<u64>)> {
+        self.seen.lock().map_or_else(|_| Vec::new(), |s| s.clone())
+    }
+}
+
+impl ExecutionObserver for PairProbe {
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn on_progress(&self, completed: u64, total: Option<u64>) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push((completed, total));
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// Asserts strictly monotonic completion, every report carrying `Some(total)`,
+/// and a final `(total, Some(total))`. Unlike `assert_intra_progress`, this does
+/// not require an intermediate update: with multiple workers, completion 2 can
+/// be reported before 1 and the monotonic gate suppresses the intermediate.
+fn assert_progress_monotonic_final(seen: &[(u64, Option<u64>)], total: u64) {
+    assert_ne!(seen, &[], "observer received no progress");
+    assert!(
+        seen.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "progress regressed: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|&(_, t)| t == Some(total)),
+        "intra-file reports must carry the file total: {seen:?}"
+    );
+    assert_eq!(seen.last().map(|&(completed, _)| completed), Some(total));
+}
+
+fn assert_intra_progress(seen: &[(u64, Option<u64>)], total: u64) {
+    assert_progress_monotonic_final(seen, total);
+    assert!(
+        seen.iter()
+            .any(|&(completed, _)| completed > 0 && completed < total),
+        "no intermediate update before the file total: {seen:?}"
+    );
+}
+
+/// Builds the canonical WAV layout the probe would have attached, so the
+/// pipeline takes the direct streaming fast path instead of the generic decode.
+fn wav_layout(path: &Path, frames: usize) -> Result<PcmWavLayout, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    let offset = 44_u64;
+    let header = bytes
+        .get(..usize::try_from(offset)?)
+        .ok_or("short WAV header")?;
+    PcmWavLayout::new(
+        NonZeroU16::new(2).ok_or("nonzero channels")?,
+        NonZeroU16::new(16).ok_or("nonzero depth")?,
+        NonZeroU32::new(48_000).ok_or("nonzero rate")?,
+        NonZeroU16::new(4).ok_or("nonzero align")?,
+        0,
+        offset,
+        u64::try_from(frames.checked_mul(4).ok_or("frame overflow")?)?,
+        fnv1a64(header),
+    )
+    .map_err(|err| Box::new(err) as Box<dyn Error>)
+}
+
+fn audio_plan_with_frames(root: &Path, frames: usize) -> Result<AudioBatchPlan, Box<dyn Error>> {
+    let source = root.join("source.wav");
+    write_wav(&source, frames)?;
+    let stream = AudioStreamInfo::new(
+        NonZeroU16::new(2).ok_or("nonzero channels")?,
+        NonZeroU32::new(48_000).ok_or("nonzero rate")?,
+        NonZeroU16::new(16),
+        Some(u64::try_from(frames)?),
+    )?
+    .with_pcm_wav_layout(wav_layout(&source, frames)?);
+    let item = AudioBatchItem::new(source, root.join("out.wav"), AudioInputFormat::Wav, stream)?;
+    Ok(AudioBatchPlan::new(
+        vec![item],
+        AudioExecutionMode::CpuAiff,
+        NonZeroUsize::new(1).ok_or("nonzero workers")?,
+    )?)
+}
+
+#[test]
+fn single_file_stack_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-stack")?;
+    let mut frames = Vec::new();
+    for index in 0..4 {
+        let source = root.join(format!("frame_{index}.png"));
+        write_png(&source, 16, 16)?;
+        frames.push(StackFrame::with_dimensions(
+            source,
+            ImageInputFormat::Png,
+            false,
+            ImageDimensions::new(16, 16)?,
+        )?);
+    }
+    let plan = FrameSequencePlan::new(
+        frames,
+        ImageDimensions::new(16, 16)?,
+        StackFps::new(10.0)?,
+        root.join("anim.webp"),
+        StackExecutionMode::animation(
+            StackTargetFormat::Webp,
+            VideoQuality::new(90)?,
+            AnimationLoop::Times(NonZeroU16::new(1).ok_or("nonzero")?),
+        ),
+        // One worker guarantees an intermediate update: with two, completion 2
+        // can overtake 1 and the monotonic gate suppresses the middle report.
+        NonZeroUsize::new(1).ok_or("nonzero")?,
+    )?;
+    let observer = PairProbe::default();
+    execute_frame_sequence_with_observer(&plan, &observer)?;
+    assert_intra_progress(&observer.reports(), 4);
+    Ok(())
+}
+
+fn intra_extraction_plan(
+    source: PathBuf,
+    root: &Path,
+    selection: FrameSelection,
+    range: FrameRange,
+    workers: NonZeroUsize,
+) -> Result<FrameExtractionPlan, Box<dyn Error>> {
+    Ok(FrameExtractionPlan::new(
+        source,
+        VideoContainerFormat::Mkv,
+        Some(ImageDimensions::new(16, 16)?),
+        root.join("frames"),
+        ImageOutputFormat::Png,
+        ImageExecutionMode::resolve_cpu(ImageOutputFormat::Png, None)?,
+        selection,
+        range,
+        workers,
+    )?)
+}
+
+#[test]
+fn single_file_frames_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
+    // One worker makes the intermediate update deterministic: with two workers
+    // on a two-frame range, completion 2 can overtake 1 and the monotonic gate
+    // suppresses the middle report.
+    let root = temp_dir("intra-frames")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 4)?;
+    let observer = PairProbe::default();
+    let plan = intra_extraction_plan(
+        source.clone(),
+        &root,
+        FrameSelection::All,
+        FrameRange::new(0, None)?,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
+    )?;
+    execute_frame_extraction_with_observer(&plan, &observer)?;
+    assert_intra_progress(&observer.reports(), 4);
+
+    // A bounded inclusive range combined with every-Nth selection must report
+    // the number of *selected* frames, not the source packet count.
+    let ranged = temp_dir("intra-frames-ranged")?;
+    let ranged_source = ranged.join("source.mkv");
+    write_video(&ranged_source, VideoContainerFormat::Mkv, 8)?;
+    let plan = intra_extraction_plan(
+        ranged_source,
+        &ranged,
+        FrameSelection::Every(NonZeroU32::new(2).ok_or("nonzero")?),
+        FrameRange::new(2, Some(5))?,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
+    )?;
+    let observer = PairProbe::default();
+    execute_frame_extraction_with_observer(&plan, &observer)?;
+    assert_intra_progress(&observer.reports(), 2);
+    let _ = source;
+    Ok(())
+}
+
+/// Parallel extraction must still end at `(total, Some(total))` with monotonic
+/// reports. An intermediate update is deliberately not required: completion 2
+/// can be reported before 1, and the monotonic gate suppresses the middle one.
+#[test]
+fn parallel_frames_reports_monotonic_completion() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-frames-parallel")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 4)?;
+    let plan = intra_extraction_plan(
+        source,
+        &root,
+        FrameSelection::All,
+        FrameRange::new(0, None)?,
+        NonZeroUsize::new(2).ok_or("nonzero")?,
+    )?;
+    let observer = PairProbe::default();
+    execute_frame_extraction_with_observer(&plan, &observer)?;
+    assert_progress_monotonic_final(&observer.reports(), 4);
+    Ok(())
+}
+
+#[test]
+fn single_file_audio_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
+    // Large enough to cross the 256 KiB WAV read boundary, so the direct
+    // streaming path emits intermediate updates instead of only the total.
+    const FRAMES: usize = 200_000;
+    let root = temp_dir("intra-audio-stream")?;
+    let plan = audio_plan_with_frames(&root, FRAMES)?;
+    let observer = PairProbe::default();
+    execute_audio_batch_with_observer(&plan, &observer)?;
+    assert_intra_progress(&observer.reports(), u64::try_from(FRAMES)?);
+
+    // The buffered decode/filter/resample/encode path uses the same file total.
+    let filtered_root = temp_dir("intra-audio-filtered")?;
+    let filtered_plan = audio_plan_with_frames(&filtered_root, FRAMES)?;
+    let filter = RecordingAudioFilter {
+        seen_max_bytes: Arc::new(AtomicUsize::new(0)),
+        scratch: 0,
+    };
+    let observer = PairProbe::default();
+    crate::execute_audio_batch_with_filter_and_observer(&filtered_plan, &filter, &observer)?;
+    assert_intra_progress(&observer.reports(), u64::try_from(FRAMES)?);
+    Ok(())
+}
+
+#[cfg(feature = "container-avi")]
+#[test]
+fn single_file_remux_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-remux")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 8)?;
+    let item = VideoRemuxItem::new(
+        source.clone(),
+        root.join("out.avi"),
+        VideoContainerFormat::Mkv,
+        VideoContainerFormat::Avi,
+        video_streams(&source, VideoContainerFormat::Mkv)?,
+    );
+    let plan = VideoRemuxPlan::new(vec![item], NonZeroUsize::new(1).ok_or("nonzero")?)?;
+    let observer = PairProbe::default();
+    execute_video_batch_with_observer(&plan, &observer)?;
+    assert_intra_progress(&observer.reports(), fs::metadata(&source)?.len());
+    Ok(())
+}
+
+#[test]
+fn single_file_video_transcode_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-transcode")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 8)?;
+    let item = VideoTranscodeItem::new(
+        source.clone(),
+        root.join("out.mkv"),
+        VideoContainerFormat::Mkv,
+        VideoContainerFormat::Mkv,
+        video_streams(&source, VideoContainerFormat::Mkv)?,
+        VideoTrackAction::Copy,
+        AudioTrackAction::Drop,
+        VideoDecodeMode::Cpu,
+    )?;
+    let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::new(1).ok_or("nonzero")?)?;
+    let observer = PairProbe::default();
+    execute_video_transcode_batch_with_observer(&plan, &observer)?;
+    assert_intra_progress(&observer.reports(), 8);
+    Ok(())
+}
+
+#[test]
+fn unknown_totals_never_panic_or_regress_progress() -> Result<(), Box<dyn Error>> {
+    // A WAV with no probed sample count leaves the audio total unknown: the
+    // historical item-level report must still be emitted exactly once.
+    let root = temp_dir("unknown-total-audio")?;
+    let source = root.join("source.wav");
+    write_wav(&source, 64)?;
+    let stream = AudioStreamInfo::new(
+        NonZeroU16::new(2).ok_or("nonzero channels")?,
+        NonZeroU32::new(48_000).ok_or("nonzero rate")?,
+        NonZeroU16::new(16),
+        None,
+    )?;
+    let plan = AudioBatchPlan::new(
+        vec![AudioBatchItem::new(
+            source,
+            root.join("out.wav"),
+            AudioInputFormat::Wav,
+            stream,
+        )?],
+        AudioExecutionMode::CpuWav,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
+    )?;
+    let observer = PairProbe::default();
+    execute_audio_batch_with_observer(&plan, &observer)?;
+    let reports = observer.reports();
+    assert_ne!(reports, Vec::new());
+    assert!(reports.windows(2).all(|p| p[0].0 < p[1].0));
+    assert_eq!(reports.last().map(|&(c, _)| c), Some(1));
     Ok(())
 }
