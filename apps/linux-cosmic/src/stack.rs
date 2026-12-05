@@ -268,8 +268,11 @@ pub fn is_image_candidate(path: &Path) -> bool {
 pub struct StackDraft {
     /// Explicit, ordered image paths. Duplicates are preserved on purpose.
     pub sources: Vec<PathBuf>,
-    /// Editable output-file path.
+    /// Editable output-file path (display only once a path is picked).
     pub target: String,
+    /// Native destination returned by the file/folder picker. Kept separate so
+    /// trailing spaces and non-UTF-8 names survive into execution.
+    pub picked_target: Option<PathBuf>,
     pub container: VideoContainerFormat,
     pub fps: String,
     pub vcodec: TargetVideoCodec,
@@ -289,6 +292,7 @@ impl Default for StackDraft {
         Self {
             sources: Vec::new(),
             target: String::new(),
+            picked_target: None,
             container: VideoContainerFormat::Gif,
             fps: "15".to_owned(),
             vcodec: VideoContainerFormat::Gif.default_video_codec(),
@@ -413,7 +417,9 @@ impl StackDraft {
 
     /// Choose a codec, ignoring a choice the container cannot carry.
     pub fn set_codec(&mut self, codec: TargetVideoCodec) {
-        self.vcodec = clamp_codec(self.container, codec);
+        if self.container.supported_video_codecs().contains(&codec) {
+            self.vcodec = codec;
+        }
         if !supports_bitrate(self.container, self.vcodec) {
             self.rate = RateMode::Quality;
         }
@@ -421,21 +427,27 @@ impl StackDraft {
 
     /// Make the target path's extension match the selected container.
     fn sync_target_extension(&mut self) {
+        let extension = self.container.extension();
+        if let Some(path) = self.picked_target.as_mut() {
+            path.set_extension(extension);
+            let display = path.to_string_lossy().into_owned();
+            self.target = display;
+            return;
+        }
         let trimmed = self.target.trim();
         if trimmed.is_empty() {
             return;
         }
         let mut path = PathBuf::from(trimmed);
-        path.set_extension(self.container.extension());
+        path.set_extension(extension);
         self.target = path.to_string_lossy().into_owned();
     }
 
     /// Suggest `stack.<ext>` inside a picked folder.
     pub fn set_target_folder(&mut self, folder: &Path) {
-        self.target = folder
-            .join(format!("stack.{}", self.container.extension()))
-            .to_string_lossy()
-            .into_owned();
+        let target = folder.join(format!("stack.{}", self.container.extension()));
+        self.target = target.to_string_lossy().into_owned();
+        self.picked_target = Some(target);
     }
 
     /// Resolve the canonical output file, syncing a stale extension.
@@ -444,6 +456,13 @@ impl StackDraft {
     ///
     /// Returns a diagnostic for an empty target path.
     pub fn resolve_target(&self) -> Result<PathBuf, String> {
+        if let Some(native) = &self.picked_target {
+            let mut path = native.clone();
+            if path.extension().and_then(OsStr::to_str) != Some(self.container.extension()) {
+                path.set_extension(self.container.extension());
+            }
+            return Ok(path);
+        }
         let trimmed = self.target.trim();
         if trimmed.is_empty() {
             return Err("choose an output file or folder".to_owned());
@@ -851,6 +870,25 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_codec_choice_keeps_the_current_codec() {
+        let mut draft = StackDraft::default();
+        draft.set_container(VideoContainerFormat::Webm);
+        draft.set_codec(TargetVideoCodec::Av1);
+        assert_eq!(draft.vcodec, TargetVideoCodec::Av1);
+
+        // H264 is not offered for WebM: requesting it must not replace the
+        // supported AV1 selection with the container default (VP9).
+        assert!(
+            !draft
+                .container
+                .supported_video_codecs()
+                .contains(&TargetVideoCodec::H264)
+        );
+        draft.set_codec(TargetVideoCodec::H264);
+        assert_eq!(draft.vcodec, TargetVideoCodec::Av1);
+    }
+
+    #[test]
     fn bitrate_is_legal_only_for_non_mjpeg_video_codecs() -> TestResult {
         for container in VideoContainerFormat::ALL {
             for codec in container.supported_video_codecs() {
@@ -1084,5 +1122,64 @@ mod tests {
         )?;
         assert_eq!(plan.frames().len(), 3);
         Ok(())
+    }
+
+    #[test]
+    fn picked_target_keeps_trailing_space_and_syncs_extension() {
+        let folder = PathBuf::from("/tmp/stack frames ");
+        let mut draft = StackDraft::default();
+        draft.set_target_folder(&folder);
+        let suggested = folder.join("stack.gif");
+        assert_eq!(draft.picked_target, Some(suggested.clone()));
+        assert_eq!(draft.target, suggested.to_string_lossy().into_owned());
+        assert_eq!(draft.resolve_target(), Ok(suggested));
+
+        draft.set_container(VideoContainerFormat::Mp4);
+        let renamed = folder.join("stack.mp4");
+        assert_eq!(draft.picked_target, Some(renamed.clone()));
+        assert_eq!(draft.target, renamed.to_string_lossy().into_owned());
+        assert_eq!(draft.resolve_target(), Ok(renamed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picked_target_preserves_non_utf8_native_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let picked = PathBuf::from(OsStr::from_bytes(b"/tmp/out/fra\xffmes.gif"));
+        let mut draft = StackDraft {
+            picked_target: Some(picked.clone()),
+            target: picked.to_string_lossy().into_owned(),
+            ..StackDraft::default()
+        };
+        assert_eq!(draft.resolve_target(), Ok(picked));
+
+        draft.set_container(VideoContainerFormat::Mp4);
+        let renamed = PathBuf::from(OsStr::from_bytes(b"/tmp/out/fra\xffmes.mp4"));
+        assert_eq!(draft.picked_target, Some(renamed.clone()));
+        assert_eq!(draft.resolve_target(), Ok(renamed));
+        assert!(draft.target.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn typed_target_still_resolves_from_text() {
+        let mut draft = StackDraft {
+            target: "  /tmp/out/typed.avi  ".to_owned(),
+            ..StackDraft::default()
+        };
+        assert_eq!(draft.picked_target, None);
+        assert_eq!(
+            draft.resolve_target(),
+            Ok(PathBuf::from("/tmp/out/typed.gif"))
+        );
+
+        draft.set_container(VideoContainerFormat::Avi);
+        assert_eq!(draft.picked_target, None);
+        assert_eq!(draft.target, "/tmp/out/typed.avi");
+        assert_eq!(
+            draft.resolve_target(),
+            Ok(PathBuf::from("/tmp/out/typed.avi"))
+        );
     }
 }

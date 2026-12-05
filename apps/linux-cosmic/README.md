@@ -49,7 +49,9 @@ Mirrors `fastconv frames` exactly:
 
 - Multiple video/animated sources with Remove/Clear, output-folder picker and a
   per-video subfolder toggle (also applied automatically for multiple sources,
-  with numeric suffixes for repeated stems so frames never overwrite).
+  with numeric suffixes for repeated stems in the same batch. A later extraction
+  into the same folder replaces existing `frame_NNNNNN` files, so use a new
+  output folder for each run).
 - All 12 image output formats, with domain-legal compression: quality and
   lossless on WebP/JXL, lossy quality on JPEG/AVIF/HEIC, lossless on
   PNG/BMP/QOI/TIFF/ICO/PNM, and no explicit compression on GIF.
@@ -66,7 +68,11 @@ Mirrors `fastconv stack` exactly:
 
 - Ordered image list with Move Up / Move Down / Remove / Clear (explicit
   duplicates are preserved), or a folder scan in natural numeric order
-  (`frame_2.png` before `frame_10.png`; hidden files and subdirectories skipped).
+  (`frame_2.png` before `frame_10.png`; hidden entries, subdirectories and
+  non-images are skipped). The scan inspects at most 4096 directory entries in
+  iteration order — skipped entries count toward that cap — and only then sorts
+  the retained images, so earlier-numbered frames can be omitted. The frame list
+  itself is capped at 4096 images.
 - Output file picker (`Save As`), folder picker (suggests `stack.<ext>`) and an
   editable path; the extension is synchronized with the selected container.
 - All 12 containers: 6 video containers and 6 animation formats. Codecs are

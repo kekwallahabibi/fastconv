@@ -5,6 +5,7 @@
 //! `ffmpeg`/`ffprobe`/`fastconv` subprocess and no silent CPU fallback.
 
 use std::collections::HashSet;
+use std::fs;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -189,8 +190,11 @@ pub fn is_source_candidate(path: &Path) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FramesDraft {
     pub sources: Vec<PathBuf>,
-    /// Editable output-directory text.
+    /// Editable output-directory text (display only once a path is picked).
     pub output_dir: String,
+    /// Native destination returned by the folder picker. Kept separate from the
+    /// text so trailing spaces and non-UTF-8 names survive into execution.
+    pub picked_output_dir: Option<PathBuf>,
     /// Force one subdirectory per source (also implied by multiple sources).
     pub per_source_subdir: bool,
     pub format: ImageOutputFormat,
@@ -216,6 +220,7 @@ impl Default for FramesDraft {
         Self {
             sources: Vec::new(),
             output_dir: String::new(),
+            picked_output_dir: None,
             per_source_subdir: false,
             format: ImageOutputFormat::Png,
             compression: CompressionChoice::Default,
@@ -237,6 +242,54 @@ impl Default for FramesDraft {
 pub struct AddSourcesOutcome {
     pub added: usize,
     pub capped: usize,
+}
+
+/// Directory name for one source, safe to join under the output root.
+///
+/// A path named `...gif` has the stem `..`; joining that would write frames
+/// outside the selected output directory. Dot-only and empty stems collapse to
+/// a fixed name so every per-source directory stays a direct child of the root.
+fn safe_source_dir_name(source: &Path) -> String {
+    source.file_stem().map_or_else(
+        || "frame_source".to_owned(),
+        |stem| {
+            let stem = stem.to_string_lossy();
+            match stem.as_ref() {
+                "" | "." | ".." => "frame_source".to_owned(),
+                other => other.to_owned(),
+            }
+        },
+    )
+}
+
+/// Resolved identity for output-collision checks. Existing paths are
+/// canonicalized so two symlinks to one directory compare equal; otherwise
+/// the path as written is kept for a conservative lexical comparison.
+fn resolved_output_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True when `source` sits at a path an extraction would generate
+/// (`frame_<digits>.<ext>` inside `output_dir`), mirroring the probe boundary.
+/// The batch preflight needs this before any extraction: checking pair by pair
+/// is too late once an earlier source's frames overwrite a later source.
+fn is_generated_frame_path(source: &Path, output_dir: &Path, extension: &str) -> bool {
+    let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(parent) = source.parent() else {
+        return false;
+    };
+    if crate::probe_bridge::identity(parent) != crate::probe_bridge::identity(output_dir) {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("frame_") else {
+        return false;
+    };
+    let Some((digits, ext)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    ext == extension && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 impl FramesDraft {
@@ -388,6 +441,13 @@ impl FramesDraft {
         parse_threads(self.threads, &self.threads_value)
     }
 
+    /// Native output root: a picked path wins over the editable text.
+    fn native_output_dir(&self) -> PathBuf {
+        self.picked_output_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(self.output_dir.trim()))
+    }
+
     /// One output directory per source, in source order.
     ///
     /// A subdirectory is used when explicitly requested or when several sources
@@ -396,7 +456,7 @@ impl FramesDraft {
     /// `frame_000001.*` files.
     #[must_use]
     pub fn output_dirs(&self) -> Vec<PathBuf> {
-        let base = PathBuf::from(self.output_dir.trim());
+        let base = self.native_output_dir();
         let per_source = self.per_source_subdir || self.sources.len() > 1;
         if !per_source {
             return self.sources.iter().map(|_| base.clone()).collect();
@@ -405,10 +465,7 @@ impl FramesDraft {
         self.sources
             .iter()
             .map(|source| {
-                let stem = source.file_stem().map_or_else(
-                    || "frames".to_owned(),
-                    |stem| stem.to_string_lossy().into_owned(),
-                );
+                let stem = safe_source_dir_name(source);
                 let mut name = stem.clone();
                 let mut attempt = 1_u32;
                 while !used.insert(name.clone()) {
@@ -425,22 +482,55 @@ impl FramesDraft {
     /// # Errors
     ///
     /// Returns the first diagnostic for an empty source/output selection, an
-    /// invalid option, or an output directory that aliases a source path.
+    /// invalid option, colliding output directories, or an output path that
+    /// aliases or would overwrite any source in the batch.
     pub fn validate(&self) -> Result<PreparedFrames, String> {
         if self.sources.is_empty() {
             return Err("add at least one video or animated source".to_owned());
         }
-        if self.output_dir.trim().is_empty() {
+        if self.native_output_dir().as_os_str().is_empty() {
             return Err("choose an output directory".to_owned());
         }
         let output_dirs = self.output_dirs();
-        for (source, directory) in self.sources.iter().zip(output_dirs.iter()) {
-            if crate::probe_bridge::identity(source) == crate::probe_bridge::identity(directory) {
+
+        // Distinct names can still resolve to the same directory through
+        // symlinks; two sources would then share one set of numbered frames.
+        let mut resolved: HashSet<PathBuf> = HashSet::new();
+        for directory in &output_dirs {
+            if !resolved.insert(resolved_output_identity(directory)) {
                 return Err(format!(
-                    "output directory '{}' aliases source '{}'",
-                    directory.display(),
-                    source.display()
+                    "output directories resolve to the same location: '{}'",
+                    directory.display()
                 ));
+            }
+        }
+
+        // Every source is checked against every output before extraction
+        // starts. Checking each pair as it is probed is too late: an earlier
+        // source can overwrite a later source that is paired with a different
+        // output directory.
+        let dir_identities: Vec<PathBuf> = output_dirs
+            .iter()
+            .map(|directory| crate::probe_bridge::identity(directory))
+            .collect();
+        let extension = self.format.extension();
+        for source in &self.sources {
+            let source_identity = crate::probe_bridge::identity(source);
+            for (directory, dir_identity) in output_dirs.iter().zip(&dir_identities) {
+                if source_identity.as_path() == dir_identity.as_path() {
+                    return Err(format!(
+                        "output directory '{}' aliases source '{}'",
+                        directory.display(),
+                        source.display()
+                    ));
+                }
+                if is_generated_frame_path(source, directory, extension) {
+                    return Err(format!(
+                        "output directory '{}' would overwrite source '{}' (source matches a generated frame_<n>.<ext> path)",
+                        directory.display(),
+                        source.display()
+                    ));
+                }
             }
         }
         Ok(PreparedFrames {
@@ -494,11 +584,18 @@ impl FramesDraft {
             width,
             height,
             format: prepared.format,
-            output_dir: prepared
-                .output_dirs
-                .first()
-                .cloned()
-                .unwrap_or_else(|| PathBuf::from(self.output_dir.trim())),
+            // Several sources write into separate subdirectories, so the first
+            // one is not the destination of the aggregate frame count; report
+            // their common root instead.
+            output_dir: if prepared.output_dirs.len() > 1 {
+                self.native_output_dir()
+            } else {
+                prepared
+                    .output_dirs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.native_output_dir())
+            },
             bytes,
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             fps: u64_to_f64(frames) / elapsed.as_secs_f64().max(1e-9),
@@ -860,5 +957,140 @@ mod tests {
         assert!(out.join("frame_000001.png").is_file());
         assert!(!out.join("frame_000002.png").exists());
         Ok(())
+    }
+
+    #[test]
+    fn dot_only_stems_stay_inside_the_output_root() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("out");
+        let mut draft = FramesDraft {
+            output_dir: root.to_string_lossy().into_owned(),
+            ..FramesDraft::default()
+        };
+        // A file named `...gif` has the stem `..`. Joining that verbatim would
+        // resolve to the root's parent, i.e. outside the chosen output dir.
+        draft.add_sources([
+            dir.path().join("...gif"),
+            dir.path().join("nested").join("...gif"),
+        ]);
+        assert_eq!(
+            draft.output_dirs(),
+            vec![root.join("frame_source"), root.join("frame_source-1")]
+        );
+        for directory in draft.output_dirs() {
+            assert!(
+                !directory
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir),
+                "escaping output directory: {}",
+                directory.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_rejects_cross_pair_generated_frame_overlap() -> TestResult {
+        let dir = TempDir::new()?;
+        let first = dir.path().join("clip.gif");
+        write_tiny_animated_gif(&first)?;
+        // This source sits in the output directory prepared for `first`; GIF
+        // extraction would replace it with `frame_000001.gif` before its probe.
+        let nested = dir.path().join("out").join("clip");
+        std::fs::create_dir_all(&nested)?;
+        let second = nested.join("frame_000001.gif");
+        write_tiny_animated_gif(&second)?;
+
+        let mut draft = FramesDraft {
+            output_dir: dir.path().join("out").to_string_lossy().into_owned(),
+            format: ImageOutputFormat::Gif,
+            ..FramesDraft::default()
+        };
+        draft.add_sources([first, second]);
+        let error = draft
+            .validate()
+            .err()
+            .ok_or("cross-pair frame overlap must be rejected")?;
+        assert!(error.contains("overwrite source"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_output_directories_that_resolve_to_one_location() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&shared)?;
+        let root = dir.path().join("out");
+        std::fs::create_dir_all(&root)?;
+        symlink(&shared, root.join("a"))?;
+        symlink(&shared, root.join("b"))?;
+
+        let mut draft = FramesDraft {
+            output_dir: root.to_string_lossy().into_owned(),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([dir.path().join("a.gif"), dir.path().join("b.gif")]);
+        let error = draft
+            .validate()
+            .err()
+            .ok_or("resolved output collision must be rejected")?;
+        assert!(error.contains("same location"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn multi_source_completion_reports_the_common_output_root() -> TestResult {
+        let dir = TempDir::new()?;
+        let first = dir.path().join("first.gif");
+        let second = dir.path().join("second.gif");
+        write_tiny_animated_gif(&first)?;
+        write_tiny_animated_gif(&second)?;
+        let out = dir.path().join("out");
+
+        let mut draft = FramesDraft::default();
+        draft.add_sources([first, second]);
+        draft.output_dir = out.to_string_lossy().into_owned();
+
+        let report = draft.execute()?;
+        assert_eq!(report.frames_extracted, 4);
+        assert_eq!(report.output_dir, out);
+        assert!(out.join("first").join("frame_000001.png").is_file());
+        assert!(out.join("second").join("frame_000001.png").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn picked_output_dir_keeps_trailing_space_in_native_paths() {
+        let picked = PathBuf::from("/tmp/out/frames ");
+        let mut draft = FramesDraft {
+            output_dir: picked.to_string_lossy().into_owned(),
+            picked_output_dir: Some(picked.clone()),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([PathBuf::from("a/clip.mp4")]);
+        assert_eq!(draft.output_dirs(), vec![picked.clone()]);
+        draft.per_source_subdir = true;
+        assert_eq!(draft.output_dirs(), vec![picked.join("clip")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picked_output_dir_preserves_non_utf8_native_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = b"/tmp/out/fra\xffmes";
+        let picked = PathBuf::from(OsStr::from_bytes(bytes));
+        let mut draft = FramesDraft {
+            output_dir: picked.to_string_lossy().into_owned(),
+            picked_output_dir: Some(picked.clone()),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([PathBuf::from("a/clip.mp4")]);
+        assert_eq!(draft.output_dirs(), vec![picked]);
+        assert!(draft.output_dir.contains('\u{fffd}'));
     }
 }
