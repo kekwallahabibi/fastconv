@@ -17,8 +17,14 @@ pub const CONTROL_RADIUS: f32 = 6.0;
 
 /// Translucent charcoal window background.
 pub const WINDOW_BG: Color = Color::from_rgba8(0x14, 0x14, 0x16, 0.92);
-/// Subtle cyan outer frame.
+/// Light cyan-blue focus edge.
+///
+/// Reserved for *inside* widgets (inputs, pick lists, selected rows). The
+/// window itself never draws with it: the COSMIC compositor owns the outer
+/// focus outline.
 pub const FRAME: Color = Color::from_rgba8(0x60, 0xcd, 0xde, 1.0);
+/// Neutral drag-and-drop edge drawn only while a file hovers the window.
+pub const DROP_EDGE: Color = Color::from_rgba8(0xc9, 0xc9, 0xd2, 0.55);
 /// Left rail panel.
 pub const SIDEBAR_BG: Color = Color::from_rgba8(0x24, 0x24, 0x28, 0.94);
 /// Main content surface.
@@ -71,18 +77,24 @@ fn container_style(fill: Option<Color>, text: Color, edge: Border) -> container:
     }
 }
 
-/// Translucent root window surface with a thin cyan frame.
+/// Translucent root window surface.
+///
+/// Deliberately borderless: COSMIC's compositor draws its own focus outline and
+/// a second cyan rim double-strokes the window.
 #[must_use]
 pub fn window(_theme: &Theme) -> container::Style {
-    container_style(Some(WINDOW_BG), TEXT, border(FRAME, 1.5, WINDOW_RADIUS))
+    container_style(
+        Some(WINDOW_BG),
+        TEXT,
+        border(Color::TRANSPARENT, 0.0, WINDOW_RADIUS),
+    )
 }
 
 /// Window shell while a file is hovered over it: the same translucent charcoal
-/// as the normal window but with a thicker, brighter cyan drop frame. This is
-/// deliberately distinct from the neutral active navigation pill.
+/// with one subtle neutral edge as drag feedback. Never a bright accent frame.
 #[must_use]
 pub fn window_shell_drop_hover(_theme: &Theme) -> container::Style {
-    container_style(Some(WINDOW_BG), TEXT, border(FRAME, 2.0, WINDOW_RADIUS))
+    container_style(Some(WINDOW_BG), TEXT, border(DROP_EDGE, 1.5, WINDOW_RADIUS))
 }
 
 /// Left sidebar rail panel.
@@ -151,9 +163,9 @@ pub fn badge_cpu(_theme: &Theme) -> container::Style {
     )
 }
 
-fn button_style(fill: Color, text: Color, edge: Border) -> button::Style {
+fn button_style_with(fill: Option<Color>, text: Color, edge: Border) -> button::Style {
     button::Style {
-        background: Some(background(fill)),
+        background: fill.map(background),
         text_color: text,
         border: edge,
         shadow: Shadow::default(),
@@ -161,53 +173,56 @@ fn button_style(fill: Color, text: Color, edge: Border) -> button::Style {
     }
 }
 
-/// Primary action button (Start / Add).
+fn button_style(fill: Color, text: Color, edge: Border) -> button::Style {
+    button_style_with(Some(fill), text, edge)
+}
+
+/// Filled action button whose border matches its fill, so pressed/hover states
+/// never pick up a contrasting rim.
+fn filled_button(fill: Color, text: Color) -> button::Style {
+    button_style(fill, text, border(fill, 1.0, CONTROL_RADIUS))
+}
+
+/// Primary action button (Start / Add): accent fill with dark high-contrast
+/// text. Disabled falls back to a neutral control with a hairline divider.
 #[must_use]
 pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let fill = match status {
-        button::Status::Hovered => Color::from_rgba8(0x7e, 0xe0, 0xec, 1.0),
-        button::Status::Pressed => Color::from_rgba8(0x4a, 0xa8, 0xb6, 1.0),
-        button::Status::Disabled => CONTROL_BG,
-        button::Status::Active => ACCENT,
-    };
-    let text = if matches!(status, button::Status::Disabled) {
-        MUTED
-    } else {
-        SELECTED_TEXT
-    };
-    button_style(fill, text, border(FRAME, 1.0, CONTROL_RADIUS))
+    match status {
+        button::Status::Hovered => {
+            filled_button(Color::from_rgba8(0x7e, 0xe0, 0xec, 1.0), SELECTED_TEXT)
+        }
+        button::Status::Pressed => {
+            filled_button(Color::from_rgba8(0x4a, 0xa8, 0xb6, 1.0), SELECTED_TEXT)
+        }
+        button::Status::Disabled => {
+            button_style(CONTROL_BG, MUTED, border(DIVIDER, 1.0, CONTROL_RADIUS))
+        }
+        button::Status::Active => filled_button(ACCENT, SELECTED_TEXT),
+    }
 }
 
-/// Danger action button (Cancel / Clear).
+/// Danger action button (Cancel / Clear): neutral charcoal with error text.
 #[must_use]
 pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let fill = match status {
-        button::Status::Hovered => Color::from_rgba8(0x3a, 0x3a, 0x40, 1.0),
-        button::Status::Pressed => Color::from_rgba8(0x22, 0x22, 0x26, 1.0),
-        button::Status::Disabled => CONTROL_BG,
-        button::Status::Active => NAV_ACTIVE,
-    };
-    let text = if matches!(status, button::Status::Disabled) {
-        MUTED
-    } else {
-        ERROR
-    };
-    button_style(fill, text, border(DIVIDER, 1.0, CONTROL_RADIUS))
+    match status {
+        button::Status::Hovered => filled_button(Color::from_rgba8(0x3a, 0x3a, 0x40, 1.0), ERROR),
+        button::Status::Pressed => filled_button(Color::from_rgba8(0x22, 0x22, 0x26, 1.0), ERROR),
+        button::Status::Disabled => {
+            button_style(CONTROL_BG, MUTED, border(DIVIDER, 1.0, CONTROL_RADIUS))
+        }
+        button::Status::Active => filled_button(NAV_ACTIVE, ERROR),
+    }
 }
 
-/// Neutral toolbar button with cyan label.
+/// Neutral toolbar button: light neutral label and icon on a subtle charcoal
+/// control surface. The accent never tints ordinary toolbar actions.
 #[must_use]
 pub fn tool_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let fill = match status {
-        button::Status::Hovered => ROW_HOVER,
-        button::Status::Pressed => NAV_ACTIVE,
-        button::Status::Disabled => SURFACE_BG,
-        button::Status::Active => Color::TRANSPARENT,
-    };
-    let text = if matches!(status, button::Status::Disabled) {
-        MUTED
-    } else {
-        ACCENT
+    let (fill, text) = match status {
+        button::Status::Hovered => (ROW_HOVER, TEXT),
+        button::Status::Pressed => (NAV_ACTIVE, TEXT),
+        button::Status::Disabled => (SURFACE_BG, MUTED),
+        button::Status::Active => (CONTROL_BG, TEXT),
     };
     button_style(fill, text, border(DIVIDER, 1.0, CONTROL_RADIUS))
 }
@@ -324,13 +339,20 @@ pub fn card_surface(theme: &Theme) -> container::Style {
     control(theme)
 }
 
-/// Sidebar navigation button style (active pill vs plain).
+/// Sidebar navigation button style: an elevated accent pill when active, and a
+/// plain neutral row otherwise (transparent at rest, no idle border).
 pub fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
+    move |_theme, status| {
         if active {
             button_style(NAV_ACTIVE, ACCENT, border(DIVIDER, 1.0, PILL_RADIUS))
         } else {
-            tool_button(theme, status)
+            let (fill, text) = match status {
+                button::Status::Hovered => (Some(ROW_HOVER), TEXT),
+                button::Status::Pressed => (Some(NAV_ACTIVE), TEXT),
+                button::Status::Disabled => (None, MUTED),
+                button::Status::Active => (None, TEXT),
+            };
+            button_style_with(fill, text, border(Color::TRANSPARENT, 0.0, PILL_RADIUS))
         }
     }
 }
@@ -397,10 +419,12 @@ mod tests {
         let window = window(&theme);
         assert_eq!(window.background, Some(background(WINDOW_BG)));
         assert_eq!(window.border.radius, WINDOW_RADIUS.into());
+        assert_eq!(window.border.width, 0.0);
+        assert_eq!(window.border.color, Color::TRANSPARENT);
         let drop_hover = window_shell_drop_hover(&theme);
         assert_eq!(drop_hover.background, Some(background(WINDOW_BG)));
-        assert_eq!(drop_hover.border.color, FRAME);
-        assert_eq!(drop_hover.border.width, 2.0);
+        assert_eq!(drop_hover.border.color, DROP_EDGE);
+        assert_eq!(drop_hover.border.width, 1.5);
         assert_ne!(drop_hover.background, active_pill(&theme).background);
         let selected = row_selected(&theme);
         assert_eq!(selected.background, Some(background(SELECTED)));
@@ -409,5 +433,121 @@ mod tests {
         assert_eq!(primary.text_color, SELECTED_TEXT);
         let progress = progress_bar_style(&theme);
         assert_eq!(progress.bar, background(ACCENT));
+    }
+
+    fn style_fill(style: &button::Style) -> Color {
+        match style.background {
+            Some(Background::Color(color)) => color,
+            _ => Color::TRANSPARENT,
+        }
+    }
+
+    #[test]
+    fn window_never_draws_a_cyan_outer_frame() {
+        let window = window(&Theme::Dark);
+        assert_eq!(window.border.width, 0.0, "compositor owns the focus rim");
+        assert_ne!(window.border.color, FRAME);
+        assert_eq!(window.border.color.a, 0.0);
+    }
+
+    #[test]
+    fn drag_hover_feedback_stays_neutral_and_subtle() {
+        let drop_hover = window_shell_drop_hover(&Theme::Dark);
+        assert!(drop_hover.border.width > 0.0);
+        assert!(drop_hover.border.width <= 2.0);
+        assert_ne!(drop_hover.border.color, FRAME);
+        // Neutral edge: no channel is tinted far toward cyan.
+        assert!(drop_hover.border.color.b - drop_hover.border.color.r < 0.2);
+    }
+
+    #[test]
+    fn toolbar_buttons_use_neutral_labels_and_surfaces() {
+        let theme = Theme::Dark;
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            let style = tool_button(&theme, status);
+            assert_ne!(style.text_color, ACCENT, "toolbar text must stay neutral");
+            let fill = style_fill(&style);
+            assert!(
+                fill != Color::TRANSPARENT,
+                "toolbar buttons sit on a real control surface"
+            );
+            assert!(fill.r < 0.5 && fill.g < 0.5 && fill.b < 0.5);
+        }
+        assert_eq!(tool_button(&theme, button::Status::Active).text_color, TEXT);
+        assert_eq!(
+            tool_button(&theme, button::Status::Active).background,
+            Some(background(CONTROL_BG))
+        );
+    }
+
+    #[test]
+    fn inactive_sidebar_items_are_plain_neutral_rows() {
+        let theme = Theme::Dark;
+        let idle = nav_button_style(false)(&theme, button::Status::Active);
+        assert_eq!(idle.text_color, TEXT);
+        assert_eq!(idle.background, None);
+        assert_eq!(idle.border.width, 0.0);
+
+        let hovered = nav_button_style(false)(&theme, button::Status::Hovered);
+        assert_eq!(hovered.text_color, TEXT);
+        assert_eq!(hovered.background, Some(background(ROW_HOVER)));
+        assert_eq!(hovered.border.width, 0.0);
+
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            assert_ne!(nav_button_style(false)(&theme, status).text_color, ACCENT);
+        }
+
+        let active = nav_button_style(true)(&theme, button::Status::Active);
+        assert_eq!(active.text_color, ACCENT);
+        assert_eq!(active.background, Some(background(NAV_ACTIVE)));
+    }
+
+    #[test]
+    fn primary_button_states_keep_high_contrast_without_a_bright_rim() {
+        let theme = Theme::Dark;
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+        ] {
+            let style = primary_button(&theme, status);
+            let fill = style_fill(&style);
+            assert_eq!(style.text_color, SELECTED_TEXT);
+            assert_eq!(style.border.color, fill, "border matches the fill");
+            assert!(luminance(fill) - luminance(SELECTED_TEXT) > 0.4);
+        }
+        let disabled = primary_button(&theme, button::Status::Disabled);
+        assert_eq!(disabled.text_color, MUTED);
+        assert_eq!(disabled.border.color, DIVIDER);
+        assert!(luminance(MUTED) - luminance(CONTROL_BG) > 0.3);
+    }
+
+    #[test]
+    fn danger_button_states_stay_neutral() {
+        let theme = Theme::Dark;
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+        ] {
+            let style = danger_button(&theme, status);
+            let fill = style_fill(&style);
+            assert_eq!(style.text_color, ERROR);
+            assert_eq!(style.border.color, fill);
+            assert!(luminance(ERROR) - luminance(fill) > 0.3);
+        }
+        let disabled = danger_button(&theme, button::Status::Disabled);
+        assert_eq!(disabled.text_color, MUTED);
+        assert_eq!(disabled.border.color, DIVIDER);
     }
 }

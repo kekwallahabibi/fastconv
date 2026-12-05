@@ -9,11 +9,12 @@ use std::time::Duration;
 use std::os::unix::fs::OpenOptionsExt;
 
 use iced::widget::{
-    button, column, container, mouse_area, pick_list, progress_bar, row, rule, scrollable, space,
-    svg, text, text_input,
+    button, column, container, image, mouse_area, pick_list, progress_bar, row, rule, scrollable,
+    space, svg, text, text_input,
 };
-use iced::{Element, Length, Size, Subscription, Task, Theme, window};
+use iced::{ContentFit, Element, Length, Size, Subscription, Task, Theme, window};
 
+use crate::branding;
 use crate::fx_bridge;
 use crate::icons;
 use crate::model::{
@@ -314,6 +315,23 @@ impl Gui {
             .enumerate()
             .filter(|(_, job)| self.filter.matches(job.kind))
             .collect()
+    }
+
+    /// Whether the Start action can do meaningful work right now.
+    ///
+    /// False while a batch runs and while the FX draft is invalid; otherwise
+    /// true when any job is queued or the selected row can be (re)started.
+    #[must_use]
+    pub fn can_start(&self) -> bool {
+        if self.running || matches!(self.fx_state, FxValidationState::Invalid { .. }) {
+            return false;
+        }
+        let has_queued = self.jobs.iter().any(|job| job.status == JobStatus::Queued);
+        let selected_restartable = self
+            .selected
+            .filter(|index| *index < self.jobs.len())
+            .is_some_and(|index| self.jobs[index].status != JobStatus::Running);
+        has_queued || selected_restartable
     }
 }
 
@@ -824,16 +842,41 @@ pub fn subscription(state: &Gui) -> Subscription<Message> {
     Subscription::batch([drops, ticks])
 }
 
-fn icon(bytes: &'static [u8], accent: bool) -> Element<'static, Message> {
-    let style = if accent {
-        theme::icon(theme::ACCENT)
-    } else {
-        theme::icon(theme::TEXT)
-    };
+/// Semantic foreground tint for monochrome SVG icons.
+///
+/// The tint always matches the label next to the icon, which is what keeps the
+/// Start play triangle readable on the accent fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconTint {
+    /// Default light foreground on dark surfaces.
+    Neutral,
+    /// Secondary / disabled foreground.
+    Muted,
+    /// COSMIC accent for active and selected states only.
+    Accent,
+    /// Dark foreground on an accent-filled primary button.
+    OnPrimary,
+    /// Error foreground on the neutral danger button.
+    OnDanger,
+}
+
+impl IconTint {
+    const fn color(self) -> iced::Color {
+        match self {
+            Self::Neutral => theme::TEXT,
+            Self::Muted => theme::MUTED,
+            Self::Accent => theme::ACCENT,
+            Self::OnPrimary => theme::SELECTED_TEXT,
+            Self::OnDanger => theme::ERROR,
+        }
+    }
+}
+
+fn icon(bytes: &'static [u8], tint: IconTint) -> Element<'static, Message> {
     svg(svg::Handle::from_memory(bytes))
         .width(Length::Fixed(18.0))
         .height(Length::Fixed(18.0))
-        .style(style)
+        .style(theme::icon(tint.color()))
         .into()
 }
 
@@ -843,8 +886,13 @@ fn rail_item<'a>(
     active: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
+    let tint = if active {
+        IconTint::Accent
+    } else {
+        IconTint::Neutral
+    };
     button(
-        row![icon(glyph, active), text(label).size(14)]
+        row![icon(glyph, tint), text(label).size(14)]
             .spacing(10)
             .align_y(iced::alignment::Vertical::Center),
     )
@@ -868,24 +916,59 @@ fn fx_input<'a>(label: &'static str, field: FxField, value: &'a str) -> Element<
     .into()
 }
 
+/// Real fastconv logo in the header, with the vector mark as a defensive
+/// fallback for a corrupt embedded asset (covered as unreachable by tests).
+fn brand_mark() -> Element<'static, Message> {
+    branding::logo().map_or_else(
+        || icon(icons::APP_MARK, IconTint::Neutral),
+        |handle| {
+            image(handle)
+                .height(Length::Fixed(24.0))
+                .content_fit(ContentFit::Contain)
+                .into()
+        },
+    )
+}
+
 fn top_bar(state: &Gui) -> Element<'_, Message> {
     container(
         row![
-            icon(icons::APP_MARK, true),
+            brand_mark(),
             text("fastconv").size(19).color(theme::TEXT),
             space().width(Length::Fixed(18.0)),
-            button(row![icon(icons::ADD_FILES, true), text("Add Files").size(13)].spacing(6))
-                .padding([7, 10])
-                .on_press(Message::AddFiles)
-                .style(theme::tool_button),
-            button(row![icon(icons::ADD_FOLDER, true), text("Add Folder").size(13)].spacing(6))
-                .padding([7, 10])
-                .on_press(Message::AddFolder)
-                .style(theme::tool_button),
-            button(row![icon(icons::OUTPUT, true), text("Output").size(13)].spacing(6))
-                .padding([7, 10])
-                .on_press(Message::ChooseOutput)
-                .style(theme::tool_button),
+            button(
+                row![
+                    icon(icons::ADD_FILES, IconTint::Neutral),
+                    text("Add Files").size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding([7, 10])
+            .on_press(Message::AddFiles)
+            .style(theme::tool_button),
+            button(
+                row![
+                    icon(icons::ADD_FOLDER, IconTint::Neutral),
+                    text("Add Folder").size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding([7, 10])
+            .on_press(Message::AddFolder)
+            .style(theme::tool_button),
+            button(
+                row![
+                    icon(icons::OUTPUT, IconTint::Neutral),
+                    text("Output").size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding([7, 10])
+            .on_press(Message::ChooseOutput)
+            .style(theme::tool_button),
             space().width(Length::Fill),
             container(
                 text(state.badge.label())
@@ -903,7 +986,7 @@ fn top_bar(state: &Gui) -> Element<'_, Message> {
                 theme::badge_cpu as fn(&Theme) -> container::Style
             }),
             button(
-                row![icon(icons::SLIDERS, true), text("FX").size(13)]
+                row![icon(icons::SLIDERS, IconTint::Neutral), text("FX").size(13)]
                     .spacing(6)
                     .align_y(iced::alignment::Vertical::Center),
             )
@@ -949,7 +1032,7 @@ fn sidebar(state: &Gui) -> Element<'_, Message> {
             ),
             space().height(Length::Fill),
             rule::horizontal(1).style(theme::rule_style),
-            text("Hardware").size(12).color(theme::ACCENT),
+            text("Hardware").size(12).color(theme::MUTED),
             text(&state.host_info).size(11).color(theme::MUTED),
             text(&state.budget_info).size(11).color(theme::MUTED),
             text(state.badge.detail()).size(11).color(theme::MUTED),
@@ -961,6 +1044,15 @@ fn sidebar(state: &Gui) -> Element<'_, Message> {
     .height(Length::Fill)
     .style(theme::sidebar)
     .into()
+}
+
+/// Foreground tint shared by the Start play icon and its label.
+const fn start_tint(can_start: bool) -> IconTint {
+    if can_start {
+        IconTint::OnPrimary
+    } else {
+        IconTint::Muted
+    }
 }
 
 fn toolbar(state: &Gui) -> Element<'_, Message> {
@@ -980,20 +1072,43 @@ fn toolbar(state: &Gui) -> Element<'_, Message> {
             .width(Length::Fixed(95.0)),
             space().width(Length::Fill),
             if state.running {
-                button(row![icon(icons::CANCEL, true), text("Cancel").size(13)].spacing(6))
-                    .on_press(Message::Cancel)
-                    .padding([7, 12])
-                    .style(theme::danger_button)
+                button(
+                    row![
+                        icon(icons::CANCEL, IconTint::OnDanger),
+                        text("Cancel").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .on_press(Message::Cancel)
+                .padding([7, 14])
+                .style(theme::danger_button)
             } else {
-                button(row![icon(icons::PLAY, true), text("Start").size(13)].spacing(6))
-                    .on_press(Message::Start)
-                    .padding([7, 12])
-                    .style(theme::start_button)
+                let can_start = state.can_start();
+                let tint = start_tint(can_start);
+                button(
+                    row![
+                        icon(icons::PLAY, tint),
+                        text("Start").size(13).color(tint.color())
+                    ]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([7, 14])
+                .on_press_maybe(can_start.then_some(Message::Start))
+                .style(theme::start_button)
             },
-            button(row![icon(icons::CLEAR, true), text("Clear").size(13)].spacing(6))
-                .on_press(Message::Clear)
-                .padding([7, 12])
-                .style(theme::danger_button),
+            button(
+                row![
+                    icon(icons::CLEAR, IconTint::OnDanger),
+                    text("Clear").size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .on_press(Message::Clear)
+            .padding([7, 14])
+            .style(theme::danger_button),
         ]
         .spacing(12)
         .align_y(iced::alignment::Vertical::Center),
@@ -1009,23 +1124,23 @@ fn table(state: &Gui) -> Element<'_, Message> {
         text("Name")
             .size(12)
             .width(Length::FillPortion(3))
-            .color(theme::ACCENT),
+            .color(theme::MUTED),
         text("Source")
             .size(12)
             .width(Length::FillPortion(3))
-            .color(theme::ACCENT),
+            .color(theme::MUTED),
         text("Target")
             .size(12)
             .width(Length::FillPortion(3))
-            .color(theme::ACCENT),
+            .color(theme::MUTED),
         text("Backend")
             .size(12)
             .width(Length::Fixed(70.0))
-            .color(theme::ACCENT),
+            .color(theme::MUTED),
         text("Status")
             .size(12)
             .width(Length::Fixed(110.0))
-            .color(theme::ACCENT),
+            .color(theme::MUTED),
     ]
     .spacing(8)
     .padding([6, 10]);
@@ -1066,7 +1181,7 @@ fn table(state: &Gui) -> Element<'_, Message> {
                 .color(if selected {
                     theme::SELECTED_TEXT
                 } else {
-                    theme::ACCENT
+                    theme::MUTED
                 }),
             text(job.status.label())
                 .size(11)
@@ -1182,7 +1297,7 @@ fn fx_drawer(state: &Gui) -> Element<'_, Message> {
     };
     container(
         column![
-            row![text("fastconv-fx").size(15).color(theme::ACCENT), status].spacing(12),
+            row![text("fastconv-fx").size(15).color(theme::TEXT), status].spacing(12),
             row![
                 fx_input("Scale (WxH / fit:WxH)", FxField::Scale, &state.fx.scale),
                 fx_input("Crop (WxH+X+Y)", FxField::Crop, &state.fx.crop),
@@ -1206,6 +1321,26 @@ fn fx_drawer(state: &Gui) -> Element<'_, Message> {
     .into()
 }
 
+/// Window geometry plus the embedded fastconv taskbar icon.
+///
+/// Wayland ignores a winit window icon: compositors match the taskbar entry by
+/// `application_id` against an installed `.desktop` file of the same name. The
+/// ID is also applied on X11 as the WM class/name by iced.
+fn window_settings() -> window::Settings {
+    window::Settings {
+        transparent: true,
+        decorations: true,
+        size: Size::new(1180.0, 740.0),
+        min_size: Some(Size::new(920.0, 620.0)),
+        icon: branding::window_icon(),
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: branding::APP_ID.to_owned(),
+            ..window::settings::PlatformSpecific::default()
+        },
+        ..window::Settings::default()
+    }
+}
+
 /// Launch the COSMIC window.
 ///
 /// # Errors
@@ -1218,13 +1353,7 @@ pub fn run() -> iced::Result {
         .theme(|_state: &Gui| Theme::custom("fastconv-cosmic", theme::palette()))
         .style(|_state: &Gui, theme_ref: &Theme| theme::application_style(theme_ref))
         .subscription(subscription)
-        .window(window::Settings {
-            transparent: true,
-            decorations: true,
-            size: Size::new(1180.0, 740.0),
-            min_size: Some(Size::new(920.0, 620.0)),
-            ..window::Settings::default()
-        })
+        .window(window_settings())
         .run()
 }
 
@@ -1284,17 +1413,92 @@ mod tests {
 
     #[test]
     fn window_settings_match_the_visual_spec() {
-        let settings = window::Settings {
-            transparent: true,
-            decorations: true,
-            size: Size::new(1180.0, 740.0),
-            min_size: Some(Size::new(920.0, 620.0)),
-            ..window::Settings::default()
-        };
+        let settings = window_settings();
         assert!(settings.transparent);
         assert!(settings.decorations);
         assert_eq!(settings.size, Size::new(1180.0, 740.0));
         assert_eq!(settings.min_size, Some(Size::new(920.0, 620.0)));
+        assert!(
+            settings.icon.is_some(),
+            "the embedded 128x128 icon must be a valid window icon"
+        );
+        assert_eq!(
+            settings.platform_specific.application_id,
+            branding::APP_ID,
+            "Wayland matches the taskbar icon by this ID"
+        );
+    }
+
+    fn luminance(color: iced::Color) -> f32 {
+        0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+    }
+
+    fn style_fill(style: &iced::widget::button::Style) -> iced::Color {
+        match style.background {
+            Some(iced::Background::Color(color)) => color,
+            _ => iced::Color::TRANSPARENT,
+        }
+    }
+
+    #[test]
+    fn start_button_foreground_tracks_its_fill_in_every_state() {
+        let theme = Theme::Dark;
+        for (status, tint) in [
+            (button::Status::Active, IconTint::OnPrimary),
+            (button::Status::Hovered, IconTint::OnPrimary),
+            (button::Status::Pressed, IconTint::OnPrimary),
+            (button::Status::Disabled, IconTint::Muted),
+        ] {
+            let style = theme::start_button(&theme, status);
+            assert_eq!(tint.color(), style.text_color);
+            let fill = style_fill(&style);
+            assert!(
+                (luminance(style.text_color) - luminance(fill)).abs() > 0.3,
+                "low contrast for {status:?}"
+            );
+            assert_ne!(style.border.color, theme::FRAME);
+            if matches!(status, button::Status::Disabled) {
+                assert_eq!(style.border.color, theme::DIVIDER);
+            } else {
+                assert_eq!(style.border.color, fill);
+            }
+        }
+        assert_eq!(start_tint(true), IconTint::OnPrimary);
+        assert_eq!(start_tint(false), IconTint::Muted);
+    }
+
+    #[test]
+    fn can_start_tracks_queue_selection_fx_and_running_state() {
+        let mut gui = test_gui();
+        assert!(!gui.can_start(), "empty queue cannot start");
+
+        add_test_job(&mut gui, 1);
+        assert!(gui.can_start(), "a queued job is startable");
+
+        gui.running = true;
+        assert!(!gui.can_start(), "a running batch cannot start again");
+        gui.running = false;
+
+        gui.fx_state = FxValidationState::Invalid {
+            field: "scale",
+            message: "bad size".to_owned(),
+        };
+        assert!(!gui.can_start(), "invalid FX blocks start");
+        gui.fx_state = FxValidationState::Idle;
+
+        gui.jobs[0].status = JobStatus::Completed;
+        gui.selected = Some(0);
+        assert!(gui.can_start(), "a selected finished row can be retried");
+
+        gui.jobs[0].status = JobStatus::Running;
+        assert!(!gui.can_start(), "a selected running row cannot start");
+
+        gui.jobs[0].status = JobStatus::Completed;
+        gui.selected = Some(99);
+        assert!(!gui.can_start(), "an out-of-range selection is ignored");
+
+        gui.selected = None;
+        assert!(!gui.can_start(), "no queued job and no selection");
     }
 
     #[test]

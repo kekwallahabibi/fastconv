@@ -27,12 +27,24 @@ fastconv-domain = { path = "../../crates/domain" }
 fastconv-filters = { path = "../../crates/filters" }
 fastconv-pipeline = { path = "../../crates/pipeline" }
 fastconv-probe = { path = "../../crates/probe" }
-iced = { version = "0.14.0", features = ["wgpu", "tiny-skia", "wayland", "x11", "tokio", "svg", "advanced"] }
+# `image-without-codecs` pulls in `iced::widget::image` (and the `image` data
+# types) without any extra image codecs: all PNG decoding happens once through
+# the `png` crate below.
+iced = { version = "0.14.0", features = [
+    "wgpu",
+    "tiny-skia",
+    "wayland",
+    "x11",
+    "tokio",
+    "svg",
+    "advanced",
+    "image-without-codecs",
+] }
+png = { version = "0.18", features = ["zlib-rs"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 tokio = { version = "1", features = ["sync", "rt", "time"] }
 
 [dev-dependencies]
-png = { version = "0.18", features = ["zlib-rs"] }
 tempfile = "3"
 
 [lints.rust]

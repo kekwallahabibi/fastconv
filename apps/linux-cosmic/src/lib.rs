@@ -6,6 +6,7 @@
 //! conversion lives in the other modules so it can be tested without a display.
 
 pub mod app;
+pub mod branding;
 pub mod fx_bridge;
 pub mod icons;
 pub mod model;
