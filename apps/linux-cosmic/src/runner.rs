@@ -340,6 +340,22 @@ fn validate_backend_request(
     validate_nvenc_request(request, resolved, copy)
 }
 
+/// Host-availability check for the backend that will actually be executed.
+///
+/// `JobRequest.backend` is the per-job snapshot, while
+/// `options.shared.backend` is only the live toolbar value. They diverge when
+/// a finished row is retried after the toolbar backend changed (finished rows
+/// deliberately keep their own backend). Validate the executed snapshot, never
+/// the toolbar, so an unavailable GPU is rejected before the pipeline runs.
+fn validate_executed_backend(
+    request: &JobRequest,
+    nvenc_compiled: bool,
+    hardware: Option<&fastconv_domain::HostHardware>,
+) -> Result<(), PipelineError> {
+    validate_backend_available(request.backend, nvenc_compiled, hardware)
+        .map_err(|err| decode_error(&request.source, err))
+}
+
 /// Reject FX fields that cannot apply to this media kind.
 ///
 /// A shared draft can contain spatial, temporal and audio stages at once. Each
@@ -517,12 +533,11 @@ pub fn execute_job(
     validate_backend_request(request, resolved, copy)?;
 
     let hardware = fastconv_probe::detect_host_hardware().ok();
-    validate_backend_available(
-        request.options.shared.backend,
+    validate_executed_backend(
+        request,
         fastconv_pipeline::nvenc_compiled_in(),
         hardware.as_ref(),
-    )
-    .map_err(|err| decode_error(&request.source, err))?;
+    )?;
     let nvenc_ready = crate::probe_bridge::probe_host_badge().is_nvenc_ready();
     let backend = backend_for(
         request.backend,
@@ -738,6 +753,44 @@ mod tests {
     use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn retry_validates_the_jobs_backend_not_the_toolbar_state() -> TestResult {
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        let cores = NonZeroUsize::new(2).ok_or("nonzero cores")?;
+        let memory = NonZeroU64::new(512).ok_or("nonzero memory")?;
+        let cpu = fastconv_domain::CpuInfo::new(
+            "Test CPU",
+            "x86_64",
+            cores,
+            cores,
+            fastconv_domain::SimdLevel::X86Avx2,
+            Some(memory),
+        )?;
+        // A host with no GPU backends: an explicit GPU job must be rejected.
+        let host = fastconv_domain::HostHardware::new(cpu, Vec::new(), Vec::new());
+        let mut request = JobRequest {
+            source: PathBuf::from("in.mp4"),
+            target: PathBuf::from("out.mp4"),
+            kind: JobMediaKind::Video,
+            backend: BackendChoice::Nvenc,
+            format: TargetFormat::Mp4,
+            fx: FxDraft::default(),
+            options: EncodingOptions::default(),
+        };
+        // Retry after the toolbar moved to CPU: a finished row keeps its own
+        // backend, so the job snapshot and the live toolbar value diverge.
+        request.options.shared.backend = BackendChoice::Cpu;
+        let err = validate_executed_backend(&request, true, Some(&host))
+            .err()
+            .ok_or("the job's NVENC backend should be rejected on this host")?;
+        assert!(
+            err.to_string().contains("not available on this host"),
+            "{err}"
+        );
+        Ok(())
+    }
 
     fn image_request(
         source: PathBuf,
