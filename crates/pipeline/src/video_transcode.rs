@@ -4948,6 +4948,8 @@ fn transcode_file<
     // progress counts consumed source frames, so its source-packet total stays
     // valid under a temporal filter. Other backends count output frames, whose
     // number retiming can change — leave their total unknown in that case.
+    // All of this is skipped for an inactive observer to keep CLI/bench paths
+    // free of extra work.
     let animation_target = matches!(
         format,
         VideoContainerFormat::Gif
@@ -4957,11 +4959,17 @@ fn transcode_file<
             | VideoContainerFormat::Avif
             | VideoContainerFormat::Heic
     );
-    let intra_total = if animation_target {
+    let intra_total = if intra_reporter.is_none() {
+        0
+    } else if animation_target {
+        // A presentation edit hides source frames the animation callback
+        // never counts; a packet-derived total would then stall below the
+        // real count until the final report, so leave it unknown.
         media
             .tracks
             .iter()
             .position(|track| track.codec.is_video())
+            .filter(|&index| media.tracks[index].presentation_edit.is_none())
             .map_or(0, |index| {
                 media
                     .packets
