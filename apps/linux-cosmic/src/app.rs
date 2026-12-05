@@ -554,6 +554,19 @@ impl Gui {
         (!errors.is_empty()).then(|| errors.join(" · "))
     }
 
+    /// Candidates whose own options are valid. One incompatible row must not
+    /// veto an otherwise launchable batch: it stays queued for a later retry.
+    #[must_use]
+    fn launchable_candidates(&self) -> VecDeque<u64> {
+        self.launch_candidates()
+            .into_iter()
+            .filter(|id| {
+                self.launch_validation_error(&VecDeque::from([*id]))
+                    .is_none()
+            })
+            .collect()
+    }
+
     fn start(&mut self) -> Task<Message> {
         if self.running {
             "A job is already running".clone_into(&mut self.status);
@@ -563,9 +576,15 @@ impl Gui {
             self.status = format!("Invalid FX ({field}): {message}");
             return Task::none();
         }
-        let batch = self.launch_candidates();
-        if let Some(errors) = self.launch_validation_error(&batch) {
-            self.status = format!("Invalid encoding options: {errors}");
+        let candidates = self.launch_candidates();
+        let batch = self.launchable_candidates();
+        let skipped = candidates.len().saturating_sub(batch.len());
+        if batch.is_empty() {
+            if let Some(errors) = self.launch_validation_error(&candidates) {
+                self.status = format!("Invalid encoding options: {errors}");
+            } else {
+                "Add or select a job to start".clone_into(&mut self.status);
+            }
             return Task::none();
         }
 
@@ -574,7 +593,12 @@ impl Gui {
             "Add or select a job to start".clone_into(&mut self.status);
             return Task::none();
         };
-        self.launch_job(job_id)
+        let task = self.launch_job(job_id);
+        if skipped > 0 {
+            self.status =
+                format!("Converting… — {skipped} incompatible job(s) left queued for a retry");
+        }
+        task
     }
 
     /// Options for one job. Extraction carries its own audio draft so the
@@ -729,10 +753,7 @@ impl Gui {
             .selected
             .filter(|index| *index < self.jobs.len())
             .is_some_and(|index| self.jobs[index].status != JobStatus::Running);
-        (has_queued || selected_restartable)
-            && self
-                .launch_validation_error(&self.launch_candidates())
-                .is_none()
+        (has_queued || selected_restartable) && !self.launchable_candidates().is_empty()
     }
 }
 
@@ -3885,6 +3906,40 @@ mod tests {
             choices.contains(&BackendChoice::Nvenc),
             fastconv_pipeline::nvenc_compiled_in()
         );
+    }
+
+    #[test]
+    fn incompatible_candidate_does_not_veto_a_valid_batch() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("a.png"),
+            dir.path().join("a.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Nvenc,
+        ));
+        gui.jobs.push(JobEntry::new(
+            2,
+            dir.path().join("b.mkv"),
+            dir.path().join("b.mp4"),
+            JobMediaKind::Video,
+            TargetFormat::Mp4,
+            BackendChoice::Cpu,
+        ));
+        assert!(gui.can_start());
+        let _task = gui.start();
+        assert!(gui.running);
+        assert_eq!(
+            gui.jobs[0].status,
+            JobStatus::Queued,
+            "the incompatible row must remain queued for a later retry"
+        );
+        assert_eq!(gui.jobs[1].status, JobStatus::Running);
+        assert!(gui.status.contains("incompatible job(s) left queued"));
+        Ok(())
     }
 
     #[test]
