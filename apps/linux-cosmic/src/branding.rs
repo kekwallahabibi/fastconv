@@ -11,13 +11,18 @@ use std::sync::OnceLock;
 use iced::widget::image;
 use iced::window;
 
+/// Reverse-DNS application ID shared by the Wayland window and the installed
+/// `.desktop` entry. Compositors match the taskbar icon by this ID; a winit
+/// window icon alone is X11-only.
+pub const APP_ID: &str = "com.fastconv.Fastconv";
+
 /// Full-resolution logo shown in the header bar.
 const LOGO_PNG: &[u8] = include_bytes!("../assets/fastconv.png");
 /// 128x128 square, aspect-preserving window/taskbar icon.
 const ICON_PNG: &[u8] = include_bytes!("../assets/fastconv-icon.png");
 
 /// Decoded RGBA8 raster with its exact pixel dimensions.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Raster {
     width: u32,
     height: u32,
@@ -85,8 +90,29 @@ fn decode(png_bytes: &[u8]) -> Result<Raster, String> {
     })
 }
 
-static LOGO_HANDLE: OnceLock<Option<image::Handle>> = OnceLock::new();
-static ICON_RASTER: OnceLock<Option<Raster>> = OnceLock::new();
+static LOGO_DECODE: OnceLock<Result<Raster, String>> = OnceLock::new();
+static ICON_DECODE: OnceLock<Result<Raster, String>> = OnceLock::new();
+
+/// Decode once, keeping the failure so it is reported instead of swallowed.
+///
+/// The init closure runs exactly once, so a corrupt embedded asset emits one
+/// diagnostic for the lifetime of the process and the fallback stays silent
+/// from then on.
+fn cached_raster(
+    png_bytes: &'static [u8],
+    cache: &'static OnceLock<Result<Raster, String>>,
+) -> Option<&'static Raster> {
+    cache
+        .get_or_init(|| {
+            let decoded = decode(png_bytes);
+            if let Err(err) = &decoded {
+                eprintln!("fastconv: embedded branding asset failed to decode: {err}");
+            }
+            decoded
+        })
+        .as_ref()
+        .ok()
+}
 
 /// Cached iced handle for the header logo.
 ///
@@ -94,21 +120,23 @@ static ICON_RASTER: OnceLock<Option<Raster>> = OnceLock::new();
 /// vector app mark, and the branding tests make that branch unreachable.
 #[must_use]
 pub fn logo() -> Option<image::Handle> {
-    LOGO_HANDLE
-        .get_or_init(|| decode(LOGO_PNG).ok().map(Raster::into_handle))
-        .clone()
+    cached_raster(LOGO_PNG, &LOGO_DECODE)
+        .cloned()
+        .map(Raster::into_handle)
 }
 
 /// Window/taskbar icon built from the 128x128 badge, if it decodes.
 #[must_use]
 pub fn window_icon() -> Option<window::Icon> {
-    let raster = ICON_RASTER.get_or_init(|| decode(ICON_PNG).ok()).as_ref()?;
+    let raster = cached_raster(ICON_PNG, &ICON_DECODE)?;
     window::icon::from_rgba(raster.rgba().to_vec(), raster.width(), raster.height()).ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ICON_PNG, LOGO_PNG, Raster, decode};
+    use std::sync::OnceLock;
+
+    use super::{ICON_PNG, LOGO_PNG, Raster, cached_raster, decode};
 
     const ICON_SIDE: u32 = 128;
 
@@ -184,5 +212,20 @@ mod tests {
     fn iced_accepts_the_embedded_assets() {
         assert!(super::logo().is_some());
         assert!(super::window_icon().is_some());
+        assert_eq!(super::APP_ID, "com.fastconv.Fastconv");
+    }
+
+    #[test]
+    fn decode_failures_are_cached_not_discarded() {
+        static BAD: OnceLock<Result<Raster, String>> = OnceLock::new();
+        assert!(cached_raster(b"not a png", &BAD).is_none());
+        let err = BAD.get().and_then(|result| result.as_ref().err());
+        assert!(err.is_some_and(|message| !message.is_empty()));
+        // A later call cannot replace a cached failure with a "success".
+        assert!(cached_raster(b"still not a png", &BAD).is_none());
+        assert_eq!(
+            err.map(String::as_str),
+            BAD.get().and_then(|r| r.as_ref().err()).map(String::as_str)
+        );
     }
 }

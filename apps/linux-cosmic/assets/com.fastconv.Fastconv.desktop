@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=fastconv
+GenericName=Media Converter
+Comment=Native CPU/GPU media converter
+Exec=fastconv-cosmic
+Icon=com.fastconv.Fastconv
+Terminal=false
+Categories=AudioVideo;AudioVideoEditing;
+StartupNotify=true

@@ -1322,6 +1322,10 @@ fn fx_drawer(state: &Gui) -> Element<'_, Message> {
 }
 
 /// Window geometry plus the embedded fastconv taskbar icon.
+///
+/// Wayland ignores a winit window icon: compositors match the taskbar entry by
+/// `application_id` against an installed `.desktop` file of the same name. The
+/// ID is also applied on X11 as the WM class/name by iced.
 fn window_settings() -> window::Settings {
     window::Settings {
         transparent: true,
@@ -1329,6 +1333,10 @@ fn window_settings() -> window::Settings {
         size: Size::new(1180.0, 740.0),
         min_size: Some(Size::new(920.0, 620.0)),
         icon: branding::window_icon(),
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: branding::APP_ID.to_owned(),
+            ..window::settings::PlatformSpecific::default()
+        },
         ..window::Settings::default()
     }
 }
@@ -1413,6 +1421,11 @@ mod tests {
         assert!(
             settings.icon.is_some(),
             "the embedded 128x128 icon must be a valid window icon"
+        );
+        assert_eq!(
+            settings.platform_specific.application_id,
+            branding::APP_ID,
+            "Wayland matches the taskbar icon by this ID"
         );
     }
 
