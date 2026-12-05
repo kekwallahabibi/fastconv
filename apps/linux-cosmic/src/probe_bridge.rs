@@ -173,7 +173,7 @@ pub fn host_summary(hw: &HostHardware) -> String {
 }
 
 /// True for a still-image extension or a documented alias accepted by the CLI.
-fn is_image_extension(extension: &str) -> bool {
+pub(crate) fn is_image_extension(extension: &str) -> bool {
     let canonical = [
         ImageInputFormat::Png,
         ImageInputFormat::Jpeg,
