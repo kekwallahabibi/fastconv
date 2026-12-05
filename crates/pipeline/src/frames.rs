@@ -46,7 +46,7 @@ use crate::video_anim::{
     decode_webp_frames_streaming_pixels_ctrl, nv12_to_rgb8_into,
 };
 use crate::video_codecs::{decode_video_track_streaming_ctrl, nv12_buffer_len};
-use crate::video_container::demux_video;
+use crate::video_container::{ContainerPacket, demux_video};
 
 /// Hard upper bound on the *aggregate* raw pixel bytes held by the extraction
 /// pipeline: NV12 conversion scratch, GIF sub-frame scratch + canvas holds,
@@ -919,12 +919,29 @@ impl Selector {
     }
 }
 
+/// PTS in the decoder's emission order: H.264/HEVC reorder B-frames into
+/// presentation order, while MJPEG and the other codecs emit in decode (DTS)
+/// order. Time-based selection must replay the same ordering the decoder uses.
+fn emission_order_pts<'a>(
+    packets: impl Iterator<Item = &'a ContainerPacket>,
+    presentation_order: bool,
+) -> Vec<i64> {
+    let mut ordered: Vec<&ContainerPacket> = packets.collect();
+    if presentation_order {
+        ordered.sort_by_key(|packet| packet.pts);
+    } else {
+        ordered.sort_by_key(|packet| (packet.dts, packet.pts));
+    }
+    ordered.into_iter().map(|packet| packet.pts).collect()
+}
+
 /// Predicts how many frames a range/selection will emit from `decoded` frames.
 ///
-/// `pts` is only consulted for time-based selectors, whose exact output depends
-/// on timestamps. Returning `0` means "unknown" and suppresses intra-file
-/// totals; a wrong nonzero hint is still safe because the worker reports
-/// `total.max(finished)` and clamps visually to the known frame count.
+/// `pts` must be in decoder emission order (see [`emission_order_pts`]) and is
+/// only consulted for time-based selectors. Returning `0` means "unknown" and
+/// suppresses intra-file totals; a wrong nonzero hint is still safe because
+/// the worker reports `total.max(finished)` and clamps visually to the known
+/// frame count.
 fn expected_selection_count<I: Iterator<Item = i64>>(
     decoded: usize,
     range: FrameRange,
@@ -944,24 +961,17 @@ fn expected_selection_count<I: Iterator<Item = i64>>(
         FrameSelection::All => bounded,
         FrameSelection::Every(n) => bounded.div_ceil(u64::from(n.get())),
         FrameSelection::TargetFps(_) => {
-            // The decoder emits in presentation order: with B-frames the
-            // demuxer's decode-order timestamps must be sorted by PTS before
-            // replaying the selector clock, or the estimate undercounts and
-            // clamps progress at a total the decoder later exceeds.
-            let mut presentation_pts: Vec<i64> = pts.collect();
-            presentation_pts.sort_unstable();
+            // Replay the selector's exact clock over frames in decoder
+            // emission order; sorting here would mispredict non-reordering
+            // codecs such as MJPEG and clamp progress at the wrong total.
+            let emission_pts: Vec<i64> = pts.collect();
             let mut selector = Selector::new(mode, start);
             let limit = usize::try_from(bounded).unwrap_or(usize::MAX);
             // Skip frames before the inclusive range start: the first
             // timestamp the selector sees must be that of frame `start`.
             let skip = usize::try_from(start).unwrap_or(usize::MAX);
             let mut count = 0_u64;
-            for (offset, pts_us) in presentation_pts
-                .into_iter()
-                .skip(skip)
-                .take(limit)
-                .enumerate()
-            {
+            for (offset, pts_us) in emission_pts.into_iter().skip(skip).take(limit).enumerate() {
                 let index = start.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
                 if range.is_past_end(index) {
                     break;
@@ -1468,7 +1478,8 @@ fn decode_animation<O: ExecutionObserver>(
                     media.packets.len(),
                     emitter.range,
                     emitter.selector.mode,
-                    media.packets.iter().map(|packet| packet.pts),
+                    // Animation decoders emit in demux/decode order.
+                    emission_order_pts(media.packets.iter(), false).into_iter(),
                 ),
                 Ordering::Release,
             );
@@ -1722,7 +1733,11 @@ fn decode_video<O: ExecutionObserver>(
                 packets.len(),
                 emitter.range,
                 emitter.selector.mode,
-                packets.iter().map(|packet| packet.pts),
+                emission_order_pts(
+                    packets.iter(),
+                    matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc),
+                )
+                .into_iter(),
             ),
             Ordering::Release,
         );
@@ -2534,9 +2549,9 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
 )]
 mod tests {
     use super::{
-        EncodedDims, FilterAdmission, FrameEmitter, FrameExtractionPlan, FrameJob,
+        ContainerPacket, EncodedDims, FilterAdmission, FrameEmitter, FrameExtractionPlan, FrameJob,
         LeaseReservation, MAX_IN_FLIGHT_BYTES, PipelineError, PixelPool, Selector, WorkerExitGuard,
-        compact_cropped_rgb, copy_cropped_rows, decode_animation, decode_video,
+        compact_cropped_rgb, copy_cropped_rows, decode_animation, decode_video, emission_order_pts,
         execute_frame_extraction, execute_frame_extraction_with_filter, expected_selection_count,
         filter_budget, filter_worker_limit, frame_byte_len, frame_error, frame_reserve_bytes,
         output_dimensions, publish_encoded_dims,
@@ -2621,18 +2636,34 @@ mod tests {
             (0..10_i64).map(|index| index * 20_000),
         );
         assert!(timed > 0 && timed <= 5, "time-based count was {timed}");
-        // B-frame reordering: decode-order PTS must be estimated in the
-        // decoder's presentation (emission) order, not demux order.
+        // B-frame reordering: H.264/HEVC emit in presentation order, while
+        // MJPEG and the other codecs emit in decode (DTS) order.
+        let packets: Vec<ContainerPacket> = [0_i64, 120_000, 40_000, 80_000]
+            .into_iter()
+            .enumerate()
+            .map(|(index, pts)| ContainerPacket {
+                track: 0,
+                pts,
+                dts: i64::try_from(index).unwrap_or(i64::MAX) * 40_000,
+                duration: 40_000,
+                keyframe: index == 0,
+                data: Vec::new(),
+            })
+            .collect();
         let reordered = expected_selection_count(
             4,
             FrameRange::new(0, None)?,
             FrameSelection::target_fps(25.0)?,
-            [0_i64, 120_000, 40_000, 80_000].into_iter(),
+            emission_order_pts(packets.iter(), true).into_iter(),
         );
-        assert_eq!(
-            reordered, 4,
-            "time-based estimate ignored presentation order"
+        assert_eq!(reordered, 4, "presentation-order estimate was wrong");
+        let decode_order = expected_selection_count(
+            4,
+            FrameRange::new(0, None)?,
+            FrameSelection::target_fps(25.0)?,
+            emission_order_pts(packets.iter(), false).into_iter(),
         );
+        assert_eq!(decode_order, 2, "decode-order estimate was wrong");
         Ok(())
     }
 
