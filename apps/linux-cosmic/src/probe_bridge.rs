@@ -446,10 +446,14 @@ fn is_animated_image(
         VideoContainerFormat::Gif => gif_has_multiple_frames(path),
         VideoContainerFormat::Webp => webp_declares_animation(path),
         VideoContainerFormat::Jxl => Ok(probed.streams.iter().any(|stream| {
-            stream
-                .animation()
-                .and_then(fastconv_domain::AnimationMeta::frame_count)
-                .is_some()
+            // Mirror the probe crate's contract: only a video stream can carry
+            // JXL animation metadata. An audio stream with a stale animation
+            // field must not turn a still into an animated-video job.
+            stream.kind() == VideoStreamKind::Video
+                && stream
+                    .animation()
+                    .and_then(fastconv_domain::AnimationMeta::frame_count)
+                    .is_some()
         })),
         VideoContainerFormat::Avif => has_isobmff_brand(path, *b"avis"),
         VideoContainerFormat::Heic => {
