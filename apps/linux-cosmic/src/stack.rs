@@ -597,6 +597,16 @@ impl StackDraft {
     /// silently changes codec, backend or rate control.
     pub fn execute(&self) -> Result<StackCompletion, String> {
         let prepared = self.validate()?;
+        // The GUI commits an explicit image list. A path that turned into a
+        // directory after intake must never reach the probe's singleton-
+        // directory expansion, which has no GUI entry or frame cap. Recheck at
+        // the execution boundary, after the picker/worker handoff.
+        if let Some(directory) = prepared.sources.iter().find(|source| source.is_dir()) {
+            return Err(format!(
+                "stack source '{}' is a directory; add its images with Add folder",
+                directory.display()
+            ));
+        }
         let started = Instant::now();
         let plan = fastconv_probe::prepare_frame_sequence(
             &prepared.sources,
@@ -1181,5 +1191,22 @@ mod tests {
             draft.resolve_target(),
             Ok(PathBuf::from("/tmp/out/typed.avi"))
         );
+    }
+
+    #[test]
+    fn execute_rejects_a_source_that_became_a_directory() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("frames.png");
+        std::fs::create_dir(&source)?;
+        let mut draft = StackDraft::default();
+        draft.sources.push(source);
+        draft.target = dir.path().join("out.gif").to_string_lossy().into_owned();
+
+        let error = draft
+            .execute()
+            .err()
+            .ok_or("a directory source must be rejected before probing")?;
+        assert!(error.contains("is a directory"), "{error}");
+        Ok(())
     }
 }

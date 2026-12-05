@@ -1,7 +1,7 @@
 //! Full `iced 0.14` Elm application: top action bar, sidebar rail, job table,
 //! progress bar and the FX drawer. All decisions live in headless modules.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -147,9 +147,11 @@ pub enum Message {
     StackFilesPicked(Option<Vec<PathBuf>>),
     StackAddFolder,
     StackFolderPicked(Option<PathBuf>),
-    /// Bounded folder-scan result returned from a blocking worker.
+    /// Bounded folder-scan result returned from a blocking worker. `seq` lets
+    /// the UI thread commit concurrent scans in the order they were requested.
     StackFolderScanned {
         generation: u64,
+        seq: u64,
         path: PathBuf,
         scanned: Result<FolderScan, String>,
     },
@@ -236,9 +238,27 @@ pub struct Gui {
     stack_status: String,
     /// Invalidates folder scans already in flight when the frame list is cleared.
     stack_folder_generation: u64,
+    /// Ordering for Stack intake: `seq` is the next request number handed out,
+    /// `next` the next number allowed to commit, and `pending` holds completed
+    /// folder scans / file batches whose predecessors have not finished yet.
+    /// Folder scans run off-thread, so without this they could land out of
+    /// request order (and a late scan could take slots from an earlier one).
+    stack_intake_seq: u64,
+    stack_intake_next: u64,
+    stack_intake_pending: BTreeMap<u64, PendingStackIntake>,
     /// Destination as picked by the user, before extension syncing. Used to
     /// detect an unexpected rewrite of the resolved output file.
     stack_picked_target: Option<PathBuf>,
+}
+
+/// A Stack intake result waiting for its turn to be committed in request order.
+/// Kept private to this module; `FolderScan` is the bounded worker payload.
+enum PendingStackIntake {
+    Folder {
+        path: PathBuf,
+        scanned: Result<FolderScan, String>,
+    },
+    Files(Vec<PathBuf>),
 }
 
 /// Backends this Linux GUI can actually use for video encoding. A probe
@@ -384,6 +404,9 @@ impl Gui {
             stack_report: None,
             stack_status: String::new(),
             stack_folder_generation: 0,
+            stack_intake_seq: 0,
+            stack_intake_next: 0,
+            stack_intake_pending: BTreeMap::new(),
             stack_picked_target: None,
         }
     }
@@ -1284,10 +1307,21 @@ fn stack_execution_task(draft: StackDraft) -> Task<Message> {
     )
 }
 
+/// Reserve the next Stack intake sequence number. Every request that will add
+/// frames (folder scan or file batch) takes one so the UI can commit results in
+/// the order the user asked for them.
+#[must_use]
+fn take_stack_intake_seq(state: &mut Gui) -> u64 {
+    let seq = state.stack_intake_seq;
+    state.stack_intake_seq = seq.wrapping_add(1);
+    seq
+}
+
 /// Scan a Stack folder on a blocking worker. Only the bounded image list, the
 /// truncation flag and any diagnostic cross back to the Elm loop, so a slow
-/// filesystem cannot freeze the window.
-fn queue_stack_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
+/// filesystem cannot freeze the window. The intake `seq` travels with the
+/// result so completion order cannot change request order.
+fn queue_stack_folder(state: &mut Gui, path: PathBuf, seq: u64) -> Task<Message> {
     let generation = state.stack_folder_generation;
     "Scanning folder…".clone_into(&mut state.stack_status);
     Task::perform(
@@ -1301,10 +1335,11 @@ fn queue_stack_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
                 Ok(result) => result,
                 Err(error) => Err(format!("folder scan task failed: {error}")),
             };
-            (generation, display_path, scanned)
+            (generation, seq, display_path, scanned)
         },
-        |(generation, path, scanned)| Message::StackFolderScanned {
+        |(generation, seq, path, scanned)| Message::StackFolderScanned {
             generation,
+            seq,
             path,
             scanned,
         },
@@ -1312,20 +1347,22 @@ fn queue_stack_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
 }
 
 /// Append a completed folder scan on the UI thread, applying the frame cap
-/// against the current list. Shared by the picker and the drop paths.
-fn apply_stack_folder_scan(state: &mut Gui, path: &Path, scanned: Result<FolderScan, String>) {
+/// against the current list. Shared by the ordered drain; returns its status
+/// note so several commits can be combined by the caller.
+fn apply_stack_folder_scan(
+    state: &mut Gui,
+    path: &Path,
+    scanned: Result<FolderScan, String>,
+) -> String {
     let scan = match scanned {
         Ok(scan) => scan,
-        Err(error) => {
-            state.stack_status = error;
-            return;
-        }
+        Err(error) => return error,
     };
     let FolderScan { images, truncated } = scan;
     let outcome = state.stack.add_files(images);
     let note = stack_cap_note(outcome.capped, truncated);
     state.stack_report = None;
-    state.stack_status = if outcome.added == 0 {
+    if outcome.added == 0 {
         if note.is_empty() {
             format!("No images in {}", path.display())
         } else {
@@ -1338,7 +1375,48 @@ fn apply_stack_folder_scan(state: &mut Gui, path: &Path, scanned: Result<FolderS
             path.display(),
             note
         )
-    };
+    }
+}
+
+/// Commit an explicitly picked / dropped batch of image paths. Returns its
+/// status note so the ordered drain can join notes from several commits.
+fn commit_stack_files(state: &mut Gui, paths: Vec<PathBuf>) -> String {
+    let count = paths.len();
+    let outcome = state.stack.add_files(paths);
+    state.stack_report = None;
+    if count == 0 {
+        "No image files selected".to_owned()
+    } else {
+        format!(
+            "{} frame(s) added{}",
+            outcome.added,
+            stack_cap_note(outcome.capped, false)
+        )
+    }
+}
+
+/// Commit every buffered intake whose sequence is ready, in request order.
+/// Outstanding earlier requests block later ones, so a fast folder scan cannot
+/// slip ahead of a slower one (or steal the last frame slots from it).
+fn drain_stack_intake(state: &mut Gui) {
+    let mut notes: Vec<String> = Vec::new();
+    loop {
+        let next = state.stack_intake_next;
+        let Some(pending) = state.stack_intake_pending.remove(&next) else {
+            break;
+        };
+        state.stack_intake_next = next.wrapping_add(1);
+        let note = match pending {
+            PendingStackIntake::Folder { path, scanned } => {
+                apply_stack_folder_scan(state, &path, scanned)
+            }
+            PendingStackIntake::Files(paths) => commit_stack_files(state, paths),
+        };
+        notes.push(note);
+    }
+    if !notes.is_empty() {
+        state.stack_status = notes.join("; ");
+    }
 }
 
 fn remove_job(state: &mut Gui, index: usize) {
@@ -1646,19 +1724,14 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 }
                 WorkspaceTab::Stack => {
                     if path.is_dir() {
-                        queue_stack_folder(state, path)
+                        let seq = take_stack_intake_seq(state);
+                        queue_stack_folder(state, path, seq)
                     } else if stack::is_image_candidate(&path) {
-                        let outcome = state.stack.add_files([path.clone()]);
-                        state.stack_report = None;
-                        state.stack_status = if outcome.capped > 0 {
-                            format!(
-                                "Stack frame limit reached ({}): {} dropped",
-                                stack::MAX_FRAMES,
-                                outcome.capped
-                            )
-                        } else {
-                            format!("Stack frame: {}", path.display())
-                        };
+                        let seq = take_stack_intake_seq(state);
+                        state
+                            .stack_intake_pending
+                            .insert(seq, PendingStackIntake::Files(vec![path]));
+                        drain_stack_intake(state);
                         Task::none()
                     } else {
                         state.stack_status = format!(
@@ -2089,45 +2162,41 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 .into_iter()
                 .filter(|path| stack::is_image_candidate(path))
                 .collect();
-            let count = accepted.len();
-            let outcome = state.stack.add_files(accepted);
-            state.stack_report = None;
-            state.stack_status = if count == 0 {
-                "No image files selected".to_owned()
-            } else {
-                format!(
-                    "{} frame(s) added{}",
-                    outcome.added,
-                    stack_cap_note(outcome.capped, false)
-                )
-            };
+            let seq = take_stack_intake_seq(state);
+            state
+                .stack_intake_pending
+                .insert(seq, PendingStackIntake::Files(accepted));
+            drain_stack_intake(state);
             Task::none()
         }
         Message::StackAddFolder => pick_folder_task(Message::StackFolderPicked),
-        Message::StackFolderPicked(Some(path)) => queue_stack_folder(state, path),
+        Message::StackFolderPicked(Some(path)) => {
+            let seq = take_stack_intake_seq(state);
+            queue_stack_folder(state, path, seq)
+        }
         Message::StackFolderScanned {
             generation,
+            seq,
             path,
             scanned,
         } => {
-            if generation == state.stack_folder_generation {
-                apply_stack_folder_scan(state, &path, scanned);
+            // Clear bumps the generation; its intake cut also moves `next`
+            // past every outstanding seq, so both checks skip stale results.
+            if generation == state.stack_folder_generation && seq >= state.stack_intake_next {
+                state
+                    .stack_intake_pending
+                    .insert(seq, PendingStackIntake::Folder { path, scanned });
+                drain_stack_intake(state);
             }
             Task::none()
         }
         Message::StackAddSource(path) => {
             if stack::is_image_candidate(&path) {
-                let outcome = state.stack.add_files([path.clone()]);
-                state.stack_report = None;
-                state.stack_status = if outcome.capped > 0 {
-                    format!(
-                        "Stack frame limit reached ({}): {} dropped",
-                        stack::MAX_FRAMES,
-                        outcome.capped
-                    )
-                } else {
-                    format!("Stack frame: {}", path.display())
-                };
+                let seq = take_stack_intake_seq(state);
+                state
+                    .stack_intake_pending
+                    .insert(seq, PendingStackIntake::Files(vec![path]));
+                drain_stack_intake(state);
             } else {
                 state.stack_status = format!("Not an image: {}", path.display());
             }
@@ -2192,6 +2261,10 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack.clear();
             state.stack_report = None;
             state.stack_folder_generation = state.stack_folder_generation.wrapping_add(1);
+            // Drop every intake still in flight: pending results must not land
+            // after the clear, and no old seq may block future commits.
+            state.stack_intake_pending.clear();
+            state.stack_intake_next = state.stack_intake_seq;
             "Stack frames cleared".clone_into(&mut state.stack_status);
             Task::none()
         }
@@ -3942,6 +4015,9 @@ mod tests {
             stack_report: None,
             stack_status: String::new(),
             stack_folder_generation: 0,
+            stack_intake_seq: 0,
+            stack_intake_next: 0,
+            stack_intake_pending: BTreeMap::new(),
             stack_picked_target: None,
         }
     }
@@ -5305,11 +5381,14 @@ mod tests {
         let _task = update(&mut gui, Message::FileDropped(folder.clone()));
         assert_eq!(gui.stack.sources, vec![image.clone()]);
         let scanned = stack::scan_image_folder_with_limit(&folder, stack::MAX_FOLDER_ENTRIES)?;
+        // Hoist both values before the `&mut gui` call to avoid a double borrow.
         let generation = gui.stack_folder_generation;
+        let seq = gui.stack_intake_next;
         let _task = update(
             &mut gui,
             Message::StackFolderScanned {
                 generation,
+                seq,
                 path: folder,
                 scanned: Ok(scanned),
             },
@@ -5511,6 +5590,7 @@ mod tests {
         let mut gui = test_gui();
         let _task = update(&mut gui, Message::StackAddSource(image.clone()));
         let stale = gui.stack_folder_generation;
+        let stale_seq = gui.stack_intake_next;
         let _task = update(&mut gui, Message::StackClearSources);
         assert_ne!(gui.stack_folder_generation, stale);
         let scanned = stack::scan_image_folder_with_limit(dir.path(), stack::MAX_FOLDER_ENTRIES)?;
@@ -5518,6 +5598,7 @@ mod tests {
             &mut gui,
             Message::StackFolderScanned {
                 generation: stale,
+                seq: stale_seq,
                 path: dir.path().to_path_buf(),
                 scanned: Ok(scanned),
             },
@@ -5526,6 +5607,95 @@ mod tests {
             gui.stack.sources.is_empty(),
             "a scan invalidated by Clear must not repopulate the frame list"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stack_folder_scans_commit_in_request_order_when_finish_order_differs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let folder_a = dir.path().join("a");
+        let folder_b = dir.path().join("b");
+        std::fs::create_dir(&folder_a)?;
+        std::fs::create_dir(&folder_b)?;
+        let image_a = folder_a.join("a.png");
+        let image_b = folder_b.join("b.png");
+        crate::test_support::write_tiny_png(&image_a, 2, 2)?;
+        crate::test_support::write_tiny_png(&image_b, 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let seq_a = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder_a.clone()));
+        let seq_b = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder_b.clone()));
+
+        let scanned_a = stack::scan_image_folder_with_limit(&folder_a, stack::MAX_FOLDER_ENTRIES)?;
+        let scanned_b = stack::scan_image_folder_with_limit(&folder_b, stack::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.stack_folder_generation;
+        // B finishes first: its frames must wait for A instead of landing early.
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_b,
+                path: folder_b.clone(),
+                scanned: Ok(scanned_b),
+            },
+        );
+        assert_eq!(gui.stack.sources, Vec::<PathBuf>::new());
+
+        let path_a = folder_a.to_string_lossy().into_owned();
+        let path_b = folder_b.to_string_lossy().into_owned();
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_a,
+                path: folder_a,
+                scanned: Ok(scanned_a),
+            },
+        );
+        assert_eq!(gui.stack.sources, vec![image_a, image_b]);
+        assert_eq!(
+            gui.stack_status,
+            format!("1 frame(s) added from {path_a}; 1 frame(s) added from {path_b}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stack_file_added_during_a_folder_scan_commits_after_the_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let folder_image = folder.join("a.png");
+        let loose_image = dir.path().join("b.png");
+        crate::test_support::write_tiny_png(&folder_image, 2, 2)?;
+        crate::test_support::write_tiny_png(&loose_image, 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let seq_folder = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder.clone()));
+        // The file arrives after the folder request but is ready immediately;
+        // it must still be withheld until the folder's scan result is committed.
+        let _task = update(&mut gui, Message::StackAddSource(loose_image.clone()));
+        assert_eq!(gui.stack.sources, Vec::<PathBuf>::new());
+
+        let scanned = stack::scan_image_folder_with_limit(&folder, stack::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.stack_folder_generation;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_folder,
+                path: folder,
+                scanned: Ok(scanned),
+            },
+        );
+        assert_eq!(gui.stack.sources, vec![folder_image, loose_image]);
         Ok(())
     }
 
