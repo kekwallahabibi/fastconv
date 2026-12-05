@@ -4,14 +4,13 @@
 //! atomics on its own timer, so no channel can fill up and no callback can
 //! re-enter the pipeline while it holds its progress gate.
 
-use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fastconv_domain::{
-    AudioEncodeOptions, AudioOutputFormat, AudioRateControl, GpuBackend, HardwareBackend,
-    HardwareDecodeBackend, ImageOutputFormat, ImageQuality, ResourceBudget, TargetVideoCodec,
+    AudioEncodeOptions, AudioRateControl, GpuBackend, HardwareBackend, HardwareDecodeBackend,
+    ImageCompression, ImageOutputFormat, ImageQuality, ResourceBudget, TargetVideoCodec,
     VideoContainerFormat, VideoQuality, VideoRateControl,
 };
 use fastconv_pipeline::{
@@ -22,122 +21,8 @@ use fastconv_pipeline::{
 use fastconv_probe::{AudioEncodingRequest, VideoTranscodeOptions};
 
 use crate::fx_bridge::{GuiAudioFilter, GuiSpatialFilter, GuiTemporalFilter, ParsedFx};
+pub use crate::model::TargetFormat;
 use crate::model::{BackendChoice, FxDraft, JobMediaKind};
-
-/// Output formats exposed by the GUI toolbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetFormat {
-    Png,
-    Webp,
-    Jpeg,
-    Avif,
-    Jxl,
-    Wav,
-    Flac,
-    Opus,
-    Mp3,
-    Mp4,
-    Mkv,
-    Webm,
-}
-
-impl TargetFormat {
-    pub const ALL: &'static [Self] = &[
-        Self::Png,
-        Self::Webp,
-        Self::Jpeg,
-        Self::Avif,
-        Self::Jxl,
-        Self::Wav,
-        Self::Flac,
-        Self::Opus,
-        Self::Mp3,
-        Self::Mp4,
-        Self::Mkv,
-        Self::Webm,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Png => "PNG",
-            Self::Webp => "WebP",
-            Self::Jpeg => "JPEG",
-            Self::Avif => "AVIF",
-            Self::Jxl => "JXL",
-            Self::Wav => "WAV",
-            Self::Flac => "FLAC",
-            Self::Opus => "Opus",
-            Self::Mp3 => "MP3",
-            Self::Mp4 => "MP4",
-            Self::Mkv => "MKV",
-            Self::Webm => "WebM",
-        }
-    }
-
-    #[must_use]
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Png => "png",
-            Self::Webp => "webp",
-            Self::Jpeg => "jpg",
-            Self::Avif => "avif",
-            Self::Jxl => "jxl",
-            Self::Wav => "wav",
-            Self::Flac => "flac",
-            Self::Opus => "opus",
-            Self::Mp3 => "mp3",
-            Self::Mp4 => "mp4",
-            Self::Mkv => "mkv",
-            Self::Webm => "webm",
-        }
-    }
-
-    #[must_use]
-    pub const fn media_kind(self) -> JobMediaKind {
-        match self {
-            Self::Png | Self::Webp | Self::Jpeg | Self::Avif | Self::Jxl => JobMediaKind::Image,
-            Self::Wav | Self::Flac | Self::Opus | Self::Mp3 => JobMediaKind::Audio,
-            Self::Mp4 | Self::Mkv | Self::Webm => JobMediaKind::Video,
-        }
-    }
-
-    const fn image(self) -> Option<ImageOutputFormat> {
-        match self {
-            Self::Png => Some(ImageOutputFormat::Png),
-            Self::Webp => Some(ImageOutputFormat::Webp),
-            Self::Jpeg => Some(ImageOutputFormat::Jpeg),
-            Self::Avif => Some(ImageOutputFormat::Avif),
-            Self::Jxl => Some(ImageOutputFormat::Jxl),
-            _ => None,
-        }
-    }
-
-    const fn audio(self) -> Option<AudioOutputFormat> {
-        match self {
-            Self::Wav => Some(AudioOutputFormat::Wav),
-            Self::Flac => Some(AudioOutputFormat::Flac),
-            Self::Opus => Some(AudioOutputFormat::Opus),
-            Self::Mp3 => Some(AudioOutputFormat::Mp3),
-            _ => None,
-        }
-    }
-
-    const fn video(self) -> Option<VideoContainerFormat> {
-        match self {
-            Self::Mp4 => Some(VideoContainerFormat::Mp4),
-            Self::Mkv => Some(VideoContainerFormat::Mkv),
-            Self::Webm => Some(VideoContainerFormat::Webm),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for TargetFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
-    }
-}
 
 /// Honest, single-line resource budget readout for the sidebar.
 #[must_use]
@@ -312,14 +197,28 @@ fn validate_nvenc_request(request: &JobRequest) -> Result<(), PipelineError> {
     if request.backend != BackendChoice::Nvenc {
         return Ok(());
     }
-    if !fastconv_pipeline::nvenc_compiled_in() {
-        return Err(PipelineError::GpuBackendFailed {
-            backend: GpuBackend::Nvenc,
-            reason: "NVENC is not compiled into this build".to_owned(),
-        });
-    }
     match request.kind {
-        JobMediaKind::Video => {}
+        JobMediaKind::Video => {
+            let Some(container) = request.format.video() else {
+                return Err(PipelineError::GpuBackendFailed {
+                    backend: GpuBackend::Nvenc,
+                    reason: "NVENC cannot encode video-to-audio extraction targets".to_owned(),
+                });
+            };
+            if !matches!(
+                container.default_video_codec(),
+                TargetVideoCodec::H264 | TargetVideoCodec::Hevc
+            ) {
+                return Err(PipelineError::GpuBackendFailed {
+                    backend: GpuBackend::Nvenc,
+                    reason: format!(
+                        "NVENC does not support the default {} codec for {}",
+                        container.default_video_codec(),
+                        container.label()
+                    ),
+                });
+            }
+        }
         JobMediaKind::Audio => {
             return Err(PipelineError::GpuBackendFailed {
                 backend: GpuBackend::Nvenc,
@@ -332,6 +231,12 @@ fn validate_nvenc_request(request: &JobRequest) -> Result<(), PipelineError> {
                 reason: "NVENC encodes video only; images are CPU-only in fastconv".to_owned(),
             });
         }
+    }
+    if !fastconv_pipeline::nvenc_compiled_in() {
+        return Err(PipelineError::GpuBackendFailed {
+            backend: GpuBackend::Nvenc,
+            reason: "NVENC is not compiled into this build".to_owned(),
+        });
     }
     Ok(())
 }
@@ -372,7 +277,30 @@ fn validate_applicable_fx(request: &JobRequest, parsed: &ParsedFx) -> Result<(),
                 incompatible.push("fps");
             }
         }
-        JobMediaKind::Video => {}
+        JobMediaKind::Video => {
+            if request.format.audio().is_some() {
+                if parsed.scale.is_some() {
+                    incompatible.push("scale");
+                }
+                if parsed.crop.is_some() {
+                    incompatible.push("crop");
+                }
+                if parsed.pad.is_some() {
+                    incompatible.push("pad");
+                }
+                if parsed.fps.is_some() {
+                    incompatible.push("fps");
+                }
+            }
+            if request
+                .format
+                .video()
+                .is_some_and(VideoContainerFormat::is_animation)
+                && parsed.volume.is_some_and(|gain| !gain.is_unity())
+            {
+                incompatible.push("volume");
+            }
+        }
     }
     if incompatible.is_empty() {
         return Ok(());
@@ -406,6 +334,10 @@ pub fn execute_job(
     request: &JobRequest,
     observer: &GuiExecutionObserver,
 ) -> Result<ExecutionSummary, PipelineError> {
+    request
+        .format
+        .validate_for_source_path(request.kind, &request.source)
+        .map_err(|err| decode_error(&request.source, err))?;
     let budget = ResourceBudget::desktop_default();
     let context = ExecutionContext::new(budget, observer);
     context.check_cancelled()?;
@@ -417,10 +349,12 @@ pub fn execute_job(
     let nvenc_ready = crate::probe_bridge::probe_host_badge().is_nvenc_ready();
     let backend = backend_for(request.backend, request.format, request.kind, nvenc_ready);
 
-    match request.kind {
-        JobMediaKind::Image => execute_image_job(request, &context, &parsed, backend),
-        JobMediaKind::Audio => execute_audio_job(request, &context, &parsed, backend),
-        JobMediaKind::Video => execute_video_job(request, &context, &parsed, backend),
+    match (request.kind, request.format.audio().is_some()) {
+        (JobMediaKind::Image, _) => execute_image_job(request, &context, &parsed, backend),
+        (JobMediaKind::Audio, _) | (JobMediaKind::Video, true) => {
+            execute_audio_job(request, &context, &parsed, backend)
+        }
+        (JobMediaKind::Video, false) => execute_video_job(request, &context, &parsed, backend),
     }
 }
 
@@ -441,14 +375,21 @@ fn execute_image_job(
         .format
         .image()
         .ok_or_else(|| decode_error(&request.source, "not an image format"))?;
-    // PNG has no lossy mode in fastconv: a lossy quality request is rejected
-    // by the image plan validator, so images targeting PNG must stay lossless.
-    let compression = if request.format == TargetFormat::Png {
-        None
-    } else {
-        ImageQuality::new(80)
-            .ok()
-            .map(|quality| fastconv_domain::ImageCompression::Lossy { quality })
+    let compression = match format {
+        ImageOutputFormat::Png
+        | ImageOutputFormat::Bmp
+        | ImageOutputFormat::Qoi
+        | ImageOutputFormat::Tiff
+        | ImageOutputFormat::Ico
+        | ImageOutputFormat::Pnm
+        | ImageOutputFormat::Gif => None,
+        ImageOutputFormat::Webp
+        | ImageOutputFormat::Jpeg
+        | ImageOutputFormat::Avif
+        | ImageOutputFormat::Jxl
+        | ImageOutputFormat::Heic => Some(ImageCompression::Lossy {
+            quality: ImageQuality::DEFAULT,
+        }),
     };
     let plan = fastconv_probe::prepare_image_batch_with_options(
         &request.source,
@@ -491,7 +432,7 @@ fn execute_audio_job(
     let plan = fastconv_probe::prepare_audio_batch(
         &request.source,
         &request.target,
-        to,
+        Some(to.ok_or_else(|| decode_error(&request.source, "not an audio format"))?),
         None,
         backend,
         encoding,
@@ -515,7 +456,10 @@ fn execute_video_job(
     parsed: &ParsedFx,
     backend: HardwareBackend,
 ) -> Result<ExecutionSummary, PipelineError> {
-    let container = request.format.video();
+    let container = request
+        .format
+        .video()
+        .ok_or_else(|| decode_error(&request.source, "not a video format"))?;
     let quality = VideoQuality::new(80).unwrap_or(VideoQuality::DEFAULT);
     let options = VideoTranscodeOptions::new(
         Some(VideoRateControl::Quality(quality)),
@@ -528,7 +472,7 @@ fn execute_video_job(
     let plan = fastconv_probe::prepare_video_transcode_batch_with_options(
         &request.source,
         &request.target,
-        container,
+        Some(container),
         None,
         None,
         options,
@@ -694,6 +638,24 @@ mod tests {
             ),
             HardwareBackend::Gpu(GpuBackend::Nvenc)
         );
+        assert_eq!(
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::Flac,
+                JobMediaKind::Video,
+                true
+            ),
+            HardwareBackend::Cpu
+        );
+        assert_eq!(
+            backend_for(
+                BackendChoice::Auto,
+                TargetFormat::AnimatedGif,
+                JobMediaKind::Video,
+                true
+            ),
+            HardwareBackend::Cpu
+        );
     }
 
     #[test]
@@ -756,6 +718,85 @@ mod tests {
     }
 
     #[test]
+    fn video_audio_and_animation_targets_reject_inapplicable_fx() -> TestResult {
+        let extraction = JobRequest {
+            source: PathBuf::from("input.mkv"),
+            target: PathBuf::from("output.flac"),
+            kind: JobMediaKind::Video,
+            backend: BackendChoice::Cpu,
+            format: TargetFormat::Flac,
+            fx: FxDraft {
+                scale: "4x4".to_owned(),
+                crop: "2x2+0+0".to_owned(),
+                pad: "4x4:0:0:#000000".to_owned(),
+                fps: "24".to_owned(),
+                ..FxDraft::default()
+            },
+        };
+        let parsed = crate::fx_bridge::parse_draft(&extraction.fx)?;
+        let error = match validate_applicable_fx(&extraction, &parsed) {
+            Ok(()) => "video-to-audio unexpectedly accepted spatial/temporal FX".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        let message = error;
+        for field in ["scale", "crop", "pad", "fps"] {
+            assert!(message.contains(field), "missing {field}: {message}");
+        }
+
+        let animated = JobRequest {
+            target: PathBuf::from("output.gif"),
+            format: TargetFormat::AnimatedGif,
+            fx: FxDraft {
+                volume: "0.5".to_owned(),
+                ..FxDraft::default()
+            },
+            ..extraction
+        };
+        let parsed = crate::fx_bridge::parse_draft(&animated.fx)?;
+        let error = match validate_applicable_fx(&animated, &parsed) {
+            Ok(()) => "animation unexpectedly accepted volume FX".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("volume"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_nvenc_rejects_extraction_and_unsupported_video_targets() {
+        for (format, expected) in [
+            (TargetFormat::Flac, "video-to-audio extraction"),
+            (TargetFormat::AnimatedGif, "default GIF codec"),
+            (TargetFormat::Webm, "default VP9 codec"),
+        ] {
+            let request = JobRequest {
+                source: PathBuf::from("input.mkv"),
+                target: PathBuf::from("output"),
+                kind: JobMediaKind::Video,
+                backend: BackendChoice::Nvenc,
+                format,
+                fx: FxDraft::default(),
+            };
+            let result = validate_nvenc_request(&request);
+            assert!(
+                matches!(
+                    &result,
+                    Err(PipelineError::GpuBackendFailed {
+                        backend: GpuBackend::Nvenc,
+                        ..
+                    })
+                ),
+                "{format:?} should fail on the explicit NVENC path: {result:?}"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains(expected)),
+                "error must explain {format:?} NVENC incompatibility"
+            );
+        }
+    }
+
+    #[test]
     fn classify_result_uses_typed_errors_not_strings() {
         let summary = ExecutionSummary {
             output: PathBuf::from("out.webp"),
@@ -807,6 +848,165 @@ mod tests {
         assert_eq!(summary.output, target);
         assert!(Path::new(&target).is_file());
         assert!(std::fs::metadata(&target)?.len() > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn execute_job_rejects_incompatible_targets_before_source_io() {
+        let request = JobRequest {
+            source: PathBuf::from("missing.webp"),
+            target: PathBuf::from("must-not-exist.wav"),
+            kind: JobMediaKind::Image,
+            backend: BackendChoice::Cpu,
+            format: TargetFormat::Wav,
+            fx: FxDraft::default(),
+        };
+        let error = match execute_job(&request, &GuiExecutionObserver::new()) {
+            Ok(_) => "incompatible image-to-audio request unexpectedly succeeded".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("Cannot convert WebP (image) to WAV (audio)"),
+            "unexpected compatibility error: {error}"
+        );
+    }
+
+    #[test]
+    fn execute_job_converts_all_new_still_image_targets() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("input.png");
+        crate::test_support::write_tiny_png(&source, 16, 16)?;
+
+        for format in [
+            TargetFormat::Tiff,
+            TargetFormat::Bmp,
+            TargetFormat::Ico,
+            TargetFormat::Qoi,
+            TargetFormat::Gif,
+            TargetFormat::Pnm,
+        ] {
+            let target = dir.path().join(format!("output.{}", format.extension()));
+            let request = JobRequest {
+                source: source.clone(),
+                target: target.clone(),
+                kind: JobMediaKind::Image,
+                backend: BackendChoice::Cpu,
+                format,
+                fx: FxDraft::default(),
+            };
+            execute_job(&request, &GuiExecutionObserver::new())?;
+            assert!(std::fs::metadata(&target)?.len() > 0, "{format:?}");
+            fastconv_probe::probe_image_with_alpha(&target)
+                .map_err(|error| format!("{format:?} output did not probe: {error}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_job_converts_new_audio_targets_with_explicit_formats() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("input.wav");
+        crate::test_support::write_tiny_wav(&source, 8_000, 400)?;
+
+        for (index, format) in [
+            TargetFormat::Aiff,
+            TargetFormat::Ogg,
+            TargetFormat::M4a,
+            TargetFormat::Alac,
+            TargetFormat::Aac,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let target = dir
+                .path()
+                .join(format!("output-{index}.{}", format.extension()));
+            let request = JobRequest {
+                source: source.clone(),
+                target: target.clone(),
+                kind: JobMediaKind::Audio,
+                backend: BackendChoice::Cpu,
+                format,
+                fx: FxDraft::default(),
+            };
+            execute_job(&request, &GuiExecutionObserver::new())?;
+            assert!(std::fs::metadata(&target)?.len() > 0, "{format:?}");
+            fastconv_probe::probe_audio(&target)
+                .map_err(|error| format!("{format:?} output did not probe: {error}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_job_converts_animated_gif_to_animated_and_video_targets() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("two-frames.gif");
+        crate::test_support::write_tiny_animated_gif(&source)?;
+        let probed = fastconv_probe::probe_video(&source)?;
+        assert!(
+            probed
+                .streams
+                .iter()
+                .any(|stream| stream.animation().is_some()),
+            "fixture must be identified as an animation"
+        );
+
+        for format in [
+            TargetFormat::AnimatedWebp,
+            TargetFormat::Apng,
+            TargetFormat::Mp4,
+        ] {
+            let target = dir.path().join(format!("converted.{}", format.extension()));
+            let request = JobRequest {
+                source: source.clone(),
+                target: target.clone(),
+                kind: JobMediaKind::Video,
+                backend: BackendChoice::Cpu,
+                format,
+                fx: FxDraft::default(),
+            };
+            execute_job(&request, &GuiExecutionObserver::new())?;
+            assert!(std::fs::metadata(&target)?.len() > 0, "{format:?}");
+            fastconv_probe::probe_video(&target)
+                .map_err(|error| format!("{format:?} output did not probe: {error}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_job_extracts_audio_from_a_video_container() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("with-audio.avi");
+        crate::test_support::write_tiny_av_with_audio(&source)?;
+        let probed = fastconv_probe::probe_video(&source)?;
+        assert!(
+            probed
+                .streams
+                .iter()
+                .any(|stream| stream.kind() == fastconv_domain::VideoStreamKind::Video)
+        );
+        assert!(
+            probed
+                .streams
+                .iter()
+                .any(|stream| stream.kind() == fastconv_domain::VideoStreamKind::Audio)
+        );
+
+        for format in [TargetFormat::Wav, TargetFormat::Flac] {
+            let target = dir.path().join(format!("extracted.{}", format.extension()));
+            let request = JobRequest {
+                source: source.clone(),
+                target: target.clone(),
+                kind: JobMediaKind::Video,
+                backend: BackendChoice::Cpu,
+                format,
+                fx: FxDraft::default(),
+            };
+            execute_job(&request, &GuiExecutionObserver::new())?;
+            assert!(std::fs::metadata(&target)?.len() > 0, "{format:?}");
+            fastconv_probe::probe_audio(&target)
+                .map_err(|error| format!("{format:?} extraction did not probe: {error}"))?;
+        }
         Ok(())
     }
 
@@ -886,7 +1086,7 @@ mod tests {
     #[test]
     fn nvenc_choice_reports_gpu_without_fallback() {
         let format = TargetFormat::Mp4;
-        assert_eq!(format.media_kind(), JobMediaKind::Video);
+        assert_eq!(format.output_kind(), JobMediaKind::Video);
         assert_eq!(format.video(), Some(VideoContainerFormat::Mp4));
         assert!(
             VideoEncodeMode::resolve(
