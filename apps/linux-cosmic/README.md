@@ -31,8 +31,9 @@ cargo build --release
 ./install.sh
 ```
 
-`install.sh` places the binary in `$PREFIX/bin` (default `$HOME/.local/bin`)
-and installs `com.fastconv.Fastconv.desktop` plus the 128×128
+`PREFIX` and `XDG_DATA_HOME` must be absolute paths. `install.sh` places the
+binary in `$PREFIX/bin` (default `$HOME/.local/bin`) and installs
+`com.fastconv.Fastconv.desktop` plus the 128×128
 `fastconv-icon.png` under `$XDG_DATA_HOME` (default `$HOME/.local/share`).
 Wayland ignores a winit window icon: the compositor matches the taskbar entry
 by the `com.fastconv.Fastconv` application ID set in `window_settings()`, so

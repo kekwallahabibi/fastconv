@@ -16,6 +16,18 @@ fi
 
 prefix=${PREFIX:-$HOME/.local}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+
+# Desktop Entry Exec values must be resolvable without the installer's working
+# directory. Reject relative install roots instead of emitting a broken launcher.
+case $prefix in
+    /*) ;;
+    *) echo "error: PREFIX must be an absolute path: $prefix" >&2; exit 1 ;;
+esac
+case $data_home in
+    /*) ;;
+    *) echo "error: XDG_DATA_HOME must be an absolute path: $data_home" >&2; exit 1 ;;
+esac
+
 launcher=$prefix/bin/fastconv-cosmic
 
 install -Dm755 "$binary" "$launcher"
