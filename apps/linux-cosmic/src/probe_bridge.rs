@@ -253,11 +253,15 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
     }
 
     let mut position = 8_u64;
+    // Budget only bytes actually inspected. Seeking over a large IDAT payload
+    // must not exhaust a *metadata* cap: a valid 4096x4096 still PNG can carry
+    // well over 16 MiB of image data before its IEND chunk.
+    let mut inspected = 0_u64;
     for _ in 0..4096 {
-        if position > SCAN_CAP {
+        if inspected.saturating_add(8) > SCAN_CAP {
             return Err(invalid_animation_probe(
                 path,
-                "APNG animation scan exceeded its byte budget",
+                "APNG animation scan exceeded its metadata budget",
             ));
         }
         if position.saturating_add(8) > length {
@@ -269,6 +273,7 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
         let mut header = [0_u8; 8];
         file.read_exact(&mut header)
             .map_err(|source| io_error(path, source))?;
+        inspected = inspected.saturating_add(8);
         let chunk_length = u64::from(u32::from_be_bytes([
             header[0], header[1], header[2], header[3],
         ]));
@@ -277,6 +282,12 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
                 return Err(invalid_animation_probe(
                     path,
                     "APNG acTL chunk is truncated",
+                ));
+            }
+            if inspected.saturating_add(4) > SCAN_CAP {
+                return Err(invalid_animation_probe(
+                    path,
+                    "APNG animation scan exceeded its metadata budget",
                 ));
             }
             let mut frames = [0_u8; 4];
@@ -379,8 +390,13 @@ fn webp_declares_animation(path: &Path) -> Result<bool, InputError> {
             ));
         }
     }
-    // Same invariant as the APNG scan: exhausting the chunk budget cannot prove
-    // the file has no animation signal.
+    // Reaching EOF means the scan completed: a still WebP whose last chunk is
+    // chunk 64 is valid, so allow the image fallback to classify it.
+    if position == length {
+        return Ok(false);
+    }
+    // Same invariant as the APNG scan: exhausting the chunk budget while
+    // unexamined chunks remain cannot prove the file has no animation signal.
     Err(invalid_animation_probe(
         path,
         "WebP animation scan exceeded its chunk budget",
@@ -1018,6 +1034,42 @@ mod tests {
         bytes.extend_from_slice(&png_chunk(*b"IEND", &[]));
         fs::write(&still, bytes)?;
         assert!(!apng_declares_animation(&still)?);
+        Ok(())
+    }
+
+    #[test]
+    fn large_idat_does_not_exhaust_the_metadata_budget() -> TestResult {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("large-still.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = vec![0_u8; 13];
+        ihdr[0..4].copy_from_slice(&4096_u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&4096_u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        bytes.extend_from_slice(&png_chunk(*b"IHDR", &ihdr));
+        // A valid 4096x4096 still PNG can carry more than 16 MiB of image data.
+        let payload = vec![0_u8; 17 * 1024 * 1024];
+        bytes.extend_from_slice(&png_chunk(*b"IDAT", &payload));
+        bytes.extend_from_slice(&png_chunk(*b"IEND", &[]));
+        fs::write(&path, bytes)?;
+        assert!(!apng_declares_animation(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn still_webp_with_exactly_64_chunks_is_not_rejected() -> TestResult {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("sixty-four.webp");
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        for _ in 0..64 {
+            bytes.extend_from_slice(b"JUNK");
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        fs::write(&path, bytes)?;
+        assert!(!webp_declares_animation(&path)?);
         Ok(())
     }
 
