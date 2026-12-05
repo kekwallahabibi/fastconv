@@ -4944,22 +4944,11 @@ fn transcode_file<
     let format = item.output_format();
     let media = demux_video(source, item.input_format())?;
     // Single-file batches with an active observer get frame/packet-level
-    // progress; multi-item batches keep item-level reporting only. Temporal
-    // retiming changes the frame/packet count, so a demux-derived total would
-    // clamp progress at a misleading value — leave it unknown in that case.
-    let intra_total = if temporal.is_active() {
-        0
-    } else {
-        u64::try_from(media.packets.len()).unwrap_or(u64::MAX)
-    };
-    let intra_storage =
-        intra_reporter.map(|reporter| ThrottledProgress::new(reporter, intra_total));
-    let intra_progress = intra_storage.as_ref();
-    // One file-level origin for every track: a temporal clock must see the
-    // same file-relative position on the animation path as on the video path.
-    let has_external_audio = item.external_audio().is_some();
-    let origin = file_timeline_origin(&media, item, has_external_audio);
-    if matches!(
+    // progress; multi-item batches keep item-level reporting only. Animation
+    // progress counts consumed source frames, so its source-packet total stays
+    // valid under a temporal filter. Other backends count output frames, whose
+    // number retiming can change — leave their total unknown in that case.
+    let animation_target = matches!(
         format,
         VideoContainerFormat::Gif
             | VideoContainerFormat::Webp
@@ -4967,7 +4956,33 @@ fn transcode_file<
             | VideoContainerFormat::Jxl
             | VideoContainerFormat::Avif
             | VideoContainerFormat::Heic
-    ) {
+    );
+    let intra_total = if animation_target {
+        media
+            .tracks
+            .iter()
+            .position(|track| track.codec.is_video())
+            .map_or(0, |index| {
+                media
+                    .packets
+                    .iter()
+                    .filter(|packet| packet.track == index)
+                    .count()
+            })
+    } else if temporal.is_active() {
+        0
+    } else {
+        media.packets.len()
+    };
+    let intra_total = u64::try_from(intra_total).unwrap_or(u64::MAX);
+    let intra_storage =
+        intra_reporter.map(|reporter| ThrottledProgress::new(reporter, intra_total));
+    let intra_progress = intra_storage.as_ref();
+    // One file-level origin for every track: a temporal clock must see the
+    // same file-relative position on the animation path as on the video path.
+    let has_external_audio = item.external_audio().is_some();
+    let origin = file_timeline_origin(&media, item, has_external_audio);
+    if animation_target {
         let result = transcode_to_animation(
             item,
             tag,

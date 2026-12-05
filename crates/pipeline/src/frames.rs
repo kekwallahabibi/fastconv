@@ -1478,8 +1478,14 @@ fn decode_animation<O: ExecutionObserver>(
                     media.packets.len(),
                     emitter.range,
                     emitter.selector.mode,
-                    // Animation decoders emit in demux/decode order.
-                    emission_order_pts(media.packets.iter(), false).into_iter(),
+                    // All/Every need only counts; only time-based selection
+                    // pays for a packet-order scan.
+                    if matches!(emitter.selector.mode, FrameSelection::TargetFps(_)) {
+                        emission_order_pts(media.packets.iter(), false)
+                    } else {
+                        Vec::new()
+                    }
+                    .into_iter(),
                 ),
                 Ordering::Release,
             );
@@ -1733,10 +1739,16 @@ fn decode_video<O: ExecutionObserver>(
                 packets.len(),
                 emitter.range,
                 emitter.selector.mode,
-                emission_order_pts(
-                    packets.iter(),
-                    matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc),
-                )
+                // All/Every need only counts; avoid a full timestamp sort for
+                // selections that never consult PTS.
+                if matches!(emitter.selector.mode, FrameSelection::TargetFps(_)) {
+                    emission_order_pts(
+                        packets.iter(),
+                        matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc),
+                    )
+                } else {
+                    Vec::new()
+                }
                 .into_iter(),
             ),
             Ordering::Release,
