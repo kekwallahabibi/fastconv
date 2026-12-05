@@ -949,9 +949,13 @@ impl AudioPcmFilter for GuiAudioFilter {
         }
         // The video path receives its speed from the temporal clock, so bound
         // the worst-case six-stage chain there instead of assuming 1x.
-        let speed = self.speed.or(self.video_dynamic.then_some(64.0));
-        let speed = speed
+        // Drop an explicit 1x before the fallback: it is no speed change, so a
+        // clock-driven video job still needs the full retiming bound. Standalone
+        // audio has no fallback and continues to report no speed workspace.
+        let speed = self
+            .speed
             .filter(|value| !SpeedFactor::is_unity_value(*value))
+            .or(self.video_dynamic.then_some(64.0))
             .map_or(0, |value| {
                 audio_speed_workspace_upper_bound(channels, value, self.mode)
             });
@@ -1235,6 +1239,20 @@ mod tests {
             audio_speed_workspace_upper_bound(channels, 64.0, AudioSpeedMode::PreservePitch)
                 .saturating_add(stages);
         assert_eq!(video_bound, worst);
+
+        // An explicit 1x is not a speed change: the video fallback must still
+        // bound the clock-driven workspace, while standalone audio reports 0.
+        let unity = SpeedFactor::new(1.0).ok();
+        let unity_video = GuiAudioFilter::for_video(None, None, unity, AudioSpeedMode::default());
+        let unity_audio = GuiAudioFilter::for_audio(None, None, unity, AudioSpeedMode::default());
+        assert_eq!(
+            AudioPcmFilter::scratch_bytes_upper_bound(&unity_video, 48_000, channels),
+            video_bound
+        );
+        assert_eq!(
+            AudioPcmFilter::scratch_bytes_upper_bound(&unity_audio, 48_000, channels),
+            0
+        );
     }
 
     #[test]

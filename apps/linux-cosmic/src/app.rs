@@ -163,12 +163,18 @@ pub struct Gui {
 /// Android-only build), so offering QSV/VAAPI/AMF/... would promise a pipeline
 /// the planner rejects.
 #[must_use]
-fn supported_backend_choices() -> Vec<BackendChoice> {
-    let mut choices = vec![BackendChoice::Auto, BackendChoice::Cpu];
+fn supported_backend_choices() -> &'static [BackendChoice] {
+    const CPU_ONLY: [BackendChoice; 2] = [BackendChoice::Auto, BackendChoice::Cpu];
+    const WITH_NVENC: [BackendChoice; 3] = [
+        BackendChoice::Auto,
+        BackendChoice::Cpu,
+        BackendChoice::Nvenc,
+    ];
     if fastconv_pipeline::nvenc_compiled_in() {
-        choices.push(BackendChoice::Nvenc);
+        &WITH_NVENC
+    } else {
+        &CPU_ONLY
     }
-    choices
 }
 
 #[must_use]
@@ -1211,9 +1217,9 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
         return Task::none();
     }
     while let Some(next_id) = state.pending_batch.pop_front() {
-        let Some(position) = state.jobs.iter().position(|job| job.id == next_id) else {
+        if !state.jobs.iter().any(|job| job.id == next_id) {
             continue;
-        };
+        }
         // Drafts can change while the batch runs. Re-validate each pending
         // candidate before `launch_job` reserves an output, so an edit made
         // mid-batch cannot silently change a job that already passed Start.
@@ -1223,9 +1229,13 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
             state.launch_validation_error(&VecDeque::from([next_id]))
         };
         if let Some(errors) = rejection {
-            state.jobs[position].status = JobStatus::Failed(errors.clone());
-            state.status = format!("Pending job not started: {errors}");
-            continue;
+            // Keep the row queued: a temporary bad draft must not strand the
+            // batch as Failed with no way to recover it. Stop here so the user
+            // can correct the draft and press Start to resume the queue.
+            state.status =
+                format!("Pending job not started: {errors} — correct it and press Start again");
+            state.pending_batch.clear();
+            break;
         }
         return state.launch_job(next_id);
     }
@@ -1882,7 +1892,7 @@ fn toolbar(state: &Gui) -> Element<'_, Message> {
             .width(Length::Fixed(180.0)),
             text("Backend").size(13).color(theme::MUTED),
             pick_list(
-                &BackendChoice::ALL[..],
+                supported_backend_choices(),
                 Some(state.backend),
                 Message::SetBackend
             )
@@ -2274,7 +2284,7 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
         ),
         choice_row(
             "Backend",
-            supported_backend_choices(),
+            supported_backend_choices().to_vec(),
             state.options.shared.backend,
             Message::SetBackend,
         ),
@@ -4018,9 +4028,10 @@ mod tests {
             "the edited draft must be invalid for the pending job"
         );
         let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
-        assert!(
-            matches!(&gui.jobs[1].status, JobStatus::Failed(reason) if reason.contains("quality")),
-            "job 2 must be skipped, not launched with the edited draft: {:?}",
+        assert_eq!(
+            gui.jobs[1].status,
+            JobStatus::Queued,
+            "the pending row must stay recoverable: {:?}",
             gui.jobs[1].status
         );
         assert!(
@@ -4029,6 +4040,12 @@ mod tests {
             gui.status
         );
         assert!(!gui.running);
+
+        // Correcting the draft lets the still-queued job be started again.
+        gui.options.image.quality.clear();
+        let _task = gui.start();
+        assert!(gui.running);
+        assert_eq!(gui.jobs[1].status, JobStatus::Running);
         Ok(())
     }
 }
