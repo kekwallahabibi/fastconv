@@ -1,7 +1,7 @@
 //! Full `iced 0.14` Elm application: top action bar, sidebar rail, job table,
 //! progress bar and the FX drawer. All decisions live in headless modules.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,14 +14,18 @@ use iced::widget::{
 };
 use iced::{ContentFit, Element, Length, Size, Subscription, Task, Theme, window};
 
-use fastconv_domain::{GpuBackend, TargetVideoCodec};
+use fastconv_domain::{GpuBackend, ImageOutputFormat, TargetVideoCodec, VideoContainerFormat};
 
 use crate::branding;
+use crate::frames::{
+    self, BackendChoice as FramesBackendChoice, CompressionChoice as FramesCompressionChoice,
+    FramesCompletion, FramesDraft, SelectionChoice as FramesSelectionChoice,
+};
 use crate::fx_bridge;
 use crate::icons;
 use crate::model::{
     BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, HardwareProbeReport, JobEntry,
-    JobMediaKind, JobStatus, SidebarFilter, TargetFormat,
+    JobMediaKind, JobStatus, SidebarFilter, TargetFormat, WorkspaceTab,
 };
 use crate::options::{
     AudioBitDepthChoice, AudioCodecChoice, AudioOptionsDraft, AudioRateMode, ChromaChoice,
@@ -32,6 +36,10 @@ use crate::options::{
 };
 use crate::probe_bridge;
 use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest};
+use crate::stack::{
+    self, BackendChoice as StackBackendChoice, FolderScan, LoopChoice as StackLoopChoice,
+    RateMode as StackRateMode, StackCompletion, StackDraft,
+};
 use crate::theme;
 
 /// Editable FX field currently focused by the drawer.
@@ -109,6 +117,67 @@ pub enum Message {
         items: Vec<(PathBuf, JobMediaKind)>,
         note: Option<String>,
     },
+    // Workspace rail.
+    SetWorkspaceTab(WorkspaceTab),
+    // Frames tab.
+    FramesAddFiles,
+    FramesFilesPicked(Option<Vec<PathBuf>>),
+    FramesPickOutput,
+    FramesOutputPicked(Option<PathBuf>),
+    FramesOutputText(String),
+    FramesToggleSubdir(bool),
+    FramesSetFormat(ImageOutputFormat),
+    FramesSetCompression(FramesCompressionChoice),
+    FramesSetQuality(String),
+    FramesSetSelection(FramesSelectionChoice),
+    FramesSetFps(String),
+    FramesSetEvery(String),
+    FramesSetStart(String),
+    FramesSetEnd(String),
+    FramesSetThreadChoice(ThreadChoice),
+    FramesSetThreadsValue(String),
+    FramesSetBackend(FramesBackendChoice),
+    FramesAddSource(PathBuf),
+    FramesRemoveSource(usize),
+    FramesClearSources,
+    FramesStart,
+    FramesFinished(Result<FramesCompletion, String>),
+    // Stack tab.
+    StackAddFiles,
+    StackFilesPicked(Option<Vec<PathBuf>>),
+    StackAddFolder,
+    StackFolderPicked(Option<PathBuf>),
+    /// Bounded folder-scan result returned from a blocking worker. `seq` lets
+    /// the UI thread commit concurrent scans in the order they were requested.
+    StackFolderScanned {
+        generation: u64,
+        seq: u64,
+        path: PathBuf,
+        scanned: Result<FolderScan, String>,
+    },
+    StackAddSource(PathBuf),
+    StackTargetText(String),
+    StackPickTargetFile,
+    StackTargetFilePicked(Option<PathBuf>),
+    StackPickTargetFolder,
+    StackTargetFolderPicked(Option<PathBuf>),
+    StackMoveUp(usize),
+    StackMoveDown(usize),
+    StackRemoveSource(usize),
+    StackClearSources,
+    StackSetContainer(VideoContainerFormat),
+    StackSetCodec(TargetVideoCodec),
+    StackSetRate(StackRateMode),
+    StackSetFps(String),
+    StackSetQuality(String),
+    StackSetBitrate(String),
+    StackSetLoop(StackLoopChoice),
+    StackSetLoopTimes(String),
+    StackSetThreadChoice(ThreadChoice),
+    StackSetThreadsValue(String),
+    StackSetBackend(StackBackendChoice),
+    StackStart,
+    StackFinished(Result<StackCompletion, String>),
 }
 
 /// Application state. Only display/selection concerns live here.
@@ -155,6 +224,41 @@ pub struct Gui {
     /// Invalidated by Clear so a probe already in flight cannot repopulate the
     /// queue after the user emptied it.
     intake_generation: u64,
+    /// Workspace selected in the sidebar; drag-and-drop is routed here.
+    workspace_tab: WorkspaceTab,
+    frames: FramesDraft,
+    frames_running: bool,
+    frames_report: Option<FramesCompletion>,
+    /// Feedback produced by Frames actions, independent of the Convert status.
+    frames_status: String,
+    stack: StackDraft,
+    stack_running: bool,
+    stack_report: Option<StackCompletion>,
+    /// Feedback produced by Stack actions, independent of the Convert status.
+    stack_status: String,
+    /// Invalidates folder scans already in flight when the frame list is cleared.
+    stack_folder_generation: u64,
+    /// Ordering for Stack intake: `seq` is the next request number handed out,
+    /// `next` the next number allowed to commit, and `pending` holds completed
+    /// folder scans / file batches whose predecessors have not finished yet.
+    /// Folder scans run off-thread, so without this they could land out of
+    /// request order (and a late scan could take slots from an earlier one).
+    stack_intake_seq: u64,
+    stack_intake_next: u64,
+    stack_intake_pending: BTreeMap<u64, PendingStackIntake>,
+    /// Destination as picked by the user, before extension syncing. Used to
+    /// detect an unexpected rewrite of the resolved output file.
+    stack_picked_target: Option<PathBuf>,
+}
+
+/// A Stack intake result waiting for its turn to be committed in request order.
+/// Kept private to this module; `FolderScan` is the bounded worker payload.
+enum PendingStackIntake {
+    Folder {
+        path: PathBuf,
+        scanned: Result<FolderScan, String>,
+    },
+    Files(Vec<PathBuf>),
 }
 
 /// Backends this Linux GUI can actually use for video encoding. A probe
@@ -290,6 +394,20 @@ impl Gui {
             pending_batch: VecDeque::new(),
             next_id: 1,
             intake_generation: 0,
+            workspace_tab: WorkspaceTab::Convert,
+            frames: FramesDraft::default(),
+            frames_running: false,
+            frames_report: None,
+            frames_status: String::new(),
+            stack: StackDraft::default(),
+            stack_running: false,
+            stack_report: None,
+            stack_status: String::new(),
+            stack_folder_generation: 0,
+            stack_intake_seq: 0,
+            stack_intake_next: 0,
+            stack_intake_pending: BTreeMap::new(),
+            stack_picked_target: None,
         }
     }
 
@@ -1067,7 +1185,7 @@ pub fn boot() -> Gui {
     Gui::new()
 }
 
-fn pick_files_task() -> Task<Message> {
+fn pick_files_with_task(map: fn(Option<Vec<PathBuf>>) -> Message) -> Task<Message> {
     Task::perform(
         async {
             rfd::AsyncFileDialog::new()
@@ -1080,8 +1198,12 @@ fn pick_files_task() -> Task<Message> {
                         .collect()
                 })
         },
-        Message::FilesPicked,
+        map,
     )
+}
+
+fn pick_files_task() -> Task<Message> {
+    pick_files_with_task(Message::FilesPicked)
 }
 
 fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
@@ -1106,6 +1228,195 @@ fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
         },
         map,
     )
+}
+
+/// Open a native save dialog pre-filled with a suggested output name.
+fn save_file_task(default_name: String, map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .set_file_name(default_name)
+                .save_file()
+                .await
+                .map(|handle| handle.path().to_path_buf())
+        },
+        map,
+    )
+}
+
+/// Status suffix for a bounded folder scan or frame-list insertion.
+fn stack_cap_note(capped: usize, scan_truncated: bool) -> String {
+    let mut notes = Vec::new();
+    if scan_truncated {
+        notes.push(format!(
+            "scan limited to {} entries",
+            stack::MAX_FOLDER_ENTRIES
+        ));
+    }
+    if capped > 0 {
+        notes.push(format!(
+            "{capped} frame(s) dropped (limit {})",
+            stack::MAX_FRAMES
+        ));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", notes.join(", "))
+    }
+}
+
+/// Compression modes the selected image format actually accepts. Offering
+/// `Lossy` for PNG or `Lossless` for JPEG would only produce a validation error
+/// after the user picked an impossible combination.
+fn frames_compression_choices(format: ImageOutputFormat) -> Vec<FramesCompressionChoice> {
+    let mut choices = vec![FramesCompressionChoice::Default];
+    if frames::supports_lossy(format) {
+        choices.push(FramesCompressionChoice::Lossy);
+    }
+    if frames::supports_lossless(format) {
+        choices.push(FramesCompressionChoice::Lossless);
+    }
+    choices
+}
+
+/// Run frame extraction on a blocking worker; only the bounded report or its
+/// error message crosses back to the Elm loop.
+fn frames_execution_task(draft: FramesDraft) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || draft.execute()).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("frame extraction task failed: {error}")),
+            }
+        },
+        Message::FramesFinished,
+    )
+}
+
+/// Run frame-sequence encoding on a blocking worker.
+fn stack_execution_task(draft: StackDraft) -> Task<Message> {
+    Task::perform(
+        async move {
+            match tokio::task::spawn_blocking(move || draft.execute()).await {
+                Ok(result) => result,
+                Err(error) => Err(format!("stack encoding task failed: {error}")),
+            }
+        },
+        Message::StackFinished,
+    )
+}
+
+/// Reserve the next Stack intake sequence number. Every request that will add
+/// frames (folder scan or file batch) takes one so the UI can commit results in
+/// the order the user asked for them.
+#[must_use]
+fn take_stack_intake_seq(state: &mut Gui) -> u64 {
+    let seq = state.stack_intake_seq;
+    state.stack_intake_seq = seq.wrapping_add(1);
+    seq
+}
+
+/// Scan a Stack folder on a blocking worker. Only the bounded image list, the
+/// truncation flag and any diagnostic cross back to the Elm loop, so a slow
+/// filesystem cannot freeze the window. The intake `seq` travels with the
+/// result so completion order cannot change request order.
+fn queue_stack_folder(state: &mut Gui, path: PathBuf, seq: u64) -> Task<Message> {
+    let generation = state.stack_folder_generation;
+    "Scanning folder…".clone_into(&mut state.stack_status);
+    Task::perform(
+        async move {
+            let display_path = path.clone();
+            let scanned = match tokio::task::spawn_blocking(move || {
+                stack::scan_image_folder_with_limit(&path, stack::MAX_FOLDER_ENTRIES)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("folder scan task failed: {error}")),
+            };
+            (generation, seq, display_path, scanned)
+        },
+        |(generation, seq, path, scanned)| Message::StackFolderScanned {
+            generation,
+            seq,
+            path,
+            scanned,
+        },
+    )
+}
+
+/// Append a completed folder scan on the UI thread, applying the frame cap
+/// against the current list. Shared by the ordered drain; returns its status
+/// note so several commits can be combined by the caller.
+fn apply_stack_folder_scan(
+    state: &mut Gui,
+    path: &Path,
+    scanned: Result<FolderScan, String>,
+) -> String {
+    let scan = match scanned {
+        Ok(scan) => scan,
+        Err(error) => return error,
+    };
+    let FolderScan { images, truncated } = scan;
+    let outcome = state.stack.add_files(images);
+    let note = stack_cap_note(outcome.capped, truncated);
+    state.stack_report = None;
+    if outcome.added == 0 {
+        if note.is_empty() {
+            format!("No images in {}", path.display())
+        } else {
+            format!("No frames added from {}{}", path.display(), note)
+        }
+    } else {
+        format!(
+            "{} frame(s) added from {}{}",
+            outcome.added,
+            path.display(),
+            note
+        )
+    }
+}
+
+/// Commit an explicitly picked / dropped batch of image paths. Returns its
+/// status note so the ordered drain can join notes from several commits.
+fn commit_stack_files(state: &mut Gui, paths: Vec<PathBuf>) -> String {
+    let count = paths.len();
+    let outcome = state.stack.add_files(paths);
+    state.stack_report = None;
+    if count == 0 {
+        "No image files selected".to_owned()
+    } else {
+        format!(
+            "{} frame(s) added{}",
+            outcome.added,
+            stack_cap_note(outcome.capped, false)
+        )
+    }
+}
+
+/// Commit every buffered intake whose sequence is ready, in request order.
+/// Outstanding earlier requests block later ones, so a fast folder scan cannot
+/// slip ahead of a slower one (or steal the last frame slots from it).
+fn drain_stack_intake(state: &mut Gui) {
+    let mut notes: Vec<String> = Vec::new();
+    loop {
+        let next = state.stack_intake_next;
+        let Some(pending) = state.stack_intake_pending.remove(&next) else {
+            break;
+        };
+        state.stack_intake_next = next.wrapping_add(1);
+        let note = match pending {
+            PendingStackIntake::Folder { path, scanned } => {
+                apply_stack_folder_scan(state, &path, scanned)
+            }
+            PendingStackIntake::Files(paths) => commit_stack_files(state, paths),
+        };
+        notes.push(note);
+    }
+    if !notes.is_empty() {
+        state.stack_status = notes.join("; ");
+    }
 }
 
 fn remove_job(state: &mut Gui, index: usize) {
@@ -1348,9 +1659,17 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::AddFolder => pick_folder_task(Message::FolderPicked),
         Message::ChooseOutput => pick_folder_task(Message::OutputPicked),
         Message::FilesPicked(Some(paths)) => state.queue_paths_task(paths),
-        Message::FilesPicked(None) | Message::FolderPicked(None) | Message::OutputPicked(None) => {
-            Task::none()
-        }
+        Message::FilesPicked(None)
+        | Message::FolderPicked(None)
+        | Message::OutputPicked(None)
+        | Message::FramesFilesPicked(None)
+        | Message::FramesOutputPicked(None)
+        | Message::StackFilesPicked(None)
+        | Message::StackFolderPicked(None)
+        | Message::StackTargetFilePicked(None)
+        | Message::StackTargetFolderPicked(None)
+        | Message::AddAudioPicked(None)
+        | Message::ReplaceAudioPicked(None) => Task::none(),
         Message::FolderPicked(Some(path)) => state.queue_paths_task(vec![path]),
         Message::OutputPicked(Some(path)) => {
             match plan_target_updates(&state.jobs, None, Some(&path), None) {
@@ -1380,7 +1699,49 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::FileDropped(path) => {
             state.hovered = false;
-            state.queue_paths_task(vec![path])
+            match state.workspace_tab {
+                WorkspaceTab::Convert => state.queue_paths_task(vec![path]),
+                WorkspaceTab::Frames => {
+                    if frames::is_source_candidate(&path) {
+                        let outcome = state.frames.add_sources([path.clone()]);
+                        state.frames_report = None;
+                        state.frames_status = if outcome.capped > 0 {
+                            format!(
+                                "Frames source limit reached ({}): {} dropped",
+                                frames::MAX_SOURCES,
+                                outcome.capped
+                            )
+                        } else {
+                            format!("Frames source: {}", path.display())
+                        };
+                    } else {
+                        state.frames_status = format!(
+                            "Not a video or animated source: {} (drop a video on the Frames tab)",
+                            path.display()
+                        );
+                    }
+                    Task::none()
+                }
+                WorkspaceTab::Stack => {
+                    if path.is_dir() {
+                        let seq = take_stack_intake_seq(state);
+                        queue_stack_folder(state, path, seq)
+                    } else if stack::is_image_candidate(&path) {
+                        let seq = take_stack_intake_seq(state);
+                        state
+                            .stack_intake_pending
+                            .insert(seq, PendingStackIntake::Files(vec![path]));
+                        drain_stack_intake(state);
+                        Task::none()
+                    } else {
+                        state.stack_status = format!(
+                            "Not an image: {} (drop images or a folder on the Stack tab)",
+                            path.display()
+                        );
+                        Task::none()
+                    }
+                }
+            }
         }
         Message::HoverLeft => {
             state.hovered = false;
@@ -1388,6 +1749,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::SetFilter(filter) => {
             state.filter = filter;
+            state.workspace_tab = WorkspaceTab::Convert;
             let scope = state.active_format_scope();
             let format = state.format_for_kind(scope);
             clamp_options_for_format(&mut state.options, scope, format);
@@ -1592,7 +1954,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.refresh_options();
             Task::none()
         }
-        Message::AddAudioPicked(None) | Message::ReplaceAudioPicked(None) => Task::none(),
         Message::ClearAddAudio => {
             state.options.video.add_audio = None;
             state.refresh_options();
@@ -1618,6 +1979,417 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::JobFinished { job_id, outcome } => finish_job(state, job_id, outcome),
+        Message::SetWorkspaceTab(tab) => {
+            state.workspace_tab = tab;
+            state.status = format!("{} workspace", tab.label());
+            Task::none()
+        }
+        Message::FramesAddFiles => pick_files_with_task(Message::FramesFilesPicked),
+        Message::FramesFilesPicked(Some(paths)) => {
+            let total = paths.len();
+            let accepted: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|path| frames::is_source_candidate(path))
+                .collect();
+            let count = accepted.len();
+            let outcome = state.frames.add_sources(accepted);
+            state.frames_report = None;
+            state.frames_status = if count == 0 {
+                "No video or animated sources selected".to_owned()
+            } else if outcome.capped > 0 {
+                format!(
+                    "{count} source(s) added — {} rejected, {} dropped (limit {})",
+                    total - count,
+                    outcome.capped,
+                    frames::MAX_SOURCES
+                )
+            } else if count < total {
+                format!("{count} source(s) added — {} rejected", total - count)
+            } else {
+                format!("{count} source(s) added")
+            };
+            Task::none()
+        }
+        Message::FramesPickOutput => pick_folder_task(Message::FramesOutputPicked),
+        Message::FramesAddSource(path) => {
+            if frames::is_source_candidate(&path) {
+                let outcome = state.frames.add_sources([path.clone()]);
+                state.frames_report = None;
+                state.frames_status = if outcome.capped > 0 {
+                    format!(
+                        "Frames source limit reached ({}): {} dropped",
+                        frames::MAX_SOURCES,
+                        outcome.capped
+                    )
+                } else {
+                    format!("Frames source: {}", path.display())
+                };
+            } else {
+                state.frames_status = format!("Not a video or animated source: {}", path.display());
+            }
+            Task::none()
+        }
+        Message::FramesOutputPicked(Some(path)) => {
+            state.frames.output_dir = path.to_string_lossy().into_owned();
+            // The text is for display only; execution uses the native path so
+            // whitespace and non-UTF-8 names are not lost or trimmed.
+            state.frames.picked_output_dir = Some(path.clone());
+            state.frames_report = None;
+            state.frames_status = format!("Frames output: {}", path.display());
+            Task::none()
+        }
+        Message::FramesOutputText(value) => {
+            state.frames.output_dir = value;
+            // A typed path replaces the picker result entirely.
+            state.frames.picked_output_dir = None;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesToggleSubdir(enabled) => {
+            state.frames.per_source_subdir = enabled;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetFormat(format) => {
+            state.frames.set_format(format);
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetCompression(choice) => {
+            state.frames.compression = choice;
+            if choice == FramesCompressionChoice::Lossless {
+                // Lossless and quality are mutually exclusive; keep the draft
+                // legal instead of silently ignoring typed quality.
+                state.frames.quality.clear();
+            } else if choice == FramesCompressionChoice::Lossy
+                && state.frames.quality.trim().is_empty()
+            {
+                // Lossless clears quality; returning to Lossy must not leave an
+                // empty field that would fail validation.
+                "80".clone_into(&mut state.frames.quality);
+            }
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetQuality(value) => {
+            state.frames.quality = value;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetSelection(selection) => {
+            state.frames.selection = selection;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetFps(value) => {
+            state.frames.fps = value;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetEvery(value) => {
+            state.frames.every = value;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetStart(value) => {
+            state.frames.start = value;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetEnd(value) => {
+            state.frames.end = value;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetThreadChoice(choice) => {
+            state.frames.threads = choice;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetThreadsValue(value) => {
+            state.frames.threads_value = value;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesSetBackend(choice) => {
+            state.frames.backend = choice;
+            state.frames_report = None;
+            Task::none()
+        }
+        Message::FramesRemoveSource(index) => {
+            state.frames.remove_source(index);
+            state.frames_report = None;
+            "Frames source removed".clone_into(&mut state.frames_status);
+            Task::none()
+        }
+        Message::FramesClearSources => {
+            state.frames.clear_sources();
+            state.frames_report = None;
+            "Frames sources cleared".clone_into(&mut state.frames_status);
+            Task::none()
+        }
+        Message::FramesStart => {
+            if state.frames_running {
+                "Frame extraction is already running".clone_into(&mut state.frames_status);
+                return Task::none();
+            }
+            if let Err(error) = state.frames.validate() {
+                format!("Invalid frames options: {error}").clone_into(&mut state.frames_status);
+                return Task::none();
+            }
+            state.frames_running = true;
+            state.frames_report = None;
+            "Extracting frames…".clone_into(&mut state.frames_status);
+            frames_execution_task(state.frames.clone())
+        }
+        Message::FramesFinished(result) => {
+            state.frames_running = false;
+            match result {
+                Ok(report) => {
+                    state.frames_status = report.summary();
+                    state.frames_report = Some(report);
+                }
+                Err(error) => {
+                    state.frames_report = None;
+                    state.frames_status = format!("Frames failed: {error}");
+                }
+            }
+            Task::none()
+        }
+        Message::StackAddFiles => pick_files_with_task(Message::StackFilesPicked),
+        Message::StackFilesPicked(Some(paths)) => {
+            let accepted: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|path| stack::is_image_candidate(path))
+                .collect();
+            let seq = take_stack_intake_seq(state);
+            state
+                .stack_intake_pending
+                .insert(seq, PendingStackIntake::Files(accepted));
+            drain_stack_intake(state);
+            Task::none()
+        }
+        Message::StackAddFolder => pick_folder_task(Message::StackFolderPicked),
+        Message::StackFolderPicked(Some(path)) => {
+            let seq = take_stack_intake_seq(state);
+            queue_stack_folder(state, path, seq)
+        }
+        Message::StackFolderScanned {
+            generation,
+            seq,
+            path,
+            scanned,
+        } => {
+            // Clear bumps the generation; its intake cut also moves `next`
+            // past every outstanding seq, so both checks skip stale results.
+            if generation == state.stack_folder_generation && seq >= state.stack_intake_next {
+                state
+                    .stack_intake_pending
+                    .insert(seq, PendingStackIntake::Folder { path, scanned });
+                drain_stack_intake(state);
+            }
+            Task::none()
+        }
+        Message::StackAddSource(path) => {
+            if stack::is_image_candidate(&path) {
+                let seq = take_stack_intake_seq(state);
+                state
+                    .stack_intake_pending
+                    .insert(seq, PendingStackIntake::Files(vec![path]));
+                drain_stack_intake(state);
+            } else {
+                state.stack_status = format!("Not an image: {}", path.display());
+            }
+            Task::none()
+        }
+        Message::StackTargetText(value) => {
+            state.stack.target = value;
+            // A typed destination replaces the picker result; it must not keep
+            // resolving through the old native path.
+            state.stack.picked_target = None;
+            state.stack_report = None;
+            // A typed destination is explicit; only picker results need the
+            // extension-rewrite guard at Start.
+            state.stack_picked_target = None;
+            Task::none()
+        }
+        Message::StackPickTargetFile => save_file_task(
+            format!("stack.{}", state.stack.container.extension()),
+            Message::StackTargetFilePicked,
+        ),
+        Message::StackTargetFilePicked(Some(path)) => {
+            state.stack.target = path.to_string_lossy().into_owned();
+            // Install the native path before `set_container`: extension sync
+            // must edit this PathBuf directly instead of the lossy text.
+            state.stack.picked_target = Some(path.clone());
+            state.stack.set_container(state.stack.container);
+            // Remember the path the user actually chose: `set_container` may
+            // have silently rewritten its extension to match the container.
+            state.stack_picked_target = Some(path.clone());
+            state.stack_report = None;
+            state.stack_status = format!("Stack output: {}", path.display());
+            Task::none()
+        }
+        Message::StackPickTargetFolder => pick_folder_task(Message::StackTargetFolderPicked),
+        Message::StackTargetFolderPicked(Some(path)) => {
+            // `set_target_folder` stores the generated file as a native PathBuf,
+            // so a folder name with trailing spaces or non-UTF-8 bytes survives.
+            state.stack.set_target_folder(&path);
+            // The generated file inside the folder is the confirmed target.
+            state.stack_picked_target = state.stack.resolve_target().ok();
+            state.stack_report = None;
+            state.stack_status = format!("Stack output: {}", path.display());
+            Task::none()
+        }
+        Message::StackMoveUp(index) => {
+            state.stack.move_up(index);
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackMoveDown(index) => {
+            state.stack.move_down(index);
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackRemoveSource(index) => {
+            state.stack.remove(index);
+            state.stack_report = None;
+            "Stack frame removed".clone_into(&mut state.stack_status);
+            Task::none()
+        }
+        Message::StackClearSources => {
+            state.stack.clear();
+            state.stack_report = None;
+            state.stack_folder_generation = state.stack_folder_generation.wrapping_add(1);
+            // Drop every intake still in flight: pending results must not land
+            // after the clear, and no old seq may block future commits.
+            state.stack_intake_pending.clear();
+            state.stack_intake_next = state.stack_intake_seq;
+            "Stack frames cleared".clone_into(&mut state.stack_status);
+            Task::none()
+        }
+        Message::StackSetContainer(container) => {
+            state.stack.set_container(container);
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetCodec(codec) => {
+            state.stack.set_codec(codec);
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetRate(rate) => {
+            match state.stack.set_rate(rate) {
+                Ok(()) => state.stack_report = None,
+                Err(error) => state.stack_status = error,
+            }
+            Task::none()
+        }
+        Message::StackSetFps(value) => {
+            state.stack.fps = value;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetQuality(value) => {
+            state.stack.quality = value;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetBitrate(value) => {
+            state.stack.bitrate = value;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetLoop(mode) => {
+            state.stack.loop_mode = mode;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetLoopTimes(value) => {
+            state.stack.loop_times = value;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetThreadChoice(choice) => {
+            state.stack.threads = choice;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetThreadsValue(value) => {
+            state.stack.threads_value = value;
+            state.stack_report = None;
+            Task::none()
+        }
+        Message::StackSetBackend(choice) => {
+            state.stack.backend = choice;
+            state.stack_report = None;
+            if choice == StackBackendChoice::Nvenc && !state.badge.is_nvenc_ready() {
+                state.stack_status = state.badge.detail();
+            }
+            Task::none()
+        }
+        Message::StackStart => {
+            if state.stack_running {
+                "Stack encoding is already running".clone_into(&mut state.stack_status);
+                return Task::none();
+            }
+            // A pending folder scan or file batch can still change the frame
+            // list; encoding now would clone an incomplete draft.
+            if state.stack_intake_next != state.stack_intake_seq {
+                "Wait for folder intake to finish before encoding"
+                    .clone_into(&mut state.stack_status);
+                return Task::none();
+            }
+            if let Err(error) = state.stack.validate() {
+                format!("Invalid stack options: {error}").clone_into(&mut state.stack_status);
+                return Task::none();
+            }
+            // Stack holds explicit image files only: folders are expanded by the
+            // bounded intake path. A source that became a directory must never
+            // reach the probe's unbounded singleton-directory scan.
+            if let Some(directory) = state.stack.sources.iter().find(|source| source.is_dir()) {
+                format!(
+                    "Stack source '{}' is now a directory — add its images with Add folder",
+                    directory.display()
+                )
+                .clone_into(&mut state.stack_status);
+                return Task::none();
+            }
+            // `set_container` syncs the extension of a picked target. Refuse to
+            // start when that rewrite points at an existing file the user never
+            // confirmed, instead of silently replacing it on success.
+            if let Some(picked) = &state.stack_picked_target
+                && let Ok(resolved) = state.stack.resolve_target()
+                && resolved != *picked
+                && resolved.exists()
+            {
+                format!(
+                    "Stack output '{}' already exists; picked destination '{}' resolved to a different file — choose a fresh destination",
+                    resolved.display(),
+                    picked.display()
+                )
+                .clone_into(&mut state.stack_status);
+                return Task::none();
+            }
+            state.stack_running = true;
+            state.stack_report = None;
+            "Encoding stack…".clone_into(&mut state.stack_status);
+            stack_execution_task(state.stack.clone())
+        }
+        Message::StackFinished(result) => {
+            state.stack_running = false;
+            match result {
+                Ok(report) => {
+                    state.stack_status = report.summary();
+                    state.stack_report = Some(report);
+                }
+                Err(error) => {
+                    state.stack_report = None;
+                    state.stack_status = format!("Stack failed: {error}");
+                }
+            }
+            Task::none()
+        }
     }
 }
 
@@ -1737,82 +2509,104 @@ fn brand_mark() -> Element<'static, Message> {
 }
 
 fn top_bar(state: &Gui) -> Element<'_, Message> {
-    container(
-        row![
-            brand_mark(),
-            text("fastconv").size(19).color(theme::TEXT),
-            space().width(Length::Fixed(18.0)),
-            button(
-                row![
-                    icon(icons::ADD_FILES, IconTint::Neutral),
-                    text("Add Files").size(13)
-                ]
-                .spacing(6)
-                .align_y(iced::alignment::Vertical::Center),
-            )
-            .padding([7, 10])
-            .on_press(Message::AddFiles)
-            .style(theme::tool_button),
-            button(
-                row![
-                    icon(icons::ADD_FOLDER, IconTint::Neutral),
-                    text("Add Folder").size(13)
-                ]
-                .spacing(6)
-                .align_y(iced::alignment::Vertical::Center),
-            )
-            .padding([7, 10])
-            .on_press(Message::AddFolder)
-            .style(theme::tool_button),
-            button(
-                row![
-                    icon(icons::OUTPUT, IconTint::Neutral),
-                    text("Output").size(13)
-                ]
-                .spacing(6)
-                .align_y(iced::alignment::Vertical::Center),
-            )
-            .padding([7, 10])
-            .on_press(Message::ChooseOutput)
-            .style(theme::tool_button),
-            space().width(Length::Fill),
-            container(
-                text(state.badge.label())
-                    .size(12)
-                    .color(if state.badge.is_nvenc_ready() {
-                        theme::SELECTED_TEXT
-                    } else {
-                        theme::MUTED
-                    })
-            )
-            .padding([5, 9])
-            .style(if state.badge.is_nvenc_ready() {
-                theme::badge_nvenc as fn(&Theme) -> container::Style
-            } else {
-                theme::badge_cpu as fn(&Theme) -> container::Style
-            }),
-            button(
-                row![
-                    icon(icons::SLIDERS, IconTint::Neutral),
-                    text("Encoding").size(13)
-                ]
-                .spacing(6)
-                .align_y(iced::alignment::Vertical::Center),
-            )
-            .padding([7, 10])
-            .on_press(Message::ToggleOptions)
-            .style(theme::tool_button),
-            button(
-                row![icon(icons::SLIDERS, IconTint::Neutral), text("FX").size(13)]
+    // Branding and the hardware badge belong in every workspace. Queue, output
+    // and drawer actions only make sense in Convert: leaving them visible in
+    // Frames/Stack would silently operate on a hidden queue or hidden drawers.
+    let is_convert = state.workspace_tab == WorkspaceTab::Convert;
+    let mut controls = row![
+        brand_mark(),
+        text("fastconv").size(19).color(theme::TEXT),
+        space().width(Length::Fixed(18.0)),
+    ];
+    if is_convert {
+        controls = controls
+            .push(
+                button(
+                    row![
+                        icon(icons::ADD_FILES, IconTint::Neutral),
+                        text("Add Files").size(13)
+                    ]
                     .spacing(6)
                     .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([7, 10])
+                .on_press(Message::AddFiles)
+                .style(theme::tool_button),
             )
-            .padding([7, 10])
-            .on_press(Message::ToggleFx)
-            .style(theme::tool_button),
-        ]
-        .spacing(10)
-        .align_y(iced::alignment::Vertical::Center),
+            .push(
+                button(
+                    row![
+                        icon(icons::ADD_FOLDER, IconTint::Neutral),
+                        text("Add Folder").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([7, 10])
+                .on_press(Message::AddFolder)
+                .style(theme::tool_button),
+            )
+            .push(
+                button(
+                    row![
+                        icon(icons::OUTPUT, IconTint::Neutral),
+                        text("Output").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([7, 10])
+                .on_press(Message::ChooseOutput)
+                .style(theme::tool_button),
+            );
+    }
+    controls = controls.push(space().width(Length::Fill)).push(
+        container(
+            text(state.badge.label())
+                .size(12)
+                .color(if state.badge.is_nvenc_ready() {
+                    theme::SELECTED_TEXT
+                } else {
+                    theme::MUTED
+                }),
+        )
+        .padding([5, 9])
+        .style(if state.badge.is_nvenc_ready() {
+            theme::badge_nvenc as fn(&Theme) -> container::Style
+        } else {
+            theme::badge_cpu as fn(&Theme) -> container::Style
+        }),
+    );
+    if is_convert {
+        controls = controls
+            .push(
+                button(
+                    row![
+                        icon(icons::SLIDERS, IconTint::Neutral),
+                        text("Encoding").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([7, 10])
+                .on_press(Message::ToggleOptions)
+                .style(theme::tool_button),
+            )
+            .push(
+                button(
+                    row![icon(icons::SLIDERS, IconTint::Neutral), text("FX").size(13)]
+                        .spacing(6)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([7, 10])
+                .on_press(Message::ToggleFx)
+                .style(theme::tool_button),
+            );
+    }
+    container(
+        controls
+            .spacing(10)
+            .align_y(iced::alignment::Vertical::Center),
     )
     .width(Length::Fill)
     .padding([10, 16])
@@ -1826,26 +2620,42 @@ fn sidebar(state: &Gui) -> Element<'_, Message> {
             rail_item(
                 "Queue",
                 icons::QUEUE,
-                state.filter == SidebarFilter::All,
+                state.workspace_tab == WorkspaceTab::Convert && state.filter == SidebarFilter::All,
                 Message::SetFilter(SidebarFilter::All)
             ),
             rail_item(
                 "Video",
                 icons::VIDEO,
-                state.filter == SidebarFilter::Video,
+                state.workspace_tab == WorkspaceTab::Convert
+                    && state.filter == SidebarFilter::Video,
                 Message::SetFilter(SidebarFilter::Video)
             ),
             rail_item(
                 "Images",
                 icons::IMAGE,
-                state.filter == SidebarFilter::Image,
+                state.workspace_tab == WorkspaceTab::Convert
+                    && state.filter == SidebarFilter::Image,
                 Message::SetFilter(SidebarFilter::Image)
             ),
             rail_item(
                 "Audio",
                 icons::AUDIO,
-                state.filter == SidebarFilter::Audio,
+                state.workspace_tab == WorkspaceTab::Convert
+                    && state.filter == SidebarFilter::Audio,
                 Message::SetFilter(SidebarFilter::Audio)
+            ),
+            rule::horizontal(1).style(theme::rule_style),
+            rail_item(
+                "Frames",
+                icons::FRAMES,
+                state.workspace_tab == WorkspaceTab::Frames,
+                Message::SetWorkspaceTab(WorkspaceTab::Frames)
+            ),
+            rail_item(
+                "Stack",
+                icons::STACK,
+                state.workspace_tab == WorkspaceTab::Stack,
+                Message::SetWorkspaceTab(WorkspaceTab::Stack)
             ),
             space().height(Length::Fill),
             rule::horizontal(1).style(theme::rule_style),
@@ -2113,29 +2923,34 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
 
 /// Elm `view`.
 pub fn view(state: &Gui) -> Element<'_, Message> {
+    let workspace: Element<'_, Message> = match state.workspace_tab {
+        WorkspaceTab::Convert => container(
+            column![toolbar(state), table(state), progress_panel(state)]
+                .spacing(10)
+                .padding(12),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::surface)
+        .into(),
+        WorkspaceTab::Frames => frames_view(state),
+        WorkspaceTab::Stack => stack_view(state),
+    };
     let mut main_column = column![
         top_bar(state),
-        row![
-            sidebar(state),
-            container(
-                column![toolbar(state), table(state), progress_panel(state)]
-                    .spacing(10)
-                    .padding(12)
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::surface)
-        ]
-        .spacing(10)
-        .padding(12)
+        row![sidebar(state), workspace].spacing(10).padding(12)
     ]
     .spacing(0);
 
-    if state.options_open {
-        main_column = main_column.push(options_drawer(state));
-    }
-    if state.fx_open {
-        main_column = main_column.push(fx_drawer(state));
+    // Encoding/FX drawers belong to the Convert workspace only; the dedicated
+    // workspaces expose their own options inline.
+    if state.workspace_tab == WorkspaceTab::Convert {
+        if state.options_open {
+            main_column = main_column.push(options_drawer(state));
+        }
+        if state.fx_open {
+            main_column = main_column.push(fx_drawer(state));
+        }
     }
     if state.hw_open {
         main_column = main_column.push(hardware_inspector(state));
@@ -2151,6 +2966,441 @@ pub fn view(state: &Gui) -> Element<'_, Message> {
             theme::window as fn(&Theme) -> container::Style
         })
         .into()
+}
+
+/// Frames workspace: sources, output folder, extraction options and report.
+// Controls are laid out inline so their order mirrors the CLI flag order; a
+// helper per group would scatter one form across a dozen tiny functions.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single flat workspace layout with one control per CLI flag"
+)]
+fn frames_view(state: &Gui) -> Element<'_, Message> {
+    let draft = &state.frames;
+    let mut source_rows: Vec<Element<'_, Message>> = Vec::with_capacity(draft.sources.len());
+    for (index, source) in draft.sources.iter().enumerate() {
+        source_rows.push(
+            row![
+                text(source.to_string_lossy().into_owned())
+                    .size(12)
+                    .width(Length::Fill),
+                button(text("Remove").size(12))
+                    .on_press(Message::FramesRemoveSource(index))
+                    .style(theme::tool_button),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center)
+            .into(),
+        );
+    }
+    let source_list: Element<'_, Message> = if source_rows.is_empty() {
+        text("No sources — add videos or drop them on this tab")
+            .size(12)
+            .color(theme::MUTED)
+            .into()
+    } else {
+        column(source_rows).spacing(4).into()
+    };
+
+    let mut body = column![
+        row![
+            text("Frames — extract still images")
+                .size(15)
+                .color(theme::TEXT),
+            space().width(Length::Fill),
+            button(text("Add videos").size(12))
+                .on_press(Message::FramesAddFiles)
+                .style(theme::tool_button),
+            button(text("Clear").size(12))
+                .on_press(Message::FramesClearSources)
+                .style(theme::tool_button),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center),
+        text("Sources").size(13).color(theme::ACCENT),
+        source_list,
+        text("Output").size(13).color(theme::ACCENT),
+        row![
+            text("Directory")
+                .size(12)
+                .color(theme::MUTED)
+                .width(Length::Fixed(150.0)),
+            text_input("output directory", &draft.output_dir)
+                .on_input(Message::FramesOutputText)
+                .padding(8)
+                .size(13)
+                .style(theme::text_input_style),
+            button(text("Browse").size(12))
+                .on_press(Message::FramesPickOutput)
+                .style(theme::tool_button),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center),
+        choice_row(
+            "Per-video subfolder",
+            vec![false, true],
+            draft.per_source_subdir,
+            Message::FramesToggleSubdir,
+        ),
+        text("Extraction").size(13).color(theme::ACCENT),
+        choice_row(
+            "Target format",
+            frames::OUTPUT_FORMATS.to_vec(),
+            draft.format,
+            Message::FramesSetFormat,
+        ),
+        choice_row(
+            "Compression",
+            frames_compression_choices(draft.format),
+            draft.compression,
+            Message::FramesSetCompression,
+        ),
+    ]
+    .spacing(8);
+
+    // Only Lossy uses a quality factor. Showing it for Default/Lossless promises
+    // a setting that `resolve_compression` intentionally ignores or rejects.
+    if draft.compression == FramesCompressionChoice::Lossy {
+        body = body.push(
+            row![
+                text("Quality (0-100)")
+                    .size(12)
+                    .color(theme::MUTED)
+                    .width(Length::Fixed(150.0)),
+                text_input("80", &draft.quality)
+                    .on_input(Message::FramesSetQuality)
+                    .padding(8)
+                    .size(13)
+                    .style(theme::text_input_style),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+    }
+
+    body = body
+        .push(choice_row(
+            "Selection",
+            FramesSelectionChoice::ALL.to_vec(),
+            draft.selection,
+            Message::FramesSetSelection,
+        ))
+        .push(choice_row(
+            "Backend",
+            FramesBackendChoice::ALL.to_vec(),
+            draft.backend,
+            Message::FramesSetBackend,
+        ))
+        .push(choice_row(
+            "Threads",
+            ThreadChoice::ALL.to_vec(),
+            draft.threads,
+            Message::FramesSetThreadChoice,
+        ))
+        .push(
+            row![
+                text("Worker count (when Fixed)")
+                    .size(12)
+                    .color(theme::MUTED)
+                    .width(Length::Fixed(150.0)),
+                text_input("e.g. 4", &draft.threads_value)
+                    .on_input(Message::FramesSetThreadsValue)
+                    .padding(8)
+                    .size(13)
+                    .style(theme::text_input_style),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+    if draft.selection == FramesSelectionChoice::TargetFps {
+        body = body.push(text_row(
+            "Target FPS",
+            "30",
+            &draft.fps,
+            Message::FramesSetFps,
+        ));
+    }
+    if draft.selection == FramesSelectionChoice::Every {
+        body = body.push(text_row(
+            "Every Nth frame",
+            "2",
+            &draft.every,
+            Message::FramesSetEvery,
+        ));
+    }
+    body = body
+        .push(text_row(
+            "Start frame (0-based)",
+            "0",
+            &draft.start,
+            Message::FramesSetStart,
+        ))
+        .push(text_row(
+            "End frame (inclusive)",
+            "—",
+            &draft.end,
+            Message::FramesSetEnd,
+        ));
+
+    let start = if state.frames_running {
+        button(text("Extracting…").size(13))
+            .padding([7, 14])
+            .style(theme::start_button)
+    } else {
+        button(text("Extract frames").size(13))
+            .padding([7, 14])
+            .on_press(Message::FramesStart)
+            .style(theme::start_button)
+    };
+    body = body.push(row![start].spacing(8));
+    if let Some(report) = &state.frames_report {
+        body = body.push(text(report.summary()).size(12).color(theme::ACCENT));
+    }
+    if !state.frames_status.is_empty() {
+        body = body.push(text(&state.frames_status).size(12).color(theme::MUTED));
+    }
+
+    container(scrollable(body).style(theme::scrollable_style))
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::card_surface)
+        .into()
+}
+
+/// Stack workspace: ordered frames, output target, encoding options and report.
+// Controls are laid out inline so their order mirrors the CLI flag order; a
+// helper per group would scatter one form across a dozen tiny functions.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single flat workspace layout with one control per CLI flag"
+)]
+fn stack_view(state: &Gui) -> Element<'_, Message> {
+    let draft = &state.stack;
+    let mut frame_rows: Vec<Element<'_, Message>> = Vec::with_capacity(draft.sources.len());
+    for (index, source) in draft.sources.iter().enumerate() {
+        frame_rows.push(
+            row![
+                text(format!("{:>3}. {}", index + 1, source.to_string_lossy()))
+                    .size(12)
+                    .width(Length::Fill),
+                button(text("↑").size(12))
+                    .on_press(Message::StackMoveUp(index))
+                    .style(theme::tool_button),
+                button(text("↓").size(12))
+                    .on_press(Message::StackMoveDown(index))
+                    .style(theme::tool_button),
+                button(text("Remove").size(12))
+                    .on_press(Message::StackRemoveSource(index))
+                    .style(theme::tool_button),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center)
+            .into(),
+        );
+    }
+    let frame_list: Element<'_, Message> = if frame_rows.is_empty() {
+        text("No frames — add images or drop a folder on this tab")
+            .size(12)
+            .color(theme::MUTED)
+            .into()
+    } else {
+        column(frame_rows).spacing(3).into()
+    };
+    let container_is_animation = draft.container.is_animation();
+    let bitrate_legal = stack::supports_bitrate(draft.container, draft.vcodec);
+
+    let mut body = column![
+        row![
+            text("Stack — encode an image sequence")
+                .size(15)
+                .color(theme::TEXT),
+            space().width(Length::Fill),
+            button(text("Add files").size(12))
+                .on_press(Message::StackAddFiles)
+                .style(theme::tool_button),
+            button(text("Add folder").size(12))
+                .on_press(Message::StackAddFolder)
+                .style(theme::tool_button),
+            button(text("Clear").size(12))
+                .on_press(Message::StackClearSources)
+                .style(theme::tool_button),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center),
+        text("Frames (explicit order)")
+            .size(13)
+            .color(theme::ACCENT),
+        frame_list,
+        text("Output").size(13).color(theme::ACCENT),
+        row![
+            text("Target file")
+                .size(12)
+                .color(theme::MUTED)
+                .width(Length::Fixed(150.0)),
+            text_input("stack.gif", &draft.target)
+                .on_input(Message::StackTargetText)
+                .padding(8)
+                .size(13)
+                .style(theme::text_input_style),
+            button(text("Save As").size(12))
+                .on_press(Message::StackPickTargetFile)
+                .style(theme::tool_button),
+            button(text("Folder").size(12))
+                .on_press(Message::StackPickTargetFolder)
+                .style(theme::tool_button),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center),
+        text("Encoding").size(13).color(theme::ACCENT),
+        choice_row(
+            "Target format",
+            VideoContainerFormat::ALL.to_vec(),
+            draft.container,
+            Message::StackSetContainer,
+        ),
+    ]
+    .spacing(8);
+
+    if container_is_animation {
+        body = body.push(
+            row![
+                text("Video codec")
+                    .size(12)
+                    .color(theme::MUTED)
+                    .width(Length::Fixed(150.0)),
+                text(format!("{} (fixed)", draft.vcodec.label())).size(12),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+    } else {
+        body = body.push(choice_row(
+            "Video codec",
+            draft.container.supported_video_codecs().to_vec(),
+            draft.vcodec,
+            Message::StackSetCodec,
+        ));
+    }
+    body = body
+        .push(choice_row(
+            "Rate control",
+            StackRateMode::ALL.to_vec(),
+            draft.rate,
+            Message::StackSetRate,
+        ))
+        .push(text_row(
+            "Quality (0-100)",
+            "80",
+            &draft.quality,
+            Message::StackSetQuality,
+        ));
+    if bitrate_legal {
+        body = body.push(text_row(
+            "Bitrate (e.g. 2M)",
+            "2M",
+            &draft.bitrate,
+            Message::StackSetBitrate,
+        ));
+    }
+    if container_is_animation {
+        body = body.push(choice_row(
+            "Loop",
+            StackLoopChoice::ALL.to_vec(),
+            draft.loop_mode,
+            Message::StackSetLoop,
+        ));
+        if draft.loop_mode == StackLoopChoice::Times {
+            body = body.push(text_row(
+                "Loop count (1-65535)",
+                "3",
+                &draft.loop_times,
+                Message::StackSetLoopTimes,
+            ));
+        }
+    }
+    body = body
+        .push(text_row("FPS", "15", &draft.fps, Message::StackSetFps))
+        .push(choice_row(
+            "Backend",
+            StackBackendChoice::ALL.to_vec(),
+            draft.backend,
+            Message::StackSetBackend,
+        ))
+        .push(choice_row(
+            "Threads",
+            ThreadChoice::ALL.to_vec(),
+            draft.threads,
+            Message::StackSetThreadChoice,
+        ))
+        .push(
+            row![
+                text("Worker count (when Fixed)")
+                    .size(12)
+                    .color(theme::MUTED)
+                    .width(Length::Fixed(150.0)),
+                text_input("e.g. 4", &draft.threads_value)
+                    .on_input(Message::StackSetThreadsValue)
+                    .padding(8)
+                    .size(13)
+                    .style(theme::text_input_style),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+
+    let intake_settled = state.stack_intake_next == state.stack_intake_seq;
+    let start = if state.stack_running {
+        button(text("Encoding…").size(13))
+            .padding([7, 14])
+            .style(theme::start_button)
+    } else if intake_settled {
+        button(text("Encode stack").size(13))
+            .padding([7, 14])
+            .on_press(Message::StackStart)
+            .style(theme::start_button)
+    } else {
+        button(text("Waiting for frames…").size(13))
+            .padding([7, 14])
+            .style(theme::start_button)
+    };
+    body = body.push(row![start].spacing(8));
+    if let Some(report) = &state.stack_report {
+        body = body.push(text(report.summary()).size(12).color(theme::ACCENT));
+    }
+    if !state.stack_status.is_empty() {
+        body = body.push(text(&state.stack_status).size(12).color(theme::MUTED));
+    }
+
+    container(scrollable(body).style(theme::scrollable_style))
+        .padding(12)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::card_surface)
+        .into()
+}
+
+/// Labelled text input used by both dedicated workspaces.
+fn text_row<'a>(
+    label: &'static str,
+    placeholder: &'static str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(12)
+            .color(theme::MUTED)
+            .width(Length::Fixed(150.0)),
+        text_input(placeholder, value)
+            .on_input(on_input)
+            .padding(8)
+            .size(13)
+            .style(theme::text_input_style),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center)
+    .into()
 }
 
 fn fx_drawer(state: &Gui) -> Element<'_, Message> {
@@ -2767,6 +4017,20 @@ mod tests {
             pending_batch: VecDeque::new(),
             next_id: 1,
             intake_generation: 0,
+            workspace_tab: WorkspaceTab::Convert,
+            frames: FramesDraft::default(),
+            frames_running: false,
+            frames_report: None,
+            frames_status: String::new(),
+            stack: StackDraft::default(),
+            stack_running: false,
+            stack_report: None,
+            stack_status: String::new(),
+            stack_folder_generation: 0,
+            stack_intake_seq: 0,
+            stack_intake_next: 0,
+            stack_intake_pending: BTreeMap::new(),
+            stack_picked_target: None,
         }
     }
 
@@ -2802,6 +4066,26 @@ mod tests {
             Message::OptionText(OptionField::Threads, "2".to_owned()),
         );
         assert_eq!(gui.options_state, None);
+    }
+
+    #[test]
+    fn lossless_then_lossy_restores_the_default_quality_input() {
+        let mut gui = test_gui();
+        let _task = update(
+            &mut gui,
+            Message::FramesSetCompression(FramesCompressionChoice::Lossless),
+        );
+        assert_eq!(gui.frames.quality, "");
+        let _task = update(
+            &mut gui,
+            Message::FramesSetCompression(FramesCompressionChoice::Lossy),
+        );
+        assert_eq!(gui.frames.quality, "80");
+        let _task = update(
+            &mut gui,
+            Message::FramesSetCompression(FramesCompressionChoice::Lossy),
+        );
+        assert_eq!(gui.frames.quality, "80");
     }
 
     #[test]
@@ -4050,6 +5334,538 @@ mod tests {
         );
         assert_eq!(gui.extraction_audio.track, "1");
         assert_eq!(gui.options.audio.track, "2");
+    }
+
+    #[test]
+    fn sidebar_navigation_switches_workspaces_and_preserves_the_convert_filter() {
+        let mut gui = test_gui();
+        assert_eq!(gui.workspace_tab, WorkspaceTab::Convert);
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        assert_eq!(gui.workspace_tab, WorkspaceTab::Frames);
+        assert_eq!(gui.filter, SidebarFilter::All);
+
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        assert_eq!(gui.workspace_tab, WorkspaceTab::Stack);
+
+        // Any filter rail entry returns to Convert and keeps that filter.
+        let _task = update(&mut gui, Message::SetFilter(SidebarFilter::Audio));
+        assert_eq!(gui.workspace_tab, WorkspaceTab::Convert);
+        assert_eq!(gui.filter, SidebarFilter::Audio);
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        let _task = update(&mut gui, Message::SetFilter(SidebarFilter::Video));
+        assert_eq!(gui.workspace_tab, WorkspaceTab::Convert);
+        assert_eq!(gui.filter, SidebarFilter::Video);
+    }
+
+    #[test]
+    fn drag_and_drop_routes_to_the_active_workspace() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let image = dir.path().join("frame_1.png");
+        crate::test_support::write_tiny_png(&image, 4, 4)?;
+        let video = dir.path().join("clip.mp4");
+
+        let mut gui = test_gui();
+        // Convert keeps its own queue path: neither tab's input list is touched.
+        let _task = update(&mut gui, Message::FileDropped(image.clone()));
+        assert_eq!(gui.frames.sources, Vec::<PathBuf>::new());
+        assert_eq!(gui.stack.sources, Vec::<PathBuf>::new());
+
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"not media")?;
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        let _task = update(&mut gui, Message::FileDropped(video.clone()));
+        assert_eq!(gui.frames.sources, vec![video.clone()]);
+        // An unrelated file is rejected with an explicit reason.
+        let _task = update(&mut gui, Message::FileDropped(notes));
+        assert_eq!(gui.frames.sources.len(), 1);
+        assert!(
+            gui.frames_status.contains("Not a video or animated source"),
+            "{}",
+            gui.frames_status
+        );
+
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let _task = update(&mut gui, Message::FileDropped(image.clone()));
+        assert_eq!(gui.stack.sources, vec![image.clone()]);
+        // A dropped folder is scanned off-thread; the bounded result is applied
+        // on the UI thread when the worker reports back.
+        let folder = dir.path().to_path_buf();
+        let _task = update(&mut gui, Message::FileDropped(folder.clone()));
+        assert_eq!(gui.stack.sources, vec![image.clone()]);
+        let scanned = stack::scan_image_folder_with_limit(&folder, stack::MAX_FOLDER_ENTRIES)?;
+        // Hoist both values before the `&mut gui` call to avoid a double borrow.
+        let generation = gui.stack_folder_generation;
+        let seq = gui.stack_intake_next;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq,
+                path: folder,
+                scanned: Ok(scanned),
+            },
+        );
+        assert_eq!(gui.stack.sources.len(), 2);
+        assert_eq!(gui.stack.sources[1], image);
+        let _task = update(&mut gui, Message::FileDropped(video.clone()));
+        assert_eq!(gui.stack.sources.len(), 2);
+        assert!(gui.stack_status.contains("Not an image"));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_messages_update_the_drafts_without_touching_the_queue() {
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("a.png"),
+            PathBuf::from("a.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        ));
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        let _task = update(&mut gui, Message::FramesSetFormat(ImageOutputFormat::Jpeg));
+        let _task = update(
+            &mut gui,
+            Message::FramesSetSelection(FramesSelectionChoice::Every),
+        );
+        let _task = update(&mut gui, Message::FramesSetEvery("7".to_owned()));
+        let _task = update(
+            &mut gui,
+            Message::FramesSetBackend(FramesBackendChoice::Cpu),
+        );
+        assert_eq!(gui.frames.format, ImageOutputFormat::Jpeg);
+        assert_eq!(gui.frames.selection, FramesSelectionChoice::Every);
+        assert_eq!(gui.frames.every, "7");
+        assert_eq!(gui.frames.backend, FramesBackendChoice::Cpu);
+        assert_eq!(
+            gui.jobs.len(),
+            1,
+            "workspace edits must not touch the queue"
+        );
+
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let _task = update(
+            &mut gui,
+            Message::StackSetContainer(VideoContainerFormat::Webm),
+        );
+        assert_eq!(gui.stack.container, VideoContainerFormat::Webm);
+        assert_eq!(gui.stack.vcodec, TargetVideoCodec::Vp9);
+        let _task = update(
+            &mut gui,
+            Message::StackSetContainer(VideoContainerFormat::Avi),
+        );
+        let _task = update(&mut gui, Message::StackSetCodec(TargetVideoCodec::Mjpeg));
+        let _task = update(&mut gui, Message::StackSetRate(StackRateMode::Bitrate));
+        assert_eq!(gui.stack.rate, StackRateMode::Quality);
+        let _task = update(
+            &mut gui,
+            Message::StackSetBackend(StackBackendChoice::Nvenc),
+        );
+        assert_eq!(gui.stack.backend, StackBackendChoice::Nvenc);
+        assert_eq!(gui.jobs.len(), 1);
+    }
+
+    #[test]
+    fn execution_completion_updates_status_and_running_state() {
+        let mut gui = test_gui();
+        gui.frames_running = true;
+        let report = FramesCompletion {
+            frames_extracted: 4,
+            width: 16,
+            height: 16,
+            format: ImageOutputFormat::Png,
+            output_dir: PathBuf::from("/tmp/frames"),
+            bytes: 1024,
+            elapsed_ms: 12,
+            fps: 200.0,
+        };
+        let _task = update(&mut gui, Message::FramesFinished(Ok(report.clone())));
+        assert!(!gui.frames_running);
+        assert_eq!(gui.frames_report, Some(report));
+        assert!(gui.frames_status.contains("Extracted 4 frame(s)"));
+        let convert_status = gui.status.clone();
+        let _task = update(
+            &mut gui,
+            Message::FramesFinished(Err("decode failed".to_owned())),
+        );
+        assert_eq!(gui.frames_report, None);
+        assert!(gui.frames_status.contains("decode failed"));
+        assert_eq!(
+            gui.status, convert_status,
+            "Frames must not overwrite Convert"
+        );
+
+        gui.stack_running = true;
+        let report = StackCompletion {
+            frames_encoded: 3,
+            width: 4,
+            height: 4,
+            container: VideoContainerFormat::Gif,
+            codec: TargetVideoCodec::Gif,
+            fps: "15".to_owned(),
+            backend: "cpu".to_owned(),
+            target: PathBuf::from("/tmp/out.gif"),
+            bytes: 512,
+            elapsed_ms: 10,
+            speed: 300.0,
+        };
+        let _task = update(&mut gui, Message::StackFinished(Ok(report.clone())));
+        assert!(!gui.stack_running);
+        assert_eq!(gui.stack_report, Some(report));
+        assert!(gui.stack_status.contains("Encoded 3 frame(s)"));
+        let convert_status = gui.status.clone();
+        let _task = update(&mut gui, Message::StackFinished(Err("no nvenc".to_owned())));
+        assert_eq!(gui.stack_report, None);
+        assert!(gui.stack_status.contains("no nvenc"));
+        assert_eq!(
+            gui.status, convert_status,
+            "Stack must not overwrite Convert"
+        );
+    }
+
+    #[test]
+    fn invalid_workspace_input_is_reported_before_execution() {
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::FramesStart);
+        assert!(!gui.frames_running);
+        assert!(gui.frames_status.contains("Invalid frames options"));
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(!gui.stack_running);
+        assert!(gui.stack_status.contains("Invalid stack options"));
+    }
+
+    #[test]
+    fn frames_compression_picker_only_offers_modes_the_format_accepts() {
+        assert_eq!(
+            frames_compression_choices(ImageOutputFormat::Png),
+            vec![
+                FramesCompressionChoice::Default,
+                FramesCompressionChoice::Lossless
+            ]
+        );
+        assert_eq!(
+            frames_compression_choices(ImageOutputFormat::Jpeg),
+            vec![
+                FramesCompressionChoice::Default,
+                FramesCompressionChoice::Lossy
+            ]
+        );
+        assert_eq!(
+            frames_compression_choices(ImageOutputFormat::Webp),
+            FramesCompressionChoice::ALL.to_vec()
+        );
+        for format in frames::OUTPUT_FORMATS {
+            let choices = frames_compression_choices(format);
+            assert!(choices.contains(&FramesCompressionChoice::Default));
+            for choice in &choices {
+                let mut draft = FramesDraft {
+                    format,
+                    ..FramesDraft::default()
+                };
+                draft.compression = *choice;
+                if *choice == FramesCompressionChoice::Lossy {
+                    "80".clone_into(&mut draft.quality);
+                } else {
+                    draft.quality.clear();
+                }
+                assert!(
+                    draft.resolve_compression().is_ok(),
+                    "{format}/{choice} must be a valid picker entry"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_lossy_restores_the_default_quality() {
+        let mut gui = test_gui();
+        let _task = update(
+            &mut gui,
+            Message::FramesSetCompression(FramesCompressionChoice::Lossless),
+        );
+        assert_eq!(gui.frames.quality, "");
+        let _task = update(
+            &mut gui,
+            Message::FramesSetCompression(FramesCompressionChoice::Lossy),
+        );
+        assert_eq!(gui.frames.quality, "80");
+    }
+
+    #[test]
+    fn cleared_stack_frames_invalidate_an_in_flight_folder_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let image = dir.path().join("frame.png");
+        crate::test_support::write_tiny_png(&image, 2, 2)?;
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::StackAddSource(image.clone()));
+        let stale = gui.stack_folder_generation;
+        let stale_seq = gui.stack_intake_next;
+        let _task = update(&mut gui, Message::StackClearSources);
+        assert_ne!(gui.stack_folder_generation, stale);
+        let scanned = stack::scan_image_folder_with_limit(dir.path(), stack::MAX_FOLDER_ENTRIES)?;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation: stale,
+                seq: stale_seq,
+                path: dir.path().to_path_buf(),
+                scanned: Ok(scanned),
+            },
+        );
+        assert!(
+            gui.stack.sources.is_empty(),
+            "a scan invalidated by Clear must not repopulate the frame list"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stack_folder_scans_commit_in_request_order_when_finish_order_differs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let folder_a = dir.path().join("a");
+        let folder_b = dir.path().join("b");
+        std::fs::create_dir(&folder_a)?;
+        std::fs::create_dir(&folder_b)?;
+        let image_a = folder_a.join("a.png");
+        let image_b = folder_b.join("b.png");
+        crate::test_support::write_tiny_png(&image_a, 2, 2)?;
+        crate::test_support::write_tiny_png(&image_b, 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let seq_a = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder_a.clone()));
+        let seq_b = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder_b.clone()));
+
+        let scanned_a = stack::scan_image_folder_with_limit(&folder_a, stack::MAX_FOLDER_ENTRIES)?;
+        let scanned_b = stack::scan_image_folder_with_limit(&folder_b, stack::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.stack_folder_generation;
+        // B finishes first: its frames must wait for A instead of landing early.
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_b,
+                path: folder_b.clone(),
+                scanned: Ok(scanned_b),
+            },
+        );
+        assert_eq!(gui.stack.sources, Vec::<PathBuf>::new());
+
+        let path_a = folder_a.to_string_lossy().into_owned();
+        let path_b = folder_b.to_string_lossy().into_owned();
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_a,
+                path: folder_a,
+                scanned: Ok(scanned_a),
+            },
+        );
+        assert_eq!(gui.stack.sources, vec![image_a, image_b]);
+        assert_eq!(
+            gui.stack_status,
+            format!("1 frame(s) added from {path_a}; 1 frame(s) added from {path_b}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stack_file_added_during_a_folder_scan_commits_after_the_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let folder_image = folder.join("a.png");
+        let loose_image = dir.path().join("b.png");
+        crate::test_support::write_tiny_png(&folder_image, 2, 2)?;
+        crate::test_support::write_tiny_png(&loose_image, 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let seq_folder = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder.clone()));
+        // The file arrives after the folder request but is ready immediately;
+        // it must still be withheld until the folder's scan result is committed.
+        let _task = update(&mut gui, Message::StackAddSource(loose_image.clone()));
+        assert_eq!(gui.stack.sources, Vec::<PathBuf>::new());
+
+        let scanned = stack::scan_image_folder_with_limit(&folder, stack::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.stack_folder_generation;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_folder,
+                path: folder,
+                scanned: Ok(scanned),
+            },
+        );
+        assert_eq!(gui.stack.sources, vec![folder_image, loose_image]);
+        Ok(())
+    }
+
+    #[test]
+    fn stack_start_waits_for_pending_intake() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let seed = dir.path().join("seed.png");
+        crate::test_support::write_tiny_png(&seed, 2, 2)?;
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        crate::test_support::write_tiny_png(&folder.join("extra.png"), 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let _task = update(
+            &mut gui,
+            Message::StackTargetText(dir.path().join("out.gif").to_string_lossy().into_owned()),
+        );
+        let _task = update(&mut gui, Message::StackAddSource(seed));
+        assert_eq!(gui.stack.sources.len(), 1);
+
+        let seq = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder.clone()));
+        assert_ne!(gui.stack_intake_next, gui.stack_intake_seq);
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(!gui.stack_running);
+        assert!(gui.stack_status.contains("intake"), "{}", gui.stack_status);
+
+        let scanned = stack::scan_image_folder_with_limit(&folder, stack::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.stack_folder_generation;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq,
+                path: folder,
+                scanned: Ok(scanned),
+            },
+        );
+        assert_eq!(gui.stack_intake_next, gui.stack_intake_seq);
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(gui.stack_running, "{}", gui.stack_status);
+        Ok(())
+    }
+
+    #[test]
+    fn stack_rejects_a_picked_target_rewritten_onto_an_existing_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let frame = dir.path().join("frame.png");
+        crate::test_support::write_tiny_png(&frame, 2, 2)?;
+        let existing = dir.path().join("clip.gif");
+        std::fs::write(&existing, b"existing clip")?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::StackAddSource(frame));
+        let _task = update(
+            &mut gui,
+            Message::StackTargetFilePicked(Some(dir.path().join("clip.webm"))),
+        );
+        assert_eq!(gui.stack.target, existing.to_string_lossy().into_owned());
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(!gui.stack_running);
+        assert!(
+            gui.stack_status.contains("already exists"),
+            "{}",
+            gui.stack_status
+        );
+        assert!(
+            gui.stack_status.contains("clip.webm"),
+            "{}",
+            gui.stack_status
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn picked_frames_output_dir_survives_start_and_text_edit_clears_it() {
+        let mut gui = test_gui();
+        let picked = PathBuf::from("/tmp/out/frames ");
+        let _task = update(&mut gui, Message::FramesOutputPicked(Some(picked.clone())));
+        assert_eq!(gui.frames.picked_output_dir, Some(picked.clone()));
+        let _task = update(
+            &mut gui,
+            Message::FramesAddSource(PathBuf::from("clip.gif")),
+        );
+        let _task = update(&mut gui, Message::FramesStart);
+        assert!(gui.frames_running, "{}", gui.frames_status);
+        assert_eq!(gui.frames.output_dirs(), vec![picked]);
+
+        let _task = update(&mut gui, Message::FramesOutputText("typed/out".to_owned()));
+        assert_eq!(gui.frames.picked_output_dir, None);
+        assert_eq!(gui.frames.output_dirs(), vec![PathBuf::from("typed/out")]);
+    }
+
+    #[test]
+    fn picked_stack_folder_keeps_native_target_and_text_edit_clears_it() {
+        let mut gui = test_gui();
+        let folder = PathBuf::from("/tmp/stack frames ");
+        let _task = update(
+            &mut gui,
+            Message::StackTargetFolderPicked(Some(folder.clone())),
+        );
+        let suggested = folder.join("stack.gif");
+        assert_eq!(gui.stack.picked_target, Some(suggested.clone()));
+        assert_eq!(gui.stack.resolve_target(), Ok(suggested.clone()));
+        assert_eq!(gui.stack_picked_target, Some(suggested));
+
+        let _task = update(
+            &mut gui,
+            Message::StackTargetText("typed/out.gif".to_owned()),
+        );
+        assert_eq!(gui.stack.picked_target, None);
+        assert_eq!(gui.stack_picked_target, None);
+        assert_eq!(
+            gui.stack.resolve_target(),
+            Ok(PathBuf::from("typed/out.gif"))
+        );
+    }
+
+    #[test]
+    fn stack_never_executes_a_source_that_became_a_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("frames.png");
+        std::fs::create_dir(&source)?;
+        let mut gui = test_gui();
+        gui.stack.sources.push(source.clone());
+        gui.stack.target = dir.path().join("out.gif").to_string_lossy().into_owned();
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(!gui.stack_running);
+        assert!(
+            gui.stack_status.contains("is now a directory"),
+            "{}",
+            gui.stack_status
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_workspace_view_renders_without_a_display() {
+        let mut gui = test_gui();
+        for tab in WorkspaceTab::ALL {
+            let _task = update(&mut gui, Message::SetWorkspaceTab(tab));
+            {
+                let _element = view(&gui);
+            }
+        }
+        gui.options_open = true;
+        gui.fx_open = true;
+        gui.hw_open = true;
+        {
+            let _element = view(&gui);
+        }
+        gui.set_format_for_kind(JobMediaKind::Image, TargetFormat::Bmp);
+        {
+            let _element = view(&gui);
+        }
     }
 
     #[test]

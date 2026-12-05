@@ -42,6 +42,28 @@ pub const AUDIO: &[u8] = b"
   <path d='M4 10v4M8 6.5v11M12 3.5v17M16 7v10M20 10v4' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/>
 </svg>";
 
+/// Frames workspace rail icon: a film strip releasing still frames.
+pub const FRAMES: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <rect x='2.5' y='6.5' width='19' height='11' rx='2' stroke='currentColor' stroke-width='1.6'/>
+  <path d='M7 6.5v11M12 6.5v11M17 6.5v11' stroke='currentColor' stroke-width='1.3'/>
+  <rect x='3.7' y='9' width='2.6' height='2' rx='0.4' fill='currentColor'/>
+  <rect x='3.7' y='13' width='2.6' height='2' rx='0.4' fill='currentColor'/>
+  <rect x='8.7' y='9' width='2.6' height='2' rx='0.4' fill='currentColor'/>
+  <rect x='8.7' y='13' width='2.6' height='2' rx='0.4' fill='currentColor'/>
+  <rect x='13.7' y='9' width='2.6' height='2' rx='0.4' fill='currentColor'/>
+  <rect x='13.7' y='13' width='2.6' height='2' rx='0.4' fill='currentColor'/>
+</svg>";
+
+/// Stack workspace rail icon: layered frames becoming one video strip.
+pub const STACK: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <rect x='4.5' y='3.5' width='14' height='10' rx='1.6' stroke='currentColor' stroke-width='1.5'/>
+  <path d='M7.5 16.5h12a1.5 1.5 0 0 0 1.5-1.5V7.5' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'/>
+  <path d='M7.5 20h10.5a2 2 0 0 0 2-2v-1' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' opacity='0.55'/>
+  <path d='m8.5 8.5 3 2-3 2z' fill='currentColor'/>
+</svg>";
+
 /// Add files action: document with a plus.
 pub const ADD_FILES: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
@@ -137,6 +159,8 @@ pub const ALL: &[&[u8]] = &[
     VIDEO,
     IMAGE,
     AUDIO,
+    FRAMES,
+    STACK,
     ADD_FILES,
     ADD_FOLDER,
     OUTPUT,

@@ -1,0 +1,1096 @@
+//! Headless state, validation and execution for the Frames workspace tab.
+//!
+//! This mirrors `fastconv frames`: every option is validated once here before
+//! the probe boundary, and the pipeline is called directly in Rust. There is no
+//! `ffmpeg`/`ffprobe`/`fastconv` subprocess and no silent CPU fallback.
+
+use std::collections::HashSet;
+use std::fs;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use fastconv_domain::{
+    FrameExtractionReport, FrameRange, FrameSelection, HardwareBackend, ImageCompression,
+    ImageOutputFormat, ImageQuality, VideoContainerFormat, u64_to_f64,
+};
+
+use crate::options::{ThreadChoice, parse_threads};
+
+/// Upper bound on sources held by one Frames draft. Keeps the plan and its
+/// per-source output directories bounded when a large drop/pick arrives.
+pub const MAX_SOURCES: usize = 128;
+
+/// Every still-image output format the CLI's `frames` command accepts.
+pub const OUTPUT_FORMATS: [ImageOutputFormat; 12] = [
+    ImageOutputFormat::Png,
+    ImageOutputFormat::Jpeg,
+    ImageOutputFormat::Webp,
+    ImageOutputFormat::Qoi,
+    ImageOutputFormat::Bmp,
+    ImageOutputFormat::Tiff,
+    ImageOutputFormat::Jxl,
+    ImageOutputFormat::Avif,
+    ImageOutputFormat::Gif,
+    ImageOutputFormat::Ico,
+    ImageOutputFormat::Pnm,
+    ImageOutputFormat::Heic,
+];
+
+/// How frames are picked from a source. Mirrors `--fps` / `--every`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionChoice {
+    #[default]
+    All,
+    TargetFps,
+    Every,
+}
+
+impl SelectionChoice {
+    /// All selectable values in display order.
+    pub const ALL: [Self; 3] = [Self::All, Self::TargetFps, Self::Every];
+
+    /// Stable label for the pick list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All frames",
+            Self::TargetFps => "Target FPS",
+            Self::Every => "Every Nth frame",
+        }
+    }
+}
+
+impl std::fmt::Display for SelectionChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// Compression intent. `Default` passes `None` and lets the domain pick the
+/// format's natural mode; the other two pass explicit validated compression.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompressionChoice {
+    #[default]
+    Default,
+    Lossy,
+    Lossless,
+}
+
+impl CompressionChoice {
+    /// All selectable values in display order.
+    pub const ALL: [Self; 3] = [Self::Default, Self::Lossy, Self::Lossless];
+
+    /// Stable label for the pick list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Lossy => "Lossy quality",
+            Self::Lossless => "Lossless",
+        }
+    }
+}
+
+impl std::fmt::Display for CompressionChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// Backends offered by the Frames tab. Extraction is CPU-only: `Auto` resolves
+/// to CPU because there is no GPU extraction path, and there is deliberately no
+/// NVENC choice that could silently downgrade to CPU later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackendChoice {
+    #[default]
+    Auto,
+    Cpu,
+}
+
+impl BackendChoice {
+    /// All selectable values in display order.
+    pub const ALL: [Self; 2] = [Self::Auto, Self::Cpu];
+
+    /// Stable label for the pick list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "CPU",
+        }
+    }
+
+    /// Both choices resolve to the CPU path; no GPU backend is ever produced.
+    #[must_use]
+    pub const fn hardware_backend(self) -> HardwareBackend {
+        HardwareBackend::Cpu
+    }
+}
+
+impl std::fmt::Display for BackendChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// Reject any GPU backend for frame extraction, matching the CLI parser.
+///
+/// # Errors
+///
+/// Returns an explicit diagnostic naming the GPU backend; never falls back.
+pub fn validate_backend(backend: HardwareBackend) -> Result<(), String> {
+    match backend {
+        HardwareBackend::Cpu => Ok(()),
+        HardwareBackend::Gpu(gpu) => Err(format!(
+            "frame extraction does not support backend 'gpu:{gpu}'; use CPU (no silent CPU fallback)"
+        )),
+    }
+}
+
+/// Whether `format` accepts a lossy quality factor.
+#[must_use]
+pub const fn supports_lossy(format: ImageOutputFormat) -> bool {
+    matches!(
+        format,
+        ImageOutputFormat::Webp
+            | ImageOutputFormat::Jpeg
+            | ImageOutputFormat::Jxl
+            | ImageOutputFormat::Avif
+            | ImageOutputFormat::Heic
+    )
+}
+
+/// Whether `format` accepts explicit lossless encoding.
+#[must_use]
+pub const fn supports_lossless(format: ImageOutputFormat) -> bool {
+    matches!(
+        format,
+        ImageOutputFormat::Webp
+            | ImageOutputFormat::Jxl
+            | ImageOutputFormat::Png
+            | ImageOutputFormat::Bmp
+            | ImageOutputFormat::Qoi
+            | ImageOutputFormat::Tiff
+            | ImageOutputFormat::Ico
+            | ImageOutputFormat::Pnm
+    )
+}
+
+/// Whether a dropped path looks like a video or animated-image source.
+#[must_use]
+pub fn is_source_candidate(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| VideoContainerFormat::from_extension(extension).is_some())
+}
+
+/// Raw, unvalidated Frames-tab state. Parsing happens exactly once in
+/// [`FramesDraft::validate`] before the probe boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FramesDraft {
+    pub sources: Vec<PathBuf>,
+    /// Editable output-directory text (display only once a path is picked).
+    pub output_dir: String,
+    /// Native destination returned by the folder picker. Kept separate from the
+    /// text so trailing spaces and non-UTF-8 names survive into execution.
+    pub picked_output_dir: Option<PathBuf>,
+    /// Force one subdirectory per source (also implied by multiple sources).
+    pub per_source_subdir: bool,
+    pub format: ImageOutputFormat,
+    pub compression: CompressionChoice,
+    /// Raw `0..=100` quality, only meaningful for lossy-capable formats.
+    pub quality: String,
+    pub selection: SelectionChoice,
+    /// Raw target FPS, only meaningful for [`SelectionChoice::TargetFps`].
+    pub fps: String,
+    /// Raw sampling interval, only meaningful for [`SelectionChoice::Every`].
+    pub every: String,
+    /// Inclusive zero-based first frame index; blank means `0`.
+    pub start: String,
+    /// Inclusive zero-based last frame index; blank means "to the end".
+    pub end: String,
+    pub threads: ThreadChoice,
+    pub threads_value: String,
+    pub backend: BackendChoice,
+}
+
+impl Default for FramesDraft {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            output_dir: String::new(),
+            picked_output_dir: None,
+            per_source_subdir: false,
+            format: ImageOutputFormat::Png,
+            compression: CompressionChoice::Default,
+            quality: "80".to_owned(),
+            selection: SelectionChoice::All,
+            fps: "30".to_owned(),
+            every: "2".to_owned(),
+            start: String::new(),
+            end: String::new(),
+            threads: ThreadChoice::Auto,
+            threads_value: String::new(),
+            backend: BackendChoice::Auto,
+        }
+    }
+}
+
+/// Counts from a bounded source insertion; `capped` paths were dropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AddSourcesOutcome {
+    pub added: usize,
+    pub capped: usize,
+}
+
+/// Directory name for one source, safe to join under the output root.
+///
+/// A path named `...gif` has the stem `..`; joining that would write frames
+/// outside the selected output directory. Dot-only and empty stems collapse to
+/// a fixed name so every per-source directory stays a direct child of the root.
+fn safe_source_dir_name(source: &Path) -> String {
+    source.file_stem().map_or_else(
+        || "frame_source".to_owned(),
+        |stem| {
+            let stem = stem.to_string_lossy();
+            match stem.as_ref() {
+                "" | "." | ".." => "frame_source".to_owned(),
+                other => other.to_owned(),
+            }
+        },
+    )
+}
+
+/// Resolved identity for output-collision checks. Existing paths are
+/// canonicalized so two symlinks to one directory compare equal; otherwise
+/// the path as written is kept for a conservative lexical comparison.
+fn resolved_output_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// True when `source` sits at a path an extraction would generate
+/// (`frame_<digits>.<ext>` inside `output_dir`), mirroring the probe boundary.
+/// The batch preflight needs this before any extraction: checking pair by pair
+/// is too late once an earlier source's frames overwrite a later source.
+fn is_generated_frame_path(source: &Path, output_dir: &Path, extension: &str) -> bool {
+    let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(parent) = source.parent() else {
+        return false;
+    };
+    if crate::probe_bridge::identity(parent) != crate::probe_bridge::identity(output_dir) {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("frame_") else {
+        return false;
+    };
+    let Some((digits, ext)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    ext == extension && !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+impl FramesDraft {
+    /// Append source paths in order, preserving duplicates, up to
+    /// [`MAX_SOURCES`] total. Excess paths are dropped and reported.
+    pub fn add_sources(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> AddSourcesOutcome {
+        let mut outcome = AddSourcesOutcome::default();
+        for path in paths {
+            if self.sources.len() < MAX_SOURCES {
+                self.sources.push(path);
+                outcome.added += 1;
+            } else {
+                outcome.capped += 1;
+            }
+        }
+        outcome
+    }
+
+    /// Remove one source. Returns `false` for an out-of-range index.
+    pub fn remove_source(&mut self, index: usize) -> bool {
+        if index < self.sources.len() {
+            self.sources.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop every source.
+    pub fn clear_sources(&mut self) {
+        self.sources.clear();
+    }
+
+    /// Apply a new image format, clearing options the format cannot accept.
+    pub fn set_format(&mut self, format: ImageOutputFormat) {
+        self.format = format;
+        match self.compression {
+            CompressionChoice::Lossless if !supports_lossless(format) => {
+                self.compression = CompressionChoice::Default;
+            }
+            CompressionChoice::Lossy if !supports_lossy(format) => {
+                self.compression = CompressionChoice::Default;
+            }
+            CompressionChoice::Default | CompressionChoice::Lossy | CompressionChoice::Lossless => {
+            }
+        }
+        if !supports_lossy(format) {
+            self.quality.clear();
+        }
+    }
+
+    /// Resolve the explicit compression, rejecting illegal combinations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic for lossless on a lossy-only format, lossy quality
+    /// on a lossless-only format (including GIF), or malformed quality input.
+    pub fn resolve_compression(&self) -> Result<Option<ImageCompression>, String> {
+        match self.compression {
+            CompressionChoice::Default => Ok(None),
+            CompressionChoice::Lossless => {
+                if !supports_lossless(self.format) {
+                    return Err(format!(
+                        "{} does not accept lossless output; choose a lossless-capable format",
+                        self.format
+                    ));
+                }
+                if !self.quality.trim().is_empty() {
+                    return Err("cannot combine lossless with a quality factor".to_owned());
+                }
+                Ok(Some(ImageCompression::Lossless))
+            }
+            CompressionChoice::Lossy => {
+                if !supports_lossy(self.format) {
+                    return Err(format!(
+                        "{} is lossless-only and does not accept a quality factor",
+                        self.format
+                    ));
+                }
+                let raw = self.quality.trim();
+                let value = raw
+                    .parse::<u8>()
+                    .map_err(|error| format!("invalid quality '{raw}': {error}"))?;
+                let quality = ImageQuality::new(value).map_err(|error| error.to_string())?;
+                Ok(Some(ImageCompression::Lossy { quality }))
+            }
+        }
+    }
+
+    /// Resolve the frame-selection mode, validating its numeric argument.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic for non-finite/non-positive FPS, a zero sampling
+    /// interval, or malformed numbers.
+    pub fn resolve_selection(&self) -> Result<FrameSelection, String> {
+        match self.selection {
+            SelectionChoice::All => Ok(FrameSelection::All),
+            SelectionChoice::TargetFps => {
+                let raw = self.fps.trim();
+                let fps = raw.parse::<f64>().map_err(|_| {
+                    format!("invalid target FPS '{raw}' (expected a positive number)")
+                })?;
+                FrameSelection::target_fps(fps).map_err(|error| error.to_string())
+            }
+            SelectionChoice::Every => {
+                let raw = self.every.trim();
+                let every = raw.parse::<NonZeroU32>().map_err(|_| {
+                    format!("invalid frame interval '{raw}' (expected a positive whole number)")
+                })?;
+                Ok(FrameSelection::Every(every))
+            }
+        }
+    }
+
+    /// Resolve the inclusive zero-based frame range.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic for malformed indices or `start > end`.
+    pub fn resolve_range(&self) -> Result<FrameRange, String> {
+        let start_raw = self.start.trim();
+        let start = if start_raw.is_empty() {
+            0_u64
+        } else {
+            start_raw
+                .parse::<u64>()
+                .map_err(|error| format!("invalid start frame '{start_raw}': {error}"))?
+        };
+        let end_raw = self.end.trim();
+        let end = if end_raw.is_empty() {
+            None
+        } else {
+            Some(
+                end_raw
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid end frame '{end_raw}': {error}"))?,
+            )
+        };
+        FrameRange::new(start, end).map_err(|error| error.to_string())
+    }
+
+    /// Resolve the worker count using the shared CLI-equivalent parser.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic for a fixed choice with empty or invalid input.
+    pub fn resolve_threads(&self) -> Result<Option<NonZeroUsize>, String> {
+        parse_threads(self.threads, &self.threads_value)
+    }
+
+    /// Native output root: a picked path wins over the editable text.
+    fn native_output_dir(&self) -> PathBuf {
+        self.picked_output_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(self.output_dir.trim()))
+    }
+
+    /// One output directory per source, in source order.
+    ///
+    /// A subdirectory is used when explicitly requested or when several sources
+    /// share a destination; repeated stems get a numeric suffix so two videos
+    /// named `clip.mp4` in different folders cannot overwrite each other's
+    /// `frame_000001.*` files.
+    #[must_use]
+    pub fn output_dirs(&self) -> Vec<PathBuf> {
+        let base = self.native_output_dir();
+        let per_source = self.per_source_subdir || self.sources.len() > 1;
+        if !per_source {
+            return self.sources.iter().map(|_| base.clone()).collect();
+        }
+        let mut used: HashSet<String> = HashSet::new();
+        self.sources
+            .iter()
+            .map(|source| {
+                let stem = safe_source_dir_name(source);
+                let mut name = stem.clone();
+                let mut attempt = 1_u32;
+                while !used.insert(name.clone()) {
+                    name = format!("{stem}-{attempt}");
+                    attempt = attempt.saturating_add(1);
+                }
+                base.join(name)
+            })
+            .collect()
+    }
+
+    /// Validate the whole draft into a plan-ready snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first diagnostic for an empty source/output selection, an
+    /// invalid option, colliding output directories, or an output path that
+    /// aliases or would overwrite any source in the batch.
+    pub fn validate(&self) -> Result<PreparedFrames, String> {
+        if self.sources.is_empty() {
+            return Err("add at least one video or animated source".to_owned());
+        }
+        if self.native_output_dir().as_os_str().is_empty() {
+            return Err("choose an output directory".to_owned());
+        }
+        let output_dirs = self.output_dirs();
+
+        // Distinct names can still resolve to the same directory through
+        // symlinks; two sources would then share one set of numbered frames.
+        let mut resolved: HashSet<PathBuf> = HashSet::new();
+        for directory in &output_dirs {
+            if !resolved.insert(resolved_output_identity(directory)) {
+                return Err(format!(
+                    "output directories resolve to the same location: '{}'",
+                    directory.display()
+                ));
+            }
+        }
+
+        // Every source is checked against every output before extraction
+        // starts. Checking each pair as it is probed is too late: an earlier
+        // source can overwrite a later source that is paired with a different
+        // output directory.
+        let dir_identities: Vec<PathBuf> = output_dirs
+            .iter()
+            .map(|directory| crate::probe_bridge::identity(directory))
+            .collect();
+        let extension = self.format.extension();
+        for source in &self.sources {
+            let source_identity = crate::probe_bridge::identity(source);
+            for (directory, dir_identity) in output_dirs.iter().zip(&dir_identities) {
+                if source_identity.as_path() == dir_identity.as_path() {
+                    return Err(format!(
+                        "output directory '{}' aliases source '{}'",
+                        directory.display(),
+                        source.display()
+                    ));
+                }
+                if is_generated_frame_path(source, directory, extension) {
+                    return Err(format!(
+                        "output directory '{}' would overwrite source '{}' (source matches a generated frame_<n>.<ext> path)",
+                        directory.display(),
+                        source.display()
+                    ));
+                }
+            }
+        }
+        Ok(PreparedFrames {
+            sources: self.sources.clone(),
+            output_dirs,
+            format: self.format,
+            compression: self.resolve_compression()?,
+            selection: self.resolve_selection()?,
+            range: self.resolve_range()?,
+            threads: self.resolve_threads()?,
+            backend: self.backend.hardware_backend(),
+        })
+    }
+
+    /// Validate then execute every source on the CPU path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first validation, probe or pipeline diagnostic with the
+    /// offending source path attached; never silently changes backend.
+    pub fn execute(&self) -> Result<FramesCompletion, String> {
+        let prepared = self.validate()?;
+        let started = Instant::now();
+        let mut frames = 0_u64;
+        let mut bytes = 0_u64;
+        let mut dimensions = None;
+        for (source, directory) in prepared.sources.iter().zip(&prepared.output_dirs) {
+            let plan = fastconv_probe::prepare_frame_extraction(
+                source,
+                directory,
+                prepared.format,
+                prepared.compression,
+                prepared.selection,
+                prepared.range,
+                prepared.threads,
+                prepared.backend,
+            )
+            .map_err(|error| format!("{}: {error}", source.display()))?;
+            let report: FrameExtractionReport = fastconv_pipeline::execute_frame_extraction(&plan)
+                .map_err(|error| format!("{}: {error}", source.display()))?;
+            frames = frames.saturating_add(report.frames_extracted().get());
+            bytes = bytes.saturating_add(report.total_output_bytes().get());
+            if dimensions.is_none() {
+                dimensions = Some((report.width().get(), report.height().get()));
+            }
+        }
+        let elapsed = started.elapsed();
+        let (width, height) = dimensions.unwrap_or((0, 0));
+        Ok(FramesCompletion {
+            frames_extracted: frames,
+            width,
+            height,
+            format: prepared.format,
+            // Several sources write into separate subdirectories, so the first
+            // one is not the destination of the aggregate frame count; report
+            // their common root instead.
+            output_dir: if prepared.output_dirs.len() > 1 {
+                self.native_output_dir()
+            } else {
+                prepared
+                    .output_dirs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.native_output_dir())
+            },
+            bytes,
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            fps: u64_to_f64(frames) / elapsed.as_secs_f64().max(1e-9),
+        })
+    }
+}
+
+/// Fully validated Frames request, ready for the probe boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedFrames {
+    pub sources: Vec<PathBuf>,
+    pub output_dirs: Vec<PathBuf>,
+    pub format: ImageOutputFormat,
+    pub compression: Option<ImageCompression>,
+    pub selection: FrameSelection,
+    pub range: FrameRange,
+    pub threads: Option<NonZeroUsize>,
+    pub backend: HardwareBackend,
+}
+
+/// Aggregated outcome of one Frames run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramesCompletion {
+    pub frames_extracted: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: ImageOutputFormat,
+    pub output_dir: PathBuf,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+    /// Frames per second, kept for the completion line only.
+    pub fps: f64,
+}
+
+impl FramesCompletion {
+    /// One-line completion summary for the status bar.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "Extracted {} frame(s) [{}x{} | .{}] into {}: {:.2} MB in {} ms ({:.2} fps)",
+            self.frames_extracted,
+            self.width,
+            self.height,
+            self.format,
+            self.output_dir.display(),
+            u64_to_f64(self.bytes) / 1_000_000.0,
+            self.elapsed_ms,
+            self.fps
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::write_tiny_animated_gif;
+    use fastconv_domain::GpuBackend;
+    use tempfile::TempDir;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn default_draft_matches_the_cli_defaults() {
+        let draft = FramesDraft::default();
+        assert_eq!(draft.format, ImageOutputFormat::Png);
+        assert_eq!(draft.compression, CompressionChoice::Default);
+        assert_eq!(draft.quality, "80");
+        assert_eq!(draft.selection, SelectionChoice::All);
+        assert_eq!(draft.backend, BackendChoice::Auto);
+        assert_eq!(draft.threads, ThreadChoice::Auto);
+        assert_eq!(draft.sources, Vec::<PathBuf>::new());
+        assert_eq!(OUTPUT_FORMATS.len(), 12);
+    }
+
+    #[test]
+    fn add_sources_caps_at_max_sources_and_reports_dropped_paths() {
+        let mut draft = FramesDraft::default();
+        let paths: Vec<PathBuf> = (0..MAX_SOURCES + 5)
+            .map(|index| PathBuf::from(format!("clip-{index}.mp4")))
+            .collect();
+        let outcome = draft.add_sources(paths);
+        assert_eq!(outcome.added, MAX_SOURCES);
+        assert_eq!(outcome.capped, 5);
+        assert_eq!(draft.sources.len(), MAX_SOURCES);
+
+        let again = draft.add_sources([PathBuf::from("extra.mp4")]);
+        assert_eq!(again.added, 0);
+        assert_eq!(again.capped, 1);
+        assert_eq!(draft.sources.len(), MAX_SOURCES);
+    }
+
+    #[test]
+    fn compression_legality_matches_the_domain_for_all_twelve_formats() -> TestResult {
+        for format in OUTPUT_FORMATS {
+            // Omitting compression is legal everywhere (the domain picks a mode).
+            fastconv_domain::ImageExecutionMode::resolve_cpu(format, None)
+                .map_err(|error| format!("{format}: default compression rejected: {error}"))?;
+
+            let mut draft = FramesDraft::default();
+            draft.set_format(format);
+            draft.compression = CompressionChoice::Lossy;
+            draft.quality = "80".to_owned();
+            let lossy = draft.resolve_compression();
+            assert_eq!(lossy.is_ok(), supports_lossy(format), "{format} lossy");
+            if let Ok(Some(compression)) = lossy {
+                fastconv_domain::ImageExecutionMode::resolve_cpu(format, Some(compression))
+                    .map_err(|error| format!("{format}: lossy rejected: {error}"))?;
+            }
+
+            let mut draft = FramesDraft::default();
+            draft.set_format(format);
+            draft.compression = CompressionChoice::Lossless;
+            draft.quality.clear();
+            let lossless = draft.resolve_compression();
+            assert_eq!(
+                lossless.is_ok(),
+                supports_lossless(format),
+                "{format} lossless"
+            );
+            if let Ok(Some(compression)) = lossless {
+                fastconv_domain::ImageExecutionMode::resolve_cpu(format, Some(compression))
+                    .map_err(|error| format!("{format}: lossless rejected: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn set_format_clears_options_the_new_format_cannot_accept() {
+        let mut draft = FramesDraft::default();
+        draft.set_format(ImageOutputFormat::Webp);
+        draft.compression = CompressionChoice::Lossless;
+        draft.set_format(ImageOutputFormat::Jpeg);
+        assert_eq!(draft.compression, CompressionChoice::Default);
+        draft.compression = CompressionChoice::Lossy;
+        draft.set_format(ImageOutputFormat::Gif);
+        assert_eq!(draft.compression, CompressionChoice::Default);
+        assert!(
+            draft.quality.is_empty(),
+            "GIF must never carry quality text"
+        );
+        draft.compression = CompressionChoice::Lossless;
+        draft.set_format(ImageOutputFormat::Png);
+        assert_eq!(draft.compression, CompressionChoice::Lossless);
+    }
+
+    #[test]
+    fn lossless_and_quality_are_mutually_exclusive() {
+        let mut draft = FramesDraft::default();
+        draft.set_format(ImageOutputFormat::Webp);
+        draft.compression = CompressionChoice::Lossless;
+        draft.quality = "80".to_owned();
+        let error = draft
+            .resolve_compression()
+            .err()
+            .unwrap_or_else(|| "lossless + quality was silently accepted".to_owned());
+        assert!(error.contains("cannot combine"), "{error}");
+    }
+
+    #[test]
+    fn selection_modes_validate_all_arguments() -> TestResult {
+        let mut draft = FramesDraft::default();
+        assert_eq!(draft.resolve_selection()?, FrameSelection::All);
+
+        draft.selection = SelectionChoice::TargetFps;
+        draft.fps = "12.5".to_owned();
+        assert_eq!(
+            draft.resolve_selection()?,
+            FrameSelection::target_fps(12.5).map_err(|error| error.to_string())?
+        );
+        for bad in ["0", "-1", "nan", "inf", "not-a-number"] {
+            draft.fps = bad.to_owned();
+            assert!(
+                draft.resolve_selection().is_err(),
+                "FPS {bad} must be rejected"
+            );
+        }
+
+        draft.selection = SelectionChoice::Every;
+        draft.every = "5".to_owned();
+        assert_eq!(
+            draft.resolve_selection()?,
+            FrameSelection::Every(NonZeroU32::new(5).ok_or("nonzero")?)
+        );
+        for bad in ["0", "-1", "1.5", "not-a-number", "4294967296"] {
+            draft.every = bad.to_owned();
+            assert!(
+                draft.resolve_selection().is_err(),
+                "interval {bad} must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_range_is_zero_based_inclusive_and_rejects_inversions() -> TestResult {
+        let mut draft = FramesDraft::default();
+        assert_eq!(draft.resolve_range()?, FrameRange::new(0, None)?);
+
+        draft.start = "3".to_owned();
+        draft.end = "9".to_owned();
+        assert_eq!(draft.resolve_range()?, FrameRange::new(3, Some(9))?);
+        assert!(draft.resolve_range()?.contains(9));
+        assert!(!draft.resolve_range()?.contains(10));
+
+        draft.start = "10".to_owned();
+        draft.end = "5".to_owned();
+        assert!(draft.resolve_range().is_err());
+        draft.start = "-1".to_owned();
+        assert!(draft.resolve_range().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_backends_are_rejected_without_a_cpu_fallback() -> TestResult {
+        validate_backend(HardwareBackend::Cpu)?;
+        for gpu in [
+            GpuBackend::Nvenc,
+            GpuBackend::Vaapi,
+            GpuBackend::Qsv,
+            GpuBackend::Amf,
+            GpuBackend::VideoToolbox,
+            GpuBackend::Vulkan,
+            GpuBackend::MediaCodec,
+            GpuBackend::V4l2,
+        ] {
+            let backend = HardwareBackend::Gpu(gpu);
+            let error = validate_backend(backend)
+                .err()
+                .ok_or("GPU backend must be rejected")?;
+            assert!(error.contains("no silent CPU fallback"), "{error}");
+            // The probe boundary rejects the same request before touching the
+            // filesystem, so this needs no fixtures.
+            let probe_error = fastconv_probe::prepare_frame_extraction(
+                Path::new("missing.mp4"),
+                Path::new("frames"),
+                ImageOutputFormat::Png,
+                None,
+                FrameSelection::All,
+                FrameRange::new(0, None)?,
+                None,
+                backend,
+            )
+            .err()
+            .ok_or("probe must reject a GPU backend")?;
+            assert!(
+                probe_error.to_string().contains("no silent CPU fallback"),
+                "{probe_error}"
+            );
+        }
+        for choice in BackendChoice::ALL {
+            assert_eq!(choice.hardware_backend(), HardwareBackend::Cpu);
+            assert_ne!(choice.label(), "");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_sources_get_distinct_per_stem_output_directories() {
+        let mut draft = FramesDraft {
+            output_dir: "/tmp/out".to_owned(),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([
+            PathBuf::from("a/clip.mp4"),
+            PathBuf::from("b/clip.mkv"),
+            PathBuf::from("single.webm"),
+        ]);
+        assert_eq!(
+            draft.output_dirs(),
+            vec![
+                PathBuf::from("/tmp/out/clip"),
+                PathBuf::from("/tmp/out/clip-1"),
+                PathBuf::from("/tmp/out/single"),
+            ]
+        );
+
+        draft.remove_source(2);
+        let mut one = draft.clone();
+        one.sources = vec![PathBuf::from("a/clip.mp4")];
+        one.per_source_subdir = false;
+        assert_eq!(one.output_dirs(), vec![PathBuf::from("/tmp/out")]);
+        one.per_source_subdir = true;
+        assert_eq!(one.output_dirs(), vec![PathBuf::from("/tmp/out/clip")]);
+        one.clear_sources();
+        assert_eq!(one.output_dirs(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn validate_rejects_empty_inputs_and_source_aliases() -> TestResult {
+        let mut draft = FramesDraft::default();
+        assert!(draft.validate().is_err(), "no source must be rejected");
+        draft.add_sources([PathBuf::from("clip.mp4")]);
+        assert!(draft.validate().is_err(), "no output dir must be rejected");
+        draft.output_dir = "clip.mp4".to_owned();
+        let error = draft.validate().err().ok_or("alias must be rejected")?;
+        assert!(error.contains("aliases source"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn end_to_end_gif_frame_extraction_writes_numbered_files() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("animated.gif");
+        write_tiny_animated_gif(&source)?;
+        let out = dir.path().join("frames");
+
+        let mut draft = FramesDraft::default();
+        draft.add_sources([source]);
+        draft.output_dir = out.to_string_lossy().into_owned();
+        draft.set_format(ImageOutputFormat::Png);
+
+        let report = draft.execute()?;
+        assert_eq!(report.frames_extracted, 2);
+        assert_eq!((report.width, report.height), (2, 2));
+        assert_eq!(report.output_dir, out);
+        for name in ["frame_000001.png", "frame_000002.png"] {
+            let file = out.join(name);
+            assert!(file.is_file(), "missing {name}");
+            assert!(std::fs::metadata(&file)?.len() > 0, "empty {name}");
+        }
+        assert!(report.summary().contains("Extracted 2 frame(s)"));
+        Ok(())
+    }
+
+    #[test]
+    fn end_to_end_lossy_frame_extraction_and_range_selection() -> TestResult {
+        let dir = TempDir::new()?;
+        let source = dir.path().join("animated.gif");
+        write_tiny_animated_gif(&source)?;
+
+        for (format, extension) in [
+            (ImageOutputFormat::Webp, "webp"),
+            (ImageOutputFormat::Jpeg, "jpg"),
+        ] {
+            let out = dir.path().join(format!("lossy-{extension}"));
+            let mut draft = FramesDraft::default();
+            draft.add_sources([source.clone()]);
+            draft.output_dir = out.to_string_lossy().into_owned();
+            draft.set_format(format);
+            draft.compression = CompressionChoice::Lossy;
+            draft.quality = "80".to_owned();
+            let report = draft.execute()?;
+            assert_eq!(report.frames_extracted, 2, "{format}");
+            assert!(
+                out.join(format!("frame_000001.{extension}")).is_file(),
+                "{format} output missing"
+            );
+        }
+
+        let out = dir.path().join("range");
+        let mut draft = FramesDraft::default();
+        draft.add_sources([source]);
+        draft.output_dir = out.to_string_lossy().into_owned();
+        draft.start = "1".to_owned();
+        draft.end = "1".to_owned();
+        let report = draft.execute()?;
+        assert_eq!(report.frames_extracted, 1);
+        assert!(out.join("frame_000001.png").is_file());
+        assert!(!out.join("frame_000002.png").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dot_only_stems_stay_inside_the_output_root() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("out");
+        let mut draft = FramesDraft {
+            output_dir: root.to_string_lossy().into_owned(),
+            ..FramesDraft::default()
+        };
+        // A file named `...gif` has the stem `..`. Joining that verbatim would
+        // resolve to the root's parent, i.e. outside the chosen output dir.
+        draft.add_sources([
+            dir.path().join("...gif"),
+            dir.path().join("nested").join("...gif"),
+        ]);
+        assert_eq!(
+            draft.output_dirs(),
+            vec![root.join("frame_source"), root.join("frame_source-1")]
+        );
+        for directory in draft.output_dirs() {
+            assert!(
+                !directory
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir),
+                "escaping output directory: {}",
+                directory.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_rejects_cross_pair_generated_frame_overlap() -> TestResult {
+        let dir = TempDir::new()?;
+        let first = dir.path().join("clip.gif");
+        write_tiny_animated_gif(&first)?;
+        // This source sits in the output directory prepared for `first`; GIF
+        // extraction would replace it with `frame_000001.gif` before its probe.
+        let nested = dir.path().join("out").join("clip");
+        std::fs::create_dir_all(&nested)?;
+        let second = nested.join("frame_000001.gif");
+        write_tiny_animated_gif(&second)?;
+
+        let mut draft = FramesDraft {
+            output_dir: dir.path().join("out").to_string_lossy().into_owned(),
+            format: ImageOutputFormat::Gif,
+            ..FramesDraft::default()
+        };
+        draft.add_sources([first, second]);
+        let error = draft
+            .validate()
+            .err()
+            .ok_or("cross-pair frame overlap must be rejected")?;
+        assert!(error.contains("overwrite source"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_output_directories_that_resolve_to_one_location() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&shared)?;
+        let root = dir.path().join("out");
+        std::fs::create_dir_all(&root)?;
+        symlink(&shared, root.join("a"))?;
+        symlink(&shared, root.join("b"))?;
+
+        let mut draft = FramesDraft {
+            output_dir: root.to_string_lossy().into_owned(),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([dir.path().join("a.gif"), dir.path().join("b.gif")]);
+        let error = draft
+            .validate()
+            .err()
+            .ok_or("resolved output collision must be rejected")?;
+        assert!(error.contains("same location"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn multi_source_completion_reports_the_common_output_root() -> TestResult {
+        let dir = TempDir::new()?;
+        let first = dir.path().join("first.gif");
+        let second = dir.path().join("second.gif");
+        write_tiny_animated_gif(&first)?;
+        write_tiny_animated_gif(&second)?;
+        let out = dir.path().join("out");
+
+        let mut draft = FramesDraft::default();
+        draft.add_sources([first, second]);
+        draft.output_dir = out.to_string_lossy().into_owned();
+
+        let report = draft.execute()?;
+        assert_eq!(report.frames_extracted, 4);
+        assert_eq!(report.output_dir, out);
+        assert!(out.join("first").join("frame_000001.png").is_file());
+        assert!(out.join("second").join("frame_000001.png").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn picked_output_dir_keeps_trailing_space_in_native_paths() {
+        let picked = PathBuf::from("/tmp/out/frames ");
+        let mut draft = FramesDraft {
+            output_dir: picked.to_string_lossy().into_owned(),
+            picked_output_dir: Some(picked.clone()),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([PathBuf::from("a/clip.mp4")]);
+        assert_eq!(draft.output_dirs(), vec![picked.clone()]);
+        draft.per_source_subdir = true;
+        assert_eq!(draft.output_dirs(), vec![picked.join("clip")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picked_output_dir_preserves_non_utf8_native_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = b"/tmp/out/fra\xffmes";
+        let picked = PathBuf::from(OsStr::from_bytes(bytes));
+        let mut draft = FramesDraft {
+            output_dir: picked.to_string_lossy().into_owned(),
+            picked_output_dir: Some(picked.clone()),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([PathBuf::from("a/clip.mp4")]);
+        assert_eq!(draft.output_dirs(), vec![picked]);
+        assert!(draft.output_dir.contains('\u{fffd}'));
+    }
+}

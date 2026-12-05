@@ -48,6 +48,32 @@ impl SidebarFilter {
     pub const ALL: [Self; 4] = [Self::All, Self::Video, Self::Image, Self::Audio];
 }
 
+/// Which workspace the sidebar rail has selected. `Convert` keeps the existing
+/// queue/filter semantics; Frames and Stack are dedicated workspaces with their
+/// own inputs, options and execution state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    #[default]
+    Convert,
+    Frames,
+    Stack,
+}
+
+impl WorkspaceTab {
+    /// Rail label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Convert => "Convert",
+            Self::Frames => "Frames",
+            Self::Stack => "Stack",
+        }
+    }
+
+    /// All rail workspaces in display order.
+    pub const ALL: [Self; 3] = [Self::Convert, Self::Frames, Self::Stack];
+}
+
 /// Backend requested by the user. `Auto` is resolved by probing, never by
 /// silently falling back after a failed GPU setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

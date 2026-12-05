@@ -7,12 +7,14 @@
 
 pub mod app;
 pub mod branding;
+pub mod frames;
 pub mod fx_bridge;
 pub mod icons;
 pub mod model;
 pub mod options;
 pub mod probe_bridge;
 pub mod runner;
+pub mod stack;
 pub mod theme;
 
 #[cfg(test)]
