@@ -1103,6 +1103,15 @@ pub(crate) fn demux_jxl_metadata(path: &Path) -> Result<ContainerMedia, Pipeline
                 return Err(decode_error(path, format!("invalid JPEG XL stream: {err}")));
             }
         }
+        // The scan retains one record per visible frame. Bound that retention
+        // *during* the scan: checking only afterwards would already have kept
+        // the records of an untrusted file with millions of small frames.
+        if decoder.scanned_frames().len() > MAX_ANIM_FRAMES {
+            return Err(decode_error(
+                path,
+                "animated JPEG XL declares more than 1,000,000 frames to buffer safely",
+            ));
+        }
     }
     let basic =
         basic.ok_or_else(|| decode_error(path, "JPEG XL has no basic image information"))?;
@@ -1123,12 +1132,7 @@ pub(crate) fn demux_jxl_metadata(path: &Path) -> Result<ContainerMedia, Pipeline
         if frames.is_empty() {
             return Err(decode_error(path, "animated JPEG XL has no visible frames"));
         }
-        if frames.len() > MAX_ANIM_FRAMES {
-            return Err(decode_error(
-                path,
-                "animated JPEG XL declares more than 1,000,000 frames to buffer safely",
-            ));
-        }
+        // The scan loop already rejected anything above MAX_ANIM_FRAMES.
         durations.reserve(frames.len());
         for frame in frames {
             durations.push(jxl_duration_us(frame.duration_ms));
