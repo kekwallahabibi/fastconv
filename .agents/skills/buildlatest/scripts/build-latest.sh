@@ -7,6 +7,10 @@ repo_root=$(CDPATH= cd -- "$script_dir/../../../.." && pwd)
 app_dir="$repo_root/apps/linux-cosmic"
 output_dir="$app_dir/target/release"
 build_target_dir="$app_dir/target/buildlatest"
+# The release is built for one fixed target so the output path is
+# deterministic: an inherited CARGO_BUILD_TARGET or build.target setting
+# cannot relocate the binary into a triple-specific directory.
+target_triple="x86_64-unknown-linux-gnu"
 binary_name="fastconv-cosmic"
 
 fail() {
@@ -70,29 +74,22 @@ printf '\nRunning standalone GUI verification...\n'
 (
     cd "$app_dir"
     cargo fmt -- --check
-    cargo clippy --all-targets --features nvenc -- -D warnings
-    cargo test
-    cargo check --features nvenc
+    cargo clippy --locked --all-targets --features nvenc -- -D warnings
+    cargo test --locked
+    cargo check --locked --features nvenc
 )
 
 mkdir -p "$output_dir" "$build_target_dir"
 
 printf '\nBuilding release binary with NVENC enabled...\n'
-build_log=$(mktemp)
-trap 'rm -f -- "$build_log"' EXIT
+# The target triple is pinned, so the output path is deterministic; a nested
+# CARGO_BUILD_TARGET or build.target cannot move the binary. Remove any stale
+# artifact first so an old binary can never be installed as the fresh one.
+built_binary="$build_target_dir/$target_triple/release/$binary_name"
+rm -f -- "$built_binary"
 CARGO_TARGET_DIR="$build_target_dir" \
-    cargo build --release --features nvenc --manifest-path "$app_dir/Cargo.toml" \
-    --message-format=json-render-diagnostics >"$build_log"
-
-# Cargo reports the executable it produced. A configured build target
-# (CARGO_BUILD_TARGET or build.target) puts the binary into a triple-specific
-# directory, so the path must come from Cargo itself instead of being assumed:
-# a guessed path would either fail on a fresh build or install an older binary.
-built_binary=$(grep '"executable":"' "$build_log" | grep "\"name\":\"$binary_name\"" \
-    | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | tail -n 1)
-rm -f -- "$build_log"
-trap - EXIT
-[[ -n "$built_binary" ]] || fail "cargo did not report the $binary_name executable path"
+    cargo build --locked --release --target "$target_triple" \
+    --features nvenc --manifest-path "$app_dir/Cargo.toml"
 [[ -x "$built_binary" ]] || fail "release binary was not produced: $built_binary"
 
 stamp=$(date +%Y%m%d-%H%M%S)

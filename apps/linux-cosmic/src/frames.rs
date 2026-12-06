@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use fastconv_domain::{
@@ -198,46 +199,77 @@ const SOURCE_PROGRESS_UNITS: u64 = 1000;
 ///
 /// Source-local counters are normalized against the whole run instead of being
 /// summed, so the aggregate fraction never moves backwards when a later
-/// source is probed. A single-source run keeps its exact frame counts.
+/// source is probed. A single-source run keeps its exact frame counts. A
+/// source whose total is unknown (an animation demuxer that cannot name its
+/// frame count) flips the whole run to raw frame counts with an unknown total
+/// instead of reporting a zero-share determinate fraction.
 struct SourceProgressObserver<'a, O: ExecutionObserver> {
     observer: &'a O,
     /// Index of this source in the run (0-based).
     source_index: usize,
     /// Number of sources in the run.
     source_count: usize,
+    /// Raw frames completed by all earlier sources in this run.
+    completed_base: u64,
+    /// Set once any source reports an unknown total; from then on the whole
+    /// run reports raw frame counts with no total.
+    run_indeterminate: &'a AtomicBool,
+    source_max_completed: AtomicU64,
 }
 
 impl<'a, O: ExecutionObserver> SourceProgressObserver<'a, O> {
-    fn new(observer: &'a O, source_index: usize, source_count: usize) -> Self {
+    fn new(
+        observer: &'a O,
+        source_index: usize,
+        source_count: usize,
+        completed_base: u64,
+        run_indeterminate: &'a AtomicBool,
+    ) -> Self {
         Self {
             observer,
             source_index,
             source_count,
+            completed_base,
+            run_indeterminate,
+            source_max_completed: AtomicU64::new(0),
         }
+    }
+
+    /// High-water mark of this source's raw frame count; used to derive the
+    /// base for the next source.
+    fn max_completed(&self) -> u64 {
+        self.source_max_completed.load(Ordering::Acquire)
     }
 
     /// Whole-run progress for this source's latest report.
     ///
     /// A single source knows its own total, so its frame counts are exact. A
     /// multi-source run reports normalized units: everything before this
-    /// source plus this source's own share of the run.
+    /// source plus this source's own share of the run. Once any source's
+    /// total is unknown, the run reports raw frame counts with no total, so
+    /// the GUI can show the raw count instead of a frozen percentage.
     fn run_progress(&self, completed: u64, total: Option<u64>) -> (u64, Option<u64>) {
+        if self.run_indeterminate.load(Ordering::Acquire) || total.is_none() {
+            self.run_indeterminate.store(true, Ordering::Release);
+            return (self.completed_base.saturating_add(completed), None);
+        }
+        let total = total.unwrap_or(0);
         let source_count = u64::try_from(self.source_count).unwrap_or(u64::MAX);
         if source_count <= 1 {
-            return (completed, total);
+            return (completed, Some(total));
         }
         let run_total = source_count.saturating_mul(SOURCE_PROGRESS_UNITS);
         let base = u64::try_from(self.source_index)
             .unwrap_or(u64::MAX)
             .saturating_mul(SOURCE_PROGRESS_UNITS);
-        let share = match total {
-            Some(total) if total > 0 => completed
+        let share = if total > 0 {
+            completed
                 .saturating_mul(SOURCE_PROGRESS_UNITS)
                 .checked_div(total)
                 .unwrap_or(0)
-                .min(SOURCE_PROGRESS_UNITS),
-            // An unknown source total cannot contribute a determinate share.
-            _ => 0,
+                .min(SOURCE_PROGRESS_UNITS)
+        } else {
+            0
         };
         (base.saturating_add(share), Some(run_total))
     }
@@ -249,6 +281,8 @@ impl<O: ExecutionObserver> ExecutionObserver for SourceProgressObserver<'_, O> {
     }
 
     fn on_progress(&self, completed: u64, total: Option<u64>) {
+        self.source_max_completed
+            .fetch_max(completed, Ordering::AcqRel);
         let (run_completed, run_total) = self.run_progress(completed, total);
         self.observer.on_progress(run_completed, run_total);
     }
@@ -635,13 +669,23 @@ impl FramesDraft {
         let mut bytes = 0_u64;
         let mut dimensions = None;
         let source_count = prepared.sources.len();
+        // Raw frames finished by earlier sources; feeds the indeterminate
+        // (unknown-total) progress accounting.
+        let mut frames_base = 0_u64;
+        let run_indeterminate = AtomicBool::new(false);
         for (index, (source, directory)) in prepared
             .sources
             .iter()
             .zip(&prepared.output_dirs)
             .enumerate()
         {
-            let source_observer = SourceProgressObserver::new(observer, index, source_count);
+            let source_observer = SourceProgressObserver::new(
+                observer,
+                index,
+                source_count,
+                frames_base,
+                &run_indeterminate,
+            );
             let plan = fastconv_probe::prepare_frame_extraction(
                 source,
                 directory,
@@ -656,6 +700,7 @@ impl FramesDraft {
             let report: FrameExtractionReport =
                 fastconv_pipeline::execute_frame_extraction_with_observer(&plan, &source_observer)
                     .map_err(|error| format!("{}: {error}", source.display()))?;
+            frames_base = frames_base.saturating_add(source_observer.max_completed());
             frames = frames.saturating_add(report.frames_extracted().get());
             bytes = bytes.saturating_add(report.total_output_bytes().get());
             if dimensions.is_none() {
@@ -747,7 +792,7 @@ mod tests {
     use super::*;
     use crate::test_support::write_tiny_animated_gif;
     use fastconv_domain::GpuBackend;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -758,6 +803,9 @@ mod tests {
         cancelled: std::sync::atomic::AtomicBool,
         completed: AtomicU64,
         total: AtomicU64,
+        /// Raw frames reported while the total was unknown.
+        units: AtomicU64,
+        unknown_total: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingObserver {
@@ -779,6 +827,14 @@ mod tests {
         fn total(&self) -> u64 {
             self.total.load(Ordering::Acquire)
         }
+
+        fn units(&self) -> u64 {
+            self.units.load(Ordering::Acquire)
+        }
+
+        fn unknown_total(&self) -> bool {
+            self.unknown_total.load(Ordering::Acquire)
+        }
     }
 
     impl ExecutionObserver for RecordingObserver {
@@ -787,9 +843,12 @@ mod tests {
         }
 
         fn on_progress(&self, completed: u64, total: Option<u64>) {
-            self.completed.fetch_max(completed, Ordering::AcqRel);
             if let Some(total) = total {
+                self.completed.fetch_max(completed, Ordering::AcqRel);
                 self.total.fetch_max(total, Ordering::AcqRel);
+            } else {
+                self.unknown_total.store(true, Ordering::Release);
+                self.units.fetch_max(completed, Ordering::AcqRel);
             }
         }
 
@@ -801,7 +860,8 @@ mod tests {
     #[test]
     fn a_single_source_run_reports_its_exact_frame_counts() {
         let observer = RecordingObserver::new();
-        let only = SourceProgressObserver::new(&observer, 0, 1);
+        let indeterminate = AtomicBool::new(false);
+        let only = SourceProgressObserver::new(&observer, 0, 1, 0, &indeterminate);
         only.on_progress(8, Some(8));
         assert_eq!(observer.completed(), 8);
         assert_eq!(observer.total(), 8);
@@ -810,7 +870,8 @@ mod tests {
     #[test]
     fn a_multi_source_run_never_moves_the_progress_backwards() {
         let observer = RecordingObserver::new();
-        let first = SourceProgressObserver::new(&observer, 0, 2);
+        let indeterminate = AtomicBool::new(false);
+        let first = SourceProgressObserver::new(&observer, 0, 2, 0, &indeterminate);
         first.on_progress(8, Some(8));
         assert_eq!(observer.completed(), SOURCE_PROGRESS_UNITS);
         assert_eq!(observer.total(), 2 * SOURCE_PROGRESS_UNITS);
@@ -818,7 +879,7 @@ mod tests {
 
         // The second source is probed: its first callback must not drop the
         // bar below the share the first source already delivered.
-        let second = SourceProgressObserver::new(&observer, 1, 2);
+        let second = SourceProgressObserver::new(&observer, 1, 2, 8, &indeterminate);
         second.on_progress(1, Some(5));
         assert_eq!(observer.completed(), SOURCE_PROGRESS_UNITS + 200);
         assert_eq!(observer.total(), 2 * SOURCE_PROGRESS_UNITS);
@@ -838,6 +899,30 @@ mod tests {
         assert!(first.is_active());
         observer.cancel();
         assert!(first.is_cancelled());
+    }
+
+    #[test]
+    fn an_unknown_source_total_flips_the_run_to_raw_frame_counts() {
+        let observer = RecordingObserver::new();
+        let indeterminate = AtomicBool::new(false);
+        let first = SourceProgressObserver::new(&observer, 0, 2, 0, &indeterminate);
+        first.on_progress(8, Some(8));
+        assert_eq!(observer.completed(), SOURCE_PROGRESS_UNITS);
+        assert!(!observer.unknown_total());
+
+        // The second source's demuxer cannot name its frame count: the whole
+        // run switches to raw frames with no total instead of reporting a
+        // determinate fraction derived from a zero share.
+        let second = SourceProgressObserver::new(&observer, 1, 2, 8, &indeterminate);
+        second.on_progress(37, None);
+        assert!(observer.unknown_total());
+        assert_eq!(observer.units(), 45, "the raw frames stay visible");
+
+        // Once unknown, the run stays indeterminate: a later report that does
+        // carry a total must not fabricate a fraction from a mixed base.
+        second.on_progress(100, Some(100));
+        assert!(observer.unknown_total());
+        assert_eq!(observer.units(), 108);
     }
 
     /// Fraction of the run the shared observer currently reports.

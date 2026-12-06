@@ -417,6 +417,11 @@ struct ColumnResizeDrag {
     /// coordinate space as the cursor-moved subscription.
     start_x: Option<f32>,
     start_width: f32,
+    /// Whether the window shrinks the table below the requested widths. The
+    /// first movement of such a drag republishes the fitted widths as the
+    /// stored ones, so the drag tracks the cursor one-to-one instead of
+    /// shrinking the column twice against a stale total.
+    rebase_on_move: bool,
 }
 
 /// Clamp a user-resized column width into the hard bounds. A non-finite width
@@ -496,7 +501,8 @@ fn drawer_height_budget(window_height: f32, drawer_count: usize) -> f32 {
     }
     let count = drawer_count as f32;
     let available = window_height - WINDOW_CHROME_HEIGHT - MIN_WORKSPACE_HEIGHT;
-    let spacing = DRAWER_SPACING * (count - 1.0);
+    // One gap per drawer: the workspace is followed by one gap per drawer.
+    let spacing = DRAWER_SPACING * count;
     ((available - spacing) / count).max(MIN_DRAWER_HEIGHT)
 }
 
@@ -527,16 +533,20 @@ pub fn batch_progress_fraction(
 }
 
 /// Label for a running job whose total unit count is not known yet: the
-/// pipeline has processed `completed` units but cannot predict the total, so
-/// the frozen "Running 0%" would be a lie.
+/// pipeline has processed `units` units but cannot predict the total, so the
+/// frozen "Running 0%" would be a lie.
 #[must_use]
 pub fn processing_label(observer: &GuiExecutionObserver) -> Option<String> {
     if observer.is_cancelled() {
         return None;
     }
-    if observer.total() == 0 {
-        let completed = observer.completed();
-        (completed > 0).then(|| format!("Processing ({completed})..."))
+    if observer.total_is_unknown() || observer.total() == 0 {
+        let units = if observer.total_is_unknown() {
+            observer.units()
+        } else {
+            observer.completed()
+        };
+        (units > 0).then(|| format!("Processing ({units})..."))
     } else {
         None
     }
@@ -920,12 +930,14 @@ impl Gui {
         batch
     }
 
-    /// The job with this id when it may be started again right now.
+    /// The job with this id when it may be started again right now: it must be
+    /// visible in the table and not running.
     fn restartable_job(&self, id: u64) -> Option<&JobEntry> {
         self.jobs
             .iter()
             .find(|job| job.id == id)
             .filter(|job| job.status != JobStatus::Running)
+            .filter(|job| self.filter.matches(job.kind))
     }
 
     /// Validate the candidate rows themselves, not the live toolbar. A
@@ -1810,9 +1822,10 @@ fn select_job(state: &mut Gui, id: u64) {
         if !anchor_visible {
             state.selection_anchor = Some(id);
         }
-        // The range extends from the anchor, so the toolbar keeps following
-        // the anchor row rather than the row the pointer ended on.
-        state.focused_id = state.selection_anchor;
+        // The range extends from the anchor, but the row the user just
+        // clicked takes focus: the toolbar then offers this row's category,
+        // while the anchor stays put for the next Shift-click.
+        state.focused_id = Some(id);
     } else if state.modifiers.control() || state.modifiers.command() {
         if !state.selected_ids.remove(&id) {
             state.selected_ids.insert(id);
@@ -2341,6 +2354,12 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     // the very first movement already resizes the column.
                     start_x: state.last_pointer_x,
                     start_width,
+                    // A press without movement changes nothing: the fitted
+                    // widths are only republished on the first actual drag.
+                    rebase_on_move: fitted
+                        .iter()
+                        .zip(state.column_widths.iter())
+                        .any(|(fitted, requested)| fitted.total_cmp(requested) != std::cmp::Ordering::Equal),
                 });
             }
             Task::none()
@@ -2349,6 +2368,18 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.last_pointer_x = Some(x);
             if let Some(mut drag) = state.active_resize {
                 if let Some(start_x) = drag.start_x {
+                    if drag.rebase_on_move {
+                        // Publish the displayed widths so the drag tracks the
+                        // cursor one-to-one: the requested widths shrink below
+                        // the displayed ones only once the user actually drags.
+                        let fitted = fit_column_widths(
+                            &state.column_widths,
+                            table_column_budget(state.window_width),
+                        );
+                        state.column_widths = fitted;
+                        drag.start_width = clamp_column_width(drag.column, fitted[drag.column]);
+                        drag.rebase_on_move = false;
+                    }
                     if let Some(slot) = state.column_widths.get_mut(drag.column) {
                         *slot = clamp_column_width(drag.column, drag.start_width + (x - start_x));
                     }
@@ -7075,6 +7106,7 @@ mod tests {
                 column: 0,
                 start_x: None,
                 start_width: DEFAULT_COLUMN_WIDTHS[0],
+                rebase_on_move: false,
             })
         );
         let _task = update(&mut gui, Message::PointerMoved { x: 200.0 });
@@ -7084,6 +7116,7 @@ mod tests {
                 column: 0,
                 start_x: Some(200.0),
                 start_width: DEFAULT_COLUMN_WIDTHS[0],
+                rebase_on_move: false,
             })
         );
         assert_eq!(gui.column_widths[0], DEFAULT_COLUMN_WIDTHS[0]);
@@ -7110,6 +7143,7 @@ mod tests {
                 column: 2,
                 start_x: Some(320.0),
                 start_width: DEFAULT_COLUMN_WIDTHS[2],
+                rebase_on_move: false,
             })
         );
 
@@ -7132,6 +7166,7 @@ mod tests {
                 column: 0,
                 start_x: Some(120.0),
                 start_width: DEFAULT_COLUMN_WIDTHS[0],
+                rebase_on_move: false,
             }),
             "a hover-end must not wipe the cursor position the next press needs"
         );
@@ -7184,13 +7219,28 @@ mod tests {
             "the drag must start from the displayed width, not the requested one"
         );
 
-        // Dragging 50 px left now changes the requested width from the fitted
+        // Dragging 50 px left changes the requested width from the fitted
         // baseline, so the handle moves instead of staying in place.
         let _task = update(&mut gui, Message::PointerMoved { x: 270.0 });
         assert_eq!(
             gui.column_widths[0],
             clamp_column_width(0, fitted[0]) - 50.0
         );
+        let _task = update(&mut gui, Message::ColumnResizeEnd);
+
+        // A press without any movement leaves the requested widths alone.
+        let before = gui.column_widths;
+        let _task = update(&mut gui, Message::PointerMoved { x: 200.0 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
+        let _task = update(&mut gui, Message::ColumnResizeEnd);
+        assert_eq!(gui.column_widths, before);
+
+        // A drag further left than the fitted width allows clamps to the
+        // hard minimum instead of going negative.
+        let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
+        let _task = update(&mut gui, Message::PointerMoved { x: 120.0 });
+        assert_eq!(gui.column_widths[0], MIN_COLUMN_WIDTH);
     }
 
     #[test]
@@ -7400,6 +7450,44 @@ mod tests {
     }
 
     #[test]
+    fn shift_click_focuses_the_clicked_row_and_keeps_the_anchor() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        gui.jobs.push(JobEntry::new(
+            2,
+            PathBuf::from("/tmp/b.wav"),
+            PathBuf::from("/tmp/b.flac"),
+            JobMediaKind::Audio,
+            TargetFormat::Flac,
+            BackendChoice::Auto,
+        ));
+        let _task = update(&mut gui, Message::SelectJob(1));
+        let _task = update(
+            &mut gui,
+            Message::ModifiersChanged(keyboard::Modifiers::SHIFT),
+        );
+        let _task = update(&mut gui, Message::SelectJob(2));
+        assert_eq!(gui.selection_anchor, Some(1), "the anchor must not move");
+        assert_eq!(gui.focused_id, Some(2), "the clicked row takes focus");
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+    }
+
+    #[test]
+    fn a_hidden_selected_row_is_not_retried() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        // The Audio filter hides the image row; the selection is stale.
+        gui.filter = SidebarFilter::Audio;
+        gui.jobs[0].status = JobStatus::Completed;
+        gui.selected_ids.insert(1);
+        gui.focused_id = Some(1);
+        assert!(
+            gui.launch_candidates().is_empty(),
+            "a hidden row must not be retried"
+        );
+    }
+
+    #[test]
     fn shift_click_selects_the_contiguous_visible_range_from_the_anchor() {
         let mut gui = test_gui();
         for id in 1..=4 {
@@ -7528,7 +7616,7 @@ mod tests {
         // row stay reachable.
         for count in 1..=3 {
             let share = drawer_height_budget(MIN_WINDOW_HEIGHT, count);
-            let used = share * count as f32 + DRAWER_SPACING * (count as f32 - 1.0);
+            let used = share * count as f32 + DRAWER_SPACING * count as f32;
             let workspace = MIN_WINDOW_HEIGHT - WINDOW_CHROME_HEIGHT - used;
             assert!(
                 share >= MIN_DRAWER_HEIGHT,

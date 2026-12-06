@@ -52,24 +52,32 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
         "cargo fmt --all -- --check",
         &["fmt", "--all", "--", "--check"],
     )?;
+    // Every Cargo invocation inside verify resolves dependencies: pass
+    // `--locked` so a stale lockfile fails the build instead of being silently
+    // rewritten in the user's worktree.
     run_cargo_step(
         root,
-        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo clippy --locked --workspace --all-targets -- -D warnings",
         &[
             "clippy",
             "--workspace",
             "--all-targets",
+            "--locked",
             "--",
             "-D",
             "warnings",
         ],
     )?;
-    run_cargo_step(root, "cargo test --workspace", &["test", "--workspace"])?;
+    run_cargo_step(
+        root,
+        "cargo test --locked --workspace",
+        &["test", "--workspace", "--locked"],
+    )?;
 
     if has_nvenc_link_libraries() {
         run_cargo_step(
             root,
-            "cargo clippy -p fastconv-pipeline -p fastconv-cli -p fastconv-fx --all-targets --features nvenc -- -D warnings",
+            "cargo clippy --locked -p fastconv-pipeline -p fastconv-cli -p fastconv-fx --all-targets --features nvenc -- -D warnings",
             &[
                 "clippy",
                 "-p",
@@ -79,6 +87,7 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
                 "-p",
                 "fastconv-fx",
                 "--all-targets",
+                "--locked",
                 "--features",
                 "nvenc",
                 "--",
@@ -88,7 +97,7 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
         )?;
         run_cargo_step(
             root,
-            "cargo test -p fastconv-pipeline -p fastconv-cli -p fastconv-fx --features nvenc",
+            "cargo test --locked -p fastconv-pipeline -p fastconv-cli -p fastconv-fx --features nvenc",
             &[
                 "test",
                 "-p",
@@ -97,6 +106,7 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
                 "fastconv-cli",
                 "-p",
                 "fastconv-fx",
+                "--locked",
                 "--features",
                 "nvenc",
             ],
@@ -333,7 +343,7 @@ fn char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
 fn check_licenses(root: &Path) -> Result<(), String> {
     let output = Command::new(cargo_bin())
         .current_dir(root)
-        .args(["metadata", "--format-version", "1"])
+        .args(["metadata", "--format-version", "1", "--locked"])
         .output()
         .map_err(|err| format!("failed to launch cargo metadata: {err}"))?;
 

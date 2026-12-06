@@ -687,6 +687,14 @@ pub(crate) fn demux_gif_metadata(path: &Path) -> Result<ContainerMedia, Pipeline
         .next_frame_info()
         .map_err(|err| decode_error(path, format!("GIF frame metadata is invalid: {err}")))?
     {
+        // One `ContainerPacket` per frame is retained; without a cap a hostile
+        // or pathological file could exhaust memory before decoding starts.
+        if packets.len() >= MAX_ANIM_FRAMES {
+            return Err(decode_error(
+                path,
+                "GIF declares more than 1,000,000 frames to buffer safely",
+            ));
+        }
         let duration = if info.delay == 0 {
             100_000_u64
         } else {
@@ -817,6 +825,13 @@ fn scan_webp_chunks(
                 let mut duration = [0_u8; 3];
                 if size < 16 {
                     return Err(decode_error(path, "WebP ANMF chunk is too short"));
+                }
+                // Bound the retained frame metadata like the GIF and APNG paths.
+                if scan.durations.len() >= MAX_ANIM_FRAMES {
+                    return Err(decode_error(
+                        path,
+                        "WebP declares more than 1,000,000 frames to buffer safely",
+                    ));
                 }
                 read_at(path, file, payload_start.saturating_add(12), &mut duration)?;
                 let ms = le_u24_at(&duration)
@@ -1108,6 +1123,13 @@ pub(crate) fn demux_jxl_metadata(path: &Path) -> Result<ContainerMedia, Pipeline
         if frames.is_empty() {
             return Err(decode_error(path, "animated JPEG XL has no visible frames"));
         }
+        if frames.len() > MAX_ANIM_FRAMES {
+            return Err(decode_error(
+                path,
+                "animated JPEG XL declares more than 1,000,000 frames to buffer safely",
+            ));
+        }
+        durations.reserve(frames.len());
         for frame in frames {
             durations.push(jxl_duration_us(frame.duration_ms));
         }

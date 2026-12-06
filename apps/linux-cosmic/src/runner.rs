@@ -98,6 +98,13 @@ pub struct GuiExecutionObserver {
     cancelled: Arc<AtomicBool>,
     completed: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
+    /// Raw units finished while the total is unknown; feeds the
+    /// "Processing (N)..." label. Monotonic high-water mark.
+    units: Arc<AtomicU64>,
+    /// True while the last progress report carried no total. While set, the
+    /// run is indeterminate: `progress_fraction` reports `0.0` and the GUI
+    /// shows the raw unit count instead of a frozen percentage.
+    total_unknown: Arc<AtomicBool>,
 }
 
 /// Ratio of completed to total units, narrowed for the UI progress widget.
@@ -136,9 +143,25 @@ impl GuiExecutionObserver {
         self.total.load(Ordering::Acquire)
     }
 
-    /// Progress in `0.0..=1.0`; `0.0` until the pipeline reports a total.
+    /// True while the last progress report carried no total.
+    #[must_use]
+    pub fn total_is_unknown(&self) -> bool {
+        self.total_unknown.load(Ordering::Acquire)
+    }
+
+    /// Raw units finished while the total is unknown; monotonic.
+    #[must_use]
+    pub fn units(&self) -> u64 {
+        self.units.load(Ordering::Acquire)
+    }
+
+    /// Progress in `0.0..=1.0`; `0.0` until the pipeline reports a total, and
+    /// while the total is unknown.
     #[must_use]
     pub fn progress_fraction(&self) -> f32 {
+        if self.total_is_unknown() {
+            return 0.0;
+        }
         let total = self.total();
         if total == 0 {
             return 0.0;
@@ -155,9 +178,15 @@ impl ExecutionObserver for GuiExecutionObserver {
     fn on_progress(&self, completed: u64, total: Option<u64>) {
         // Monotonic high-water marks with atomics only: no lock, no channel,
         // no reentrant notification, so a slow UI can never block a worker.
-        self.completed.fetch_max(completed, Ordering::Release);
         if let Some(total) = total {
+            self.total_unknown.store(false, Ordering::Release);
+            self.completed.fetch_max(completed, Ordering::Release);
             self.total.fetch_max(total, Ordering::Release);
+        } else {
+            // The source cannot say how much work it has: mark the run
+            // indeterminate and keep the raw unit count for the label.
+            self.total_unknown.store(true, Ordering::Release);
+            self.units.fetch_max(completed, Ordering::Release);
         }
     }
 
@@ -840,6 +869,23 @@ mod tests {
         assert!((observer.progress_fraction() - 0.2).abs() < f32::EPSILON);
         observer.on_progress(40, Some(20));
         assert_eq!(observer.progress_fraction(), 1.0);
+    }
+
+    #[test]
+    fn an_unknown_total_keeps_the_run_indeterminate_until_one_is_reported() {
+        let observer = GuiExecutionObserver::new();
+        observer.on_progress(7, None);
+        assert_eq!(observer.total(), 0);
+        assert_eq!(observer.completed(), 0);
+        assert_eq!(observer.units(), 7);
+        assert!(observer.total_is_unknown());
+        assert_eq!(observer.progress_fraction(), 0.0);
+
+        // A later known total turns the run determinate again.
+        observer.on_progress(7, Some(10));
+        assert!(!observer.total_is_unknown());
+        assert_eq!(observer.total(), 10);
+        assert!((observer.progress_fraction() - 0.7).abs() < f32::EPSILON);
     }
 
     #[test]
