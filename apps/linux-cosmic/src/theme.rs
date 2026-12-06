@@ -51,9 +51,22 @@ pub const TEXT: Color = Color::from_rgba8(0xee, 0xee, 0xf2, 1.0);
 pub const MUTED: Color = Color::from_rgba8(0xa2, 0xa2, 0xac, 1.0);
 /// Error text.
 pub const ERROR: Color = Color::from_rgba8(0xe0, 0x8a, 0x8a, 1.0);
+/// Success foreground (completed status rows and icons).
+pub const SUCCESS: Color = Color::from_rgba8(0x8b, 0xc9, 0x96, 1.0);
 /// Dark selection fill for text inputs: selected glyphs keep the light `TEXT`
 /// color, so a light fill would make them unreadable.
 pub const SELECTION_FILL: Color = Color::from_rgba8(0x2f, 0x63, 0x70, 1.0);
+
+/// Dark translucent scrollbar track.
+pub const SCROLL_TRACK: Color = Color::from_rgba8(0x1e, 0x20, 0x24, 0.85);
+/// Scrollbar thumb at rest.
+pub const SCROLL_THUMB: Color = Color::from_rgba8(0x66, 0x6b, 0x73, 1.0);
+/// Scrollbar thumb while hovered.
+pub const SCROLL_THUMB_HOVER: Color = Color::from_rgba8(0x7d, 0x83, 0x8d, 1.0);
+/// Scrollbar thumb while dragged.
+pub const SCROLL_THUMB_DRAG: Color = Color::from_rgba8(0x96, 0x9d, 0xa8, 1.0);
+/// Full pill for track and thumb; iced clamps the radius to half the size.
+pub const SCROLL_PILL_RADIUS: f32 = 999.0;
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
     Border {
@@ -143,24 +156,38 @@ pub fn row_selected(_theme: &Theme) -> container::Style {
     )
 }
 
-/// Cyan-tinted NVENC badge.
+/// Blue accent badge: hardware NVENC is genuinely usable.
 #[must_use]
-pub fn badge_nvenc(_theme: &Theme) -> container::Style {
+pub fn badge_ready(_theme: &Theme) -> container::Style {
     container_style(
         Some(SELECTED),
         SELECTED_TEXT,
-        border(FRAME, 1.0, CONTROL_RADIUS),
+        border(SELECTED, 1.0, CONTROL_RADIUS),
     )
 }
 
-/// Charcoal CPU badge.
+/// Gray muted badge: capable GPU detected, NVENC not compiled in.
 #[must_use]
-pub fn badge_cpu(_theme: &Theme) -> container::Style {
+pub fn badge_muted(_theme: &Theme) -> container::Style {
     container_style(
         Some(NAV_ACTIVE),
         MUTED,
         border(DIVIDER, 1.0, CONTROL_RADIUS),
     )
+}
+
+/// Red danger badge: NVENC compiled in but the hardware cannot use it.
+#[must_use]
+pub fn badge_danger(_theme: &Theme) -> container::Style {
+    let fill = Color::from_rgba8(0x3a, 0x22, 0x25, 1.0);
+    container_style(Some(fill), ERROR, border(fill, 1.0, CONTROL_RADIUS))
+}
+
+/// Readable dark tooltip surface for cell, path and badge hints.
+#[must_use]
+pub fn tooltip_box(_theme: &Theme) -> container::Style {
+    let fill = Color::from_rgba8(0x10, 0x12, 0x15, 0.97);
+    container_style(Some(fill), TEXT, border(DIVIDER, 1.0, ROW_RADIUS))
 }
 
 fn button_style_with(fill: Option<Color>, text: Color, edge: Border) -> button::Style {
@@ -269,25 +296,53 @@ pub fn progress_bar_style(_theme: &Theme) -> progress_bar::Style {
     }
 }
 
-/// Scrollable style: dark rails with a neutral scroller.
+/// Scrollable style: a dark translucent rounded track with a solid gray pill
+/// thumb. No cyan frames anywhere — the scrollable embeds cleanly inside the
+/// sidebar, the workspace and the drawers, so its inner container stays
+/// transparent and borderless.
 #[must_use]
-pub fn scrollable_style(_theme: &Theme, _status: scrollable::Status) -> scrollable::Style {
+pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let thumb = match status {
+        scrollable::Status::Active { .. } => SCROLL_THUMB,
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered,
+            is_vertical_scrollbar_hovered,
+            ..
+        } => {
+            if is_horizontal_scrollbar_hovered || is_vertical_scrollbar_hovered {
+                SCROLL_THUMB_HOVER
+            } else {
+                SCROLL_THUMB
+            }
+        }
+        scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged,
+            is_vertical_scrollbar_dragged,
+            ..
+        } => {
+            if is_horizontal_scrollbar_dragged || is_vertical_scrollbar_dragged {
+                SCROLL_THUMB_DRAG
+            } else {
+                SCROLL_THUMB
+            }
+        }
+    };
     let rail = scrollable::Rail {
-        background: Some(background(SURFACE_BG)),
-        border: border(DIVIDER, 0.0, ROW_RADIUS),
+        background: Some(background(SCROLL_TRACK)),
+        border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
         scroller: scrollable::Scroller {
-            background: background(NAV_ACTIVE),
-            border: border(FRAME, 1.0, ROW_RADIUS),
+            background: background(thumb),
+            border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
         },
     };
     scrollable::Style {
-        container: container_style(Some(SURFACE_BG), TEXT, border(DIVIDER, 0.0, SURFACE_RADIUS)),
+        container: container_style(None, TEXT, border(Color::TRANSPARENT, 0.0, SURFACE_RADIUS)),
         vertical_rail: rail,
         horizontal_rail: rail,
         gap: None,
         auto_scroll: scrollable::AutoScroll {
             background: background(CONTROL_BG),
-            border: border(FRAME, 1.0, CONTROL_RADIUS),
+            border: border(DIVIDER, 1.0, CONTROL_RADIUS),
             shadow: Shadow::default(),
             icon: ACCENT,
         },
@@ -327,7 +382,7 @@ pub fn palette() -> iced::theme::Palette {
         background: WINDOW_BG,
         text: TEXT,
         primary: FRAME,
-        success: ACCENT,
+        success: SUCCESS,
         warning: Color::from_rgb8(0xe0, 0xc0, 0x6e),
         danger: ERROR,
     }
@@ -549,5 +604,125 @@ mod tests {
         let disabled = danger_button(&theme, button::Status::Disabled);
         assert_eq!(disabled.text_color, MUTED);
         assert_eq!(disabled.border.color, DIVIDER);
+    }
+
+    fn rail_fill(background: Option<Background>) -> Color {
+        match background {
+            Some(Background::Color(color)) => color,
+            _ => Color::TRANSPARENT,
+        }
+    }
+
+    #[test]
+    fn scrollbar_has_a_translucent_track_and_never_a_cyan_frame() {
+        let theme = Theme::Dark;
+        for status in [
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: false,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged: false,
+                is_vertical_scrollbar_dragged: false,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        ] {
+            let style = scrollable_style(&theme, status);
+            // No cyan frame on the track, the scroller or the inner container.
+            assert_eq!(style.container.border.width, 0.0);
+            assert_eq!(style.container.border.color, Color::TRANSPARENT);
+            assert_eq!(style.container.background, None, "embeds transparently");
+            for rail in [style.vertical_rail, style.horizontal_rail] {
+                assert_eq!(rail.border.color, Color::TRANSPARENT);
+                assert_eq!(rail.border.width, 0.0);
+                assert_eq!(rail.border.radius, SCROLL_PILL_RADIUS.into());
+                assert_eq!(rail_fill(rail.background), SCROLL_TRACK);
+                assert_eq!(rail.scroller.border.color, Color::TRANSPARENT);
+                assert_eq!(rail.scroller.border.width, 0.0);
+                assert_ne!(rail.scroller.background, background(FRAME));
+            }
+            assert_eq!(style.auto_scroll.border.color, DIVIDER);
+        }
+    }
+
+    #[test]
+    fn scrollbar_thumb_reacts_to_hover_and_drag() {
+        let theme = Theme::Dark;
+        let idle = scrollable_style(
+            &theme,
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        assert_eq!(
+            idle.vertical_rail.scroller.background,
+            background(SCROLL_THUMB)
+        );
+
+        let hovered = scrollable_style(
+            &theme,
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        assert_eq!(
+            hovered.vertical_rail.scroller.background,
+            background(SCROLL_THUMB_HOVER)
+        );
+
+        let dragged = scrollable_style(
+            &theme,
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged: false,
+                is_vertical_scrollbar_dragged: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        assert_eq!(
+            dragged.vertical_rail.scroller.background,
+            background(SCROLL_THUMB_DRAG)
+        );
+
+        // Hovering the scrollable itself (not the scrollbar) keeps the idle pill.
+        let over_content = scrollable_style(
+            &theme,
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: false,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        assert_eq!(
+            over_content.vertical_rail.scroller.background,
+            background(SCROLL_THUMB)
+        );
+    }
+
+    #[test]
+    fn hardware_badges_use_accent_muted_and_danger() {
+        let theme = Theme::Dark;
+        let ready = badge_ready(&theme);
+        assert_eq!(ready.background, Some(background(SELECTED)));
+        assert_eq!(ready.text_color, Some(SELECTED_TEXT));
+        let muted = badge_muted(&theme);
+        assert_eq!(muted.background, Some(background(NAV_ACTIVE)));
+        assert_eq!(muted.text_color, Some(MUTED));
+        let danger = badge_danger(&theme);
+        assert_eq!(danger.text_color, Some(ERROR));
+        assert_ne!(danger.background, muted.background);
+        assert!(tooltip_box(&theme).background.is_some());
     }
 }

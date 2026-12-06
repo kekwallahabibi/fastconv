@@ -152,6 +152,25 @@ pub const GPU: &[u8] = b"
   <path d='M6 8.5h1.5M6 15.5h1.5M16.5 8.5H18M16.5 15.5H18' stroke='currentColor' stroke-width='1.4' stroke-linecap='round'/>
 </svg>";
 
+/// Status: completed check mark.
+pub const CHECK: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <path d='m5 12.5 4.5 4.5L19 7.5' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/>
+</svg>";
+
+/// Status: failed or cancelled cross.
+pub const STATUS_X: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <path d='m7 7 10 10M17 7 7 17' stroke='currentColor' stroke-width='2' stroke-linecap='round'/>
+</svg>";
+
+/// Status: queued or running clock.
+pub const CLOCK: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <circle cx='12' cy='12' r='8.5' stroke='currentColor' stroke-width='1.6'/>
+  <path d='M12 7.5V12l3 2' stroke='currentColor' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/>
+</svg>";
+
 /// Every embedded icon, used by the token tests to assert all assets parse.
 pub const ALL: &[&[u8]] = &[
     APP_MARK,
@@ -173,11 +192,14 @@ pub const ALL: &[&[u8]] = &[
     CHEVRON_UP,
     CPU,
     GPU,
+    CHECK,
+    STATUS_X,
+    CLOCK,
 ];
 
 #[cfg(test)]
 mod tests {
-    use super::ALL;
+    use super::*;
 
     #[test]
     fn all_icons_are_non_empty_svg_documents() {
@@ -188,5 +210,14 @@ mod tests {
             assert!(text.contains("</svg>"));
             assert!(text.contains("currentColor"));
         }
+    }
+
+    #[test]
+    fn status_icons_are_registered_and_distinct() {
+        assert!(ALL.contains(&CHECK));
+        assert!(ALL.contains(&STATUS_X));
+        assert!(ALL.contains(&CLOCK));
+        assert_ne!(CHECK, STATUS_X);
+        assert_ne!(CHECK, CLOCK);
     }
 }

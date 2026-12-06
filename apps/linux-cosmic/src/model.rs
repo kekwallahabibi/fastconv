@@ -153,28 +153,34 @@ impl fmt::Display for BackendChoice {
 }
 
 /// Honest hardware badge state, derived from host probing + compile-time
-/// NVENC support. The label must never claim NVENC unless both are true.
+/// NVENC support. The badge identifies the NVENC path; its detail and tooltip
+/// state whether that path is usable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HardwareBadgeState {
     /// Encoding-capable GPU detected and NVENC compiled in.
     NvencReady { gpu: String },
     /// GPU detected but this binary has no NVENC support compiled in.
     HardwareNotCompiled { gpu: String },
-    /// No usable encoding GPU; `reason` explains why honestly.
-    CpuOnly { reason: String },
+    /// NVENC *is* compiled in, but this host cannot use it — or the probe
+    /// could not confirm that it can; `reason` explains which, honestly.
+    CompiledWithoutHardware { reason: String },
+    /// Neither supported by the hardware nor compiled in: nothing to show.
+    Unavailable,
 }
 
 impl HardwareBadgeState {
-    /// The badge text shown in the top bar.
+    /// The badge text shown next to the hardware card.
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::NvencReady { .. } => "NVENC",
-            Self::HardwareNotCompiled { .. } | Self::CpuOnly { .. } => "CPU",
+            Self::NvencReady { .. }
+            | Self::HardwareNotCompiled { .. }
+            | Self::CompiledWithoutHardware { .. } => "NVENC",
+            Self::Unavailable => "",
         }
     }
 
-    /// A tooltip / sidebar explanatory line (never overclaims acceleration).
+    /// A sidebar explanatory line (never overclaims acceleration).
     #[must_use]
     pub fn detail(&self) -> String {
         match self {
@@ -184,8 +190,34 @@ impl HardwareBadgeState {
             Self::HardwareNotCompiled { gpu } => {
                 format!("GPU detected ({gpu}) but NVENC is not compiled into this build")
             }
-            Self::CpuOnly { reason } => format!("CPU path: {reason}"),
+            Self::CompiledWithoutHardware { reason } => format!("NVENC unavailable: {reason}"),
+            Self::Unavailable => {
+                "NVENC is neither supported by this hardware nor compiled in".to_owned()
+            }
         }
+    }
+
+    /// Hover tooltip for the compact badge. `None` when the badge is hidden.
+    #[must_use]
+    pub fn tooltip(&self) -> Option<String> {
+        match self {
+            Self::NvencReady { gpu } => Some(format!(
+                "Hardware NVENC available on {gpu} (compiled in). Video jobs can use the NVENC backend."
+            )),
+            Self::HardwareNotCompiled { gpu } => Some(format!(
+                "GPU detected ({gpu}), but this build was compiled without NVENC support. Rebuild with the nvenc feature to enable it."
+            )),
+            Self::CompiledWithoutHardware { reason } => Some(format!(
+                "NVENC is compiled in, but could not be confirmed on this host: {reason}"
+            )),
+            Self::Unavailable => None,
+        }
+    }
+
+    /// Whether the badge should be rendered at all.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        !matches!(self, Self::Unavailable)
     }
 
     /// True only for a genuinely usable NVENC path.
@@ -857,6 +889,96 @@ impl JobEntry {
     }
 }
 
+/// Average rendered width of one glyph, as a fraction of the font size.
+/// Proportional sans fonts average slightly over half an em for mixed text.
+const AVG_GLYPH_WIDTH: f32 = 0.6;
+
+/// Replace line breaks so a table cell stays strictly single-line.
+fn sanitize_newlines(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
+/// Truncate to at most `max_chars` characters, keeping both a readable prefix
+/// and suffix around a `...` marker (e.g. `k3b_aud..._04.wav`).
+///
+/// UTF-8 safe (operates on chars, not bytes) and single-line (newlines become
+/// spaces). An empty string is returned for a zero budget.
+#[must_use]
+pub fn truncate_middle(input: &str, max_chars: usize) -> String {
+    let input = sanitize_newlines(input);
+    if max_chars == 0 {
+        return String::new();
+    }
+    if input.chars().count() <= max_chars {
+        return input;
+    }
+    let keep = max_chars.saturating_sub(3);
+    if keep == 0 {
+        return input.chars().take(max_chars).collect();
+    }
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let prefix: String = input.chars().take(head).collect();
+    let suffix: String = input
+        .chars()
+        .skip(input.chars().count().saturating_sub(tail))
+        .collect();
+    format!("{prefix}...{suffix}")
+}
+
+/// Truncate to at most `max_chars` characters by cutting the end.
+///
+/// UTF-8 safe (operates on chars, not bytes) and single-line (newlines become
+/// spaces). An empty string is returned for a zero budget.
+#[must_use]
+pub fn truncate_end(input: &str, max_chars: usize) -> String {
+    let input = sanitize_newlines(input);
+    if max_chars == 0 {
+        return String::new();
+    }
+    if input.chars().count() <= max_chars {
+        return input;
+    }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let head: String = input.chars().take(max_chars - 3).collect();
+    format!("{head}...")
+}
+
+/// Character budget for a fixed pixel width, based on the average glyph width.
+/// Non-finite or degenerate inputs collapse to a one-character minimum.
+#[must_use]
+pub fn max_chars_for_width(pixel_width: f32, font_size: f32, reserved_px: f32) -> usize {
+    if !pixel_width.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
+        return 1;
+    }
+    let usable = if reserved_px.is_finite() {
+        pixel_width - reserved_px
+    } else {
+        pixel_width
+    };
+    if !usable.is_finite() || usable <= 0.0 {
+        return 1;
+    }
+    let estimate = usable / (font_size * AVG_GLYPH_WIDTH);
+    if !estimate.is_finite() {
+        return 1;
+    }
+    let clamped = estimate.max(1.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped is finite and >= 1.0, so the cast only drops the fractional character"
+    )]
+    {
+        clamped as usize
+    }
+}
+
 /// Raw, unvalidated FX inputs typed by the user. Parsing happens exactly once
 /// in [`crate::fx_bridge`]; from there only validated specs exist.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -943,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn badge_label_never_overclaims() {
+    fn badge_labels_cover_all_four_states() {
         let ready = HardwareBadgeState::NvencReady {
             gpu: "Test GPU".to_owned(),
         };
@@ -952,13 +1074,97 @@ mod tests {
         let not_compiled = HardwareBadgeState::HardwareNotCompiled {
             gpu: "Test GPU".to_owned(),
         };
-        assert_eq!(not_compiled.label(), "CPU");
+        assert_eq!(not_compiled.label(), "NVENC");
         assert!(!not_compiled.is_nvenc_ready());
-        let cpu = HardwareBadgeState::CpuOnly {
+        let no_hardware = HardwareBadgeState::CompiledWithoutHardware {
             reason: "no encode capable GPU".to_owned(),
         };
-        assert_eq!(cpu.label(), "CPU");
-        assert!(!cpu.is_nvenc_ready());
+        assert_eq!(no_hardware.label(), "NVENC");
+        assert!(!no_hardware.is_nvenc_ready());
+        let unavailable = HardwareBadgeState::Unavailable;
+        assert_eq!(unavailable.label(), "");
+    }
+
+    #[test]
+    fn badge_visibility_and_tooltips_cover_all_four_states() {
+        let ready = HardwareBadgeState::NvencReady {
+            gpu: "RTX Test".to_owned(),
+        };
+        assert!(ready.is_visible());
+        let ready_tooltip = ready.tooltip().unwrap_or_default();
+        assert!(ready_tooltip.contains("RTX Test"));
+        assert!(ready_tooltip.contains("compiled in"));
+
+        let not_compiled = HardwareBadgeState::HardwareNotCompiled {
+            gpu: "RTX Test".to_owned(),
+        };
+        assert!(not_compiled.is_visible());
+        let hint = not_compiled.tooltip().unwrap_or_default();
+        assert!(hint.contains("RTX Test"));
+        assert!(hint.contains("without NVENC"), "actionable rebuild hint");
+
+        let no_hardware = HardwareBadgeState::CompiledWithoutHardware {
+            reason: "no encode capable GPU".to_owned(),
+        };
+        assert!(no_hardware.is_visible());
+        let hint = no_hardware.tooltip().unwrap_or_default();
+        assert!(hint.contains("no encode capable GPU"));
+        // The badge must not claim a CPU fallback: an explicit NVENC request is
+        // rejected, never downgraded.
+        assert!(no_hardware.detail().starts_with("NVENC unavailable:"));
+        assert!(!no_hardware.detail().contains("CPU path"));
+        assert!(hint.contains("could not be confirmed"));
+
+        let unavailable = HardwareBadgeState::Unavailable;
+        assert_eq!(unavailable.label(), "");
+        assert!(!unavailable.is_visible());
+        assert_eq!(unavailable.tooltip(), None);
+    }
+
+    #[test]
+    fn truncate_middle_keeps_prefix_and_suffix() {
+        assert_eq!(
+            truncate_middle("k3b_audio_track_04.wav", 17),
+            "k3b_aud..._04.wav"
+        );
+        assert_eq!(truncate_middle("short.png", 17), "short.png");
+        assert_eq!(truncate_middle("short.png", 9), "short.png");
+    }
+
+    #[test]
+    fn truncation_is_utf8_safe_and_single_line() {
+        let unicode = "日本語のファイル名.mp4";
+        let middle = truncate_middle(unicode, 8);
+        assert_eq!(middle.chars().count(), 8);
+        assert_eq!(middle, "日本語...p4");
+        let end = truncate_end(unicode, 6);
+        assert_eq!(end.chars().count(), 6);
+        assert!(end.ends_with("..."));
+
+        assert_eq!(truncate_middle("a\nb\rc", 10), "a b c");
+        assert_eq!(truncate_end("a\nb", 10), "a b");
+    }
+
+    #[test]
+    fn truncation_handles_tiny_and_zero_budgets() {
+        assert_eq!(truncate_middle("anything", 0), "");
+        assert_eq!(truncate_end("anything", 0), "");
+        assert_eq!(truncate_middle("anything", 2), "an");
+        assert_eq!(truncate_end("anything", 2), "an");
+        assert_eq!(truncate_end("anything", 3), "any");
+        assert_eq!(truncate_middle("anything", 4), "a...");
+    }
+
+    #[test]
+    fn character_budget_is_width_aware_and_nan_safe() {
+        // 12 px font, 0.6 em glyph width -> 7.2 px per char.
+        assert_eq!(max_chars_for_width(100.0, 12.0, 16.0), 11);
+        assert_eq!(max_chars_for_width(0.0, 12.0, 16.0), 1);
+        assert_eq!(max_chars_for_width(100.0, 0.0, 0.0), 1);
+        assert_eq!(max_chars_for_width(f32::NAN, 12.0, 0.0), 1);
+        assert_eq!(max_chars_for_width(f32::INFINITY, 12.0, 0.0), 1);
+        assert_eq!(max_chars_for_width(100.0, f32::NAN, 0.0), 1);
+        assert_eq!(max_chars_for_width(100.0, 12.0, f32::NAN), 13);
     }
 
     #[test]
@@ -1129,5 +1335,11 @@ mod tests {
             ..FxDraft::default()
         };
         assert!(!draft.is_empty());
+    }
+
+    #[test]
+    fn max_chars_for_width_clamps_sub_unit_estimate_to_one() {
+        // 1px usable width with 12px font yields estimate < 1.0; must clamp to 1, not 0.
+        assert_eq!(max_chars_for_width(9.0, 12.0, 8.0), 1);
     }
 }
