@@ -29,12 +29,15 @@ for command_name in cargo git strip file readelf stat sha256sum timeout mktemp l
 done
 
 [[ -f "$app_dir/Cargo.toml" ]] || fail "standalone GUI workspace not found: $app_dir"
-[[ -d "$repo_root/.git" ]] || fail "not a Git repository: $repo_root"
+# A normal clone has a `.git` directory, a linked worktree a `.git` file: ask
+# Git itself whether this is a work tree.
+[[ "$(git -C "$repo_root" rev-parse --is-inside-work-tree 2>/dev/null || true)" == "true" ]] || \
+    fail "not a Git repository: $repo_root"
 
 branch=$(git -C "$repo_root" branch --show-current)
 commit=$(git -C "$repo_root" rev-parse --short=12 HEAD)
-if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=no)" ]]; then
-    printf 'warning: tracked worktree changes are present; the artifact includes them\n' >&2
+if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=all)" ]]; then
+    printf 'warning: local changes are present; the artifact includes them\n' >&2
 fi
 
 printf 'Building fastconv COSMIC GUI release\n'
