@@ -485,6 +485,40 @@ fn fit_column_widths(requested: &[f32; COLUMN_COUNT], budget: f32) -> [f32; COLU
     widths
 }
 
+/// Make room for a column the user just widened.
+///
+/// The table fits its columns to the window again, which would shrink the
+/// dragged column a second time and leave the handle stuck. Taking the excess
+/// out of the *other* columns instead keeps the dragged handle under the
+/// cursor one-to-one. A table already inside its budget is left untouched.
+#[must_use]
+fn fit_after_drag(widths: &[f32; COLUMN_COUNT], column: usize, budget: f32) -> [f32; COLUMN_COUNT] {
+    let mut widths = *widths;
+    let total: f32 = widths.iter().sum();
+    // Leave half a pixel of headroom: the sum is reached by float subtractions
+    // and must never round back above the budget (which would refit).
+    let excess = total - (budget - 0.5).max(0.0);
+    if excess <= 0.0 {
+        return widths;
+    }
+    let shrinkable: f32 = widths
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != column)
+        .map(|(_, width)| (width - MIN_COLUMN_WIDTH).max(0.0))
+        .sum();
+    if shrinkable <= 0.0 {
+        return widths;
+    }
+    let factor = (excess / shrinkable).clamp(0.0, 1.0);
+    for (index, width) in widths.iter_mut().enumerate() {
+        if index != column {
+            *width -= (*width - MIN_COLUMN_WIDTH).max(0.0) * factor;
+        }
+    }
+    widths
+}
+
 /// Height one open drawer may use when `drawer_count` drawers are open.
 ///
 /// The drawers share the height the Convert workspace does not need, so the
@@ -909,21 +943,27 @@ impl Gui {
                 .collect();
         }
         if batch.is_empty() {
-            // A retry must act on a row the user can still see as selected: a
-            // row that was toggled out of the selection stays focused, but it
-            // is no longer part of what the user asked to run.
-            let focused = self
-                .focused_id
-                .filter(|id| self.selected_ids.contains(id))
-                .and_then(|id| self.restartable_job(id))
-                .map(|job| job.id);
-            let selected = self
-                .selected_ids
-                .iter()
-                .copied()
-                .find_map(|id| self.restartable_job(id))
-                .map(|job| job.id);
-            if let Some(job_id) = focused.or(selected) {
+            // A retry must act on a row the user can still see as selected and
+            // whose own options are valid: a focused row that fails validation
+            // must not disable Start while another selected row is launchable.
+            // The focused row keeps priority, then the remaining selected rows
+            // in table order.
+            let mut retry: Vec<u64> = Vec::with_capacity(self.selected_ids.len());
+            if let Some(focused) = self.focused_id.filter(|id| self.selected_ids.contains(id)) {
+                retry.push(focused);
+            }
+            retry.extend(
+                self.selected_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| Some(*id) != self.focused_id),
+            );
+            if let Some(job_id) = retry.into_iter().find(|id| {
+                self.restartable_job(*id).is_some()
+                    && self
+                        .launch_validation_error(&VecDeque::from([*id]))
+                        .is_none()
+            }) {
                 batch.push_back(job_id);
             }
         }
@@ -1059,12 +1099,13 @@ impl Gui {
             return Task::none();
         };
         let task = self.launch_job(job_id);
-        if skipped > 0 {
+        // The warning lives in `skipped_note` only: the status line belongs to
+        // `launch_job`, which also reports a synchronous validation failure.
+        // Duplicating the warning in both places would show it twice.
+        if skipped > 0 && self.running {
             self.skipped_note = Some(format!(
                 "{skipped} incompatible job(s) left queued for a retry"
             ));
-            self.status =
-                format!("Converting… — {skipped} incompatible job(s) left queued for a retry");
         }
         task
     }
@@ -2356,10 +2397,11 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     start_width,
                     // A press without movement changes nothing: the fitted
                     // widths are only republished on the first actual drag.
-                    rebase_on_move: fitted
-                        .iter()
-                        .zip(state.column_widths.iter())
-                        .any(|(fitted, requested)| fitted.total_cmp(requested) != std::cmp::Ordering::Equal),
+                    rebase_on_move: fitted.iter().zip(state.column_widths.iter()).any(
+                        |(fitted, requested)| {
+                            fitted.total_cmp(requested) != std::cmp::Ordering::Equal
+                        },
+                    ),
                 });
             }
             Task::none()
@@ -2383,6 +2425,13 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     if let Some(slot) = state.column_widths.get_mut(drag.column) {
                         *slot = clamp_column_width(drag.column, drag.start_width + (x - start_x));
                     }
+                    // A widened column must not shrink again in the table's
+                    // own fit: make room in the other columns instead.
+                    state.column_widths = fit_after_drag(
+                        &state.column_widths,
+                        drag.column,
+                        table_column_budget(state.window_width),
+                    );
                 } else {
                     // No press position was known (the pointer never moved
                     // over the handle): anchor on the first observed position.
@@ -3857,11 +3906,31 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
     let processing = (state.running && state.active_job_id.is_some())
         .then(|| processing_label(&state.observer))
         .flatten();
-    let mut status_row = row![text(state.status.clone()).size(12).color(theme::MUTED)];
+    // The status text is the only fluid child, so iced lays out the fixed
+    // processing label and percentage first and gives the status what is
+    // left: a long status clips inside its own cell instead of squeezing the
+    // label or the percentage out of the row.
+    let mut status_row = row![
+        container(
+            text(state.status.clone())
+                .size(12)
+                .color(theme::MUTED)
+                .wrapping(text::Wrapping::None)
+        )
+        .width(Length::Fill)
+        .clip(true)
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center);
     if let Some(label) = processing {
-        status_row = status_row.push(text(label).size(12).color(theme::ACCENT));
+        status_row = status_row.push(
+            text(label)
+                .size(12)
+                .color(theme::ACCENT)
+                .wrapping(text::Wrapping::None),
+        );
     }
-    status_row = status_row.push(space().width(Length::Fill)).push(
+    status_row = status_row.push(
         text(format!("{}%", progress_percent(state.progress)))
             .size(12)
             .color(theme::ACCENT),
@@ -6286,7 +6355,11 @@ mod tests {
             "the incompatible row must remain queued for a later retry"
         );
         assert_eq!(gui.jobs[1].status, JobStatus::Running);
-        assert!(gui.status.contains("incompatible job(s) left queued"));
+        // The retry warning lives in the note only; the status line belongs to
+        // the launched job and must not duplicate it.
+        let note = gui.skipped_note.clone().unwrap_or_default();
+        assert!(note.contains("incompatible job(s) left queued"), "{note}");
+        assert!(!gui.status.contains("incompatible job(s) left queued"));
         Ok(())
     }
 
@@ -7235,6 +7308,22 @@ mod tests {
         let _task = update(&mut gui, Message::ColumnResizeEnd);
         assert_eq!(gui.column_widths, before);
 
+        // A rightward drag must also track the cursor: the excess is taken
+        // from the other columns instead of being refitted away, so the
+        // *displayed* width grows by exactly the drag delta.
+        let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
+        let start = gui.column_widths[0];
+        let _task = update(&mut gui, Message::PointerMoved { x: 370.0 });
+        let displayed = fit_column_widths(&gui.column_widths, budget);
+        assert!(
+            (displayed[0] - (start + 50.0)).abs() < 0.5,
+            "the displayed handle must follow the cursor: {} vs {}",
+            displayed[0],
+            start + 50.0
+        );
+        let _task = update(&mut gui, Message::ColumnResizeEnd);
+
         // A drag further left than the fitted width allows clamps to the
         // hard minimum instead of going negative.
         let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
@@ -7470,6 +7559,32 @@ mod tests {
         assert_eq!(gui.selection_anchor, Some(1), "the anchor must not move");
         assert_eq!(gui.focused_id, Some(2), "the clicked row takes focus");
         assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+    }
+
+    #[test]
+    fn a_focused_invalid_row_does_not_block_retrying_a_valid_selected_row() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        add_test_job(&mut gui, 2);
+        // NVENC cannot encode an image, so row 2 always fails validation.
+        gui.jobs[1].backend = BackendChoice::Nvenc;
+        for job in &mut gui.jobs {
+            job.status = JobStatus::Completed;
+        }
+        let _task = update(&mut gui, Message::SelectJob(1));
+        let _task = update(
+            &mut gui,
+            Message::ModifiersChanged(keyboard::Modifiers::CTRL),
+        );
+        let _task = update(&mut gui, Message::SelectJob(2));
+        assert_eq!(gui.focused_id, Some(2), "the invalid row is focused");
+        assert_eq!(gui.selected_ids, BTreeSet::from([1, 2]));
+        assert!(
+            gui.can_start(),
+            "a valid selected row must keep Start enabled"
+        );
+        let candidates: Vec<u64> = gui.launch_candidates().into_iter().collect();
+        assert_eq!(candidates, vec![1], "the valid selected row is retried");
     }
 
     #[test]

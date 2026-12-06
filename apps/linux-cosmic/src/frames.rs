@@ -663,6 +663,15 @@ impl FramesDraft {
         &self,
         observer: &crate::runner::GuiExecutionObserver,
     ) -> Result<FramesCompletion, String> {
+        self.execute_with(observer)
+    }
+
+    /// Shared per-source loop for both the observing and the no-op path.
+    ///
+    /// The observer decides how much progress work the pipeline pays for: a
+    /// [`fastconv_pipeline::NoopObserver`] reports `is_active() == false`, so
+    /// no per-frame progress bookkeeping happens at all.
+    fn execute_with<O: ExecutionObserver>(&self, observer: &O) -> Result<FramesCompletion, String> {
         let prepared = self.validate()?;
         let started = Instant::now();
         let mut frames = 0_u64;
@@ -732,13 +741,16 @@ impl FramesDraft {
         })
     }
 
-    /// Validate then execute every source with a fresh no-op observer.
+    /// Validate then execute every source with the pipeline's no-op observer.
+    ///
+    /// Nothing can read progress from this call, so it must not pay for the
+    /// observer-gated per-frame bookkeeping.
     ///
     /// # Errors
     ///
     /// See [`Self::execute_with_observer`].
     pub fn execute(&self) -> Result<FramesCompletion, String> {
-        self.execute_with_observer(&crate::runner::GuiExecutionObserver::new())
+        self.execute_with(&fastconv_pipeline::NoopObserver)
     }
 }
 
