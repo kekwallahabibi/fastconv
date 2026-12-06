@@ -489,31 +489,60 @@ fn fit_column_widths(requested: &[f32; COLUMN_COUNT], budget: f32) -> [f32; COLU
 ///
 /// The table fits its columns to the window again, which would shrink the
 /// dragged column a second time and leave the handle stuck. Taking the excess
-/// out of the *other* columns instead keeps the dragged handle under the
-/// cursor one-to-one. A table already inside its budget is left untouched.
+/// out of the columns *after* the dragged one instead keeps every preceding
+/// column fixed, so the handle stays under the cursor. When the later columns
+/// reach their minimum the dragged column itself is clamped: it may only grow
+/// by the room that actually exists. A table already inside its budget is left
+/// untouched.
 #[must_use]
 fn fit_after_drag(widths: &[f32; COLUMN_COUNT], column: usize, budget: f32) -> [f32; COLUMN_COUNT] {
     let mut widths = *widths;
-    let total: f32 = widths.iter().sum();
     // Leave half a pixel of headroom: the sum is reached by float subtractions
     // and must never round back above the budget (which would refit).
-    let excess = total - (budget - 0.5).max(0.0);
-    if excess <= 0.0 {
+    let target = (budget - 0.5).max(0.0);
+    let total: f32 = widths.iter().sum();
+    if total <= target {
         return widths;
     }
+    let excess = total - target;
     let shrinkable: f32 = widths
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != column)
+        .filter(|(index, _)| *index > column)
         .map(|(_, width)| (width - MIN_COLUMN_WIDTH).max(0.0))
         .sum();
     if shrinkable <= 0.0 {
+        widths[column] = (widths[column] - excess).max(MIN_COLUMN_WIDTH);
         return widths;
     }
     let factor = (excess / shrinkable).clamp(0.0, 1.0);
     for (index, width) in widths.iter_mut().enumerate() {
-        if index != column {
+        if index > column {
             *width -= (*width - MIN_COLUMN_WIDTH).max(0.0) * factor;
+        }
+    }
+    // The later columns may not have covered the whole excess (they stop at
+    // their minimum), and float subtraction leaves a tiny residual. Keep the
+    // dragged column exact whenever the later columns can absorb the rest:
+    // only a real clamp may move the handle the user is dragging.
+    let total: f32 = widths.iter().sum();
+    let leftover = total - target;
+    if leftover > 1e-3 {
+        let redistributable: f32 = widths
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index > column)
+            .map(|(_, width)| (width - MIN_COLUMN_WIDTH).max(0.0))
+            .sum();
+        if redistributable >= leftover {
+            for (index, width) in widths.iter_mut().enumerate() {
+                if index > column {
+                    let share = (*width - MIN_COLUMN_WIDTH).max(0.0) / redistributable;
+                    *width -= leftover * share;
+                }
+            }
+        } else {
+            widths[column] = (widths[column] - leftover).max(MIN_COLUMN_WIDTH);
         }
     }
     widths
@@ -7330,6 +7359,48 @@ mod tests {
         let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
         let _task = update(&mut gui, Message::PointerMoved { x: 120.0 });
         assert_eq!(gui.column_widths[0], MIN_COLUMN_WIDTH);
+    }
+
+    #[test]
+    fn resizing_a_middle_column_keeps_the_preceding_columns_fixed() {
+        let mut gui = test_gui();
+        let _task = update(
+            &mut gui,
+            Message::WindowResized {
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+            },
+        );
+        let budget = table_column_budget(gui.window_width);
+        let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 2 });
+        let before = fit_column_widths(&gui.column_widths, budget);
+
+        // Dragging Target right must move its handle by the delta; the columns
+        // to its left must not shrink, or the handle would move less than the
+        // cursor.
+        let _task = update(&mut gui, Message::PointerMoved { x: 370.0 });
+        let after = fit_column_widths(&gui.column_widths, budget);
+        assert!((after[0] - before[0]).abs() < 0.01);
+        assert!((after[1] - before[1]).abs() < 0.01);
+        assert!(
+            (after[2] - (before[2] + 50.0)).abs() < 0.5,
+            "the dragged handle must follow the cursor: {} vs {}",
+            after[2],
+            before[2] + 50.0
+        );
+
+        // When the later columns hit their minimum the dragged column cannot
+        // grow further, so the table still fits.
+        let _task = update(&mut gui, Message::PointerMoved { x: 20_000.0 });
+        let total: f32 = gui.column_widths.iter().sum();
+        assert!(
+            total <= budget + 0.5,
+            "the table must still fit after the clamp: {total} vs {budget}"
+        );
+        for width in gui.column_widths.iter().skip(3) {
+            assert_eq!(*width, MIN_COLUMN_WIDTH, "later columns are at minimum");
+        }
     }
 
     #[test]
