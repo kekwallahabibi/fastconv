@@ -589,13 +589,17 @@ impl StackDraft {
         })
     }
 
-    /// Validate then execute the frame sequence.
+    /// Validate then execute the frame sequence, reporting progress through
+    /// `observer` so the GUI can poll it without blocking the worker.
     ///
     /// # Errors
     ///
     /// Returns the first validation, probe or pipeline diagnostic; never
     /// silently changes codec, backend or rate control.
-    pub fn execute(&self) -> Result<StackCompletion, String> {
+    pub fn execute_with_observer(
+        &self,
+        observer: &crate::runner::GuiExecutionObserver,
+    ) -> Result<StackCompletion, String> {
         let prepared = self.validate()?;
         // The GUI commits an explicit image list. A path that turned into a
         // directory after intake must never reach the probe's singleton-
@@ -621,8 +625,8 @@ impl StackDraft {
             fastconv_pipeline::nvenc_compiled_in(),
         )
         .map_err(|error| error.to_string())?;
-        let report =
-            fastconv_pipeline::execute_frame_sequence(&plan).map_err(|error| error.to_string())?;
+        let report = fastconv_pipeline::execute_frame_sequence_with_observer(&plan, observer)
+            .map_err(|error| error.to_string())?;
         let elapsed = started.elapsed();
         let backend = match (report.backend(), report.hardware_device()) {
             (HardwareBackend::Cpu, _) => "cpu".to_owned(),
@@ -642,6 +646,15 @@ impl StackDraft {
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             speed: u64_to_f64(report.frames_encoded().get()) / elapsed.as_secs_f64().max(1e-9),
         })
+    }
+
+    /// Validate then execute the frame sequence with a fresh no-op observer.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::execute_with_observer`].
+    pub fn execute(&self) -> Result<StackCompletion, String> {
+        self.execute_with_observer(&crate::runner::GuiExecutionObserver::new())
     }
 }
 
