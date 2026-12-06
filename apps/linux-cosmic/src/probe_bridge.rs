@@ -99,7 +99,9 @@ impl From<ProbeError> for InputError {
 }
 
 /// Derive the honest hardware badge from a probed host and the compile-time
-/// NVENC feature state. NVENC is claimed only when *both* are true.
+/// NVENC feature state. NVENC is claimed only when *both* are true. When the
+/// host cannot use NVENC, a compiled-in build reports the mismatch in red and
+/// a compiled-out build hides the badge entirely.
 #[must_use]
 pub fn derive_badge_state(hw: &HostHardware, nvenc_compiled: bool) -> HardwareBadgeState {
     if !hw.supports_video_encode(GpuBackend::Nvenc) {
@@ -108,8 +110,12 @@ pub fn derive_badge_state(hw: &HostHardware, nvenc_compiled: bool) -> HardwareBa
         } else {
             "no hardware video encoder detected"
         };
-        return HardwareBadgeState::CpuOnly {
-            reason: reason.to_owned(),
+        return if nvenc_compiled {
+            HardwareBadgeState::CompiledWithoutHardware {
+                reason: reason.to_owned(),
+            }
+        } else {
+            HardwareBadgeState::Unavailable
         };
     }
 
@@ -137,14 +143,19 @@ fn gpu_label(hw: &HostHardware) -> String {
 }
 
 /// Probe the host once and combine it with `nvenc_compiled_in()`.
+///
+/// A failed probe can never confirm NVENC. A compiled-in build therefore
+/// reports the red mismatch (with the probe failure as the reason) instead of
+/// silently overclaiming; a compiled-out build simply hides the badge.
 #[must_use]
 pub fn probe_host_badge() -> HardwareBadgeState {
     let compiled = fastconv_pipeline::nvenc_compiled_in();
     match fastconv_probe::detect_host_hardware() {
         Ok(hw) => derive_badge_state(&hw, compiled),
-        Err(err) => HardwareBadgeState::CpuOnly {
+        Err(err) if compiled => HardwareBadgeState::CompiledWithoutHardware {
             reason: format!("hardware probe failed: {err}"),
         },
+        Err(_) => HardwareBadgeState::Unavailable,
     }
 }
 
@@ -894,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn badge_is_honest_in_all_three_states() -> TestResult {
+    fn badge_is_honest_in_all_four_states() -> TestResult {
         let hw = host(true)?;
         let ready = derive_badge_state(&hw, true);
         assert_eq!(
@@ -903,6 +914,14 @@ mod tests {
                 gpu: "Test NVENC".to_owned()
             }
         );
+        assert_eq!(ready.label(), "NVENC");
+        assert!(ready.is_visible());
+        assert!(
+            ready
+                .tooltip()
+                .is_some_and(|text| text.contains("Test NVENC"))
+        );
+
         let not_compiled = derive_badge_state(&hw, false);
         assert_eq!(
             not_compiled,
@@ -910,10 +929,30 @@ mod tests {
                 gpu: "Test NVENC".to_owned()
             }
         );
-        assert_eq!(not_compiled.label(), "CPU");
-        let cpu = derive_badge_state(&host(false)?, true);
-        assert!(matches!(cpu, HardwareBadgeState::CpuOnly { .. }));
-        assert_eq!(cpu.label(), "CPU");
+        assert_eq!(not_compiled.label(), "NVENC");
+        assert!(not_compiled.is_visible());
+        assert!(
+            not_compiled
+                .tooltip()
+                .is_some_and(|text| text.contains("without NVENC"))
+        );
+
+        // Capable build, no NVENC hardware: red mismatch when compiled in.
+        let no_hardware = host(false)?;
+        let mismatch = derive_badge_state(&no_hardware, true);
+        assert!(matches!(
+            mismatch,
+            HardwareBadgeState::CompiledWithoutHardware { .. }
+        ));
+        assert_eq!(mismatch.label(), "NVENC");
+        assert!(mismatch.is_visible());
+
+        // Neither hardware nor compile-time support: the badge disappears.
+        let unavailable = derive_badge_state(&no_hardware, false);
+        assert_eq!(unavailable, HardwareBadgeState::Unavailable);
+        assert_eq!(unavailable.label(), "");
+        assert!(!unavailable.is_visible());
+        assert_eq!(unavailable.tooltip(), None);
         Ok(())
     }
 
