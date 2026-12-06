@@ -36,7 +36,13 @@ done
 
 branch=$(git -C "$repo_root" branch --show-current)
 commit=$(git -C "$repo_root" rev-parse --short=12 HEAD)
-if [[ -n "$(git -C "$repo_root" status --porcelain --untracked-files=all)" ]]; then
+# `git status` can fail (an unreadable index, a locked repository). Read its
+# output separately and abort on failure: an empty result of a failed query
+# would claim a clean tree and hide the local changes the artifact contains.
+if ! status_output=$(git -C "$repo_root" status --porcelain --untracked-files=all 2>&1); then
+    fail "git status failed: $status_output"
+fi
+if [[ -n "$status_output" ]]; then
     printf 'warning: local changes are present; the artifact includes them\n' >&2
 fi
 
@@ -55,7 +61,9 @@ fi
 printf '\nRunning root verification...\n'
 (
     cd "$repo_root"
-    cargo xtask verify
+    # `--locked` keeps Cargo from rewriting the user's Cargo.lock: the skill
+    # must not change the worktree it builds from.
+    cargo run --locked --package xtask -- verify
 )
 
 printf '\nRunning standalone GUI verification...\n'
@@ -70,10 +78,21 @@ printf '\nRunning standalone GUI verification...\n'
 mkdir -p "$output_dir" "$build_target_dir"
 
 printf '\nBuilding release binary with NVENC enabled...\n'
+build_log=$(mktemp)
+trap 'rm -f -- "$build_log"' EXIT
 CARGO_TARGET_DIR="$build_target_dir" \
-    cargo build --release --features nvenc --manifest-path "$app_dir/Cargo.toml"
+    cargo build --release --features nvenc --manifest-path "$app_dir/Cargo.toml" \
+    --message-format=json-render-diagnostics >"$build_log"
 
-built_binary="$build_target_dir/release/$binary_name"
+# Cargo reports the executable it produced. A configured build target
+# (CARGO_BUILD_TARGET or build.target) puts the binary into a triple-specific
+# directory, so the path must come from Cargo itself instead of being assumed:
+# a guessed path would either fail on a fresh build or install an older binary.
+built_binary=$(grep '"executable":"' "$build_log" | grep "\"name\":\"$binary_name\"" \
+    | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | tail -n 1)
+rm -f -- "$build_log"
+trap - EXIT
+[[ -n "$built_binary" ]] || fail "cargo did not report the $binary_name executable path"
 [[ -x "$built_binary" ]] || fail "release binary was not produced: $built_binary"
 
 stamp=$(date +%Y%m%d-%H%M%S)

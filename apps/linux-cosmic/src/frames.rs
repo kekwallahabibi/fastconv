@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use fastconv_domain::{
@@ -187,37 +186,60 @@ pub fn is_source_candidate(path: &Path) -> bool {
         .is_some_and(|extension| VideoContainerFormat::from_extension(extension).is_some())
 }
 
+/// Normalized progress units one source contributes to a whole run.
+///
+/// A multi-source run cannot know its total frame count before every source
+/// has been decoded, so the run's progress is normalized over the *sources*:
+/// each source owns an equal share. The bar then advances monotonically and
+/// never jumps backwards when a later source raises the known total.
+const SOURCE_PROGRESS_UNITS: u64 = 1000;
+
 /// Progress adapter for one source in a multi-source extraction run.
 ///
-/// Source-local counters are offset by the work completed for earlier sources
-/// before they reach the shared high-water-mark observer. This keeps later
-/// sources visible instead of letting their smaller counters disappear behind
-/// an earlier source's maximum.
+/// Source-local counters are normalized against the whole run instead of being
+/// summed, so the aggregate fraction never moves backwards when a later
+/// source is probed. A single-source run keeps its exact frame counts.
 struct SourceProgressObserver<'a, O: ExecutionObserver> {
     observer: &'a O,
-    completed_base: u64,
-    total_base: u64,
-    source_max_completed: AtomicU64,
-    source_max_total: AtomicU64,
+    /// Index of this source in the run (0-based).
+    source_index: usize,
+    /// Number of sources in the run.
+    source_count: usize,
 }
 
 impl<'a, O: ExecutionObserver> SourceProgressObserver<'a, O> {
-    fn new(observer: &'a O, completed_base: u64, total_base: u64) -> Self {
+    fn new(observer: &'a O, source_index: usize, source_count: usize) -> Self {
         Self {
             observer,
-            completed_base,
-            total_base,
-            source_max_completed: AtomicU64::new(0),
-            source_max_total: AtomicU64::new(0),
+            source_index,
+            source_count,
         }
     }
 
-    fn max_completed(&self) -> u64 {
-        self.source_max_completed.load(Ordering::Acquire)
-    }
-
-    fn max_total(&self) -> u64 {
-        self.source_max_total.load(Ordering::Acquire)
+    /// Whole-run progress for this source's latest report.
+    ///
+    /// A single source knows its own total, so its frame counts are exact. A
+    /// multi-source run reports normalized units: everything before this
+    /// source plus this source's own share of the run.
+    fn run_progress(&self, completed: u64, total: Option<u64>) -> (u64, Option<u64>) {
+        let source_count = u64::try_from(self.source_count).unwrap_or(u64::MAX);
+        if source_count <= 1 {
+            return (completed, total);
+        }
+        let run_total = source_count.saturating_mul(SOURCE_PROGRESS_UNITS);
+        let base = u64::try_from(self.source_index)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SOURCE_PROGRESS_UNITS);
+        let share = match total {
+            Some(total) if total > 0 => completed
+                .saturating_mul(SOURCE_PROGRESS_UNITS)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(SOURCE_PROGRESS_UNITS),
+            // An unknown source total cannot contribute a determinate share.
+            _ => 0,
+        };
+        (base.saturating_add(share), Some(run_total))
     }
 }
 
@@ -227,15 +249,8 @@ impl<O: ExecutionObserver> ExecutionObserver for SourceProgressObserver<'_, O> {
     }
 
     fn on_progress(&self, completed: u64, total: Option<u64>) {
-        self.source_max_completed
-            .fetch_max(completed, Ordering::AcqRel);
-        if let Some(total) = total {
-            self.source_max_total.fetch_max(total, Ordering::AcqRel);
-        }
-        self.observer.on_progress(
-            self.completed_base.saturating_add(completed),
-            total.map(|total| self.total_base.saturating_add(total)),
-        );
+        let (run_completed, run_total) = self.run_progress(completed, total);
+        self.observer.on_progress(run_completed, run_total);
     }
 
     fn is_cancelled(&self) -> bool {
@@ -619,10 +634,14 @@ impl FramesDraft {
         let mut frames = 0_u64;
         let mut bytes = 0_u64;
         let mut dimensions = None;
-        let mut completed_base = 0_u64;
-        let mut total_base = 0_u64;
-        for (source, directory) in prepared.sources.iter().zip(&prepared.output_dirs) {
-            let source_observer = SourceProgressObserver::new(observer, completed_base, total_base);
+        let source_count = prepared.sources.len();
+        for (index, (source, directory)) in prepared
+            .sources
+            .iter()
+            .zip(&prepared.output_dirs)
+            .enumerate()
+        {
+            let source_observer = SourceProgressObserver::new(observer, index, source_count);
             let plan = fastconv_probe::prepare_frame_extraction(
                 source,
                 directory,
@@ -637,8 +656,6 @@ impl FramesDraft {
             let report: FrameExtractionReport =
                 fastconv_pipeline::execute_frame_extraction_with_observer(&plan, &source_observer)
                     .map_err(|error| format!("{}: {error}", source.display()))?;
-            completed_base = completed_base.saturating_add(source_observer.max_completed());
-            total_base = total_base.saturating_add(source_observer.max_total());
             frames = frames.saturating_add(report.frames_extracted().get());
             bytes = bytes.saturating_add(report.total_output_bytes().get());
             if dimensions.is_none() {
@@ -730,6 +747,7 @@ mod tests {
     use super::*;
     use crate::test_support::write_tiny_animated_gif;
     use fastconv_domain::GpuBackend;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -781,33 +799,55 @@ mod tests {
     }
 
     #[test]
-    fn source_progress_observer_accumulates_multiple_sources() {
+    fn a_single_source_run_reports_its_exact_frame_counts() {
         let observer = RecordingObserver::new();
-        let first = SourceProgressObserver::new(&observer, 0, 0);
-        first.on_progress(8, Some(8));
+        let only = SourceProgressObserver::new(&observer, 0, 1);
+        only.on_progress(8, Some(8));
         assert_eq!(observer.completed(), 8);
         assert_eq!(observer.total(), 8);
+    }
 
-        let second =
-            SourceProgressObserver::new(&observer, first.max_completed(), first.max_total());
-        second.on_progress(2, Some(5));
-        assert_eq!(
-            observer.completed(),
-            10,
-            "the second source must advance the shared completed count"
-        );
-        assert_eq!(
-            observer.total(),
-            13,
-            "the second source must advance the shared total count"
+    #[test]
+    fn a_multi_source_run_never_moves_the_progress_backwards() {
+        let observer = RecordingObserver::new();
+        let first = SourceProgressObserver::new(&observer, 0, 2);
+        first.on_progress(8, Some(8));
+        assert_eq!(observer.completed(), SOURCE_PROGRESS_UNITS);
+        assert_eq!(observer.total(), 2 * SOURCE_PROGRESS_UNITS);
+        let after_first = run_fraction(&observer);
+
+        // The second source is probed: its first callback must not drop the
+        // bar below the share the first source already delivered.
+        let second = SourceProgressObserver::new(&observer, 1, 2);
+        second.on_progress(1, Some(5));
+        assert_eq!(observer.completed(), SOURCE_PROGRESS_UNITS + 200);
+        assert_eq!(observer.total(), 2 * SOURCE_PROGRESS_UNITS);
+        let after_second = run_fraction(&observer);
+        assert!(
+            after_second > after_first,
+            "the progress fraction must never move backwards ({after_first} -> {after_second})"
         );
 
         second.on_progress(5, Some(5));
-        assert_eq!(observer.completed(), 13);
-        assert_eq!(observer.total(), 13);
+        assert_eq!(observer.completed(), 2 * SOURCE_PROGRESS_UNITS);
+        assert_eq!(observer.total(), 2 * SOURCE_PROGRESS_UNITS);
+        assert!(
+            (run_fraction(&observer) - 1.0).abs() < f32::EPSILON,
+            "a finished run must report completion"
+        );
         assert!(first.is_active());
         observer.cancel();
         assert!(first.is_cancelled());
+    }
+
+    /// Fraction of the run the shared observer currently reports.
+    fn run_fraction(observer: &RecordingObserver) -> f32 {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "progress display only; the unit counts stay far below the f32 mantissa"
+        )]
+        let fraction = observer.completed() as f32 / observer.total() as f32;
+        fraction.clamp(0.0, 1.0)
     }
 
     #[test]

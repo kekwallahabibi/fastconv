@@ -117,8 +117,12 @@ pub enum Message {
     ModifiersChanged(keyboard::Modifiers),
     /// Delete / Backspace outside any text input removes selected rows.
     QueueDeleteSelected,
-    /// The window was resized; the table refits its columns to the viewport.
-    WindowResized(f32),
+    /// The window was resized; the table refits its columns to the viewport
+    /// and the drawers share the remaining height.
+    WindowResized {
+        width: f32,
+        height: f32,
+    },
     /// The cursor moved; tracks the resize anchor and drives an active drag.
     PointerMoved {
         x: f32,
@@ -252,6 +256,10 @@ pub struct Gui {
     running: bool,
     progress: f32,
     status: String,
+    /// Jobs that the last Start left queued for a retry. The warning outlives
+    /// the status line, so it stays visible while the batch runs and after it
+    /// finishes.
+    skipped_note: Option<String>,
     observer: GuiExecutionObserver,
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
@@ -268,6 +276,9 @@ pub struct Gui {
     last_pointer_x: Option<f32>,
     /// Live window width, so the table can fit its columns to the viewport.
     window_width: f32,
+    /// Live window height, so the drawers can share the space the workspace
+    /// does not need.
+    window_height: f32,
     next_id: u64,
     /// Invalidated by Clear so a probe already in flight cannot repopulate the
     /// queue after the user emptied it.
@@ -349,6 +360,36 @@ const SIDEBAR_WIDTH: f32 = 210.0;
 /// Default and minimum window width, mirroring [`window_settings`].
 const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
 const MIN_WINDOW_WIDTH: f32 = 920.0;
+
+/// Default and minimum window height, mirroring [`window_settings`].
+const DEFAULT_WINDOW_HEIGHT: f32 = 740.0;
+const MIN_WINDOW_HEIGHT: f32 = 620.0;
+
+/// Vertical space the window shell takes: the top bar, the outer padding and
+/// the padding of the workspace row. The drawers may only use what is left.
+const WINDOW_CHROME_HEIGHT: f32 = 56.0 + 8.0 + 24.0;
+
+/// Smallest height the Convert workspace may shrink to.
+///
+/// The pinned header, one job row, the toolbar and the progress panel need
+/// this much: the drawers must never squeeze them out of the window.
+const MIN_WORKSPACE_HEIGHT: f32 = 220.0;
+
+/// Smallest height a drawer may shrink to. A drawer scrolls, so a shorter one
+/// still works.
+const MIN_DRAWER_HEIGHT: f32 = 72.0;
+
+/// Spacing between the workspace and the drawers.
+const DRAWER_SPACING: f32 = 10.0;
+
+/// Upper bound of the Options drawer.
+const OPTIONS_DRAWER_MAX_HEIGHT: f32 = 380.0;
+
+/// Upper bound of the FX drawer.
+const FX_DRAWER_MAX_HEIGHT: f32 = 300.0;
+
+/// Upper bound of the Hardware drawer.
+const HARDWARE_DRAWER_MAX_HEIGHT: f32 = 260.0;
 
 /// Horizontal space around the job table that the columns cannot use.
 ///
@@ -437,6 +478,26 @@ fn fit_column_widths(requested: &[f32; COLUMN_COUNT], budget: f32) -> [f32; COLU
         }
     }
     widths
+}
+
+/// Height one open drawer may use when `drawer_count` drawers are open.
+///
+/// The drawers share the height the Convert workspace does not need, so the
+/// pinned header and the first job row stay visible even when every drawer is
+/// open in the smallest window.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the drawer count is a handful of widgets, far below the f32 mantissa"
+)]
+fn drawer_height_budget(window_height: f32, drawer_count: usize) -> f32 {
+    if drawer_count == 0 {
+        return 0.0;
+    }
+    let count = drawer_count as f32;
+    let available = window_height - WINDOW_CHROME_HEIGHT - MIN_WORKSPACE_HEIGHT;
+    let spacing = DRAWER_SPACING * (count - 1.0);
+    ((available - spacing) / count).max(MIN_DRAWER_HEIGHT)
 }
 
 /// Overall batch progress: finished jobs plus the live fraction of the active
@@ -620,6 +681,7 @@ impl Gui {
             running: false,
             progress: 0.0,
             status: "Ready — add files or drop them onto the window".to_owned(),
+            skipped_note: None,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
@@ -630,6 +692,7 @@ impl Gui {
             resize_hover: None,
             last_pointer_x: None,
             window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
             next_id: 1,
             intake_generation: 0,
             workspace_tab: WorkspaceTab::Convert,
@@ -835,16 +898,34 @@ impl Gui {
                 .map(|job| job.id)
                 .collect();
         }
-        if batch.is_empty()
-            && let Some(job_id) = self
+        if batch.is_empty() {
+            // A retry must act on a row the user can still see as selected: a
+            // row that was toggled out of the selection stays focused, but it
+            // is no longer part of what the user asked to run.
+            let focused = self
                 .focused_id
-                .or_else(|| self.selected_ids.iter().next().copied())
-            && let Some(job) = self.jobs.iter().find(|job| job.id == job_id)
-            && job.status != JobStatus::Running
-        {
-            batch.push_back(job.id);
+                .filter(|id| self.selected_ids.contains(id))
+                .and_then(|id| self.restartable_job(id))
+                .map(|job| job.id);
+            let selected = self
+                .selected_ids
+                .iter()
+                .copied()
+                .find_map(|id| self.restartable_job(id))
+                .map(|job| job.id);
+            if let Some(job_id) = focused.or(selected) {
+                batch.push_back(job_id);
+            }
         }
         batch
+    }
+
+    /// The job with this id when it may be started again right now.
+    fn restartable_job(&self, id: u64) -> Option<&JobEntry> {
+        self.jobs
+            .iter()
+            .find(|job| job.id == id)
+            .filter(|job| job.status != JobStatus::Running)
     }
 
     /// Validate the candidate rows themselves, not the live toolbar. A
@@ -943,6 +1024,8 @@ impl Gui {
             self.status = format!("Invalid FX ({field}): {message}");
             return Task::none();
         }
+        // The retry warning belongs to the batch that is about to run.
+        self.skipped_note = None;
         let candidates = self.launch_candidates();
         let batch = self.launchable_candidates();
         let skipped = candidates.len().saturating_sub(batch.len());
@@ -965,6 +1048,9 @@ impl Gui {
         };
         let task = self.launch_job(job_id);
         if skipped > 0 {
+            self.skipped_note = Some(format!(
+                "{skipped} incompatible job(s) left queued for a retry"
+            ));
             self.status =
                 format!("Converting… — {skipped} incompatible job(s) left queued for a retry");
         }
@@ -1133,9 +1219,8 @@ impl Gui {
 
     /// Selected jobs that may be removed right now (nothing running among them).
     fn removable_selected_count(&self) -> usize {
-        self.selected_ids
-            .iter()
-            .copied()
+        self.visible_selected_ids()
+            .into_iter()
             .filter(|id| {
                 self.jobs
                     .iter()
@@ -1143,6 +1228,26 @@ impl Gui {
                     .is_some_and(|job| job.status != JobStatus::Running)
             })
             .count()
+    }
+
+    /// Selected ids the active filter keeps visible.
+    ///
+    /// The table only shows the filtered rows, so the selection follows the
+    /// filter: a Remove or Delete can never act on a row the user cannot see.
+    fn visible_selected_ids(&self) -> Vec<u64> {
+        self.selected_ids
+            .iter()
+            .copied()
+            .filter(|id| self.job_visible(*id))
+            .collect()
+    }
+
+    /// Whether the active filter keeps this job visible in the table.
+    fn job_visible(&self, id: u64) -> bool {
+        self.jobs
+            .iter()
+            .find(|job| job.id == id)
+            .is_some_and(|job| self.filter.matches(job.kind))
     }
 }
 
@@ -1779,11 +1884,13 @@ fn remove_job_by_id(state: &mut Gui, id: u64) {
 
 /// Remove every selected job that is not running. Running jobs are protected
 /// and reported instead of being silently skipped or cancelled.
+///
+/// Only the rows the active filter keeps visible are removed: the table shows
+/// those rows, so the action must not touch a hidden one.
 fn remove_selected_jobs(state: &mut Gui) {
     let removable: Vec<u64> = state
-        .selected_ids
-        .iter()
-        .copied()
+        .visible_selected_ids()
+        .into_iter()
         .filter(|id| {
             state
                 .jobs
@@ -1795,6 +1902,8 @@ fn remove_selected_jobs(state: &mut Gui) {
     if removable.is_empty() {
         if state.selected_ids.is_empty() {
             "Select jobs to remove".clone_into(&mut state.status);
+        } else if state.visible_selected_ids().is_empty() {
+            "No selected jobs are visible in this filter".clone_into(&mut state.status);
         } else {
             "Running jobs cannot be removed — cancel them first".clone_into(&mut state.status);
         }
@@ -1805,6 +1914,33 @@ fn remove_selected_jobs(state: &mut Gui) {
         remove_job_by_id(state, id);
     }
     state.status = format!("Removed {removed} job(s)");
+}
+
+/// Drop the rows the new filter hides from the selection, the anchor and the
+/// focus.
+///
+/// The table only shows the filtered rows, so what the user selected follows
+/// the filter: a later Remove or Delete can then never act on a row the user
+/// cannot see.
+fn prune_hidden_selection(state: &mut Gui) {
+    let hidden: Vec<u64> = state
+        .selected_ids
+        .iter()
+        .copied()
+        .filter(|id| !state.job_visible(*id))
+        .collect();
+    for id in hidden {
+        state.selected_ids.remove(&id);
+    }
+    if state
+        .selection_anchor
+        .is_some_and(|id| !state.job_visible(id))
+    {
+        state.selection_anchor = None;
+    }
+    if state.focused_id.is_some_and(|id| !state.job_visible(id)) {
+        state.focused_id = None;
+    }
 }
 
 fn clear_jobs(state: &mut Gui) {
@@ -1821,6 +1957,7 @@ fn clear_jobs(state: &mut Gui) {
     state.batch_total = 0;
     state.batch_completed = 0;
     state.progress = 0.0;
+    state.skipped_note = None;
     "Queue cleared".clone_into(&mut state.status);
 }
 
@@ -2143,6 +2280,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::SetFilter(filter) => {
             state.filter = filter;
             state.workspace_tab = WorkspaceTab::Convert;
+            // The table now shows other rows: the selection follows the filter
+            // so Remove and Delete can never act on a hidden row.
+            prune_hidden_selection(state);
             let scope = state.active_format_scope();
             let format = state.format_for_kind(scope);
             clamp_options_for_format(&mut state.options, scope, format);
@@ -2180,14 +2320,21 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::ColumnResizeHoverEnd => {
             state.resize_hover = None;
-            // A position from a previous handle must never anchor the next
-            // drag: the cursor may have travelled far in between.
-            state.last_pointer_x = None;
+            // The tracked position stays: it is the live cursor position, not
+            // a leftover from another handle.
             Task::none()
         }
         Message::ColumnResizeStart { column } => {
-            if let Some(&width) = state.column_widths.get(column) {
-                let start_width = clamp_column_width(column, width);
+            if state.column_widths.get(column).is_some() {
+                // The drag starts from the width the user actually sees: in a
+                // narrow window the fitted width is smaller than the requested
+                // one, and a drag that started from the requested width would
+                // not move the handle at all.
+                let fitted = fit_column_widths(
+                    &state.column_widths,
+                    table_column_budget(state.window_width),
+                );
+                let start_width = clamp_column_width(column, fitted[column]);
                 state.active_resize = Some(ColumnResizeDrag {
                     column,
                     // The press position is the last known cursor position, so
@@ -2214,9 +2361,12 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::WindowResized(width) => {
+        Message::WindowResized { width, height } => {
             if width.is_finite() && width > 0.0 {
                 state.window_width = width;
+            }
+            if height.is_finite() && height > 0.0 {
+                state.window_height = height;
             }
             Task::none()
         }
@@ -2891,9 +3041,10 @@ fn on_keyboard_event(
 
 /// Live cursor tracking for the column-resize handles.
 ///
-/// The subscription only exists while a handle is hovered or dragged, so the
-/// cursor position is known at press time: the drag is measured from the press
-/// position instead of from the first movement.
+/// The subscription is always installed: a press carries no position, so the
+/// cursor position has to be known before the button goes down. The event that
+/// moved the pointer onto the handle happens before the handle's hover
+/// message exists, so a subscription that starts with the hover would miss it.
 #[allow(
     clippy::needless_pass_by_value,
     reason = "iced::event::listen_with requires the event handler to take the event by value"
@@ -2924,11 +3075,18 @@ pub fn subscription(state: &Gui) -> Subscription<Message> {
         window::Event::FilesHoveredLeft => Some(Message::HoverLeft),
         _ => None,
     });
-    let resizes = window::resize_events().map(|(_, size)| Message::WindowResized(size.width));
-    let mut subscriptions = vec![drops, resizes, iced::event::listen_with(on_keyboard_event)];
-    if state.active_resize.is_some() || state.resize_hover.is_some() {
-        subscriptions.push(iced::event::listen_with(on_pointer_event));
-    }
+    let resizes = window::resize_events().map(|(_, size)| Message::WindowResized {
+        width: size.width,
+        height: size.height,
+    });
+    let mut subscriptions = vec![
+        drops,
+        resizes,
+        iced::event::listen_with(on_keyboard_event),
+        // Always on: the press event carries no position, so the cursor
+        // position must already be known when the button goes down.
+        iced::event::listen_with(on_pointer_event),
+    ];
     if state.running || state.frames_running || state.stack_running {
         let ticks = iced::time::every(TICK_INTERVAL).map(|_| Message::Tick);
         subscriptions.push(ticks);
@@ -3014,8 +3172,13 @@ fn full_text_tooltip(content: String) -> container::Container<'static, Message> 
         .style(theme::tooltip_box)
 }
 
-/// One fixed-width, clipped, strictly single-line table cell. When the text
-/// had to be truncated, the cell gains a hover tooltip with the full content.
+/// One fixed-width, clipped, strictly single-line table cell.
+///
+/// The cell always carries the full-text tooltip: the truncation budget counts
+/// characters at an average glyph width, so a short name of wide glyphs (CJK
+/// filenames) can be clipped without the estimate noticing. The renderer
+/// decides whether the text fits, so the tooltip must not depend on the
+/// estimate.
 fn truncated_cell(
     content: String,
     width: f32,
@@ -3030,7 +3193,7 @@ fn truncated_cell(
         truncate_end(&content, max_chars)
     };
     let cell = container(
-        text(shown.clone())
+        text(shown)
             .size(font_size)
             .color(color)
             .wrapping(text::Wrapping::None),
@@ -3038,16 +3201,12 @@ fn truncated_cell(
     .width(Length::Fixed(width))
     .clip(true)
     .padding([0, 4]);
-    if shown == content {
-        cell.into()
-    } else {
-        tooltip(
-            cell,
-            full_text_tooltip(content),
-            tooltip::Position::FollowCursor,
-        )
-        .into()
-    }
+    tooltip(
+        cell,
+        full_text_tooltip(content),
+        tooltip::Position::FollowCursor,
+    )
+    .into()
 }
 
 /// Icon, label and color of the Status column, derived purely from the job so
@@ -3662,32 +3821,34 @@ fn progress_percent(progress: f32) -> u32 {
 }
 
 fn progress_panel(state: &Gui) -> Element<'_, Message> {
-    // While the active job's total unit count is unknown, the observer's
-    // "Processing (N)..." label replaces a frozen "0%" status line.
-    let status_text = if state.running && state.active_job_id.is_some() {
-        processing_label(&state.observer).unwrap_or_else(|| state.status.clone())
-    } else {
-        state.status.clone()
-    };
-    container(
-        column![
-            progress_bar(0.0..=1.0, state.progress)
-                .girth(Length::Fixed(8.0))
-                .style(theme::progress_bar_style),
-            row![
-                text(status_text).size(12).color(theme::MUTED),
-                space().width(Length::Fill),
-                text(format!("{}%", progress_percent(state.progress)))
-                    .size(12)
-                    .color(theme::ACCENT),
-            ],
-        ]
-        .spacing(6),
-    )
-    .padding([8, 12])
-    .width(Length::Fill)
-    .style(theme::control)
-    .into()
+    // The processing count is shown *next to* the status line, never instead
+    // of it: a skipped-job warning must stay visible while a job runs.
+    let processing = (state.running && state.active_job_id.is_some())
+        .then(|| processing_label(&state.observer))
+        .flatten();
+    let mut status_row = row![text(state.status.clone()).size(12).color(theme::MUTED)];
+    if let Some(label) = processing {
+        status_row = status_row.push(text(label).size(12).color(theme::ACCENT));
+    }
+    status_row = status_row.push(space().width(Length::Fill)).push(
+        text(format!("{}%", progress_percent(state.progress)))
+            .size(12)
+            .color(theme::ACCENT),
+    );
+    let mut panel = column![
+        progress_bar(0.0..=1.0, state.progress)
+            .girth(Length::Fixed(8.0))
+            .style(theme::progress_bar_style),
+        status_row,
+    ];
+    if let Some(note) = &state.skipped_note {
+        panel = panel.push(text(note).size(11).color(theme::MUTED));
+    }
+    container(panel.spacing(6))
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::control)
+        .into()
 }
 
 /// Shared live progress row for the Frames and Stack workspaces.
@@ -3724,19 +3885,43 @@ pub fn view(state: &Gui) -> Element<'_, Message> {
 
     // Drawers live inside the right-hand workspace column, so the sidebar rail
     // keeps its full height even when a drawer is open.
-    let mut workspace_column = column![workspace].spacing(10).height(Length::Fill);
+    let mut workspace_column = column![workspace]
+        .spacing(DRAWER_SPACING)
+        .height(Length::Fill);
+    // The drawers share the height the workspace does not need: the pinned
+    // header and the first job row must stay visible in the smallest window.
+    let mut drawer_count = 0_usize;
+    if state.workspace_tab == WorkspaceTab::Convert {
+        if state.options_open {
+            drawer_count += 1;
+        }
+        if state.fx_open {
+            drawer_count += 1;
+        }
+    }
+    if state.hw_open {
+        drawer_count += 1;
+    }
+    let drawer_height = drawer_height_budget(state.window_height, drawer_count);
     // Encoding/FX drawers belong to the Convert workspace only; the dedicated
     // workspaces expose their own options inline.
     if state.workspace_tab == WorkspaceTab::Convert {
         if state.options_open {
-            workspace_column = workspace_column.push(options_drawer(state));
+            workspace_column = workspace_column.push(options_drawer(
+                state,
+                drawer_height.min(OPTIONS_DRAWER_MAX_HEIGHT),
+            ));
         }
         if state.fx_open {
-            workspace_column = workspace_column.push(fx_drawer(state));
+            workspace_column =
+                workspace_column.push(fx_drawer(state, drawer_height.min(FX_DRAWER_MAX_HEIGHT)));
         }
     }
     if state.hw_open {
-        workspace_column = workspace_column.push(hardware_inspector(state));
+        workspace_column = workspace_column.push(hardware_inspector(
+            state,
+            drawer_height.min(HARDWARE_DRAWER_MAX_HEIGHT),
+        ));
     }
 
     let main_column = column![
@@ -4215,7 +4400,7 @@ fn text_row<'a>(
     .into()
 }
 
-fn fx_drawer(state: &Gui) -> Element<'_, Message> {
+fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
     let status = match &state.fx_state {
         FxValidationState::Idle => text("No filters active").size(12).color(theme::MUTED),
         FxValidationState::Valid { summary } => text(format!("Valid: {summary}"))
@@ -4274,7 +4459,7 @@ fn fx_drawer(state: &Gui) -> Element<'_, Message> {
     )
     .padding(12)
     .width(Length::Fill)
-    .max_height(300.0)
+    .max_height(max_height)
     .style(theme::card_surface)
     .into()
 }
@@ -4349,7 +4534,7 @@ where
     clippy::if_not_else,
     reason = "single flat drawer layout; the common video-transcode branch stays first"
 )]
-fn options_drawer(state: &Gui) -> Element<'_, Message> {
+fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
     let scope = state.active_format_scope();
     let status = match &state.options_state {
         None => text("Valid options").size(12).color(theme::ACCENT),
@@ -4659,7 +4844,7 @@ fn options_drawer(state: &Gui) -> Element<'_, Message> {
             .style(theme::scrollable_style),
     )
     .padding(12)
-    .max_height(380.0)
+    .max_height(max_height)
     .width(Length::Fill)
     .style(theme::card_surface)
     .into()
@@ -4694,7 +4879,7 @@ fn external_audio_row<'a>(
     .into()
 }
 
-fn hardware_inspector(state: &Gui) -> Element<'_, Message> {
+fn hardware_inspector(state: &Gui, max_height: f32) -> Element<'_, Message> {
     let report = &state.hw_report;
     let mut details = column![
         text("Hardware Probe Details").size(15).color(theme::TEXT),
@@ -4759,7 +4944,7 @@ fn hardware_inspector(state: &Gui) -> Element<'_, Message> {
             .style(theme::scrollable_style),
     )
     .padding(12)
-    .max_height(260.0)
+    .max_height(max_height)
     .width(Length::Fill)
     .style(theme::card_surface)
     .into()
@@ -4774,8 +4959,8 @@ fn window_settings() -> window::Settings {
     window::Settings {
         transparent: true,
         decorations: true,
-        size: Size::new(DEFAULT_WINDOW_WIDTH, 740.0),
-        min_size: Some(Size::new(MIN_WINDOW_WIDTH, 620.0)),
+        size: Size::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+        min_size: Some(Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
         icon: branding::window_icon(),
         platform_specific: window::settings::PlatformSpecific {
             application_id: branding::APP_ID.to_owned(),
@@ -4840,6 +5025,7 @@ mod tests {
             running: false,
             progress: 0.0,
             status: String::new(),
+            skipped_note: None,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
@@ -4850,6 +5036,7 @@ mod tests {
             resize_hover: None,
             last_pointer_x: None,
             window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
             next_id: 1,
             intake_generation: 0,
             workspace_tab: WorkspaceTab::Convert,
@@ -6932,9 +7119,10 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_cursor_position_never_anchors_the_next_drag() {
+    fn leaving_a_handle_keeps_the_live_cursor_position() {
         let mut gui = test_gui();
-        // The cursor leaves the previous handle: its position is stale.
+        // The pointer listener is always installed, so the tracked position is
+        // the live cursor position — never a leftover from another handle.
         let _task = update(&mut gui, Message::PointerMoved { x: 120.0 });
         let _task = update(&mut gui, Message::ColumnResizeHoverEnd);
         let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
@@ -6942,18 +7130,67 @@ mod tests {
             gui.active_resize,
             Some(ColumnResizeDrag {
                 column: 0,
-                start_x: None,
+                start_x: Some(120.0),
                 start_width: DEFAULT_COLUMN_WIDTHS[0],
             }),
-            "a position from another handle must not become the drag anchor"
+            "a hover-end must not wipe the cursor position the next press needs"
+        );
+    }
+
+    #[test]
+    fn the_hover_press_drag_order_resizes_on_the_first_movement() {
+        let mut gui = test_gui();
+        // The real event order: the cursor moves onto the handle, the handle's
+        // hover message arrives, the user presses without moving again.
+        let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
+        let _task = update(&mut gui, Message::ColumnResizeHover { column: 2 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 2 });
+        assert_eq!(
+            gui.active_resize.map(|drag| drag.start_x),
+            Some(Some(320.0)),
+            "the position must be known before the button goes down"
         );
 
-        // Without an anchor the first movement establishes it, so the column
-        // cannot jump.
-        let _task = update(&mut gui, Message::PointerMoved { x: 400.0 });
-        assert_eq!(gui.column_widths[0], DEFAULT_COLUMN_WIDTHS[0]);
-        let _task = update(&mut gui, Message::PointerMoved { x: 430.0 });
-        assert_eq!(gui.column_widths[0], DEFAULT_COLUMN_WIDTHS[0] + 30.0);
+        // A single movement followed by the release must already resize.
+        let _task = update(&mut gui, Message::PointerMoved { x: 350.0 });
+        assert_eq!(gui.column_widths[2], DEFAULT_COLUMN_WIDTHS[2] + 30.0);
+        let _task = update(&mut gui, Message::ColumnResizeEnd);
+        assert_eq!(gui.column_widths[2], DEFAULT_COLUMN_WIDTHS[2] + 30.0);
+    }
+
+    #[test]
+    fn a_fitted_table_drags_from_the_displayed_width() {
+        let mut gui = test_gui();
+        // In the minimum window the requested widths are shrunk to fit.
+        let _task = update(
+            &mut gui,
+            Message::WindowResized {
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+            },
+        );
+        let budget = table_column_budget(gui.window_width);
+        let fitted = fit_column_widths(&gui.column_widths, budget);
+        assert!(
+            fitted[0] < gui.column_widths[0],
+            "the test needs a fitted table: the displayed width must be smaller"
+        );
+
+        let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
+        assert_eq!(
+            gui.active_resize.map(|drag| drag.start_width),
+            Some(clamp_column_width(0, fitted[0])),
+            "the drag must start from the displayed width, not the requested one"
+        );
+
+        // Dragging 50 px left now changes the requested width from the fitted
+        // baseline, so the handle moves instead of staying in place.
+        let _task = update(&mut gui, Message::PointerMoved { x: 270.0 });
+        assert_eq!(
+            gui.column_widths[0],
+            clamp_column_width(0, fitted[0]) - 50.0
+        );
     }
 
     #[test]
@@ -7007,18 +7244,39 @@ mod tests {
     fn a_window_resize_refits_the_table() {
         let mut gui = test_gui();
         assert_eq!(gui.window_width, DEFAULT_WINDOW_WIDTH);
-        let _task = update(&mut gui, Message::WindowResized(MIN_WINDOW_WIDTH));
+        let _task = update(
+            &mut gui,
+            Message::WindowResized {
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+            },
+        );
         assert_eq!(gui.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(gui.window_height, MIN_WINDOW_HEIGHT);
         let budget = table_column_budget(gui.window_width);
         let fitted = fit_column_widths(&gui.column_widths, budget);
         let total: f32 = fitted.iter().sum();
         assert!(total <= budget + 0.5);
 
         // Nonsense sizes never reach the layout.
-        let _task = update(&mut gui, Message::WindowResized(f32::NAN));
+        let _task = update(
+            &mut gui,
+            Message::WindowResized {
+                width: f32::NAN,
+                height: f32::NAN,
+            },
+        );
         assert_eq!(gui.window_width, MIN_WINDOW_WIDTH);
-        let _task = update(&mut gui, Message::WindowResized(-10.0));
+        assert_eq!(gui.window_height, MIN_WINDOW_HEIGHT);
+        let _task = update(
+            &mut gui,
+            Message::WindowResized {
+                width: -10.0,
+                height: -10.0,
+            },
+        );
         assert_eq!(gui.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(gui.window_height, MIN_WINDOW_HEIGHT);
     }
 
     #[test]
@@ -7200,6 +7458,131 @@ mod tests {
         let _task = update(&mut gui, Message::QueueDeleteSelected);
         assert_eq!(gui.jobs.len(), 1);
         assert_eq!(gui.jobs[0].id, 2);
+    }
+
+    #[test]
+    fn a_row_toggled_out_of_the_selection_is_not_retried() {
+        let mut gui = test_gui();
+        for id in 1..=2 {
+            add_test_job(&mut gui, id);
+        }
+        // Both rows are finished, so Start would retry one of them.
+        for job in &mut gui.jobs {
+            job.status = JobStatus::Completed;
+        }
+        let _task = update(&mut gui, Message::SelectJob(1));
+        let _task = update(
+            &mut gui,
+            Message::ModifiersChanged(keyboard::Modifiers::CTRL),
+        );
+        let _task = update(&mut gui, Message::SelectJob(2));
+        assert_eq!(gui.selected_ids, BTreeSet::from([1, 2]));
+        assert_eq!(gui.focused_id, Some(2));
+
+        // Ctrl-clicking the second row again removes it from the selection but
+        // leaves it focused: Start must not rerun that row.
+        let _task = update(&mut gui, Message::SelectJob(2));
+        assert_eq!(gui.selected_ids, BTreeSet::from([1]));
+        assert_eq!(gui.focused_id, Some(2));
+        let candidates: Vec<u64> = gui.launch_candidates().into_iter().collect();
+        assert_eq!(candidates, vec![1], "only the selected row may be retried");
+    }
+
+    #[test]
+    fn removal_never_touches_rows_the_filter_hides() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        gui.jobs.push(JobEntry::new(
+            2,
+            PathBuf::from("/tmp/b.wav"),
+            PathBuf::from("/tmp/b.flac"),
+            JobMediaKind::Audio,
+            TargetFormat::Flac,
+            BackendChoice::Auto,
+        ));
+        let _task = update(&mut gui, Message::SelectJob(1));
+        assert_eq!(gui.selected_ids, BTreeSet::from([1]));
+
+        // Switching to the Audio filter hides the selected image row: the
+        // selection follows the filter instead of removing a hidden row.
+        let _task = update(&mut gui, Message::SetFilter(SidebarFilter::Audio));
+        assert!(gui.selected_ids.is_empty());
+        let _task = update(&mut gui, Message::RemoveSelected);
+        assert_eq!(gui.jobs.len(), 2, "the hidden image row must survive");
+
+        // Even a stale id in the selection cannot remove a hidden row.
+        gui.selected_ids.insert(1);
+        assert_eq!(gui.removable_selected_count(), 0);
+        let _task = update(&mut gui, Message::RemoveSelected);
+        assert_eq!(gui.jobs.len(), 2);
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the drawer count is a handful of widgets, far below the f32 mantissa"
+    )]
+    fn the_drawers_leave_room_for_the_workspace() {
+        // At the minimum window size every drawer combination leaves the
+        // workspace its minimum height, so the pinned header and the first job
+        // row stay reachable.
+        for count in 1..=3 {
+            let share = drawer_height_budget(MIN_WINDOW_HEIGHT, count);
+            let used = share * count as f32 + DRAWER_SPACING * (count as f32 - 1.0);
+            let workspace = MIN_WINDOW_HEIGHT - WINDOW_CHROME_HEIGHT - used;
+            assert!(
+                share >= MIN_DRAWER_HEIGHT,
+                "a drawer must stay usable: {share}"
+            );
+            assert!(
+                workspace >= MIN_WORKSPACE_HEIGHT - 0.5,
+                "{count} open drawers leave only {workspace} px for the workspace"
+            );
+        }
+        assert_eq!(drawer_height_budget(MIN_WINDOW_HEIGHT, 0), 0.0);
+        // A degenerate height still keeps a drawer usable instead of going
+        // negative.
+        assert_eq!(drawer_height_budget(100.0, 3), MIN_DRAWER_HEIGHT);
+    }
+
+    #[test]
+    fn the_skipped_job_warning_survives_progress_and_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            dir.path().join("a.png"),
+            dir.path().join("a.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Nvenc,
+        ));
+        gui.jobs.push(JobEntry::new(
+            2,
+            dir.path().join("b.mkv"),
+            dir.path().join("b.mp4"),
+            JobMediaKind::Video,
+            TargetFormat::Mp4,
+            BackendChoice::Cpu,
+        ));
+        let _task = gui.start();
+        assert!(gui.running);
+        assert!(
+            gui.skipped_note.is_some(),
+            "the retry warning must be recorded"
+        );
+
+        // A completion replaces the status line, but the warning stays: the
+        // skipped row still needs a retry.
+        let _task = finish_job(&mut gui, 2, JobOutcome::Completed(completed_summary(2)));
+        assert!(gui.skipped_note.is_some());
+        assert!(gui.status.contains("Saved"));
+
+        // A new Start owns the next warning instead of keeping a stale one.
+        let _task = gui.start();
+        assert!(gui.skipped_note.is_none());
+        Ok(())
     }
 
     #[test]
