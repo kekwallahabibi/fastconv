@@ -5,6 +5,7 @@
 //! `ffmpeg`/`ffprobe`/`fastconv` subprocess and no silent CPU fallback.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,9 @@ use crate::options::{ThreadChoice, parse_threads};
 /// Upper bound on sources held by one Frames draft. Keeps the plan and its
 /// per-source output directories bounded when a large drop/pick arrives.
 pub const MAX_SOURCES: usize = 128;
+
+/// Upper bound on directory entries inspected in one source-folder scan.
+pub const MAX_FOLDER_ENTRIES: usize = 4_096;
 
 /// Every still-image output format the CLI's `frames` command accepts.
 pub const OUTPUT_FORMATS: [ImageOutputFormat; 12] = [
@@ -185,6 +189,67 @@ pub fn is_source_candidate(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| VideoContainerFormat::from_extension(extension).is_some())
+}
+
+/// Bounded result of one source-folder scan: the video/animated sources kept
+/// in natural numeric order and whether more directory entries were left
+/// unread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceFolderScan {
+    pub sources: Vec<PathBuf>,
+    pub truncated: bool,
+}
+
+/// Scan the top level of a folder for video or animated sources in natural
+/// numeric order, inspecting at most `entry_limit` directory entries and
+/// keeping at most `entry_limit` sources. `truncated` reports an unread
+/// remaining entry.
+///
+/// Hidden entries (`.`-prefixed) and subdirectories are skipped;
+/// `clip_2.mp4` sorts before `clip_10.mp4`. Non-media files are ignored.
+///
+/// # Errors
+///
+/// Returns a diagnostic for an unreadable folder or entry.
+pub fn scan_source_folder_with_limit(
+    folder: &Path,
+    entry_limit: usize,
+) -> Result<SourceFolderScan, String> {
+    let entries = fs::read_dir(folder)
+        .map_err(|error| format!("cannot read folder '{}': {error}", folder.display()))?;
+    let mut sources = Vec::new();
+    let mut truncated = false;
+    for (inspected, entry) in entries.enumerate() {
+        if inspected >= entry_limit || sources.len() >= entry_limit {
+            truncated = true;
+            break;
+        }
+        let entry = entry.map_err(|error| format!("cannot read folder entry: {error}"))?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect '{}': {error}", entry.path().display()))?;
+        if !kind.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if is_source_candidate(&path) {
+            sources.push(path);
+        }
+    }
+    sources.sort_by(|left, right| {
+        let left_name = left
+            .file_name()
+            .map_or(<&[u8]>::default(), OsStr::as_encoded_bytes);
+        let right_name = right
+            .file_name()
+            .map_or(<&[u8]>::default(), OsStr::as_encoded_bytes);
+        fastconv_probe::natural_cmp_bytes(left_name, right_name).then_with(|| left.cmp(right))
+    });
+    Ok(SourceFolderScan { sources, truncated })
 }
 
 /// Normalized progress units one source contributes to a whole run.
@@ -428,6 +493,20 @@ impl FramesDraft {
     /// Drop every source.
     pub fn clear_sources(&mut self) {
         self.sources.clear();
+    }
+
+    /// Reset every encoding option to its CLI default while keeping the chosen
+    /// sources and output destination.
+    pub fn reset_options(&mut self) {
+        let sources = std::mem::take(&mut self.sources);
+        let output_dir = std::mem::take(&mut self.output_dir);
+        let picked_output_dir = self.picked_output_dir.take();
+        *self = Self {
+            sources,
+            output_dir,
+            picked_output_dir,
+            ..Self::default()
+        };
     }
 
     /// Apply a new image format, clearing options the format cannot accept.
@@ -975,6 +1054,55 @@ mod tests {
         assert_eq!(again.added, 0);
         assert_eq!(again.capped, 1);
         assert_eq!(draft.sources.len(), MAX_SOURCES);
+    }
+
+    #[test]
+    fn reset_options_keeps_sources_and_output_but_restores_defaults() {
+        let mut draft = FramesDraft {
+            output_dir: "/tmp/out".to_owned(),
+            picked_output_dir: Some(PathBuf::from("/tmp/out")),
+            ..FramesDraft::default()
+        };
+        draft.add_sources([PathBuf::from("clip.mp4")]);
+        draft.format = ImageOutputFormat::Jpeg;
+        draft.quality = "42".to_owned();
+        draft.threads = ThreadChoice::Explicit;
+        draft.threads_value = "3".to_owned();
+        draft.reset_options();
+        assert_eq!(draft.sources, vec![PathBuf::from("clip.mp4")]);
+        assert_eq!(draft.output_dir, "/tmp/out");
+        assert_eq!(draft.picked_output_dir, Some(PathBuf::from("/tmp/out")));
+        assert_eq!(draft.format, ImageOutputFormat::Png);
+        assert_eq!(draft.quality, "80");
+        assert_eq!(draft.threads, ThreadChoice::Auto);
+        assert_eq!(draft.threads_value, "");
+    }
+
+    #[test]
+    fn source_folder_scan_is_bounded_naturally_sorted_and_media_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        for name in ["clip_10.mp4", "clip_2.mkv", "notes.txt", ".hidden.mp4"] {
+            std::fs::write(dir.path().join(name), b"")?;
+        }
+        std::fs::create_dir(dir.path().join("subdir"))?;
+
+        let scan = scan_source_folder_with_limit(dir.path(), MAX_FOLDER_ENTRIES)?;
+        assert!(!scan.truncated);
+        assert_eq!(
+            scan.sources
+                .iter()
+                .map(|path| path
+                    .file_name()
+                    .map_or_else(String::new, |name| { name.to_string_lossy().into_owned() }))
+                .collect::<Vec<_>>(),
+            vec!["clip_2.mkv", "clip_10.mp4"]
+        );
+
+        let bounded = scan_source_folder_with_limit(dir.path(), 1)?;
+        assert!(bounded.truncated, "an unread entry must be reported");
+        assert!(bounded.sources.len() <= 1);
+        Ok(())
     }
 
     #[test]

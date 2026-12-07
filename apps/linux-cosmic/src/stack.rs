@@ -386,6 +386,20 @@ impl StackDraft {
         self.sources.clear();
     }
 
+    /// Reset every encoding option to its CLI default while keeping the chosen
+    /// frames and output destination.
+    pub fn reset_options(&mut self) {
+        let sources = std::mem::take(&mut self.sources);
+        let target = std::mem::take(&mut self.target);
+        let picked_target = self.picked_target.take();
+        *self = Self {
+            sources,
+            target,
+            picked_target,
+            ..Self::default()
+        };
+    }
+
     /// Change the output container, clamping the codec and rate control to
     /// values the new container can accept and syncing the file extension.
     pub fn set_container(&mut self, container: VideoContainerFormat) {

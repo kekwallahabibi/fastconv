@@ -88,6 +88,10 @@ pub enum Message {
     FxInput(FxField, String),
     ToggleOptions,
     ToggleHardware,
+    /// Restore every Convert encoding option to its CLI default.
+    ResetOptions,
+    /// Restore every FX field to its CLI default.
+    ResetFx,
     OptionText(OptionField, String),
     SetThreadChoice(ThreadChoice),
     SetCompression(CompressionChoice),
@@ -153,6 +157,14 @@ pub enum Message {
     // Frames tab.
     FramesAddFiles,
     FramesFilesPicked(Option<Vec<PathBuf>>),
+    /// Folder picker result for a bounded source-folder scan.
+    FramesFolderPicked(Option<PathBuf>),
+    /// Bounded source-folder scan result; `generation` invalidates it on Clear.
+    FramesFolderScanned {
+        generation: u64,
+        path: PathBuf,
+        scanned: Result<frames::SourceFolderScan, String>,
+    },
     FramesPickOutput,
     FramesOutputPicked(Option<PathBuf>),
     FramesOutputText(String),
@@ -171,7 +183,12 @@ pub enum Message {
     FramesAddSource(PathBuf),
     FramesRemoveSource(usize),
     FramesClearSources,
+    /// Row click in the Frames table (plain / Ctrl / Shift semantics).
+    FramesSelectRow(usize),
+    /// Remove every selected Frames source.
+    FramesRemoveSelected,
     FramesStart,
+    FramesCancel,
     FramesFinished(Result<FramesCompletion, String>),
     // Stack tab.
     StackAddFiles,
@@ -196,6 +213,10 @@ pub enum Message {
     StackMoveDown(usize),
     StackRemoveSource(usize),
     StackClearSources,
+    /// Row click in the Stack table (plain / Ctrl / Shift semantics).
+    StackSelectRow(usize),
+    /// Remove every selected Stack frame.
+    StackRemoveSelected,
     StackSetContainer(VideoContainerFormat),
     StackSetCodec(TargetVideoCodec),
     StackSetRate(StackRateMode),
@@ -208,6 +229,7 @@ pub enum Message {
     StackSetThreadsValue(String),
     StackSetBackend(StackBackendChoice),
     StackStart,
+    StackCancel,
     StackFinished(Result<StackCompletion, String>),
 }
 
@@ -293,6 +315,15 @@ pub struct Gui {
     /// Lock-free progress source polled by the tick timer during extraction.
     frames_observer: GuiExecutionObserver,
     frames_progress: f32,
+    /// Selected Frames source indices and the Shift-click anchor.
+    frames_selected: BTreeSet<usize>,
+    frames_anchor: Option<usize>,
+    /// Set by Cancel so the finished run reports "cancelled", not "failed".
+    frames_cancelled: bool,
+    /// Invalidates source-folder scans already in flight when the list is cleared.
+    frames_folder_generation: u64,
+    /// Folder scans still in flight; Start waits until they have landed.
+    frames_pending_scans: usize,
     stack: StackDraft,
     stack_running: bool,
     stack_report: Option<StackCompletion>,
@@ -301,6 +332,11 @@ pub struct Gui {
     /// Lock-free progress source polled by the tick timer during encoding.
     stack_observer: GuiExecutionObserver,
     stack_progress: f32,
+    /// Selected Stack frame indices and the Shift-click anchor.
+    stack_selected: BTreeSet<usize>,
+    stack_anchor: Option<usize>,
+    /// Set by Cancel so the finished run reports "cancelled", not "failed".
+    stack_cancelled: bool,
     /// Invalidates folder scans already in flight when the frame list is cleared.
     stack_folder_generation: u64,
     /// Ordering for Stack intake: `seq` is the next request number handed out,
@@ -361,6 +397,11 @@ const SIDEBAR_WIDTH: f32 = 210.0;
 const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
 const MIN_WINDOW_WIDTH: f32 = 920.0;
 
+/// Below this window width the workspace toolbars wrap their action buttons
+/// onto a second row. At the minimum width the selectors and actions no longer
+/// fit one row, which would clip Remove/Clear.
+const COMPACT_TOOLBAR_WRAP_WIDTH: f32 = 1040.0;
+
 /// Default and minimum window height, mirroring [`window_settings`].
 const DEFAULT_WINDOW_HEIGHT: f32 = 740.0;
 const MIN_WINDOW_HEIGHT: f32 = 620.0;
@@ -383,13 +424,26 @@ const MIN_DRAWER_HEIGHT: f32 = 72.0;
 const DRAWER_SPACING: f32 = 10.0;
 
 /// Upper bound of the Options drawer.
-const OPTIONS_DRAWER_MAX_HEIGHT: f32 = 380.0;
+const OPTIONS_DRAWER_MAX_HEIGHT: f32 = 240.0;
 
 /// Upper bound of the FX drawer.
-const FX_DRAWER_MAX_HEIGHT: f32 = 300.0;
+const FX_DRAWER_MAX_HEIGHT: f32 = 240.0;
 
 /// Upper bound of the Hardware drawer.
-const HARDWARE_DRAWER_MAX_HEIGHT: f32 = 260.0;
+const HARDWARE_DRAWER_MAX_HEIGHT: f32 = 190.0;
+
+/// Fixed width of one compact field in a horizontal drawer row.
+const COMPACT_FIELD_WIDTH: f32 = 168.0;
+
+/// Compact widths of the shared Threads/Workers/Backend row. The row ends in
+/// a filler, so these fields stay left-aligned instead of stretching.
+const SHARED_THREADS_WIDTH: f32 = 120.0;
+const SHARED_WORKERS_WIDTH: f32 = 96.0;
+const SHARED_BACKEND_WIDTH: f32 = 120.0;
+
+/// Width reserved at the end of the Stack source table for its reorder
+/// controls, so the arrows never clip into the scrollbar.
+const STACK_REORDER_WIDTH: f32 = 58.0;
 
 /// Horizontal space around the job table that the columns cannot use.
 ///
@@ -434,6 +488,12 @@ fn clamp_column_width(column: usize, width: f32) -> f32 {
     width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
 }
 
+/// Whether a workspace toolbar must wrap its action buttons onto a second row.
+#[must_use]
+fn toolbar_wraps(window_width: f32) -> bool {
+    window_width < COMPACT_TOOLBAR_WRAP_WIDTH
+}
+
 /// Pixel width the six columns may occupy in a window of `window_width`.
 ///
 /// The budget never drops below the sum of the per-column minimums, so the
@@ -445,6 +505,20 @@ fn table_column_budget(window_width: f32) -> f32 {
         return DEFAULT_WINDOW_WIDTH - TABLE_CHROME_WIDTH;
     }
     (window_width - TABLE_CHROME_WIDTH).max(minimum)
+}
+
+/// Pixel width the six source-table columns may use in `tab`'s workspace.
+///
+/// The Stack table reserves a fixed column for its `↑`/`↓` reorder controls,
+/// so its columns get that much less; every other table uses the full budget.
+#[must_use]
+fn workspace_column_budget(tab: WorkspaceTab, window_width: f32) -> f32 {
+    let budget = table_column_budget(window_width);
+    if tab == WorkspaceTab::Stack {
+        (budget - STACK_REORDER_WIDTH).max(COLUMN_COUNT_F32 * MIN_COLUMN_WIDTH)
+    } else {
+        budget
+    }
 }
 
 /// Fit the requested column widths into the space the table actually has.
@@ -775,12 +849,20 @@ impl Gui {
             frames_status: String::new(),
             frames_observer: GuiExecutionObserver::new(),
             frames_progress: 0.0,
+            frames_selected: BTreeSet::new(),
+            frames_anchor: None,
+            frames_cancelled: false,
+            frames_folder_generation: 0,
+            frames_pending_scans: 0,
             stack: StackDraft::default(),
             stack_running: false,
             stack_report: None,
             stack_status: String::new(),
             stack_observer: GuiExecutionObserver::new(),
             stack_progress: 0.0,
+            stack_selected: BTreeSet::new(),
+            stack_anchor: None,
+            stack_cancelled: false,
             stack_folder_generation: 0,
             stack_intake_seq: 0,
             stack_intake_next: 0,
@@ -1880,6 +1962,238 @@ fn drain_stack_intake(state: &mut Gui) {
     }
 }
 
+/// Status suffix for a bounded Frames folder scan or source insertion.
+fn frames_cap_note(capped: usize, scan_truncated: bool) -> String {
+    let mut notes = Vec::new();
+    if scan_truncated {
+        notes.push(format!(
+            "scan limited to {} entries",
+            frames::MAX_FOLDER_ENTRIES
+        ));
+    }
+    if capped > 0 {
+        notes.push(format!(
+            "{capped} source(s) dropped (limit {})",
+            frames::MAX_SOURCES
+        ));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", notes.join(", "))
+    }
+}
+
+/// Scan a Frames source folder on a blocking worker.
+///
+/// Only the bounded source list, the truncation flag and any diagnostic cross
+/// back to the Elm loop. The generation travels with the result so a Clear
+/// cannot be repopulated by a scan that was already in flight.
+fn queue_frames_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
+    let generation = state.frames_folder_generation;
+    state.frames_pending_scans = state.frames_pending_scans.saturating_add(1);
+    "Scanning folder…".clone_into(&mut state.frames_status);
+    Task::perform(
+        async move {
+            let display_path = path.clone();
+            let scanned = match tokio::task::spawn_blocking(move || {
+                frames::scan_source_folder_with_limit(&path, frames::MAX_FOLDER_ENTRIES)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("folder scan task failed: {error}")),
+            };
+            (generation, display_path, scanned)
+        },
+        |(generation, path, scanned)| Message::FramesFolderScanned {
+            generation,
+            path,
+            scanned,
+        },
+    )
+}
+
+/// Apply a row click in a workspace source table with the current modifiers.
+///
+/// Plain click replaces the selection, Ctrl toggles the row and Shift selects
+/// the contiguous range from the anchor. Indices address the visible list, so
+/// every mutation of that list keeps the selection in sync.
+fn select_workspace_row(
+    selected: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    modifiers: keyboard::Modifiers,
+    index: usize,
+    len: usize,
+) {
+    if index >= len {
+        return;
+    }
+    if modifiers.shift() {
+        let start = anchor.filter(|anchor| *anchor < len).unwrap_or(index);
+        let (low, high) = if start <= index {
+            (start, index)
+        } else {
+            (index, start)
+        };
+        selected.clear();
+        selected.extend(low..=high);
+        if anchor.is_none_or(|anchor| anchor >= len) {
+            *anchor = Some(index);
+        }
+    } else if modifiers.control() || modifiers.command() {
+        if !selected.remove(&index) {
+            selected.insert(index);
+        }
+        *anchor = Some(index);
+    } else {
+        selected.clear();
+        selected.insert(index);
+        *anchor = Some(index);
+    }
+}
+
+/// Drop one removed index from an index-keyed selection, shifting every later
+/// index down with the list.
+fn remove_workspace_index(
+    selected: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    index: usize,
+) {
+    selected.remove(&index);
+    *selected = selected
+        .iter()
+        .map(|&candidate| {
+            if candidate > index {
+                candidate - 1
+            } else {
+                candidate
+            }
+        })
+        .collect();
+    *anchor = anchor.and_then(|candidate| match candidate.cmp(&index) {
+        std::cmp::Ordering::Less => Some(candidate),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(candidate - 1),
+    });
+}
+
+/// Keep the selection attached to the items a reorder swaps.
+fn swap_workspace_selection(
+    selected: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    from: usize,
+    to: usize,
+) {
+    let from_selected = selected.remove(&from);
+    let to_selected = selected.remove(&to);
+    if from_selected {
+        selected.insert(to);
+    }
+    if to_selected {
+        selected.insert(from);
+    }
+    *anchor = anchor.map(|candidate| {
+        if candidate == from {
+            to
+        } else if candidate == to {
+            from
+        } else {
+            candidate
+        }
+    });
+}
+
+/// Visual state of one row in the Frames/Stack source tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceItemStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl WorkspaceItemStatus {
+    /// Icon, label and color of the Status column.
+    const fn presentation(self) -> (&'static [u8], &'static str, iced::Color) {
+        match self {
+            Self::Queued => (icons::CLOCK, "Queued", theme::MUTED),
+            Self::Running => (icons::CLOCK, "Running", theme::ACCENT),
+            Self::Completed => (icons::CHECK, "Done", theme::SUCCESS),
+            Self::Failed => (icons::STATUS_X, "Failed", theme::ERROR),
+            Self::Cancelled => (icons::STATUS_X, "Cancelled", theme::ERROR),
+        }
+    }
+}
+
+/// Row status of the Frames source list, derived from the run state.
+fn frames_item_status(state: &Gui) -> WorkspaceItemStatus {
+    if state.frames_running {
+        WorkspaceItemStatus::Running
+    } else if state.frames_cancelled {
+        WorkspaceItemStatus::Cancelled
+    } else if state.frames_report.is_some() {
+        WorkspaceItemStatus::Completed
+    } else if state.frames_status.starts_with("Frames failed") {
+        WorkspaceItemStatus::Failed
+    } else {
+        WorkspaceItemStatus::Queued
+    }
+}
+
+/// Row status of the Stack frame list, derived from the run state.
+fn stack_item_status(state: &Gui) -> WorkspaceItemStatus {
+    if state.stack_running {
+        WorkspaceItemStatus::Running
+    } else if state.stack_cancelled {
+        WorkspaceItemStatus::Cancelled
+    } else if state.stack_report.is_some() {
+        WorkspaceItemStatus::Completed
+    } else if state.stack_status.starts_with("Stack failed") {
+        WorkspaceItemStatus::Failed
+    } else {
+        WorkspaceItemStatus::Queued
+    }
+}
+
+/// The worker-count field only exists for an explicit ("Fixed") thread count.
+const fn worker_count_visible(choice: ThreadChoice) -> bool {
+    matches!(choice, ThreadChoice::Explicit)
+}
+
+/// Remove every selected Frames source, shifting the selection with the list.
+fn remove_selected_frames(state: &mut Gui) {
+    if state.frames_selected.is_empty() {
+        "Select Frames sources to remove".clone_into(&mut state.frames_status);
+        return;
+    }
+    let indices: Vec<usize> = state.frames_selected.iter().rev().copied().collect();
+    let removed = indices.len();
+    for index in indices {
+        state.frames.remove_source(index);
+        remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
+    }
+    state.frames_report = None;
+    state.frames_status = format!("Removed {removed} Frames source(s)");
+}
+
+/// Remove every selected Stack frame, shifting the selection with the list.
+fn remove_selected_stack(state: &mut Gui) {
+    if state.stack_selected.is_empty() {
+        "Select Stack frames to remove".clone_into(&mut state.stack_status);
+        return;
+    }
+    let indices: Vec<usize> = state.stack_selected.iter().rev().copied().collect();
+    let removed = indices.len();
+    for index in indices {
+        state.stack.remove(index);
+        remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
+    }
+    state.stack_report = None;
+    state.stack_status = format!("Removed {removed} Stack frame(s)");
+}
+
 /// Apply a row click with the current keyboard modifiers: plain replaces the
 /// selection, Ctrl toggles the row, Shift selects the contiguous visible range
 /// from the anchor. Selections are keyed by stable job ids.
@@ -2268,14 +2582,27 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
 #[allow(clippy::too_many_lines, reason = "explicit Elm message dispatcher")]
 pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
     match message {
-        Message::AddFiles => pick_files_task(),
-        Message::AddFolder => pick_folder_task(Message::FolderPicked),
-        Message::ChooseOutput => pick_folder_task(Message::OutputPicked),
+        Message::AddFiles => match state.workspace_tab {
+            WorkspaceTab::Convert => pick_files_task(),
+            WorkspaceTab::Frames => pick_files_with_task(Message::FramesFilesPicked),
+            WorkspaceTab::Stack => pick_files_with_task(Message::StackFilesPicked),
+        },
+        Message::AddFolder => match state.workspace_tab {
+            WorkspaceTab::Convert => pick_folder_task(Message::FolderPicked),
+            WorkspaceTab::Frames => pick_folder_task(Message::FramesFolderPicked),
+            WorkspaceTab::Stack => pick_folder_task(Message::StackFolderPicked),
+        },
+        Message::ChooseOutput => match state.workspace_tab {
+            WorkspaceTab::Convert => pick_folder_task(Message::OutputPicked),
+            WorkspaceTab::Frames => pick_folder_task(Message::FramesOutputPicked),
+            WorkspaceTab::Stack => pick_folder_task(Message::StackTargetFolderPicked),
+        },
         Message::FilesPicked(Some(paths)) => state.queue_paths_task(paths),
         Message::FilesPicked(None)
         | Message::FolderPicked(None)
         | Message::OutputPicked(None)
         | Message::FramesFilesPicked(None)
+        | Message::FramesFolderPicked(None)
         | Message::FramesOutputPicked(None)
         | Message::StackFilesPicked(None)
         | Message::StackFolderPicked(None)
@@ -2315,7 +2642,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             match state.workspace_tab {
                 WorkspaceTab::Convert => state.queue_paths_task(vec![path]),
                 WorkspaceTab::Frames => {
-                    if frames::is_source_candidate(&path) {
+                    if path.is_dir() {
+                        queue_frames_folder(state, path)
+                    } else if frames::is_source_candidate(&path) {
                         let outcome = state.frames.add_sources([path.clone()]);
                         state.frames_report = None;
                         state.frames_status = if outcome.capped > 0 {
@@ -2327,13 +2656,14 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         } else {
                             format!("Frames source: {}", path.display())
                         };
+                        Task::none()
                     } else {
                         state.frames_status = format!(
                             "Not a video or animated source: {} (drop a video on the Frames tab)",
                             path.display()
                         );
+                        Task::none()
                     }
-                    Task::none()
                 }
                 WorkspaceTab::Stack => {
                     if path.is_dir() {
@@ -2391,9 +2721,15 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::QueueDeleteSelected => {
-            if state.workspace_tab == WorkspaceTab::Convert && !state.selected_ids.is_empty() {
-                remove_selected_jobs(state);
-                state.refresh_options();
+            match state.workspace_tab {
+                WorkspaceTab::Convert => {
+                    if !state.selected_ids.is_empty() {
+                        remove_selected_jobs(state);
+                        state.refresh_options();
+                    }
+                }
+                WorkspaceTab::Frames => remove_selected_frames(state),
+                WorkspaceTab::Stack => remove_selected_stack(state),
             }
             Task::none()
         }
@@ -2415,7 +2751,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 // not move the handle at all.
                 let fitted = fit_column_widths(
                     &state.column_widths,
-                    table_column_budget(state.window_width),
+                    workspace_column_budget(state.workspace_tab, state.window_width),
                 );
                 let start_width = clamp_column_width(column, fitted[column]);
                 state.active_resize = Some(ColumnResizeDrag {
@@ -2445,7 +2781,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         // the displayed ones only once the user actually drags.
                         let fitted = fit_column_widths(
                             &state.column_widths,
-                            table_column_budget(state.window_width),
+                            workspace_column_budget(state.workspace_tab, state.window_width),
                         );
                         state.column_widths = fitted;
                         drag.start_width = clamp_column_width(drag.column, fitted[drag.column]);
@@ -2459,7 +2795,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     state.column_widths = fit_after_drag(
                         &state.column_widths,
                         drag.column,
-                        table_column_budget(state.window_width),
+                        workspace_column_budget(state.workspace_tab, state.window_width),
                     );
                 } else {
                     // No press position was known (the pointer never moved
@@ -2509,7 +2845,11 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ToggleFx => {
-            state.fx_open = !state.fx_open;
+            // FX filters are a Convert-only stage; the disabled top-bar
+            // button must not open the drawer from a stray message either.
+            if state.workspace_tab == WorkspaceTab::Convert {
+                state.fx_open = !state.fx_open;
+            }
             Task::none()
         }
         Message::ToggleOptions => {
@@ -2521,6 +2861,40 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::ToggleHardware => {
             state.hw_open = !state.hw_open;
+            Task::none()
+        }
+        Message::ResetOptions => {
+            match state.workspace_tab {
+                WorkspaceTab::Convert => {
+                    state.options = EncodingOptions::default();
+                    state.extraction_audio = AudioOptionsDraft::default();
+                    // The toolbar picker mirrors the drawer's Backend field,
+                    // and the reset defaults must stay legal for the active
+                    // format (e.g. no audio fields on an animation container).
+                    state.backend = state.options.shared.backend;
+                    let scope = state.active_format_scope();
+                    let format = state.format_for_kind(scope);
+                    clamp_options_for_format(&mut state.options, scope, format);
+                }
+                WorkspaceTab::Frames => {
+                    state.frames.reset_options();
+                    state.frames_report = None;
+                    state.frames_cancelled = false;
+                    "Frames options reset".clone_into(&mut state.frames_status);
+                }
+                WorkspaceTab::Stack => {
+                    state.stack.reset_options();
+                    state.stack_report = None;
+                    state.stack_cancelled = false;
+                    "Stack options reset".clone_into(&mut state.stack_status);
+                }
+            }
+            state.refresh_options();
+            Task::none()
+        }
+        Message::ResetFx => {
+            state.fx = FxDraft::default();
+            state.refresh_fx();
             Task::none()
         }
         Message::OptionText(field, value) => {
@@ -2725,6 +3099,39 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             };
             Task::none()
         }
+        Message::FramesFolderPicked(Some(path)) => queue_frames_folder(state, path),
+        Message::FramesFolderScanned {
+            generation,
+            path,
+            scanned,
+        } => {
+            if generation == state.frames_folder_generation {
+                state.frames_pending_scans = state.frames_pending_scans.saturating_sub(1);
+                match scanned {
+                    Ok(scan) => {
+                        let outcome = state.frames.add_sources(scan.sources);
+                        let note = frames_cap_note(outcome.capped, scan.truncated);
+                        state.frames_report = None;
+                        state.frames_status = if outcome.added == 0 {
+                            if note.is_empty() {
+                                format!("No video sources in {}", path.display())
+                            } else {
+                                format!("No sources added from {}{}", path.display(), note)
+                            }
+                        } else {
+                            format!(
+                                "{} source(s) added from {}{}",
+                                outcome.added,
+                                path.display(),
+                                note
+                            )
+                        };
+                    }
+                    Err(error) => state.frames_status = error,
+                }
+            }
+            Task::none()
+        }
         Message::FramesPickOutput => pick_folder_task(Message::FramesOutputPicked),
         Message::FramesAddSource(path) => {
             if frames::is_source_candidate(&path) {
@@ -2832,14 +3239,43 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::FramesRemoveSource(index) => {
-            state.frames.remove_source(index);
-            state.frames_report = None;
-            "Frames source removed".clone_into(&mut state.frames_status);
+            if state.frames.remove_source(index) {
+                remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
+                state.frames_report = None;
+                "Frames source removed".clone_into(&mut state.frames_status);
+            }
+            Task::none()
+        }
+        Message::FramesSelectRow(index) => {
+            let len = state.frames.sources.len();
+            select_workspace_row(
+                &mut state.frames_selected,
+                &mut state.frames_anchor,
+                state.modifiers,
+                index,
+                len,
+            );
+            Task::none()
+        }
+        Message::FramesRemoveSelected => {
+            remove_selected_frames(state);
             Task::none()
         }
         Message::FramesClearSources => {
             state.frames.clear_sources();
+            state.frames_selected.clear();
+            state.frames_anchor = None;
             state.frames_report = None;
+            // A finished run's cancelled/completed status must not linger on
+            // the newly added sources; a running extraction keeps its state.
+            if !state.frames_running {
+                state.frames_cancelled = false;
+                state.frames_progress = 0.0;
+            }
+            // Invalidate a folder scan already in flight: its result must not
+            // repopulate the list the user just emptied.
+            state.frames_folder_generation = state.frames_folder_generation.wrapping_add(1);
+            state.frames_pending_scans = 0;
             "Frames sources cleared".clone_into(&mut state.frames_status);
             Task::none()
         }
@@ -2848,21 +3284,36 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 "Frame extraction is already running".clone_into(&mut state.frames_status);
                 return Task::none();
             }
+            if state.frames_pending_scans > 0 {
+                "Wait for folder scan to finish before extracting"
+                    .clone_into(&mut state.frames_status);
+                return Task::none();
+            }
             if let Err(error) = state.frames.validate() {
                 format!("Invalid frames options: {error}").clone_into(&mut state.frames_status);
                 return Task::none();
             }
             state.frames_running = true;
+            state.frames_cancelled = false;
             state.frames_report = None;
             state.frames_progress = 0.0;
             state.frames_observer = GuiExecutionObserver::new();
             "Extracting frames…".clone_into(&mut state.frames_status);
             frames_execution_task(state.frames_observer.clone(), state.frames.clone())
         }
+        Message::FramesCancel => {
+            if state.frames_running {
+                state.frames_cancelled = true;
+                state.frames_observer.cancel();
+                "Cancelling frame extraction…".clone_into(&mut state.frames_status);
+            }
+            Task::none()
+        }
         Message::FramesFinished(result) => {
             state.frames_running = false;
             match result {
                 Ok(report) => {
+                    state.frames_cancelled = false;
                     state.frames_progress = 1.0;
                     state.frames_status = report.summary();
                     state.frames_report = Some(report);
@@ -2870,7 +3321,11 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 Err(error) => {
                     state.frames_progress = 0.0;
                     state.frames_report = None;
-                    state.frames_status = format!("Frames failed: {error}");
+                    state.frames_status = if state.frames_cancelled {
+                        "Frames extraction cancelled".to_owned()
+                    } else {
+                        format!("Frames failed: {error}")
+                    };
                 }
             }
             Task::none()
@@ -2962,23 +3417,64 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::StackMoveUp(index) => {
             state.stack.move_up(index);
+            if index > 0 && index < state.stack.sources.len() {
+                swap_workspace_selection(
+                    &mut state.stack_selected,
+                    &mut state.stack_anchor,
+                    index,
+                    index - 1,
+                );
+            }
             state.stack_report = None;
             Task::none()
         }
         Message::StackMoveDown(index) => {
             state.stack.move_down(index);
+            if index.saturating_add(1) < state.stack.sources.len() {
+                swap_workspace_selection(
+                    &mut state.stack_selected,
+                    &mut state.stack_anchor,
+                    index,
+                    index + 1,
+                );
+            }
             state.stack_report = None;
             Task::none()
         }
+        Message::StackSelectRow(index) => {
+            let len = state.stack.sources.len();
+            select_workspace_row(
+                &mut state.stack_selected,
+                &mut state.stack_anchor,
+                state.modifiers,
+                index,
+                len,
+            );
+            Task::none()
+        }
+        Message::StackRemoveSelected => {
+            remove_selected_stack(state);
+            Task::none()
+        }
         Message::StackRemoveSource(index) => {
-            state.stack.remove(index);
-            state.stack_report = None;
-            "Stack frame removed".clone_into(&mut state.stack_status);
+            if state.stack.remove(index) {
+                remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
+                state.stack_report = None;
+                "Stack frame removed".clone_into(&mut state.stack_status);
+            }
             Task::none()
         }
         Message::StackClearSources => {
             state.stack.clear();
+            state.stack_selected.clear();
+            state.stack_anchor = None;
             state.stack_report = None;
+            // A finished run's cancelled/completed status must not linger on
+            // the newly added frames; a running encode keeps its state.
+            if !state.stack_running {
+                state.stack_cancelled = false;
+                state.stack_progress = 0.0;
+            }
             state.stack_folder_generation = state.stack_folder_generation.wrapping_add(1);
             // Drop every intake still in flight: pending results must not land
             // after the clear, and no old seq may block future commits.
@@ -3091,16 +3587,26 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 return Task::none();
             }
             state.stack_running = true;
+            state.stack_cancelled = false;
             state.stack_report = None;
             state.stack_progress = 0.0;
             state.stack_observer = GuiExecutionObserver::new();
             "Encoding stack…".clone_into(&mut state.stack_status);
             stack_execution_task(state.stack_observer.clone(), state.stack.clone())
         }
+        Message::StackCancel => {
+            if state.stack_running {
+                state.stack_cancelled = true;
+                state.stack_observer.cancel();
+                "Cancelling stack encoding…".clone_into(&mut state.stack_status);
+            }
+            Task::none()
+        }
         Message::StackFinished(result) => {
             state.stack_running = false;
             match result {
                 Ok(report) => {
+                    state.stack_cancelled = false;
                     state.stack_progress = 1.0;
                     state.stack_status = report.summary();
                     state.stack_report = Some(report);
@@ -3108,7 +3614,11 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 Err(error) => {
                     state.stack_progress = 0.0;
                     state.stack_report = None;
-                    state.stack_status = format!("Stack failed: {error}");
+                    state.stack_status = if state.stack_cancelled {
+                        "Stack encoding cancelled".to_owned()
+                    } else {
+                        format!("Stack failed: {error}")
+                    };
                 }
             }
             Task::none()
@@ -3420,14 +3930,16 @@ fn rail_item<'a>(
 
 fn fx_input<'a>(label: &'static str, field: FxField, value: &'a str) -> Element<'a, Message> {
     column![
-        text(label).size(12).color(theme::MUTED),
+        text(label).size(11).color(theme::MUTED),
         text_input("—", value)
             .on_input(move |v| Message::FxInput(field, v))
-            .padding(8)
-            .size(13)
+            .padding([5, 8])
+            .size(12)
+            .width(Length::Fill)
             .style(theme::text_input_style),
     ]
-    .spacing(4)
+    .spacing(3)
+    .width(Length::Fill)
     .into()
 }
 
@@ -3445,95 +3957,89 @@ fn brand_mark() -> Element<'static, Message> {
     )
 }
 
+/// Whether the FX drawer applies to the active workspace.
+///
+/// FX filters are a Convert-only stage: Frames/Stack keep the button visible
+/// but disabled (with a tooltip), so the top-bar spacing never shifts.
+const fn fx_enabled(tab: WorkspaceTab) -> bool {
+    matches!(tab, WorkspaceTab::Convert)
+}
+
+/// One neutral top-bar action button.
+fn top_bar_button(
+    glyph: &'static [u8],
+    label: &'static str,
+    on_press: Message,
+) -> Element<'static, Message> {
+    button(
+        row![icon(glyph, IconTint::Neutral), text(label).size(13)]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
+    )
+    .padding([7, 10])
+    .on_press(on_press)
+    .style(theme::tool_button)
+    .into()
+}
+
 fn top_bar(state: &Gui) -> Element<'_, Message> {
-    // Branding plus real actions only: the NVENC badge lives in the sidebar
-    // next to the hardware card it describes. Queue, output and drawer actions
-    // only make sense in Convert: leaving them visible in Frames/Stack would
-    // silently operate on a hidden queue or hidden drawers.
-    let is_convert = state.workspace_tab == WorkspaceTab::Convert;
+    // Branding plus the three intake actions, all routed by `update` to the
+    // active workspace: the same bar works for Convert, Frames and Stack.
     let mut controls = row![
         brand_mark(),
         text("fastconv").size(19).color(theme::TEXT),
         space().width(Length::Fixed(18.0)),
-    ];
-    if is_convert {
-        controls = controls
-            .push(
-                button(
-                    row![
-                        icon(icons::ADD_FILES, IconTint::Neutral),
-                        text("Add Files").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .padding([7, 10])
-                .on_press(Message::AddFiles)
-                .style(theme::tool_button),
-            )
-            .push(
-                button(
-                    row![
-                        icon(icons::ADD_FOLDER, IconTint::Neutral),
-                        text("Add Folder").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .padding([7, 10])
-                .on_press(Message::AddFolder)
-                .style(theme::tool_button),
-            )
-            .push(
-                button(
-                    row![
-                        icon(icons::OUTPUT, IconTint::Neutral),
-                        text("Output").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .padding([7, 10])
-                .on_press(Message::ChooseOutput)
-                .style(theme::tool_button),
-            );
-    }
-    controls = controls.push(space().width(Length::Fill));
-    if is_convert {
-        controls = controls
-            .push(
-                button(
-                    row![
-                        icon(icons::SLIDERS, IconTint::Neutral),
-                        text("Encoding").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .padding([7, 10])
-                .on_press(Message::ToggleOptions)
-                .style(theme::tool_button),
-            )
-            .push(
-                button(
-                    row![icon(icons::SLIDERS, IconTint::Neutral), text("FX").size(13)]
-                        .spacing(6)
-                        .align_y(iced::alignment::Vertical::Center),
-                )
-                .padding([7, 10])
-                .on_press(Message::ToggleFx)
-                .style(theme::tool_button),
-            );
-    }
-    container(
-        controls
-            .spacing(10)
-            .align_y(iced::alignment::Vertical::Center),
+        top_bar_button(icons::ADD_FILES, "Add Files", Message::AddFiles),
+        top_bar_button(icons::ADD_FOLDER, "Add Folder", Message::AddFolder),
+        top_bar_button(icons::OUTPUT, "Output", Message::ChooseOutput),
+        space().width(Length::Fill),
+        top_bar_button(icons::SLIDERS, "Encoding", Message::ToggleOptions),
+    ]
+    .spacing(10)
+    .align_y(iced::alignment::Vertical::Center);
+
+    let enabled = fx_enabled(state.workspace_tab);
+    let tint = if enabled {
+        IconTint::Neutral
+    } else {
+        IconTint::Muted
+    };
+    let fx = button(
+        row![
+            icon(icons::SLIDERS, tint),
+            text("FX")
+                .size(13)
+                .color(if enabled { theme::TEXT } else { theme::MUTED })
+        ]
+        .spacing(6)
+        .align_y(iced::alignment::Vertical::Center),
     )
-    .width(Length::Fill)
-    .padding([10, 16])
-    .style(theme::control)
-    .into()
+    .padding([7, 10])
+    .on_press_maybe(enabled.then_some(Message::ToggleFx))
+    .style(theme::tool_button);
+    let fx_control: Element<'_, Message> = if enabled {
+        fx.into()
+    } else {
+        tooltip(
+            fx,
+            container(
+                text("FX filters apply to Convert tabs only")
+                    .size(11)
+                    .color(theme::TEXT),
+            )
+            .padding(8)
+            .style(theme::tooltip_box),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    };
+    controls = controls.push(fx_control);
+
+    container(controls)
+        .width(Length::Fill)
+        .padding([10, 16])
+        .style(theme::control)
+        .into()
 }
 
 /// Compact NVENC badge anchored at the bottom of the sidebar, with a hover
@@ -3670,7 +4176,248 @@ const fn start_tint(can_start: bool) -> IconTint {
     }
 }
 
-fn toolbar(state: &Gui) -> Element<'_, Message> {
+/// Primary Start/Cancel control shared by every workspace toolbar.
+fn workspace_start_button(
+    running: bool,
+    can_start: bool,
+    start: Message,
+    cancel: Message,
+) -> Element<'static, Message> {
+    if running {
+        button(
+            row![
+                icon(icons::CANCEL, IconTint::OnDanger),
+                text("Cancel").size(13)
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .on_press(cancel)
+        .padding([7, 14])
+        .style(theme::danger_button)
+        .into()
+    } else {
+        let tint = start_tint(can_start);
+        button(
+            row![
+                icon(icons::PLAY, tint),
+                text("Start").size(13).color(tint.color())
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .padding([7, 14])
+        .on_press_maybe(can_start.then_some(start))
+        .style(theme::start_button)
+        .into()
+    }
+}
+
+/// `Remove` / `Remove (N)` danger control shared by every toolbar.
+fn workspace_remove_button(count: usize, message: Message) -> Element<'static, Message> {
+    let label = if count > 1 {
+        format!("Remove ({count})")
+    } else {
+        "Remove".to_owned()
+    };
+    button(
+        row![
+            icon(icons::REMOVE, IconTint::OnDanger),
+            text(label).size(13)
+        ]
+        .spacing(6)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .on_press_maybe((count > 0).then_some(message))
+    .padding([7, 14])
+    .style(theme::danger_button)
+    .into()
+}
+
+/// Clear danger control shared by every toolbar.
+fn workspace_clear_button(message: Message) -> Element<'static, Message> {
+    button(
+        row![
+            icon(icons::CLEAR, IconTint::OnDanger),
+            text("Clear").size(13)
+        ]
+        .spacing(6)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .on_press(message)
+    .padding([7, 14])
+    .style(theme::danger_button)
+    .into()
+}
+
+/// Workspace action toolbar: the Convert job actions or the Frames/Stack
+/// source actions, in the same `theme::control` card.
+fn workspace_toolbar(state: &Gui) -> Element<'_, Message> {
+    match state.workspace_tab {
+        WorkspaceTab::Convert => convert_toolbar(state),
+        WorkspaceTab::Frames => frames_toolbar(state),
+        WorkspaceTab::Stack => stack_toolbar(state),
+    }
+}
+
+fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
+    let draft = &state.frames;
+    let mut left = row![
+        text("Format").size(13).color(theme::MUTED),
+        pick_list(
+            frames::OUTPUT_FORMATS.to_vec(),
+            Some(draft.format),
+            Message::FramesSetFormat
+        )
+        .style(theme::pick_list_style)
+        .width(Length::Fixed(95.0)),
+        text("Selection").size(13).color(theme::MUTED),
+        pick_list(
+            FramesSelectionChoice::ALL.to_vec(),
+            Some(draft.selection),
+            Message::FramesSetSelection
+        )
+        .style(theme::pick_list_style)
+        .width(Length::Fixed(115.0)),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center);
+    match draft.selection {
+        FramesSelectionChoice::TargetFps => {
+            left = left.push(text("FPS").size(13).color(theme::MUTED)).push(
+                text_input("30", &draft.fps)
+                    .on_input(Message::FramesSetFps)
+                    .padding([5, 8])
+                    .size(12)
+                    .width(Length::Fixed(60.0))
+                    .style(theme::text_input_style),
+            );
+        }
+        FramesSelectionChoice::Every => {
+            left = left.push(text("Every").size(13).color(theme::MUTED)).push(
+                text_input("2", &draft.every)
+                    .on_input(Message::FramesSetEvery)
+                    .padding([5, 8])
+                    .size(12)
+                    .width(Length::Fixed(60.0))
+                    .style(theme::text_input_style),
+            );
+        }
+        FramesSelectionChoice::All => {}
+    }
+    left = left
+        .push(text("Backend").size(13).color(theme::MUTED))
+        .push(
+            pick_list(
+                FramesBackendChoice::ALL.to_vec(),
+                Some(draft.backend),
+                Message::FramesSetBackend,
+            )
+            .style(theme::pick_list_style)
+            .width(Length::Fixed(86.0)),
+        );
+    let can_start = state.frames_pending_scans == 0
+        && !draft.sources.is_empty()
+        && frames_options_error(draft).is_none();
+    let actions = row![
+        workspace_start_button(
+            state.frames_running,
+            can_start,
+            Message::FramesStart,
+            Message::FramesCancel,
+        ),
+        workspace_remove_button(state.frames_selected.len(), Message::FramesRemoveSelected),
+        workspace_clear_button(Message::FramesClearSources),
+    ]
+    .spacing(12)
+    .align_y(iced::alignment::Vertical::Center);
+    let body: Element<'_, Message> = if toolbar_wraps(state.window_width) {
+        column![
+            left,
+            row![space().width(Length::Fill), actions].align_y(iced::alignment::Vertical::Center),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
+    } else {
+        row![left, space().width(Length::Fill), actions]
+            .spacing(12)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+    };
+    container(body)
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(theme::control)
+        .into()
+}
+
+fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
+    let draft = &state.stack;
+    let intake_settled = state.stack_intake_next == state.stack_intake_seq;
+    let can_start =
+        intake_settled && !draft.sources.is_empty() && stack_options_error(draft).is_none();
+    let selectors = row![
+        text("Format").size(13).color(theme::MUTED),
+        pick_list(
+            VideoContainerFormat::ALL.to_vec(),
+            Some(draft.container),
+            Message::StackSetContainer
+        )
+        .style(theme::pick_list_style)
+        .width(Length::Fixed(95.0)),
+        text("FPS").size(13).color(theme::MUTED),
+        text_input("15", &draft.fps)
+            .on_input(Message::StackSetFps)
+            .padding([5, 8])
+            .size(12)
+            .width(Length::Fixed(60.0))
+            .style(theme::text_input_style),
+        text("Backend").size(13).color(theme::MUTED),
+        pick_list(
+            StackBackendChoice::ALL.to_vec(),
+            Some(draft.backend),
+            Message::StackSetBackend
+        )
+        .style(theme::pick_list_style)
+        .width(Length::Fixed(86.0)),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center);
+    let actions = row![
+        workspace_start_button(
+            state.stack_running,
+            can_start,
+            Message::StackStart,
+            Message::StackCancel,
+        ),
+        workspace_remove_button(state.stack_selected.len(), Message::StackRemoveSelected),
+        workspace_clear_button(Message::StackClearSources),
+    ]
+    .spacing(12)
+    .align_y(iced::alignment::Vertical::Center);
+    let body: Element<'_, Message> = if toolbar_wraps(state.window_width) {
+        column![
+            selectors,
+            row![space().width(Length::Fill), actions].align_y(iced::alignment::Vertical::Center),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
+    } else {
+        row![selectors, space().width(Length::Fill), actions]
+            .spacing(12)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+    };
+    container(body)
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(theme::control)
+        .into()
+}
+
+fn convert_toolbar(state: &Gui) -> Element<'_, Message> {
     let format_scope = state.active_format_scope();
     let format_options: Vec<FormatPickerEntry> = state
         .available_formats()
@@ -3930,18 +4677,40 @@ fn progress_percent(progress: f32) -> u32 {
 }
 
 fn progress_panel(state: &Gui) -> Element<'_, Message> {
-    // The processing count is shown *next to* the status line, never instead
-    // of it: a skipped-job warning must stay visible while a job runs.
-    let processing = (state.running && state.active_job_id.is_some())
-        .then(|| processing_label(&state.observer))
-        .flatten();
+    // One panel for every workspace: the active tab owns the status text,
+    // progress fraction and observer. The processing count is shown *next to*
+    // the status line, never instead of it.
+    let (status, progress, running, observer, skipped) = match state.workspace_tab {
+        WorkspaceTab::Convert => (
+            state.status.as_str(),
+            state.progress,
+            state.running,
+            &state.observer,
+            state.skipped_note.as_deref(),
+        ),
+        WorkspaceTab::Frames => (
+            state.frames_status.as_str(),
+            state.frames_progress,
+            state.frames_running,
+            &state.frames_observer,
+            None,
+        ),
+        WorkspaceTab::Stack => (
+            state.stack_status.as_str(),
+            state.stack_progress,
+            state.stack_running,
+            &state.stack_observer,
+            None,
+        ),
+    };
+    let processing = running.then(|| processing_label(observer)).flatten();
     // The status text is the only fluid child, so iced lays out the fixed
     // processing label and percentage first and gives the status what is
     // left: a long status clips inside its own cell instead of squeezing the
     // label or the percentage out of the row.
     let mut status_row = row![
         container(
-            text(state.status.clone())
+            text(status)
                 .size(12)
                 .color(theme::MUTED)
                 .wrapping(text::Wrapping::None)
@@ -3960,17 +4729,17 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
         );
     }
     status_row = status_row.push(
-        text(format!("{}%", progress_percent(state.progress)))
+        text(format!("{}%", progress_percent(progress)))
             .size(12)
             .color(theme::ACCENT),
     );
     let mut panel = column![
-        progress_bar(0.0..=1.0, state.progress)
+        progress_bar(0.0..=1.0, progress)
             .girth(Length::Fixed(8.0))
             .style(theme::progress_bar_style),
         status_row,
     ];
-    if let Some(note) = &state.skipped_note {
+    if let Some(note) = skipped {
         panel = panel.push(text(note).size(11).color(theme::MUTED));
     }
     container(panel.spacing(6))
@@ -3980,37 +4749,10 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
         .into()
 }
 
-/// Shared live progress row for the Frames and Stack workspaces.
-fn extraction_progress_bar(progress: f32, label: Option<String>) -> Element<'static, Message> {
-    row![
-        progress_bar(0.0..=1.0, progress)
-            .girth(Length::Fixed(8.0))
-            .style(theme::progress_bar_style),
-        text(label.unwrap_or_default())
-            .size(12)
-            .color(theme::MUTED)
-            .wrapping(text::Wrapping::None),
-    ]
-    .spacing(8)
-    .align_y(iced::alignment::Vertical::Center)
-    .into()
-}
-
 /// Elm `view`.
+#[must_use]
 pub fn view(state: &Gui) -> Element<'_, Message> {
-    let workspace: Element<'_, Message> = match state.workspace_tab {
-        WorkspaceTab::Convert => container(
-            column![toolbar(state), table(state), progress_panel(state)]
-                .spacing(10)
-                .padding(12),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::surface)
-        .into(),
-        WorkspaceTab::Frames => frames_view(state),
-        WorkspaceTab::Stack => stack_view(state),
-    };
+    let workspace = workspace_view(state);
 
     // Drawers live inside the right-hand workspace column, so the sidebar rail
     // keeps its full height even when a drawer is open.
@@ -4018,33 +4760,30 @@ pub fn view(state: &Gui) -> Element<'_, Message> {
         .spacing(DRAWER_SPACING)
         .height(Length::Fill);
     // The drawers share the height the workspace does not need: the pinned
-    // header and the first job row must stay visible in the smallest window.
+    // toolbar and the first table row must stay visible in the smallest window.
+    let fx_visible = state.fx_open && state.workspace_tab == WorkspaceTab::Convert;
     let mut drawer_count = 0_usize;
-    if state.workspace_tab == WorkspaceTab::Convert {
-        if state.options_open {
-            drawer_count += 1;
-        }
-        if state.fx_open {
-            drawer_count += 1;
-        }
+    if state.options_open {
+        drawer_count += 1;
+    }
+    if fx_visible {
+        drawer_count += 1;
     }
     if state.hw_open {
         drawer_count += 1;
     }
     let drawer_height = drawer_height_budget(state.window_height, drawer_count);
-    // Encoding/FX drawers belong to the Convert workspace only; the dedicated
-    // workspaces expose their own options inline.
-    if state.workspace_tab == WorkspaceTab::Convert {
-        if state.options_open {
-            workspace_column = workspace_column.push(options_drawer(
-                state,
-                drawer_height.min(OPTIONS_DRAWER_MAX_HEIGHT),
-            ));
-        }
-        if state.fx_open {
-            workspace_column =
-                workspace_column.push(fx_drawer(state, drawer_height.min(FX_DRAWER_MAX_HEIGHT)));
-        }
+    // The Encoding drawer serves every workspace; the FX drawer belongs to
+    // Convert only (its button is disabled elsewhere).
+    if state.options_open {
+        workspace_column = workspace_column.push(options_drawer(
+            state,
+            drawer_height.min(OPTIONS_DRAWER_MAX_HEIGHT),
+        ));
+    }
+    if fx_visible {
+        workspace_column =
+            workspace_column.push(fx_drawer(state, drawer_height.min(FX_DRAWER_MAX_HEIGHT)));
     }
     if state.hw_open {
         workspace_column = workspace_column.push(hardware_inspector(
@@ -4074,517 +4813,471 @@ pub fn view(state: &Gui) -> Element<'_, Message> {
         .into()
 }
 
-/// Frames workspace: sources, output folder, extraction options and report.
-// Controls are laid out inline so their order mirrors the CLI flag order; a
-// helper per group would scatter one form across a dozen tiny functions.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single flat workspace layout with one control per CLI flag"
-)]
-fn frames_view(state: &Gui) -> Element<'_, Message> {
-    let draft = &state.frames;
-    let mut source_rows: Vec<Element<'_, Message>> = Vec::with_capacity(draft.sources.len());
-    for (index, source) in draft.sources.iter().enumerate() {
-        source_rows.push(
-            row![
-                text(source.to_string_lossy().into_owned())
-                    .size(12)
-                    .width(Length::Fill),
-                button(text("Remove").size(12))
-                    .on_press(Message::FramesRemoveSource(index))
-                    .style(theme::tool_button),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center)
-            .into(),
-        );
-    }
-    let source_list: Element<'_, Message> = if source_rows.is_empty() {
-        text("No sources — add videos or drop them on this tab")
-            .size(12)
-            .color(theme::MUTED)
-            .into()
-    } else {
-        column(source_rows).spacing(4).into()
-    };
-
-    let mut body = column![
-        row![
-            text("Frames — extract still images")
-                .size(15)
-                .color(theme::TEXT),
-            space().width(Length::Fill),
-            button(text("Add videos").size(12))
-                .on_press(Message::FramesAddFiles)
-                .style(theme::tool_button),
-            button(text("Clear").size(12))
-                .on_press(Message::FramesClearSources)
-                .style(theme::tool_button),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center),
-        text("Sources").size(13).color(theme::ACCENT),
-        source_list,
-        text("Output").size(13).color(theme::ACCENT),
-        row![
-            text("Directory")
-                .size(12)
-                .color(theme::MUTED)
-                .width(Length::Fixed(150.0)),
-            text_input("output directory", &draft.output_dir)
-                .on_input(Message::FramesOutputText)
-                .padding(8)
-                .size(13)
-                .style(theme::text_input_style),
-            button(text("Browse").size(12))
-                .on_press(Message::FramesPickOutput)
-                .style(theme::tool_button),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center),
-        choice_row(
-            "Per-video subfolder",
-            vec![false, true],
-            draft.per_source_subdir,
-            Message::FramesToggleSubdir,
-        ),
-        text("Extraction").size(13).color(theme::ACCENT),
-        choice_row(
-            "Target format",
-            frames::OUTPUT_FORMATS.to_vec(),
-            draft.format,
-            Message::FramesSetFormat,
-        ),
-        choice_row(
-            "Compression",
-            frames_compression_choices(draft.format),
-            draft.compression,
-            Message::FramesSetCompression,
-        ),
-    ]
-    .spacing(8);
-
-    // Only Lossy uses a quality factor. Showing it for Default/Lossless promises
-    // a setting that `resolve_compression` intentionally ignores or rejects.
-    if draft.compression == FramesCompressionChoice::Lossy {
-        body = body.push(
-            row![
-                text("Quality (0-100)")
-                    .size(12)
-                    .color(theme::MUTED)
-                    .width(Length::Fixed(150.0)),
-                text_input("80", &draft.quality)
-                    .on_input(Message::FramesSetQuality)
-                    .padding(8)
-                    .size(13)
-                    .style(theme::text_input_style),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-    }
-
-    body = body
-        .push(choice_row(
-            "Selection",
-            FramesSelectionChoice::ALL.to_vec(),
-            draft.selection,
-            Message::FramesSetSelection,
-        ))
-        .push(choice_row(
-            "Backend",
-            FramesBackendChoice::ALL.to_vec(),
-            draft.backend,
-            Message::FramesSetBackend,
-        ))
-        .push(choice_row(
-            "Threads",
-            ThreadChoice::ALL.to_vec(),
-            draft.threads,
-            Message::FramesSetThreadChoice,
-        ))
-        .push(
-            row![
-                text("Worker count (when Fixed)")
-                    .size(12)
-                    .color(theme::MUTED)
-                    .width(Length::Fixed(150.0)),
-                text_input("e.g. 4", &draft.threads_value)
-                    .on_input(Message::FramesSetThreadsValue)
-                    .padding(8)
-                    .size(13)
-                    .style(theme::text_input_style),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-    if draft.selection == FramesSelectionChoice::TargetFps {
-        body = body.push(text_row(
-            "Target FPS",
-            "30",
-            &draft.fps,
-            Message::FramesSetFps,
-        ));
-    }
-    if draft.selection == FramesSelectionChoice::Every {
-        body = body.push(text_row(
-            "Every Nth frame",
-            "2",
-            &draft.every,
-            Message::FramesSetEvery,
-        ));
-    }
-    body = body
-        .push(text_row(
-            "Start frame (0-based)",
-            "0",
-            &draft.start,
-            Message::FramesSetStart,
-        ))
-        .push(text_row(
-            "End frame (inclusive)",
-            "—",
-            &draft.end,
-            Message::FramesSetEnd,
-        ));
-    if state.frames_running {
-        body = body.push(extraction_progress_bar(
-            state.frames_progress,
-            processing_label(&state.frames_observer),
-        ));
-    }
-
-    let start = if state.frames_running {
-        button(text("Extracting…").size(13))
-            .padding([7, 14])
-            .style(theme::start_button)
-    } else {
-        button(text("Extract frames").size(13))
-            .padding([7, 14])
-            .on_press(Message::FramesStart)
-            .style(theme::start_button)
-    };
-    body = body.push(row![start].spacing(8));
-    if let Some(report) = &state.frames_report {
-        body = body.push(text(report.summary()).size(12).color(theme::ACCENT));
-    }
-    if !state.frames_status.is_empty() {
-        body = body.push(text(&state.frames_status).size(12).color(theme::MUTED));
-    }
-
+/// One workspace surface for every tab: action toolbar, file table and the
+/// shared bottom progress panel.
+fn workspace_view(state: &Gui) -> Element<'_, Message> {
     container(
-        scrollable(body)
-            .direction(vertical_scrollbar())
-            .style(theme::scrollable_style),
+        column![
+            workspace_toolbar(state),
+            workspace_body(state),
+            progress_panel(state)
+        ]
+        .spacing(10)
+        .padding(12),
     )
-    .padding(12)
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::card_surface)
+    .style(theme::surface)
     .into()
 }
 
-/// Stack workspace: ordered frames, output target, encoding options and report.
-// Controls are laid out inline so their order mirrors the CLI flag order; a
-// helper per group would scatter one form across a dozen tiny functions.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single flat workspace layout with one control per CLI flag"
-)]
-fn stack_view(state: &Gui) -> Element<'_, Message> {
-    let draft = &state.stack;
-    let mut frame_rows: Vec<Element<'_, Message>> = Vec::with_capacity(draft.sources.len());
-    for (index, source) in draft.sources.iter().enumerate() {
-        frame_rows.push(
-            row![
-                text(format!("{:>3}. {}", index + 1, source.to_string_lossy()))
-                    .size(12)
-                    .width(Length::Fill),
-                button(text("↑").size(12))
-                    .on_press(Message::StackMoveUp(index))
-                    .style(theme::tool_button),
-                button(text("↓").size(12))
-                    .on_press(Message::StackMoveDown(index))
-                    .style(theme::tool_button),
-                button(text("Remove").size(12))
-                    .on_press(Message::StackRemoveSource(index))
-                    .style(theme::tool_button),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center)
+/// The table of the active workspace: the Convert job queue or the Frames /
+/// Stack source list.
+fn workspace_body(state: &Gui) -> Element<'_, Message> {
+    match state.workspace_tab {
+        WorkspaceTab::Convert => table(state),
+        WorkspaceTab::Frames | WorkspaceTab::Stack => workspace_table(state),
+    }
+}
+
+/// One row of a workspace source table.
+struct WorkspaceRowData {
+    name: String,
+    source: String,
+    target: String,
+    format: String,
+    backend: String,
+    status: WorkspaceItemStatus,
+}
+
+/// File-manager-style table shared by the Frames and Stack workspaces: the
+/// same pinned, drag-resizable header and single-line cells as the job table.
+fn workspace_table(state: &Gui) -> Element<'_, Message> {
+    let widths = fit_column_widths(
+        &state.column_widths,
+        workspace_column_budget(state.workspace_tab, state.window_width),
+    );
+    let mut headers = row![].spacing(0);
+    for (column, label) in COLUMN_HEADERS.iter().enumerate() {
+        headers = headers.push(
+            container(text(*label).size(12).color(theme::MUTED))
+                .width(Length::Fixed(widths[column]))
+                .padding([6, 4]),
+        );
+        headers = headers.push(column_resize_handle(state, column));
+    }
+    if state.workspace_tab == WorkspaceTab::Stack {
+        headers = headers.push(
+            container(text("Order").size(12).color(theme::MUTED))
+                .width(Length::Fixed(STACK_REORDER_WIDTH))
+                .padding([6, 4]),
+        );
+    }
+    headers = headers.push(space().width(Length::Fill));
+
+    let rows_data = workspace_rows(state);
+    let row_count = rows_data.len();
+    let mut rows: Vec<Element<'static, Message>> = Vec::with_capacity(row_count);
+    for (index, data) in rows_data.into_iter().enumerate() {
+        let selected = match state.workspace_tab {
+            WorkspaceTab::Frames => state.frames_selected.contains(&index),
+            WorkspaceTab::Stack => state.stack_selected.contains(&index),
+            WorkspaceTab::Convert => false,
+        };
+        rows.push(workspace_table_row(
+            &widths,
+            data,
+            selected,
+            index,
+            row_count,
+            state.workspace_tab,
+        ));
+    }
+    if rows.is_empty() {
+        rows.push(
+            container(
+                text(match state.workspace_tab {
+                    WorkspaceTab::Frames => "No sources — add videos or drop them on this tab",
+                    WorkspaceTab::Stack => "No frames — add images or drop a folder on this tab",
+                    WorkspaceTab::Convert => "No jobs",
+                })
+                .size(12)
+                .color(theme::MUTED),
+            )
+            .padding(12)
             .into(),
         );
     }
-    let frame_list: Element<'_, Message> = if frame_rows.is_empty() {
-        text("No frames — add images or drop a folder on this tab")
-            .size(12)
-            .color(theme::MUTED)
-            .into()
-    } else {
-        column(frame_rows).spacing(3).into()
-    };
-    let container_is_animation = draft.container.is_animation();
-    let bitrate_legal = stack::supports_bitrate(draft.container, draft.vcodec);
 
-    let mut body = column![
-        row![
-            text("Stack — encode an image sequence")
-                .size(15)
-                .color(theme::TEXT),
-            space().width(Length::Fill),
-            button(text("Add files").size(12))
-                .on_press(Message::StackAddFiles)
-                .style(theme::tool_button),
-            button(text("Add folder").size(12))
-                .on_press(Message::StackAddFolder)
-                .style(theme::tool_button),
-            button(text("Clear").size(12))
-                .on_press(Message::StackClearSources)
-                .style(theme::tool_button),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center),
-        text("Frames (explicit order)")
-            .size(13)
-            .color(theme::ACCENT),
-        frame_list,
-        text("Output").size(13).color(theme::ACCENT),
-        row![
-            text("Target file")
-                .size(12)
-                .color(theme::MUTED)
-                .width(Length::Fixed(150.0)),
-            text_input("stack.gif", &draft.target)
-                .on_input(Message::StackTargetText)
-                .padding(8)
-                .size(13)
-                .style(theme::text_input_style),
-            button(text("Save As").size(12))
-                .on_press(Message::StackPickTargetFile)
-                .style(theme::tool_button),
-            button(text("Folder").size(12))
-                .on_press(Message::StackPickTargetFolder)
-                .style(theme::tool_button),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center),
-        text("Encoding").size(13).color(theme::ACCENT),
-        choice_row(
-            "Target format",
-            VideoContainerFormat::ALL.to_vec(),
-            draft.container,
-            Message::StackSetContainer,
-        ),
+    column![
+        container(headers).width(Length::Fill).padding([6, 10]),
+        rule::horizontal(1).style(theme::rule_style),
+        scrollable(column(rows).spacing(2))
+            .height(Length::Fill)
+            .direction(vertical_scrollbar())
+            .style(theme::scrollable_style),
     ]
-    .spacing(8);
+    .height(Length::Fill)
+    .into()
+}
 
-    if container_is_animation {
-        body = body.push(
-            row![
-                text("Video codec")
-                    .size(12)
-                    .color(theme::MUTED)
-                    .width(Length::Fixed(150.0)),
-                text(format!("{} (fixed)", draft.vcodec.label())).size(12),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-    } else {
-        body = body.push(choice_row(
-            "Video codec",
-            draft.container.supported_video_codecs().to_vec(),
-            draft.vcodec,
-            Message::StackSetCodec,
-        ));
-    }
-    body = body
-        .push(choice_row(
-            "Rate control",
-            StackRateMode::ALL.to_vec(),
-            draft.rate,
-            Message::StackSetRate,
-        ))
-        .push(text_row(
-            "Quality (0-100)",
-            "80",
-            &draft.quality,
-            Message::StackSetQuality,
-        ));
-    if bitrate_legal {
-        body = body.push(text_row(
-            "Bitrate (e.g. 2M)",
-            "2M",
-            &draft.bitrate,
-            Message::StackSetBitrate,
-        ));
-    }
-    if container_is_animation {
-        body = body.push(choice_row(
-            "Loop",
-            StackLoopChoice::ALL.to_vec(),
-            draft.loop_mode,
-            Message::StackSetLoop,
-        ));
-        if draft.loop_mode == StackLoopChoice::Times {
-            body = body.push(text_row(
-                "Loop count (1-65535)",
-                "3",
-                &draft.loop_times,
-                Message::StackSetLoopTimes,
-            ));
+/// Rows of the active workspace source list.
+fn workspace_rows(state: &Gui) -> Vec<WorkspaceRowData> {
+    match state.workspace_tab {
+        WorkspaceTab::Frames => {
+            let draft = &state.frames;
+            let status = frames_item_status(state);
+            let output_dirs = draft.output_dirs();
+            draft
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| WorkspaceRowData {
+                    name: file_name_or_path(source),
+                    source: JobEntry::display_path(source),
+                    target: output_dirs
+                        .get(index)
+                        .map_or_else(String::new, |dir| dir.display().to_string()),
+                    format: draft.format.to_string(),
+                    backend: draft.backend.label().to_owned(),
+                    status,
+                })
+                .collect()
         }
+        WorkspaceTab::Stack => {
+            let draft = &state.stack;
+            let status = stack_item_status(state);
+            let target = draft
+                .resolve_target()
+                .map_or_else(|_| draft.target.clone(), |path| path.display().to_string());
+            draft
+                .sources
+                .iter()
+                .map(|source| WorkspaceRowData {
+                    name: file_name_or_path(source),
+                    source: JobEntry::display_path(source),
+                    target: target.clone(),
+                    format: draft.container.label().to_owned(),
+                    backend: draft.backend.label().to_owned(),
+                    status,
+                })
+                .collect()
+        }
+        WorkspaceTab::Convert => Vec::new(),
     }
-    body = body
-        .push(text_row("FPS", "15", &draft.fps, Message::StackSetFps))
-        .push(choice_row(
-            "Backend",
-            StackBackendChoice::ALL.to_vec(),
-            draft.backend,
-            Message::StackSetBackend,
-        ))
-        .push(choice_row(
-            "Threads",
-            ThreadChoice::ALL.to_vec(),
-            draft.threads,
-            Message::StackSetThreadChoice,
-        ))
-        .push(
-            row![
-                text("Worker count (when Fixed)")
-                    .size(12)
-                    .color(theme::MUTED)
-                    .width(Length::Fixed(150.0)),
-                text_input("e.g. 4", &draft.threads_value)
-                    .on_input(Message::StackSetThreadsValue)
-                    .padding(8)
-                    .size(13)
-                    .style(theme::text_input_style),
-            ]
-            .spacing(8)
+}
+
+/// Last path component for a table name cell, falling back to the full path.
+fn file_name_or_path(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// One source row: the same six aligned cells as the job table, plus compact
+/// reorder buttons in the Stack workspace.
+fn workspace_table_row(
+    widths: &[f32; COLUMN_COUNT],
+    data: WorkspaceRowData,
+    selected: bool,
+    index: usize,
+    row_count: usize,
+    tab: WorkspaceTab,
+) -> Element<'static, Message> {
+    let row_style = theme::row_style(selected, false);
+    let tint = if selected {
+        theme::SELECTED_TEXT
+    } else {
+        theme::TEXT
+    };
+    let muted = if selected {
+        theme::SELECTED_TEXT
+    } else {
+        theme::MUTED
+    };
+    let (glyph, label, color) = data.status.presentation();
+    let status_color = if selected {
+        theme::SELECTED_TEXT
+    } else {
+        color
+    };
+    let mut cells = row![
+        truncated_cell(data.name, widths[0], 12.0, tint, true),
+        row_spacer(),
+        truncated_cell(data.source, widths[1], 11.0, muted, true),
+        row_spacer(),
+        truncated_cell(data.target, widths[2], 11.0, muted, true),
+        row_spacer(),
+        truncated_cell(data.format, widths[3], 11.0, muted, false),
+        row_spacer(),
+        truncated_cell(data.backend, widths[4], 11.0, muted, false),
+        row_spacer(),
+        workspace_status_cell(glyph, label, status_color, widths[5]),
+        row_spacer(),
+    ]
+    .spacing(0)
+    .align_y(iced::alignment::Vertical::Center);
+    if tab == WorkspaceTab::Stack {
+        // Same fixed width as the "Order" header cell: the arrows stay inside
+        // the row budget instead of running under the scrollbar.
+        cells = cells.push(
+            container(
+                row![
+                    button(text("↑").size(11))
+                        .padding([2, 6])
+                        .on_press_maybe((index > 0).then_some(Message::StackMoveUp(index)))
+                        .style(theme::tool_button),
+                    button(text("↓").size(11))
+                        .padding([2, 6])
+                        .on_press_maybe(
+                            (index + 1 < row_count).then_some(Message::StackMoveDown(index)),
+                        )
+                        .style(theme::tool_button),
+                ]
+                .spacing(2)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fixed(STACK_REORDER_WIDTH))
+            .align_x(iced::alignment::Horizontal::Center)
             .align_y(iced::alignment::Vertical::Center),
         );
-    if state.stack_running {
-        body = body.push(extraction_progress_bar(
-            state.stack_progress,
-            processing_label(&state.stack_observer),
-        ));
     }
-
-    let intake_settled = state.stack_intake_next == state.stack_intake_seq;
-    let start = if state.stack_running {
-        button(text("Encoding…").size(13))
-            .padding([7, 14])
-            .style(theme::start_button)
-    } else if intake_settled {
-        button(text("Encode stack").size(13))
-            .padding([7, 14])
-            .on_press(Message::StackStart)
-            .style(theme::start_button)
-    } else {
-        button(text("Waiting for frames…").size(13))
-            .padding([7, 14])
-            .style(theme::start_button)
+    cells = cells.push(space().width(Length::Fill));
+    let (press, right_press) = match tab {
+        WorkspaceTab::Frames => (
+            Message::FramesSelectRow(index),
+            Message::FramesRemoveSource(index),
+        ),
+        WorkspaceTab::Stack => (
+            Message::StackSelectRow(index),
+            Message::StackRemoveSource(index),
+        ),
+        WorkspaceTab::Convert => return container(cells).into(),
     };
-    body = body.push(row![start].spacing(8));
-    if let Some(report) = &state.stack_report {
-        body = body.push(text(report.summary()).size(12).color(theme::ACCENT));
-    }
-    if !state.stack_status.is_empty() {
-        body = body.push(text(&state.stack_status).size(12).color(theme::MUTED));
-    }
-
-    container(
-        scrollable(body)
-            .direction(vertical_scrollbar())
-            .style(theme::scrollable_style),
+    mouse_area(
+        container(cells)
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(row_style),
     )
-    .padding(12)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::card_surface)
+    .on_press(press)
+    .on_right_press(right_press)
     .into()
 }
 
-/// Labelled text input used by both dedicated workspaces.
-fn text_row<'a>(
+/// Status cell of a workspace row: `[icon] [label]`, clipped to its column.
+fn workspace_status_cell(
+    glyph: &'static [u8],
     label: &'static str,
-    placeholder: &'static str,
-    value: &'a str,
-    on_input: fn(String) -> Message,
+    color: iced::Color,
+    width: f32,
+) -> Element<'static, Message> {
+    let shown = truncate_end(label, max_chars_for_width(width, 11.0, 26.0));
+    container(
+        row![
+            status_icon(glyph, color),
+            text(shown)
+                .size(11)
+                .color(color)
+                .wrapping(text::Wrapping::None)
+        ]
+        .spacing(5)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .width(Length::Fixed(width))
+    .clip(true)
+    .padding([0, 4])
+    .into()
+}
+
+/// Subtle validation pill shown in a drawer header.
+fn validation_pill(label: String, error: bool) -> Element<'static, Message> {
+    let style = if error {
+        theme::badge_danger as fn(&Theme) -> container::Style
+    } else {
+        theme::badge_muted
+    };
+    container(
+        text(label)
+            .size(10)
+            .color(if error { theme::ERROR } else { theme::MUTED })
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([2, 7])
+    .max_width(420.0)
+    .clip(true)
+    .style(style)
+    .into()
+}
+
+/// Header bar shared by the Encoding and FX drawers: title and validation
+/// badge on the left, subtle Reset and Close controls on the right.
+fn drawer_header<'a>(
+    title: &'static str,
+    status: Element<'a, Message>,
+    reset: Message,
+    close: Message,
 ) -> Element<'a, Message> {
     row![
-        text(label)
-            .size(12)
-            .color(theme::MUTED)
-            .width(Length::Fixed(150.0)),
-        text_input(placeholder, value)
-            .on_input(on_input)
-            .padding(8)
-            .size(13)
-            .style(theme::text_input_style),
+        text(title).size(15).color(theme::TEXT),
+        status,
+        space().width(Length::Fill),
+        button(text("Reset").size(11))
+            .padding([3, 8])
+            .on_press(reset)
+            .style(theme::tool_button),
+        button(text("×").size(14))
+            .padding([1, 8])
+            .on_press(close)
+            .style(theme::tool_button),
     ]
     .spacing(8)
     .align_y(iced::alignment::Vertical::Center)
     .into()
 }
 
+/// One horizontal row of compact fields.
+fn compact_row(fields: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    row(fields)
+        .spacing(10)
+        .align_y(iced::alignment::Vertical::Top)
+        .into()
+}
+
+/// Group fields into horizontal rows of at most four entries.
+fn chunk_fields(fields: Vec<Element<'_, Message>>) -> Vec<Vec<Element<'_, Message>>> {
+    let mut rows = Vec::new();
+    let mut current = Vec::new();
+    for field in fields {
+        current.push(field);
+        if current.len() == 4 {
+            rows.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+/// Accent section subheader with its horizontal field rows and a divider.
+fn drawer_section<'a>(
+    title: &'static str,
+    rows: Vec<Vec<Element<'a, Message>>>,
+) -> Element<'a, Message> {
+    let mut section = column![text(title).size(11).color(theme::ACCENT)].spacing(6);
+    for fields in rows {
+        section = section.push(compact_row(fields));
+    }
+    column![section, rule::horizontal(1).style(theme::rule_style)]
+        .spacing(6)
+        .into()
+}
+
+/// Compact labelled text input: 11px muted label above a 12px input.
+fn compact_input<'a>(
+    label: &'static str,
+    placeholder: &'static str,
+    value: &'a str,
+    width: Length,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(11).color(theme::MUTED),
+        text_input(placeholder, value)
+            .on_input(on_input)
+            .padding([5, 8])
+            .size(12)
+            .width(Length::Fill)
+            .style(theme::text_input_style),
+    ]
+    .spacing(3)
+    .width(width)
+    .into()
+}
+
+/// Compact labelled pick list: 11px muted label above a 12px picker.
+fn compact_pick<'a, T>(
+    label: &'static str,
+    choices: Vec<T>,
+    selected: T,
+    width: Length,
+    on_change: fn(T) -> Message,
+) -> Element<'a, Message>
+where
+    T: Copy + Eq + std::fmt::Display + 'static,
+{
+    column![
+        text(label).size(11).color(theme::MUTED),
+        pick_list(choices, Some(selected), on_change)
+            .text_size(12)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::pick_list_style),
+    ]
+    .spacing(3)
+    .width(width)
+    .into()
+}
+
 fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
     let status = match &state.fx_state {
-        FxValidationState::Idle => text("No filters active").size(12).color(theme::MUTED),
-        FxValidationState::Valid { summary } => text(format!("Valid: {summary}"))
-            .size(12)
-            .color(theme::ACCENT),
-        FxValidationState::Invalid { field, message } => text(format!("{field}: {message}"))
-            .size(12)
-            .color(theme::ERROR),
+        FxValidationState::Idle => validation_pill("No filters active".to_owned(), false),
+        FxValidationState::Valid { summary } => validation_pill(format!("Valid: {summary}"), false),
+        FxValidationState::Invalid { field, message } => {
+            validation_pill(format!("{field}: {message}"), true)
+        }
     };
+    let body = column![
+        drawer_header("fastconv-fx", status, Message::ResetFx, Message::ToggleFx),
+        rule::horizontal(1).style(theme::rule_style),
+        // Spatial group: geometry, cropping and orientation.
+        drawer_section(
+            "Spatial",
+            vec![vec![
+                fx_input("Scale (WxH / fit:WxH)", FxField::Scale, &state.fx.scale),
+                fx_input("Crop (WxH+X+Y)", FxField::Crop, &state.fx.crop),
+                fx_input("Pad (WxH:X:Y:#RRGGBB)", FxField::Pad, &state.fx.pad),
+                fx_input("Rotate (90/180/270)", FxField::Rotate, &state.fx.rotate),
+                fx_input("Flip (h/v)", FxField::Flip, &state.fx.flip),
+                fx_input("Algorithm", FxField::Algorithm, &state.fx.algorithm),
+            ]],
+        ),
+        // Temporal group: trimming, frame rate and playback speed.
+        drawer_section(
+            "Temporal",
+            vec![vec![
+                fx_input("Trim (start..end)", FxField::Trim, &state.fx.trim),
+                fx_input("FPS", FxField::Fps, &state.fx.fps),
+                fx_input(
+                    "FPS mode (resample/conform)",
+                    FxField::FpsMode,
+                    &state.fx.fps_mode
+                ),
+                fx_input("Speed", FxField::Speed, &state.fx.speed),
+            ]],
+        ),
+        // Audio group: PCM retiming and gain. The trailing filler keeps the
+        // two fields at the same visual rhythm as the four-field rows above.
+        drawer_section(
+            "Audio",
+            vec![vec![
+                fx_input("Volume", FxField::Volume, &state.fx.volume),
+                fx_input(
+                    "Speed mode (preserve-pitch/resample)",
+                    FxField::AudioSpeedMode,
+                    &state.fx.audio_speed_mode
+                ),
+                space().width(Length::FillPortion(2)).into(),
+            ]],
+        ),
+    ]
+    .spacing(8);
     container(
-        scrollable(
-            column![
-                row![text("fastconv-fx").size(15).color(theme::TEXT), status].spacing(12),
-                // Spatial group: geometry, cropping and orientation.
-                text("Spatial").size(13).color(theme::ACCENT),
-                row![
-                    fx_input("Scale (WxH / fit:WxH)", FxField::Scale, &state.fx.scale),
-                    fx_input("Crop (WxH+X+Y)", FxField::Crop, &state.fx.crop),
-                    fx_input("Pad (WxH:X:Y:#RRGGBB)", FxField::Pad, &state.fx.pad),
-                    fx_input("Rotate (90/180/270)", FxField::Rotate, &state.fx.rotate),
-                    fx_input("Flip (h/v)", FxField::Flip, &state.fx.flip),
-                    fx_input("Algorithm", FxField::Algorithm, &state.fx.algorithm),
-                ]
-                .spacing(8),
-                rule::horizontal(1).style(theme::rule_style),
-                // Temporal group: trimming, frame rate and playback speed.
-                text("Temporal").size(13).color(theme::ACCENT),
-                row![
-                    fx_input("Trim (start..end)", FxField::Trim, &state.fx.trim),
-                    fx_input("FPS", FxField::Fps, &state.fx.fps),
-                    fx_input(
-                        "FPS mode (resample/conform)",
-                        FxField::FpsMode,
-                        &state.fx.fps_mode
-                    ),
-                    fx_input("Speed", FxField::Speed, &state.fx.speed),
-                ]
-                .spacing(8),
-                rule::horizontal(1).style(theme::rule_style),
-                // Audio group: PCM retiming and gain.
-                text("Audio").size(13).color(theme::ACCENT),
-                row![
-                    fx_input("Volume", FxField::Volume, &state.fx.volume),
-                    fx_input(
-                        "Speed mode (preserve-pitch/resample)",
-                        FxField::AudioSpeedMode,
-                        &state.fx.audio_speed_mode
-                    ),
-                ]
-                .spacing(8),
-            ]
-            .spacing(10),
-        )
-        .direction(vertical_scrollbar())
-        .style(theme::scrollable_style),
+        scrollable(body)
+            .direction(vertical_scrollbar())
+            .style(theme::scrollable_style),
     )
     .padding(12)
     .width(Length::Fill)
@@ -4593,113 +5286,177 @@ fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
     .into()
 }
 
-fn option_text<'a>(
+/// Live validation of the Frames drawer fields. Source/output checks stay in
+/// [`FramesDraft::validate`], which needs a complete draft.
+fn frames_options_error(draft: &FramesDraft) -> Option<String> {
+    let mut errors = Vec::new();
+    if let Err(error) = draft.resolve_compression() {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_selection() {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_range() {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_threads() {
+        errors.push(error);
+    }
+    (!errors.is_empty()).then(|| errors.join(" · "))
+}
+
+/// Live validation of the Stack drawer fields.
+fn stack_options_error(draft: &StackDraft) -> Option<String> {
+    let mut errors = Vec::new();
+    if !draft.target.trim().is_empty()
+        && let Err(error) = draft.resolve_target()
+    {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_fps() {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_rate_control() {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_loop() {
+        errors.push(error);
+    }
+    if let Err(error) = draft.resolve_threads() {
+        errors.push(error);
+    }
+    (!errors.is_empty()).then(|| errors.join(" · "))
+}
+
+/// Read-only field value rendered like a compact input.
+fn compact_static(label: &'static str, value: String) -> Element<'static, Message> {
+    column![
+        text(label).size(11).color(theme::MUTED),
+        text(value).size(12).color(theme::TEXT),
+    ]
+    .spacing(3)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Compact external-audio picker used by the video options.
+fn compact_audio_pick<'a>(
     label: &'static str,
-    field: OptionField,
-    value: &'a str,
-    placeholder: &'static str,
+    path: Option<&'a Path>,
+    pick: Message,
+    clear: Message,
 ) -> Element<'a, Message> {
     column![
-        text(label).size(12).color(theme::MUTED),
-        text_input(placeholder, value)
-            .on_input(move |value| Message::OptionText(field, value))
-            .padding(8)
-            .size(13)
-            .style(theme::text_input_style),
+        text(label).size(11).color(theme::MUTED),
+        row![
+            text(path.map_or_else(
+                || "none".to_owned(),
+                |path| path.to_string_lossy().into_owned()
+            ))
+            .size(11)
+            .color(theme::TEXT)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None),
+            button(text("Pick").size(10))
+                .padding([2, 6])
+                .on_press(pick)
+                .style(theme::tool_button),
+            button(text("Clear").size(10))
+                .padding([2, 6])
+                .on_press(clear)
+                .style(theme::tool_button),
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center),
     ]
-    .spacing(4)
+    .spacing(3)
+    .width(Length::Fill)
     .into()
 }
 
-/// Text input bound to the extraction-only audio draft, not the standalone
-/// Audio tab draft.
-fn extraction_option_text<'a>(
-    label: &'static str,
-    field: OptionField,
-    value: &'a str,
-    placeholder: &'static str,
-) -> Element<'a, Message> {
-    column![
-        text(label).size(12).color(theme::MUTED),
-        text_input(placeholder, value)
-            .on_input(move |value| Message::ExtractionAudioText(field, value))
-            .padding(8)
-            .size(13)
-            .style(theme::text_input_style),
+/// Encoding options drawer shared by every workspace.
+///
+/// The layout is the FX drawer's twin: one header bar, accent section
+/// subheaders separated by rules and compact horizontal field rows.
+fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
+    let (title, error, body) = match state.workspace_tab {
+        WorkspaceTab::Convert => (
+            "Encoding Options",
+            state.options_state.clone(),
+            convert_options_body(state),
+        ),
+        WorkspaceTab::Frames => (
+            "Frames Options",
+            frames_options_error(&state.frames),
+            frames_options_body(state),
+        ),
+        WorkspaceTab::Stack => (
+            "Stack Options",
+            stack_options_error(&state.stack),
+            stack_options_body(state),
+        ),
+    };
+    let status = error.map_or_else(
+        || validation_pill("Valid".to_owned(), false),
+        |error| validation_pill(error, true),
+    );
+    let content = column![
+        drawer_header(title, status, Message::ResetOptions, Message::ToggleOptions),
+        rule::horizontal(1).style(theme::rule_style),
+        body,
     ]
-    .spacing(4)
+    .spacing(8);
+    container(
+        scrollable(content)
+            .direction(vertical_scrollbar())
+            .style(theme::scrollable_style),
+    )
+    .padding(12)
+    .max_height(max_height)
+    .width(Length::Fill)
+    .style(theme::card_surface)
     .into()
 }
 
-fn choice_row<'a, T>(
-    label: &'static str,
-    choices: Vec<T>,
-    selected: T,
-    on_change: fn(T) -> Message,
-) -> Element<'a, Message>
-where
-    T: Copy + Eq + std::fmt::Display + 'static,
-{
-    row![
-        text(label)
-            .size(12)
-            .color(theme::MUTED)
-            .width(Length::Fixed(150.0)),
-        pick_list(choices, Some(selected), on_change)
-            .style(theme::pick_list_style)
-            .width(Length::Fixed(150.0)),
-    ]
-    .spacing(8)
-    .align_y(iced::alignment::Vertical::Center)
-    .into()
-}
-
-/// Encoding options drawer. Only controls valid for the active category and
-/// format are shown; shared Backend/Threads stay visible in every scope.
-// The per-category controls are laid out inline so their order mirrors the
-// CLI flag order; extracting them would scatter one drawer across three helpers.
+/// Convert workspace options: shared controls plus the active category.
 #[allow(
     clippy::too_many_lines,
     clippy::if_not_else,
     reason = "single flat drawer layout; the common video-transcode branch stays first"
 )]
-fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
-    let scope = state.active_format_scope();
-    let status = match &state.options_state {
-        None => text("Valid options").size(12).color(theme::ACCENT),
-        Some(errors) => text(errors.clone()).size(12).color(theme::ERROR),
-    };
-    let mut body = column![
-        row![text("Encoding Options").size(15).color(theme::TEXT), status].spacing(12),
-        text("Shared").size(13).color(theme::ACCENT),
-        choice_row(
-            "Threads",
-            ThreadChoice::ALL.to_vec(),
-            state.options.shared.threads,
-            Message::SetThreadChoice,
-        ),
-        option_text(
-            "Worker count (when Fixed)",
-            OptionField::Threads,
+fn convert_options_body(state: &Gui) -> Element<'_, Message> {
+    let mut shared = vec![compact_pick(
+        "Threads",
+        ThreadChoice::ALL.to_vec(),
+        state.options.shared.threads,
+        Length::Fixed(SHARED_THREADS_WIDTH),
+        Message::SetThreadChoice,
+    )];
+    if worker_count_visible(state.options.shared.threads) {
+        shared.push(compact_input(
+            "Workers",
+            "e.g. 4",
             &state.options.shared.threads_value,
-            "e.g. 4"
-        ),
-        choice_row(
-            "Backend",
-            supported_backend_choices().to_vec(),
-            state.options.shared.backend,
-            Message::SetBackend,
-        ),
-    ]
-    .spacing(8);
+            Length::Fixed(SHARED_WORKERS_WIDTH),
+            |value| Message::OptionText(OptionField::Threads, value),
+        ));
+    }
+    shared.push(compact_pick(
+        "Backend",
+        supported_backend_choices().to_vec(),
+        state.options.shared.backend,
+        Length::Fixed(SHARED_BACKEND_WIDTH),
+        Message::SetBackend,
+    ));
+    // The row ends in a filler so short fields never stretch across the drawer.
+    shared.push(space().width(Length::Fill).into());
+    let mut body = column![drawer_section("Shared", vec![shared])].spacing(6);
 
-    match scope {
+    match state.active_format_scope() {
         JobMediaKind::Image => {
             use fastconv_domain::ImageOutputFormat;
             let image = state.image_format.image();
-            body = body.push(text("Image").size(13).color(theme::ACCENT));
-            // Render exactly the controls the format can accept; showing a
-            // control that validation rejects leaves a dead-end drawer.
+            let mut fields: Vec<Element<'_, Message>> = Vec::new();
             if image.is_some_and(|format| {
                 matches!(
                     format,
@@ -4710,11 +5467,12 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
                         | ImageOutputFormat::Heic
                 )
             }) {
-                body = body.push(option_text(
+                fields.push(compact_input(
                     "Quality (0-100)",
-                    OptionField::ImageQuality,
-                    &state.options.image.quality,
                     "80",
+                    &state.options.image.quality,
+                    Length::Fill,
+                    |value| Message::OptionText(OptionField::ImageQuality, value),
                 ));
             }
             if image.is_some_and(|format| {
@@ -4730,10 +5488,11 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
                         | ImageOutputFormat::Pnm
                 )
             }) {
-                body = body.push(choice_row(
-                    "Lossless (toggle)",
+                fields.push(compact_pick(
+                    "Lossless",
                     vec![false, true],
                     state.options.image.lossless,
+                    Length::Fill,
                     Message::ToggleLossless,
                 ));
             }
@@ -4747,81 +5506,93 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
                         | ImageOutputFormat::Tiff
                 )
             }) {
-                body = body.push(choice_row(
-                    "Compression level",
+                fields.push(compact_pick(
+                    "Compression",
                     CompressionChoice::ALL.to_vec(),
                     state.options.image.compression,
+                    Length::Fill,
                     Message::SetCompression,
                 ));
             }
             if image == Some(ImageOutputFormat::Tiff) {
-                body = body.push(choice_row(
+                fields.push(compact_pick(
                     "TIFF compression",
                     TiffCompressionChoice::ALL.to_vec(),
                     state.options.image.tiff,
+                    Length::Fill,
                     Message::SetTiffCompression,
                 ));
             }
             if image.is_some_and(|format| {
                 matches!(format, ImageOutputFormat::Jpeg | ImageOutputFormat::Avif)
             }) {
-                body = body.push(choice_row(
-                    "Chroma subsampling",
+                fields.push(compact_pick(
+                    "Chroma",
                     ChromaChoice::ALL.to_vec(),
                     state.options.image.chroma,
+                    Length::Fill,
                     Message::SetChroma,
                 ));
             }
+            body = body.push(drawer_section("Image", chunk_fields(fields)));
         }
         JobMediaKind::Audio => {
             let codec = state
                 .audio_format
                 .audio()
                 .unwrap_or(fastconv_domain::AudioOutputFormat::Wav);
-            body = body
-                .push(text("Audio").size(13).color(theme::ACCENT))
-                .push(choice_row(
+            let fields = vec![
+                compact_pick(
                     "Codec",
                     AudioCodecChoice::supported_choices(codec),
                     state.options.audio.codec,
+                    Length::Fill,
                     Message::SetAudioCodec,
-                ))
-                .push(choice_row(
+                ),
+                compact_pick(
                     "Rate control",
                     AudioRateMode::ALL.to_vec(),
                     state.options.audio.rate,
+                    Length::Fill,
                     Message::SetAudioRateMode,
-                ))
-                .push(option_text(
-                    "Bitrate (kbps) / Quality (0-100)",
-                    OptionField::AudioRateValue,
-                    &state.options.audio.rate_value,
+                ),
+                compact_input(
+                    "Bitrate / quality",
                     "192",
-                ))
-                .push(option_text(
+                    &state.options.audio.rate_value,
+                    Length::Fill,
+                    |value| Message::OptionText(OptionField::AudioRateValue, value),
+                ),
+                compact_input(
                     "Sample rate (Hz)",
-                    OptionField::AudioSampleRate,
-                    &state.options.audio.sample_rate,
                     "48000",
-                ))
-                .push(option_text(
+                    &state.options.audio.sample_rate,
+                    Length::Fill,
+                    |value| Message::OptionText(OptionField::AudioSampleRate, value),
+                ),
+                compact_input(
                     "Channels (1-8)",
-                    OptionField::AudioChannels,
-                    &state.options.audio.channels,
                     "2",
-                ))
-                .push(choice_row(
+                    &state.options.audio.channels,
+                    Length::Fill,
+                    |value| Message::OptionText(OptionField::AudioChannels, value),
+                ),
+                compact_pick(
                     "Bit depth",
                     AudioBitDepthChoice::ALL.to_vec(),
                     state.options.audio.bit_depth,
+                    Length::Fill,
                     Message::SetAudioBitDepth,
-                ))
-                .push(option_text(
-                    "Audio track (video extraction)",
-                    OptionField::AudioTrack,
-                    &state.options.audio.track,
+                ),
+                compact_input(
+                    "Audio track",
                     "0",
-                ));
+                    &state.options.audio.track,
+                    Length::Fill,
+                    |value| Message::OptionText(OptionField::AudioTrack, value),
+                ),
+            ];
+            body = body.push(drawer_section("Audio", chunk_fields(fields)));
         }
         JobMediaKind::Video => {
             let container = state
@@ -4829,48 +5600,51 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
                 .video()
                 .unwrap_or(fastconv_domain::VideoContainerFormat::Mp4);
             let extraction = state.video_format.audio().is_some();
-            body = body.push(text("Video / Remux").size(13).color(theme::ACCENT));
+            let mut fields: Vec<Element<'_, Message>> = Vec::new();
             if !extraction {
-                // Animation containers cannot stream-copy; hiding the toggle
-                // keeps the drawer consistent with validate_remux.
                 if container.supports_remux() && !container.is_animation() {
-                    body = body.push(choice_row(
-                        "Remux (stream copy)",
+                    fields.push(compact_pick(
+                        "Remux",
                         vec![false, true],
                         state.options.video.remux,
+                        Length::Fill,
                         Message::ToggleRemux,
                     ));
                 }
-                body = body
-                    .push(choice_row(
-                        "Video codec",
-                        VideoCodecChoice::supported_choices(container),
-                        state.options.video.vcodec,
-                        Message::SetVideoCodec,
-                    ))
-                    .push(choice_row(
-                        "Rate control",
-                        VideoRateMode::ALL.to_vec(),
-                        state.options.video.rate,
-                        Message::SetVideoRateMode,
-                    ))
-                    .push(option_text(
-                        "Quality / bitrate",
-                        OptionField::VideoRateValue,
-                        &state.options.video.rate_value,
-                        "80 or 500k",
-                    ))
-                    .push(choice_row(
-                        "Hardware decode",
-                        HwDecodeChoice::ALL.to_vec(),
-                        state.options.video.hwdecode,
-                        Message::SetHwDecode,
-                    ));
+                fields.push(compact_pick(
+                    "Video codec",
+                    VideoCodecChoice::supported_choices(container),
+                    state.options.video.vcodec,
+                    Length::Fill,
+                    Message::SetVideoCodec,
+                ));
+                fields.push(compact_pick(
+                    "Rate control",
+                    VideoRateMode::ALL.to_vec(),
+                    state.options.video.rate,
+                    Length::Fill,
+                    Message::SetVideoRateMode,
+                ));
+                fields.push(compact_input(
+                    "Quality / bitrate",
+                    "80 or 500k",
+                    &state.options.video.rate_value,
+                    Length::Fill,
+                    |value| Message::OptionText(OptionField::VideoRateValue, value),
+                ));
+                fields.push(compact_pick(
+                    "HW decode",
+                    HwDecodeChoice::ALL.to_vec(),
+                    state.options.video.hwdecode,
+                    Length::Fill,
+                    Message::SetHwDecode,
+                ));
                 if container.supports_audio() {
-                    body = body.push(choice_row(
+                    fields.push(compact_pick(
                         "Audio codec",
                         VideoAudioCodecChoice::supported_choices(container),
                         state.options.video.acodec,
+                        Length::Fill,
                         Message::SetVideoAudioCodec,
                     ));
                     // Copy/None drop or stream-copy the audio track: there is
@@ -4879,196 +5653,607 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
                         state.options.video.acodec,
                         VideoAudioCodecChoice::Copy | VideoAudioCodecChoice::None
                     ) {
-                        body = body
-                            .push(option_text(
-                                "Audio-in-video bitrate (kbps)",
-                                OptionField::AudioInBitrate,
-                                &state.options.video.abitrate,
-                                "128",
-                            ))
-                            .push(option_text(
-                                "Audio-in-video sample rate",
-                                OptionField::AudioInSampleRate,
-                                &state.options.video.asample_rate,
-                                "48000",
-                            ))
-                            .push(option_text(
-                                "Audio-in-video channels",
-                                OptionField::AudioInChannels,
-                                &state.options.video.achannels,
-                                "2",
-                            ))
-                            .push(external_audio_row(
-                                "Add audio",
-                                state.options.video.add_audio.as_deref(),
-                                Message::PickAddAudio,
-                                Message::ClearAddAudio,
-                            ))
-                            .push(external_audio_row(
-                                "Replace audio",
-                                state.options.video.replace_audio.as_deref(),
-                                Message::PickReplaceAudio,
-                                Message::ClearReplaceAudio,
-                            ));
+                        fields.push(compact_input(
+                            "Audio bitrate (kbps)",
+                            "128",
+                            &state.options.video.abitrate,
+                            Length::Fill,
+                            |value| Message::OptionText(OptionField::AudioInBitrate, value),
+                        ));
+                        fields.push(compact_input(
+                            "Audio sample rate",
+                            "48000",
+                            &state.options.video.asample_rate,
+                            Length::Fill,
+                            |value| Message::OptionText(OptionField::AudioInSampleRate, value),
+                        ));
+                        fields.push(compact_input(
+                            "Audio channels",
+                            "2",
+                            &state.options.video.achannels,
+                            Length::Fill,
+                            |value| Message::OptionText(OptionField::AudioInChannels, value),
+                        ));
+                        fields.push(compact_audio_pick(
+                            "Add audio",
+                            state.options.video.add_audio.as_deref(),
+                            Message::PickAddAudio,
+                            Message::ClearAddAudio,
+                        ));
+                        fields.push(compact_audio_pick(
+                            "Replace audio",
+                            state.options.video.replace_audio.as_deref(),
+                            Message::PickReplaceAudio,
+                            Message::ClearReplaceAudio,
+                        ));
                     }
                 }
             } else {
-                // Extraction re-encodes the audio track: show the same audio
-                // controls, bound to the extraction-only draft so the Audio
-                // tab's settings stay independent.
+                // Extraction re-encodes the audio track: the same controls,
+                // bound to the extraction-only draft so the Audio tab's
+                // settings stay independent.
                 let audio = state
                     .video_format
                     .audio()
                     .unwrap_or(fastconv_domain::AudioOutputFormat::Wav);
-                body = body
-                    .push(choice_row(
-                        "Extracted audio codec",
-                        AudioCodecChoice::supported_choices(audio),
-                        state.extraction_audio.codec,
-                        Message::SetExtractionAudioCodec,
-                    ))
-                    .push(choice_row(
-                        "Rate control",
-                        AudioRateMode::ALL.to_vec(),
-                        state.extraction_audio.rate,
-                        Message::SetExtractionAudioRateMode,
-                    ))
-                    .push(extraction_option_text(
-                        "Bitrate (kbps) / Quality (0-100)",
-                        OptionField::AudioRateValue,
-                        &state.extraction_audio.rate_value,
-                        "192",
-                    ))
-                    .push(extraction_option_text(
-                        "Sample rate (Hz)",
-                        OptionField::AudioSampleRate,
-                        &state.extraction_audio.sample_rate,
-                        "48000",
-                    ))
-                    .push(extraction_option_text(
-                        "Channels (1-8)",
-                        OptionField::AudioChannels,
-                        &state.extraction_audio.channels,
-                        "2",
-                    ))
-                    .push(choice_row(
-                        "Bit depth",
-                        AudioBitDepthChoice::ALL.to_vec(),
-                        state.extraction_audio.bit_depth,
-                        Message::SetExtractionAudioBitDepth,
-                    ))
-                    .push(extraction_option_text(
-                        "Audio track (extraction)",
-                        OptionField::AudioTrack,
-                        &state.extraction_audio.track,
-                        "0",
-                    ));
+                fields.push(compact_pick(
+                    "Extracted codec",
+                    AudioCodecChoice::supported_choices(audio),
+                    state.extraction_audio.codec,
+                    Length::Fill,
+                    Message::SetExtractionAudioCodec,
+                ));
+                fields.push(compact_pick(
+                    "Rate control",
+                    AudioRateMode::ALL.to_vec(),
+                    state.extraction_audio.rate,
+                    Length::Fill,
+                    Message::SetExtractionAudioRateMode,
+                ));
+                fields.push(compact_input(
+                    "Bitrate / quality",
+                    "192",
+                    &state.extraction_audio.rate_value,
+                    Length::Fill,
+                    |value| Message::ExtractionAudioText(OptionField::AudioRateValue, value),
+                ));
+                fields.push(compact_input(
+                    "Sample rate (Hz)",
+                    "48000",
+                    &state.extraction_audio.sample_rate,
+                    Length::Fill,
+                    |value| Message::ExtractionAudioText(OptionField::AudioSampleRate, value),
+                ));
+                fields.push(compact_input(
+                    "Channels (1-8)",
+                    "2",
+                    &state.extraction_audio.channels,
+                    Length::Fill,
+                    |value| Message::ExtractionAudioText(OptionField::AudioChannels, value),
+                ));
+                fields.push(compact_pick(
+                    "Bit depth",
+                    AudioBitDepthChoice::ALL.to_vec(),
+                    state.extraction_audio.bit_depth,
+                    Length::Fill,
+                    Message::SetExtractionAudioBitDepth,
+                ));
+                fields.push(compact_input(
+                    "Audio track",
+                    "0",
+                    &state.extraction_audio.track,
+                    Length::Fill,
+                    |value| Message::ExtractionAudioText(OptionField::AudioTrack, value),
+                ));
             }
+            body = body.push(drawer_section("Video / Remux", chunk_fields(fields)));
         }
     }
+    body.into()
+}
 
-    container(
-        scrollable(body)
-            .direction(vertical_scrollbar())
-            .style(theme::scrollable_style),
-    )
-    .padding(12)
-    .max_height(max_height)
-    .width(Length::Fill)
-    .style(theme::card_surface)
+/// Frames workspace options: shared controls plus extraction settings.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single flat drawer layout with one control per CLI flag"
+)]
+fn frames_options_body(state: &Gui) -> Element<'_, Message> {
+    let draft = &state.frames;
+    let mut shared = vec![compact_pick(
+        "Threads",
+        ThreadChoice::ALL.to_vec(),
+        draft.threads,
+        Length::Fixed(SHARED_THREADS_WIDTH),
+        Message::FramesSetThreadChoice,
+    )];
+    if worker_count_visible(draft.threads) {
+        shared.push(compact_input(
+            "Workers",
+            "e.g. 4",
+            &draft.threads_value,
+            Length::Fixed(SHARED_WORKERS_WIDTH),
+            Message::FramesSetThreadsValue,
+        ));
+    }
+    shared.push(compact_pick(
+        "Backend",
+        FramesBackendChoice::ALL.to_vec(),
+        draft.backend,
+        Length::Fixed(SHARED_BACKEND_WIDTH),
+        Message::FramesSetBackend,
+    ));
+    shared.push(space().width(Length::Fill).into());
+    let mut body = column![drawer_section("Shared", vec![shared])].spacing(6);
+
+    let output = column![
+        text("Output directory").size(11).color(theme::MUTED),
+        row![
+            text_input("output directory", &draft.output_dir)
+                .on_input(Message::FramesOutputText)
+                .padding([5, 8])
+                .size(12)
+                .width(Length::Fill)
+                .style(theme::text_input_style),
+            button(text("Browse").size(10))
+                .padding([3, 8])
+                .on_press(Message::FramesPickOutput)
+                .style(theme::tool_button),
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center),
+    ]
+    .spacing(3)
+    .width(Length::FillPortion(2));
+
+    // The output row pairs the path widget with one field; the rest get their
+    // own row so no row can exceed the workspace width.
+    let mut rows = vec![
+        vec![
+            output.into(),
+            compact_pick(
+                "Per-video subfolder",
+                vec![false, true],
+                draft.per_source_subdir,
+                Length::Fill,
+                Message::FramesToggleSubdir,
+            ),
+        ],
+        vec![
+            compact_pick(
+                "Target format",
+                frames::OUTPUT_FORMATS.to_vec(),
+                draft.format,
+                Length::Fill,
+                Message::FramesSetFormat,
+            ),
+            compact_pick(
+                "Compression",
+                frames_compression_choices(draft.format),
+                draft.compression,
+                Length::Fill,
+                Message::FramesSetCompression,
+            ),
+        ],
+    ];
+    // Only Lossy uses a quality factor; showing it elsewhere would promise a
+    // setting that `resolve_compression` ignores or rejects.
+    if draft.compression == FramesCompressionChoice::Lossy {
+        rows.push(vec![compact_input(
+            "Quality (0-100)",
+            "80",
+            &draft.quality,
+            Length::Fixed(COMPACT_FIELD_WIDTH),
+            Message::FramesSetQuality,
+        )]);
+    }
+    let mut selection = vec![compact_pick(
+        "Selection",
+        FramesSelectionChoice::ALL.to_vec(),
+        draft.selection,
+        Length::Fill,
+        Message::FramesSetSelection,
+    )];
+    match draft.selection {
+        FramesSelectionChoice::TargetFps => selection.push(compact_input(
+            "Target FPS",
+            "30",
+            &draft.fps,
+            Length::Fill,
+            Message::FramesSetFps,
+        )),
+        FramesSelectionChoice::Every => selection.push(compact_input(
+            "Every Nth frame",
+            "2",
+            &draft.every,
+            Length::Fill,
+            Message::FramesSetEvery,
+        )),
+        FramesSelectionChoice::All => {}
+    }
+    selection.push(compact_input(
+        "Start frame",
+        "0",
+        &draft.start,
+        Length::Fill,
+        Message::FramesSetStart,
+    ));
+    selection.push(compact_input(
+        "End frame",
+        "—",
+        &draft.end,
+        Length::Fill,
+        Message::FramesSetEnd,
+    ));
+    rows.push(selection);
+    body = body.push(drawer_section("Frames", rows));
+    body.into()
+}
+
+/// Stack workspace options: shared controls plus encoding settings.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single flat drawer layout with one control per CLI flag"
+)]
+fn stack_options_body(state: &Gui) -> Element<'_, Message> {
+    let draft = &state.stack;
+    let mut shared = vec![compact_pick(
+        "Threads",
+        ThreadChoice::ALL.to_vec(),
+        draft.threads,
+        Length::Fixed(SHARED_THREADS_WIDTH),
+        Message::StackSetThreadChoice,
+    )];
+    if worker_count_visible(draft.threads) {
+        shared.push(compact_input(
+            "Workers",
+            "e.g. 4",
+            &draft.threads_value,
+            Length::Fixed(SHARED_WORKERS_WIDTH),
+            Message::StackSetThreadsValue,
+        ));
+    }
+    shared.push(compact_pick(
+        "Backend",
+        StackBackendChoice::ALL.to_vec(),
+        draft.backend,
+        Length::Fixed(SHARED_BACKEND_WIDTH),
+        Message::StackSetBackend,
+    ));
+    shared.push(space().width(Length::Fill).into());
+    let mut body = column![drawer_section("Shared", vec![shared])].spacing(6);
+
+    let target = column![
+        text("Output target").size(11).color(theme::MUTED),
+        row![
+            text_input("stack.gif", &draft.target)
+                .on_input(Message::StackTargetText)
+                .padding([5, 8])
+                .size(12)
+                .width(Length::Fill)
+                .style(theme::text_input_style),
+            button(text("Save As").size(10))
+                .padding([3, 8])
+                .on_press(Message::StackPickTargetFile)
+                .style(theme::tool_button),
+            button(text("Folder").size(10))
+                .padding([3, 8])
+                .on_press(Message::StackPickTargetFolder)
+                .style(theme::tool_button),
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center),
+    ]
+    .spacing(3)
+    .width(Length::FillPortion(2));
+
+    let codec: Element<'_, Message> = if draft.container.is_animation() {
+        compact_static("Video codec", format!("{} (fixed)", draft.vcodec.label()))
+    } else {
+        compact_pick(
+            "Video codec",
+            draft.container.supported_video_codecs().to_vec(),
+            draft.vcodec,
+            Length::Fill,
+            Message::StackSetCodec,
+        )
+    };
+    // The output row pairs the path widget with one field; the remaining
+    // controls share a second row so no row can exceed the workspace width.
+    let mut rows = vec![
+        vec![
+            target.into(),
+            compact_pick(
+                "Target format",
+                VideoContainerFormat::ALL.to_vec(),
+                draft.container,
+                Length::Fill,
+                Message::StackSetContainer,
+            ),
+        ],
+        vec![
+            codec,
+            compact_pick(
+                "Rate control",
+                StackRateMode::ALL.to_vec(),
+                draft.rate,
+                Length::Fill,
+                Message::StackSetRate,
+            ),
+            compact_input(
+                "Quality (0-100)",
+                "80",
+                &draft.quality,
+                Length::Fill,
+                Message::StackSetQuality,
+            ),
+            compact_input("FPS", "15", &draft.fps, Length::Fill, Message::StackSetFps),
+        ],
+    ];
+    if stack::supports_bitrate(draft.container, draft.vcodec) {
+        rows.push(vec![compact_input(
+            "Bitrate (e.g. 2M)",
+            "2M",
+            &draft.bitrate,
+            Length::Fixed(COMPACT_FIELD_WIDTH),
+            Message::StackSetBitrate,
+        )]);
+    }
+    if draft.container.is_animation() {
+        let mut loop_fields = vec![compact_pick(
+            "Loop",
+            StackLoopChoice::ALL.to_vec(),
+            draft.loop_mode,
+            Length::Fill,
+            Message::StackSetLoop,
+        )];
+        if draft.loop_mode == StackLoopChoice::Times {
+            loop_fields.push(compact_input(
+                "Loop count",
+                "3",
+                &draft.loop_times,
+                Length::Fill,
+                Message::StackSetLoopTimes,
+            ));
+        }
+        rows.push(loop_fields);
+    }
+    body = body.push(drawer_section("Stack", rows));
+    body.into()
+}
+
+/// One compact key/value line of the hardware inspector.
+fn hardware_line(label: &'static str, value: impl Into<String>) -> Element<'static, Message> {
+    row![
+        text(label)
+            .size(10)
+            .color(theme::MUTED)
+            .width(Length::Fixed(74.0)),
+        text(value.into())
+            .size(10)
+            .color(theme::TEXT)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::Word),
+    ]
+    .spacing(4)
     .into()
 }
 
-fn external_audio_row<'a>(
-    label: &'static str,
-    path: Option<&'a std::path::Path>,
-    pick: Message,
-    clear: Message,
-) -> Element<'a, Message> {
-    row![
-        text(label)
-            .size(12)
-            .color(theme::MUTED)
-            .width(Length::Fixed(150.0)),
-        text(path.map_or_else(
-            || "none".to_owned(),
-            |path| path.to_string_lossy().into_owned()
-        ))
-        .size(12)
-        .width(Length::Fill),
-        button(text("Pick").size(12))
-            .on_press(pick)
-            .style(theme::tool_button),
-        button(text("Clear").size(12))
-            .on_press(clear)
-            .style(theme::tool_button),
-    ]
-    .spacing(8)
-    .align_y(iced::alignment::Vertical::Center)
-    .into()
+/// One structured inspector field: a short label and its compact value.
+type HardwareField = (&'static str, String);
+
+/// One grouped GPU adapter entry: the adapter name and one muted detail line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HardwareAdapterEntry {
+    name: String,
+    details: String,
+}
+
+/// One grouped media backend entry: the backend/capability title with its
+/// encode/decode/build flags and an optional muted detail line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HardwareBackendEntry {
+    backend: String,
+    capability: String,
+    supports_encode: bool,
+    supports_decode: bool,
+    compiled_in: bool,
+    details: String,
+}
+
+/// One entry of an inspector column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HardwareEntry {
+    /// Plain key/value line (CPU and memory facts).
+    Field(HardwareField),
+    /// A GPU adapter grouped into a name line and a detail line.
+    Adapter(HardwareAdapterEntry),
+    /// A media backend grouped into a status line and an optional detail line.
+    Backend(HardwareBackendEntry),
+}
+
+/// Column 1 of the inspector: CPU and memory facts.
+fn hardware_cpu_fields(report: &HardwareProbeReport) -> Vec<HardwareField> {
+    let mut fields = vec![
+        ("CPU", report.cpu_model.clone()),
+        ("Arch", report.architecture.clone()),
+        (
+            "Cores",
+            format!(
+                "{} physical / {} logical",
+                report.physical_cores, report.logical_threads
+            ),
+        ),
+    ];
+    if let Some(performance) = report.performance_cores {
+        fields.push(("Perf cores", performance.to_string()));
+    }
+    fields.push(("SIMD", report.simd.clone()));
+    fields.push(("RAM", report.total_memory.clone()));
+    fields.push((
+        "NVENC",
+        if report.nvenc_compiled {
+            "compiled in".to_owned()
+        } else {
+            "not compiled".to_owned()
+        },
+    ));
+    fields
+}
+
+/// Column 2 of the inspector: one compact two-line entry per GPU adapter.
+fn hardware_adapter_fields(report: &HardwareProbeReport) -> Vec<HardwareEntry> {
+    if report.adapters.is_empty() {
+        return vec![HardwareEntry::Field((
+            "Adapters",
+            "none detected".to_owned(),
+        ))];
+    }
+    report
+        .adapters
+        .iter()
+        .map(|adapter| {
+            let mut details = format!(
+                "{} · 0x{:04x} · {}",
+                adapter.vendor, adapter.device_id, adapter.driver
+            );
+            if !adapter.driver_info.is_empty() {
+                details.push_str(" (");
+                details.push_str(&adapter.driver_info);
+                details.push(')');
+            }
+            HardwareEntry::Adapter(HardwareAdapterEntry {
+                name: adapter.name.clone(),
+                details,
+            })
+        })
+        .collect()
+}
+
+/// Column 3 of the inspector: one compact two-line entry per media backend.
+fn hardware_backend_fields(report: &HardwareProbeReport) -> Vec<HardwareEntry> {
+    if report.backends.is_empty() {
+        return vec![HardwareEntry::Field((
+            "Backends",
+            "none detected".to_owned(),
+        ))];
+    }
+    report
+        .backends
+        .iter()
+        .map(|backend| {
+            let details = [backend.device_name.as_str(), backend.evidence.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            HardwareEntry::Backend(HardwareBackendEntry {
+                backend: backend.backend.clone(),
+                capability: backend.capability.clone(),
+                supports_encode: backend.supports_encode,
+                supports_decode: backend.supports_decode,
+                compiled_in: backend.compiled_in,
+                details,
+            })
+        })
+        .collect()
+}
+
+/// One capability flag of a backend entry: accent when enabled, muted when not.
+fn hardware_flag(label: &'static str, enabled: bool) -> Element<'static, Message> {
+    text(label)
+        .size(10)
+        .color(if enabled { theme::ACCENT } else { theme::MUTED })
+        .into()
+}
+
+/// Render one inspector entry: a key/value line or a grouped compact block.
+fn hardware_entry(entry: HardwareEntry) -> Element<'static, Message> {
+    match entry {
+        HardwareEntry::Field((label, value)) => hardware_line(label, value),
+        HardwareEntry::Adapter(adapter) => column![
+            text(adapter.name)
+                .size(11)
+                .color(theme::TEXT)
+                .wrapping(text::Wrapping::Word),
+            text(adapter.details)
+                .size(10)
+                .color(theme::MUTED)
+                .wrapping(text::Wrapping::Word),
+        ]
+        .spacing(1)
+        .into(),
+        HardwareEntry::Backend(backend) => {
+            let status = row![
+                text(format!("{} · {}", backend.backend, backend.capability))
+                    .size(11)
+                    .color(theme::TEXT)
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+                hardware_flag("Enc", backend.supports_encode),
+                hardware_flag("Dec", backend.supports_decode),
+                if backend.compiled_in {
+                    text("Compiled").size(10).color(theme::ACCENT)
+                } else {
+                    text("Off").size(10).color(theme::MUTED)
+                },
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center);
+            let mut block = column![status].spacing(1);
+            if !backend.details.is_empty() {
+                block = block.push(
+                    text(backend.details)
+                        .size(10)
+                        .color(theme::MUTED)
+                        .wrapping(text::Wrapping::Word),
+                );
+            }
+            block.into()
+        }
+    }
+}
+
+/// One titled inspector column.
+fn hardware_column(title: &'static str, entries: Vec<HardwareEntry>) -> Element<'static, Message> {
+    let mut column = column![text(title).size(11).color(theme::ACCENT)].spacing(4);
+    for entry in entries {
+        column = column.push(hardware_entry(entry));
+    }
+    column.width(Length::Fill).into()
 }
 
 fn hardware_inspector(state: &Gui, max_height: f32) -> Element<'_, Message> {
     let report = &state.hw_report;
-    let mut details = column![
-        text("Hardware Probe Details").size(15).color(theme::TEXT),
-        text(format!("CPU: {}", report.cpu_model)).size(12),
-        text(format!(
-            "Architecture: {} · {} physical cores · {} logical threads",
-            report.architecture, report.physical_cores, report.logical_threads
-        ))
-        .size(12),
-        text(format!(
-            "Performance cores: {}",
-            report
-                .performance_cores
-                .map_or_else(|| "unknown".to_owned(), |cores| cores.to_string())
-        ))
-        .size(12),
-        text(format!("SIMD: {}", report.simd)).size(12),
-        text(format!("Memory: {}", report.total_memory)).size(12),
-        text(format!("NVENC compiled in: {}", report.nvenc_compiled)).size(12),
-    ]
-    .spacing(5);
+    let mut header = row![text("Hardware Probe Details").size(15).color(theme::TEXT)]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
     if let Some(error) = &report.error {
-        details = details.push(
-            text(format!("Probe error: {error}"))
-                .color(theme::ERROR)
-                .size(12),
-        );
+        header = header.push(validation_pill(format!("Probe error: {error}"), true));
     }
-    details = details.push(text("GPU adapters").size(13).color(theme::ACCENT));
-    for adapter in &report.adapters {
-        details = details.push(
-            text(format!(
-                "{} · vendor {} · device 0x{:04x} · driver {} ({})",
-                adapter.name,
-                adapter.vendor,
-                adapter.device_id,
-                adapter.driver,
-                adapter.driver_info
-            ))
-            .size(11),
-        );
-    }
-    details = details.push(text("GPU media backends").size(13).color(theme::ACCENT));
-    for backend in &report.backends {
-        details = details.push(
-            text(format!(
-                "{} · {} · encode {} / decode {} · compiled {} · {} · {}",
-                backend.backend,
-                backend.capability,
-                backend.supports_encode,
-                backend.supports_decode,
-                backend.compiled_in,
-                backend.device_name,
-                backend.evidence
-            ))
-            .size(11),
-        );
-    }
+    header = header.push(space().width(Length::Fill)).push(
+        button(text("×").size(14))
+            .padding([1, 8])
+            .on_press(Message::ToggleHardware)
+            .style(theme::tool_button),
+    );
+    let cpu_entries: Vec<HardwareEntry> = hardware_cpu_fields(report)
+        .into_iter()
+        .map(HardwareEntry::Field)
+        .collect();
+    let columns = row![
+        hardware_column("CPU & Memory", cpu_entries),
+        hardware_column("GPU Adapters", hardware_adapter_fields(report)),
+        hardware_column("Media Backends", hardware_backend_fields(report)),
+    ]
+    .spacing(16);
+    let content = column![
+        header,
+        rule::horizontal(1).style(theme::rule_style),
+        columns
+    ]
+    .spacing(8);
     container(
-        scrollable(details)
+        scrollable(content)
             .direction(vertical_scrollbar())
             .style(theme::scrollable_style),
     )
@@ -5175,12 +6360,20 @@ mod tests {
             frames_status: String::new(),
             frames_observer: GuiExecutionObserver::new(),
             frames_progress: 0.0,
+            frames_selected: BTreeSet::new(),
+            frames_anchor: None,
+            frames_cancelled: false,
+            frames_folder_generation: 0,
+            frames_pending_scans: 0,
             stack: StackDraft::default(),
             stack_running: false,
             stack_report: None,
             stack_status: String::new(),
             stack_observer: GuiExecutionObserver::new(),
             stack_progress: 0.0,
+            stack_selected: BTreeSet::new(),
+            stack_anchor: None,
+            stack_cancelled: false,
             stack_folder_generation: 0,
             stack_intake_seq: 0,
             stack_intake_next: 0,
@@ -6797,6 +7990,38 @@ mod tests {
     }
 
     #[test]
+    fn clearing_sources_drops_stale_cancel_and_progress_state() {
+        let mut gui = test_gui();
+        gui.frames_cancelled = true;
+        gui.frames_progress = 0.7;
+        let _task = update(&mut gui, Message::FramesClearSources);
+        assert!(!gui.frames_cancelled);
+        assert_eq!(gui.frames_progress, 0.0);
+
+        gui.stack_cancelled = true;
+        gui.stack_progress = 0.9;
+        let _task = update(&mut gui, Message::StackClearSources);
+        assert!(!gui.stack_cancelled);
+        assert_eq!(gui.stack_progress, 0.0);
+
+        // A running extraction keeps its live cancelled/progress state.
+        gui.frames_running = true;
+        gui.frames_cancelled = true;
+        gui.frames_progress = 0.5;
+        let _task = update(&mut gui, Message::FramesClearSources);
+        assert!(gui.frames_cancelled);
+        assert!((gui.frames_progress - 0.5).abs() < f32::EPSILON);
+        gui.frames_running = false;
+
+        gui.stack_running = true;
+        gui.stack_cancelled = true;
+        gui.stack_progress = 0.25;
+        let _task = update(&mut gui, Message::StackClearSources);
+        assert!(gui.stack_cancelled);
+        assert!((gui.stack_progress - 0.25).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn stack_folder_scans_commit_in_request_order_when_finish_order_differs()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
@@ -7451,6 +8676,86 @@ mod tests {
     }
 
     #[test]
+    fn the_stack_table_budget_reserves_the_reorder_column() {
+        assert_eq!(STACK_REORDER_WIDTH, 58.0);
+        for window in [MIN_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH, 1920.0, 3840.0] {
+            let full = table_column_budget(window);
+            assert_eq!(
+                workspace_column_budget(WorkspaceTab::Frames, window),
+                full,
+                "Frames has no reorder column"
+            );
+            let stack = workspace_column_budget(WorkspaceTab::Stack, window);
+            assert_eq!(stack, (full - STACK_REORDER_WIDTH).max(288.0));
+            // Columns plus the reorder column must fit exactly inside the
+            // budget the window offers; the resize handles are outside it.
+            let widths = fit_column_widths(&DEFAULT_COLUMN_WIDTHS, stack);
+            let columns: f32 = widths.iter().sum();
+            assert!(
+                columns + STACK_REORDER_WIDTH <= full + 0.5,
+                "Stack header and arrows must not clip into the scrollbar: {} vs {full}",
+                columns + STACK_REORDER_WIDTH
+            );
+            for width in widths {
+                assert!(width >= MIN_COLUMN_WIDTH - 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn stack_column_drag_uses_the_stack_budget_without_jumping() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Stack;
+        let _task = update(
+            &mut gui,
+            Message::WindowResized {
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+            },
+        );
+        let budget = workspace_column_budget(WorkspaceTab::Stack, gui.window_width);
+        let before = fit_column_widths(&gui.column_widths, budget);
+
+        let _task = update(&mut gui, Message::PointerMoved { x: 320.0 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 0 });
+        let _task = update(&mut gui, Message::PointerMoved { x: 370.0 });
+
+        // The Stack table shows its columns inside the reduced budget; the drag
+        // must be measured against that same budget or the handle jumps by the
+        // reorder column width on the first movement.
+        let after = fit_column_widths(&gui.column_widths, budget);
+        assert!(
+            (after[0] - (before[0] + 50.0)).abs() < 0.5,
+            "the Stack handle must follow the cursor 1:1: {} vs {}",
+            after[0],
+            before[0] + 50.0
+        );
+        let total: f32 = after.iter().sum();
+        assert!(
+            total + STACK_REORDER_WIDTH <= table_column_budget(gui.window_width) + 0.5,
+            "the dragged Stack table must still fit: {}",
+            total + STACK_REORDER_WIDTH
+        );
+    }
+
+    #[test]
+    fn workspace_toolbars_wrap_only_below_the_compact_threshold() {
+        assert!(toolbar_wraps(MIN_WINDOW_WIDTH));
+        assert!(!toolbar_wraps(DEFAULT_WINDOW_WIDTH));
+        assert!(!toolbar_wraps(COMPACT_TOOLBAR_WRAP_WIDTH));
+
+        let mut gui = test_gui();
+        for tab in [WorkspaceTab::Frames, WorkspaceTab::Stack] {
+            gui.workspace_tab = tab;
+            for width in [MIN_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH] {
+                gui.window_width = width;
+                let _element = view(&gui);
+                assert_eq!(toolbar_wraps(width), width < COMPACT_TOOLBAR_WRAP_WIDTH);
+            }
+        }
+    }
+
+    #[test]
     fn a_window_resize_refits_the_table() {
         let mut gui = test_gui();
         assert_eq!(gui.window_width, DEFAULT_WINDOW_WIDTH);
@@ -8034,5 +9339,590 @@ mod tests {
         let _task = update(&mut gui, Message::ColumnResizeStart { column: 99 });
         assert!(gui.active_resize.is_none());
         assert_eq!(gui.column_widths, before);
+    }
+
+    fn add_frames_sources(gui: &mut Gui, count: usize) {
+        gui.frames
+            .add_sources((0..count).map(|index| PathBuf::from(format!("clip-{index}.mp4"))));
+    }
+
+    fn add_stack_sources(gui: &mut Gui, count: usize) {
+        gui.stack
+            .add_files((0..count).map(|index| PathBuf::from(format!("frame-{index}.png"))));
+    }
+
+    #[test]
+    fn top_bar_actions_route_to_the_active_workspace() {
+        let mut gui = test_gui();
+        // FX is a Convert-only stage: enabled there, disabled elsewhere while
+        // the button stays visible so the bar spacing never shifts.
+        assert!(fx_enabled(WorkspaceTab::Convert));
+        assert!(!fx_enabled(WorkspaceTab::Frames));
+        assert!(!fx_enabled(WorkspaceTab::Stack));
+
+        // Add Files / Add Folder / Output dispatch per tab; the returned tasks
+        // are native pickers we cannot inspect, but every branch must be safe.
+        for tab in WorkspaceTab::ALL {
+            gui.workspace_tab = tab;
+            let _task = update(&mut gui, Message::AddFiles);
+            let _task = update(&mut gui, Message::AddFolder);
+            let _task = update(&mut gui, Message::ChooseOutput);
+        }
+
+        // The picker results route to the matching workspace state.
+        let dir = PathBuf::from("/tmp/fastconv-workspace");
+        gui.workspace_tab = WorkspaceTab::Frames;
+        let _task = update(&mut gui, Message::FramesOutputPicked(Some(dir.clone())));
+        assert_eq!(gui.frames.picked_output_dir, Some(dir.clone()));
+        gui.workspace_tab = WorkspaceTab::Stack;
+        let _task = update(
+            &mut gui,
+            Message::StackTargetFolderPicked(Some(dir.clone())),
+        );
+        assert!(gui.stack.target.starts_with(dir.to_string_lossy().as_ref()));
+        gui.workspace_tab = WorkspaceTab::Convert;
+        let _task = update(&mut gui, Message::OutputPicked(Some(dir.clone())));
+        assert_eq!(gui.output_dir, Some(dir));
+    }
+
+    #[test]
+    fn fx_button_and_drawer_are_convert_only() {
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        let _task = update(&mut gui, Message::ToggleFx);
+        assert!(!gui.fx_open, "FX must stay closed outside Convert");
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Convert));
+        let _task = update(&mut gui, Message::ToggleFx);
+        assert!(gui.fx_open);
+    }
+
+    #[test]
+    fn encoding_and_fx_drawers_share_the_compact_height_cap() {
+        assert_eq!(OPTIONS_DRAWER_MAX_HEIGHT, 240.0);
+        assert_eq!(FX_DRAWER_MAX_HEIGHT, OPTIONS_DRAWER_MAX_HEIGHT);
+        assert!((180.0..=200.0).contains(&HARDWARE_DRAWER_MAX_HEIGHT));
+        // The shared budget stays usable in the smallest supported window.
+        assert!(drawer_height_budget(MIN_WINDOW_HEIGHT, 3) >= MIN_DRAWER_HEIGHT);
+    }
+
+    #[test]
+    fn worker_count_field_only_exists_for_explicit_threads() {
+        assert!(!worker_count_visible(ThreadChoice::Auto));
+        assert!(worker_count_visible(ThreadChoice::Explicit));
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetThreadChoice(ThreadChoice::Explicit));
+        assert_eq!(gui.options.shared.threads, ThreadChoice::Explicit);
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::Threads, "0".to_owned()),
+        );
+        assert!(gui.options_state.is_some(), "0 workers is invalid");
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::Threads, "2".to_owned()),
+        );
+        assert_eq!(gui.options_state, None);
+    }
+
+    #[test]
+    fn reset_options_restores_defaults_but_keeps_workspace_inputs() {
+        let mut gui = test_gui();
+        gui.options.image.quality = "42".to_owned();
+        gui.options.shared.threads = ThreadChoice::Explicit;
+        gui.extraction_audio.track = "3".to_owned();
+        let _task = update(&mut gui, Message::ResetOptions);
+        assert_eq!(gui.options, EncodingOptions::default());
+        assert_eq!(gui.extraction_audio, AudioOptionsDraft::default());
+
+        gui.workspace_tab = WorkspaceTab::Frames;
+        add_frames_sources(&mut gui, 1);
+        gui.frames.output_dir = "/tmp/out".to_owned();
+        gui.frames.format = ImageOutputFormat::Jpeg;
+        let _task = update(&mut gui, Message::ResetOptions);
+        assert_eq!(gui.frames.sources.len(), 1);
+        assert_eq!(gui.frames.output_dir, "/tmp/out");
+        assert_eq!(gui.frames.format, ImageOutputFormat::Png);
+
+        gui.workspace_tab = WorkspaceTab::Stack;
+        add_stack_sources(&mut gui, 1);
+        gui.stack.target = "out.gif".to_owned();
+        gui.stack.fps = "30".to_owned();
+        let _task = update(&mut gui, Message::ResetOptions);
+        assert_eq!(gui.stack.sources.len(), 1);
+        assert_eq!(gui.stack.target, "out.gif");
+        assert_eq!(gui.stack.fps, "15");
+    }
+
+    #[test]
+    fn resetting_convert_options_resyncs_the_toolbar_backend_and_keeps_codecs_legal() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Convert;
+        // The toolbar picker and the drawer picker can drift apart; Reset must
+        // bring both back to the drawer's default.
+        gui.backend = BackendChoice::Cpu;
+        gui.options.shared.backend = BackendChoice::Cpu;
+        gui.image_format = TargetFormat::Bmp;
+        gui.options.image.quality = "42".to_owned();
+        let _task = update(&mut gui, Message::ResetOptions);
+        assert_eq!(gui.options.shared.backend, BackendChoice::Auto);
+        assert_eq!(gui.backend, BackendChoice::Auto);
+        assert_eq!(gui.options, EncodingOptions::default());
+        assert_eq!(
+            gui.options_state, None,
+            "the reset defaults must stay legal for the active format"
+        );
+    }
+
+    #[test]
+    fn reset_fx_restores_default_fields() {
+        let mut gui = test_gui();
+        gui.fx.scale = "640x480".to_owned();
+        gui.fx.volume = "2".to_owned();
+        let _task = update(&mut gui, Message::ResetFx);
+        assert_eq!(gui.fx, FxDraft::default());
+        assert_eq!(gui.fx_state, FxValidationState::Idle);
+    }
+
+    #[test]
+    fn frames_and_stack_drawers_validate_live() {
+        let frames = FramesDraft {
+            selection: FramesSelectionChoice::TargetFps,
+            fps: "not-a-number".to_owned(),
+            ..FramesDraft::default()
+        };
+        assert!(frames_options_error(&frames).is_some());
+        let fixed = FramesDraft {
+            fps: "30".to_owned(),
+            ..frames
+        };
+        assert_eq!(frames_options_error(&fixed), None);
+
+        let stack = StackDraft {
+            fps: "0".to_owned(),
+            ..StackDraft::default()
+        };
+        assert!(stack_options_error(&stack).is_some());
+        let fixed = StackDraft {
+            fps: "15".to_owned(),
+            ..stack
+        };
+        assert_eq!(stack_options_error(&fixed), None);
+        let invalid_quality = StackDraft {
+            quality: "101".to_owned(),
+            ..fixed
+        };
+        assert!(stack_options_error(&invalid_quality).is_some());
+    }
+
+    #[test]
+    fn workspace_drawers_render_on_every_tab_with_errors_and_values() {
+        let mut gui = test_gui();
+        gui.options_open = true;
+        gui.fx_open = true;
+        gui.hw_open = true;
+        for tab in WorkspaceTab::ALL {
+            gui.workspace_tab = tab;
+            {
+                let _element = view(&gui);
+            }
+        }
+        gui.workspace_tab = WorkspaceTab::Frames;
+        gui.frames.selection = FramesSelectionChoice::TargetFps;
+        gui.frames.fps = "nan".to_owned();
+        gui.frames.threads = ThreadChoice::Explicit;
+        gui.frames.threads_value = "0".to_owned();
+        {
+            let _element = view(&gui);
+        }
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack.threads = ThreadChoice::Explicit;
+        gui.stack.threads_value = "0".to_owned();
+        {
+            let _element = view(&gui);
+        }
+    }
+
+    #[test]
+    fn workspace_multi_select_uses_plain_ctrl_and_shift_semantics() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        add_frames_sources(&mut gui, 4);
+        let _task = update(&mut gui, Message::FramesSelectRow(1));
+        assert_eq!(gui.frames_selected, BTreeSet::from([1]));
+        assert_eq!(gui.frames_anchor, Some(1));
+
+        let _task = update(
+            &mut gui,
+            Message::ModifiersChanged(keyboard::Modifiers::CTRL),
+        );
+        let _task = update(&mut gui, Message::FramesSelectRow(3));
+        assert_eq!(gui.frames_selected, BTreeSet::from([1, 3]));
+        assert_eq!(gui.frames_anchor, Some(3));
+
+        let _task = update(
+            &mut gui,
+            Message::ModifiersChanged(keyboard::Modifiers::SHIFT),
+        );
+        let _task = update(&mut gui, Message::FramesSelectRow(1));
+        assert_eq!(gui.frames_selected, BTreeSet::from([1, 2, 3]));
+        assert_eq!(gui.frames_anchor, Some(3), "shift keeps a valid anchor");
+
+        let _task = update(
+            &mut gui,
+            Message::ModifiersChanged(keyboard::Modifiers::default()),
+        );
+        let _task = update(&mut gui, Message::FramesSelectRow(0));
+        assert_eq!(gui.frames_selected, BTreeSet::from([0]));
+        assert_eq!(gui.frames_anchor, Some(0));
+    }
+
+    #[test]
+    fn stack_multi_select_delete_and_reorder_stay_index_synced() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Stack;
+        add_stack_sources(&mut gui, 3);
+        gui.stack_selected = BTreeSet::from([0, 2]);
+        gui.stack_anchor = Some(0);
+
+        let _task = update(&mut gui, Message::StackMoveDown(0));
+        assert_eq!(gui.stack_selected, BTreeSet::from([1, 2]));
+        assert_eq!(gui.stack_anchor, Some(1));
+
+        let _task = update(&mut gui, Message::StackMoveUp(1));
+        assert_eq!(gui.stack_selected, BTreeSet::from([0, 2]));
+        assert_eq!(gui.stack_anchor, Some(0));
+
+        // A boundary move changes nothing.
+        let before = gui.stack.sources.clone();
+        let _task = update(&mut gui, Message::StackMoveUp(0));
+        assert_eq!(gui.stack.sources, before);
+
+        // Delete removes the selected rows and shifts the remaining indices.
+        let _task = update(&mut gui, Message::QueueDeleteSelected);
+        assert_eq!(gui.stack.sources.len(), 1);
+        assert!(gui.stack_selected.is_empty());
+        assert_eq!(gui.stack_anchor, None);
+    }
+
+    #[test]
+    fn remove_selected_frames_and_right_click_keep_indices_consistent() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        add_frames_sources(&mut gui, 4);
+        gui.frames_selected = BTreeSet::from([1, 3]);
+        let _task = update(&mut gui, Message::FramesRemoveSelected);
+        assert_eq!(gui.frames.sources.len(), 2);
+        assert!(gui.frames_selected.is_empty());
+
+        // Right-click removes exactly one row and shifts a later selection.
+        gui.frames_selected = BTreeSet::from([1]);
+        let _task = update(&mut gui, Message::FramesRemoveSource(0));
+        assert_eq!(gui.frames.sources.len(), 1);
+        assert_eq!(gui.frames_selected, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn frames_folder_scan_is_generation_guarded_and_bounded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("clip_2.mp4"), b"")?;
+        std::fs::write(dir.path().join("clip_10.mkv"), b"")?;
+        std::fs::write(dir.path().join("notes.txt"), b"")?;
+
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderPicked(Some(dir.path().to_path_buf())),
+        );
+        assert!(gui.frames_status.contains("Scanning folder"));
+        let stale = gui.frames_folder_generation;
+
+        let scan = frames::scan_source_folder_with_limit(dir.path(), frames::MAX_FOLDER_ENTRIES)?;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderScanned {
+                generation: stale,
+                path: dir.path().to_path_buf(),
+                scanned: Ok(scan.clone()),
+            },
+        );
+        assert_eq!(gui.frames.sources.len(), 2);
+        assert!(gui.frames_status.contains("2 source(s) added"));
+
+        // Clear invalidates the in-flight scan: a late result cannot repopulate.
+        let _task = update(&mut gui, Message::FramesClearSources);
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderScanned {
+                generation: stale,
+                path: dir.path().to_path_buf(),
+                scanned: Ok(scan),
+            },
+        );
+        assert_eq!(gui.frames.sources, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn frames_start_waits_for_in_flight_folder_scans() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        std::fs::write(dir.path().join("clip.mp4"), b"")?;
+
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        add_frames_sources(&mut gui, 1);
+        gui.frames.output_dir = dir.path().to_string_lossy().into_owned();
+
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderPicked(Some(dir.path().to_path_buf())),
+        );
+        assert_eq!(gui.frames_pending_scans, 1);
+
+        let _task = update(&mut gui, Message::FramesStart);
+        assert!(!gui.frames_running);
+        assert_eq!(
+            gui.frames_status,
+            "Wait for folder scan to finish before extracting"
+        );
+
+        // The scan landing unblocks Start.
+        let scan = frames::scan_source_folder_with_limit(dir.path(), frames::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.frames_folder_generation;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderScanned {
+                generation,
+                path: dir.path().to_path_buf(),
+                scanned: Ok(scan),
+            },
+        );
+        assert_eq!(gui.frames_pending_scans, 0);
+        let _task = update(&mut gui, Message::FramesStart);
+        assert!(gui.frames_running, "{}", gui.frames_status);
+
+        // Clear drops an in-flight scan and resets the counter.
+        gui.frames_running = false;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderPicked(Some(dir.path().to_path_buf())),
+        );
+        assert_eq!(gui.frames_pending_scans, 1);
+        let _task = update(&mut gui, Message::FramesClearSources);
+        assert_eq!(gui.frames_pending_scans, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn progress_panel_polls_and_cancels_frames_and_stack_runs() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        gui.frames_running = true;
+        gui.frames_observer.on_progress(1, Some(2));
+        tick(&mut gui);
+        assert!((gui.frames_progress - 0.5).abs() < f32::EPSILON);
+
+        let _task = update(&mut gui, Message::FramesCancel);
+        assert!(gui.frames_observer.is_cancelled());
+        assert!(gui.frames_status.contains("Cancelling"));
+        let _task = update(
+            &mut gui,
+            Message::FramesFinished(Err("cancelled".to_owned())),
+        );
+        assert!(!gui.frames_running);
+        assert!(gui.frames_cancelled);
+        assert!(gui.frames_status.contains("cancelled"));
+
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack_running = true;
+        gui.stack_observer.on_progress(3, Some(4));
+        tick(&mut gui);
+        assert!((gui.stack_progress - 0.75).abs() < f32::EPSILON);
+        let _task = update(&mut gui, Message::StackCancel);
+        assert!(gui.stack_observer.is_cancelled());
+        let _task = update(
+            &mut gui,
+            Message::StackFinished(Err("cancelled".to_owned())),
+        );
+        assert!(!gui.stack_running);
+        assert!(gui.stack_cancelled);
+        assert!(gui.stack_status.contains("cancelled"));
+
+        // The shared panel renders for every workspace run state.
+        for tab in WorkspaceTab::ALL {
+            gui.workspace_tab = tab;
+            let _element = progress_panel(&gui);
+        }
+    }
+
+    #[test]
+    fn hardware_inspector_is_structured_and_compact() {
+        assert!((180.0..=200.0).contains(&HARDWARE_DRAWER_MAX_HEIGHT));
+        let failed = HardwareProbeReport::failed("no probe", true);
+        assert_ne!(hardware_cpu_fields(&failed), Vec::new());
+        assert_eq!(
+            hardware_adapter_fields(&failed),
+            vec![HardwareEntry::Field((
+                "Adapters",
+                "none detected".to_owned()
+            ))]
+        );
+        assert_eq!(
+            hardware_backend_fields(&failed),
+            vec![HardwareEntry::Field((
+                "Backends",
+                "none detected".to_owned()
+            ))]
+        );
+
+        let report = HardwareProbeReport {
+            cpu_model: "Test CPU".to_owned(),
+            architecture: "x86_64".to_owned(),
+            physical_cores: 8,
+            logical_threads: 16,
+            performance_cores: Some(4),
+            simd: "avx2".to_owned(),
+            total_memory: "16 GiB".to_owned(),
+            adapters: Vec::new(),
+            backends: Vec::new(),
+            nvenc_compiled: true,
+            error: None,
+        };
+        let cpu = hardware_cpu_fields(&report);
+        assert!(
+            cpu.iter()
+                .any(|(label, value)| *label == "Cores" && value.contains("8 physical"))
+        );
+        assert!(cpu.iter().any(|(label, _)| *label == "Perf cores"));
+        for (_, value) in &cpu {
+            assert!(value.len() <= 80, "unformatted long dump: {value}");
+        }
+
+        let mut gui = test_gui();
+        gui.hw_report = report;
+        gui.hw_open = true;
+        let _task = update(&mut gui, Message::ToggleHardware);
+        assert!(!gui.hw_open);
+        let _element = view(&gui);
+    }
+
+    /// Report with two adapters and two backends for the grouped-entry tests.
+    fn grouped_hardware_report() -> HardwareProbeReport {
+        use crate::model::{GpuAdapterReport, GpuBackendReport};
+
+        HardwareProbeReport {
+            cpu_model: "Test CPU".to_owned(),
+            architecture: "x86_64".to_owned(),
+            physical_cores: 8,
+            logical_threads: 16,
+            performance_cores: None,
+            simd: "avx2".to_owned(),
+            total_memory: "16 GiB".to_owned(),
+            adapters: vec![
+                GpuAdapterReport {
+                    name: "Test GPU".to_owned(),
+                    vendor: "NVIDIA".to_owned(),
+                    device_id: 0x1e87,
+                    driver: "nvidia".to_owned(),
+                    driver_info: "550.1".to_owned(),
+                },
+                GpuAdapterReport {
+                    name: "Second GPU".to_owned(),
+                    vendor: "AMD".to_owned(),
+                    device_id: 0x73bf,
+                    driver: "amdgpu".to_owned(),
+                    driver_info: String::new(),
+                },
+            ],
+            backends: vec![
+                GpuBackendReport {
+                    backend: "nvenc".to_owned(),
+                    capability: "encode".to_owned(),
+                    supports_encode: true,
+                    supports_decode: false,
+                    device_name: "Test GPU".to_owned(),
+                    evidence: "driver query".to_owned(),
+                    compiled_in: true,
+                },
+                GpuBackendReport {
+                    backend: "vaapi".to_owned(),
+                    capability: "decode".to_owned(),
+                    supports_encode: false,
+                    supports_decode: true,
+                    device_name: String::new(),
+                    evidence: String::new(),
+                    compiled_in: false,
+                },
+            ],
+            nvenc_compiled: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn hardware_adapters_and_backends_render_as_grouped_entries() {
+        let report = grouped_hardware_report();
+        // One grouped two-line entry per adapter, never five flat lines.
+        let adapters = hardware_adapter_fields(&report);
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(
+            adapters[0],
+            HardwareEntry::Adapter(HardwareAdapterEntry {
+                name: "Test GPU".to_owned(),
+                details: "NVIDIA · 0x1e87 · nvidia (550.1)".to_owned(),
+            })
+        );
+        assert_eq!(
+            adapters[1],
+            HardwareEntry::Adapter(HardwareAdapterEntry {
+                name: "Second GPU".to_owned(),
+                details: "AMD · 0x73bf · amdgpu".to_owned(),
+            })
+        );
+        // One grouped entry per backend, with its flags kept structured.
+        let backends = hardware_backend_fields(&report);
+        assert_eq!(backends.len(), 2);
+        assert_eq!(
+            backends[0],
+            HardwareEntry::Backend(HardwareBackendEntry {
+                backend: "nvenc".to_owned(),
+                capability: "encode".to_owned(),
+                supports_encode: true,
+                supports_decode: false,
+                compiled_in: true,
+                details: "Test GPU · driver query".to_owned(),
+            })
+        );
+        assert_eq!(
+            backends[1],
+            HardwareEntry::Backend(HardwareBackendEntry {
+                backend: "vaapi".to_owned(),
+                capability: "decode".to_owned(),
+                supports_encode: false,
+                supports_decode: true,
+                compiled_in: false,
+                details: String::new(),
+            })
+        );
+        // Structured lines: never one raw dump of every fact, and every
+        // grouped block stays at most two lines.
+        for entry in adapters.iter().chain(&backends) {
+            let lines: Vec<&str> = match entry {
+                HardwareEntry::Field((_, value)) => vec![value.as_str()],
+                HardwareEntry::Adapter(adapter) => {
+                    vec![adapter.name.as_str(), adapter.details.as_str()]
+                }
+                HardwareEntry::Backend(backend) => {
+                    vec![backend.backend.as_str(), backend.details.as_str()]
+                }
+            };
+            assert!(lines.len() <= 2, "grouped entries stay compact");
+            for line in lines {
+                assert!(!line.contains('\n'), "a line must not embed a newline");
+                assert!(line.len() <= 80, "unformatted long dump: {line}");
+            }
+        }
     }
 }
