@@ -803,6 +803,17 @@ impl fmt::Display for TargetFormat {
     }
 }
 
+/// Why a Frames or Stack worker stopped early.
+///
+/// Classified at the execution boundary from the pipeline's own cancellation
+/// error variant, never from a GUI-side flag: a probe or encoding error raised
+/// after Cancel still reaches the user as a failure with its diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceRunError {
+    Cancelled,
+    Failed(String),
+}
+
 /// Lifecycle of one job. Failures keep their message for the status column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobStatus {
