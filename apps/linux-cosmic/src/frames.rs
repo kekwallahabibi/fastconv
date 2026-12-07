@@ -16,8 +16,9 @@ use fastconv_domain::{
     FrameExtractionReport, FrameRange, FrameSelection, HardwareBackend, ImageCompression,
     ImageOutputFormat, ImageQuality, VideoContainerFormat, u64_to_f64,
 };
-use fastconv_pipeline::ExecutionObserver;
+use fastconv_pipeline::{ExecutionObserver, PipelineError};
 
+use crate::model::WorkspaceRunError;
 use crate::options::{ThreadChoice, parse_threads};
 
 /// Upper bound on sources held by one Frames draft. Keeps the plan and its
@@ -741,7 +742,7 @@ impl FramesDraft {
     pub fn execute_with_observer(
         &self,
         observer: &crate::runner::GuiExecutionObserver,
-    ) -> Result<FramesCompletion, String> {
+    ) -> Result<FramesCompletion, WorkspaceRunError> {
         self.execute_with(observer)
     }
 
@@ -750,8 +751,11 @@ impl FramesDraft {
     /// The observer decides how much progress work the pipeline pays for: a
     /// [`fastconv_pipeline::NoopObserver`] reports `is_active() == false`, so
     /// no per-frame progress bookkeeping happens at all.
-    fn execute_with<O: ExecutionObserver>(&self, observer: &O) -> Result<FramesCompletion, String> {
-        let prepared = self.validate()?;
+    fn execute_with<O: ExecutionObserver>(
+        &self,
+        observer: &O,
+    ) -> Result<FramesCompletion, WorkspaceRunError> {
+        let prepared = self.validate().map_err(WorkspaceRunError::Failed)?;
         let started = Instant::now();
         let mut frames = 0_u64;
         let mut bytes = 0_u64;
@@ -784,10 +788,15 @@ impl FramesDraft {
                 prepared.threads,
                 prepared.backend,
             )
-            .map_err(|error| format!("{}: {error}", source.display()))?;
+            .map_err(|error| WorkspaceRunError::Failed(format!("{}: {error}", source.display())))?;
             let report: FrameExtractionReport =
                 fastconv_pipeline::execute_frame_extraction_with_observer(&plan, &source_observer)
-                    .map_err(|error| format!("{}: {error}", source.display()))?;
+                    .map_err(|error| match error {
+                        PipelineError::Cancelled => WorkspaceRunError::Cancelled,
+                        other => {
+                            WorkspaceRunError::Failed(format!("{}: {other}", source.display()))
+                        }
+                    })?;
             frames_base = frames_base.saturating_add(source_observer.max_completed());
             frames = frames.saturating_add(report.frames_extracted().get());
             bytes = bytes.saturating_add(report.total_output_bytes().get());
@@ -829,7 +838,13 @@ impl FramesDraft {
     ///
     /// See [`Self::execute_with_observer`].
     pub fn execute(&self) -> Result<FramesCompletion, String> {
+        // The no-op observer never cancels, but flatten the typed error so
+        // callers without a cancel path keep a plain diagnostic.
         self.execute_with(&fastconv_pipeline::NoopObserver)
+            .map_err(|error| match error {
+                WorkspaceRunError::Cancelled => "frame extraction cancelled".to_owned(),
+                WorkspaceRunError::Failed(message) => message,
+            })
     }
 }
 

@@ -17,6 +17,7 @@ use fastconv_domain::{
     u64_to_f64,
 };
 
+use crate::model::WorkspaceRunError;
 use crate::options::{ThreadChoice, parse_threads};
 
 /// Upper bound on frames held by one Stack draft.
@@ -392,12 +393,20 @@ impl StackDraft {
         let sources = std::mem::take(&mut self.sources);
         let target = std::mem::take(&mut self.target);
         let picked_target = self.picked_target.take();
+        // The destination was resolved against the current container.
+        // Restoring the default GIF would silently retarget e.g.
+        // `/out/clip.mp4` to `/out/clip.gif`, a path the overwrite guard
+        // (picker results only) never checked.
+        let container = self.container;
         *self = Self {
             sources,
             target,
             picked_target,
             ..Self::default()
         };
+        // Re-derive the codec and rate control for the kept container with
+        // the same clamping rules as an explicit container change.
+        self.set_container(container);
     }
 
     /// Change the output container, clamping the codec and rate control to
@@ -613,17 +622,17 @@ impl StackDraft {
     pub fn execute_with_observer(
         &self,
         observer: &crate::runner::GuiExecutionObserver,
-    ) -> Result<StackCompletion, String> {
-        let prepared = self.validate()?;
+    ) -> Result<StackCompletion, WorkspaceRunError> {
+        let prepared = self.validate().map_err(WorkspaceRunError::Failed)?;
         // The GUI commits an explicit image list. A path that turned into a
         // directory after intake must never reach the probe's singleton-
         // directory expansion, which has no GUI entry or frame cap. Recheck at
         // the execution boundary, after the picker/worker handoff.
         if let Some(directory) = prepared.sources.iter().find(|source| source.is_dir()) {
-            return Err(format!(
+            return Err(WorkspaceRunError::Failed(format!(
                 "stack source '{}' is a directory; add its images with Add folder",
                 directory.display()
-            ));
+            )));
         }
         let started = Instant::now();
         let plan = fastconv_probe::prepare_frame_sequence(
@@ -638,9 +647,12 @@ impl StackDraft {
             prepared.backend,
             fastconv_pipeline::nvenc_compiled_in(),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| WorkspaceRunError::Failed(error.to_string()))?;
         let report = fastconv_pipeline::execute_frame_sequence_with_observer(&plan, observer)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                fastconv_pipeline::PipelineError::Cancelled => WorkspaceRunError::Cancelled,
+                other => WorkspaceRunError::Failed(other.to_string()),
+            })?;
         let elapsed = started.elapsed();
         let backend = match (report.backend(), report.hardware_device()) {
             (HardwareBackend::Cpu, _) => "cpu".to_owned(),
@@ -669,6 +681,10 @@ impl StackDraft {
     /// See [`Self::execute_with_observer`].
     pub fn execute(&self) -> Result<StackCompletion, String> {
         self.execute_with_observer(&crate::runner::GuiExecutionObserver::new())
+            .map_err(|error| match error {
+                WorkspaceRunError::Cancelled => "stack encoding cancelled".to_owned(),
+                WorkspaceRunError::Failed(message) => message,
+            })
     }
 }
 
@@ -753,6 +769,24 @@ mod tests {
         assert_eq!(draft.quality, "80");
         assert_eq!(draft.backend, BackendChoice::Auto);
         assert_eq!(VideoContainerFormat::ALL.len(), 12);
+    }
+
+    #[test]
+    fn reset_options_keeps_the_resolved_container_and_destination() {
+        let mut draft = StackDraft {
+            target: "/out/clip.mp4".to_owned(),
+            ..StackDraft::default()
+        };
+        draft.set_container(VideoContainerFormat::Mp4);
+        draft.quality = "42".to_owned();
+        draft.reset_options();
+        assert_eq!(draft.container, VideoContainerFormat::Mp4);
+        assert_eq!(
+            draft.vcodec,
+            VideoContainerFormat::Mp4.default_video_codec()
+        );
+        assert_eq!(draft.target, "/out/clip.mp4");
+        assert_eq!(draft.quality, "80");
     }
 
     #[test]

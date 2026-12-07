@@ -1,7 +1,7 @@
 //! Full `iced 0.14` Elm application: top action bar, sidebar rail, job table,
 //! progress bar and the FX drawer. All decisions live in headless modules.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,8 +25,8 @@ use crate::fx_bridge;
 use crate::icons;
 use crate::model::{
     BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, HardwareProbeReport, JobEntry,
-    JobMediaKind, JobStatus, SidebarFilter, TargetFormat, WorkspaceTab, max_chars_for_width,
-    truncate_end, truncate_middle,
+    JobMediaKind, JobStatus, SidebarFilter, TargetFormat, WorkspaceRunError, WorkspaceTab,
+    max_chars_for_width, truncate_end, truncate_middle,
 };
 use crate::options::{
     AudioBitDepthChoice, AudioCodecChoice, AudioOptionsDraft, AudioRateMode, ChromaChoice,
@@ -189,7 +189,7 @@ pub enum Message {
     FramesRemoveSelected,
     FramesStart,
     FramesCancel,
-    FramesFinished(Result<FramesCompletion, String>),
+    FramesFinished(Result<FramesCompletion, WorkspaceRunError>),
     // Stack tab.
     StackAddFiles,
     StackFilesPicked(Option<Vec<PathBuf>>),
@@ -230,7 +230,7 @@ pub enum Message {
     StackSetBackend(StackBackendChoice),
     StackStart,
     StackCancel,
-    StackFinished(Result<StackCompletion, String>),
+    StackFinished(Result<StackCompletion, WorkspaceRunError>),
 }
 
 /// Application state. Only display/selection concerns live here.
@@ -318,8 +318,11 @@ pub struct Gui {
     /// Selected Frames source indices and the Shift-click anchor.
     frames_selected: BTreeSet<usize>,
     frames_anchor: Option<usize>,
-    /// Set by Cancel so the finished run reports "cancelled", not "failed".
+    /// Set by Cancel for interim status; the final result comes from the
+    /// worker's typed outcome, never from this flag.
     frames_cancelled: bool,
+    /// Start-snapshot bookkeeping so rows added during a run stay unprocessed.
+    frames_run: WorkspaceRunState,
     /// Invalidates source-folder scans already in flight when the list is cleared.
     frames_folder_generation: u64,
     /// Folder scans still in flight; Start waits until they have landed.
@@ -335,8 +338,11 @@ pub struct Gui {
     /// Selected Stack frame indices and the Shift-click anchor.
     stack_selected: BTreeSet<usize>,
     stack_anchor: Option<usize>,
-    /// Set by Cancel so the finished run reports "cancelled", not "failed".
+    /// Set by Cancel for interim status; the final result comes from the
+    /// worker's typed outcome, never from this flag.
     stack_cancelled: bool,
+    /// Start-snapshot bookkeeping so rows added during a run stay unprocessed.
+    stack_run: WorkspaceRunState,
     /// Invalidates folder scans already in flight when the frame list is cleared.
     stack_folder_generation: u64,
     /// Ordering for Stack intake: `seq` is the next request number handed out,
@@ -852,6 +858,7 @@ impl Gui {
             frames_selected: BTreeSet::new(),
             frames_anchor: None,
             frames_cancelled: false,
+            frames_run: WorkspaceRunState::default(),
             frames_folder_generation: 0,
             frames_pending_scans: 0,
             stack: StackDraft::default(),
@@ -863,6 +870,7 @@ impl Gui {
             stack_selected: BTreeSet::new(),
             stack_anchor: None,
             stack_cancelled: false,
+            stack_run: WorkspaceRunState::default(),
             stack_folder_generation: 0,
             stack_intake_seq: 0,
             stack_intake_next: 0,
@@ -1829,7 +1837,9 @@ fn frames_execution_task(observer: GuiExecutionObserver, draft: FramesDraft) -> 
             match tokio::task::spawn_blocking(move || draft.execute_with_observer(&observer)).await
             {
                 Ok(result) => result,
-                Err(error) => Err(format!("frame extraction task failed: {error}")),
+                Err(error) => Err(WorkspaceRunError::Failed(format!(
+                    "frame extraction task failed: {error}"
+                ))),
             }
         },
         Message::FramesFinished,
@@ -1843,7 +1853,9 @@ fn stack_execution_task(observer: GuiExecutionObserver, draft: StackDraft) -> Ta
             match tokio::task::spawn_blocking(move || draft.execute_with_observer(&observer)).await
             {
                 Ok(result) => result,
-                Err(error) => Err(format!("stack encoding task failed: {error}")),
+                Err(error) => Err(WorkspaceRunError::Failed(format!(
+                    "stack encoding task failed: {error}"
+                ))),
             }
         },
         Message::StackFinished,
@@ -2127,33 +2139,102 @@ impl WorkspaceItemStatus {
     }
 }
 
-/// Row status of the Frames source list, derived from the run state.
-fn frames_item_status(state: &Gui) -> WorkspaceItemStatus {
-    if state.frames_running {
-        WorkspaceItemStatus::Running
-    } else if state.frames_cancelled {
-        WorkspaceItemStatus::Cancelled
-    } else if state.frames_report.is_some() {
-        WorkspaceItemStatus::Completed
-    } else if state.frames_status.starts_with("Frames failed") {
-        WorkspaceItemStatus::Failed
-    } else {
-        WorkspaceItemStatus::Queued
+/// Terminal outcome of the last finished workspace run, for row display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceRunOutcome {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Start-snapshot bookkeeping for one Frames/Stack workspace.
+///
+/// A run executes a clone of the draft taken at Start. The table re-renders
+/// from the live draft, so without this snapshot a source added mid-run would
+/// inherit the run's outcome just because it happens to be in the list.
+#[derive(Clone, Debug, Default)]
+struct WorkspaceRunState {
+    /// Multiset of the sources the current or last run started with.
+    snapshot: HashMap<PathBuf, usize>,
+    /// Terminal outcome of the last finished run (`None` before any run).
+    outcome: Option<WorkspaceRunOutcome>,
+}
+
+impl WorkspaceRunState {
+    /// Record a run starting over exactly `sources`.
+    fn begin(&mut self, sources: &[PathBuf]) {
+        self.snapshot.clear();
+        for source in sources {
+            *self.snapshot.entry(source.clone()).or_default() += 1;
+        }
+        self.outcome = None;
+    }
+
+    /// Drop one occurrence of a source the user removed from the list.
+    fn forget(&mut self, source: &Path) {
+        if let Some(count) = self.snapshot.get_mut(source) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// Reset after the list was cleared.
+    fn reset(&mut self) {
+        self.snapshot.clear();
+        self.outcome = None;
     }
 }
 
-/// Row status of the Stack frame list, derived from the run state.
-fn stack_item_status(state: &Gui) -> WorkspaceItemStatus {
+/// Consume one snapshot occurrence for `source`, in list order so duplicate
+/// rows are covered deterministically.
+fn take_snapshot_source(remaining: &mut HashMap<PathBuf, usize>, source: &Path) -> bool {
+    match remaining.get_mut(source) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Row status of one Frames source row. `covered` says the row was part of
+/// the current or last run's Start snapshot; rows added afterwards stay
+/// [`WorkspaceItemStatus::Queued`].
+fn frames_item_status(state: &Gui, covered: bool) -> WorkspaceItemStatus {
+    if !covered {
+        return WorkspaceItemStatus::Queued;
+    }
+    if state.frames_running {
+        return WorkspaceItemStatus::Running;
+    }
+    match state.frames_run.outcome {
+        // A completed run shows Done only while its report is the current
+        // one; option changes clear the report exactly as before.
+        Some(WorkspaceRunOutcome::Completed) if state.frames_report.is_some() => {
+            WorkspaceItemStatus::Completed
+        }
+        Some(WorkspaceRunOutcome::Cancelled) => WorkspaceItemStatus::Cancelled,
+        Some(WorkspaceRunOutcome::Failed) => WorkspaceItemStatus::Failed,
+        // Completed without a current report, and no run at all: the row
+        // carries no finished outcome.
+        _ => WorkspaceItemStatus::Queued,
+    }
+}
+
+/// Row status of one Stack frame row; see [`frames_item_status`].
+fn stack_item_status(state: &Gui, covered: bool) -> WorkspaceItemStatus {
+    if !covered {
+        return WorkspaceItemStatus::Queued;
+    }
     if state.stack_running {
-        WorkspaceItemStatus::Running
-    } else if state.stack_cancelled {
-        WorkspaceItemStatus::Cancelled
-    } else if state.stack_report.is_some() {
-        WorkspaceItemStatus::Completed
-    } else if state.stack_status.starts_with("Stack failed") {
-        WorkspaceItemStatus::Failed
-    } else {
-        WorkspaceItemStatus::Queued
+        return WorkspaceItemStatus::Running;
+    }
+    match state.stack_run.outcome {
+        Some(WorkspaceRunOutcome::Completed) if state.stack_report.is_some() => {
+            WorkspaceItemStatus::Completed
+        }
+        Some(WorkspaceRunOutcome::Cancelled) => WorkspaceItemStatus::Cancelled,
+        Some(WorkspaceRunOutcome::Failed) => WorkspaceItemStatus::Failed,
+        _ => WorkspaceItemStatus::Queued,
     }
 }
 
@@ -2171,7 +2252,11 @@ fn remove_selected_frames(state: &mut Gui) {
     let indices: Vec<usize> = state.frames_selected.iter().rev().copied().collect();
     let removed = indices.len();
     for index in indices {
-        state.frames.remove_source(index);
+        if let Some(source) = state.frames.sources.get(index).cloned()
+            && state.frames.remove_source(index)
+        {
+            state.frames_run.forget(&source);
+        }
         remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
     }
     state.frames_report = None;
@@ -2187,7 +2272,11 @@ fn remove_selected_stack(state: &mut Gui) {
     let indices: Vec<usize> = state.stack_selected.iter().rev().copied().collect();
     let removed = indices.len();
     for index in indices {
-        state.stack.remove(index);
+        if let Some(source) = state.stack.sources.get(index).cloned()
+            && state.stack.remove(index)
+        {
+            state.stack_run.forget(&source);
+        }
         remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
     }
     state.stack_report = None;
@@ -2380,11 +2469,9 @@ fn apply_option_text(state: &mut Gui, field: OptionField, value: String) {
     let options = &mut state.options;
     match field {
         OptionField::Threads => {
-            options.shared.threads = if value.trim().is_empty() {
-                ThreadChoice::Auto
-            } else {
-                ThreadChoice::Explicit
-            };
+            // The mode is owned by SetThreadChoice: deleting the last digit
+            // must not hide the field the user is still editing. An empty
+            // Fixed value is a validation error, not a mode change.
             options.shared.threads_value = value;
         }
         OptionField::ImageQuality => options.image.quality = value,
@@ -2872,6 +2959,14 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     // and the reset defaults must stay legal for the active
                     // format (e.g. no audio fields on an animation container).
                     state.backend = state.options.shared.backend;
+                    // Queued rows still hold the backend they were created
+                    // with; the toolbar reset must reach them too, or a queued
+                    // NVENC image job keeps failing validation at Start.
+                    for job in &mut state.jobs {
+                        if job.status == JobStatus::Queued {
+                            job.backend = state.backend;
+                        }
+                    }
                     let scope = state.active_format_scope();
                     let format = state.format_for_kind(scope);
                     clamp_options_for_format(&mut state.options, scope, format);
@@ -2879,13 +2974,22 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 WorkspaceTab::Frames => {
                     state.frames.reset_options();
                     state.frames_report = None;
-                    state.frames_cancelled = false;
+                    // While a run is active its observer may already be
+                    // cancelled; clearing the flag here would misreport the
+                    // worker's real outcome later.
+                    if !state.frames_running {
+                        state.frames_cancelled = false;
+                        state.frames_run.outcome = None;
+                    }
                     "Frames options reset".clone_into(&mut state.frames_status);
                 }
                 WorkspaceTab::Stack => {
                     state.stack.reset_options();
                     state.stack_report = None;
-                    state.stack_cancelled = false;
+                    if !state.stack_running {
+                        state.stack_cancelled = false;
+                        state.stack_run.outcome = None;
+                    }
                     "Stack options reset".clone_into(&mut state.stack_status);
                 }
             }
@@ -2895,6 +2999,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::ResetFx => {
             state.fx = FxDraft::default();
             state.refresh_fx();
+            // Clearing FX can resolve an Encoding conflict (e.g. Remux +
+            // Scale), so the open drawer's pill must re-validate as well.
+            state.refresh_options();
             Task::none()
         }
         Message::OptionText(field, value) => {
@@ -3266,6 +3373,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames_selected.clear();
             state.frames_anchor = None;
             state.frames_report = None;
+            state.frames_run.reset();
             // A finished run's cancelled/completed status must not linger on
             // the newly added sources; a running extraction keeps its state.
             if !state.frames_running {
@@ -3297,6 +3405,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames_cancelled = false;
             state.frames_report = None;
             state.frames_progress = 0.0;
+            state.frames_run.begin(&state.frames.sources);
             state.frames_observer = GuiExecutionObserver::new();
             "Extracting frames…".clone_into(&mut state.frames_status);
             frames_execution_task(state.frames_observer.clone(), state.frames.clone())
@@ -3311,21 +3420,26 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::FramesFinished(result) => {
             state.frames_running = false;
+            // The run is over: its interim cancel flag must not outlive it.
+            state.frames_cancelled = false;
             match result {
                 Ok(report) => {
-                    state.frames_cancelled = false;
+                    state.frames_run.outcome = Some(WorkspaceRunOutcome::Completed);
                     state.frames_progress = 1.0;
                     state.frames_status = report.summary();
                     state.frames_report = Some(report);
                 }
-                Err(error) => {
+                Err(WorkspaceRunError::Cancelled) => {
+                    state.frames_run.outcome = Some(WorkspaceRunOutcome::Cancelled);
                     state.frames_progress = 0.0;
                     state.frames_report = None;
-                    state.frames_status = if state.frames_cancelled {
-                        "Frames extraction cancelled".to_owned()
-                    } else {
-                        format!("Frames failed: {error}")
-                    };
+                    "Frames extraction cancelled".clone_into(&mut state.frames_status);
+                }
+                Err(WorkspaceRunError::Failed(error)) => {
+                    state.frames_run.outcome = Some(WorkspaceRunOutcome::Failed);
+                    state.frames_progress = 0.0;
+                    state.frames_report = None;
+                    state.frames_status = format!("Frames failed: {error}");
                 }
             }
             Task::none()
@@ -3469,6 +3583,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_selected.clear();
             state.stack_anchor = None;
             state.stack_report = None;
+            state.stack_run.reset();
             // A finished run's cancelled/completed status must not linger on
             // the newly added frames; a running encode keeps its state.
             if !state.stack_running {
@@ -3590,6 +3705,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_cancelled = false;
             state.stack_report = None;
             state.stack_progress = 0.0;
+            state.stack_run.begin(&state.stack.sources);
             state.stack_observer = GuiExecutionObserver::new();
             "Encoding stack…".clone_into(&mut state.stack_status);
             stack_execution_task(state.stack_observer.clone(), state.stack.clone())
@@ -3604,21 +3720,26 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::StackFinished(result) => {
             state.stack_running = false;
+            // The run is over: its interim cancel flag must not outlive it.
+            state.stack_cancelled = false;
             match result {
                 Ok(report) => {
-                    state.stack_cancelled = false;
+                    state.stack_run.outcome = Some(WorkspaceRunOutcome::Completed);
                     state.stack_progress = 1.0;
                     state.stack_status = report.summary();
                     state.stack_report = Some(report);
                 }
-                Err(error) => {
+                Err(WorkspaceRunError::Cancelled) => {
+                    state.stack_run.outcome = Some(WorkspaceRunOutcome::Cancelled);
                     state.stack_progress = 0.0;
                     state.stack_report = None;
-                    state.stack_status = if state.stack_cancelled {
-                        "Stack encoding cancelled".to_owned()
-                    } else {
-                        format!("Stack failed: {error}")
-                    };
+                    "Stack encoding cancelled".clone_into(&mut state.stack_status);
+                }
+                Err(WorkspaceRunError::Failed(error)) => {
+                    state.stack_run.outcome = Some(WorkspaceRunOutcome::Failed);
+                    state.stack_progress = 0.0;
+                    state.stack_report = None;
+                    state.stack_status = format!("Stack failed: {error}");
                 }
             }
             Task::none()
@@ -4213,6 +4334,22 @@ fn workspace_start_button(
     }
 }
 
+/// Short validation reason beside a disabled Start button.
+///
+/// While the options drawer is closed the pill that normally carries the
+/// error is not visible, so a disabled Start would give no reason at all.
+fn start_hint(error: &str) -> Element<'static, Message> {
+    tooltip(
+        text(truncate_end(error, 48))
+            .size(11)
+            .color(theme::ERROR)
+            .wrapping(text::Wrapping::None),
+        full_text_tooltip(error.to_owned()),
+        tooltip::Position::FollowCursor,
+    )
+    .into()
+}
+
 /// `Remove` / `Remove (N)` danger control shared by every toolbar.
 fn workspace_remove_button(count: usize, message: Message) -> Element<'static, Message> {
     let label = if count > 1 {
@@ -4316,10 +4453,10 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
             .style(theme::pick_list_style)
             .width(Length::Fixed(86.0)),
         );
-    let can_start = state.frames_pending_scans == 0
-        && !draft.sources.is_empty()
-        && frames_options_error(draft).is_none();
-    let actions = row![
+    let options_error = frames_options_error(draft);
+    let can_start =
+        state.frames_pending_scans == 0 && !draft.sources.is_empty() && options_error.is_none();
+    let mut actions = row![
         workspace_start_button(
             state.frames_running,
             can_start,
@@ -4331,6 +4468,12 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(12)
     .align_y(iced::alignment::Vertical::Center);
+    if !state.frames_running
+        && !state.options_open
+        && let Some(error) = &options_error
+    {
+        actions = actions.push(start_hint(error));
+    }
     let body: Element<'_, Message> = if toolbar_wraps(state.window_width) {
         column![
             left,
@@ -4355,8 +4498,8 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
 fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
     let draft = &state.stack;
     let intake_settled = state.stack_intake_next == state.stack_intake_seq;
-    let can_start =
-        intake_settled && !draft.sources.is_empty() && stack_options_error(draft).is_none();
+    let options_error = stack_options_error(draft);
+    let can_start = intake_settled && !draft.sources.is_empty() && options_error.is_none();
     let selectors = row![
         text("Format").size(13).color(theme::MUTED),
         pick_list(
@@ -4384,7 +4527,7 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(8)
     .align_y(iced::alignment::Vertical::Center);
-    let actions = row![
+    let mut actions = row![
         workspace_start_button(
             state.stack_running,
             can_start,
@@ -4396,6 +4539,12 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(12)
     .align_y(iced::alignment::Vertical::Center);
+    if !state.stack_running
+        && !state.options_open
+        && let Some(error) = &options_error
+    {
+        actions = actions.push(start_hint(error));
+    }
     let body: Element<'_, Message> = if toolbar_wraps(state.window_width) {
         column![
             selectors,
@@ -4708,16 +4857,21 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
     // processing label and percentage first and gives the status what is
     // left: a long status clips inside its own cell instead of squeezing the
     // label or the percentage out of the row.
-    let mut status_row = row![
+    // The status is a single clipped line: the full text (e.g. a long path
+    // conflict and its recovery instruction) stays readable on hover.
+    let status_text = status.to_owned();
+    let mut status_row = row![tooltip(
         container(
-            text(status)
+            text(status_text.clone())
                 .size(12)
                 .color(theme::MUTED)
                 .wrapping(text::Wrapping::None)
         )
         .width(Length::Fill)
-        .clip(true)
-    ]
+        .clip(true),
+        full_text_tooltip(status_text),
+        tooltip::Position::FollowCursor,
+    )]
     .spacing(8)
     .align_y(iced::alignment::Vertical::Center);
     if let Some(label) = processing {
@@ -4926,7 +5080,7 @@ fn workspace_rows(state: &Gui) -> Vec<WorkspaceRowData> {
     match state.workspace_tab {
         WorkspaceTab::Frames => {
             let draft = &state.frames;
-            let status = frames_item_status(state);
+            let mut remaining = state.frames_run.snapshot.clone();
             let output_dirs = draft.output_dirs();
             draft
                 .sources
@@ -4940,13 +5094,13 @@ fn workspace_rows(state: &Gui) -> Vec<WorkspaceRowData> {
                         .map_or_else(String::new, |dir| dir.display().to_string()),
                     format: draft.format.to_string(),
                     backend: draft.backend.label().to_owned(),
-                    status,
+                    status: frames_item_status(state, take_snapshot_source(&mut remaining, source)),
                 })
                 .collect()
         }
         WorkspaceTab::Stack => {
             let draft = &state.stack;
-            let status = stack_item_status(state);
+            let mut remaining = state.stack_run.snapshot.clone();
             let target = draft
                 .resolve_target()
                 .map_or_else(|_| draft.target.clone(), |path| path.display().to_string());
@@ -4959,7 +5113,7 @@ fn workspace_rows(state: &Gui) -> Vec<WorkspaceRowData> {
                     target: target.clone(),
                     format: draft.container.label().to_owned(),
                     backend: draft.backend.label().to_owned(),
-                    status,
+                    status: stack_item_status(state, take_snapshot_source(&mut remaining, source)),
                 })
                 .collect()
         }
@@ -5098,8 +5252,8 @@ fn validation_pill(label: String, error: bool) -> Element<'static, Message> {
     } else {
         theme::badge_muted
     };
-    container(
-        text(label)
+    let pill = container(
+        text(label.clone())
             .size(10)
             .color(if error { theme::ERROR } else { theme::MUTED })
             .wrapping(text::Wrapping::None),
@@ -5107,8 +5261,19 @@ fn validation_pill(label: String, error: bool) -> Element<'static, Message> {
     .padding([2, 7])
     .max_width(420.0)
     .clip(true)
-    .style(style)
-    .into()
+    .style(style);
+    // The pill is one clipped line: a long error (or two errors joined with
+    // " · ") stays fully readable on hover.
+    if error {
+        tooltip(
+            pill,
+            full_text_tooltip(label),
+            tooltip::Position::FollowCursor,
+        )
+        .into()
+    } else {
+        pill.into()
+    }
 }
 
 /// Header bar shared by the Encoding and FX drawers: title and validation
@@ -5323,6 +5488,17 @@ fn stack_options_error(draft: &StackDraft) -> Option<String> {
         errors.push(error);
     }
     if let Err(error) = draft.resolve_threads() {
+        errors.push(error);
+    }
+    // The same backend/codec check Start runs, so the pill never says Valid
+    // for a combination the execution boundary rejects (e.g. NVENC + GIF).
+    if let Err(error) = stack::validate_backend(
+        draft.backend,
+        draft.vcodec,
+        draft.container,
+        fastconv_pipeline::nvenc_compiled_in(),
+        None,
+    ) {
         errors.push(error);
     }
     (!errors.is_empty()).then(|| errors.join(" · "))
@@ -6363,6 +6539,7 @@ mod tests {
             frames_selected: BTreeSet::new(),
             frames_anchor: None,
             frames_cancelled: false,
+            frames_run: WorkspaceRunState::default(),
             frames_folder_generation: 0,
             frames_pending_scans: 0,
             stack: StackDraft::default(),
@@ -6374,6 +6551,7 @@ mod tests {
             stack_selected: BTreeSet::new(),
             stack_anchor: None,
             stack_cancelled: false,
+            stack_run: WorkspaceRunState::default(),
             stack_folder_generation: 0,
             stack_intake_seq: 0,
             stack_intake_next: 0,
@@ -6400,6 +6578,7 @@ mod tests {
         let _task = update(&mut gui, Message::ToggleOptions);
         assert!(gui.options_open);
         assert_eq!(gui.options_state, None);
+        let _task = update(&mut gui, Message::SetThreadChoice(ThreadChoice::Explicit));
         let _task = update(
             &mut gui,
             Message::OptionText(OptionField::Threads, "0".to_owned()),
@@ -6409,6 +6588,14 @@ mod tests {
             "0 workers must be rejected live"
         );
         assert!(!gui.can_start());
+        // Clearing the field keeps the Fixed mode: it is an invalid value,
+        // not a switch back to Auto.
+        let _task = update(
+            &mut gui,
+            Message::OptionText(OptionField::Threads, String::new()),
+        );
+        assert_eq!(gui.options.shared.threads, ThreadChoice::Explicit);
+        assert!(gui.options_state.is_some(), "empty Fixed value is invalid");
         let _task = update(
             &mut gui,
             Message::OptionText(OptionField::Threads, "2".to_owned()),
@@ -7850,7 +8037,7 @@ mod tests {
         gui.frames_progress = 0.5;
         let _task = update(
             &mut gui,
-            Message::FramesFinished(Err("decode failed".to_owned())),
+            Message::FramesFinished(Err(WorkspaceRunError::Failed("decode failed".to_owned()))),
         );
         assert_eq!(gui.frames_report, None);
         assert_eq!(gui.frames_progress, 0.0);
@@ -7882,13 +8069,60 @@ mod tests {
         assert!(gui.stack_status.contains("Encoded 3 frame(s)"));
         let convert_status = gui.status.clone();
         gui.stack_progress = 0.5;
-        let _task = update(&mut gui, Message::StackFinished(Err("no nvenc".to_owned())));
+        let _task = update(
+            &mut gui,
+            Message::StackFinished(Err(WorkspaceRunError::Failed("no nvenc".to_owned()))),
+        );
         assert_eq!(gui.stack_report, None);
         assert_eq!(gui.stack_progress, 0.0);
         assert!(gui.stack_status.contains("no nvenc"));
         assert_eq!(
             gui.status, convert_status,
             "Stack must not overwrite Convert"
+        );
+    }
+
+    #[test]
+    fn rows_added_during_a_run_never_inherit_its_outcome() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        gui.frames.output_dir = "/tmp/out".to_owned();
+        add_frames_sources(&mut gui, 1);
+        let _task = update(&mut gui, Message::FramesStart);
+        assert!(gui.frames_running, "{}", gui.frames_status);
+
+        // A source added mid-run is not part of the worker's snapshot.
+        gui.frames.add_sources([PathBuf::from("late.mp4")]);
+        gui.frames_running = false;
+        let _task = update(
+            &mut gui,
+            Message::FramesFinished(Ok(FramesCompletion {
+                frames_extracted: 1,
+                width: 2,
+                height: 2,
+                format: ImageOutputFormat::Png,
+                output_dir: PathBuf::from("/tmp/out"),
+                bytes: 16,
+                elapsed_ms: 1,
+                fps: 1.0,
+            })),
+        );
+        let statuses: Vec<_> = workspace_rows(&gui).iter().map(|row| row.status).collect();
+        assert_eq!(
+            statuses,
+            vec![WorkspaceItemStatus::Completed, WorkspaceItemStatus::Queued]
+        );
+
+        // Removing the processed row also drops it from the snapshot, so a
+        // later re-add of the same path cannot inherit the old outcome.
+        let _task = update(&mut gui, Message::FramesSelectRow(0));
+        let _task = update(&mut gui, Message::FramesRemoveSelected);
+        assert_eq!(
+            gui.frames_run
+                .snapshot
+                .get(Path::new("clip-0.mp4"))
+                .copied(),
+            Some(0)
         );
     }
 
@@ -9729,10 +9963,10 @@ mod tests {
         assert!(gui.frames_status.contains("Cancelling"));
         let _task = update(
             &mut gui,
-            Message::FramesFinished(Err("cancelled".to_owned())),
+            Message::FramesFinished(Err(WorkspaceRunError::Cancelled)),
         );
         assert!(!gui.frames_running);
-        assert!(gui.frames_cancelled);
+        assert_eq!(gui.frames_run.outcome, Some(WorkspaceRunOutcome::Cancelled));
         assert!(gui.frames_status.contains("cancelled"));
 
         gui.workspace_tab = WorkspaceTab::Stack;
@@ -9744,10 +9978,10 @@ mod tests {
         assert!(gui.stack_observer.is_cancelled());
         let _task = update(
             &mut gui,
-            Message::StackFinished(Err("cancelled".to_owned())),
+            Message::StackFinished(Err(WorkspaceRunError::Cancelled)),
         );
         assert!(!gui.stack_running);
-        assert!(gui.stack_cancelled);
+        assert_eq!(gui.stack_run.outcome, Some(WorkspaceRunOutcome::Cancelled));
         assert!(gui.stack_status.contains("cancelled"));
 
         // The shared panel renders for every workspace run state.
