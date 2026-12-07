@@ -1,7 +1,7 @@
 //! Full `iced 0.14` Elm application: top action bar, sidebar rail, job table,
 //! progress bar and the FX drawer. All decisions live in headless modules.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1915,6 +1915,7 @@ fn apply_stack_folder_scan(
     };
     let FolderScan { images, truncated } = scan;
     let outcome = state.stack.add_files(images);
+    state.stack_run.added(outcome.added);
     let note = stack_cap_note(outcome.capped, truncated);
     state.stack_report = None;
     if outcome.added == 0 {
@@ -1938,6 +1939,7 @@ fn apply_stack_folder_scan(
 fn commit_stack_files(state: &mut Gui, paths: Vec<PathBuf>) -> String {
     let count = paths.len();
     let outcome = state.stack.add_files(paths);
+    state.stack_run.added(outcome.added);
     state.stack_report = None;
     if count == 0 {
         "No image files selected".to_owned()
@@ -2150,49 +2152,59 @@ enum WorkspaceRunOutcome {
 /// Start-snapshot bookkeeping for one Frames/Stack workspace.
 ///
 /// A run executes a clone of the draft taken at Start. The table re-renders
-/// from the live draft, so without this snapshot a source added mid-run would
-/// inherit the run's outcome just because it happens to be in the list.
+/// from the live draft, so each row carries whether it existed at Start;
+/// sources added mid-run never inherit the run's outcome. The flag vector
+/// stays aligned with the live source list through every add, remove and
+/// reorder, so duplicate paths are tracked per occurrence.
 #[derive(Clone, Debug, Default)]
 struct WorkspaceRunState {
-    /// Multiset of the sources the current or last run started with.
-    snapshot: HashMap<PathBuf, usize>,
+    /// One flag per source row, aligned with the live list.
+    covered: Vec<bool>,
     /// Terminal outcome of the last finished run (`None` before any run).
     outcome: Option<WorkspaceRunOutcome>,
 }
 
 impl WorkspaceRunState {
-    /// Record a run starting over exactly `sources`.
-    fn begin(&mut self, sources: &[PathBuf]) {
-        self.snapshot.clear();
-        for source in sources {
-            *self.snapshot.entry(source.clone()).or_default() += 1;
-        }
+    /// Record a run starting over the current `rows`.
+    fn begin(&mut self, rows: usize) {
+        self.covered = vec![true; rows];
         self.outcome = None;
     }
 
-    /// Drop one occurrence of a source the user removed from the list.
-    fn forget(&mut self, source: &Path) {
-        if let Some(count) = self.snapshot.get_mut(source) {
-            *count = count.saturating_sub(1);
+    /// Extend the alignment after `count` rows were appended at the end.
+    fn added(&mut self, count: usize) {
+        self.covered.resize(self.covered.len() + count, false);
+    }
+
+    /// Follow a removal at `index`.
+    fn removed(&mut self, index: usize) {
+        if index < self.covered.len() {
+            self.covered.remove(index);
+        }
+    }
+
+    /// Follow a reorder that swapped `a` and `b`.
+    fn swapped(&mut self, a: usize, b: usize) {
+        if a < self.covered.len() && b < self.covered.len() {
+            self.covered.swap(a, b);
         }
     }
 
     /// Reset after the list was cleared.
     fn reset(&mut self) {
-        self.snapshot.clear();
+        self.covered.clear();
         self.outcome = None;
     }
-}
 
-/// Consume one snapshot occurrence for `source`, in list order so duplicate
-/// rows are covered deterministically.
-fn take_snapshot_source(remaining: &mut HashMap<PathBuf, usize>, source: &Path) -> bool {
-    match remaining.get_mut(source) {
-        Some(count) if *count > 0 => {
-            *count -= 1;
-            true
-        }
-        _ => false,
+    /// Whether the row at `index` existed when the run started. A misaligned
+    /// state (a mutation site that forgot to update it) never marks a row.
+    fn covers(&self, index: usize, rows: usize) -> bool {
+        debug_assert_eq!(
+            self.covered.len(),
+            rows,
+            "run state must stay aligned with the source list"
+        );
+        self.covered.len() == rows && self.covered.get(index).copied().unwrap_or(false)
     }
 }
 
@@ -2252,10 +2264,8 @@ fn remove_selected_frames(state: &mut Gui) {
     let indices: Vec<usize> = state.frames_selected.iter().rev().copied().collect();
     let removed = indices.len();
     for index in indices {
-        if let Some(source) = state.frames.sources.get(index).cloned()
-            && state.frames.remove_source(index)
-        {
-            state.frames_run.forget(&source);
+        if state.frames.remove_source(index) {
+            state.frames_run.removed(index);
         }
         remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
     }
@@ -2272,10 +2282,8 @@ fn remove_selected_stack(state: &mut Gui) {
     let indices: Vec<usize> = state.stack_selected.iter().rev().copied().collect();
     let removed = indices.len();
     for index in indices {
-        if let Some(source) = state.stack.sources.get(index).cloned()
-            && state.stack.remove(index)
-        {
-            state.stack_run.forget(&source);
+        if state.stack.remove(index) {
+            state.stack_run.removed(index);
         }
         remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
     }
@@ -2733,6 +2741,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         queue_frames_folder(state, path)
                     } else if frames::is_source_candidate(&path) {
                         let outcome = state.frames.add_sources([path.clone()]);
+                        state.frames_run.added(outcome.added);
                         state.frames_report = None;
                         state.frames_status = if outcome.capped > 0 {
                             format!(
@@ -3189,6 +3198,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 .collect();
             let count = accepted.len();
             let outcome = state.frames.add_sources(accepted);
+            state.frames_run.added(outcome.added);
             state.frames_report = None;
             state.frames_status = if count == 0 {
                 "No video or animated sources selected".to_owned()
@@ -3217,6 +3227,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 match scanned {
                     Ok(scan) => {
                         let outcome = state.frames.add_sources(scan.sources);
+                        state.frames_run.added(outcome.added);
                         let note = frames_cap_note(outcome.capped, scan.truncated);
                         state.frames_report = None;
                         state.frames_status = if outcome.added == 0 {
@@ -3243,6 +3254,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::FramesAddSource(path) => {
             if frames::is_source_candidate(&path) {
                 let outcome = state.frames.add_sources([path.clone()]);
+                state.frames_run.added(outcome.added);
                 state.frames_report = None;
                 state.frames_status = if outcome.capped > 0 {
                     format!(
@@ -3347,6 +3359,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::FramesRemoveSource(index) => {
             if state.frames.remove_source(index) {
+                state.frames_run.removed(index);
                 remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
                 state.frames_report = None;
                 "Frames source removed".clone_into(&mut state.frames_status);
@@ -3405,7 +3418,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames_cancelled = false;
             state.frames_report = None;
             state.frames_progress = 0.0;
-            state.frames_run.begin(&state.frames.sources);
+            state.frames_run.begin(state.frames.sources.len());
             state.frames_observer = GuiExecutionObserver::new();
             "Extracting frames…".clone_into(&mut state.frames_status);
             frames_execution_task(state.frames_observer.clone(), state.frames.clone())
@@ -3532,6 +3545,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::StackMoveUp(index) => {
             state.stack.move_up(index);
             if index > 0 && index < state.stack.sources.len() {
+                state.stack_run.swapped(index, index - 1);
                 swap_workspace_selection(
                     &mut state.stack_selected,
                     &mut state.stack_anchor,
@@ -3545,6 +3559,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::StackMoveDown(index) => {
             state.stack.move_down(index);
             if index.saturating_add(1) < state.stack.sources.len() {
+                state.stack_run.swapped(index, index + 1);
                 swap_workspace_selection(
                     &mut state.stack_selected,
                     &mut state.stack_anchor,
@@ -3572,6 +3587,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::StackRemoveSource(index) => {
             if state.stack.remove(index) {
+                state.stack_run.removed(index);
                 remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
                 state.stack_report = None;
                 "Stack frame removed".clone_into(&mut state.stack_status);
@@ -3705,7 +3721,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_cancelled = false;
             state.stack_report = None;
             state.stack_progress = 0.0;
-            state.stack_run.begin(&state.stack.sources);
+            state.stack_run.begin(state.stack.sources.len());
             state.stack_observer = GuiExecutionObserver::new();
             "Encoding stack…".clone_into(&mut state.stack_status);
             stack_execution_task(state.stack_observer.clone(), state.stack.clone())
@@ -5080,7 +5096,7 @@ fn workspace_rows(state: &Gui) -> Vec<WorkspaceRowData> {
     match state.workspace_tab {
         WorkspaceTab::Frames => {
             let draft = &state.frames;
-            let mut remaining = state.frames_run.snapshot.clone();
+            let rows = draft.sources.len();
             let output_dirs = draft.output_dirs();
             draft
                 .sources
@@ -5094,26 +5110,27 @@ fn workspace_rows(state: &Gui) -> Vec<WorkspaceRowData> {
                         .map_or_else(String::new, |dir| dir.display().to_string()),
                     format: draft.format.to_string(),
                     backend: draft.backend.label().to_owned(),
-                    status: frames_item_status(state, take_snapshot_source(&mut remaining, source)),
+                    status: frames_item_status(state, state.frames_run.covers(index, rows)),
                 })
                 .collect()
         }
         WorkspaceTab::Stack => {
             let draft = &state.stack;
-            let mut remaining = state.stack_run.snapshot.clone();
+            let rows = draft.sources.len();
             let target = draft
                 .resolve_target()
                 .map_or_else(|_| draft.target.clone(), |path| path.display().to_string());
             draft
                 .sources
                 .iter()
-                .map(|source| WorkspaceRowData {
+                .enumerate()
+                .map(|(index, source)| WorkspaceRowData {
                     name: file_name_or_path(source),
                     source: JobEntry::display_path(source),
                     target: target.clone(),
                     format: draft.container.label().to_owned(),
                     backend: draft.backend.label().to_owned(),
-                    status: stack_item_status(state, take_snapshot_source(&mut remaining, source)),
+                    status: stack_item_status(state, state.stack_run.covers(index, rows)),
                 })
                 .collect()
         }
@@ -8092,7 +8109,10 @@ mod tests {
         assert!(gui.frames_running, "{}", gui.frames_status);
 
         // A source added mid-run is not part of the worker's snapshot.
-        gui.frames.add_sources([PathBuf::from("late.mp4")]);
+        let _task = update(
+            &mut gui,
+            Message::FramesAddSource(PathBuf::from("late.mp4")),
+        );
         gui.frames_running = false;
         let _task = update(
             &mut gui,
@@ -8113,17 +8133,51 @@ mod tests {
             vec![WorkspaceItemStatus::Completed, WorkspaceItemStatus::Queued]
         );
 
-        // Removing the processed row also drops it from the snapshot, so a
+        // Removing the processed row drops only its own occurrence, so a
         // later re-add of the same path cannot inherit the old outcome.
         let _task = update(&mut gui, Message::FramesSelectRow(0));
         let _task = update(&mut gui, Message::FramesRemoveSelected);
-        assert_eq!(
-            gui.frames_run
-                .snapshot
-                .get(Path::new("clip-0.mp4"))
-                .copied(),
-            Some(0)
+        assert_eq!(gui.frames_run.covered, vec![false]);
+    }
+
+    #[test]
+    fn snapshot_membership_follows_each_row_occurrence() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        gui.frames.output_dir = "/tmp/out".to_owned();
+        add_frames_sources(&mut gui, 1);
+        let _task = update(&mut gui, Message::FramesStart);
+        assert!(gui.frames_running, "{}", gui.frames_status);
+
+        // A duplicate added mid-run is a separate occurrence; removing the
+        // new row must leave the running row covered.
+        let _task = update(
+            &mut gui,
+            Message::FramesAddSource(PathBuf::from("clip-0.mp4")),
         );
+        assert_eq!(gui.frames_run.covered, vec![true, false]);
+        let _task = update(&mut gui, Message::FramesRemoveSource(1));
+        assert_eq!(gui.frames_run.covered, vec![true]);
+        assert_eq!(workspace_rows(&gui)[0].status, WorkspaceItemStatus::Running);
+        gui.frames_running = false;
+    }
+
+    #[test]
+    fn stack_reorder_moves_snapshot_membership_with_the_row() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack.target = "/tmp/out.gif".to_owned();
+        add_stack_sources(&mut gui, 1);
+        let _task = update(&mut gui, Message::StackStart);
+        assert!(gui.stack_running, "{}", gui.stack_status);
+        let _task = update(
+            &mut gui,
+            Message::StackAddSource(PathBuf::from("frame-1.png")),
+        );
+        assert_eq!(gui.stack_run.covered, vec![true, false]);
+        let _task = update(&mut gui, Message::StackMoveDown(0));
+        assert_eq!(gui.stack_run.covered, vec![false, true]);
+        gui.stack_running = false;
     }
 
     #[test]
