@@ -1,9 +1,9 @@
 //! Embedded fastconv brand assets.
 //!
 //! Both PNGs ship inside the binary. Decoding happens exactly once per process:
-//! the header logo is a 1167x1827 raster, so re-decoding it in `view()` would
-//! allocate megabytes on every frame. Headless tests prove the embedded bytes
-//! always decode to a valid RGBA8 buffer.
+//! the header logo is a 256x256 raster, so re-decoding it in `view()` would
+//! allocate on every frame. Headless tests prove the embedded bytes always
+//! decode to a valid RGBA8 buffer.
 
 use std::io::Cursor;
 use std::sync::OnceLock;
@@ -162,9 +162,9 @@ mod tests {
     #[test]
     fn embedded_logo_decodes_to_rgba8() -> Result<(), String> {
         let raster = decode(LOGO_PNG)?;
-        assert_eq!(raster.width(), 1167);
-        assert_eq!(raster.height(), 1827);
-        let expected = 1167_usize * 1827 * 4;
+        assert_eq!(raster.width(), 256);
+        assert_eq!(raster.height(), 256);
+        let expected = 256_usize * 256 * 4;
         assert_eq!(raster.rgba().len(), expected);
         let opaque = raster
             .rgba()
@@ -174,6 +174,28 @@ mod tests {
             .filter(|p| p[3] > 0)
             .count();
         assert!(opaque > 0, "logo must contain visible pixels");
+
+        // The header logo is the bare mark on a transparent canvas: visible
+        // content must stay inside the bitmap and be centered on both axes.
+        let (min_x, min_y, max_x, max_y) = opaque_bounds(&raster);
+        assert!(
+            min_x > 0 && min_y > 0,
+            "transparent margin on the top/left ({min_x}, {min_y})"
+        );
+        assert!(
+            max_x < 255 && max_y < 255,
+            "transparent margin on the bottom/right ({max_x}, {max_y})"
+        );
+        let (left, right) = (min_x, 255 - max_x);
+        let (top, bottom) = (min_y, 255 - max_y);
+        assert!(
+            left.abs_diff(right) <= 1,
+            "content must be horizontally centered ({left} vs {right})"
+        );
+        assert!(
+            top.abs_diff(bottom) <= 1,
+            "content must be vertically centered ({top} vs {bottom})"
+        );
         Ok(())
     }
 
