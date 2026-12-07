@@ -113,12 +113,17 @@ cargo build --release
 `PREFIX` and `XDG_DATA_HOME` must be absolute paths. `install.sh` places the
 binary in `$PREFIX/bin` (default `$HOME/.local/bin`) and installs the official
 `com.fastconv.Fastconv.desktop` entry plus the 128×128 `fastconv-icon.png`
-under `$XDG_DATA_HOME` (default `$HOME/.local/share`). The embedded SVG mark in
-`assets/` and the branding module provide the same official fastconv identity
-in the window header and taskbar. Wayland ignores a winit window icon: the
-compositor matches the taskbar entry by the `com.fastconv.Fastconv` application
-ID set in `window_settings()`, so the desktop entry and icon file must use that
-same name.
+under `$XDG_DATA_HOME` (default `$HOME/.local/share`). The branding module
+embeds the official 256×256 PNG header logo (`assets/fastconv.png`) and the
+derived 128×128 square `assets/fastconv-icon.png` taskbar/window icon: the
+mark's transparent margins are trimmed, the result is scaled aspect-preserving
+and centered on a transparent canvas. A `currentColor` SVG mark in
+`src/icons.rs` is the vector fallback for the header logo when its embedded
+PNG cannot be decoded; a failed taskbar icon decode leaves the window icon
+unset. Wayland ignores a winit window icon: the compositor matches the
+taskbar entry by the `com.fastconv.Fastconv` application ID set in
+`window_settings()`, so the desktop entry and icon file must use that same
+name.
 
 File dialogs use the XDG Desktop Portal (`rfd` with `xdg-portal`, no GTK C
 dependencies). Drag-and-drop is supported via Wayland/X11 window events.

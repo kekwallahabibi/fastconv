@@ -4,12 +4,10 @@
 //! runtime asset dependency. Shapes use `currentColor` exclusively; iced's
 //! `svg::Style::color` tints them without any per-icon style fns.
 
-/// Application mark: a rounded "fast conversion" chevron inside a frame.
+/// Application mark: opposing dual chevrons forming the angular fastconv bolt.
 pub const APP_MARK: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
-  <rect x='2.5' y='2.5' width='19' height='19' rx='5' stroke='currentColor' stroke-width='1.6'/>
-  <path d='M8 15.5 12 8l4 7.5' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>
-  <path d='M9.6 13h4.8' stroke='currentColor' stroke-width='1.6' stroke-linecap='round'/>
+  <path d='M17.53 1.41 8.63 6.47Q7.78 7.5 8.44 8.53L16.69 15l1.03-.19.47-1.03-2.63-5.9 3.38-4.97q.56-1.5-1.41-1.5Z M6.38 22.5l8.9-5.06q.85-1.03.19-2.06L7.22 8.91l-1.03.18-.47 1.04 2.62 5.9-3.37 4.97q0 1.5 1.41 1.5Z' fill='currentColor'/>
 </svg>";
 
 /// Queue / jobs rail icon: stacked list rows.
