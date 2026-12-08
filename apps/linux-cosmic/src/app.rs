@@ -378,6 +378,18 @@ const COLUMN_COUNT: usize = COLUMN_HEADERS.len();
 /// in sync with [`COLUMN_COUNT`].
 const COLUMN_COUNT_F32: f32 = 6.0;
 
+/// Number of resize handles the table of `tab` shows.
+///
+/// Every table has one handle between adjacent columns; only Stack adds the
+/// Order column, so only Stack has a handle after the Status column too.
+#[must_use]
+const fn resize_handle_count(tab: WorkspaceTab) -> usize {
+    match tab {
+        WorkspaceTab::Convert | WorkspaceTab::Frames => COLUMN_COUNT - 1,
+        WorkspaceTab::Stack => COLUMN_COUNT,
+    }
+}
+
 /// Default job-table column widths. They fit the default window exactly, so
 /// the table never needs shrinking before the user resizes anything.
 const DEFAULT_COLUMN_WIDTHS: [f32; COLUMN_COUNT] = [150.0, 160.0, 160.0, 140.0, 75.0, 115.0];
@@ -395,6 +407,11 @@ const SCROLLBAR_MARGIN: f32 = 6.0;
 const SCROLLBAR_SPACING: f32 = 8.0;
 /// Horizontal space a vertical scrollbar rail reserves next to the content.
 const SCROLLBAR_RAIL_WIDTH: f32 = SCROLLBAR_WIDTH + 2.0 * SCROLLBAR_MARGIN + SCROLLBAR_SPACING;
+
+/// Vertical inset around a scrolling table body: the scrollbar thumb starts
+/// below the header rule instead of touching it, while the rows keep their
+/// full horizontal width.
+const TABLE_BODY_INSET: f32 = 6.0;
 
 /// Width of the sidebar rail.
 const SIDEBAR_WIDTH: f32 = 210.0;
@@ -456,14 +473,15 @@ const STACK_REORDER_WIDTH: f32 = 58.0;
 /// Every term mirrors a layout constant of the view, so the table budget stays
 /// exact: window shell padding, the main row padding, the sidebar rail and its
 /// spacing, the workspace padding, the table row padding, the resize handles
-/// and the vertical scrollbar rail.
+/// between the columns (one fewer than the column count) and the vertical
+/// scrollbar rail.
 const TABLE_CHROME_WIDTH: f32 = 2.0 * 4.0
     + 2.0 * 12.0
     + SIDEBAR_WIDTH
     + 10.0
     + 2.0 * 12.0
     + 2.0 * 10.0
-    + COLUMN_COUNT_F32 * HANDLE_WIDTH
+    + (COLUMN_COUNT_F32 - 1.0) * HANDLE_WIDTH
     + SCROLLBAR_RAIL_WIDTH;
 
 /// Progress tick interval, fast enough for smooth intra-job movement.
@@ -515,15 +533,17 @@ fn table_column_budget(window_width: f32) -> f32 {
 
 /// Pixel width the six source-table columns may use in `tab`'s workspace.
 ///
-/// The Stack table reserves a fixed column for its `↑`/`↓` reorder controls,
-/// so its columns get that much less; every other table uses the full budget.
+/// The Stack table reserves a fixed column for its reorder controls plus the
+/// sixth resize handle after the Status column, so its columns get that much
+/// less; Convert and Frames use the full budget.
 #[must_use]
 fn workspace_column_budget(tab: WorkspaceTab, window_width: f32) -> f32 {
     let budget = table_column_budget(window_width);
-    if tab == WorkspaceTab::Stack {
-        (budget - STACK_REORDER_WIDTH).max(COLUMN_COUNT_F32 * MIN_COLUMN_WIDTH)
-    } else {
-        budget
+    match tab {
+        WorkspaceTab::Convert | WorkspaceTab::Frames => budget,
+        WorkspaceTab::Stack => {
+            (budget - (STACK_REORDER_WIDTH + HANDLE_WIDTH)).max(COLUMN_COUNT_F32 * MIN_COLUMN_WIDTH)
+        }
     }
 }
 
@@ -2671,6 +2691,26 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
     state.refresh_options();
 }
 
+/// Switch the visible workspace, dropping resize state that the new table's
+/// handle count no longer supports.
+///
+/// The trailing handle only exists on Stack. Keeping a hover or drag on the
+/// Status column after switching away would highlight a handle that is no
+/// longer rendered and let a stale drag keep resizing it.
+fn set_workspace_tab(state: &mut Gui, tab: WorkspaceTab) {
+    state.workspace_tab = tab;
+    let handles = resize_handle_count(tab);
+    if state.resize_hover.is_some_and(|column| column >= handles) {
+        state.resize_hover = None;
+    }
+    if state
+        .active_resize
+        .is_some_and(|drag| drag.column >= handles)
+    {
+        state.active_resize = None;
+    }
+}
+
 /// Elm `update`.
 // Each Elm message variant is handled explicitly; splitting the dispatcher
 // would obscure which state mutation belongs to which user action.
@@ -2788,7 +2828,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::SetFilter(filter) => {
             state.filter = filter;
-            state.workspace_tab = WorkspaceTab::Convert;
+            set_workspace_tab(state, WorkspaceTab::Convert);
             // The table now shows other rows: the selection follows the filter
             // so Remove and Delete can never act on a hidden row.
             prune_hidden_selection(state);
@@ -2830,7 +2870,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ColumnResizeHover { column } => {
-            state.resize_hover = (column < state.column_widths.len()).then_some(column);
+            state.resize_hover =
+                (column < resize_handle_count(state.workspace_tab)).then_some(column);
             Task::none()
         }
         Message::ColumnResizeHoverEnd => {
@@ -2840,7 +2881,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ColumnResizeStart { column } => {
-            if state.column_widths.get(column).is_some() {
+            if column < resize_handle_count(state.workspace_tab) {
                 // The drag starts from the width the user actually sees: in a
                 // narrow window the fitted width is smaller than the requested
                 // one, and a drag that started from the requested width would
@@ -3185,7 +3226,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::JobFinished { job_id, outcome } => finish_job(state, job_id, outcome),
         Message::SetWorkspaceTab(tab) => {
-            state.workspace_tab = tab;
+            set_workspace_tab(state, tab);
             state.status = format!("{} workspace", tab.label());
             Task::none()
         }
@@ -4737,7 +4778,6 @@ fn table_row(
         ),
         row_spacer(),
         status_cell(job, selected, running_label, widths[5]),
-        row_spacer(),
         space().width(Length::Fill),
     ]
     .spacing(0)
@@ -4754,28 +4794,26 @@ fn table_row(
 }
 
 /// Drag handle after a column header: a narrow strip with the horizontal
-/// resize cursor, a centered 2 px divider and an accent fill while dragging.
+/// resize cursor and a tapered separator pill that brightens on hover and
+/// turns accent-colored while dragging.
 fn column_resize_handle(state: &Gui, column: usize) -> Element<'static, Message> {
     let dragging = state
         .active_resize
         .is_some_and(|drag| drag.column == column);
     let hovered = state.resize_hover == Some(column);
-    let fill = if dragging {
+    let tint = if dragging {
         theme::ACCENT
     } else if hovered {
         theme::MUTED
     } else {
         theme::DIVIDER
     };
-    let bar = container(space())
-        .width(Length::Fixed(2.0))
-        .height(Length::Fixed(14.0))
-        .style(move |_| container::Style {
-            background: Some(iced::Background::Color(fill)),
-            ..container::Style::default()
-        });
+    let indicator = svg(svg::Handle::from_memory(icons::COLUMN_SEPARATOR))
+        .width(Length::Fixed(7.0))
+        .height(Length::Fixed(18.0))
+        .style(theme::icon(tint));
     mouse_area(
-        container(bar)
+        container(indicator)
             .width(Length::Fixed(HANDLE_WIDTH))
             .height(Length::Fixed(22.0))
             .align_x(iced::alignment::Horizontal::Center)
@@ -4798,14 +4836,16 @@ fn table(state: &Gui) -> Element<'_, Message> {
         &state.column_widths,
         table_column_budget(state.window_width),
     );
-    let mut headers = row![].spacing(0);
+    let mut headers = row![].spacing(0).align_y(iced::alignment::Vertical::Center);
     for (column, label) in COLUMN_HEADERS.iter().enumerate() {
         headers = headers.push(
             container(text(*label).size(12).color(theme::MUTED))
                 .width(Length::Fixed(widths[column]))
                 .padding([6, 4]),
         );
-        headers = headers.push(column_resize_handle(state, column));
+        if column < resize_handle_count(state.workspace_tab) {
+            headers = headers.push(column_resize_handle(state, column));
+        }
     }
     headers = headers.push(space().width(Length::Fill));
 
@@ -4822,10 +4862,15 @@ fn table(state: &Gui) -> Element<'_, Message> {
     column![
         container(headers).width(Length::Fill).padding([6, 10]),
         rule::horizontal(1).style(theme::rule_style),
-        scrollable(column(rows).spacing(2))
-            .height(Length::Fill)
-            .direction(vertical_scrollbar())
-            .style(theme::scrollable_style),
+        container(
+            scrollable(column(rows).spacing(2))
+                .height(Length::Fill)
+                .direction(vertical_scrollbar())
+                .style(theme::scrollable_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([TABLE_BODY_INSET, 0.0]),
     ]
     .height(Length::Fill)
     .into()
@@ -5027,14 +5072,16 @@ fn workspace_table(state: &Gui) -> Element<'_, Message> {
         &state.column_widths,
         workspace_column_budget(state.workspace_tab, state.window_width),
     );
-    let mut headers = row![].spacing(0);
+    let mut headers = row![].spacing(0).align_y(iced::alignment::Vertical::Center);
     for (column, label) in COLUMN_HEADERS.iter().enumerate() {
         headers = headers.push(
             container(text(*label).size(12).color(theme::MUTED))
                 .width(Length::Fixed(widths[column]))
                 .padding([6, 4]),
         );
-        headers = headers.push(column_resize_handle(state, column));
+        if column < resize_handle_count(state.workspace_tab) {
+            headers = headers.push(column_resize_handle(state, column));
+        }
     }
     if state.workspace_tab == WorkspaceTab::Stack {
         headers = headers.push(
@@ -5082,10 +5129,15 @@ fn workspace_table(state: &Gui) -> Element<'_, Message> {
     column![
         container(headers).width(Length::Fill).padding([6, 10]),
         rule::horizontal(1).style(theme::rule_style),
-        scrollable(column(rows).spacing(2))
-            .height(Length::Fill)
-            .direction(vertical_scrollbar())
-            .style(theme::scrollable_style),
+        container(
+            scrollable(column(rows).spacing(2))
+                .height(Length::Fill)
+                .direction(vertical_scrollbar())
+                .style(theme::scrollable_style),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([TABLE_BODY_INSET, 0.0]),
     ]
     .height(Length::Fill)
     .into()
@@ -5185,34 +5237,14 @@ fn workspace_table_row(
         truncated_cell(data.backend, widths[4], 11.0, muted, false),
         row_spacer(),
         workspace_status_cell(glyph, label, status_color, widths[5]),
-        row_spacer(),
     ]
     .spacing(0)
     .align_y(iced::alignment::Vertical::Center);
     if tab == WorkspaceTab::Stack {
-        // Same fixed width as the "Order" header cell: the arrows stay inside
-        // the row budget instead of running under the scrollbar.
-        cells = cells.push(
-            container(
-                row![
-                    button(text("↑").size(11))
-                        .padding([2, 6])
-                        .on_press_maybe((index > 0).then_some(Message::StackMoveUp(index)))
-                        .style(theme::tool_button),
-                    button(text("↓").size(11))
-                        .padding([2, 6])
-                        .on_press_maybe(
-                            (index + 1 < row_count).then_some(Message::StackMoveDown(index)),
-                        )
-                        .style(theme::tool_button),
-                ]
-                .spacing(2)
-                .align_y(iced::alignment::Vertical::Center),
-            )
-            .width(Length::Fixed(STACK_REORDER_WIDTH))
-            .align_x(iced::alignment::Horizontal::Center)
-            .align_y(iced::alignment::Vertical::Center),
-        );
+        // The Stack header carries a sixth handle after Status and the Order
+        // column; every other tab ends at the Status column.
+        cells = cells.push(row_spacer());
+        cells = cells.push(stack_reorder_controls(index, row_count));
     }
     cells = cells.push(space().width(Length::Fill));
     let (press, right_press) = match tab {
@@ -5234,6 +5266,49 @@ fn workspace_table_row(
     )
     .on_press(press)
     .on_right_press(right_press)
+    .into()
+}
+
+/// Compact Stack reorder controls in the fixed Order column: move earlier and
+/// move later, disabled at the ends of the list.
+fn stack_reorder_controls(index: usize, row_count: usize) -> Element<'static, Message> {
+    container(
+        row![
+            reorder_button(
+                icons::CHEVRON_SOLID_UP,
+                (index > 0).then_some(Message::StackMoveUp(index)),
+            ),
+            reorder_button(
+                icons::CHEVRON_SOLID_DOWN,
+                (index + 1 < row_count).then_some(Message::StackMoveDown(index)),
+            ),
+        ]
+        .spacing(2)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .width(Length::Fixed(STACK_REORDER_WIDTH))
+    .align_x(iced::alignment::Horizontal::Center)
+    .align_y(iced::alignment::Vertical::Center)
+    .into()
+}
+
+/// One reorder button: a solid chevron tinted for its enabled state so the
+/// disabled end rows stay visibly dim on the tool-button surface.
+fn reorder_button(bytes: &'static [u8], message: Option<Message>) -> Element<'static, Message> {
+    let tint = if message.is_some() {
+        theme::TEXT
+    } else {
+        theme::MUTED
+    };
+    button(
+        svg(svg::Handle::from_memory(bytes))
+            .width(Length::Fixed(12.0))
+            .height(Length::Fixed(12.0))
+            .style(theme::icon(tint)),
+    )
+    .padding([2, 5])
+    .on_press_maybe(message)
+    .style(theme::tool_button)
     .into()
 }
 
@@ -8558,6 +8633,55 @@ mod tests {
     }
 
     #[test]
+    fn workspace_tables_render_every_row_position_selected_and_unselected() {
+        let mut gui = test_gui();
+        for id in 1..=5 {
+            add_test_job(&mut gui, id);
+        }
+        add_frames_sources(&mut gui, 5);
+        gui.frames_run.added(5);
+        add_stack_sources(&mut gui, 5);
+        gui.stack_run.added(5);
+        for window_width in [MIN_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH] {
+            gui.window_width = window_width;
+            for tab in WorkspaceTab::ALL {
+                gui.workspace_tab = tab;
+                // First, middle and last row, each selected and unselected.
+                for (index, selected) in [
+                    (0, false),
+                    (0, true),
+                    (2, false),
+                    (2, true),
+                    (4, false),
+                    (4, true),
+                ] {
+                    match tab {
+                        WorkspaceTab::Convert => {
+                            gui.selected_ids.clear();
+                            if selected && let Some(job) = gui.jobs.get(index) {
+                                gui.selected_ids.insert(job.id);
+                            }
+                        }
+                        WorkspaceTab::Frames => {
+                            gui.frames_selected.clear();
+                            if selected {
+                                gui.frames_selected.insert(index);
+                            }
+                        }
+                        WorkspaceTab::Stack => {
+                            gui.stack_selected.clear();
+                            if selected {
+                                gui.stack_selected.insert(index);
+                            }
+                        }
+                    }
+                    let _element = view(&gui);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pending_job_is_revalidated_before_a_late_draft_edit_launches_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
@@ -8964,25 +9088,32 @@ mod tests {
     }
 
     #[test]
-    fn the_stack_table_budget_reserves_the_reorder_column() {
+    fn workspace_budgets_reserve_exactly_the_rendered_handles() {
         assert_eq!(STACK_REORDER_WIDTH, 58.0);
         for window in [MIN_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH, 1920.0, 3840.0] {
             let full = table_column_budget(window);
-            assert_eq!(
-                workspace_column_budget(WorkspaceTab::Frames, window),
-                full,
-                "Frames has no reorder column"
-            );
+            for tab in [WorkspaceTab::Convert, WorkspaceTab::Frames] {
+                assert_eq!(
+                    workspace_column_budget(tab, window),
+                    full,
+                    "{} has no reorder column or trailing handle",
+                    tab.label()
+                );
+            }
             let stack = workspace_column_budget(WorkspaceTab::Stack, window);
-            assert_eq!(stack, (full - STACK_REORDER_WIDTH).max(288.0));
-            // Columns plus the reorder column must fit exactly inside the
-            // budget the window offers; the resize handles are outside it.
+            assert_eq!(
+                stack,
+                (full - STACK_REORDER_WIDTH - HANDLE_WIDTH).max(288.0),
+                "Stack reserves the Order column and the sixth handle"
+            );
+            // Columns plus the reorder column and its trailing handle must fit
+            // exactly inside the budget the window offers.
             let widths = fit_column_widths(&DEFAULT_COLUMN_WIDTHS, stack);
             let columns: f32 = widths.iter().sum();
             assert!(
-                columns + STACK_REORDER_WIDTH <= full + 0.5,
-                "Stack header and arrows must not clip into the scrollbar: {} vs {full}",
-                columns + STACK_REORDER_WIDTH
+                columns + STACK_REORDER_WIDTH + HANDLE_WIDTH <= full + 0.5,
+                "Stack header and reorder controls must not clip into the scrollbar: {} vs {full}",
+                columns + STACK_REORDER_WIDTH + HANDLE_WIDTH
             );
             for width in widths {
                 assert!(width >= MIN_COLUMN_WIDTH - 0.5);
@@ -9020,9 +9151,10 @@ mod tests {
         );
         let total: f32 = after.iter().sum();
         assert!(
-            total + STACK_REORDER_WIDTH <= table_column_budget(gui.window_width) + 0.5,
+            total + STACK_REORDER_WIDTH + HANDLE_WIDTH
+                <= table_column_budget(gui.window_width) + 0.5,
             "the dragged Stack table must still fit: {}",
-            total + STACK_REORDER_WIDTH
+            total + STACK_REORDER_WIDTH + HANDLE_WIDTH
         );
     }
 
@@ -9627,6 +9759,104 @@ mod tests {
         let _task = update(&mut gui, Message::ColumnResizeStart { column: 99 });
         assert!(gui.active_resize.is_none());
         assert_eq!(gui.column_widths, before);
+    }
+
+    #[test]
+    fn resize_handle_count_matches_the_rendered_table() {
+        assert_eq!(resize_handle_count(WorkspaceTab::Convert), 5);
+        assert_eq!(resize_handle_count(WorkspaceTab::Frames), 5);
+        assert_eq!(resize_handle_count(WorkspaceTab::Stack), 6);
+        // One handle per column gap, plus the trailing Order handle on Stack.
+        for tab in WorkspaceTab::ALL {
+            let expected = COLUMN_COUNT - 1 + usize::from(tab == WorkspaceTab::Stack);
+            assert_eq!(resize_handle_count(tab), expected, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn the_trailing_handle_is_only_live_on_the_stack_tab() {
+        let mut gui = test_gui();
+        for tab in [WorkspaceTab::Convert, WorkspaceTab::Frames] {
+            gui.workspace_tab = tab;
+            let _task = update(&mut gui, Message::ColumnResizeHover { column: 5 });
+            assert_eq!(gui.resize_hover, None, "{tab:?} has no handle after Status");
+            let _task = update(&mut gui, Message::ColumnResizeStart { column: 5 });
+            assert_eq!(gui.active_resize, None, "{tab:?} cannot resize Status");
+        }
+
+        gui.workspace_tab = WorkspaceTab::Stack;
+        let _task = update(&mut gui, Message::ColumnResizeHover { column: 5 });
+        assert_eq!(gui.resize_hover, Some(5));
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 5 });
+        assert_eq!(gui.active_resize.map(|drag| drag.column), Some(5));
+        let _task = update(&mut gui, Message::ColumnResizeEnd);
+
+        // The handles between the columns stay usable on every tab.
+        for tab in WorkspaceTab::ALL {
+            gui.workspace_tab = tab;
+            let _task = update(&mut gui, Message::ColumnResizeHover { column: 4 });
+            assert_eq!(
+                gui.resize_hover,
+                Some(4),
+                "{tab:?} keeps the Backend handle"
+            );
+            let _task = update(&mut gui, Message::ColumnResizeStart { column: 4 });
+            assert_eq!(gui.active_resize.map(|drag| drag.column), Some(4));
+            let _task = update(&mut gui, Message::ColumnResizeEnd);
+        }
+    }
+
+    #[test]
+    fn switching_away_from_stack_clears_the_trailing_handle_state() {
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let _task = update(&mut gui, Message::ColumnResizeHover { column: 5 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 5 });
+        assert_eq!(gui.resize_hover, Some(5));
+        assert_eq!(gui.active_resize.map(|drag| drag.column), Some(5));
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        assert_eq!(gui.resize_hover, None);
+        assert_eq!(gui.active_resize, None);
+
+        // The filter rail also switches the workspace back to Convert.
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let _task = update(&mut gui, Message::ColumnResizeHover { column: 5 });
+        let _task = update(&mut gui, Message::ColumnResizeStart { column: 5 });
+        let _task = update(&mut gui, Message::SetFilter(SidebarFilter::All));
+        assert_eq!(gui.workspace_tab, WorkspaceTab::Convert);
+        assert_eq!(gui.resize_hover, None);
+        assert_eq!(gui.active_resize, None);
+
+        // A handle that still exists on the next tab keeps its hover state.
+        let _task = update(&mut gui, Message::ColumnResizeHover { column: 3 });
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        assert_eq!(gui.resize_hover, Some(3));
+    }
+
+    #[test]
+    fn every_workspace_header_fits_inside_the_window() {
+        // Chrome that is not a resize handle; the handles are counted per tab.
+        let fixed_chrome = TABLE_CHROME_WIDTH - (COLUMN_COUNT_F32 - 1.0) * HANDLE_WIDTH;
+        for window in [MIN_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH, 1920.0, 3840.0] {
+            for tab in WorkspaceTab::ALL {
+                let budget = workspace_column_budget(tab, window);
+                let columns: f32 = fit_column_widths(&DEFAULT_COLUMN_WIDTHS, budget)
+                    .iter()
+                    .sum();
+                let handles =
+                    u8::try_from(resize_handle_count(tab)).map_or(0.0, f32::from) * HANDLE_WIDTH;
+                let order = if tab == WorkspaceTab::Stack {
+                    STACK_REORDER_WIDTH
+                } else {
+                    0.0
+                };
+                assert!(
+                    columns + handles + order + fixed_chrome <= window + 0.5,
+                    "{tab:?} header overflows a {window} px window: {}",
+                    columns + handles + order + fixed_chrome
+                );
+            }
+        }
     }
 
     fn add_frames_sources(gui: &mut Gui, count: usize) {

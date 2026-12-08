@@ -133,6 +133,25 @@ pub const CHEVRON_UP: &[u8] = b"
   <path d='m6 15 6-6 6 6' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>
 </svg>";
 
+/// Solid rounded boomerang chevron pointing down (Stack "move later").
+pub const CHEVRON_SOLID_DOWN: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <path d='M4.7 8.3Q6.5 6.5 8.3 8.3L12 12L15.7 8.3Q17.5 6.5 19.3 8.3Q21.1 10.1 19.3 11.9L13.9 17.3Q12 19.1 10.1 17.3L4.7 11.9Q2.9 10.1 4.7 8.3Z' fill='currentColor'/>
+</svg>";
+
+/// Solid rounded boomerang chevron pointing up: the exact vertical flip
+/// (`y -> 24 - y`) of [`CHEVRON_SOLID_DOWN`], used for Stack "move earlier".
+pub const CHEVRON_SOLID_UP: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <path d='M4.7 15.7Q6.5 17.5 8.3 15.7L12 12L15.7 15.7Q17.5 17.5 19.3 15.7Q21.1 13.9 19.3 12.1L13.9 6.7Q12 4.9 10.1 6.7L4.7 12.1Q2.9 13.9 4.7 15.7Z' fill='currentColor'/>
+</svg>";
+
+/// Tapered rounded-diamond separator for the resizable column headers.
+pub const COLUMN_SEPARATOR: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <path d='M12 2.6c.75 0 1.45.4 1.85 1.05 1.45 2.4 2.15 5.2 2.15 8.35s-.7 5.95-2.15 8.35a2.1 2.1 0 0 1-3.7 0c-1.45-2.4-2.15-5.2-2.15-8.35s.7-5.95 2.15-8.35A2.1 2.1 0 0 1 12 2.6Z' fill='currentColor'/>
+</svg>";
+
 /// CPU badge icon: chip with pins.
 pub const CPU: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
@@ -188,6 +207,9 @@ pub const ALL: &[&[u8]] = &[
     SLIDERS,
     CHEVRON_DOWN,
     CHEVRON_UP,
+    CHEVRON_SOLID_DOWN,
+    CHEVRON_SOLID_UP,
+    COLUMN_SEPARATOR,
     CPU,
     GPU,
     CHECK,
@@ -217,5 +239,94 @@ mod tests {
         assert!(ALL.contains(&CLOCK));
         assert_ne!(CHECK, STATUS_X);
         assert_ne!(CHECK, CLOCK);
+    }
+
+    /// The `d` attribute of an icon's single path, for shape invariants.
+    fn path_data(icon: &[u8]) -> &str {
+        let text = core::str::from_utf8(icon).unwrap_or("");
+        let Some(start) = text.find("d='") else {
+            return "";
+        };
+        let rest = &text[start + 3..];
+        let Some(end) = rest.find('\'') else {
+            return "";
+        };
+        &rest[..end]
+    }
+
+    /// Split path data into `(command, numbers)` pairs. The chevron paths only
+    /// use absolute `M`, `L`, `Q` and `Z`, so every coordinate pair is explicit.
+    fn path_commands(data: &str) -> Vec<(char, Vec<f32>)> {
+        fn flush(commands: &mut [(char, Vec<f32>)], number: &mut String) {
+            if number.is_empty() {
+                return;
+            }
+            if let Some((_, values)) = commands.last_mut()
+                && let Ok(value) = number.parse()
+            {
+                values.push(value);
+            }
+            number.clear();
+        }
+
+        let mut commands: Vec<(char, Vec<f32>)> = Vec::new();
+        let mut number = String::new();
+        for character in data.chars() {
+            if character.is_ascii_alphabetic() {
+                flush(&mut commands, &mut number);
+                commands.push((character, Vec::new()));
+            } else if character.is_ascii_digit() || character == '.' || character == '-' {
+                number.push(character);
+            } else {
+                flush(&mut commands, &mut number);
+            }
+        }
+        flush(&mut commands, &mut number);
+        commands
+    }
+
+    #[test]
+    fn table_icons_are_registered_filled_and_distinct() {
+        for icon in [COLUMN_SEPARATOR, CHEVRON_SOLID_DOWN, CHEVRON_SOLID_UP] {
+            assert!(ALL.contains(&icon), "every icon must be registered in ALL");
+            let text = core::str::from_utf8(icon).unwrap_or("");
+            assert!(
+                text.contains("fill='currentColor'"),
+                "table icons are filled with currentColor"
+            );
+            assert!(
+                !text.contains("stroke="),
+                "a filled icon must not depend on a stroke"
+            );
+        }
+        assert_ne!(CHEVRON_SOLID_DOWN, CHEVRON_SOLID_UP);
+        assert_ne!(CHEVRON_SOLID_DOWN, COLUMN_SEPARATOR);
+        assert_ne!(CHEVRON_SOLID_UP, COLUMN_SEPARATOR);
+    }
+
+    #[test]
+    fn solid_up_chevron_is_the_exact_vertical_flip_of_down() {
+        let down = path_commands(path_data(CHEVRON_SOLID_DOWN));
+        let up = path_commands(path_data(CHEVRON_SOLID_UP));
+        assert!(!down.is_empty() && !up.is_empty(), "both paths must parse");
+        assert_eq!(down.len(), up.len(), "the flip keeps the command sequence");
+        for ((down_command, down_values), (up_command, up_values)) in down.iter().zip(&up) {
+            assert_eq!(down_command, up_command);
+            assert_eq!(down_values.len(), up_values.len());
+            for (index, (down_value, up_value)) in down_values.iter().zip(up_values).enumerate() {
+                if index % 2 == 0 {
+                    assert!(
+                        (down_value - up_value).abs() < 1e-3,
+                        "x stays unchanged: {down_value} vs {up_value}"
+                    );
+                } else {
+                    assert!(
+                        ((24.0 - down_value) - up_value).abs() < 1e-3,
+                        "y is mirrored: {} vs {up_value}",
+                        24.0 - down_value
+                    );
+                }
+            }
+        }
     }
 }
