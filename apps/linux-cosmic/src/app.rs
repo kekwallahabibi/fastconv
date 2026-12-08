@@ -372,16 +372,28 @@ enum PendingStackIntake {
     Files(Vec<PathBuf>),
 }
 
-/// A mid-run error or warning plus the workspace action that raised it, so a
-/// successful retry only clears the notice it actually resolved.
+/// What raised a mid-run notice, so a successful retry only clears the cause
+/// it actually resolves (an output change never fixes a folder-scan error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeSource {
+    /// A rejected output-folder change in Convert.
+    ConvertOutput,
+    /// A Frames folder-scan error.
+    FramesScan,
+    /// A Stack intake, drop or option error.
+    StackIntake,
+}
+
+/// A mid-run error or warning plus its cause, so a successful retry only
+/// clears the notice it actually resolved.
 #[derive(Debug)]
 struct StatusNotice {
-    source: WorkspaceTab,
+    source: NoticeSource,
     message: String,
 }
 
 impl StatusNotice {
-    fn new(source: WorkspaceTab, message: impl Into<String>) -> Self {
+    fn new(source: NoticeSource, message: impl Into<String>) -> Self {
         Self {
             source,
             message: message.into(),
@@ -389,8 +401,8 @@ impl StatusNotice {
     }
 }
 
-/// Drop the notice only when `source` is the workspace that raised it.
-fn clear_status_notice(state: &mut Gui, source: WorkspaceTab) {
+/// Drop the notice only when `source` is the cause that was resolved.
+fn clear_status_notice(state: &mut Gui, source: NoticeSource) {
     if state
         .status_notice
         .as_ref()
@@ -2839,7 +2851,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     state.status = format!("Output: {}", path.display());
                     // A successful retarget resolves an earlier Convert
                     // rejection, never a notice raised by another workspace.
-                    clear_status_notice(state, WorkspaceTab::Convert);
+                    clear_status_notice(state, NoticeSource::ConvertOutput);
                 }
                 Err(err) => {
                     let text = format!("Output folder not changed: {err}");
@@ -2847,7 +2859,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         // The progress line owns the status row during a
                         // batch, and the next completion overwrites
                         // `status`: keep the reason on the notice line.
-                        state.status_notice = Some(StatusNotice::new(WorkspaceTab::Convert, text));
+                        state.status_notice =
+                            Some(StatusNotice::new(NoticeSource::ConvertOutput, text));
                     } else {
                         state.status = text;
                     }
@@ -2919,7 +2932,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         if state.stack_running {
                             // Encoding owns the status line; keep the reason.
                             state.status_notice =
-                                Some(StatusNotice::new(WorkspaceTab::Stack, text));
+                                Some(StatusNotice::new(NoticeSource::StackIntake, text));
                         } else {
                             state.stack_status = text;
                         }
@@ -3403,7 +3416,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     Err(error) => {
                         if state.frames_running {
                             state.status_notice =
-                                Some(StatusNotice::new(WorkspaceTab::Frames, error));
+                                Some(StatusNotice::new(NoticeSource::FramesScan, error));
                         } else {
                             state.frames_status = error;
                         }
@@ -3440,7 +3453,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames.picked_output_dir = Some(path.clone());
             state.frames_report = None;
             state.frames_status = format!("Frames output: {}", path.display());
-            clear_status_notice(state, WorkspaceTab::Frames);
             Task::none()
         }
         Message::FramesOutputText(value) => {
@@ -3669,7 +3681,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             } else if state.stack_running {
                 // Encoding owns the status line; keep the reason visible.
                 state.status_notice = Some(StatusNotice::new(
-                    WorkspaceTab::Stack,
+                    NoticeSource::StackIntake,
                     format!("Not an image: {}", path.display()),
                 ));
             } else {
@@ -3703,7 +3715,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_picked_target = Some(path.clone());
             state.stack_report = None;
             state.stack_status = format!("Stack output: {}", path.display());
-            clear_status_notice(state, WorkspaceTab::Stack);
             Task::none()
         }
         Message::StackPickTargetFolder => pick_folder_task(Message::StackTargetFolderPicked),
@@ -3715,7 +3726,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_picked_target = state.stack.resolve_target().ok();
             state.stack_report = None;
             state.stack_status = format!("Stack output: {}", path.display());
-            clear_status_notice(state, WorkspaceTab::Stack);
             Task::none()
         }
         Message::StackMoveUp(index) => {
@@ -3807,7 +3817,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 Ok(()) => state.stack_report = None,
                 Err(error) => {
                     if state.stack_running {
-                        state.status_notice = Some(StatusNotice::new(WorkspaceTab::Stack, error));
+                        state.status_notice =
+                            Some(StatusNotice::new(NoticeSource::StackIntake, error));
                     } else {
                         state.stack_status = error;
                     }
@@ -8582,7 +8593,7 @@ mod tests {
         assert!(gui.status_notice.is_none(), "{:?}", gui.status_notice);
 
         // A notice raised by another workspace survives the same action.
-        gui.status_notice = Some(StatusNotice::new(WorkspaceTab::Frames, "scan failed"));
+        gui.status_notice = Some(StatusNotice::new(NoticeSource::FramesScan, "scan failed"));
         let _task = update(
             &mut gui,
             Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output-ok-2"))),
@@ -8592,6 +8603,31 @@ mod tests {
                 .as_ref()
                 .map(|notice| notice.message.as_str()),
             Some("scan failed")
+        );
+
+        // A Frames folder-scan error is not resolved by changing the output.
+        gui.frames_running = true;
+        let generation = gui.frames_folder_generation;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderScanned {
+                generation,
+                path: PathBuf::from("/tmp/frames"),
+                scanned: Err("scan exploded".to_owned()),
+            },
+        );
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::FramesScan)
+        );
+        let _task = update(
+            &mut gui,
+            Message::FramesOutputPicked(Some(PathBuf::from("/tmp/frames-out"))),
+        );
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::FramesScan),
+            "an output change must not clear a scan error"
         );
     }
 
@@ -8604,7 +8640,7 @@ mod tests {
         assert!(gui.stack_status.is_empty(), "{}", gui.stack_status);
         assert_eq!(
             gui.status_notice.as_ref().map(|notice| notice.source),
-            Some(WorkspaceTab::Stack)
+            Some(NoticeSource::StackIntake)
         );
     }
 
