@@ -859,7 +859,9 @@ impl Gui {
             hovered: false,
             running: false,
             progress: 0.0,
-            status: "Ready — add files or drop them onto the window".to_owned(),
+            // The status bar derives the idle text from live state; an empty
+            // string means "nothing to report, show the counts".
+            status: String::new(),
             skipped_note: None,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
@@ -1975,6 +1977,9 @@ fn apply_stack_folder_scan(
         } else {
             format!("No frames added from {}{}", path.display(), note)
         }
+    } else if note.is_empty() {
+        // The live frame count in the status bar carries the result.
+        String::new()
     } else {
         format!(
             "{} frame(s) added from {}{}",
@@ -1995,11 +2000,13 @@ fn commit_stack_files(state: &mut Gui, paths: Vec<PathBuf>) -> String {
     if count == 0 {
         "No image files selected".to_owned()
     } else {
-        format!(
-            "{} frame(s) added{}",
-            outcome.added,
-            stack_cap_note(outcome.capped, false)
-        )
+        let note = stack_cap_note(outcome.capped, false);
+        if note.is_empty() {
+            // The live frame count in the status bar carries the result.
+            String::new()
+        } else {
+            format!("{} frame(s) added{note}", outcome.added)
+        }
     }
 }
 
@@ -2008,21 +2015,30 @@ fn commit_stack_files(state: &mut Gui, paths: Vec<PathBuf>) -> String {
 /// slip ahead of a slower one (or steal the last frame slots from it).
 fn drain_stack_intake(state: &mut Gui) {
     let mut notes: Vec<String> = Vec::new();
+    let mut committed = false;
     loop {
         let next = state.stack_intake_next;
         let Some(pending) = state.stack_intake_pending.remove(&next) else {
             break;
         };
         state.stack_intake_next = next.wrapping_add(1);
+        committed = true;
         let note = match pending {
             PendingStackIntake::Folder { path, scanned } => {
                 apply_stack_folder_scan(state, &path, scanned)
             }
             PendingStackIntake::Files(paths) => commit_stack_files(state, paths),
         };
-        notes.push(note);
+        if !note.is_empty() {
+            notes.push(note);
+        }
     }
-    if !notes.is_empty() {
+    if committed {
+        // A drained intake replaces its "Scanning folder…" note; warnings and
+        // errors survive, and a still-pending scan keeps its progress note.
+        if !state.stack_intake_pending.is_empty() {
+            notes.push("Scanning folder…".to_owned());
+        }
         state.stack_status = notes.join("; ");
     }
 }
@@ -2313,7 +2329,6 @@ fn remove_selected_frames(state: &mut Gui) {
         return;
     }
     let indices: Vec<usize> = state.frames_selected.iter().rev().copied().collect();
-    let removed = indices.len();
     for index in indices {
         if state.frames.remove_source(index) {
             state.frames_run.removed(index);
@@ -2321,7 +2336,8 @@ fn remove_selected_frames(state: &mut Gui) {
         remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
     }
     state.frames_report = None;
-    state.frames_status = format!("Removed {removed} Frames source(s)");
+    // The live source count in the status bar already reflects the removal.
+    state.frames_status.clear();
 }
 
 /// Remove every selected Stack frame, shifting the selection with the list.
@@ -2331,7 +2347,6 @@ fn remove_selected_stack(state: &mut Gui) {
         return;
     }
     let indices: Vec<usize> = state.stack_selected.iter().rev().copied().collect();
-    let removed = indices.len();
     for index in indices {
         if state.stack.remove(index) {
             state.stack_run.removed(index);
@@ -2339,7 +2354,8 @@ fn remove_selected_stack(state: &mut Gui) {
         remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
     }
     state.stack_report = None;
-    state.stack_status = format!("Removed {removed} Stack frame(s)");
+    // The live frame count in the status bar already reflects the removal.
+    state.stack_status.clear();
 }
 
 /// Apply a row click with the current keyboard modifiers: plain replaces the
@@ -2424,7 +2440,8 @@ fn remove_job_by_id(state: &mut Gui, id: u64) {
     if was_pending {
         state.batch_total = state.batch_total.saturating_sub(1);
     }
-    "Job removed".clone_into(&mut state.status);
+    // The live queue count in the status bar already reflects the removal.
+    state.status.clear();
 }
 
 /// Remove every selected job that is not running. Running jobs are protected
@@ -2454,11 +2471,11 @@ fn remove_selected_jobs(state: &mut Gui) {
         }
         return;
     }
-    let removed = removable.len();
     for id in removable {
         remove_job_by_id(state, id);
     }
-    state.status = format!("Removed {removed} job(s)");
+    // The live queue count in the status bar already reflects the removal.
+    state.status.clear();
 }
 
 /// Drop the rows the new filter hides from the selection, the anchor and the
@@ -2503,7 +2520,8 @@ fn clear_jobs(state: &mut Gui) {
     state.batch_completed = 0;
     state.progress = 0.0;
     state.skipped_note = None;
-    "Queue cleared".clone_into(&mut state.status);
+    // The status bar now derives the empty-queue prompt from live state.
+    state.status.clear();
 }
 
 fn apply_fx_input(state: &mut Gui, field: FxField, value: String) {
@@ -2653,7 +2671,6 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
 /// Add probed paths to the queue, deduplicating against existing sources and
 /// keeping displayed targets unique without ever exceeding the hard cap.
 fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note: Option<String>) {
-    let mut added = 0_usize;
     let mut warning: Option<String> = None;
     for (source, kind) in items {
         if state.jobs.len() >= probe_bridge::MAX_QUEUED_JOBS {
@@ -2704,14 +2721,14 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
             state.selection_anchor = Some(id);
             state.focused_id = Some(id);
         }
-        added = added.saturating_add(1);
     }
-    // A cap or target-collision warning must survive the final count line.
+    // Cap and target-collision warnings are outcomes that must survive; a
+    // plain successful insertion is already visible as the live queue count,
+    // so it leaves the status line empty instead of going stale.
     let mut parts: Vec<String> = Vec::new();
     if let Some(warning) = warning {
         parts.push(warning);
     }
-    parts.push(format!("{added} job(s) queued"));
     if let Some(note) = note
         && !parts.contains(&note)
     {
@@ -2821,7 +2838,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                                 outcome.capped
                             )
                         } else {
-                            format!("Frames source: {}", path.display())
+                            // The live source count in the status bar carries this.
+                            String::new()
                         };
                         Task::none()
                     } else {
@@ -3258,7 +3276,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::JobFinished { job_id, outcome } => finish_job(state, job_id, outcome),
         Message::SetWorkspaceTab(tab) => {
             set_workspace_tab(state, tab);
-            state.status = format!("{} workspace", tab.label());
             Task::none()
         }
         Message::FramesAddFiles => pick_files_with_task(Message::FramesFilesPicked),
@@ -3284,7 +3301,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             } else if count < total {
                 format!("{count} source(s) added — {} rejected", total - count)
             } else {
-                format!("{count} source(s) added")
+                // The live source count in the status bar carries this.
+                String::new()
             };
             Task::none()
         }
@@ -3307,6 +3325,14 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                                 format!("No video sources in {}", path.display())
                             } else {
                                 format!("No sources added from {}{}", path.display(), note)
+                            }
+                        } else if note.is_empty() {
+                            // Another scan is still in flight; otherwise the
+                            // live source count carries the result.
+                            if state.frames_pending_scans > 0 {
+                                "Scanning folder…".to_owned()
+                            } else {
+                                String::new()
                             }
                         } else {
                             format!(
@@ -3335,7 +3361,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         outcome.capped
                     )
                 } else {
-                    format!("Frames source: {}", path.display())
+                    // The live source count in the status bar carries this.
+                    String::new()
                 };
             } else {
                 state.frames_status = format!("Not a video or animated source: {}", path.display());
@@ -3434,7 +3461,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 state.frames_run.removed(index);
                 remove_workspace_index(&mut state.frames_selected, &mut state.frames_anchor, index);
                 state.frames_report = None;
-                "Frames source removed".clone_into(&mut state.frames_status);
+                // The live source count in the status bar reflects the removal.
+                state.frames_status.clear();
             }
             Task::none()
         }
@@ -3469,7 +3497,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             // repopulate the list the user just emptied.
             state.frames_folder_generation = state.frames_folder_generation.wrapping_add(1);
             state.frames_pending_scans = 0;
-            "Frames sources cleared".clone_into(&mut state.frames_status);
+            // The status bar now derives the empty-list prompt from live state.
+            state.frames_status.clear();
             Task::none()
         }
         Message::FramesStart => {
@@ -3662,7 +3691,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 state.stack_run.removed(index);
                 remove_workspace_index(&mut state.stack_selected, &mut state.stack_anchor, index);
                 state.stack_report = None;
-                "Stack frame removed".clone_into(&mut state.stack_status);
+                // The live frame count in the status bar reflects the removal.
+                state.stack_status.clear();
             }
             Task::none()
         }
@@ -3683,7 +3713,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             // after the clear, and no old seq may block future commits.
             state.stack_intake_pending.clear();
             state.stack_intake_next = state.stack_intake_seq;
-            "Stack frames cleared".clone_into(&mut state.stack_status);
+            // The status bar now derives the empty-list prompt from live state.
+            state.stack_status.clear();
             Task::none()
         }
         Message::StackSetContainer(container) => {
@@ -4955,27 +4986,110 @@ fn progress_percent(progress: f32) -> u32 {
     (progress * 100.0).round().max(0.0) as u32
 }
 
+/// Live one-line status for the progress panel of the active workspace.
+///
+/// The text is derived from current state, so the file counts stay accurate
+/// after every add/remove/clear and after switching tabs or filters. Explicit
+/// outcomes (errors, warnings, completions, in-flight scans) kept in the
+/// per-workspace status fields take precedence until the next action replaces
+/// them; routine add/remove/clear notes are cleared by their handlers so they
+/// never mask the counts.
+#[must_use]
+fn status_bar_text(state: &Gui) -> String {
+    match state.workspace_tab {
+        WorkspaceTab::Convert => convert_status_text(state),
+        WorkspaceTab::Frames => frames_status_text(state),
+        WorkspaceTab::Stack => stack_status_text(state),
+    }
+}
+
+/// Convert status: live batch progress while running, then the last explicit
+/// outcome, then the live queue counts for the active filter.
+fn convert_status_text(state: &Gui) -> String {
+    if state.running {
+        if state.observer.is_cancelled() {
+            return "Cancelling…".to_owned();
+        }
+        return if state.batch_total > 1 {
+            let current = (state.batch_completed + 1).min(state.batch_total);
+            format!("Converting {current}/{}…", state.batch_total)
+        } else {
+            "Converting…".to_owned()
+        };
+    }
+    if !state.status.is_empty() {
+        return state.status.clone();
+    }
+    let total = state.jobs.len();
+    if total == 0 {
+        return "0 files in queue — add or drop files".to_owned();
+    }
+    let files = if total == 1 { "file" } else { "files" };
+    if state.filter == SidebarFilter::All {
+        format!("{total} {files} in queue")
+    } else {
+        format!("{} of {total} {files} in queue", state.visible_jobs().len())
+    }
+}
+
+/// Frames status: live extraction progress while running, then the last
+/// explicit outcome, then the live source count.
+fn frames_status_text(state: &Gui) -> String {
+    if state.frames_running {
+        return if state.frames_cancelled {
+            "Cancelling frame extraction…".to_owned()
+        } else {
+            "Extracting frames…".to_owned()
+        };
+    }
+    if !state.frames_status.is_empty() {
+        return state.frames_status.clone();
+    }
+    match state.frames.sources.len() {
+        0 => "0 videos in Frames — add or drop videos".to_owned(),
+        1 => "1 video in Frames".to_owned(),
+        count => format!("{count} videos in Frames"),
+    }
+}
+
+/// Stack status: live encoding progress while running, then the last explicit
+/// outcome, then the live frame count.
+fn stack_status_text(state: &Gui) -> String {
+    if state.stack_running {
+        return if state.stack_cancelled {
+            "Cancelling stack encoding…".to_owned()
+        } else {
+            "Encoding stack…".to_owned()
+        };
+    }
+    if !state.stack_status.is_empty() {
+        return state.stack_status.clone();
+    }
+    match state.stack.sources.len() {
+        0 => "0 frames in Stack — add or drop images".to_owned(),
+        1 => "1 frame in Stack".to_owned(),
+        count => format!("{count} frames in Stack"),
+    }
+}
+
 fn progress_panel(state: &Gui) -> Element<'_, Message> {
-    // One panel for every workspace: the active tab owns the status text,
+    // One panel for every workspace: the active tab owns the live status text,
     // progress fraction and observer. The processing count is shown *next to*
     // the status line, never instead of it.
-    let (status, progress, running, observer, skipped) = match state.workspace_tab {
+    let (progress, running, observer, skipped) = match state.workspace_tab {
         WorkspaceTab::Convert => (
-            state.status.as_str(),
             state.progress,
             state.running,
             &state.observer,
             state.skipped_note.as_deref(),
         ),
         WorkspaceTab::Frames => (
-            state.frames_status.as_str(),
             state.frames_progress,
             state.frames_running,
             &state.frames_observer,
             None,
         ),
         WorkspaceTab::Stack => (
-            state.stack_status.as_str(),
             state.stack_progress,
             state.stack_running,
             &state.stack_observer,
@@ -4989,7 +5103,7 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
     // label or the percentage out of the row.
     // The status is a single clipped line: the full text (e.g. a long path
     // conflict and its recovery instruction) stays readable on hover.
-    let status_text = status.to_owned();
+    let status_text = status_bar_text(state);
     let mut status_row = row![tooltip(
         container(
             text(status_text.clone())
@@ -8156,6 +8270,168 @@ mod tests {
     }
 
     #[test]
+    fn switching_workspaces_never_leaks_a_stale_workspace_label() {
+        let mut gui = test_gui();
+        for tab in [WorkspaceTab::Frames, WorkspaceTab::Stack] {
+            let _task = update(&mut gui, Message::SetWorkspaceTab(tab));
+            let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Convert));
+            for filter in SidebarFilter::ALL {
+                let _task = update(&mut gui, Message::SetFilter(filter));
+                let status = status_bar_text(&gui);
+                assert!(
+                    !status.contains("workspace"),
+                    "{filter:?} kept a stale workspace label: {status}"
+                );
+                assert!(
+                    !gui.status.contains("workspace"),
+                    "{filter:?} kept a stale raw status: {}",
+                    gui.status
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_bar_defaults_are_non_empty_and_count_zero_for_every_workspace() {
+        let mut gui = test_gui();
+        assert_eq!(
+            status_bar_text(&gui),
+            "0 files in queue — add or drop files"
+        );
+        gui.workspace_tab = WorkspaceTab::Frames;
+        assert_eq!(
+            status_bar_text(&gui),
+            "0 videos in Frames — add or drop videos"
+        );
+        gui.workspace_tab = WorkspaceTab::Stack;
+        assert_eq!(
+            status_bar_text(&gui),
+            "0 frames in Stack — add or drop images"
+        );
+    }
+
+    #[test]
+    fn convert_status_counts_stay_in_sync_across_filters() {
+        let dir = Path::new("/tmp");
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir, 1, JobMediaKind::Video, "mkv");
+        add_job_in(&mut gui, dir, 2, JobMediaKind::Image, "png");
+        add_job_in(&mut gui, dir, 3, JobMediaKind::Image, "webp");
+
+        // Every rail entry shows its visible share of the same queue.
+        for (filter, expected) in [
+            (SidebarFilter::All, "3 files in queue"),
+            (SidebarFilter::Video, "1 of 3 files in queue"),
+            (SidebarFilter::Image, "2 of 3 files in queue"),
+            (SidebarFilter::Audio, "0 of 3 files in queue"),
+        ] {
+            let _task = update(&mut gui, Message::SetFilter(filter));
+            assert_eq!(status_bar_text(&gui), expected, "{filter:?}");
+        }
+
+        // A removal updates every filter immediately.
+        let _task = update(&mut gui, Message::RemoveJob(2));
+        let _task = update(&mut gui, Message::SetFilter(SidebarFilter::Image));
+        assert_eq!(status_bar_text(&gui), "1 of 2 files in queue");
+        let _task = update(&mut gui, Message::SetFilter(SidebarFilter::All));
+        assert_eq!(status_bar_text(&gui), "2 files in queue");
+
+        // Clear resets to the ready prompt and singular counts stay singular.
+        let _task = update(&mut gui, Message::Clear);
+        assert_eq!(
+            status_bar_text(&gui),
+            "0 files in queue — add or drop files"
+        );
+        add_job_in(&mut gui, dir, 9, JobMediaKind::Audio, "flac");
+        assert_eq!(status_bar_text(&gui), "1 file in queue");
+
+        // A successful probe intake leaves the count visible instead of a
+        // one-off "queued" note, while cap/collision warnings survive.
+        apply_probed_paths(
+            &mut gui,
+            vec![(PathBuf::from("clip.mkv"), JobMediaKind::Video)],
+            None,
+        );
+        assert!(gui.status.is_empty(), "{}", gui.status);
+        assert_eq!(status_bar_text(&gui), "2 files in queue");
+        apply_probed_paths(
+            &mut gui,
+            Vec::new(),
+            Some("3 incompatible job(s) left queued".to_owned()),
+        );
+        assert_eq!(status_bar_text(&gui), "3 incompatible job(s) left queued");
+    }
+
+    #[test]
+    fn frames_and_stack_status_counts_follow_add_remove_and_clear() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        add_frames_sources(&mut gui, 2);
+        assert_eq!(status_bar_text(&gui), "2 videos in Frames");
+        let _task = update(&mut gui, Message::FramesRemoveSource(0));
+        assert_eq!(status_bar_text(&gui), "1 video in Frames");
+        add_frames_sources(&mut gui, 1);
+        assert_eq!(status_bar_text(&gui), "2 videos in Frames");
+        let _task = update(&mut gui, Message::FramesClearSources);
+        assert_eq!(
+            status_bar_text(&gui),
+            "0 videos in Frames — add or drop videos"
+        );
+
+        gui.workspace_tab = WorkspaceTab::Stack;
+        add_stack_sources(&mut gui, 3);
+        assert_eq!(status_bar_text(&gui), "3 frames in Stack");
+        let _task = update(&mut gui, Message::StackRemoveSource(1));
+        assert_eq!(status_bar_text(&gui), "2 frames in Stack");
+        let _task = update(&mut gui, Message::StackClearSources);
+        assert_eq!(
+            status_bar_text(&gui),
+            "0 frames in Stack — add or drop images"
+        );
+    }
+
+    #[test]
+    fn status_bar_shows_live_run_state_and_preserves_outcomes() {
+        let mut gui = test_gui();
+        // Convert: single job, multi-job batch progress, then cancellation.
+        gui.running = true;
+        gui.batch_total = 1;
+        assert_eq!(status_bar_text(&gui), "Converting…");
+        gui.batch_total = 4;
+        gui.batch_completed = 1;
+        assert_eq!(status_bar_text(&gui), "Converting 2/4…");
+        gui.observer.cancel();
+        assert_eq!(status_bar_text(&gui), "Cancelling…");
+        gui.running = false;
+        gui.status = "Conversion cancelled".to_owned();
+        assert_eq!(status_bar_text(&gui), "Conversion cancelled");
+        gui.status = "Failed: codec exploded".to_owned();
+        assert_eq!(status_bar_text(&gui), "Failed: codec exploded");
+
+        // Frames: running, cancelling, then a completion summary.
+        gui.workspace_tab = WorkspaceTab::Frames;
+        gui.frames_running = true;
+        assert_eq!(status_bar_text(&gui), "Extracting frames…");
+        gui.frames_cancelled = true;
+        assert_eq!(status_bar_text(&gui), "Cancelling frame extraction…");
+        gui.frames_running = false;
+        gui.frames_cancelled = false;
+        gui.frames_status = "Extracted 4 frame(s) to /tmp/out".to_owned();
+        assert_eq!(status_bar_text(&gui), "Extracted 4 frame(s) to /tmp/out");
+
+        // Stack: running, cancelling, then an error.
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack_running = true;
+        assert_eq!(status_bar_text(&gui), "Encoding stack…");
+        gui.stack_cancelled = true;
+        assert_eq!(status_bar_text(&gui), "Cancelling stack encoding…");
+        gui.stack_running = false;
+        gui.stack_cancelled = false;
+        gui.stack_status = "Not an image: notes.txt".to_owned();
+        assert_eq!(status_bar_text(&gui), "Not an image: notes.txt");
+    }
+
+    #[test]
     fn drag_and_drop_routes_to_the_active_workspace() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let image = dir.path().join("frame_1.png");
@@ -8579,8 +8855,6 @@ mod tests {
         );
         assert_eq!(gui.stack.sources, Vec::<PathBuf>::new());
 
-        let path_a = folder_a.to_string_lossy().into_owned();
-        let path_b = folder_b.to_string_lossy().into_owned();
         let _task = update(
             &mut gui,
             Message::StackFolderScanned {
@@ -8591,10 +8865,8 @@ mod tests {
             },
         );
         assert_eq!(gui.stack.sources, vec![image_a, image_b]);
-        assert_eq!(
-            gui.stack_status,
-            format!("1 frame(s) added from {path_a}; 1 frame(s) added from {path_b}")
-        );
+        // Successful commits leave the status line to the live frame count.
+        assert_eq!(status_bar_text(&gui), "2 frames in Stack");
         Ok(())
     }
 
@@ -10343,7 +10615,8 @@ mod tests {
             },
         );
         assert_eq!(gui.frames.sources.len(), 2);
-        assert!(gui.frames_status.contains("2 source(s) added"));
+        // Successful scans leave the status line to the live source count.
+        assert_eq!(status_bar_text(&gui), "2 videos in Frames");
 
         // Clear invalidates the in-flight scan: a late result cannot repopulate.
         let _task = update(&mut gui, Message::FramesClearSources);
