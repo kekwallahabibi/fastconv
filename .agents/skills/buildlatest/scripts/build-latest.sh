@@ -12,6 +12,9 @@ build_target_dir="$app_dir/target/buildlatest"
 # cannot relocate the binary into a triple-specific directory.
 target_triple="x86_64-unknown-linux-gnu"
 binary_name="fastconv-cosmic"
+built_binary="$build_target_dir/$target_triple/release/$binary_name"
+staging_file=""
+installed_artifacts=()
 
 fail() {
     printf 'error: %s\n' "$*" >&2
@@ -47,10 +50,10 @@ if ! status_output=$(git -C "$repo_root" status --porcelain --untracked-files=al
     fail "git status failed: $status_output"
 fi
 if [[ -n "$status_output" ]]; then
-    printf 'warning: local changes are present; the artifact includes them\n' >&2
+    printf 'warning: local changes are present; the artifacts include them\n' >&2
 fi
 
-printf 'Building fastconv COSMIC GUI release\n'
+printf 'Building fastconv COSMIC GUI releases (NVENC and no-NVENC)\n'
 printf '  branch: %s\n' "${branch:-detached HEAD}"
 printf '  commit: %s\n' "$commit"
 
@@ -76,74 +79,94 @@ printf '\nRunning standalone GUI verification...\n'
     cargo fmt -- --check
     cargo clippy --locked --all-targets --features nvenc -- -D warnings
     cargo test --locked
+    # Both release variants must type-check: the NVENC-enabled build and the
+    # default build without the feature.
     cargo check --locked --features nvenc
+    cargo check --locked
 )
 
 mkdir -p "$output_dir" "$build_target_dir"
 
-printf '\nBuilding release binary with NVENC enabled...\n'
-# The target triple is pinned, so the output path is deterministic; a nested
-# CARGO_BUILD_TARGET or build.target cannot move the binary. Remove any stale
-# artifact first so an old binary can never be installed as the fresh one.
-built_binary="$build_target_dir/$target_triple/release/$binary_name"
-rm -f -- "$built_binary"
-CARGO_TARGET_DIR="$build_target_dir" \
-    cargo build --locked --release --target "$target_triple" \
-    --features nvenc --manifest-path "$app_dir/Cargo.toml"
-[[ -x "$built_binary" ]] || fail "release binary was not produced: $built_binary"
-
 stamp=$(date +%Y%m%d-%H%M%S)
-staging_file=$(mktemp "$output_dir/.${binary_name}-${stamp}.XXXXXX")
+
 cleanup() {
-    rm -f -- "$staging_file"
+    [[ -z "$staging_file" ]] || rm -f -- "$staging_file"
 }
 trap cleanup EXIT
 
-install -m 0755 "$built_binary" "$staging_file"
-strip --strip-unneeded "$staging_file"
+# install_variant <variant>: build, strip and install one release.
+# `nvenc` enables the NVENC feature; any other variant uses the default
+# feature set (no NVENC).
+install_variant() {
+    variant="$1"
+    build_args=(--locked --release --target "$target_triple")
+    if [[ "$variant" == "nvenc" ]]; then
+        build_args+=(--features nvenc)
+    fi
 
-file_description=$(file -b "$staging_file")
-case "$file_description" in
-    *"ELF 64-bit"*"x86-64"*"stripped"*) ;;
-    *) fail "unexpected artifact format: $file_description" ;;
-esac
-readelf -h "$staging_file" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64' || \
-    fail "artifact is not an x86-64 ELF executable"
+    printf '\nBuilding release binary (%s)...\n' "$variant"
+    # Remove any stale artifact first so an old binary can never be installed
+    # as the fresh one.
+    rm -f -- "$built_binary"
+    CARGO_TARGET_DIR="$build_target_dir" \
+        cargo build "${build_args[@]}" --manifest-path "$app_dir/Cargo.toml"
+    [[ -x "$built_binary" ]] || fail "release binary was not produced: $built_binary"
 
-base_name="${binary_name}-${stamp}"
-artifact="$output_dir/$base_name"
-counter=2
-while [[ -e "$artifact" ]]; do
-    artifact="$output_dir/${base_name}-${counter}"
-    counter=$((counter + 1))
-done
+    staging_file=$(mktemp "$output_dir/.${binary_name}-${stamp}-${variant}.XXXXXX")
+    install -m 0755 "$built_binary" "$staging_file"
+    strip --strip-unneeded "$staging_file"
 
-if ! ln -- "$staging_file" "$artifact"; then
-    [[ -e "$artifact" ]] || fail "could not install artifact: $artifact"
-    fail "artifact appeared concurrently: $artifact"
-fi
-rm -f -- "$staging_file"
+    file_description=$(file -b "$staging_file")
+    case "$file_description" in
+        *"ELF 64-bit"*"x86-64"*"stripped"*) ;;
+        *) fail "unexpected artifact format ($variant): $file_description" ;;
+    esac
+    readelf -h "$staging_file" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64' || \
+        fail "artifact is not an x86-64 ELF executable ($variant)"
+
+    base_name="${binary_name}-${stamp}-${variant}"
+    artifact="$output_dir/$base_name"
+    counter=2
+    while [[ -e "$artifact" ]]; do
+        artifact="$output_dir/${base_name}-${counter}"
+        counter=$((counter + 1))
+    done
+
+    if ! ln -- "$staging_file" "$artifact"; then
+        [[ -e "$artifact" ]] || fail "could not install artifact: $artifact"
+        fail "artifact appeared concurrently: $artifact"
+    fi
+    rm -f -- "$staging_file"
+    staging_file=""
+    installed_artifacts+=("$artifact")
+}
+
+# Always produce both variants: with NVENC and without.
+install_variant nvenc
+install_variant no-nvenc
 trap - EXIT
 
 if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
-    printf '\nSmoke-testing the GUI for 10 seconds...\n'
-    set +e
-    timeout --kill-after=2s 10s "$artifact"
-    smoke_status=$?
-    set -e
-    if [[ $smoke_status -ne 124 ]]; then
-        fail "GUI smoke test exited unexpectedly with status $smoke_status"
-    fi
+    for artifact in "${installed_artifacts[@]}"; do
+        printf '\nSmoke-testing %s for 10 seconds...\n' "$(basename -- "$artifact")"
+        set +e
+        timeout --kill-after=2s 10s "$artifact"
+        smoke_status=$?
+        set -e
+        if [[ $smoke_status -ne 124 ]]; then
+            fail "GUI smoke test exited unexpectedly for $artifact with status $smoke_status"
+        fi
+    done
 else
-    printf '\nwarning: no graphical session detected; skipped GUI smoke test\n' >&2
+    printf '\nwarning: no graphical session detected; skipped GUI smoke tests\n' >&2
 fi
 
-artifact_size=$(stat -c '%s' "$artifact")
-artifact_digest=$(sha256sum "$artifact" | cut -d ' ' -f 1)
-
-printf '\nRelease ready\n'
-printf '  path:   %s\n' "$artifact"
+printf '\nReleases ready\n'
 printf '  commit: %s\n' "$commit"
-printf '  size:   %s bytes\n' "$artifact_size"
-printf '  sha256: %s\n' "$artifact_digest"
-printf '  file:   %s\n' "$file_description"
+for artifact in "${installed_artifacts[@]}"; do
+    artifact_size=$(stat -c '%s' "$artifact")
+    artifact_digest=$(sha256sum "$artifact" | cut -d ' ' -f 1)
+    printf '  path:   %s\n' "$artifact"
+    printf '  size:   %s bytes\n' "$artifact_size"
+    printf '  sha256: %s\n' "$artifact_digest"
+done
