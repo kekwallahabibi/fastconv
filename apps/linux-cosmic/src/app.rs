@@ -423,7 +423,13 @@ const MIN_WINDOW_WIDTH: f32 = 920.0;
 /// Below this window width the workspace toolbars wrap their action buttons
 /// onto a second row. At the minimum width the selectors and actions no longer
 /// fit one row, which would clip Remove/Clear.
-const COMPACT_TOOLBAR_WRAP_WIDTH: f32 = 1040.0;
+const COMPACT_TOOLBAR_WRAP_WIDTH: f32 = 1060.0;
+
+/// Width of the Convert target picker. The longest Video target label is
+/// `Animated AVIF` (13 chars), and audio-extraction targets add the `♪ `
+/// marker, so 200px keeps every one of the 21 entries on a single unclipped
+/// line with room for the dropdown handle.
+const TARGET_FORMAT_PICKER_WIDTH: f32 = 200.0;
 
 /// Default and minimum window height, mirroring [`window_settings`].
 const DEFAULT_WINDOW_HEIGHT: f32 = 740.0;
@@ -993,6 +999,31 @@ impl Gui {
             JobMediaKind::Audio => self.audio_format = format,
             JobMediaKind::Video => self.video_format = format,
         }
+    }
+
+    /// Whether the active Convert target extracts audio from a video source.
+    ///
+    /// Strictly gated: the notice only applies on the Convert tab, while the
+    /// toolbar scopes to video, and only when the video target is an audio
+    /// format that drops the video track.
+    #[must_use]
+    pub fn is_video_audio_extraction_active(&self) -> bool {
+        self.workspace_tab == WorkspaceTab::Convert
+            && self.active_format_scope() == JobMediaKind::Video
+            && self
+                .format_for_kind(JobMediaKind::Video)
+                .is_audio_extraction(JobMediaKind::Video)
+    }
+
+    /// Explanation shown under the toolbar when the video track is dropped.
+    #[must_use]
+    pub fn audio_extraction_notice(&self) -> Option<String> {
+        self.is_video_audio_extraction_active().then(|| {
+            format!(
+                "{}: audio will be extracted from the video and the video track will be dropped.",
+                self.format_for_kind(JobMediaKind::Video).label()
+            )
+        })
     }
 
     /// Category whose format list and preference are active in the toolbar.
@@ -3919,6 +3950,8 @@ enum IconTint {
     OnPrimary,
     /// Error foreground on the neutral danger button.
     OnDanger,
+    /// Warm warning foreground for extraction notices.
+    Warning,
 }
 
 impl IconTint {
@@ -3929,6 +3962,7 @@ impl IconTint {
             Self::Accent => theme::ACCENT,
             Self::OnPrimary => theme::SELECTED_TEXT,
             Self::OnDanger => theme::ERROR,
+            Self::Warning => theme::WARNING,
         }
     }
 }
@@ -4259,6 +4293,12 @@ fn hardware_badge(state: &Gui) -> Option<Element<'static, Message>> {
     )
 }
 
+/// Chevron shown by the compact Hardware sidebar toggle.
+#[must_use]
+const fn hardware_toggle_chevron(open: bool) -> &'static str {
+    if open { "▾" } else { "▸" }
+}
+
 fn sidebar(state: &Gui) -> Element<'_, Message> {
     // Navigation scrolls so the rail stays usable in short windows, while the
     // hardware card and badge stay anchored at the bottom.
@@ -4311,27 +4351,42 @@ fn sidebar(state: &Gui) -> Element<'_, Message> {
     .direction(vertical_scrollbar())
     .style(theme::scrollable_style);
 
-    let mut rail = column![
-        navigation,
-        rule::horizontal(1).style(theme::rule_style),
+    // Compact single-row toggle: the hardware details live in the inspector
+    // drawer (and the host/budget summary in its hover tooltip), never as
+    // wrapped multi-line text inside the sidebar button.
+    let hardware_toggle = tooltip(
         button(
-            column![
-                row![
-                    text("Hardware").size(12).color(theme::MUTED),
-                    text(if state.hw_open { "▾" } else { "▸" })
-                        .size(11)
-                        .color(theme::ACCENT),
-                ]
-                .spacing(6),
-                text(&state.host_info).size(11).color(theme::MUTED),
-                text(&state.budget_info).size(11).color(theme::MUTED),
+            row![
+                text("Hardware").size(12).color(theme::MUTED),
+                space().width(Length::Fill),
+                text(hardware_toggle_chevron(state.hw_open))
+                    .size(11)
+                    .color(theme::ACCENT),
             ]
-            .spacing(4),
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
         )
         .on_press(Message::ToggleHardware)
         .padding([6, 8])
         .width(Length::Fill)
         .style(theme::tool_button),
+        container(
+            column![
+                text(&state.host_info).size(11).color(theme::TEXT),
+                text(&state.budget_info).size(11).color(theme::MUTED),
+            ]
+            .spacing(2),
+        )
+        .padding(8)
+        .max_width(280.0)
+        .style(theme::tooltip_box),
+        tooltip::Position::Top,
+    );
+
+    let mut rail = column![
+        navigation,
+        rule::horizontal(1).style(theme::rule_style),
+        hardware_toggle,
     ]
     .spacing(9);
     if let Some(badge) = hardware_badge(state) {
@@ -4623,7 +4678,9 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
         .into()
 }
 
-fn convert_toolbar(state: &Gui) -> Element<'_, Message> {
+/// Target format picker, carrying the extraction marker when the selected
+/// video target drops the video track.
+fn target_format_control(state: &Gui) -> Element<'_, Message> {
     let format_scope = state.active_format_scope();
     let format_options: Vec<FormatPickerEntry> = state
         .available_formats()
@@ -4637,16 +4694,28 @@ fn convert_toolbar(state: &Gui) -> Element<'_, Message> {
         format: state.format_for_kind(format_scope),
         scope: format_scope,
     };
+    let target_picker = pick_list(format_options, Some(selected_format), |entry| {
+        Message::SetFormat(entry.format)
+    })
+    .style(theme::pick_list_style)
+    .width(Length::Fixed(TARGET_FORMAT_PICKER_WIDTH));
+    if state.is_video_audio_extraction_active() {
+        row![target_picker, icon(icons::AUDIO, IconTint::Warning),]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+    } else {
+        target_picker.into()
+    }
+}
+
+fn convert_toolbar(state: &Gui) -> Element<'_, Message> {
     container(
         row![
             text(state.format_picker_label())
                 .size(13)
                 .color(theme::MUTED),
-            pick_list(format_options, Some(selected_format), |entry| {
-                Message::SetFormat(entry.format)
-            })
-            .style(theme::pick_list_style)
-            .width(Length::Fixed(180.0)),
+            target_format_control(state),
             text("Backend").size(13).color(theme::MUTED),
             pick_list(
                 supported_backend_choices(),
@@ -5028,21 +5097,37 @@ pub fn view(state: &Gui) -> Element<'_, Message> {
         .into()
 }
 
-/// One workspace surface for every tab: action toolbar, file table and the
-/// shared bottom progress panel.
+/// One workspace surface for every tab: action toolbar, the optional
+/// extraction notice, file table and the shared bottom progress panel.
 fn workspace_view(state: &Gui) -> Element<'_, Message> {
+    let mut content = column![workspace_toolbar(state)].spacing(10);
+    if let Some(notice) = state.audio_extraction_notice() {
+        content = content.push(audio_extraction_banner(notice));
+    }
+    content = content
+        .push(workspace_body(state))
+        .push(progress_panel(state));
+    container(content.padding(12))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::surface)
+        .into()
+}
+
+/// Yellow notice directly below the toolbar: the selected video target keeps
+/// only the audio track, so the video is dropped.
+fn audio_extraction_banner(notice: String) -> Element<'static, Message> {
     container(
-        column![
-            workspace_toolbar(state),
-            workspace_body(state),
-            progress_panel(state)
+        row![
+            icon(icons::AUDIO, IconTint::Warning),
+            text(notice).size(12).color(theme::WARNING),
         ]
-        .spacing(10)
-        .padding(12),
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::surface)
+    .padding([7, 10])
+    .style(theme::warning_banner)
     .into()
 }
 
@@ -6656,9 +6741,17 @@ mod tests {
     fn hardware_inspector_toggles_from_the_sidebar_summary() {
         let mut gui = test_gui();
         assert!(!gui.hw_open);
+        assert_eq!(hardware_toggle_chevron(gui.hw_open), "▸");
         assert!(gui.hw_report.summary().contains("Hardware probe failed"));
+        {
+            let _element = sidebar(&gui);
+        }
         let _task = update(&mut gui, Message::ToggleHardware);
         assert!(gui.hw_open);
+        assert_eq!(hardware_toggle_chevron(gui.hw_open), "▾");
+        {
+            let _element = sidebar(&gui);
+        }
         let _task = update(&mut gui, Message::ToggleHardware);
         assert!(!gui.hw_open);
     }
@@ -6832,6 +6925,13 @@ mod tests {
     }
 
     #[test]
+    fn warning_tint_uses_the_warning_token() {
+        assert_eq!(IconTint::Warning.color(), theme::WARNING);
+        assert_eq!(IconTint::Warning.color(), theme::palette().warning);
+        assert_ne!(IconTint::Warning, IconTint::Accent);
+    }
+
+    #[test]
     fn can_start_tracks_queue_selection_fx_and_running_state() {
         let mut gui = test_gui();
         assert!(!gui.can_start(), "empty queue cannot start");
@@ -6911,11 +7011,7 @@ mod tests {
             assert!(gui.available_formats().contains(&format));
         }
         for format in TargetFormat::AUDIO_FORMATS {
-            assert!(
-                format
-                    .label_for(JobMediaKind::Video)
-                    .contains("Extract audio")
-            );
+            assert!(format.label_for(JobMediaKind::Video).starts_with("♪ "));
         }
         assert_eq!(
             FormatPickerEntry {
@@ -6923,7 +7019,7 @@ mod tests {
                 scope: JobMediaKind::Video,
             }
             .to_string(),
-            "WAV (Extract audio)"
+            "♪ WAV"
         );
         assert_eq!(
             FormatPickerEntry {
@@ -6962,6 +7058,70 @@ mod tests {
         gui.selected_ids.clear();
         gui.selected_ids.insert(99);
         assert_eq!(gui.active_format_scope(), JobMediaKind::Audio);
+    }
+
+    #[test]
+    fn audio_extraction_notice_is_gated_on_convert_video_scope_and_target() {
+        let mut gui = test_gui();
+        gui.video_format = TargetFormat::Wav;
+        for tab in WorkspaceTab::ALL {
+            gui.workspace_tab = tab;
+            for filter in SidebarFilter::ALL {
+                gui.filter = filter;
+                let expected = tab == WorkspaceTab::Convert && filter == SidebarFilter::Video;
+                assert_eq!(
+                    gui.is_video_audio_extraction_active(),
+                    expected,
+                    "scope gate mismatch for {tab:?}/{filter:?}"
+                );
+                assert_eq!(
+                    gui.audio_extraction_notice().is_some(),
+                    expected,
+                    "notice visibility mismatch for {tab:?}/{filter:?}"
+                );
+            }
+        }
+
+        // Only an audio target extracts; a video container keeps the video track.
+        gui.workspace_tab = WorkspaceTab::Convert;
+        gui.filter = SidebarFilter::Video;
+        gui.video_format = TargetFormat::Mp4;
+        assert!(!gui.is_video_audio_extraction_active());
+        assert_eq!(gui.audio_extraction_notice(), None);
+
+        gui.video_format = TargetFormat::Flac;
+        assert_eq!(
+            gui.audio_extraction_notice(),
+            Some(
+                "FLAC: audio will be extracted from the video and the video track will be dropped."
+                    .to_owned()
+            )
+        );
+
+        // A mixed All queue follows the focused or selected row's kind.
+        let dir = Path::new("/tmp");
+        gui.filter = SidebarFilter::All;
+        add_job_in(&mut gui, dir, 1, JobMediaKind::Video, "mkv");
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Video);
+        assert!(gui.is_video_audio_extraction_active());
+        add_job_in(&mut gui, dir, 2, JobMediaKind::Image, "png");
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Video);
+        gui.focused_id = Some(2);
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Image);
+        assert!(!gui.is_video_audio_extraction_active());
+        gui.focused_id = None;
+        gui.selected_ids.insert(1);
+        assert_eq!(gui.active_format_scope(), JobMediaKind::Video);
+        assert!(gui.is_video_audio_extraction_active());
+
+        // Every tab/filter combination renders with and without the notice.
+        for tab in WorkspaceTab::ALL {
+            gui.workspace_tab = tab;
+            for filter in SidebarFilter::ALL {
+                gui.filter = filter;
+                let _element = workspace_view(&gui);
+            }
+        }
     }
 
     #[test]
@@ -9173,6 +9333,22 @@ mod tests {
                 assert_eq!(toolbar_wraps(width), width < COMPACT_TOOLBAR_WRAP_WIDTH);
             }
         }
+    }
+
+    #[test]
+    fn target_picker_fits_every_video_label_on_one_line() {
+        let longest = TargetFormat::VIDEO_TARGETS
+            .iter()
+            .map(|format| format.label_for(JobMediaKind::Video).chars().count())
+            .fold(0, usize::max);
+        assert!(longest <= 14, "longest label is {longest} chars");
+        // 8px per glyph plus pick-list padding and the dropdown handle.
+        let required = f32::from(u16::try_from(longest).unwrap_or(u16::MAX)) * 8.0 + 60.0;
+        assert!(
+            TARGET_FORMAT_PICKER_WIDTH >= required,
+            "{TARGET_FORMAT_PICKER_WIDTH}px would clip a {longest}-char label"
+        );
+        const { assert!(TARGET_FORMAT_PICKER_WIDTH >= 180.0) };
     }
 
     #[test]

@@ -575,11 +575,20 @@ impl TargetFormat {
         }
     }
 
+    /// Whether this target extracts the audio track from a video source.
+    ///
+    /// Only video sources can be stripped to audio: an audio source keeps its
+    /// audio and an image source has none.
+    #[must_use]
+    pub const fn is_audio_extraction(self, source_kind: JobMediaKind) -> bool {
+        matches!(source_kind, JobMediaKind::Video) && self.audio().is_some()
+    }
+
     /// Label adjusted for extraction targets in the Video tab and video rows.
     #[must_use]
     pub fn label_for(self, source_kind: JobMediaKind) -> String {
-        if source_kind == JobMediaKind::Video && self.audio().is_some() {
-            format!("{} (Extract audio)", self.label())
+        if self.is_audio_extraction(source_kind) {
+            format!("♪ {}", self.label())
         } else {
             self.label().to_owned()
         }
@@ -1302,11 +1311,38 @@ mod tests {
         assert_eq!(TargetFormat::AnimatedJxl.label(), "Animated JXL");
         assert_eq!(TargetFormat::AnimatedAvif.label(), "Animated AVIF");
         assert_eq!(TargetFormat::AnimatedHeic.label(), "Animated HEIC");
-        assert_eq!(
-            TargetFormat::Wav.label_for(JobMediaKind::Video),
-            "WAV (Extract audio)"
-        );
+        assert_eq!(TargetFormat::Wav.label_for(JobMediaKind::Video), "♪ WAV");
         assert_eq!(TargetFormat::Wav.label_for(JobMediaKind::Audio), "WAV");
+    }
+
+    #[test]
+    fn video_target_labels_mark_exactly_the_audio_extraction_targets() {
+        let mut longest = 0;
+        for &format in TargetFormat::VIDEO_TARGETS {
+            let label = format.label_for(JobMediaKind::Video);
+            if format.audio().is_some() {
+                assert!(format.is_audio_extraction(JobMediaKind::Video));
+                assert_eq!(label, format!("♪ {}", format.label()));
+            } else {
+                assert!(!format.is_audio_extraction(JobMediaKind::Video));
+                assert_eq!(label, format.label());
+            }
+            longest = longest.max(label.chars().count());
+        }
+        assert!(
+            longest <= 14,
+            "longest Video target label grew to {longest} chars; the toolbar picker is sized for 14"
+        );
+
+        // The marker is exclusive to video sources.
+        for &format in TargetFormat::ALL {
+            assert!(!format.is_audio_extraction(JobMediaKind::Image));
+            assert!(!format.is_audio_extraction(JobMediaKind::Audio));
+            assert_eq!(format.label_for(JobMediaKind::Image), format.label());
+            assert_eq!(format.label_for(JobMediaKind::Audio), format.label());
+        }
+        assert!(TargetFormat::Wav.is_audio_extraction(JobMediaKind::Video));
+        assert!(!TargetFormat::Mp4.is_audio_extraction(JobMediaKind::Video));
     }
 
     #[test]
