@@ -51,6 +51,8 @@ pub const TEXT: Color = Color::from_rgba8(0xee, 0xee, 0xf2, 1.0);
 pub const MUTED: Color = Color::from_rgba8(0xa2, 0xa2, 0xac, 1.0);
 /// Error text.
 pub const ERROR: Color = Color::from_rgba8(0xe0, 0x8a, 0x8a, 1.0);
+/// Warning foreground for extraction and lossy-side-effect notices.
+pub const WARNING: Color = Color::from_rgba8(0xe0, 0xc0, 0x6e, 1.0);
 /// Success foreground (completed status rows and icons).
 pub const SUCCESS: Color = Color::from_rgba8(0x8b, 0xc9, 0x96, 1.0);
 /// Dark selection fill for text inputs: selected glyphs keep the light `TEXT`
@@ -181,6 +183,14 @@ pub fn badge_muted(_theme: &Theme) -> container::Style {
 pub fn badge_danger(_theme: &Theme) -> container::Style {
     let fill = Color::from_rgba8(0x3a, 0x22, 0x25, 1.0);
     container_style(Some(fill), ERROR, border(fill, 1.0, CONTROL_RADIUS))
+}
+
+/// Warm notice banner: dark amber fill, [`WARNING`] text and a hairline yellow
+/// edge. Used for side effects the user must notice before starting a job.
+#[must_use]
+pub fn warning_banner(_theme: &Theme) -> container::Style {
+    let fill = Color::from_rgba8(0x35, 0x2d, 0x1d, 1.0);
+    container_style(Some(fill), WARNING, border(WARNING, 1.0, CONTROL_RADIUS))
 }
 
 /// Readable dark tooltip surface for cell, path and badge hints.
@@ -383,7 +393,7 @@ pub fn palette() -> iced::theme::Palette {
         text: TEXT,
         primary: FRAME,
         success: SUCCESS,
-        warning: Color::from_rgb8(0xe0, 0xc0, 0x6e),
+        warning: WARNING,
         danger: ERROR,
     }
 }
@@ -724,5 +734,37 @@ mod tests {
         assert_eq!(danger.text_color, Some(ERROR));
         assert_ne!(danger.background, muted.background);
         assert!(tooltip_box(&theme).background.is_some());
+    }
+
+    #[test]
+    fn warning_token_is_the_exact_warm_yellow() {
+        assert_eq!(WARNING, Color::from_rgba8(0xe0, 0xc0, 0x6e, 1.0));
+        assert_eq!(WARNING, palette().warning);
+        // Warm hue: red leads, blue trails, and it is far from the cyan accent.
+        const { assert!(WARNING.r > WARNING.g && WARNING.g > WARNING.b) };
+        const { assert!(WARNING.b < ACCENT.b) };
+    }
+
+    #[test]
+    fn warning_banner_is_a_dark_warm_surface_with_a_yellow_edge() {
+        let banner = warning_banner(&Theme::Dark);
+        assert_eq!(banner.text_color, Some(WARNING));
+        assert_eq!(banner.border.color, WARNING);
+        assert_eq!(banner.border.width, 1.0);
+        assert_eq!(banner.border.radius, CONTROL_RADIUS.into());
+        let fill = match banner.background {
+            Some(Background::Color(color)) => color,
+            _ => Color::TRANSPARENT,
+        };
+        assert_eq!(fill.a, 1.0);
+        assert!(
+            fill.r > fill.g && fill.g > fill.b,
+            "banner fill must be warm"
+        );
+        assert!(luminance(fill) < 0.2, "banner fill must stay dark");
+        assert!(
+            luminance(WARNING) - luminance(fill) > 0.4,
+            "warning text must contrast with its banner"
+        );
     }
 }
