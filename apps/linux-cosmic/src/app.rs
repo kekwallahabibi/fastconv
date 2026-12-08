@@ -284,8 +284,8 @@ pub struct Gui {
     skipped_note: Option<String>,
     /// Error or warning raised while a run is active. Progress and completion
     /// text must never hide it, so it renders on its own line and is cleared
-    /// only by the next run or a successful retry.
-    status_notice: Option<String>,
+    /// only by the next run or a successful retry of the same workspace.
+    status_notice: Option<StatusNotice>,
     observer: GuiExecutionObserver,
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
@@ -370,6 +370,34 @@ enum PendingStackIntake {
         scanned: Result<FolderScan, String>,
     },
     Files(Vec<PathBuf>),
+}
+
+/// A mid-run error or warning plus the workspace action that raised it, so a
+/// successful retry only clears the notice it actually resolved.
+#[derive(Debug)]
+struct StatusNotice {
+    source: WorkspaceTab,
+    message: String,
+}
+
+impl StatusNotice {
+    fn new(source: WorkspaceTab, message: impl Into<String>) -> Self {
+        Self {
+            source,
+            message: message.into(),
+        }
+    }
+}
+
+/// Drop the notice only when `source` is the workspace that raised it.
+fn clear_status_notice(state: &mut Gui, source: WorkspaceTab) {
+    if state
+        .status_notice
+        .as_ref()
+        .is_some_and(|notice| notice.source == source)
+    {
+        state.status_notice = None;
+    }
 }
 
 /// Job-table columns: `[Name, Source, Target, Format, Backend, Status]`.
@@ -2809,8 +2837,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     state.output_dir = Some(path.clone());
                     apply_target_updates(state, updates);
                     state.status = format!("Output: {}", path.display());
-                    // A successful retarget resolves any earlier rejection.
-                    state.status_notice = None;
+                    // A successful retarget resolves an earlier Convert
+                    // rejection, never a notice raised by another workspace.
+                    clear_status_notice(state, WorkspaceTab::Convert);
                 }
                 Err(err) => {
                     let text = format!("Output folder not changed: {err}");
@@ -2818,7 +2847,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         // The progress line owns the status row during a
                         // batch, and the next completion overwrites
                         // `status`: keep the reason on the notice line.
-                        state.status_notice = Some(text);
+                        state.status_notice = Some(StatusNotice::new(WorkspaceTab::Convert, text));
                     } else {
                         state.status = text;
                     }
@@ -2883,10 +2912,17 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                         drain_stack_intake(state);
                         Task::none()
                     } else {
-                        state.stack_status = format!(
+                        let text = format!(
                             "Not an image: {} (drop images or a folder on the Stack tab)",
                             path.display()
                         );
+                        if state.stack_running {
+                            // Encoding owns the status line; keep the reason.
+                            state.status_notice =
+                                Some(StatusNotice::new(WorkspaceTab::Stack, text));
+                        } else {
+                            state.stack_status = text;
+                        }
                         Task::none()
                     }
                 }
@@ -3366,7 +3402,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     }
                     Err(error) => {
                         if state.frames_running {
-                            state.status_notice = Some(error);
+                            state.status_notice =
+                                Some(StatusNotice::new(WorkspaceTab::Frames, error));
                         } else {
                             state.frames_status = error;
                         }
@@ -3403,6 +3440,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames.picked_output_dir = Some(path.clone());
             state.frames_report = None;
             state.frames_status = format!("Frames output: {}", path.display());
+            clear_status_notice(state, WorkspaceTab::Frames);
             Task::none()
         }
         Message::FramesOutputText(value) => {
@@ -3630,7 +3668,10 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 drain_stack_intake(state);
             } else if state.stack_running {
                 // Encoding owns the status line; keep the reason visible.
-                state.status_notice = Some(format!("Not an image: {}", path.display()));
+                state.status_notice = Some(StatusNotice::new(
+                    WorkspaceTab::Stack,
+                    format!("Not an image: {}", path.display()),
+                ));
             } else {
                 state.stack_status = format!("Not an image: {}", path.display());
             }
@@ -3662,6 +3703,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_picked_target = Some(path.clone());
             state.stack_report = None;
             state.stack_status = format!("Stack output: {}", path.display());
+            clear_status_notice(state, WorkspaceTab::Stack);
             Task::none()
         }
         Message::StackPickTargetFolder => pick_folder_task(Message::StackTargetFolderPicked),
@@ -3673,6 +3715,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_picked_target = state.stack.resolve_target().ok();
             state.stack_report = None;
             state.stack_status = format!("Stack output: {}", path.display());
+            clear_status_notice(state, WorkspaceTab::Stack);
             Task::none()
         }
         Message::StackMoveUp(index) => {
@@ -3764,7 +3807,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 Ok(()) => state.stack_report = None,
                 Err(error) => {
                     if state.stack_running {
-                        state.status_notice = Some(error);
+                        state.status_notice = Some(StatusNotice::new(WorkspaceTab::Stack, error));
                     } else {
                         state.stack_status = error;
                     }
@@ -5177,7 +5220,11 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
             .style(theme::progress_bar_style),
         status_row,
     ];
-    if let Some(notice) = state.status_notice.as_deref() {
+    if let Some(notice) = state
+        .status_notice
+        .as_ref()
+        .map(|notice| notice.message.as_str())
+    {
         // Kept off the status row so progress and completion text cannot
         // hide an error raised mid-run.
         panel = panel.push(text(notice).size(11).color(theme::WARNING));
@@ -8506,7 +8553,10 @@ mod tests {
             &mut gui,
             Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output"))),
         );
-        let notice = gui.status_notice.clone().unwrap_or_default();
+        let notice = gui
+            .status_notice
+            .as_ref()
+            .map_or_else(String::new, |notice| notice.message.clone());
         assert!(
             notice.contains("Output folder not changed"),
             "the rejection reason must be kept: {notice}"
@@ -8516,15 +8566,46 @@ mod tests {
         let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
         assert!(!gui.running);
         assert_eq!(gui.status, "Conversion cancelled");
-        assert_eq!(gui.status_notice.as_deref(), Some(notice.as_str()));
+        assert_eq!(
+            gui.status_notice
+                .as_ref()
+                .map(|notice| notice.message.as_str()),
+            Some(notice.as_str())
+        );
 
-        // A successful retarget resolves the rejection.
+        // A successful retarget resolves only the Convert rejection.
         gui.jobs.remove(1);
         let _task = update(
             &mut gui,
             Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output-ok"))),
         );
         assert!(gui.status_notice.is_none(), "{:?}", gui.status_notice);
+
+        // A notice raised by another workspace survives the same action.
+        gui.status_notice = Some(StatusNotice::new(WorkspaceTab::Frames, "scan failed"));
+        let _task = update(
+            &mut gui,
+            Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output-ok-2"))),
+        );
+        assert_eq!(
+            gui.status_notice
+                .as_ref()
+                .map(|notice| notice.message.as_str()),
+            Some("scan failed")
+        );
+    }
+
+    #[test]
+    fn dropped_file_rejection_stays_visible_during_stack_encoding() {
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack_running = true;
+        let _task = update(&mut gui, Message::FileDropped(PathBuf::from("notes.txt")));
+        assert!(gui.stack_status.is_empty(), "{}", gui.stack_status);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(WorkspaceTab::Stack)
+        );
     }
 
     #[test]
