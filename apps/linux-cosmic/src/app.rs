@@ -282,6 +282,10 @@ pub struct Gui {
     /// the status line, so it stays visible while the batch runs and after it
     /// finishes.
     skipped_note: Option<String>,
+    /// Error or warning raised while a run is active. Progress and completion
+    /// text must never hide it, so it renders on its own line and is cleared
+    /// only by the next run or a successful retry.
+    status_notice: Option<String>,
     observer: GuiExecutionObserver,
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
@@ -863,6 +867,7 @@ impl Gui {
             // string means "nothing to report, show the counts".
             status: String::new(),
             skipped_note: None,
+            status_notice: None,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
@@ -1262,6 +1267,8 @@ impl Gui {
             return Task::none();
         }
 
+        // A new run starts a fresh notice lifecycle.
+        self.status_notice = None;
         self.batch_total = batch.len();
         self.batch_completed = 0;
         self.progress = 0.0;
@@ -2035,8 +2042,10 @@ fn drain_stack_intake(state: &mut Gui) {
     }
     if committed {
         // A drained intake replaces its "Scanning folder…" note; warnings and
-        // errors survive, and a still-pending scan keeps its progress note.
-        if !state.stack_intake_pending.is_empty() {
+        // errors survive. Outstanding requests are tracked by the sequence
+        // counters, not the pending map: a later request may still be scanning
+        // and have no entry yet, so its progress note must stay visible.
+        if state.stack_intake_next != state.stack_intake_seq {
             notes.push("Scanning folder…".to_owned());
         }
         state.stack_status = notes.join("; ");
@@ -2800,8 +2809,20 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     state.output_dir = Some(path.clone());
                     apply_target_updates(state, updates);
                     state.status = format!("Output: {}", path.display());
+                    // A successful retarget resolves any earlier rejection.
+                    state.status_notice = None;
                 }
-                Err(err) => state.status = format!("Output folder not changed: {err}"),
+                Err(err) => {
+                    let text = format!("Output folder not changed: {err}");
+                    if state.running {
+                        // The progress line owns the status row during a
+                        // batch, and the next completion overwrites
+                        // `status`: keep the reason on the notice line.
+                        state.status_notice = Some(text);
+                    } else {
+                        state.status = text;
+                    }
+                }
             }
             Task::none()
         }
@@ -3343,7 +3364,13 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                             )
                         };
                     }
-                    Err(error) => state.frames_status = error,
+                    Err(error) => {
+                        if state.frames_running {
+                            state.status_notice = Some(error);
+                        } else {
+                            state.frames_status = error;
+                        }
+                    }
                 }
             }
             Task::none()
@@ -3515,6 +3542,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 format!("Invalid frames options: {error}").clone_into(&mut state.frames_status);
                 return Task::none();
             }
+            // A new run starts a fresh notice lifecycle.
+            state.status_notice = None;
             state.frames_running = true;
             state.frames_cancelled = false;
             state.frames_report = None;
@@ -3599,6 +3628,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     .stack_intake_pending
                     .insert(seq, PendingStackIntake::Files(vec![path]));
                 drain_stack_intake(state);
+            } else if state.stack_running {
+                // Encoding owns the status line; keep the reason visible.
+                state.status_notice = Some(format!("Not an image: {}", path.display()));
             } else {
                 state.stack_status = format!("Not an image: {}", path.display());
             }
@@ -3730,7 +3762,13 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::StackSetRate(rate) => {
             match state.stack.set_rate(rate) {
                 Ok(()) => state.stack_report = None,
-                Err(error) => state.stack_status = error,
+                Err(error) => {
+                    if state.stack_running {
+                        state.status_notice = Some(error);
+                    } else {
+                        state.stack_status = error;
+                    }
+                }
             }
             Task::none()
         }
@@ -3820,6 +3858,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 .clone_into(&mut state.stack_status);
                 return Task::none();
             }
+            // A new run starts a fresh notice lifecycle.
+            state.status_notice = None;
             state.stack_running = true;
             state.stack_cancelled = false;
             state.stack_report = None;
@@ -5137,6 +5177,11 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
             .style(theme::progress_bar_style),
         status_row,
     ];
+    if let Some(notice) = state.status_notice.as_deref() {
+        // Kept off the status row so progress and completion text cannot
+        // hide an error raised mid-run.
+        panel = panel.push(text(notice).size(11).color(theme::WARNING));
+    }
     if let Some(note) = skipped {
         panel = panel.push(text(note).size(11).color(theme::MUTED));
     }
@@ -6807,6 +6852,7 @@ mod tests {
             progress: 0.0,
             status: String::new(),
             skipped_note: None,
+            status_notice: None,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
@@ -8432,6 +8478,56 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_output_change_stays_visible_during_and_after_a_run() {
+        let mut gui = test_gui();
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("clip.png"),
+            PathBuf::from("clip.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        ));
+        gui.jobs[0].status = JobStatus::Running;
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.status = "Converting…".to_owned();
+        // An incompatible queued job makes the retarget planning fail.
+        gui.jobs.push(JobEntry::new(
+            2,
+            PathBuf::from("photo.png"),
+            PathBuf::from("photo.mp3"),
+            JobMediaKind::Image,
+            TargetFormat::Mp3,
+            BackendChoice::Cpu,
+        ));
+
+        let _task = update(
+            &mut gui,
+            Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output"))),
+        );
+        let notice = gui.status_notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("Output folder not changed"),
+            "the rejection reason must be kept: {notice}"
+        );
+
+        // Completion text replaces `status`, never the notice.
+        let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
+        assert!(!gui.running);
+        assert_eq!(gui.status, "Conversion cancelled");
+        assert_eq!(gui.status_notice.as_deref(), Some(notice.as_str()));
+
+        // A successful retarget resolves the rejection.
+        gui.jobs.remove(1);
+        let _task = update(
+            &mut gui,
+            Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output-ok"))),
+        );
+        assert!(gui.status_notice.is_none(), "{:?}", gui.status_notice);
+    }
+
+    #[test]
     fn drag_and_drop_routes_to_the_active_workspace() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let image = dir.path().join("frame_1.png");
@@ -8867,6 +8963,58 @@ mod tests {
         assert_eq!(gui.stack.sources, vec![image_a, image_b]);
         // Successful commits leave the status line to the live frame count.
         assert_eq!(status_bar_text(&gui), "2 frames in Stack");
+        Ok(())
+    }
+
+    #[test]
+    fn stack_status_keeps_scanning_note_while_a_later_scan_is_outstanding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let folder_a = dir.path().join("a");
+        let folder_b = dir.path().join("b");
+        std::fs::create_dir(&folder_a)?;
+        std::fs::create_dir(&folder_b)?;
+        let image_a = folder_a.join("a.png");
+        crate::test_support::write_tiny_png(&image_a, 2, 2)?;
+        crate::test_support::write_tiny_png(&folder_b.join("b.png"), 2, 2)?;
+
+        let mut gui = test_gui();
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Stack));
+        let seq_a = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder_a.clone()));
+        let seq_b = gui.stack_intake_seq;
+        let _task = update(&mut gui, Message::FileDropped(folder_b));
+        let generation = gui.stack_folder_generation;
+
+        // A commits first while B is still scanning and has no pending entry:
+        // the progress note must come from the sequence counters, not the map.
+        let scanned_a = stack::scan_image_folder_with_limit(&folder_a, stack::MAX_FOLDER_ENTRIES)?;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_a,
+                path: folder_a,
+                scanned: Ok(scanned_a),
+            },
+        );
+        assert_eq!(gui.stack.sources, vec![image_a]);
+        assert_eq!(status_bar_text(&gui), "Scanning folder…");
+        assert_ne!(gui.stack_intake_next, gui.stack_intake_seq);
+
+        let scanned_b =
+            stack::scan_image_folder_with_limit(&dir.path().join("b"), stack::MAX_FOLDER_ENTRIES)?;
+        let _task = update(
+            &mut gui,
+            Message::StackFolderScanned {
+                generation,
+                seq: seq_b,
+                path: dir.path().join("b"),
+                scanned: Ok(scanned_b),
+            },
+        );
+        assert_eq!(status_bar_text(&gui), "2 frames in Stack");
+        assert_eq!(gui.stack_intake_next, gui.stack_intake_seq);
         Ok(())
     }
 
