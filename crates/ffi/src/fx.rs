@@ -983,35 +983,19 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
         if let Some(shift) = state.trim_shift_us {
             timing.pts_us = timing.pts_us.saturating_add(shift);
         }
-        let mut count = emission.count();
-        if let Some(boundary) = boundary_us {
-            let interval_us = u64::try_from(
-                u128::from(out_fps.denominator()).saturating_mul(1_000_000)
-                    / u128::from(out_fps.numerator()).max(1),
-            )
-            .unwrap_or(u64::MAX)
-            .max(1);
-            let available = u64::try_from(boundary.saturating_sub(timing.pts_us)).unwrap_or(0);
-            // Keep only the duplicates whose output grid still fits the window.
-            let fit = u32::try_from(available / interval_us)
-                .unwrap_or(u32::MAX)
-                .max(1);
-            count = count.min(fit);
-            if count == 1 {
-                timing.duration_us = timing.duration_us.min(available.max(1));
-            }
-        }
-        if count != emission.count()
-            || timing.pts_us != natural_timing.pts_us
-            || timing.duration_us != natural_timing.duration_us
-        {
-            return Ok(TemporalEmission::with_explicit(
+        if state.trim_shift_us.is_some_and(|shift| shift != 0) || boundary_us.is_some() {
+            let mut explicit = TemporalEmission::with_explicit(
                 emission.first_index(),
-                count,
+                emission.count(),
                 out_fps,
                 timing.pts_us,
                 timing.duration_us,
-            ));
+            );
+            if let Some(boundary) = boundary_us {
+                // Keep the partial final interval instead of dropping it.
+                explicit = explicit.with_clip_end(boundary);
+            }
+            return Ok(explicit);
         }
         Ok(natural)
     }
@@ -1517,6 +1501,39 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn temporal_trim_keeps_the_partial_final_interval_after_fps_resampling() -> Result<(), String> {
+        use fastconv_pipeline::{RationalFps, VideoTemporalFilter};
+
+        let request = FfiTemporalFilter {
+            start_ms: Some(0),
+            end_ms: Some(450),
+            fps: Some(10.0),
+            ..FfiTemporalFilter::default()
+        }
+        .validate()
+        .map_err(|err| err.to_string())?;
+        let adapter = super::TemporalFilterAdapter::new(request);
+        let mut state = adapter
+            .new_state_for_fps(RationalFps::new(30, 1).map_err(|err| err.to_string())?)
+            .map_err(|err| err.to_string())?;
+        let emission = adapter
+            .next_frame(&mut state, 0, 1_000_000)
+            .map_err(|err| err.to_string())?;
+        // One 1-second source frame trimmed to 450 ms at 10 FPS: five frames,
+        // the last one clipped to its 50 ms partial interval.
+        assert_eq!(emission.count(), 5);
+        let timings = (0..emission.count())
+            .map(|offset| emission.timing(offset))
+            .collect::<Vec<_>>();
+        assert_eq!(timings.last().map(|timing| timing.pts_us), Some(400_000));
+        assert_eq!(
+            timings.last().map(|timing| timing.duration_us),
+            Some(50_000)
+        );
+        Ok(())
     }
 
     #[test]

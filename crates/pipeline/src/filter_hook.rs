@@ -345,6 +345,9 @@ pub struct TemporalEmission {
     /// source timestamps exactly; duplicates are spaced from this same origin
     /// instead of switching to the absolute output clock.
     explicit_first: Option<(i64, u64)>,
+    /// Optional exclusive end of the emitted window. A frame that would run
+    /// past it keeps only its partial interval instead of being dropped.
+    clip_end_us: Option<i64>,
 }
 
 impl TemporalEmission {
@@ -356,6 +359,7 @@ impl TemporalEmission {
             count,
             output_fps,
             explicit_first: None,
+            clip_end_us: None,
         }
     }
 
@@ -376,7 +380,18 @@ impl TemporalEmission {
             count,
             output_fps,
             explicit_first: Some((pts_us, duration_us)),
+            clip_end_us: None,
         }
+    }
+
+    /// Clips every emitted frame so it ends no later than `end_us` (exclusive).
+    ///
+    /// Used by a trimmed temporal filter: the final frame keeps its partial
+    /// interval instead of being dropped or extending past the trim end.
+    #[must_use]
+    pub const fn with_clip_end(mut self, end_us: i64) -> Self {
+        self.clip_end_us = Some(end_us);
+        self
     }
 
     #[must_use]
@@ -403,31 +418,39 @@ impl TemporalEmission {
     #[must_use]
     pub fn timing(self, offset: u32) -> TemporalFrameTiming {
         let index = self.first_index.saturating_add(u64::from(offset));
-        if let Some((first_pts_us, explicit_duration_us)) = self.explicit_first {
-            // All duplicates share the explicit source PTS as their origin.
-            // Deriving later offsets from the absolute output clock would use
-            // a different origin and emit them out of presentation order.
-            let interval_us = u64::try_from(output_pts_us(1, self.output_fps))
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let delta = u128::from(interval_us).saturating_mul(u128::from(offset));
-            let pts_us = first_pts_us.saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
-            let duration_us = if self.count == 1 {
-                explicit_duration_us.max(1)
+        let (pts_us, duration_us) =
+            if let Some((first_pts_us, explicit_duration_us)) = self.explicit_first {
+                // All duplicates share the explicit source PTS as their origin.
+                // Deriving later offsets from the absolute output clock would use
+                // a different origin and emit them out of presentation order.
+                let interval_us = u64::try_from(output_pts_us(1, self.output_fps))
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                let delta = u128::from(interval_us).saturating_mul(u128::from(offset));
+                let pts_us = first_pts_us.saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
+                let duration_us = if self.count == 1 {
+                    explicit_duration_us.max(1)
+                } else {
+                    interval_us
+                };
+                (pts_us, duration_us)
             } else {
-                interval_us
+                let pts_us = output_pts_us(index, self.output_fps);
+                let next_pts = output_pts_us(index.saturating_add(1), self.output_fps);
+                let duration_us = u64::try_from(next_pts.saturating_sub(pts_us))
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                (pts_us, duration_us)
             };
-            return TemporalFrameTiming {
-                index,
-                pts_us,
-                duration_us,
-            };
-        }
-        let pts_us = output_pts_us(index, self.output_fps);
-        let next_pts = output_pts_us(index.saturating_add(1), self.output_fps);
-        let duration_us = u64::try_from(next_pts.saturating_sub(pts_us))
-            .unwrap_or(u64::MAX)
-            .max(1);
+        // A clipped window keeps the partial final interval: the frame still
+        // starts inside the trim but must not extend past its end.
+        let duration_us = match self.clip_end_us {
+            Some(end) => {
+                let remaining = u64::try_from(end.saturating_sub(pts_us)).unwrap_or(0);
+                duration_us.min(remaining.max(1))
+            }
+            None => duration_us,
+        };
         TemporalFrameTiming {
             index,
             pts_us,
