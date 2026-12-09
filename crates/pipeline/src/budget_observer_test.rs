@@ -8,8 +8,8 @@ use crate::observer::{ExecutionContext, ExecutionObserver};
 use crate::video_codecs::{Yuv420Frame, YuvColor, encode_video_cpu};
 use crate::video_container::{ContainerMedia, demux_video, mux_video};
 use crate::{
-    AudioPcmFilter, PackedFilterResult, PackedSource, SpatialFilter,
-    execute_audio_batch_with_observer, execute_frame_extraction_with_observer,
+    AudioPcmFilter, PackedFilterResult, PackedSource, RationalFps, SpatialFilter, TemporalEmission,
+    VideoTemporalFilter, execute_audio_batch_with_observer, execute_frame_extraction_with_observer,
     execute_frame_sequence_with_observer, execute_image_batch_with_observer,
     execute_video_batch_with_observer, execute_video_transcode_batch_with_observer,
 };
@@ -262,6 +262,8 @@ fn image_batch_cancellation_leaves_no_staging_or_uncommitted_files() -> Result<(
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("out_"))
         .count();
     let completed = observer.reports().last().copied().unwrap_or(0);
+    // Every committed output is also reported: the encode returns `Ok` after
+    // its commit, so no published file can be missing from the completion count.
     assert!(published <= usize::try_from(completed).unwrap_or(usize::MAX));
     Ok(())
 }
@@ -1130,6 +1132,90 @@ fn single_file_audio_reports_intra_file_progress() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+#[test]
+fn single_file_image_reports_intra_file_stage_progress() -> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-image")?;
+    let plan = image_plan(&root, 1, 1)?;
+    let observer = PairProbe::default();
+    execute_image_batch_with_observer(&plan, &observer)?;
+    let reports = observer.reports();
+    assert_ne!(reports, Vec::new(), "observer received no progress");
+    assert!(
+        reports.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "progress regressed: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|&(completed, total)| completed > 0 && completed < 100 && total == Some(100)),
+        "no intermediate image stage before completion: {reports:?}"
+    );
+    assert_eq!(reports.last(), Some(&(100, Some(100))));
+
+    // An active spatial filter adds its own colour-converted checkpoint.
+    let filter_root = temp_dir("intra-image-filter")?;
+    let filtered_plan = image_plan(&filter_root, 1, 1)?;
+    let observer = PairProbe::default();
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), &observer);
+    let filter = RecordingSpatialFilter {
+        seen_max_bytes: Arc::new(AtomicUsize::new(0)),
+        workspace: 0,
+    };
+    crate::execute_image_batch_with_context(&filtered_plan, &filter, &ctx)?;
+    assert!(
+        observer
+            .reports()
+            .iter()
+            .any(|&(completed, _)| completed == 50),
+        "filtered image must report its post-filter stage: {:?}",
+        observer.reports()
+    );
+    Ok(())
+}
+
+#[test]
+fn single_file_wav_to_opus_reports_read_progress_before_encode() -> Result<(), Box<dyn Error>> {
+    // Larger than the 256 KiB WAV read buffer so the read loop reports several
+    // chunks instead of one opaque jump to the total.
+    const FRAMES: usize = 200_000;
+    let frames = u64::try_from(FRAMES)?;
+    let root = temp_dir("intra-opus")?;
+    let source = root.join("source.wav");
+    write_wav(&source, FRAMES)?;
+    let stream = AudioStreamInfo::new(
+        NonZeroU16::new(2).ok_or("nonzero channels")?,
+        NonZeroU32::new(48_000).ok_or("nonzero rate")?,
+        NonZeroU16::new(16),
+        Some(frames),
+    )?
+    .with_pcm_wav_layout(wav_layout(&source, FRAMES)?);
+    let item = AudioBatchItem::new(source, root.join("out.opus"), AudioInputFormat::Wav, stream)?;
+    let plan = AudioBatchPlan::new(
+        vec![item],
+        AudioExecutionMode::CpuOpus,
+        NonZeroUsize::new(1).ok_or("nonzero")?,
+    )?;
+    let observer = PairProbe::default();
+    execute_audio_batch_with_observer(&plan, &observer)?;
+    let reports = observer.reports();
+    assert!(
+        reports.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "progress regressed: {reports:?}"
+    );
+    assert!(
+        reports.iter().any(|&(completed, total)| completed > 0
+            && completed < frames
+            && total == Some(frames)),
+        "the WAV read phase must report intermediate frames: {reports:?}"
+    );
+    assert_eq!(
+        reports.last(),
+        Some(&(frames, Some(frames))),
+        "finish must complete the bar after the Opus encode"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "container-avi")]
 #[test]
 fn single_file_remux_reports_intra_file_progress() -> Result<(), Box<dyn Error>> {
@@ -1172,10 +1258,239 @@ fn single_file_video_transcode_reports_intra_file_progress() -> Result<(), Box<d
     Ok(())
 }
 
+/// Writes a small animated GIF fixture through the shared animation encoder.
+fn write_animation_gif(
+    path: &Path,
+    width: u32,
+    height: u32,
+    count: u32,
+) -> Result<(), Box<dyn Error>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    crate::video_anim::encode_animation_stream(
+        VideoContainerFormat::Gif,
+        VideoQuality::DEFAULT,
+        2,
+        AnimationLoop::Infinite,
+        &file,
+        |sink| {
+            for index in 0..count {
+                let rgb = [220_u8, 24, 24].repeat(
+                    usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0),
+                );
+                sink(
+                    crate::video_anim::AnimFrameInfo {
+                        width,
+                        height,
+                        pts_us: i64::from(index).saturating_mul(100_000),
+                        duration_us: 100_000,
+                        channels: 3,
+                    },
+                    &rgb,
+                )?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Stream descriptors of an animation source, keeping its real geometry.
+fn animation_streams(path: &Path) -> Result<Vec<VideoStreamInfo>, Box<dyn Error>> {
+    let media = demux_video(path, VideoContainerFormat::Gif)?;
+    Ok(media
+        .tracks
+        .iter()
+        .map(|track| {
+            VideoStreamInfo::new(
+                track.codec,
+                if track.codec.is_video() {
+                    VideoStreamKind::Video
+                } else {
+                    VideoStreamKind::Audio
+                },
+                track.width.map(u32::from),
+                track.height.map(u32::from),
+                track.channels,
+                track.sample_rate,
+                1,
+                1_000_000,
+                None,
+                None,
+            )
+        })
+        .collect())
+}
+
+/// Pass-through temporal filter: active, but emits every source frame once.
+struct PassThroughTemporalFilter {
+    fps: RationalFps,
+}
+
+impl VideoTemporalFilter for PassThroughTemporalFilter {
+    type State = u64;
+
+    fn new_state_for_fps(
+        &self,
+        _src_fps: RationalFps,
+    ) -> Result<Self::State, crate::PipelineError> {
+        Ok(0)
+    }
+
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn output_fps(&self, _src_fps: RationalFps) -> Result<RationalFps, crate::PipelineError> {
+        Ok(self.fps)
+    }
+
+    fn next_frame(
+        &self,
+        state: &mut Self::State,
+        pts_us: i64,
+        duration_us: u64,
+    ) -> Result<TemporalEmission, crate::PipelineError> {
+        let index = *state;
+        *state = state.saturating_add(1);
+        Ok(TemporalEmission::with_explicit(
+            index,
+            1,
+            self.fps,
+            pts_us,
+            duration_us,
+        ))
+    }
+}
+
+#[test]
+fn animated_transcode_reports_live_progress_with_and_without_temporal_filter()
+-> Result<(), Box<dyn Error>> {
+    let root = temp_dir("intra-animation")?;
+    let source = root.join("in.gif");
+    write_animation_gif(&source, 64, 48, 4)?;
+    let plan = |target: PathBuf| -> Result<VideoTranscodePlan, Box<dyn Error>> {
+        let item = VideoTranscodeItem::new(
+            source.clone(),
+            target,
+            VideoContainerFormat::Gif,
+            VideoContainerFormat::Webp,
+            animation_streams(&source)?,
+            VideoTrackAction::Encode(VideoEncodeMode::CpuWebp {
+                quality: VideoQuality::DEFAULT,
+            }),
+            AudioTrackAction::Drop,
+            VideoDecodeMode::Cpu,
+        )?;
+        Ok(VideoTranscodePlan::new(
+            vec![item],
+            NonZeroUsize::new(1).ok_or("nonzero")?,
+        )?)
+    };
+
+    // Determinate: no presentation edit and no temporal filter, so the source
+    // packet count is an honest denominator.
+    let determinate = plan(root.join("out_det.webp"))?;
+    let observer = PairProbe::default();
+    execute_video_transcode_batch_with_observer(&determinate, &observer)?;
+    let reports = observer.reports();
+    assert!(
+        reports.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "progress regressed: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|&(completed, total)| completed > 0 && completed < 4 && total == Some(4)),
+        "no intermediate animation frame before completion: {reports:?}"
+    );
+    assert_eq!(reports.last(), Some(&(4, Some(4))));
+
+    // Animation under an active temporal filter stays determinate: the
+    // animation callback counts consumed source frames, so the source packet
+    // total remains an honest denominator and the bar advances smoothly.
+    let retimed = plan(root.join("out_retimed.webp"))?;
+    let observer = PairProbe::default();
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), &observer);
+    crate::execute_video_transcode_batch_with_all_filters_and_context(
+        &retimed,
+        &crate::NoopSpatialFilter,
+        &PassThroughTemporalFilter {
+            fps: RationalFps::new(10, 1)?,
+        },
+        &crate::NoopAudioPcmFilter,
+        &ctx,
+    )?;
+    let reports = observer.reports();
+    assert!(
+        reports.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "progress regressed: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|&(completed, total)| completed > 0 && completed < 4 && total == Some(4)),
+        "animation frame progress must stay determinate under retiming: {reports:?}"
+    );
+    assert_eq!(reports.last(), Some(&(4, Some(4))));
+    Ok(())
+}
+
+#[test]
+fn retimed_video_transcode_reports_indeterminate_live_progress() -> Result<(), Box<dyn Error>> {
+    // A non-animation encode counts output frames, whose number retiming can
+    // change: the run must report live `(frames, None)` units instead of
+    // going silent until the final item-level report.
+    let root = temp_dir("intra-retimed-video")?;
+    let source = root.join("source.mkv");
+    write_video(&source, VideoContainerFormat::Mkv, 8)?;
+    let item = VideoTranscodeItem::new(
+        source.clone(),
+        root.join("out.mkv"),
+        VideoContainerFormat::Mkv,
+        VideoContainerFormat::Mkv,
+        video_streams(&source, VideoContainerFormat::Mkv)?,
+        VideoTrackAction::Encode(VideoEncodeMode::CpuMjpeg {
+            quality: VideoQuality::new(90)?,
+        }),
+        AudioTrackAction::Drop,
+        VideoDecodeMode::Cpu,
+    )?;
+    let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::new(1).ok_or("nonzero")?)?;
+    let observer = PairProbe::default();
+    let ctx = ExecutionContext::new(ResourceBudget::desktop_default(), &observer);
+    crate::execute_video_transcode_batch_with_all_filters_and_context(
+        &plan,
+        &crate::NoopSpatialFilter,
+        &PassThroughTemporalFilter {
+            fps: RationalFps::new(10, 1)?,
+        },
+        &crate::NoopAudioPcmFilter,
+        &ctx,
+    )?;
+    let reports = observer.reports();
+    assert!(
+        reports.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "progress regressed: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|&(completed, total)| completed > 0 && total.is_none()),
+        "a retimed non-animation transcode must report live indeterminate frames: {reports:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn unknown_totals_never_panic_or_regress_progress() -> Result<(), Box<dyn Error>> {
-    // A WAV with no probed sample count leaves the audio total unknown: the
-    // historical item-level report must still be emitted exactly once.
+    // A WAV with no probed sample count leaves the audio total unknown: live
+    // unit progress must still be reported as `(frames, None)` instead of the
+    // whole file going silent until the item-level completion.
     let root = temp_dir("unknown-total-audio")?;
     let source = root.join("source.wav");
     write_wav(&source, 64)?;
@@ -1200,6 +1515,17 @@ fn unknown_totals_never_panic_or_regress_progress() -> Result<(), Box<dyn Error>
     let reports = observer.reports();
     assert_ne!(reports, Vec::new());
     assert!(reports.windows(2).all(|p| p[0].0 < p[1].0));
-    assert_eq!(reports.last().map(|&(c, _)| c), Some(1));
+    assert!(
+        reports
+            .iter()
+            .any(|&(completed, total)| completed > 0 && total.is_none()),
+        "an unknown total must still report live unit progress: {reports:?}"
+    );
+    assert!(
+        reports
+            .last()
+            .is_some_and(|&(completed, total)| completed > 1 && total.is_none()),
+        "unknown-total progress must not fall back to a regressive (1, Some(1)): {reports:?}"
+    );
     Ok(())
 }

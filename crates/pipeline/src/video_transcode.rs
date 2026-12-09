@@ -122,6 +122,10 @@ const FLAC_FRAME_SAMPLE_CAP: usize = 65_535 * 8;
 /// Number of FLAC/PCM frames encoded per block before flushing a packet.
 const FLAC_CHUNK_FRAMES: usize = 4_096;
 const PCM_CHUNK_FRAMES: usize = 1_024;
+/// Indeterminate intra-file progress spacing when the frame/packet total is
+/// unknown (temporal retiming, presentation edits): one update per 16 units so
+/// a long encode stays live without flooding the observer.
+const VIDEO_UNKNOWN_STRIDE: u64 = 16;
 
 /// Absolute presentation time of one codec frame, computed from its exact
 /// rational sample position so a long stream never accumulates rounding drift.
@@ -4091,7 +4095,7 @@ fn copy_track<O: ExecutionObserver>(
             // One file-wide counter: copied packets and decoded/encoded frames
             // must advance the same progress bar, not restart per track.
             let done = work_done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            progress.update(done);
+            progress.update_before_commit(done);
         }
     }
     if let Some(origin) = rebase {
@@ -4384,7 +4388,7 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
             // the count in the same (source-frame) units as the file total.
             if let Some(progress) = progress {
                 consumed_frames = consumed_frames.saturating_add(1);
-                progress.update(consumed_frames);
+                progress.update_before_commit(consumed_frames);
             }
             if temporal_active {
                 // `--trim` compares against the shared file timeline, so feed
@@ -4959,32 +4963,54 @@ fn transcode_file<
             | VideoContainerFormat::Avif
             | VideoContainerFormat::Heic
     );
-    let intra_total = if intra_reporter.is_none() {
-        0
+    let intra_total: Option<u64> = if intra_reporter.is_none() {
+        // No listener: nothing to report.
+        None
     } else if animation_target {
-        // A presentation edit hides source frames the animation callback
-        // never counts; a packet-derived total would then stall below the
-        // real count until the final report, so leave it unknown.
+        // Animation progress counts consumed source frames, so its source
+        // packet total stays valid under a temporal filter. A presentation
+        // edit hides source frames the animation callback never counts; a
+        // packet-derived total would then stall below the real count until
+        // the final report, so leave it unknown.
         media
             .tracks
             .iter()
             .position(|track| track.codec.is_video())
             .filter(|&index| media.tracks[index].presentation_edit.is_none())
-            .map_or(0, |index| {
+            .and_then(|index| {
                 media
                     .packets
                     .iter()
                     .filter(|packet| packet.track == index)
                     .count()
+                    .try_into()
+                    .ok()
             })
     } else if temporal.is_active() {
-        0
+        // Retiming changes the output frame count: the packet total is no
+        // longer an honest denominator. Report live units with no total
+        // instead of going silent.
+        None
     } else {
-        media.packets.len()
+        // Only packets that actually produce work: a dropped audio track is
+        // never decoded, copied or encoded.
+        Some(
+            u64::try_from(
+                media
+                    .packets
+                    .iter()
+                    .filter(|packet| {
+                        media.tracks.get(packet.track).is_none_or(|track| {
+                            !track.codec.is_audio() || item.audio_action() != AudioTrackAction::Drop
+                        })
+                    })
+                    .count(),
+            )
+            .unwrap_or(u64::MAX),
+        )
     };
-    let intra_total = u64::try_from(intra_total).unwrap_or(u64::MAX);
-    let intra_storage =
-        intra_reporter.map(|reporter| ThrottledProgress::new(reporter, intra_total));
+    let intra_storage = intra_reporter
+        .map(|reporter| ThrottledProgress::for_total(reporter, intra_total, VIDEO_UNKNOWN_STRIDE));
     let intra_progress = intra_storage.as_ref();
     // One file-level origin for every track: a temporal clock must see the
     // same file-relative position on the animation path as on the video path.
@@ -5319,6 +5345,9 @@ fn transcode_file<
                 let (tx, rx) = mpsc::sync_channel::<AudioWorkerEvent>(AUDIO_QUEUE_CAPACITY);
                 (Some(tx), Some(rx))
             };
+            // The audio worker is a `move` closure: capture the shared counter
+            // by reference (references are `Copy`) exactly like `cancelled`.
+            let audio_work_done = &work_done;
             let audio_handle = if let Some(audio_tx) = &audio_tx {
                 let audio_tx = audio_tx.clone();
                 let jobs = &audio_jobs;
@@ -5431,6 +5460,27 @@ fn transcode_file<
                                     audio_failed.store(true, Ordering::Release);
                                     return Err(err);
                                 }
+                                // Encoded audio packets also constitute file
+                                // work: without this the determinate bar would
+                                // stall below 100% while the audio track
+                                // encodes, then jump at finish.
+                                if let Some(progress) = intra_progress {
+                                    let units = match job {
+                                        AudioJob::Source(job) => {
+                                            u64::try_from(job.track_packets.len())
+                                                .unwrap_or(u64::MAX)
+                                        }
+                                        // External audio adds packets outside
+                                        // the source packet total.
+                                        AudioJob::External(_) => 0,
+                                    };
+                                    if units > 0 {
+                                        let done = audio_work_done
+                                            .fetch_add(units, Ordering::Relaxed)
+                                            .saturating_add(units);
+                                        progress.update_before_commit(done);
+                                    }
+                                }
                             }
                             Ok(())
                         })
@@ -5481,7 +5531,7 @@ fn transcode_file<
                                             let done = work_done
                                                 .fetch_add(1, Ordering::Relaxed)
                                                 .saturating_add(1);
-                                            progress.update(done);
+                                            progress.update_before_commit(done);
                                         }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -5516,7 +5566,7 @@ fn transcode_file<
                                             let done = work_done
                                                 .fetch_add(1, Ordering::Relaxed)
                                                 .saturating_add(1);
-                                            progress.update(done);
+                                            progress.update_before_commit(done);
                                         }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -5808,7 +5858,7 @@ fn transcode_file<
                                 if let Some(progress) = intra_progress {
                                     let done =
                                         work_done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                                    progress.update(done);
+                                    progress.update_before_commit(done);
                                 }
                                 if decoded_frames.is_multiple_of(16) {
                                     drain_audio_nonblocking(

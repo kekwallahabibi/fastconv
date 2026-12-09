@@ -36,7 +36,7 @@ use crate::options::{
     validate_backend_available, validate_remux,
 };
 use crate::probe_bridge;
-use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest};
+use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest, ObserverProgress};
 use crate::stack::{
     self, BackendChoice as StackBackendChoice, FolderScan, LoopChoice as StackLoopChoice,
     RateMode as StackRateMode, StackCompletion, StackDraft,
@@ -753,15 +753,13 @@ pub fn processing_label(observer: &GuiExecutionObserver) -> Option<String> {
     if observer.is_cancelled() {
         return None;
     }
-    if observer.total_is_unknown() || observer.total() == 0 {
-        let units = if observer.total_is_unknown() {
-            observer.units()
-        } else {
-            observer.completed()
-        };
-        (units > 0).then(|| format!("Processing ({units})..."))
-    } else {
-        None
+    match observer.progress() {
+        ObserverProgress::Indeterminate { units } if units > 0 => {
+            Some(format!("Processing ({units})..."))
+        }
+        ObserverProgress::Starting
+        | ObserverProgress::Determinate { .. }
+        | ObserverProgress::Indeterminate { .. } => None,
     }
 }
 
@@ -2621,17 +2619,26 @@ fn tick(state: &mut Gui) {
         return;
     }
     if state.running {
-        let fraction = state.observer.progress_fraction();
+        // One snapshot per tick: the batch bar and the active row must tell the
+        // same story, and neither may move backwards when a later phase reports
+        // less (e.g. determinate -> indeterminate mid-run).
+        let progress = state.observer.progress();
+        let fraction = progress.fraction().unwrap_or(0.0);
         state.progress =
-            batch_progress_fraction(state.batch_completed, state.batch_total, fraction);
+            batch_progress_fraction(state.batch_completed, state.batch_total, fraction)
+                .max(state.progress);
         if state.observer.is_cancelled() {
             "Cancelling…".clone_into(&mut state.status);
         }
-        if let Some(job_id) = state.active_job_id
+        // Only a determinate snapshot may move the active row: an
+        // indeterminate window or a larger corrected total must never make the
+        // percentage jump backwards.
+        if let ObserverProgress::Determinate { fraction, .. } = progress
+            && let Some(job_id) = state.active_job_id
             && let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id)
             && let Ok(percent) = u8::try_from(progress_percent(fraction).min(100))
         {
-            job.progress = percent;
+            job.progress = job.progress.max(percent);
         }
     }
     if state.frames_running {
@@ -4194,7 +4201,18 @@ fn status_presentation(
         JobStatus::Queued => (icons::CLOCK, "Queued".to_owned(), tinted(theme::MUTED)),
         JobStatus::Running => (
             icons::CLOCK,
-            running_label.map_or_else(|| format!("Running {}%", job.progress), ToOwned::to_owned),
+            running_label.map_or_else(
+                || {
+                    // A freshly started file has no measurable percentage yet:
+                    // "Running 0%" would look frozen and wrong.
+                    if job.progress == 0 {
+                        "Running…".to_owned()
+                    } else {
+                        format!("Running {}%", job.progress)
+                    }
+                },
+                ToOwned::to_owned,
+            ),
             tinted(theme::ACCENT),
         ),
     }
@@ -5045,7 +5063,13 @@ fn table(state: &Gui) -> Element<'_, Message> {
 
     let visible = state.visible_jobs();
     let running_label = (state.running && state.active_job_id.is_some())
-        .then(|| processing_label(&state.observer))
+        .then(|| {
+            if state.observer.is_cancelled() {
+                Some("Cancelling…".to_owned())
+            } else {
+                processing_label(&state.observer)
+            }
+        })
         .flatten();
     let mut rows: Vec<Element<'static, Message>> = Vec::with_capacity(visible.len());
     for (_, job) in visible {
@@ -5077,7 +5101,34 @@ fn table(state: &Gui) -> Element<'_, Message> {
     reason = "negative progress is clamped to zero and the float-to-int cast saturates at u32::MAX"
 )]
 fn progress_percent(progress: f32) -> u32 {
-    (progress * 100.0).round().max(0.0) as u32
+    // Only a genuinely complete fraction may display 100%: rounding 0.999 up
+    // would claim a finished conversion while finalisation still runs.
+    if progress >= 1.0 {
+        return 100;
+    }
+    (progress * 100.0).floor().clamp(0.0, 99.0) as u32
+}
+
+/// Percentage text for the progress panel, or `None` while a run is starting
+/// or indeterminate. A single-file job has no honest percentage before the
+/// pipeline reports a total, and units are shown by `processing_label`
+/// instead; a multi-file batch still has a meaningful overall fraction.
+fn progress_percent_label(
+    observer: &GuiExecutionObserver,
+    running: bool,
+    batch_total: usize,
+    progress: f32,
+) -> Option<String> {
+    if !running {
+        return Some(format!("{}%", progress_percent(progress)));
+    }
+    match observer.progress() {
+        ObserverProgress::Determinate { .. } => Some(format!("{}%", progress_percent(progress))),
+        ObserverProgress::Indeterminate { .. } if batch_total > 1 => {
+            Some(format!("{}%", progress_percent(progress)))
+        }
+        ObserverProgress::Starting | ObserverProgress::Indeterminate { .. } => None,
+    }
 }
 
 /// Live one-line status for the progress panel of the active workspace.
@@ -5170,24 +5221,27 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
     // One panel for every workspace: the active tab owns the live status text,
     // progress fraction and observer. The processing count is shown *next to*
     // the status line, never instead of it.
-    let (progress, running, observer, skipped) = match state.workspace_tab {
+    let (progress, running, observer, skipped, batch_total) = match state.workspace_tab {
         WorkspaceTab::Convert => (
             state.progress,
             state.running,
             &state.observer,
             state.skipped_note.as_deref(),
+            state.batch_total,
         ),
         WorkspaceTab::Frames => (
             state.frames_progress,
             state.frames_running,
             &state.frames_observer,
             None,
+            1,
         ),
         WorkspaceTab::Stack => (
             state.stack_progress,
             state.stack_running,
             &state.stack_observer,
             None,
+            1,
         ),
     };
     let processing = running.then(|| processing_label(observer)).flatten();
@@ -5220,11 +5274,9 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
                 .wrapping(text::Wrapping::None),
         );
     }
-    status_row = status_row.push(
-        text(format!("{}%", progress_percent(progress)))
-            .size(12)
-            .color(theme::ACCENT),
-    );
+    if let Some(percent) = progress_percent_label(observer, running, batch_total, progress) {
+        status_row = status_row.push(text(percent).size(12).color(theme::ACCENT));
+    }
     let mut panel = column![
         progress_bar(0.0..=1.0, progress)
             .girth(Length::Fixed(8.0))
@@ -9485,6 +9537,56 @@ mod tests {
     }
 
     #[test]
+    fn single_file_determinate_progress_advances_row_and_batch_bar()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        let _task = gui.start();
+
+        gui.observer.on_progress(2, Some(8));
+        tick(&mut gui);
+        assert_eq!(gui.jobs[0].progress, 25);
+        assert!((gui.progress - 0.25).abs() < 1e-6);
+
+        gui.observer.on_progress(6, Some(8));
+        tick(&mut gui);
+        assert_eq!(gui.jobs[0].progress, 75);
+        assert!(gui.progress > 0.7, "{}", gui.progress);
+        Ok(())
+    }
+
+    #[test]
+    fn phase_changes_never_move_batch_or_row_progress_backwards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        let _task = gui.start();
+
+        gui.observer.on_progress(6, Some(8));
+        tick(&mut gui);
+        let batch = gui.progress;
+        let row = gui.jobs[0].progress;
+        assert_eq!(row, 75);
+        assert!(batch > 0.7, "{batch}");
+
+        // A later indeterminate window reports no fraction: neither bar may
+        // move backwards.
+        gui.observer.on_progress(7, None);
+        tick(&mut gui);
+        assert_eq!(gui.progress, batch, "batch bar moved backwards");
+        assert_eq!(gui.jobs[0].progress, row, "active row moved backwards");
+
+        // A corrected, larger total lowers the fraction: still no regression.
+        gui.observer.on_progress(7, Some(80));
+        tick(&mut gui);
+        assert_eq!(gui.progress, batch, "batch bar moved backwards");
+        assert_eq!(gui.jobs[0].progress, row, "active row moved backwards");
+        Ok(())
+    }
+
+    #[test]
     fn unknown_total_running_jobs_report_processing_n_instead_of_frozen_zero() {
         let observer = GuiExecutionObserver::new();
         assert_eq!(processing_label(&observer), None);
@@ -9925,6 +10027,60 @@ mod tests {
         );
         assert_eq!(gui.window_width, MIN_WINDOW_WIDTH);
         assert_eq!(gui.window_height, MIN_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn running_job_without_measurable_progress_shows_ellipsis_not_frozen_zero() {
+        let mut job = JobEntry::new(
+            1,
+            PathBuf::from("in.png"),
+            PathBuf::from("out.webp"),
+            JobMediaKind::Image,
+            TargetFormat::Webp,
+            BackendChoice::Cpu,
+        );
+        job.status = JobStatus::Running;
+        job.progress = 0;
+        let (_, label, _) = status_presentation(&job, false, None);
+        assert_eq!(label, "Running…");
+        job.progress = 37;
+        let (_, label, _) = status_presentation(&job, false, None);
+        assert_eq!(label, "Running 37%");
+    }
+
+    #[test]
+    fn progress_percent_never_rounds_incomplete_work_to_a_hundred() {
+        assert_eq!(progress_percent(0.25), 25);
+        assert_eq!(progress_percent(0.996), 99);
+        assert_eq!(progress_percent(0.999), 99);
+        assert_eq!(progress_percent(1.0), 100);
+        assert_eq!(progress_percent(f32::NAN), 0);
+    }
+
+    #[test]
+    fn progress_percent_label_hides_unmeasurable_zero() {
+        let observer = GuiExecutionObserver::new();
+        // Startup: no total and no units yet, so no percentage is honest.
+        assert_eq!(progress_percent_label(&observer, true, 1, 0.0), None);
+        // Indeterminate units: the unit count is shown instead.
+        observer.on_progress(3, None);
+        assert_eq!(progress_percent_label(&observer, true, 1, 0.0), None);
+        // A multi-file batch keeps its meaningful overall fraction.
+        assert_eq!(
+            progress_percent_label(&observer, true, 2, 0.25),
+            Some("25%".to_owned())
+        );
+        // Determinate progress always shows the percentage.
+        observer.on_progress(1, Some(4));
+        assert_eq!(
+            progress_percent_label(&observer, true, 1, 0.25),
+            Some("25%".to_owned())
+        );
+        // After the run there is a final fraction to show.
+        assert_eq!(
+            progress_percent_label(&observer, false, 1, 1.0),
+            Some("100%".to_owned())
+        );
     }
 
     #[test]
