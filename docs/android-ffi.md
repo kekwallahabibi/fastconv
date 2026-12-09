@@ -31,11 +31,14 @@ cargo build --manifest-path crates/ffi/Cargo.toml --profile release-mobile \
 
 The output is `crates/ffi/target/release-mobile/libfastconv_ffi.so` (the
 `cdylib` artifact of `crate-type = ["cdylib", "rlib"]`). Cross-compiling for
-Android additionally needs the NDK toolchain and an explicit linker, because
-Cargo does not discover it on its own:
+Android additionally needs the Rust target, the NDK toolchain and an explicit
+linker, because Cargo does not discover it on its own:
 
 ```sh
+rustup target add aarch64-linux-android
 export NDK_HOME=/path/to/android-ndk
+# Linux hosts use the linux-x86_64 prebuilt directory; on macOS/Windows pick
+# the matching `prebuilt/<host>` folder inside the NDK.
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
 cargo build --manifest-path crates/ffi/Cargo.toml --profile release-mobile \
     --target aarch64-linux-android \

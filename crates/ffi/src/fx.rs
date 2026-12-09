@@ -966,16 +966,50 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
             .map_err(temporal_error)?;
         let out_fps = to_pipeline_fps(emission.output_fps())?;
         let natural = TemporalEmission::new(emission.first_index(), emission.count(), out_fps);
-        if let Some(shift) = state.trim_shift_us
-            && shift != 0
-            && emission.count() > 0
+        if emission.count() == 0 {
+            return Ok(natural);
+        }
+        // The retimed trim end in output time. FPS resampling rounds intervals
+        // up to the output grid, so without this cap the last kept frame can
+        // extend past the selected window even though its input was clipped.
+        let boundary_us = self.request.trim.map(|trim| {
+            let window = i128::from(trim.end_us().saturating_sub(trim.start_us()));
+            let num = i128::from(state.speed_num).max(1);
+            let scaled = (window * i128::from(state.speed_den) + num / 2) / num;
+            i64::try_from(scaled).unwrap_or(i64::MAX)
+        });
+        let natural_timing = natural.timing(0);
+        let mut timing = natural_timing;
+        if let Some(shift) = state.trim_shift_us {
+            timing.pts_us = timing.pts_us.saturating_add(shift);
+        }
+        let mut count = emission.count();
+        if let Some(boundary) = boundary_us {
+            let interval_us = u64::try_from(
+                u128::from(out_fps.denominator()).saturating_mul(1_000_000)
+                    / u128::from(out_fps.numerator()).max(1),
+            )
+            .unwrap_or(u64::MAX)
+            .max(1);
+            let available = u64::try_from(boundary.saturating_sub(timing.pts_us)).unwrap_or(0);
+            // Keep only the duplicates whose output grid still fits the window.
+            let fit = u32::try_from(available / interval_us)
+                .unwrap_or(u32::MAX)
+                .max(1);
+            count = count.min(fit);
+            if count == 1 {
+                timing.duration_us = timing.duration_us.min(available.max(1));
+            }
+        }
+        if count != emission.count()
+            || timing.pts_us != natural_timing.pts_us
+            || timing.duration_us != natural_timing.duration_us
         {
-            let timing = natural.timing(0);
             return Ok(TemporalEmission::with_explicit(
                 emission.first_index(),
-                emission.count(),
+                count,
                 out_fps,
-                timing.pts_us.saturating_add(shift),
+                timing.pts_us,
                 timing.duration_us,
             ));
         }
@@ -1114,6 +1148,12 @@ impl AudioPcmFilter for AudioFilterAdapter {
 
     fn trim(&self) -> Option<TrimRange> {
         self.pipeline_trim.then_some(self.trim).flatten()
+    }
+
+    fn sizing_trim(&self) -> Option<TrimRange> {
+        // Standalone audio trims inside `push`, so the sizing hook reports it
+        // even though the pipeline does not own it.
+        self.trim
     }
 
     fn supports_speed_sync(&self) -> bool {

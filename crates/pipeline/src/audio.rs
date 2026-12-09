@@ -2407,7 +2407,7 @@ pub(crate) fn filter_fd_pcm<F: AudioPcmFilter>(
     // A trim shrinks the output, so the full input length is not the right bound
     // for a short trim of a long file. The selected window can never emit more
     // than its own length stretched by the speed factor.
-    if let Some(trim) = filter.trim() {
+    if let Some(trim) = filter.sizing_trim() {
         let window_samples = u128::from(trim.end_us().saturating_sub(trim.start_us()))
             .saturating_mul(u128::from(rate))
             .saturating_mul(u128::try_from(channels).unwrap_or(u128::MAX))

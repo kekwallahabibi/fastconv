@@ -3124,7 +3124,6 @@ fn resolve_single_target(
             .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'));
     if target_is_dir {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
-        reject_disabled_video_output(target, format)?;
         let stem = source
             .file_stem()
             .ok_or_else(|| invalid_video(source, "source path has no file stem"))?;
@@ -3154,7 +3153,8 @@ fn resolve_single_target(
             expected: explicit.extension(),
         });
     }
-    reject_disabled_video_output(target, inferred)?;
+    // The caller checks feature availability after validating options that
+    // depend only on the resolved format (e.g. a loop count on a video target).
     Ok((target.to_path_buf(), inferred))
 }
 
@@ -3408,6 +3408,7 @@ pub fn prepare_video_batch(
     }
 
     let (resolved_target, format) = resolve_single_target(source, target, to, REMUX_TARGETS)?;
+    reject_disabled_video_output(target, format)?;
     if !format.supports_remux() {
         return Err(ProbeError::UnsupportedTargetFormat {
             path: resolved_target,
@@ -3723,9 +3724,9 @@ pub fn prepare_video_transcode_batch_with_options(
     let mut specs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let output_format = if source_meta.is_dir() {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_loop_for_video_container(options.loop_count(), format)?;
         reject_disabled_video_output(target, format)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
-        reject_loop_for_video_container(options.loop_count(), format)?;
         if !target.is_dir() {
             if fs::metadata(target).is_ok() {
                 return Err(ProbeError::TargetNotADirectory(target.to_path_buf()));
@@ -3765,7 +3766,11 @@ pub fn prepare_video_transcode_batch_with_options(
     } else if source_meta.is_file() {
         let (resolved, format) = resolve_single_target(source, target, to, VIDEO_TARGETS)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
+        // The loop option is invalid for any video container regardless of
+        // which output features this build has, so check it before the feature
+        // gate; a .ts request without a loop still reports FeatureDisabled.
         reject_loop_for_video_container(options.loop_count(), format)?;
+        reject_disabled_video_output(target, format)?;
         specs.push((source.to_path_buf(), resolved));
         format
     } else {

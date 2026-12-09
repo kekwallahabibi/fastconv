@@ -695,6 +695,14 @@ pub trait AudioPcmFilter: Send + Sync {
         None
     }
 
+    /// Trim window this filter selects internally, used only to size the
+    /// filter output buffer. Unlike [`Self::trim`] it also reports a trim the
+    /// filter applies inside `push` itself (standalone audio), so a short
+    /// selection of a long file is not rejected for the untrimmed size.
+    fn sizing_trim(&self) -> Option<TrimRange> {
+        self.trim()
+    }
+
     /// Whether the filter can retime audio to a caller-supplied speed itself.
     /// Video transcoding requires this when audio is kept and speed changes.
     fn supports_speed_sync(&self) -> bool {
