@@ -978,17 +978,18 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
             let scaled = (window * i128::from(state.speed_den) + num / 2) / num;
             i64::try_from(scaled).unwrap_or(i64::MAX)
         });
-        let natural_timing = natural.timing(0);
-        let mut timing = natural_timing;
-        if let Some(shift) = state.trim_shift_us {
-            timing.pts_us = timing.pts_us.saturating_add(shift);
-        }
-        if state.trim_shift_us.is_some_and(|shift| shift != 0) || boundary_us.is_some() {
+        // A non-zero shift means the first kept frame starts after the trim
+        // start, so the clock's natural origin must be rebased explicitly;
+        // otherwise keep the clock's cumulative rational timing (an explicit
+        // constant interval would accumulate rounding in the writer).
+        let shifted = state.trim_shift_us.filter(|shift| *shift != 0);
+        if let Some(shift) = shifted {
+            let timing = natural.timing(0);
             let mut explicit = TemporalEmission::with_explicit(
                 emission.first_index(),
                 emission.count(),
                 out_fps,
-                timing.pts_us,
+                timing.pts_us.saturating_add(shift),
                 timing.duration_us,
             );
             if let Some(boundary) = boundary_us {
@@ -997,7 +998,10 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
             }
             return Ok(explicit);
         }
-        Ok(natural)
+        match boundary_us {
+            Some(boundary) => Ok(natural.with_clip_end(boundary)),
+            None => Ok(natural),
+        }
     }
 }
 

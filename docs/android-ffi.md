@@ -47,7 +47,9 @@ cargo build --manifest-path crates/ffi/Cargo.toml --profile release-mobile \
 
 Use the clang wrapper matching the API level you target (`...-android21-clang`
 here). Without the linker variable the final link falls back to the host
-toolchain and fails.
+toolchain and fails. A `--target` build writes its library to
+`crates/ffi/target/aarch64-linux-android/release-mobile/libfastconv_ffi.so`
+(the path above without `--target` is the host build).
 
 `mediacodec` is an opt-in: it loads `libmediandk.so`/`libandroid.so` at runtime
 and is only compiled for Android targets.
@@ -99,4 +101,6 @@ same way for an iOS target.
 
 FD targets have deliberate limits: audio FD always reads the first audio track
 and encodes WAV, and video/container audio is not available over FD (use path
-endpoints there).
+endpoints there). A non-zero `track_index` on an FD audio endpoint is rejected
+with `FfiError.Unsupported` (not `InvalidArgument`), because the FD probe can
+only read the first track.

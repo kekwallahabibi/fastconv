@@ -15,7 +15,7 @@ use fastconv_domain::{
     AudioBatchItem, AudioBatchPlan, AudioBitDepth, AudioConversionReport, AudioEncodingOptions,
     AudioExecutionMode, AudioInputFormat, AudioOptionChannels, AudioOptionSampleRate,
     AudioRateControl, AudioSampleFormat, AudioStreamInfo, AudioTargetCodec, HardwareBackend,
-    VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
+    TrimRange, VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
 };
 use flacenc::bitsink::ByteSink;
 use flacenc::component::{BitRepr, Stream};
@@ -141,12 +141,29 @@ fn check_filtered_capacity(buf: &AudioWorkerBuffer, target: &Path) -> Result<(),
         return Err(cap_error());
     }
     // `clear()` retains capacity across items, so a grown vector must never
-    // keep more than the cap either; otherwise the next item starts with an
-    // over-budget allocation even before its first push.
-    if buf.resampled_f32.capacity() > max_samples {
+    // keep more than the cap either; check the capacities together because
+    // both allocations are live at the same time.
+    if buf
+        .samples_f32
+        .capacity()
+        .saturating_add(buf.resampled_f32.capacity())
+        > max_samples
+    {
         return Err(cap_error());
     }
     Ok(())
+}
+
+/// Samples the trim stage selects: frame `i` carries `floor(i * 1e6 / rate)` µs
+/// and is kept while `start <= pts < end`, so the count is the difference of
+/// the ceiling frame counts at both endpoints (never a floored window).
+fn trim_selected_samples(trim: TrimRange, rate: u32, channels: usize) -> u64 {
+    let rate = u128::from(rate.max(1));
+    let frames_before =
+        |us: u64| -> u128 { u128::from(us).saturating_mul(rate).div_ceil(1_000_000) };
+    let frames = frames_before(trim.end_us()).saturating_sub(frames_before(trim.start_us()));
+    u64::try_from(frames.saturating_mul(u128::try_from(channels.max(1)).unwrap_or(u128::MAX)))
+        .unwrap_or(u64::MAX)
 }
 
 /// Per-worker scratch space. All buffers are retained across files so a batch does not
@@ -2405,15 +2422,11 @@ pub(crate) fn filter_fd_pcm<F: AudioPcmFilter>(
         stretch,
     );
     // A trim shrinks the output, so the full input length is not the right bound
-    // for a short trim of a long file. The selected window can never emit more
-    // than its own length stretched by the speed factor.
+    // for a short trim of a long file. Count the frames the trim stage selects
+    // with its own timestamp rule so the reservation is never short.
     if let Some(trim) = filter.sizing_trim() {
-        let window_samples = u128::from(trim.end_us().saturating_sub(trim.start_us()))
-            .saturating_mul(u128::from(rate))
-            .saturating_mul(u128::try_from(channels).unwrap_or(u128::MAX))
-            / 1_000_000;
         expected_out_samples = expected_out_samples.min(stretched_frame_count(
-            u64::try_from(window_samples).unwrap_or(u64::MAX),
+            trim_selected_samples(trim, rate, channels),
             stretch,
         ));
     }
@@ -5169,6 +5182,34 @@ mod tests {
         assert_eq!(buffer.resampled_f32.capacity(), 0);
         assert!(buffer.samples_f32.capacity() >= decoded_capacity);
         assert_eq!(buffer.samples_f32.len(), 0);
+    }
+
+    #[test]
+    fn trim_selection_counts_frames_by_the_trim_timestamp_rule() {
+        // 1005 µs at 1 kHz: frames at 0 and 1000 µs are kept, so 2 stereo frames.
+        let trim =
+            fastconv_domain::TrimRange::from_micros(0, 1_005).unwrap_or_else(|_| unreachable!());
+        assert_eq!(trim_selected_samples(trim, 1_000, 2), 4);
+        // A fractional-sample end at 44.1 kHz rounds the frame count up: a
+        // floored window would reserve one frame too few.
+        let trim = fastconv_domain::TrimRange::from_micros(0, 30_001_000)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(trim_selected_samples(trim, 44_100, 2), 2_646_090);
+        // An interior window subtracts the frames before the start.
+        let trim = fastconv_domain::TrimRange::from_micros(1_000_000, 2_000_000)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(trim_selected_samples(trim, 1_000, 1), 1_000);
+    }
+
+    #[test]
+    fn filtered_capacity_rejects_input_plus_output_capacity_over_the_cap() {
+        // 4000-byte cap = 1000 f32 samples in total.
+        let mut buffer = AudioWorkerBuffer::new().with_pcm_cap(4_000);
+        buffer.samples_f32 = vec![0.0_f32; 500];
+        buffer.resampled_f32 = Vec::with_capacity(600);
+        assert!(check_filtered_capacity(&buffer, Path::new("cap-test")).is_err());
+        buffer.resampled_f32 = Vec::with_capacity(400);
+        assert!(check_filtered_capacity(&buffer, Path::new("cap-test")).is_ok());
     }
 
     #[test]

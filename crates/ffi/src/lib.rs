@@ -1192,18 +1192,19 @@ pub fn transcode_video(
             reason: "audio filters cannot be applied when the plan drops the audio track; remove the filter or keep the audio".to_owned(),
         });
     }
-    // A video-only source records an audio encode action, but execution creates
-    // no audio job, so a requested filter would never run.
-    let has_audio_source = plan.items().iter().any(|item| {
+    // A video-only item records an audio encode action, but execution creates
+    // no audio job, so a requested filter would never run. Every item must have
+    // a filterable audio source, not just one of them.
+    let all_items_have_audio = plan.items().iter().all(|item| {
         item.external_audio().is_some()
             || item
                 .streams()
                 .iter()
                 .any(|stream| stream.kind() == fastconv_domain::VideoStreamKind::Audio)
     });
-    if audio_filter_requested && !has_audio_source {
+    if audio_filter_requested && !all_items_have_audio {
         return Err(FfiError::InvalidArgument {
-            reason: "audio filters were requested but the source has no audio track to filter"
+            reason: "audio filters were requested but a source item has no audio track to filter"
                 .to_owned(),
         });
     }
