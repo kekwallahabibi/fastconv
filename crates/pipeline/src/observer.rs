@@ -273,15 +273,20 @@ impl<'a, O: ExecutionObserver> ThrottledProgress<'a, O> {
         }
     }
 
-    /// Reports pre-commit work, capped one unit below a known total.
+    /// Reports pre-commit work, capped at 99% of a known total.
     ///
     /// Muxing and the final rename still follow every worker report, so the bar
-    /// must never read 100% before [`Self::finish`] runs after the commit.
+    /// must never read 100% before [`Self::finish`] runs after the commit. One
+    /// unit of headroom is not enough: the GUI rounds the fraction to the
+    /// nearest percent, so 249/250 would already display as 100%. Capping at
+    /// 99% keeps every pre-commit display at 99% or less.
     /// Unknown totals report their raw unit count unchanged.
     #[inline]
     pub(crate) fn update_before_commit(&self, completed: u64) {
         match self.total {
-            Some(total) => self.update(completed.min(total.saturating_sub(1))),
+            // `saturating_mul` keeps a huge total from wrapping; the division
+            // still yields at most `total`, and for a total of 1 or 2 it is 0.
+            Some(total) => self.update(completed.min(total.saturating_mul(99) / 100)),
             None => self.update(completed),
         }
     }
@@ -649,15 +654,16 @@ mod tests {
     }
 
     #[test]
-    fn update_before_commit_never_reaches_the_total() {
+    fn update_before_commit_never_rounds_up_to_a_hundred_percent() {
         let observer = PairRecordingObserver::default();
         let reporter = ProgressReporter::new(&observer);
-        let progress = ThrottledProgress::new(&reporter, 10);
-        progress.update_before_commit(10);
+        let progress = ThrottledProgress::new(&reporter, 250);
+        // 249/250 would display as 100% after the GUI rounds; 99% does not.
+        progress.update_before_commit(250);
         assert!(progress.finish());
         assert_eq!(
             seen_pairs(&observer),
-            vec![(9, Some(10)), (10, Some(10))],
+            vec![(247, Some(250)), (250, Some(250))],
             "the committed output, not a worker report, must complete the bar"
         );
     }

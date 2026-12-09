@@ -5101,7 +5101,12 @@ fn table(state: &Gui) -> Element<'_, Message> {
     reason = "negative progress is clamped to zero and the float-to-int cast saturates at u32::MAX"
 )]
 fn progress_percent(progress: f32) -> u32 {
-    (progress * 100.0).round().max(0.0) as u32
+    // Only a genuinely complete fraction may display 100%: rounding 0.999 up
+    // would claim a finished conversion while finalisation still runs.
+    if progress >= 1.0 {
+        return 100;
+    }
+    (progress * 100.0).floor().clamp(0.0, 99.0) as u32
 }
 
 /// Percentage text for the progress panel, or `None` while a run is starting
@@ -10041,6 +10046,15 @@ mod tests {
         job.progress = 37;
         let (_, label, _) = status_presentation(&job, false, None);
         assert_eq!(label, "Running 37%");
+    }
+
+    #[test]
+    fn progress_percent_never_rounds_incomplete_work_to_a_hundred() {
+        assert_eq!(progress_percent(0.25), 25);
+        assert_eq!(progress_percent(0.996), 99);
+        assert_eq!(progress_percent(0.999), 99);
+        assert_eq!(progress_percent(1.0), 100);
+        assert_eq!(progress_percent(f32::NAN), 0);
     }
 
     #[test]
