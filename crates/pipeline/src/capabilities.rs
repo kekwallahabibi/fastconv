@@ -20,7 +20,7 @@ pub fn compiled_capabilities() -> CompiledCapabilities {
         video_decode_codecs: video_decode_codecs(),
         video_encode_codecs: video_encode_codecs(),
         animated_outputs: animated_outputs(),
-        mediacodec_compiled: cfg!(feature = "mediacodec"),
+        mediacodec_compiled: crate::gpu::mediacodec::mediacodec_compiled_in(),
         nvenc_compiled: cfg!(feature = "nvenc"),
     }
 }
@@ -249,7 +249,10 @@ mod tests {
                 "'{name}' must follow feature '{feature}'"
             );
         }
-        assert_eq!(caps.mediacodec_compiled, cfg!(feature = "mediacodec"));
+        assert_eq!(
+            caps.mediacodec_compiled,
+            crate::gpu::mediacodec::mediacodec_compiled_in()
+        );
         assert_eq!(caps.nvenc_compiled, cfg!(feature = "nvenc"));
     }
 

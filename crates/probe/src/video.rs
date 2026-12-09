@@ -3044,6 +3044,18 @@ fn reject_disabled_video_output(
     reject_disabled_video_input(path, format)
 }
 
+/// Rejects a loop count for a non-animation container before any target
+/// directory is created or source probed.
+fn reject_loop_for_video_container(
+    loop_count: Option<AnimationLoop>,
+    format: VideoContainerFormat,
+) -> Result<(), ProbeError> {
+    if loop_count.is_some() && !format.is_animation() {
+        return Err(DomainError::LoopCountRequiresAnimation { format }.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn probe_video_opened(
     path: &Path,
     mut file: File,
@@ -3713,6 +3725,7 @@ pub fn prepare_video_transcode_batch_with_options(
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
         reject_disabled_video_output(target, format)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
+        reject_loop_for_video_container(options.loop_count(), format)?;
         if !target.is_dir() {
             if fs::metadata(target).is_ok() {
                 return Err(ProbeError::TargetNotADirectory(target.to_path_buf()));
@@ -3752,6 +3765,7 @@ pub fn prepare_video_transcode_batch_with_options(
     } else if source_meta.is_file() {
         let (resolved, format) = resolve_single_target(source, target, to, VIDEO_TARGETS)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
+        reject_loop_for_video_container(options.loop_count(), format)?;
         specs.push((source.to_path_buf(), resolved));
         format
     } else {

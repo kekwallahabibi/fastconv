@@ -916,13 +916,19 @@ impl VideoTemporalFilter for TemporalFilterAdapter {
     ) -> Result<TemporalEmission, PipelineError> {
         // Trim runs before the speed/FPS clock and rebases kept frames to the
         // start of the selected range, i.e. the shared file timeline origin.
-        let (pts_us, keep) = match self.request.trim {
-            Some(trim) if trim.contains(pts_us) => (
-                pts_us.saturating_sub(i64::try_from(trim.start_us()).unwrap_or(i64::MAX)),
-                true,
-            ),
-            Some(_) => (pts_us, false),
-            None => (pts_us, true),
+        // A kept frame is also clipped to the trim end so the last one cannot
+        // extend past it; a frame ending exactly on the boundary is unchanged.
+        let (pts_us, keep, duration_us) = match self.request.trim {
+            Some(trim) if trim.contains(pts_us) => {
+                let rebased =
+                    pts_us.saturating_sub(i64::try_from(trim.start_us()).unwrap_or(i64::MAX));
+                let remaining = trim
+                    .end_us()
+                    .saturating_sub(u64::try_from(pts_us).unwrap_or(0));
+                (rebased, true, duration_us.min(remaining))
+            }
+            Some(_) => (pts_us, false, duration_us),
+            None => (pts_us, true, duration_us),
         };
         if !keep {
             return Ok(TemporalEmission::with_explicit(
@@ -1040,6 +1046,9 @@ pub(crate) struct AudioFilterAdapter {
     pipeline_trim: bool,
     video_dynamic: bool,
     speed: Option<f64>,
+    /// Upper bound on the speed the video clock can request. Scratch admission
+    /// must use the same value state creation will actually receive.
+    speed_bound: f64,
     speed_mode: FilterAudioSpeedMode,
 }
 
@@ -1052,16 +1061,20 @@ impl AudioFilterAdapter {
             pipeline_trim: false,
             video_dynamic: false,
             speed: request.speed,
+            speed_bound: request.speed.unwrap_or(1.0),
             speed_mode: FilterAudioSpeedMode::PreservePitch,
         }
     }
 
     /// Builds an adapter for `transcode_video`, where the pipeline owns trim
-    /// and supplies the speed from the temporal clock.
-    pub(crate) fn for_video(request: AudioRequest) -> Self {
+    /// and supplies the speed from the temporal clock. `speed_bound` is the
+    /// largest speed that clock can emit, so an FPS-only request does not
+    /// reserve speed-processor scratch it will never use.
+    pub(crate) fn for_video(request: AudioRequest, speed_bound: f64) -> Self {
         let mut adapter = Self::new(request);
         adapter.pipeline_trim = true;
         adapter.video_dynamic = true;
+        adapter.speed_bound = speed_bound;
         adapter
     }
 
@@ -1116,8 +1129,10 @@ impl AudioPcmFilter for AudioFilterAdapter {
             return 0;
         }
         // The video path receives its speed from the temporal clock, so bound
-        // the worst-case chain there instead of assuming 1x.
-        let speed = self.speed.or(self.video_dynamic.then_some(64.0));
+        // the worst-case chain there with the speed the clock can actually emit.
+        let speed = self
+            .speed
+            .or(self.video_dynamic.then_some(self.speed_bound));
         let speed = speed
             .filter(|value| !SpeedFactor::is_unity_value(*value))
             .map_or(0, |value| {

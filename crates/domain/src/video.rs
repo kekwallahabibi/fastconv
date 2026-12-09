@@ -2820,18 +2820,13 @@ impl VideoTranscodeItem {
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::UnsupportedVideoPipeline`] when the output
+    /// Returns [`DomainError::LoopCountRequiresAnimation`] when the output
     /// container is not an animation: a loop count on a video container has no
     /// field to live in and would otherwise be silently dropped.
     pub fn with_loop_count(mut self, loop_count: AnimationLoop) -> Result<Self, DomainError> {
         if !self.output_format.is_animation() {
-            return Err(DomainError::UnsupportedVideoPipeline {
-                codec: VideoCodec::Unknown,
-                backend: HardwareBackend::Cpu,
-                reason: format!(
-                    "a loop count applies to animation outputs only, not .{}; drop it or target gif/webp/apng/jxl/avif/heic",
-                    self.output_format.extension()
-                ),
+            return Err(DomainError::LoopCountRequiresAnimation {
+                format: self.output_format,
             });
         }
         self.loop_count = Some(loop_count);

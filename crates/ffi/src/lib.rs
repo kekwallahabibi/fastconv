@@ -1080,7 +1080,29 @@ pub fn transcode_video(
             speed: None,
             volume: fastconv_domain::VolumeGain::UNITY,
         });
+    // An explicit unity factor is the same as no request. Normalizing first
+    // keeps it from looking like an independent tempo change (which the plan
+    // validator rejects when audio is encoded) while a separate FPS resample
+    // on the temporal request is preserved.
+    if audio_request
+        .speed
+        .is_some_and(fastconv_domain::SpeedFactor::is_unity_value)
+    {
+        audio_request.speed = None;
+    }
+    if let Some(fastconv_domain::TemporalFilter::Speed { speed, output_fps }) =
+        temporal_request.filter
+        && speed.is_unity()
+    {
+        temporal_request.filter =
+            output_fps.map(|fps| fastconv_domain::TemporalFilter::ResampleFps { fps });
+    }
 
+    // Whether the caller actually asked for audio processing. Captured before
+    // the shared trim is folded in: a video-only trim is not an audio filter.
+    let audio_filter_requested = audio_request.trim.is_some()
+        || audio_request.speed.is_some()
+        || !audio_request.volume.is_unity();
     // One trim drives both tracks: the pipeline derives the audio window from
     // the video timeline, so two different ranges would desynchronise them.
     let trim = match (temporal_request.trim, audio_request.trim) {
@@ -1128,9 +1150,9 @@ pub fn transcode_video(
     if let Some(trim) = temporal_request.trim {
         video_chain = video_chain.with_trim(trim);
     }
-    if !audio_request.volume.is_unity() {
-        video_chain = video_chain.with_volume(audio_request.volume);
-    }
+    // Audio gain belongs to the audio chain and adapter only: putting it on the
+    // video chain makes a pure `vcodec = "copy"` request look like it needs
+    // video filtering.
     let audio_chain = audio_filter
         .map(FfiAudioFilter::audio_chain)
         .transpose()?
@@ -1159,6 +1181,17 @@ pub fn transcode_video(
         None,
     )?;
     fastconv_filters::validate_video_transcode_plan(&plan, &video_chain, &audio_chain)?;
+    // An active audio filter with no audio output would be silently discarded.
+    if audio_filter_requested
+        && plan
+            .items()
+            .iter()
+            .any(|item| item.audio_action() == fastconv_domain::AudioTrackAction::Drop)
+    {
+        return Err(FfiError::InvalidArgument {
+            reason: "audio filters cannot be applied when the plan drops the audio track; remove the filter or keep the audio".to_owned(),
+        });
+    }
     let (alignment, _max_dim) = video_geometry(&plan);
     let spatial = SpatialFilterAdapter::new(chain, alignment);
     let temporal = TemporalFilterAdapter::new(temporal_request);
@@ -1170,7 +1203,17 @@ pub fn transcode_video(
         || audio_request.speed.is_some()
         || !audio_request.volume.is_unity();
     let audio = if audio_filter_active {
-        AudioFilterAdapter::for_video(audio_request)
+        // Bound scratch admission by the speed the temporal clock can emit;
+        // an FPS-only request never creates a speed processor.
+        let audio_speed_bound = match temporal_request.filter {
+            Some(fastconv_domain::TemporalFilter::Speed { speed, .. }) => speed.get(),
+            // A conform changes tempo by the unknown source/target fps ratio.
+            Some(fastconv_domain::TemporalFilter::ConformFps { .. }) => {
+                fastconv_domain::SpeedFactor::MAX
+            }
+            _ => 1.0,
+        };
+        AudioFilterAdapter::for_video(audio_request, audio_speed_bound)
     } else {
         AudioFilterAdapter::new(AudioRequest {
             trim: None,
@@ -1228,7 +1271,37 @@ pub fn extract_frames(
 
     let source_path = endpoint_path(&source)?;
     let output_dir = PathBuf::from(output_dir);
-    let plan = fastconv_probe::prepare_frame_extraction(
+    // Resolve the full spatial chain (crop/rotate/scale/pad) against the native
+    // geometry so the planner checks the encoder limit on the *output* size,
+    // not on a native size the filter would shrink below the limit.
+    let resolved_scale = if chain.is_empty() {
+        None
+    } else {
+        match fastconv_probe::probe_video(&source_path)
+            .ok()
+            .and_then(|probed| {
+                probed
+                    .streams
+                    .iter()
+                    .find_map(|stream| Some((stream.width()?.get(), stream.height()?.get())))
+            }) {
+            Some((width, height)) => {
+                let (out_width, out_height) = chain.resolve_dimensions(width, height, 1)?;
+                Some(ScaleSpec::Exact {
+                    width: NonZeroU32::new(out_width).ok_or_else(|| FfiError::InvalidArgument {
+                        reason: "resolved frame width must be non-zero".to_owned(),
+                    })?,
+                    height: NonZeroU32::new(out_height).ok_or_else(|| {
+                        FfiError::InvalidArgument {
+                            reason: "resolved frame height must be non-zero".to_owned(),
+                        }
+                    })?,
+                })
+            }
+            None => chain.scale(),
+        }
+    };
+    let plan = fastconv_probe::prepare_frame_extraction_with_scale(
         &source_path,
         &output_dir,
         output,
@@ -1237,6 +1310,7 @@ pub fn extract_frames(
         range,
         None,
         HardwareBackend::Cpu,
+        resolved_scale,
     )?;
     fastconv_filters::validate_frame_extraction_plan(&plan, &chain)?;
     let filter = SpatialFilterAdapter::new(chain, 1);
@@ -1304,18 +1378,30 @@ pub fn stack_images(
         });
     }
     let hardware = fastconv_probe::detect_host_hardware()?;
-    // A pad or explicit scale already names the final canvas; normalizing mixed
-    // sources to it during the first probe avoids a second resize later.
-    let pre_scale = match chain.pad() {
-        Some(pad) => Some(ScaleSpec::Exact {
-            width: NonZeroU32::new(pad.width).ok_or_else(|| FfiError::InvalidArgument {
-                reason: "pad width must be non-zero".to_owned(),
+    // The final canvas is already known without source dimensions when a pad or
+    // an exact scale names it, or when a crop is the only geometry stage. Passing
+    // it to the first probe lets mixed native sizes through and validates the
+    // encoder limit on the size that will actually be encoded.
+    let exact_scale = |width: u32, height: u32| -> Result<ScaleSpec, FfiError> {
+        Ok(ScaleSpec::Exact {
+            width: NonZeroU32::new(width).ok_or_else(|| FfiError::InvalidArgument {
+                reason: "stack canvas width must be non-zero".to_owned(),
             })?,
-            height: NonZeroU32::new(pad.height).ok_or_else(|| FfiError::InvalidArgument {
-                reason: "pad height must be non-zero".to_owned(),
+            height: NonZeroU32::new(height).ok_or_else(|| FfiError::InvalidArgument {
+                reason: "stack canvas height must be non-zero".to_owned(),
             })?,
-        }),
-        None => chain.scale(),
+        })
+    };
+    let pre_scale = if let Some(pad) = chain.pad() {
+        Some(exact_scale(pad.width, pad.height)?)
+    } else {
+        match (chain.scale(), chain.crop(), chain.rotate()) {
+            // An exact scale ignores its input, so it is already the final size.
+            (Some(exact @ ScaleSpec::Exact { .. }), _, _) => Some(exact),
+            // A crop with no rotation or scale yields exactly the crop rectangle.
+            (None, Some(crop), None) => Some(exact_scale(crop.width.get(), crop.height.get())?),
+            (scale, _, _) => scale,
+        }
     };
     let mut plan = fastconv_probe::prepare_frame_sequence_with_hardware_and_scale(
         &paths,
@@ -1347,7 +1433,15 @@ pub fn stack_images(
         };
         let (width, height) =
             chain.resolve_dimensions(source.width().get(), source.height().get(), alignment)?;
-        if (width, height) != (source.width().get(), source.height().get()) {
+        // Compare against the plan's canvas, not the native source: an exact
+        // scale already produced the final plan on the first pass, and
+        // replanning it would probe every input twice for nothing.
+        if (width, height)
+            != (
+                plan.dimensions().width().get(),
+                plan.dimensions().height().get(),
+            )
+        {
             let exact = ScaleSpec::Exact {
                 width: NonZeroU32::new(width).ok_or_else(|| FfiError::InvalidArgument {
                     reason: "resolved stack width must be non-zero".to_owned(),

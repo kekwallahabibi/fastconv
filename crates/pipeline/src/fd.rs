@@ -355,49 +355,63 @@ pub fn execute_image_fd_with_filter<F: SpatialFilter, O: ExecutionObserver>(
     // intact for the next stage; without one the decoded pixels are used
     // directly, exactly as before.
     let mut filter_buf = Vec::new();
-    let (pixels, decoded) =
-        if filter.is_active() {
-            let mut state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
-            let source =
-                pixel_buf
-                    .get(..decoded.byte_len)
-                    .ok_or_else(|| PipelineError::DecodeFailed {
-                        path: label.clone(),
-                        reason: "decoded image frame exceeded the decoded pixel buffer".to_owned(),
-                    })?;
-            let result = filter.filter_packed(
-                &mut state,
-                &mut filter_buf,
-                PackedSource {
-                    pixels: source,
-                    width: decoded.width,
-                    height: decoded.height,
-                    format: decoded.format,
-                },
-            )?;
-            let filtered = DecodedFrameMeta {
-                width: result.width,
-                height: result.height,
-                format: result.format,
-                byte_len: result.byte_len,
-                ..decoded
-            };
-            let pixels = filter_buf.get_mut(..result.byte_len).ok_or_else(|| {
-                PipelineError::DecodeFailed {
-                    path: label.clone(),
-                    reason: "spatial filter output exceeded its reusable pixel buffer".to_owned(),
-                }
-            })?;
-            (pixels, filtered)
-        } else {
-            let pixels = pixel_buf.get_mut(..decoded.byte_len).ok_or_else(|| {
-                PipelineError::DecodeFailed {
+    let (pixels, decoded) = if filter.is_active() {
+        // Reject a filter whose private scratch cannot fit the budget before
+        // it allocates state, exactly like the batch path.
+        let (dst_width, dst_height) = filter.target_dimensions(decoded.width, decoded.height)?;
+        let workspace =
+            filter.workspace_bytes(decoded.width, decoded.height, dst_width, dst_height);
+        let scratch_cap = ctx.budget.max_scratch_bytes().get();
+        if workspace > scratch_cap {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                ),
+            });
+        }
+        let mut state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
+        let source =
+            pixel_buf
+                .get(..decoded.byte_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
                     path: label.clone(),
                     reason: "decoded image frame exceeded the decoded pixel buffer".to_owned(),
-                }
-            })?;
-            (pixels, decoded)
+                })?;
+        let result = filter.filter_packed(
+            &mut state,
+            &mut filter_buf,
+            PackedSource {
+                pixels: source,
+                width: decoded.width,
+                height: decoded.height,
+                format: decoded.format,
+            },
+        )?;
+        let filtered = DecodedFrameMeta {
+            width: result.width,
+            height: result.height,
+            format: result.format,
+            byte_len: result.byte_len,
+            ..decoded
         };
+        let pixels =
+            filter_buf
+                .get_mut(..result.byte_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
+                    path: label.clone(),
+                    reason: "spatial filter output exceeded its reusable pixel buffer".to_owned(),
+                })?;
+        (pixels, filtered)
+    } else {
+        let pixels =
+            pixel_buf
+                .get_mut(..decoded.byte_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
+                    path: label.clone(),
+                    reason: "decoded image frame exceeded the decoded pixel buffer".to_owned(),
+                })?;
+        (pixels, decoded)
+    };
 
     ctx.check_cancelled()?;
     prepare_output(output, &label)?;
@@ -573,6 +587,12 @@ pub fn execute_audio_fd_with_filter<F: AudioPcmFilter, O: ExecutionObserver>(
         &mut buf,
         "fd-audio-resampler",
     )?;
+    // A rate-changing resample of a very short selection can produce zero
+    // frames; reject it before truncating the caller's output instead of
+    // writing a header-only WAV that looks successful.
+    if target_rate != rate && buf.f32_len() == 0 {
+        return Err(PipelineError::EmptyOutput(label.clone()));
+    }
     if effective_channels > current_channels {
         crate::audio::remix_channels_for_fd(
             current_channels,
@@ -582,7 +602,7 @@ pub fn execute_audio_fd_with_filter<F: AudioPcmFilter, O: ExecutionObserver>(
         )?;
         current_channels = effective_channels;
     }
-    crate::audio::materialize_wav_samples(&mut buf, depth);
+    crate::audio::materialize_wav_samples(&mut buf, depth, &label)?;
 
     ctx.check_cancelled()?;
     prepare_output(output, &label)?;

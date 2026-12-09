@@ -200,6 +200,11 @@ impl AudioWorkerBuffer {
         usize::try_from(self.pcm_cap_bytes.saturating_div(4)).unwrap_or(MAX_F32_SAMPLES_PER_FILE)
     }
 
+    /// Length of the normalized float PCM buffer.
+    pub(crate) fn f32_len(&self) -> usize {
+        self.samples_f32.len()
+    }
+
     fn reset(&mut self) {
         self.samples_f32.clear();
         self.samples_i16.clear();
@@ -2235,7 +2240,15 @@ fn widen_integer_pcm(buf: &mut AudioWorkerBuffer, label: &Path) -> Result<(), Pi
     } else {
         buf.samples_i16.len()
     };
-    if integers_len > buf.max_f32_samples() {
+    // The integer source stays live while the float destination is filled, so
+    // the peak is source + destination bytes, not just the f32 length.
+    let source_sample_bytes = if buf.samples_i16.is_empty() {
+        std::mem::size_of::<i32>()
+    } else {
+        std::mem::size_of::<i16>()
+    };
+    let peak_bytes = integers_len.saturating_mul(std::mem::size_of::<f32>() + source_sample_bytes);
+    if u64::try_from(peak_bytes).unwrap_or(u64::MAX) > buf.pcm_cap() {
         return Err(PipelineError::DecodeFailed {
             path: label.to_path_buf(),
             reason: format!(
@@ -2277,9 +2290,38 @@ pub(crate) fn remix_channels_for_fd(
 /// Materializes the integer WAV encoder buffers for `depth` from normalized
 /// `f32` samples. The FD WAV encoder writes integer depths from the integer
 /// buffers, so a filtered or resampled stream must be quantized exactly once.
-pub(crate) fn materialize_wav_samples(buf: &mut AudioWorkerBuffer, depth: AudioBitDepth) {
+///
+/// # Errors
+///
+/// Returns [`PipelineError::EncodeFailed`] when holding the float source and
+/// the integer target at the same time would exceed the per-file PCM cap.
+pub(crate) fn materialize_wav_samples(
+    buf: &mut AudioWorkerBuffer,
+    depth: AudioBitDepth,
+    label: &Path,
+) -> Result<(), PipelineError> {
     if buf.samples_f32.is_empty() {
-        return;
+        return Ok(());
+    }
+    let integer_sample_bytes = match depth {
+        AudioBitDepth::Int8 | AudioBitDepth::Int16 => std::mem::size_of::<i16>(),
+        AudioBitDepth::Int24 | AudioBitDepth::Int32 => std::mem::size_of::<i32>(),
+        AudioBitDepth::Float32 => return Ok(()),
+    };
+    // The float source is still live while the integer target is built, so the
+    // peak is both footprints together, exactly like the batch admission check.
+    let peak_bytes = buf
+        .samples_f32
+        .len()
+        .saturating_mul(std::mem::size_of::<f32>() + integer_sample_bytes);
+    if u64::try_from(peak_bytes).unwrap_or(u64::MAX) > buf.pcm_cap() {
+        return Err(PipelineError::EncodeFailed {
+            path: label.to_path_buf(),
+            reason: format!(
+                "WAV sample materialization exceeds the {}-byte per-file PCM limit",
+                buf.pcm_cap()
+            ),
+        });
     }
     match depth {
         AudioBitDepth::Int8 => {
@@ -2299,7 +2341,14 @@ pub(crate) fn materialize_wav_samples(buf: &mut AudioWorkerBuffer, depth: AudioB
                 .map(|sample| quantize_i16(*sample))
                 .collect();
         }
-        AudioBitDepth::Int24 | AudioBitDepth::Int32 => {
+        AudioBitDepth::Int24 => {
+            buf.samples_i32 = buf
+                .samples_f32
+                .iter()
+                .map(|sample| quantize_i24(*sample))
+                .collect();
+        }
+        AudioBitDepth::Int32 => {
             buf.samples_i32 = buf
                 .samples_f32
                 .iter()
@@ -2308,6 +2357,10 @@ pub(crate) fn materialize_wav_samples(buf: &mut AudioWorkerBuffer, depth: AudioB
         }
         AudioBitDepth::Float32 => {}
     }
+    // Integer WAV depths read only the integer buffers, so release the float
+    // allocation instead of retaining it for the rest of the call.
+    buf.samples_f32 = Vec::new();
+    Ok(())
 }
 
 /// Applies a caller-provided PCM filter to decoded FD audio before resampling.
@@ -2346,12 +2399,26 @@ pub(crate) fn filter_fd_pcm<F: AudioPcmFilter>(
     }
     let mut state = filter.new_state_with_max_bytes(rate, channels_u16, None, max_scratch_bytes)?;
     // Bound the output before reserving: a slow-down filter expands the input.
+    let stretch = 1.0 / filter.speed_factor();
+    let mut expected_out_samples = stretched_frame_count(
+        u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
+        stretch,
+    );
+    // A trim shrinks the output, so the full input length is not the right bound
+    // for a short trim of a long file. The selected window can never emit more
+    // than its own length stretched by the speed factor.
+    if let Some(trim) = filter.trim() {
+        let window_samples = u128::from(trim.end_us().saturating_sub(trim.start_us()))
+            .saturating_mul(u128::from(rate))
+            .saturating_mul(u128::try_from(channels).unwrap_or(u128::MAX))
+            / 1_000_000;
+        expected_out_samples = expected_out_samples.min(stretched_frame_count(
+            u64::try_from(window_samples).unwrap_or(u64::MAX),
+            stretch,
+        ));
+    }
     let expected_out_samples = usize::try_from(
-        stretched_frame_count(
-            u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
-            1.0 / filter.speed_factor(),
-        )
-        .min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)),
+        expected_out_samples.min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)),
     )
     .unwrap_or(buf.max_f32_samples());
     check_filtered_reserve_capacity(
@@ -2380,7 +2447,9 @@ pub(crate) fn filter_fd_pcm<F: AudioPcmFilter>(
         return Err(PipelineError::EmptyOutput(label.to_path_buf()));
     }
     std::mem::swap(&mut buf.samples_f32, &mut buf.resampled_f32);
-    buf.resampled_f32.clear();
+    // Drop the previous decoded allocation instead of keeping its capacity: the
+    // next stages (WAV materialization, encode) allocate their own buffers.
+    buf.resampled_f32 = Vec::new();
     Ok(())
 }
 

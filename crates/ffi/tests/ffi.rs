@@ -257,7 +257,7 @@ fn compiled_capabilities_report_the_compiled_profile() {
     }
     assert_eq!(
         capabilities.mediacodec_compiled,
-        cfg!(feature = "mediacodec")
+        cfg!(all(target_os = "android", feature = "mediacodec"))
     );
     assert_eq!(capabilities.nvenc_compiled, cfg!(feature = "nvenc"));
 }
@@ -891,8 +891,8 @@ fn transcode_video_rejects_loop_count_on_non_animation() -> Result<(), FfiError>
         None,
     );
     assert!(
-        matches!(result, Err(FfiError::Unsupported { .. })),
-        "loop count on .mp4 must be rejected explicitly: {result:?}"
+        matches!(result, Err(FfiError::InvalidArgument { .. })),
+        "loop count on .mp4 must be rejected as an invalid combination: {result:?}"
     );
     Ok(())
 }

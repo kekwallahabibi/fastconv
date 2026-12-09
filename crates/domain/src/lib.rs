@@ -163,6 +163,11 @@ pub enum DomainError {
         backend: HardwareBackend,
         reason: String,
     },
+    /// A loop count was requested for an output container that cannot store
+    /// one. This is a malformed request, not an unsupported build/backend.
+    LoopCountRequiresAnimation {
+        format: VideoContainerFormat,
+    },
     InvalidVideoQuality {
         value: u8,
         max: u8,
@@ -514,6 +519,11 @@ impl fmt::Display for DomainError {
             } => write!(
                 f,
                 "backend '{backend}' cannot encode video codec '{codec}': {reason}"
+            ),
+            Self::LoopCountRequiresAnimation { format } => write!(
+                f,
+                "a loop count applies to animation outputs only, not .{}; drop it or target gif/webp/apng/jxl/avif/heic",
+                format.extension()
             ),
             Self::InvalidVideoQuality { value, max } => {
                 write!(f, "video quality must be in 0..={max}, got {value}")

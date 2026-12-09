@@ -31,13 +31,20 @@ cargo build --manifest-path crates/ffi/Cargo.toml --profile release-mobile \
 
 The output is `crates/ffi/target/release-mobile/libfastconv_ffi.so` (the
 `cdylib` artifact of `crate-type = ["cdylib", "rlib"]`). Cross-compiling for
-Android additionally needs the NDK toolchain, e.g.:
+Android additionally needs the NDK toolchain and an explicit linker, because
+Cargo does not discover it on its own:
 
 ```sh
+export NDK_HOME=/path/to/android-ndk
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
 cargo build --manifest-path crates/ffi/Cargo.toml --profile release-mobile \
     --target aarch64-linux-android \
     --no-default-features --features mobile-99-hw,mediacodec
 ```
+
+Use the clang wrapper matching the API level you target (`...-android21-clang`
+here). Without the linker variable the final link falls back to the host
+toolchain and fails.
 
 `mediacodec` is an opt-in: it loads `libmediandk.so`/`libandroid.so` at runtime
 and is only compiled for Android targets.
