@@ -273,6 +273,19 @@ impl<'a, O: ExecutionObserver> ThrottledProgress<'a, O> {
         }
     }
 
+    /// Reports pre-commit work, capped one unit below a known total.
+    ///
+    /// Muxing and the final rename still follow every worker report, so the bar
+    /// must never read 100% before [`Self::finish`] runs after the commit.
+    /// Unknown totals report their raw unit count unchanged.
+    #[inline]
+    pub(crate) fn update_before_commit(&self, completed: u64) {
+        match self.total {
+            Some(total) => self.update(completed.min(total.saturating_sub(1))),
+            None => self.update(completed),
+        }
+    }
+
     fn update_determinate(&self, completed: u64, total: u64) {
         let clamped = completed.min(total);
         // Stride-amortized fast path: below the gate nothing can be emitted,
@@ -632,6 +645,20 @@ mod tests {
             seen,
             vec![(900, Some(1_000)), (1_000, Some(1_000))],
             "the read phase must never claim the full total before encoding"
+        );
+    }
+
+    #[test]
+    fn update_before_commit_never_reaches_the_total() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 10);
+        progress.update_before_commit(10);
+        assert!(progress.finish());
+        assert_eq!(
+            seen_pairs(&observer),
+            vec![(9, Some(10)), (10, Some(10))],
+            "the committed output, not a worker report, must complete the bar"
         );
     }
 

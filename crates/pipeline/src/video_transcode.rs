@@ -4095,7 +4095,7 @@ fn copy_track<O: ExecutionObserver>(
             // One file-wide counter: copied packets and decoded/encoded frames
             // must advance the same progress bar, not restart per track.
             let done = work_done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            progress.update(done);
+            progress.update_before_commit(done);
         }
     }
     if let Some(origin) = rebase {
@@ -4388,7 +4388,7 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
             // the count in the same (source-frame) units as the file total.
             if let Some(progress) = progress {
                 consumed_frames = consumed_frames.saturating_add(1);
-                progress.update(consumed_frames);
+                progress.update_before_commit(consumed_frames);
             }
             if temporal_active {
                 // `--trim` compares against the shared file timeline, so feed
@@ -5478,7 +5478,7 @@ fn transcode_file<
                                         let done = audio_work_done
                                             .fetch_add(units, Ordering::Relaxed)
                                             .saturating_add(units);
-                                        progress.update(done);
+                                        progress.update_before_commit(done);
                                     }
                                 }
                             }
@@ -5531,7 +5531,7 @@ fn transcode_file<
                                             let done = work_done
                                                 .fetch_add(1, Ordering::Relaxed)
                                                 .saturating_add(1);
-                                            progress.update(done);
+                                            progress.update_before_commit(done);
                                         }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -5566,7 +5566,7 @@ fn transcode_file<
                                             let done = work_done
                                                 .fetch_add(1, Ordering::Relaxed)
                                                 .saturating_add(1);
-                                            progress.update(done);
+                                            progress.update_before_commit(done);
                                         }
                                         drain_audio_nonblocking(
                                             audio_rx.as_ref(),
@@ -5858,7 +5858,7 @@ fn transcode_file<
                                 if let Some(progress) = intra_progress {
                                     let done =
                                         work_done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                                    progress.update(done);
+                                    progress.update_before_commit(done);
                                 }
                                 if decoded_frames.is_multiple_of(16) {
                                     drain_audio_nonblocking(

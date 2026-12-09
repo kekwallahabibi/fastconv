@@ -262,17 +262,9 @@ fn image_batch_cancellation_leaves_no_staging_or_uncommitted_files() -> Result<(
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("out_"))
         .count();
     let completed = observer.reports().last().copied().unwrap_or(0);
-    // Cancellation is only observed at defined boundaries: a worker that has
-    // already passed the pre-commit gate can still publish its complete output
-    // before the cancel request is seen, and its completion report is then
-    // suppressed. The plan runs 2 workers, so at most 2 such in-flight outputs
-    // may exist beyond the last reported completion. Every published file is a
-    // finished rename (the staging check above proves none is left partial).
-    let in_flight = 2;
-    assert!(
-        published <= usize::try_from(completed).unwrap_or(usize::MAX) + in_flight,
-        "published {published} outputs for {completed} reported completions"
-    );
+    // Every committed output is also reported: the encode returns `Ok` after
+    // its commit, so no published file can be missing from the completion count.
+    assert!(published <= usize::try_from(completed).unwrap_or(usize::MAX));
     Ok(())
 }
 

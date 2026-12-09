@@ -988,9 +988,9 @@ fn convert_single_item<F: SpatialFilter, O: ExecutionObserver>(
             ctx.observer,
         )?,
     };
-    // The encode is the long pole: catch a cancel request immediately after
-    // it instead of only at the next item boundary.
-    ctx.check_cancelled()?;
+    // No cancellation check here: the encode has already committed its output,
+    // so rejecting the item now would publish a file without counting its
+    // completion. The next loop iteration checks cancellation before new work.
     if let Some(progress) = intra {
         progress.update(95);
     }
