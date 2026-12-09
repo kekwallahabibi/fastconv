@@ -2521,6 +2521,9 @@ pub struct VideoTranscodeItem {
     audio_action: AudioTrackAction,
     decode_mode: VideoDecodeMode,
     external_audio: Option<ExternalAudioTrack>,
+    /// Explicit animation loop override; `None` keeps the source's own loop
+    /// metadata. Only legal for animation output containers.
+    loop_count: Option<AnimationLoop>,
 }
 
 impl VideoTranscodeItem {
@@ -2762,6 +2765,7 @@ impl VideoTranscodeItem {
             audio_action,
             decode_mode,
             external_audio,
+            loop_count: None,
         })
     }
 
@@ -2810,6 +2814,34 @@ impl VideoTranscodeItem {
     #[must_use]
     pub fn external_audio(&self) -> Option<&ExternalAudioTrack> {
         self.external_audio.as_ref()
+    }
+
+    /// Attaches an explicit animation loop count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::UnsupportedVideoPipeline`] when the output
+    /// container is not an animation: a loop count on a video container has no
+    /// field to live in and would otherwise be silently dropped.
+    pub fn with_loop_count(mut self, loop_count: AnimationLoop) -> Result<Self, DomainError> {
+        if !self.output_format.is_animation() {
+            return Err(DomainError::UnsupportedVideoPipeline {
+                codec: VideoCodec::Unknown,
+                backend: HardwareBackend::Cpu,
+                reason: format!(
+                    "a loop count applies to animation outputs only, not .{}; drop it or target gif/webp/apng/jxl/avif/heic",
+                    self.output_format.extension()
+                ),
+            });
+        }
+        self.loop_count = Some(loop_count);
+        Ok(self)
+    }
+
+    /// Explicit animation loop override, if one was requested.
+    #[must_use]
+    pub const fn loop_count(&self) -> Option<AnimationLoop> {
+        self.loop_count
     }
 }
 

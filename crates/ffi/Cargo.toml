@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["all-codecs"]
+# Pulls in UniFFI's Kotlin/Swift/etc. binding generator (`uniffi/cli`). Kept out
+# of `default` so the shipped library never links codegen-only machinery.
+bindgen = ["uniffi/cli"]
 nvenc = ["fastconv-pipeline/nvenc"]
 mediacodec = ["fastconv-pipeline/mediacodec"]
 
@@ -59,9 +62,15 @@ video-cpu-vp9-enc = ["fastconv-pipeline/video-cpu-vp9-enc"]
 fastconv-domain = { path = "../domain" }
 fastconv-probe = { path = "../probe", default-features = false }
 fastconv-pipeline = { path = "../pipeline", default-features = false }
-# Only the proc-macro scaffolding is needed; disabling cargo-metadata/bindgen
-# keeps the isolated dependency tree free of optional codegen-only crates.
+fastconv-filters = { path = "../filters" }
+# Only the proc-macro scaffolding is needed by the library; `uniffi/cli` is
+# enabled solely through the `bindgen` feature for the binding generator.
 uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
 
 [dev-dependencies]
 png = { version = "0.18", features = ["zlib-rs"] }

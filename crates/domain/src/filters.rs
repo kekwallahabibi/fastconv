@@ -888,6 +888,29 @@ impl TrimRange {
         Ok(Self { start_us, end_us })
     }
 
+    /// Creates a range from exact microsecond endpoints.
+    ///
+    /// This is the constructor for callers that already hold validated integer
+    /// times (for example a mobile FFI record in milliseconds) and must not
+    /// round-trip through text parsing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::InvalidTrim`] when `start_us > end_us` and
+    /// [`FilterError::EmptyTrim`] when they are equal.
+    pub fn from_micros(start_us: u64, end_us: u64) -> Result<Self, FilterError> {
+        if start_us > end_us {
+            return Err(FilterError::InvalidTrim {
+                raw: format!("{start_us}..{end_us}"),
+                reason: "start must not be after end".to_owned(),
+            });
+        }
+        if start_us == end_us {
+            return Err(FilterError::EmptyTrim);
+        }
+        Ok(Self { start_us, end_us })
+    }
+
     #[must_use]
     pub const fn start_us(self) -> u64 {
         self.start_us

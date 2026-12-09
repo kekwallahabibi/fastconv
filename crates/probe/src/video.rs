@@ -3482,6 +3482,7 @@ pub struct VideoTranscodeOptions {
     rate_control: Option<VideoRateControl>,
     audio: AudioEncodeOptions,
     external_audio: Option<ExternalAudioRequest>,
+    loop_count: Option<fastconv_domain::AnimationLoop>,
 }
 
 impl VideoTranscodeOptions {
@@ -3491,6 +3492,7 @@ impl VideoTranscodeOptions {
             rate_control,
             audio,
             external_audio: None,
+            loop_count: None,
         }
     }
 
@@ -3507,7 +3509,15 @@ impl VideoTranscodeOptions {
             rate_control,
             audio: AudioEncodeOptions::new(None, None, None),
             external_audio: None,
+            loop_count: None,
         }
+    }
+
+    /// Attaches an explicit animation loop count to every planned item.
+    #[must_use]
+    pub const fn with_loop_count(mut self, loop_count: fastconv_domain::AnimationLoop) -> Self {
+        self.loop_count = Some(loop_count);
+        self
     }
 
     /// Attaches an external audio track to this single-file transcode request.
@@ -3530,6 +3540,11 @@ impl VideoTranscodeOptions {
     #[must_use]
     pub fn external_audio(&self) -> Option<&ExternalAudioRequest> {
         self.external_audio.as_ref()
+    }
+
+    #[must_use]
+    pub const fn loop_count(&self) -> Option<fastconv_domain::AnimationLoop> {
+        self.loop_count
     }
 }
 
@@ -3914,7 +3929,7 @@ pub fn prepare_video_transcode_batch_with_options(
             decode_backend
         };
         let decode_mode = resolved_backend.resolve(source_codec, video_action.backend())?;
-        items.push(VideoTranscodeItem::with_external_audio(
+        let mut item = VideoTranscodeItem::with_external_audio(
             input,
             output,
             probed.format,
@@ -3924,7 +3939,11 @@ pub fn prepare_video_transcode_batch_with_options(
             item_audio_action,
             decode_mode,
             external_track,
-        )?);
+        )?;
+        if let Some(loop_count) = options.loop_count() {
+            item = item.with_loop_count(loop_count)?;
+        }
+        items.push(item);
     }
     Ok(VideoTranscodePlan::new(items, threads)?)
 }

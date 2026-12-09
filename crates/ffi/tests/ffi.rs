@@ -1,4 +1,4 @@
-//! Integration coverage for all eight `UniFFI` entry points.
+//! Integration coverage for every `UniFFI` entry point.
 //!
 //! Every test builds its own synthetic media in a temp directory. No external
 //! converter is spawned and no fixture is committed to the repository.
@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fastconv_ffi::{
-    FfiError, FfiExecutionObserver, FfiMediaEndpoint, FfiResourceBudget, convert_audio,
+    FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiCrop, FfiError, FfiExecutionObserver,
+    FfiMediaEndpoint, FfiPad, FfiResourceBudget, FfiRgbColor, FfiScale, FfiScaleFit,
+    FfiSpatialFilter, FfiTemporalFilter, FfiVideoOptions, compiled_capabilities, convert_audio,
     convert_image, default_resource_budget, extract_frames, probe_hardware, probe_media,
     remux_video, stack_images, transcode_video,
 };
@@ -34,6 +36,19 @@ fn temp_dir(label: &str) -> Result<PathBuf, FfiError> {
     ));
     fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+fn path_endpoint(path: &Path) -> FfiMediaEndpoint {
+    FfiMediaEndpoint::Path {
+        path: path.to_string_lossy().into_owned(),
+    }
+}
+
+fn fd_endpoint(fd: i32, display_name: &str) -> FfiMediaEndpoint {
+    FfiMediaEndpoint::Fd {
+        fd,
+        display_name: display_name.to_owned(),
+    }
 }
 
 #[allow(
@@ -64,6 +79,26 @@ fn write_png(path: &Path, width: u32, height: u32) -> Result<(), FfiError> {
             reason: source.to_string(),
         })?;
     Ok(())
+}
+
+fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), FfiError> {
+    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path)?));
+    let mut reader = decoder.read_info().map_err(|source| FfiError::Io {
+        reason: source.to_string(),
+    })?;
+    let mut buffer = vec![
+        0_u8;
+        reader.output_buffer_size().ok_or_else(|| FfiError::Io {
+            reason: "PNG output buffer size is unrepresentable".to_owned(),
+        })?
+    ];
+    let info = reader
+        .next_frame(&mut buffer)
+        .map_err(|source| FfiError::Io {
+            reason: source.to_string(),
+        })?;
+    buffer.truncate(info.buffer_size());
+    Ok((info.width, info.height, buffer))
 }
 
 #[allow(
@@ -98,6 +133,32 @@ fn write_wav(path: &Path) -> Result<(), FfiError> {
     Ok(())
 }
 
+/// `(channels, sample rate, bits per sample, format tag)` of a canonical WAV.
+fn wav_header(bytes: &[u8]) -> Option<(u16, u32, u16, u16)> {
+    let u16_at = |range: std::ops::Range<usize>| -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(range)?.try_into().ok()?))
+    };
+    let u32_at = |range: std::ops::Range<usize>| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(range)?.try_into().ok()?))
+    };
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" || bytes.get(12..16)? != b"fmt " {
+        return None;
+    }
+    Some((
+        u16_at(22..24)?,
+        u32_at(24..28)?,
+        u16_at(34..36)?,
+        u16_at(20..22)?,
+    ))
+}
+
+fn read_wav(path: &Path) -> Result<(u16, u32, u16, u16), FfiError> {
+    let bytes = fs::read(path)?;
+    wav_header(&bytes).ok_or_else(|| FfiError::Probe {
+        reason: format!("{} is not a canonical WAV", path.display()),
+    })
+}
+
 #[derive(Clone, Default)]
 struct RecordingObserver {
     progress: ProgressLog,
@@ -124,6 +185,84 @@ fn probe_hardware_returns_detected_backends() -> Result<(), FfiError> {
 }
 
 #[test]
+fn compiled_capabilities_report_the_compiled_profile() {
+    let capabilities = compiled_capabilities();
+    assert!(
+        [
+            "all-codecs",
+            "mobile-99-jxl",
+            "mobile-99",
+            "mobile-99-hw",
+            "custom"
+        ]
+        .contains(&capabilities.profile_name.as_str()),
+        "unknown profile {}",
+        capabilities.profile_name
+    );
+    for format in ["png", "jpeg", "webp", "gif"] {
+        assert!(capabilities.image_inputs.contains(&format.to_owned()));
+        assert!(capabilities.image_outputs.contains(&format.to_owned()));
+    }
+    for format in ["wav", "flac", "mp3", "ogg", "opus", "aac", "m4a"] {
+        assert!(capabilities.audio_inputs.contains(&format.to_owned()));
+        assert!(capabilities.audio_outputs.contains(&format.to_owned()));
+    }
+    for container in ["mp4", "mkv", "webm", "mov"] {
+        assert!(
+            capabilities
+                .video_containers
+                .contains(&container.to_owned())
+        );
+    }
+    for output in ["gif", "webp", "apng"] {
+        assert!(capabilities.animated_outputs.contains(&output.to_owned()));
+    }
+    assert!(
+        capabilities
+            .video_decode_codecs
+            .contains(&"mjpeg".to_owned())
+    );
+    assert!(
+        capabilities
+            .video_encode_codecs
+            .contains(&"mjpeg".to_owned())
+    );
+    // Default test builds enable `all-codecs` and neither hardware backend.
+    if cfg!(feature = "all-codecs") {
+        assert_eq!(capabilities.profile_name, "all-codecs");
+        for format in ["bmp", "qoi", "tiff", "jxl", "avif", "heic", "ico", "pnm"] {
+            assert!(capabilities.image_inputs.contains(&format.to_owned()));
+            assert!(capabilities.image_outputs.contains(&format.to_owned()));
+        }
+        for format in ["aiff", "alac"] {
+            assert!(capabilities.audio_inputs.contains(&format.to_owned()));
+            assert!(capabilities.audio_outputs.contains(&format.to_owned()));
+        }
+        for container in ["avi", "ts"] {
+            assert!(
+                capabilities
+                    .video_containers
+                    .contains(&container.to_owned())
+            );
+        }
+        for codec in ["h264", "hevc", "av1", "vp9"] {
+            assert!(capabilities.video_decode_codecs.contains(&codec.to_owned()));
+        }
+        for codec in ["h264", "av1", "vp9"] {
+            assert!(capabilities.video_encode_codecs.contains(&codec.to_owned()));
+        }
+        for output in ["jxl", "avif", "heic"] {
+            assert!(capabilities.animated_outputs.contains(&output.to_owned()));
+        }
+    }
+    assert_eq!(
+        capabilities.mediacodec_compiled,
+        cfg!(feature = "mediacodec")
+    );
+    assert_eq!(capabilities.nvenc_compiled, cfg!(feature = "nvenc"));
+}
+
+#[test]
 fn probe_media_accepts_path_and_fd_endpoints() -> Result<(), FfiError> {
     let root = temp_dir("probe")?;
     let image = root.join("in.png");
@@ -131,23 +270,16 @@ fn probe_media_accepts_path_and_fd_endpoints() -> Result<(), FfiError> {
     write_png(&image, 16, 16)?;
     write_wav(&wav)?;
 
-    let by_path = probe_media(FfiMediaEndpoint::Path {
-        path: image.to_string_lossy().into_owned(),
-    })?;
+    let by_path = probe_media(path_endpoint(&image))?;
     assert_eq!(by_path.kind, "image");
     assert_eq!((by_path.width, by_path.height), (16, 16));
 
     let input = File::open(&image)?;
-    let by_fd = probe_media(FfiMediaEndpoint::Fd {
-        fd: input.as_raw_fd(),
-        display_name: image.to_string_lossy().into_owned(),
-    })?;
+    let by_fd = probe_media(fd_endpoint(input.as_raw_fd(), &image.to_string_lossy()))?;
     assert_eq!(by_fd.kind, "image");
     assert_eq!((by_fd.width, by_fd.height), (16, 16));
 
-    let audio = probe_media(FfiMediaEndpoint::Path {
-        path: wav.to_string_lossy().into_owned(),
-    })?;
+    let audio = probe_media(path_endpoint(&wav))?;
     assert_eq!(audio.kind, "audio");
     Ok(())
 }
@@ -161,15 +293,12 @@ fn convert_image_supports_path_and_fd_io() -> Result<(), FfiError> {
     write_png(&source, 32, 32)?;
 
     convert_image(
-        FfiMediaEndpoint::Path {
-            path: source.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: by_path.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&source),
+        path_endpoint(&by_path),
         Some("webp".to_owned()),
         Some(75),
         false,
+        None,
         default_resource_budget(),
         None,
     )?;
@@ -182,22 +311,178 @@ fn convert_image_supports_path_and_fd_io() -> Result<(), FfiError> {
         .truncate(false)
         .open(&by_fd)?;
     convert_image(
-        FfiMediaEndpoint::Fd {
-            fd: input.as_raw_fd(),
-            display_name: "in.png".to_owned(),
-        },
-        FfiMediaEndpoint::Fd {
-            fd: output.as_raw_fd(),
-            display_name: "by-fd.webp".to_owned(),
-        },
+        fd_endpoint(input.as_raw_fd(), "in.png"),
+        fd_endpoint(output.as_raw_fd(), "by-fd.webp"),
         Some("webp".to_owned()),
         None,
         false,
+        None,
         default_resource_budget(),
         None,
     )?;
     drop(output);
     assert!(fs::metadata(&by_fd)?.len() > 0);
+    Ok(())
+}
+
+fn spatial(
+    scale: Option<FfiScale>,
+    crop: Option<FfiCrop>,
+    pad: Option<FfiPad>,
+    rotate_degrees: Option<u16>,
+    flip_h: bool,
+    flip_v: bool,
+) -> FfiSpatialFilter {
+    FfiSpatialFilter {
+        scale,
+        crop,
+        pad,
+        rotate_degrees,
+        flip_h,
+        flip_v,
+    }
+}
+
+fn exact(width: u32, height: u32) -> FfiScale {
+    FfiScale {
+        width: Some(width),
+        height: Some(height),
+        fit: FfiScaleFit::Exact,
+    }
+}
+
+fn padded(width: u32, height: u32) -> FfiPad {
+    FfiPad {
+        width,
+        height,
+        x: None,
+        y: None,
+        color_hex: None,
+        color_rgb: Some(FfiRgbColor { r: 8, g: 9, b: 10 }),
+    }
+}
+
+/// Runs `convert_image` for one filter over both endpoint kinds and returns
+/// the probed dimensions of each output.
+type Dimensions = (u32, u32);
+
+fn filtered_dimensions(filter: FfiSpatialFilter) -> Result<(Dimensions, Dimensions), FfiError> {
+    let root = temp_dir("spatial")?;
+    let source = root.join("in.png");
+    write_png(&source, 32, 24)?;
+    let by_path = root.join("by-path.png");
+    convert_image(
+        path_endpoint(&source),
+        path_endpoint(&by_path),
+        Some("png".to_owned()),
+        None,
+        true,
+        Some(filter.clone()),
+        default_resource_budget(),
+        None,
+    )?;
+    let path_info = probe_media(path_endpoint(&by_path))?;
+
+    let by_fd = root.join("by-fd.png");
+    let input = File::open(&source)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&by_fd)?;
+    convert_image(
+        fd_endpoint(input.as_raw_fd(), "in.png"),
+        fd_endpoint(output.as_raw_fd(), "by-fd.png"),
+        Some("png".to_owned()),
+        None,
+        true,
+        Some(filter),
+        default_resource_budget(),
+        None,
+    )?;
+    drop(output);
+    let fd_file = File::open(&by_fd)?;
+    let fd_info = probe_media(fd_endpoint(fd_file.as_raw_fd(), "by-fd.png"))?;
+    Ok((
+        (path_info.width, path_info.height),
+        (fd_info.width, fd_info.height),
+    ))
+}
+
+#[test]
+fn convert_image_spatial_filters_apply_to_path_and_fd() -> Result<(), FfiError> {
+    for (filter, expected) in [
+        (
+            spatial(Some(exact(16, 12)), None, None, None, false, false),
+            (16, 12),
+        ),
+        (
+            spatial(
+                None,
+                Some(FfiCrop {
+                    width: 10,
+                    height: 8,
+                    x: 2,
+                    y: 2,
+                }),
+                None,
+                None,
+                false,
+                false,
+            ),
+            (10, 8),
+        ),
+        (
+            spatial(None, None, Some(padded(40, 30)), None, false, false),
+            (40, 30),
+        ),
+        (spatial(None, None, None, Some(0), false, false), (32, 24)),
+        (spatial(None, None, None, Some(90), false, false), (24, 32)),
+        (spatial(None, None, None, Some(180), false, false), (32, 24)),
+        (spatial(None, None, None, Some(270), false, false), (24, 32)),
+        (spatial(None, None, None, None, true, false), (32, 24)),
+        (spatial(None, None, None, None, false, true), (32, 24)),
+        (spatial(None, None, None, None, true, true), (32, 24)),
+    ] {
+        let (by_path, by_fd) = filtered_dimensions(filter.clone())?;
+        assert_eq!(by_path, expected, "path dimensions for {filter:?}");
+        assert_eq!(by_fd, expected, "FD dimensions for {filter:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn convert_image_double_flip_matches_rotate_180() -> Result<(), FfiError> {
+    let root = temp_dir("flip-equivalence")?;
+    let source = root.join("in.png");
+    write_png(&source, 17, 11)?;
+    let rotated = root.join("rotated.png");
+    let flipped = root.join("flipped.png");
+    for (target, filter) in [
+        (&rotated, spatial(None, None, None, Some(180), false, false)),
+        (&flipped, spatial(None, None, None, None, true, true)),
+    ] {
+        convert_image(
+            path_endpoint(&source),
+            path_endpoint(target),
+            Some("png".to_owned()),
+            None,
+            true,
+            Some(filter),
+            default_resource_budget(),
+            None,
+        )?;
+    }
+    let (rotated_width, rotated_height, rotated_pixels) = read_png(&rotated)?;
+    let (flipped_width, flipped_height, flipped_pixels) = read_png(&flipped)?;
+    assert_eq!(
+        (rotated_width, rotated_height),
+        (flipped_width, flipped_height)
+    );
+    assert_eq!(
+        rotated_pixels, flipped_pixels,
+        "flip_h + flip_v must equal a 180-degree rotation"
+    );
     Ok(())
 }
 
@@ -210,13 +495,11 @@ fn convert_audio_supports_path_and_fd_io() -> Result<(), FfiError> {
     write_wav(&source)?;
 
     convert_audio(
-        FfiMediaEndpoint::Path {
-            path: source.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: by_path.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&source),
+        path_endpoint(&by_path),
         Some("wav".to_owned()),
+        None,
+        None,
         None,
         None,
         default_resource_budget(),
@@ -231,15 +514,11 @@ fn convert_audio_supports_path_and_fd_io() -> Result<(), FfiError> {
         .truncate(false)
         .open(&by_fd)?;
     convert_audio(
-        FfiMediaEndpoint::Fd {
-            fd: input.as_raw_fd(),
-            display_name: "in.wav".to_owned(),
-        },
-        FfiMediaEndpoint::Fd {
-            fd: output.as_raw_fd(),
-            display_name: "by-fd.wav".to_owned(),
-        },
+        fd_endpoint(input.as_raw_fd(), "in.wav"),
+        fd_endpoint(output.as_raw_fd(), "by-fd.wav"),
         Some("wav".to_owned()),
+        None,
+        None,
         None,
         None,
         default_resource_budget(),
@@ -248,6 +527,102 @@ fn convert_audio_supports_path_and_fd_io() -> Result<(), FfiError> {
     drop(output);
     assert!(fs::metadata(&by_fd)?.len() > 0);
     Ok(())
+}
+
+#[test]
+fn convert_audio_fx_and_advanced_options_on_path_and_fd() -> Result<(), FfiError> {
+    let root = temp_dir("audio-fx")?;
+    let source = root.join("in.wav");
+    write_wav(&source)?;
+    let options = FfiAudioOptions {
+        sample_rate: Some(22_050),
+        channels: Some(2),
+        bit_depth: Some(FfiAudioBitDepth::Int16),
+        bitrate_kbps: None,
+        track_index: None,
+    };
+    let filter = FfiAudioFilter {
+        start_ms: Some(0),
+        end_ms: Some(50),
+        speed: Some(2.0),
+        volume_db: Some(-6.0),
+    };
+
+    let by_path = root.join("by-path.wav");
+    convert_audio(
+        path_endpoint(&source),
+        path_endpoint(&by_path),
+        Some("wav".to_owned()),
+        None,
+        None,
+        Some(options),
+        Some(filter),
+        default_resource_budget(),
+        None,
+    )?;
+    let (channels, rate, bits, _) = read_wav(&by_path)?;
+    assert_eq!((channels, rate, bits), (2, 22_050, 16));
+
+    let by_fd = root.join("by-fd.wav");
+    let input = File::open(&source)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&by_fd)?;
+    convert_audio(
+        fd_endpoint(input.as_raw_fd(), "in.wav"),
+        fd_endpoint(output.as_raw_fd(), "by-fd.wav"),
+        Some("wav".to_owned()),
+        None,
+        None,
+        Some(options),
+        Some(filter),
+        default_resource_budget(),
+        None,
+    )?;
+    drop(output);
+    let (channels, rate, bits, _) = read_wav(&by_fd)?;
+    assert_eq!((channels, rate, bits), (2, 22_050, 16));
+
+    // Bitrate is a path-only lossy option: FD audio always encodes WAV.
+    let mp3 = root.join("out.mp3");
+    convert_audio(
+        path_endpoint(&source),
+        path_endpoint(&mp3),
+        Some("mp3".to_owned()),
+        None,
+        None,
+        Some(FfiAudioOptions {
+            bitrate_kbps: Some(128),
+            ..FfiAudioOptions::default()
+        }),
+        None,
+        default_resource_budget(),
+        None,
+    )?;
+    assert!(fs::metadata(&mp3)?.len() > 0);
+    Ok(())
+}
+
+#[test]
+fn convert_audio_rejects_conflicting_quality_and_bitrate() {
+    let target = PathBuf::from("unused.wav");
+    let result = convert_audio(
+        path_endpoint(Path::new("unused.wav")),
+        path_endpoint(&target),
+        Some("wav".to_owned()),
+        None,
+        Some(80),
+        Some(FfiAudioOptions {
+            bitrate_kbps: Some(128),
+            ..FfiAudioOptions::default()
+        }),
+        None,
+        default_resource_budget(),
+        None,
+    );
+    assert!(matches!(result, Err(FfiError::InvalidArgument { .. })));
 }
 
 fn make_video(root: &Path) -> Result<PathBuf, FfiError> {
@@ -265,6 +640,8 @@ fn make_video(root: &Path) -> Result<PathBuf, FfiError> {
         2.0,
         Some("mp4".to_owned()),
         Some("h264".to_owned()),
+        None,
+        None,
         None,
         "cpu".to_owned(),
         default_resource_budget(),
@@ -285,12 +662,8 @@ fn stack_remux_transcode_and_extract_frames() -> Result<(), FfiError> {
 
     let remuxed = root.join("remuxed.mkv");
     remux_video(
-        FfiMediaEndpoint::Path {
-            path: video.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: remuxed.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&video),
+        path_endpoint(&remuxed),
         Some("mkv".to_owned()),
         default_resource_budget(),
         None,
@@ -299,12 +672,8 @@ fn stack_remux_transcode_and_extract_frames() -> Result<(), FfiError> {
 
     let transcoded = root.join("transcoded.mp4");
     transcode_video(
-        FfiMediaEndpoint::Path {
-            path: video.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: transcoded.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&video),
+        path_endpoint(&transcoded),
         Some("mp4".to_owned()),
         None,
         None,
@@ -312,6 +681,10 @@ fn stack_remux_transcode_and_extract_frames() -> Result<(), FfiError> {
         None,
         "cpu".to_owned(),
         "cpu".to_owned(),
+        None,
+        None,
+        None,
+        None,
         default_resource_budget(),
         None,
     )?;
@@ -319,14 +692,14 @@ fn stack_remux_transcode_and_extract_frames() -> Result<(), FfiError> {
 
     let frames = root.join("frames");
     extract_frames(
-        FfiMediaEndpoint::Path {
-            path: video.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&video),
         frames.to_string_lossy().into_owned(),
         Some("png".to_owned()),
         None,
         None,
+        None,
         0,
+        None,
         None,
         default_resource_budget(),
         None,
@@ -335,6 +708,569 @@ fn stack_remux_transcode_and_extract_frames() -> Result<(), FfiError> {
         !frames.is_empty() && assert_frames(&frames)? > 0,
         "{frames:?}"
     );
+    Ok(())
+}
+
+/// Probes an animation's canonical canvas dimensions.
+fn probed_dimensions(path: &Path) -> Result<(u32, u32), FfiError> {
+    let probed = fastconv_probe::probe_video(path).map_err(|err| FfiError::Probe {
+        reason: err.to_string(),
+    })?;
+    let stream = probed.streams.first().ok_or_else(|| FfiError::Probe {
+        reason: format!("{} has no stream", path.display()),
+    })?;
+    let width = stream.width().ok_or_else(|| FfiError::Probe {
+        reason: format!("{} has no width", path.display()),
+    })?;
+    let height = stream.height().ok_or_else(|| FfiError::Probe {
+        reason: format!("{} has no height", path.display()),
+    })?;
+    Ok((width.get(), height.get()))
+}
+
+/// Probes an animation and asserts its recorded loop count matches the request.
+fn assert_animation_loop(path: &Path, label: &str, loop_count: u16) -> Result<(), FfiError> {
+    let probed = fastconv_probe::probe_video(path).map_err(|err| FfiError::Probe {
+        reason: err.to_string(),
+    })?;
+    let actual = probed
+        .streams
+        .iter()
+        .find_map(fastconv_domain::VideoStreamInfo::animation)
+        .map(fastconv_domain::AnimationMeta::loop_count)
+        .ok_or_else(|| FfiError::Probe {
+            reason: format!("{label} output carries no animation metadata"),
+        })?;
+    let expected = if loop_count == 0 {
+        fastconv_domain::AnimationLoop::Infinite
+    } else {
+        fastconv_domain::AnimationLoop::Times(std::num::NonZeroU16::new(loop_count).ok_or_else(
+            || FfiError::InvalidArgument {
+                reason: "non-zero loop count".to_owned(),
+            },
+        )?)
+    };
+    assert_eq!(actual, expected, "loop count in {label} animation");
+    Ok(())
+}
+
+#[test]
+fn transcode_video_applies_fx_and_advanced_options() -> Result<(), FfiError> {
+    let root = temp_dir("video-fx")?;
+    let video = make_video(&root)?;
+
+    // Spatial scale + rotate.
+    let spatial_out = root.join("spatial.mp4");
+    transcode_video(
+        path_endpoint(&video),
+        path_endpoint(&spatial_out),
+        Some("mp4".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        "cpu".to_owned(),
+        "cpu".to_owned(),
+        None,
+        Some(spatial(None, None, None, Some(90), false, false)),
+        None,
+        None,
+        default_resource_budget(),
+        None,
+    )?;
+    assert!(fs::metadata(&spatial_out)?.len() > 0);
+
+    // Temporal trim + fps + speed.
+    let temporal_out = root.join("temporal.mp4");
+    transcode_video(
+        path_endpoint(&video),
+        path_endpoint(&temporal_out),
+        Some("mp4".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        "cpu".to_owned(),
+        "cpu".to_owned(),
+        None,
+        None,
+        Some(FfiTemporalFilter {
+            start_ms: Some(0),
+            end_ms: Some(500),
+            fps: Some(4.0),
+            speed: Some(1.5),
+        }),
+        None,
+        default_resource_budget(),
+        None,
+    )?;
+    assert!(fs::metadata(&temporal_out)?.len() > 0);
+
+    // Audio encode overrides are validated even for a silent source.
+    let audio_out = root.join("audio.mp4");
+    transcode_video(
+        path_endpoint(&video),
+        path_endpoint(&audio_out),
+        Some("mp4".to_owned()),
+        None,
+        Some("aac".to_owned()),
+        None,
+        None,
+        "cpu".to_owned(),
+        "cpu".to_owned(),
+        Some(FfiVideoOptions {
+            audio_bitrate_kbps: Some(96),
+            audio_sample_rate: Some(44_100),
+            audio_channels: Some(2),
+            loop_count: None,
+        }),
+        None,
+        None,
+        None,
+        default_resource_budget(),
+        None,
+    )?;
+    assert!(fs::metadata(&audio_out)?.len() > 0);
+
+    // Animation loop count on GIF and WebP outputs.
+    for (extension, format) in [("gif", "gif"), ("webp", "webp")] {
+        for loop_count in [0_u16, 3] {
+            let animation = root.join(format!("loop-{loop_count}.{extension}"));
+            transcode_video(
+                path_endpoint(&video),
+                path_endpoint(&animation),
+                Some(format.to_owned()),
+                None,
+                None,
+                None,
+                None,
+                "cpu".to_owned(),
+                "cpu".to_owned(),
+                Some(FfiVideoOptions {
+                    loop_count: Some(loop_count),
+                    ..FfiVideoOptions::default()
+                }),
+                None,
+                None,
+                None,
+                default_resource_budget(),
+                None,
+            )?;
+            assert!(
+                fs::metadata(&animation)?.len() > 0,
+                "empty {extension} animation for loop {loop_count}"
+            );
+            assert_animation_loop(&animation, extension, loop_count)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn transcode_video_rejects_loop_count_on_non_animation() -> Result<(), FfiError> {
+    let root = temp_dir("video-loop-reject")?;
+    let video = make_video(&root)?;
+    let result = transcode_video(
+        path_endpoint(&video),
+        path_endpoint(&root.join("out.mp4")),
+        Some("mp4".to_owned()),
+        None,
+        None,
+        None,
+        None,
+        "cpu".to_owned(),
+        "cpu".to_owned(),
+        Some(FfiVideoOptions {
+            loop_count: Some(2),
+            ..FfiVideoOptions::default()
+        }),
+        None,
+        None,
+        None,
+        default_resource_budget(),
+        None,
+    );
+    assert!(
+        matches!(result, Err(FfiError::Unsupported { .. })),
+        "loop count on .mp4 must be rejected explicitly: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn extract_frames_supports_fps_and_spatial_filter() -> Result<(), FfiError> {
+    let root = temp_dir("frames-fx")?;
+    let video = make_video(&root)?;
+
+    let fps_dir = root.join("fps");
+    extract_frames(
+        path_endpoint(&video),
+        fps_dir.to_string_lossy().into_owned(),
+        Some("png".to_owned()),
+        None,
+        None,
+        Some(1.0),
+        0,
+        None,
+        None,
+        default_resource_budget(),
+        None,
+    )?;
+    assert!(assert_frames(&fps_dir)? > 0);
+
+    let scaled_dir = root.join("scaled");
+    extract_frames(
+        path_endpoint(&video),
+        scaled_dir.to_string_lossy().into_owned(),
+        Some("png".to_owned()),
+        None,
+        None,
+        None,
+        0,
+        None,
+        Some(spatial(Some(exact(32, 24)), None, None, None, false, false)),
+        default_resource_budget(),
+        None,
+    )?;
+    let first = fs::read_dir(&scaled_dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_file())
+        .ok_or_else(|| FfiError::Io {
+            reason: "no extracted frame".to_owned(),
+        })?;
+    let (width, height, _) = read_png(&first)?;
+    assert_eq!((width, height), (32, 24));
+
+    let conflicting = extract_frames(
+        path_endpoint(&video),
+        root.join("conflict").to_string_lossy().into_owned(),
+        Some("png".to_owned()),
+        None,
+        Some(1),
+        Some(2.0),
+        0,
+        None,
+        None,
+        default_resource_budget(),
+        None,
+    );
+    assert!(matches!(conflicting, Err(FfiError::InvalidArgument { .. })));
+    Ok(())
+}
+
+#[test]
+fn stack_images_supports_loop_count_and_spatial_filter() -> Result<(), FfiError> {
+    let root = temp_dir("stack-fx")?;
+    let first = root.join("a.png");
+    let second = root.join("b.png");
+    write_png(&first, 16, 12)?;
+    write_png(&second, 16, 12)?;
+    let target = root.join("out.gif");
+    stack_images(
+        vec![
+            first.to_string_lossy().into_owned(),
+            second.to_string_lossy().into_owned(),
+        ],
+        target.to_string_lossy().into_owned(),
+        10.0,
+        Some("gif".to_owned()),
+        None,
+        None,
+        Some(2),
+        Some(spatial(Some(exact(8, 6)), None, None, None, false, false)),
+        "cpu".to_owned(),
+        default_resource_budget(),
+        None,
+    )?;
+    assert!(fs::metadata(&target)?.len() > 0);
+
+    // A loop count on a video container is rejected, not silently dropped.
+    let video_target = root.join("out.mp4");
+    let rejected = stack_images(
+        vec![first.to_string_lossy().into_owned()],
+        video_target.to_string_lossy().into_owned(),
+        10.0,
+        Some("mp4".to_owned()),
+        Some("h264".to_owned()),
+        None,
+        Some(2),
+        None,
+        "cpu".to_owned(),
+        default_resource_budget(),
+        None,
+    );
+    assert!(rejected.is_err());
+    Ok(())
+}
+
+#[test]
+fn stack_images_accepts_odd_dimensions_without_a_filter() -> Result<(), FfiError> {
+    let root = temp_dir("stack-odd")?;
+    let first = root.join("a.png");
+    let second = root.join("b.png");
+    write_png(&first, 33, 27)?;
+    write_png(&second, 33, 27)?;
+    for (extension, format) in [("gif", "gif"), ("webp", "webp")] {
+        let target = root.join(format!("odd.{extension}"));
+        stack_images(
+            vec![
+                first.to_string_lossy().into_owned(),
+                second.to_string_lossy().into_owned(),
+            ],
+            target.to_string_lossy().into_owned(),
+            10.0,
+            Some(format.to_owned()),
+            None,
+            None,
+            None,
+            None,
+            "cpu".to_owned(),
+            default_resource_budget(),
+            None,
+        )?;
+        assert_eq!(
+            probed_dimensions(&target)?,
+            (33, 27),
+            "odd-dimension {extension} stack"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stack_images_normalizes_mixed_aspect_frames_with_fit_width() -> Result<(), FfiError> {
+    let root = temp_dir("stack-mixed")?;
+    let wide = root.join("wide.png");
+    let tall = root.join("tall.png");
+    write_png(&wide, 64, 32)?;
+    write_png(&tall, 32, 64)?;
+    let target = root.join("mixed.gif");
+    stack_images(
+        vec![
+            wide.to_string_lossy().into_owned(),
+            tall.to_string_lossy().into_owned(),
+        ],
+        target.to_string_lossy().into_owned(),
+        10.0,
+        Some("gif".to_owned()),
+        None,
+        None,
+        None,
+        Some(spatial(
+            Some(FfiScale {
+                width: Some(64),
+                height: None,
+                fit: FfiScaleFit::FitWidth,
+            }),
+            None,
+            None,
+            None,
+            false,
+            false,
+        )),
+        "cpu".to_owned(),
+        default_resource_budget(),
+        None,
+    )?;
+    assert_eq!(probed_dimensions(&target)?, (64, 32));
+    Ok(())
+}
+
+#[test]
+fn convert_image_fd_failure_preserves_existing_output() -> Result<(), FfiError> {
+    let root = temp_dir("image-fd-preserve")?;
+    let source = root.join("in.png");
+    write_png(&source, 32, 32)?;
+    let target = root.join("out.png");
+    let sentinel = b"KEEP_ME";
+    fs::write(&target, sentinel)?;
+
+    let input = File::open(&source)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .open(&target)?;
+    let result = convert_image(
+        fd_endpoint(input.as_raw_fd(), "in.png"),
+        fd_endpoint(output.as_raw_fd(), "out.png"),
+        Some("png".to_owned()),
+        None,
+        false,
+        Some(spatial(
+            None,
+            Some(FfiCrop {
+                width: 100,
+                height: 100,
+                x: 0,
+                y: 0,
+            }),
+            None,
+            None,
+            false,
+            false,
+        )),
+        default_resource_budget(),
+        None,
+    );
+    drop(output);
+    assert!(result.is_err(), "out-of-bounds crop must fail: {result:?}");
+    assert_eq!(
+        fs::read(&target)?,
+        sentinel,
+        "output was truncated on failure"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat table of invalid inputs keeps each rejection reason next to its case"
+)]
+fn validation_errors_are_explicit() -> Result<(), FfiError> {
+    let root = temp_dir("validation")?;
+    let source = root.join("in.png");
+    write_png(&source, 8, 8)?;
+    let image_target = PathBuf::from("unused.png");
+    let image = |filter: FfiSpatialFilter| {
+        convert_image(
+            path_endpoint(&source),
+            path_endpoint(&image_target),
+            Some("png".to_owned()),
+            None,
+            true,
+            Some(filter),
+            default_resource_budget(),
+            None,
+        )
+    };
+    for filter in [
+        spatial(None, None, None, Some(45), false, false),
+        spatial(Some(exact(0, 8)), None, None, None, false, false),
+        spatial(
+            None,
+            Some(FfiCrop {
+                width: 0,
+                height: 4,
+                x: 0,
+                y: 0,
+            }),
+            None,
+            None,
+            false,
+            false,
+        ),
+        spatial(None, None, Some(padded(0, 4)), None, false, false),
+    ] {
+        assert!(
+            matches!(image(filter.clone()), Err(FfiError::InvalidArgument { .. })),
+            "spatial filter {filter:?} must be rejected"
+        );
+    }
+
+    let audio_source = root.join("in.wav");
+    write_wav(&audio_source)?;
+    let audio_target = PathBuf::from("unused.wav");
+    let audio = |filter: FfiAudioFilter| {
+        convert_audio(
+            path_endpoint(&audio_source),
+            path_endpoint(&audio_target),
+            Some("wav".to_owned()),
+            None,
+            None,
+            None,
+            Some(filter),
+            default_resource_budget(),
+            None,
+        )
+    };
+    for filter in [
+        FfiAudioFilter {
+            start_ms: Some(100),
+            end_ms: Some(100),
+            ..FfiAudioFilter::default()
+        },
+        FfiAudioFilter {
+            start_ms: Some(200),
+            end_ms: Some(100),
+            ..FfiAudioFilter::default()
+        },
+        FfiAudioFilter {
+            speed: Some(f64::NAN),
+            ..FfiAudioFilter::default()
+        },
+        FfiAudioFilter {
+            speed: Some(f64::INFINITY),
+            ..FfiAudioFilter::default()
+        },
+        FfiAudioFilter {
+            speed: Some(65.0),
+            ..FfiAudioFilter::default()
+        },
+        FfiAudioFilter {
+            volume_db: Some(f64::NAN),
+            ..FfiAudioFilter::default()
+        },
+        FfiAudioFilter {
+            volume_db: Some(41.0),
+            ..FfiAudioFilter::default()
+        },
+    ] {
+        assert!(
+            matches!(audio(filter), Err(FfiError::InvalidArgument { .. })),
+            "audio filter {filter:?} must be rejected"
+        );
+    }
+
+    let temporal = |filter: FfiTemporalFilter| {
+        extract_frames(
+            path_endpoint(&source),
+            root.join("frames").to_string_lossy().into_owned(),
+            Some("png".to_owned()),
+            None,
+            None,
+            Some(filter.fps.unwrap_or(1.0)),
+            0,
+            None,
+            None,
+            default_resource_budget(),
+            None,
+        )
+    };
+    for fps in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        assert!(
+            matches!(
+                temporal(FfiTemporalFilter {
+                    fps: Some(fps),
+                    ..FfiTemporalFilter::default()
+                }),
+                Err(FfiError::InvalidArgument { .. })
+            ),
+            "fps {fps} must be rejected"
+        );
+    }
+
+    // A filter combined with a video stream copy has no execution path.
+    let video = make_video(&root)?;
+    let copy = transcode_video(
+        path_endpoint(&video),
+        path_endpoint(&root.join("copy.mp4")),
+        Some("mp4".to_owned()),
+        Some("copy".to_owned()),
+        None,
+        None,
+        None,
+        "cpu".to_owned(),
+        "cpu".to_owned(),
+        None,
+        Some(spatial(Some(exact(32, 24)), None, None, None, false, false)),
+        None,
+        None,
+        default_resource_budget(),
+        None,
+    );
+    assert!(matches!(copy, Err(FfiError::InvalidArgument { .. })));
     Ok(())
 }
 
@@ -353,15 +1289,12 @@ fn observer_progress_and_cancellation_are_forwarded() -> Result<(), FfiError> {
 
     let observer = RecordingObserver::default();
     convert_image(
-        FfiMediaEndpoint::Path {
-            path: source.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: target.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&source),
+        path_endpoint(&target),
         Some("webp".to_owned()),
         None,
         false,
+        None,
         default_resource_budget(),
         Some(Box::new(observer.clone())),
     )?;
@@ -370,15 +1303,12 @@ fn observer_progress_and_cancellation_are_forwarded() -> Result<(), FfiError> {
     *observer.cancelled.lock().map_err(lock_error)? = true;
     let cancelled_target = root.join("cancelled.webp");
     let result = convert_image(
-        FfiMediaEndpoint::Path {
-            path: source.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: cancelled_target.to_string_lossy().into_owned(),
-        },
+        path_endpoint(&source),
+        path_endpoint(&cancelled_target),
         Some("webp".to_owned()),
         None,
         false,
+        None,
         default_resource_budget(),
         Some(Box::new(observer)),
     );
@@ -399,17 +1329,12 @@ fn invalid_and_alias_fd_endpoints_are_rejected() -> Result<(), FfiError> {
     let file = OpenOptions::new().read(true).write(true).open(&source)?;
     // The same descriptor for input and output must be rejected as an alias.
     let result = convert_image(
-        FfiMediaEndpoint::Fd {
-            fd: file.as_raw_fd(),
-            display_name: source.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Fd {
-            fd: file.as_raw_fd(),
-            display_name: source.to_string_lossy().into_owned(),
-        },
+        fd_endpoint(file.as_raw_fd(), &source.to_string_lossy()),
+        fd_endpoint(file.as_raw_fd(), &source.to_string_lossy()),
         Some("webp".to_owned()),
         None,
         false,
+        None,
         default_resource_budget(),
         None,
     );
@@ -418,11 +1343,7 @@ fn invalid_and_alias_fd_endpoints_are_rejected() -> Result<(), FfiError> {
 }
 
 fn duplicate_fd_probe(fd: i32) -> Result<(), FfiError> {
-    probe_media(FfiMediaEndpoint::Fd {
-        fd,
-        display_name: "in.png".to_owned(),
-    })
-    .map(|_| ())
+    probe_media(fd_endpoint(fd, "in.png")).map(|_| ())
 }
 
 #[test]
@@ -438,12 +1359,8 @@ fn backend(backend_name: &str, hwdecode: &str) -> Result<(), FfiError> {
     let root = temp_dir("mediacodec")?;
     let video = make_video(&root)?;
     transcode_video(
-        FfiMediaEndpoint::Path {
-            path: video.to_string_lossy().into_owned(),
-        },
-        FfiMediaEndpoint::Path {
-            path: root.join("out.mp4").to_string_lossy().into_owned(),
-        },
+        path_endpoint(&video),
+        path_endpoint(&root.join("out.mp4")),
         Some("mp4".to_owned()),
         None,
         None,
@@ -451,6 +1368,10 @@ fn backend(backend_name: &str, hwdecode: &str) -> Result<(), FfiError> {
         None,
         backend_name.to_owned(),
         hwdecode.to_owned(),
+        None,
+        None,
+        None,
+        None,
         default_resource_budget(),
         None,
     )

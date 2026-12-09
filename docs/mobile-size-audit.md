@@ -110,6 +110,9 @@ mobile profile only reduces global `opt-level` while pinning codec hot paths to 
 
 ## FFI shared library (`libfastconv_ffi.so`, UniFFI `cdylib`)
 
+Build and Kotlin-binding instructions for the FFI library live in
+[`android-ffi.md`](android-ffi.md).
+
 Measured on the same host/toolchain under the same `release-mobile` profile, on
 `crates/ffi/target/release-mobile/libfastconv_ffi.so` (`crate-type = ["cdylib", "rlib"]`).
 Every row was sized with `stat -c%s` and confirmed stripped with `file -b`; every

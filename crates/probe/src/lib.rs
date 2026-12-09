@@ -25,7 +25,8 @@ pub use image::{
 pub use route::{SmartConvertRoute, resolve_smart_convert_route};
 pub use stack::{
     natural_cmp_bytes, natural_cmp_str, prepare_frame_sequence,
-    prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_scale,
+    prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_hardware_and_scale,
+    prepare_frame_sequence_with_scale,
 };
 pub use video::{
     ExternalAudioRequest, ProbedVideo, RequestedAudioCodec, RequestedVideoCodec,

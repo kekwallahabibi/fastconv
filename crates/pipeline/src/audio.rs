@@ -2224,6 +2224,166 @@ pub(crate) fn resample_f32(
     Ok(())
 }
 
+/// Widens a bit-exact integer decode output to normalized `f32`, bounded by the
+/// worker's per-file PCM cap. A no-op when the decoder already produced f32.
+fn widen_integer_pcm(buf: &mut AudioWorkerBuffer, label: &Path) -> Result<(), PipelineError> {
+    if !buf.samples_f32.is_empty() || (buf.samples_i16.is_empty() && buf.samples_i32.is_empty()) {
+        return Ok(());
+    }
+    let integers_len = if buf.samples_i16.is_empty() {
+        buf.samples_i32.len()
+    } else {
+        buf.samples_i16.len()
+    };
+    if integers_len > buf.max_f32_samples() {
+        return Err(PipelineError::DecodeFailed {
+            path: label.to_path_buf(),
+            reason: format!(
+                "filtered PCM exceeds the {}-byte per-file limit",
+                buf.pcm_cap()
+            ),
+        });
+    }
+    buf.samples_f32
+        .try_reserve_exact(integers_len)
+        .map_err(|_| PipelineError::DecodeFailed {
+            path: label.to_path_buf(),
+            reason: format!("failed to reserve {integers_len} f32 samples for PCM filtering"),
+        })?;
+    if buf.samples_i16.is_empty() {
+        let integers = std::mem::take(&mut buf.samples_i32);
+        buf.samples_f32
+            .extend(integers.iter().map(|value| i32_sample_to_f32(*value)));
+    } else {
+        let integers = std::mem::take(&mut buf.samples_i16);
+        buf.samples_f32
+            .extend(integers.iter().map(|value| f32::from(*value) / 32_768.0));
+    }
+    Ok(())
+}
+
+/// Remixes decoded FD PCM to the requested channel count without a filter, so a
+/// channel override changes the samples and not only the WAV header.
+pub(crate) fn remix_channels_for_fd(
+    from: usize,
+    to: usize,
+    buf: &mut AudioWorkerBuffer,
+    path: &Path,
+) -> Result<(), PipelineError> {
+    widen_integer_pcm(buf, path)?;
+    remix_channels_f32(from, to, buf, path)
+}
+
+/// Materializes the integer WAV encoder buffers for `depth` from normalized
+/// `f32` samples. The FD WAV encoder writes integer depths from the integer
+/// buffers, so a filtered or resampled stream must be quantized exactly once.
+pub(crate) fn materialize_wav_samples(buf: &mut AudioWorkerBuffer, depth: AudioBitDepth) {
+    if buf.samples_f32.is_empty() {
+        return;
+    }
+    match depth {
+        AudioBitDepth::Int8 => {
+            buf.samples_i16 = buf
+                .samples_f32
+                .iter()
+                .map(|sample| {
+                    let scaled = (sample * 128.0).clamp(-128.0, 127.0);
+                    i16::try_from(to_i32_saturating(scaled)).unwrap_or(0)
+                })
+                .collect();
+        }
+        AudioBitDepth::Int16 => {
+            buf.samples_i16 = buf
+                .samples_f32
+                .iter()
+                .map(|sample| quantize_i16(*sample))
+                .collect();
+        }
+        AudioBitDepth::Int24 | AudioBitDepth::Int32 => {
+            buf.samples_i32 = buf
+                .samples_f32
+                .iter()
+                .map(|sample| quantize_i32(*sample))
+                .collect();
+        }
+        AudioBitDepth::Float32 => {}
+    }
+}
+
+/// Applies a caller-provided PCM filter to decoded FD audio before resampling.
+///
+/// Widens bit-exact integer decode output to normalized `f32` and runs the
+/// filter at the already-remixed channel count under `max_scratch_bytes`. The
+/// caller downmixes before this call and upmixes after resampling, mirroring
+/// the batch pipeline's stage order. The filtered samples replace the decoded
+/// ones so the following resample/encode stages stay unchanged. An empty filter
+/// output is an explicit error rather than a silently empty file.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] when the PCM cap would be exceeded, the filter
+/// needs more scratch than the budget allows, or the filter itself fails.
+pub(crate) fn filter_fd_pcm<F: AudioPcmFilter>(
+    buf: &mut AudioWorkerBuffer,
+    filter: &F,
+    rate: u32,
+    channels: usize,
+    max_scratch_bytes: usize,
+    label: &Path,
+) -> Result<(), PipelineError> {
+    // A filter consumes normalized f32: widen a bit-exact integer decode first,
+    // with the same cap checks as the batch path.
+    widen_integer_pcm(buf, label)?;
+    let channels = channels.max(1);
+    let channels_u16 = u16::try_from(channels).unwrap_or(u16::MAX);
+    let scratch = filter.scratch_bytes_upper_bound(rate, channels_u16);
+    if scratch > max_scratch_bytes {
+        return Err(PipelineError::AudioFilterFailed {
+            reason: format!(
+                "audio filter needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
+            ),
+        });
+    }
+    let mut state = filter.new_state_with_max_bytes(rate, channels_u16, None, max_scratch_bytes)?;
+    // Bound the output before reserving: a slow-down filter expands the input.
+    let expected_out_samples = usize::try_from(
+        stretched_frame_count(
+            u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
+            1.0 / filter.speed_factor(),
+        )
+        .min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)),
+    )
+    .unwrap_or(buf.max_f32_samples());
+    check_filtered_reserve_capacity(
+        buf.samples_f32.len(),
+        expected_out_samples,
+        buf.pcm_cap(),
+        label,
+    )?;
+    buf.resampled_f32.clear();
+    buf.resampled_f32
+        .try_reserve_exact(expected_out_samples)
+        .map_err(|_| PipelineError::DecodeFailed {
+            path: label.to_path_buf(),
+            reason: format!(
+                "failed to reserve {expected_out_samples} f32 samples for filtered PCM"
+            ),
+        })?;
+    let chunk = AUDIO_FILTER_CHUNK_FRAMES.saturating_mul(channels).max(1);
+    for input in buf.samples_f32.chunks(chunk) {
+        filter.push(&mut state, input, &mut buf.resampled_f32)?;
+        check_filtered_capacity(buf, label)?;
+    }
+    filter.finish(&mut state, &mut buf.resampled_f32)?;
+    check_filtered_capacity(buf, label)?;
+    if buf.resampled_f32.is_empty() {
+        return Err(PipelineError::EmptyOutput(label.to_path_buf()));
+    }
+    std::mem::swap(&mut buf.samples_f32, &mut buf.resampled_f32);
+    buf.resampled_f32.clear();
+    Ok(())
+}
+
 // Frame sizing, parallel/serial dispatch and Ogg writing share one encoder lifetime.
 #[allow(clippy::too_many_lines)]
 fn encode_opus(

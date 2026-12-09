@@ -20,24 +20,30 @@
 uniffi::setup_scaffolding!();
 
 use std::fs::{self, File, OpenOptions};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use fastconv_domain::{
-    AnimationLoop, AudioBitDepth, AudioOptionChannels, AudioOptionSampleRate, AudioOutputFormat,
-    AudioQuality, AudioRateControl, AudioTargetCodec, DomainError, FrameRange, FrameSelection,
-    GpuBackend, HardwareBackend, HardwareDecodeBackend, ImageBatchItem, ImageCompression,
-    ImageExecutionMode, ImageOutputFormat, ImageQuality, ResourceBudget, StackBackendRequest,
-    StackFps, TargetAudioCodec, TargetVideoCodec, VideoBitrate, VideoContainerFormat, VideoQuality,
-    VideoRateControl,
+    AnimationLoop, AudioOutputFormat, AudioQuality, AudioRateControl, AudioSpeedMode,
+    AudioTargetCodec, DomainError, FrameRange, FrameSelection, GpuBackend, HardwareBackend,
+    HardwareDecodeBackend, ImageBatchItem, ImageBatchPlan, ImageCompression, ImageExecutionMode,
+    ImageFilterChain, ImageOutputFormat, ImageQuality, ResourceBudget, ScaleSpec,
+    StackBackendRequest, StackFps, TargetAudioCodec, TargetVideoCodec, VideoBitrate,
+    VideoContainerFormat, VideoFilterChain, VideoQuality, VideoRateControl, VideoTrackAction,
 };
-use fastconv_pipeline::{
-    ExecutionContext, ExecutionObserver, NoopAudioPcmFilter, NoopSpatialFilter, NoopTemporalFilter,
-    PipelineError,
-};
+use fastconv_pipeline::{ExecutionContext, ExecutionObserver, PipelineError};
 use fastconv_probe::{
     RequestedAudioCodec, RequestedVideoCodec, ValidatedInputFd, ValidatedOutputFd, validate_fd_pair,
 };
+
+mod fx;
+
+pub use fx::{
+    FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiCrop, FfiPad, FfiRgbColor, FfiScale,
+    FfiScaleFit, FfiSpatialFilter, FfiTemporalFilter, FfiVideoOptions,
+};
+
+use fx::{AudioFilterAdapter, AudioRequest, SpatialFilterAdapter, TemporalFilterAdapter};
 
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
@@ -106,6 +112,22 @@ impl From<DomainError> for FfiError {
     }
 }
 
+impl From<fastconv_domain::FilterError> for FfiError {
+    fn from(err: fastconv_domain::FilterError) -> Self {
+        Self::InvalidArgument {
+            reason: err.to_string(),
+        }
+    }
+}
+
+impl From<fastconv_filters::FilterValidationError> for FfiError {
+    fn from(err: fastconv_filters::FilterValidationError) -> Self {
+        Self::InvalidArgument {
+            reason: err.to_string(),
+        }
+    }
+}
+
 impl From<fastconv_probe::ProbeError> for FfiError {
     fn from(err: fastconv_probe::ProbeError) -> Self {
         match &err {
@@ -113,6 +135,9 @@ impl From<fastconv_probe::ProbeError> for FfiError {
                 feature: (*feature).to_owned(),
                 reason: err.to_string(),
             },
+            // Keep the domain classification: an unsupported pipeline is not a
+            // malformed argument just because probe wrapped it.
+            fastconv_probe::ProbeError::InvalidDomain(domain) => Self::from(domain.clone()),
             _ => Self::Probe {
                 reason: err.to_string(),
             },
@@ -206,6 +231,48 @@ pub fn default_resource_budget() -> FfiResourceBudget {
 pub fn mobile_resource_budget(total_memory_bytes: Option<u64>) -> FfiResourceBudget {
     let memory = total_memory_bytes.and_then(NonZeroU64::new);
     FfiResourceBudget::from_domain(ResourceBudget::mobile_preset(memory, None))
+}
+
+/// Codecs, containers and hardware backends compiled into this build.
+///
+/// The snapshot comes from `fastconv_pipeline`, which derives every entry from
+/// the same `cfg!(feature = ...)` predicates that gate the codec modules, so a
+/// caller can never be told a format is available when it was compiled out.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCompiledCapabilities {
+    /// `all-codecs`, `mobile-99-jxl`, `mobile-99`, `mobile-99-hw` or `custom`.
+    pub profile_name: String,
+    pub image_inputs: Vec<String>,
+    pub image_outputs: Vec<String>,
+    pub audio_inputs: Vec<String>,
+    pub audio_outputs: Vec<String>,
+    pub video_containers: Vec<String>,
+    pub video_decode_codecs: Vec<String>,
+    pub video_encode_codecs: Vec<String>,
+    pub animated_outputs: Vec<String>,
+    pub mediacodec_compiled: bool,
+    pub nvenc_compiled: bool,
+}
+
+/// Reports every codec/container/backend compiled into this build.
+#[uniffi::export]
+#[must_use]
+pub fn compiled_capabilities() -> FfiCompiledCapabilities {
+    let capabilities = fastconv_pipeline::compiled_capabilities();
+    let owned = |values: Vec<&'static str>| values.into_iter().map(str::to_owned).collect();
+    FfiCompiledCapabilities {
+        profile_name: capabilities.profile_name.to_owned(),
+        image_inputs: owned(capabilities.image_inputs),
+        image_outputs: owned(capabilities.image_outputs),
+        audio_inputs: owned(capabilities.audio_inputs),
+        audio_outputs: owned(capabilities.audio_outputs),
+        video_containers: owned(capabilities.video_containers),
+        video_decode_codecs: owned(capabilities.video_decode_codecs),
+        video_encode_codecs: owned(capabilities.video_encode_codecs),
+        animated_outputs: owned(capabilities.animated_outputs),
+        mediacodec_compiled: capabilities.mediacodec_compiled,
+        nvenc_compiled: capabilities.nvenc_compiled,
+    }
 }
 
 /// Callback interface bridged to [`fastconv_pipeline::ExecutionObserver`].
@@ -447,10 +514,47 @@ fn decode_backend(raw: &str) -> Result<HardwareDecodeBackend, FfiError> {
     })
 }
 
+/// Folds the alignment and max-dimension constraints of every encoded video
+/// track in a plan into one `(alignment, max_dim)` pair, mirroring `fastconv-fx`.
+fn video_geometry(plan: &fastconv_domain::VideoTranscodePlan) -> (u32, u32) {
+    let mut encoded = plan
+        .items()
+        .iter()
+        .filter_map(|item| match item.video_action() {
+            VideoTrackAction::Encode(mode) => Some(mode.codec().as_video_codec()),
+            VideoTrackAction::Copy => None,
+        });
+    let Some(first) = encoded.next() else {
+        return codec_geometry(fastconv_domain::VideoCodec::Unknown);
+    };
+    encoded.fold(codec_geometry(first), |(alignment, max_dim), codec| {
+        let (codec_alignment, codec_max_dim) = codec_geometry(codec);
+        (alignment.max(codec_alignment), max_dim.min(codec_max_dim))
+    })
+}
+
+fn codec_geometry(codec: fastconv_domain::VideoCodec) -> (u32, u32) {
+    match codec {
+        fastconv_domain::VideoCodec::Mjpeg => (1, 8192),
+        fastconv_domain::VideoCodec::Webp => (1, 16_383),
+        fastconv_domain::VideoCodec::Gif => (1, 65_535),
+        fastconv_domain::VideoCodec::Heic => (1, 131_072),
+        fastconv_domain::VideoCodec::Apng
+        | fastconv_domain::VideoCodec::Jxl
+        | fastconv_domain::VideoCodec::Avif => (1, u32::MAX),
+        _ => (2, 65_535),
+    }
+}
+
 fn video_rate_control(
     quality: Option<u8>,
     vbitrate: Option<u32>,
 ) -> Result<VideoRateControl, FfiError> {
+    if quality.is_some() && vbitrate.is_some() {
+        return Err(FfiError::InvalidArgument {
+            reason: "cannot specify both video quality and vbitrate".to_owned(),
+        });
+    }
     match vbitrate {
         Some(bps) => Ok(VideoRateControl::Bitrate(VideoBitrate::new(bps)?)),
         None => Ok(VideoRateControl::Quality(VideoQuality::new(
@@ -648,12 +752,18 @@ pub fn convert_image(
     format: Option<String>,
     quality: Option<u8>,
     lossless: bool,
+    spatial_filter: Option<FfiSpatialFilter>,
     budget: FfiResourceBudget,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
     let budget = budget.validate()?;
     let output = image_format(format.as_deref())?;
     let compression = compression(quality, lossless)?;
+    let chain = spatial_filter
+        .as_ref()
+        .map(FfiSpatialFilter::validate)
+        .transpose()?
+        .unwrap_or_default();
     let bridge = ObserverBridge { inner: observer };
     let ctx = ExecutionContext::new(budget, &bridge);
 
@@ -674,11 +784,17 @@ pub fn convert_image(
             probed.format,
             probed.dimensions,
         )?;
+        // Apply the same post-filter dimension limits as the path API before
+        // the pipeline truncates the caller's output.
+        let plan = ImageBatchPlan::new(vec![item.clone()], mode, budget.max_heavy_image_workers())?;
+        fastconv_filters::validate_image_batch_plan(&plan, &chain)?;
+        let filter = SpatialFilterAdapter::new(chain, 1);
         let request = fastconv_pipeline::ImageFdRequest { item, mode };
-        fastconv_pipeline::execute_image_fd(
+        fastconv_pipeline::execute_image_fd_with_filter(
             pair.input.file_mut(),
             pair.output.file(),
             &request,
+            &filter,
             &ctx,
         )?;
         return Ok(format!("image fd -> {}", pair.output.label().display()));
@@ -694,13 +810,18 @@ pub fn convert_image(
         None,
         HardwareBackend::Cpu,
     )?;
-    let report =
-        fastconv_pipeline::execute_image_batch_with_context(&plan, &NoopSpatialFilter, &ctx)?;
+    fastconv_filters::validate_image_batch_plan(&plan, &chain)?;
+    let filter = SpatialFilterAdapter::new(chain, 1);
+    let report = fastconv_pipeline::execute_image_batch_with_context(&plan, &filter, &ctx)?;
     Ok(format!("{report:?}"))
 }
 
 /// Converts one audio file, by path or by FD.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one exported entry point owns option validation plus the path and FD execution branches"
+)]
 #[uniffi::export]
 pub fn convert_audio(
     source: FfiMediaEndpoint,
@@ -708,6 +829,8 @@ pub fn convert_audio(
     format: Option<String>,
     codec: Option<String>,
     quality: Option<u8>,
+    options: Option<FfiAudioOptions>,
+    audio_filter: Option<FfiAudioFilter>,
     budget: FfiResourceBudget,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
@@ -724,7 +847,31 @@ pub fn convert_audio(
         },
         None => None,
     };
-    let rate_control = audio_quality(quality)?;
+    let options = options
+        .map(FfiAudioOptions::validate)
+        .transpose()?
+        .unwrap_or_default();
+    if options.bitrate.is_some() && quality.is_some() {
+        return Err(FfiError::InvalidArgument {
+            reason: "quality and bitrate_kbps are mutually exclusive".to_owned(),
+        });
+    }
+    let rate_control = match options.bitrate {
+        Some(bitrate) => AudioRateControl::Bitrate(bitrate),
+        None => audio_quality(quality)?,
+    };
+    let audio_request = audio_filter
+        .map(FfiAudioFilter::validate)
+        .transpose()?
+        .unwrap_or(AudioRequest {
+            trim: None,
+            speed: None,
+            volume: fastconv_domain::VolumeGain::UNITY,
+        });
+    let audio_chain = audio_filter
+        .map(FfiAudioFilter::audio_chain)
+        .transpose()?
+        .unwrap_or_default();
     let bridge = ObserverBridge { inner: observer };
     let ctx = ExecutionContext::new(budget, &bridge);
 
@@ -732,6 +879,14 @@ pub fn convert_audio(
     if matches!(source, FfiMediaEndpoint::Fd { .. })
         || matches!(target, FfiMediaEndpoint::Fd { .. })
     {
+        // The FD probe always reads the first audio track, so any other
+        // selection would be silently ignored.
+        if options.track.is_some_and(|track| track != 0) {
+            return Err(FfiError::Unsupported {
+                reason: "the FD path always reads the first audio track; multi-track selection requires path endpoints"
+                    .to_owned(),
+            });
+        }
         let mut pair = resolve_fd_pair(&source, &target)?;
         let probed = fastconv_probe::probe_audio_fd(&mut pair.input)?;
         let output_format = match output {
@@ -743,13 +898,13 @@ pub fn convert_audio(
             target_codec,
             HardwareBackend::Cpu,
         )?;
-        let options = fastconv_domain::AudioEncodingOptions::for_codec(
+        let encoding = fastconv_domain::AudioEncodingOptions::for_codec(
             output_format,
             mode.codec(),
             rate_control,
-            None::<AudioOptionSampleRate>,
-            None::<AudioOptionChannels>,
-            None::<AudioBitDepth>,
+            options.sample_rate,
+            options.channels,
+            options.bit_depth,
         )?;
         let item = fastconv_domain::AudioBatchItem::new(
             pair.input.label().to_path_buf(),
@@ -757,15 +912,26 @@ pub fn convert_audio(
             probed.format,
             probed.stream,
         )?;
+        // Validate the filter chain against the plan before the pipeline
+        // truncates the caller's output.
+        let plan = fastconv_domain::AudioBatchPlan::with_options(
+            vec![item.clone()],
+            mode,
+            budget.max_heavy_image_workers(),
+            encoding,
+        )?;
+        fastconv_filters::validate_audio_batch_plan(&plan, &audio_chain)?;
+        let filter = AudioFilterAdapter::new(audio_request);
         let request = fastconv_pipeline::AudioFdRequest {
             item,
             mode,
-            options,
+            options: encoding,
         };
-        fastconv_pipeline::execute_audio_fd(
+        fastconv_pipeline::execute_audio_fd_with_filter(
             pair.input.file_mut(),
             pair.output.file(),
             &request,
+            &filter,
             &ctx,
         )?;
         return Ok(format!("audio fd -> {}", pair.output.label().display()));
@@ -776,10 +942,10 @@ pub fn convert_audio(
     let request = fastconv_probe::AudioEncodingRequest {
         codec: target_codec,
         rate_control,
-        sample_rate: None,
-        channels: None,
-        bit_depth: None,
-        track: None,
+        sample_rate: options.sample_rate,
+        channels: options.channels,
+        bit_depth: options.bit_depth,
+        track: options.track,
     };
     let plan = fastconv_probe::prepare_audio_batch(
         &source_path,
@@ -789,8 +955,9 @@ pub fn convert_audio(
         HardwareBackend::Cpu,
         request,
     )?;
-    let report =
-        fastconv_pipeline::execute_audio_batch_with_context(&plan, &NoopAudioPcmFilter, &ctx)?;
+    fastconv_filters::validate_audio_batch_plan(&plan, &audio_chain)?;
+    let filter = AudioFilterAdapter::new(audio_request);
+    let report = fastconv_pipeline::execute_audio_batch_with_context(&plan, &filter, &ctx)?;
     Ok(format!("{report:?}"))
 }
 
@@ -845,7 +1012,11 @@ pub fn remux_video(
 }
 
 /// Transcodes video/audio tracks between containers.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one exported entry point reconciles every filter/option record before planning and execution"
+)]
 #[uniffi::export]
 pub fn transcode_video(
     source: FfiMediaEndpoint,
@@ -857,6 +1028,10 @@ pub fn transcode_video(
     vbitrate: Option<u32>,
     backend_name: String,
     hwdecode: String,
+    video_options: Option<FfiVideoOptions>,
+    spatial_filter: Option<FfiSpatialFilter>,
+    temporal_filter: Option<FfiTemporalFilter>,
+    audio_filter: Option<FfiAudioFilter>,
     budget: FfiResourceBudget,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
@@ -884,15 +1059,94 @@ pub fn transcode_video(
     };
     let backend = backend(&backend_name, false)?;
     let decode_backend = decode_backend(&hwdecode)?;
+    let video_options = video_options
+        .map(FfiVideoOptions::validate)
+        .transpose()?
+        .unwrap_or_default();
+    let chain = spatial_filter
+        .as_ref()
+        .map(FfiSpatialFilter::validate)
+        .transpose()?
+        .unwrap_or_default();
+    let mut temporal_request = temporal_filter
+        .map(FfiTemporalFilter::validate)
+        .transpose()?
+        .unwrap_or_default();
+    let mut audio_request = audio_filter
+        .map(FfiAudioFilter::validate)
+        .transpose()?
+        .unwrap_or(AudioRequest {
+            trim: None,
+            speed: None,
+            volume: fastconv_domain::VolumeGain::UNITY,
+        });
+
+    // One trim drives both tracks: the pipeline derives the audio window from
+    // the video timeline, so two different ranges would desynchronise them.
+    let trim = match (temporal_request.trim, audio_request.trim) {
+        (Some(video), Some(audio)) if video != audio => {
+            return Err(FfiError::InvalidArgument {
+                reason: format!(
+                    "temporal trim {video} and audio trim {audio} must match: one trim drives both tracks"
+                ),
+            });
+        }
+        (video, audio) => video.or(audio),
+    };
+    temporal_request.trim = trim;
+    audio_request.trim = trim;
+    // The temporal clock supplies the audio speed, so an independent audio
+    // speed would be silently overridden.
+    if let Some(audio_speed) = audio_request.speed {
+        match temporal_request.filter {
+            Some(fastconv_domain::TemporalFilter::Speed { speed, .. })
+                if (speed.get() - audio_speed).abs() <= f64::EPSILON => {}
+            Some(fastconv_domain::TemporalFilter::Speed { speed, .. }) => {
+                return Err(FfiError::InvalidArgument {
+                    reason: format!(
+                        "audio speed {audio_speed} conflicts with the video speed {}",
+                        speed.get()
+                    ),
+                });
+            }
+            _ => {
+                return Err(FfiError::InvalidArgument {
+                    reason: "audio speed requires a matching temporal speed: the video clock drives audio timing"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
+    let mut video_chain = VideoFilterChain::new(
+        None,
+        fastconv_domain::ResizeAlgorithm::Lanczos3,
+        temporal_request.filter,
+        AudioSpeedMode::PreservePitch,
+    )
+    .with_image_filters(chain);
+    if let Some(trim) = temporal_request.trim {
+        video_chain = video_chain.with_trim(trim);
+    }
+    if !audio_request.volume.is_unity() {
+        video_chain = video_chain.with_volume(audio_request.volume);
+    }
+    let audio_chain = audio_filter
+        .map(FfiAudioFilter::audio_chain)
+        .transpose()?
+        .unwrap_or_default();
     let bridge = ObserverBridge { inner: observer };
     let ctx = ExecutionContext::new(budget, &bridge);
 
     let source_path = endpoint_path(&source)?;
     let target_path = endpoint_path(&target)?;
-    let options = fastconv_probe::VideoTranscodeOptions::new(
-        rate_control,
-        fastconv_domain::AudioEncodeOptions::default(),
-    );
+    // Reject a forced NVDEC + pixel-filter combination before any hardware is
+    // probed, so a host without NVDEC fails with the same deterministic error.
+    fastconv_filters::validate_forced_nvdec(decode_backend, &video_chain, &target_path)?;
+    let mut options = fastconv_probe::VideoTranscodeOptions::new(rate_control, video_options.audio);
+    if let Some(loop_count) = video_options.loop_count {
+        options = options.with_loop_count(loop_count);
+    }
     let plan = fastconv_probe::prepare_video_transcode_batch_with_options(
         &source_path,
         &target_path,
@@ -904,12 +1158,28 @@ pub fn transcode_video(
         decode_backend,
         None,
     )?;
+    fastconv_filters::validate_video_transcode_plan(&plan, &video_chain, &audio_chain)?;
+    let (alignment, _max_dim) = video_geometry(&plan);
+    let spatial = SpatialFilterAdapter::new(chain, alignment);
+    let temporal = TemporalFilterAdapter::new(temporal_request);
+    // Match `fastconv-fx`: install the audio adapter only when something is
+    // actually requested, so an untouched audio track keeps the historical
+    // decode/resample/encode path instead of a clamp-only filter pass.
+    let audio_filter_active = temporal_request.is_active()
+        || audio_request.trim.is_some()
+        || audio_request.speed.is_some()
+        || !audio_request.volume.is_unity();
+    let audio = if audio_filter_active {
+        AudioFilterAdapter::for_video(audio_request)
+    } else {
+        AudioFilterAdapter::new(AudioRequest {
+            trim: None,
+            speed: None,
+            volume: fastconv_domain::VolumeGain::UNITY,
+        })
+    };
     let report = fastconv_pipeline::execute_video_transcode_batch_with_all_filters_and_context(
-        &plan,
-        &NoopSpatialFilter,
-        &NoopTemporalFilter,
-        &NoopAudioPcmFilter,
-        &ctx,
+        &plan, &spatial, &temporal, &audio, &ctx,
     )?;
     Ok(format!("{report:?}"))
 }
@@ -923,23 +1193,36 @@ pub fn extract_frames(
     format: Option<String>,
     quality: Option<u8>,
     every: Option<u32>,
+    fps: Option<f64>,
     start: u64,
     end: Option<u64>,
+    spatial_filter: Option<FfiSpatialFilter>,
     budget: FfiResourceBudget,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
     let budget = budget.validate()?;
     let output = image_format(format.as_deref())?.unwrap_or(ImageOutputFormat::Png);
     let compression = compression(quality, false)?;
-    let selection = match every {
-        Some(value) => FrameSelection::Every(NonZeroU32::new(value).ok_or_else(|| {
+    let selection = match (every, fps) {
+        (Some(_), Some(_)) => {
+            return Err(FfiError::InvalidArgument {
+                reason: "every and fps are mutually exclusive".to_owned(),
+            });
+        }
+        (Some(value), None) => FrameSelection::Every(NonZeroU32::new(value).ok_or_else(|| {
             FfiError::InvalidArgument {
-                reason: "--every must be greater than zero".to_owned(),
+                reason: "every must be greater than zero".to_owned(),
             }
         })?),
-        None => FrameSelection::All,
+        (None, Some(fps)) => FrameSelection::target_fps(fps)?,
+        (None, None) => FrameSelection::All,
     };
     let range = FrameRange::new(start, end)?;
+    let chain = spatial_filter
+        .as_ref()
+        .map(FfiSpatialFilter::validate)
+        .transpose()?
+        .unwrap_or_default();
     let bridge = ObserverBridge { inner: observer };
     let ctx = ExecutionContext::new(budget, &bridge);
 
@@ -955,13 +1238,18 @@ pub fn extract_frames(
         None,
         HardwareBackend::Cpu,
     )?;
-    let report =
-        fastconv_pipeline::execute_frame_extraction_with_context(&plan, &NoopSpatialFilter, &ctx)?;
+    fastconv_filters::validate_frame_extraction_plan(&plan, &chain)?;
+    let filter = SpatialFilterAdapter::new(chain, 1);
+    let report = fastconv_pipeline::execute_frame_extraction_with_context(&plan, &filter, &ctx)?;
     Ok(format!("{report:?}"))
 }
 
 /// Stacks still images into an animation or video container.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one exported entry point resolves the stack scale twice and builds the fixed normalization filter"
+)]
 #[uniffi::export]
 pub fn stack_images(
     sources: Vec<String>,
@@ -970,6 +1258,8 @@ pub fn stack_images(
     format: Option<String>,
     vcodec: Option<String>,
     quality: Option<u8>,
+    loop_count: Option<u16>,
+    spatial_filter: Option<FfiSpatialFilter>,
     backend_name: String,
     budget: FfiResourceBudget,
     observer: Option<Box<dyn FfiExecutionObserver>>,
@@ -994,6 +1284,16 @@ pub fn stack_images(
     } else {
         StackBackendRequest::Explicit(backend(&backend_raw, true)?)
     };
+    // `0` loops forever; `NonZeroU16` is the only representable repeat count.
+    let loop_count = loop_count.map(|count| match count {
+        0 => AnimationLoop::Infinite,
+        count => AnimationLoop::Times(NonZeroU16::new(count).unwrap_or(NonZeroU16::MIN)),
+    });
+    let chain = spatial_filter
+        .as_ref()
+        .map(FfiSpatialFilter::validate)
+        .transpose()?
+        .unwrap_or_default();
     let bridge = ObserverBridge { inner: observer };
     let ctx = ExecutionContext::new(budget, &bridge);
 
@@ -1004,21 +1304,82 @@ pub fn stack_images(
         });
     }
     let hardware = fastconv_probe::detect_host_hardware()?;
-    let plan = fastconv_probe::prepare_frame_sequence_with_hardware(
+    // A pad or explicit scale already names the final canvas; normalizing mixed
+    // sources to it during the first probe avoids a second resize later.
+    let pre_scale = match chain.pad() {
+        Some(pad) => Some(ScaleSpec::Exact {
+            width: NonZeroU32::new(pad.width).ok_or_else(|| FfiError::InvalidArgument {
+                reason: "pad width must be non-zero".to_owned(),
+            })?,
+            height: NonZeroU32::new(pad.height).ok_or_else(|| FfiError::InvalidArgument {
+                reason: "pad height must be non-zero".to_owned(),
+            })?,
+        }),
+        None => chain.scale(),
+    };
+    let mut plan = fastconv_probe::prepare_frame_sequence_with_hardware_and_scale(
         &paths,
         Path::new(&target),
         fps,
         target_format,
         rate_control,
         requested_codec,
-        None::<AnimationLoop>,
+        loop_count,
         None,
         stack_backend,
-        false,
+        fastconv_pipeline::nvenc_compiled_in(),
         Some(&hardware),
+        pre_scale,
     )?;
-    let report =
-        fastconv_pipeline::execute_frame_sequence_with_context(&plan, &NoopSpatialFilter, &ctx)?;
+    // Crop/rotate change geometry even without an explicit scale, so resolve the
+    // canonical chain against the probed source and re-plan once: the fixed
+    // filter below must never resize an already-normalized frame twice.
+    if !chain.is_empty() {
+        let source = plan
+            .frames()
+            .first()
+            .and_then(fastconv_domain::StackFrame::source_dimensions)
+            .unwrap_or_else(|| plan.dimensions());
+        let alignment = if plan.animation_format().is_some() {
+            1
+        } else {
+            2
+        };
+        let (width, height) =
+            chain.resolve_dimensions(source.width().get(), source.height().get(), alignment)?;
+        if (width, height) != (source.width().get(), source.height().get()) {
+            let exact = ScaleSpec::Exact {
+                width: NonZeroU32::new(width).ok_or_else(|| FfiError::InvalidArgument {
+                    reason: "resolved stack width must be non-zero".to_owned(),
+                })?,
+                height: NonZeroU32::new(height).ok_or_else(|| FfiError::InvalidArgument {
+                    reason: "resolved stack height must be non-zero".to_owned(),
+                })?,
+            };
+            plan = fastconv_probe::prepare_frame_sequence_with_hardware_and_scale(
+                &paths,
+                Path::new(&target),
+                fps,
+                target_format,
+                rate_control,
+                requested_codec,
+                loop_count,
+                None,
+                stack_backend,
+                fastconv_pipeline::nvenc_compiled_in(),
+                Some(&hardware),
+                Some(exact),
+            )?;
+        }
+    }
+    fastconv_filters::validate_frame_sequence_plan(&plan, &chain)?;
+    let animation = plan.animation_format().is_some();
+    let fixed = match spatial_filter {
+        Some(filter) if filter.is_active() => filter.validate_for_stack(plan.dimensions())?,
+        _ => ImageFilterChain::default(),
+    };
+    let filter = SpatialFilterAdapter::new(fixed, if animation { 1 } else { 2 });
+    let report = fastconv_pipeline::execute_frame_sequence_with_context(&plan, &filter, &ctx)?;
     Ok(format!("{report:?}"))
 }
 
@@ -1063,6 +1424,16 @@ mod tests {
             backend: HardwareBackend::Gpu(GpuBackend::MediaCodec),
         });
         assert!(matches!(err, FfiError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn codec_geometry_matches_storage_limits() {
+        use fastconv_domain::VideoCodec;
+        assert_eq!(super::codec_geometry(VideoCodec::H264), (2, 65_535));
+        assert_eq!(super::codec_geometry(VideoCodec::Mjpeg), (1, 8192));
+        assert_eq!(super::codec_geometry(VideoCodec::Webp), (1, 16_383));
+        assert_eq!(super::codec_geometry(VideoCodec::Avif), (1, u32::MAX));
+        assert_eq!(super::codec_geometry(VideoCodec::Unknown), (2, 65_535));
     }
 
     #[cfg(target_pointer_width = "32")]
@@ -1135,6 +1506,14 @@ mod tests {
             Some(ImageCompression::Lossless)
         ));
         assert!(video_rate_control(Some(101), None).is_err());
+    }
+
+    #[test]
+    fn video_rate_control_rejects_quality_and_vbitrate_together() {
+        assert!(matches!(
+            video_rate_control(Some(25), Some(1_000_000)),
+            Err(super::FfiError::InvalidArgument { .. })
+        ));
     }
 
     #[test]

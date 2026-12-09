@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod budget;
+pub mod capabilities;
 pub mod filters;
 pub mod frames;
 pub mod hardware;
@@ -20,6 +21,7 @@ pub use budget::{
     DEFAULT_MAX_DECODED_VIDEO_FRAME_POOL_BYTES, DEFAULT_MAX_HEAVY_IMAGE_WORKERS,
     DEFAULT_MAX_SCRATCH_BYTES, ResourceBudget,
 };
+pub use capabilities::CompiledCapabilities;
 pub use filters::{
     AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FlipAxis, FpsMode, ImageFilterChain,
     PadRect, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle, ScaleSpec, SpeedFactor,
