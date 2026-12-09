@@ -6,6 +6,7 @@
 //! workers report concurrently.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fastconv_domain::ResourceBudget;
 
@@ -157,14 +158,27 @@ impl<'a, O: ExecutionObserver> ProgressReporter<'a, O> {
 
 /// Throttles intra-file progress to at most ~100 updates per file.
 ///
-/// Construction is cheap and allocation-free: an inactive observer or an
-/// unknown (`0`) total short-circuits every call before the mutex is touched,
-/// so `NoopObserver` runs pay only one inlined `false` check per item.
+/// Construction is cheap and allocation-free. An inactive observer short-
+/// circuits every call before any atomic or mutex is touched, so
+/// `NoopObserver` runs pay only one inlined `false` check per item. For active
+/// observers a relaxed atomic gate amortises the mutex over `stride` units: a
+/// hot encode/decode loop only pays one load for reports that would be
+/// throttled away anyway.
+///
+/// A progress sink is either determinate (a known total, clamped to it) or
+/// indeterminate (the source cannot predict its total; raw units are reported
+/// with `total = None`).
 pub(crate) struct ThrottledProgress<'a, O: ExecutionObserver = NoopObserver> {
     reporter: &'a ProgressReporter<'a, O>,
-    total: u64,
+    /// Determinate work total; `None` means the source cannot predict it.
+    total: Option<u64>,
     stride: u64,
     active: bool,
+    /// Lock-free hint: the smallest unit count that may still be emitted.
+    next_gate: AtomicU64,
+    /// Highest unit count ever passed to `update` on the indeterminate path,
+    /// so `finish` can flush the final tail even after throttled updates.
+    seen: AtomicU64,
     state: Mutex<ThrottleState>,
 }
 
@@ -176,6 +190,8 @@ struct ThrottleState {
 
 impl<'a, O: ExecutionObserver> ThrottledProgress<'a, O> {
     /// Creates a throttled reporter for `total` units of work.
+    ///
+    /// A zero total stays inert: there is nothing to measure against.
     #[must_use]
     pub(crate) fn new(reporter: &'a ProgressReporter<'a, O>, total: u64) -> Self {
         // With no listener, or with an unknown total, there is nothing to
@@ -183,10 +199,43 @@ impl<'a, O: ExecutionObserver> ThrottledProgress<'a, O> {
         let active = reporter.observer.is_active() && total > 0;
         Self {
             reporter,
-            total,
+            total: (total > 0).then_some(total),
             stride: (total / 100).max(1),
             active,
+            next_gate: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
             state: Mutex::new(ThrottleState::default()),
+        }
+    }
+
+    /// Creates a throttled reporter for a source whose total is unknown.
+    ///
+    /// The first reported unit is forwarded promptly; later ones are spaced by
+    /// `stride` (at least one) so a fast decoder cannot flood the observer.
+    #[must_use]
+    pub(crate) fn new_indeterminate(reporter: &'a ProgressReporter<'a, O>, stride: u64) -> Self {
+        Self {
+            reporter,
+            total: None,
+            stride: stride.max(1),
+            active: reporter.observer.is_active(),
+            next_gate: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            state: Mutex::new(ThrottleState::default()),
+        }
+    }
+
+    /// Picks determinate throttling for a known positive total and
+    /// indeterminate throttling otherwise.
+    #[must_use]
+    pub(crate) fn for_total(
+        reporter: &'a ProgressReporter<'a, O>,
+        total: Option<u64>,
+        indeterminate_stride: u64,
+    ) -> Self {
+        match total {
+            Some(total) if total > 0 => Self::new(reporter, total),
+            _ => Self::new_indeterminate(reporter, indeterminate_stride),
         }
     }
 
@@ -197,38 +246,113 @@ impl<'a, O: ExecutionObserver> ThrottledProgress<'a, O> {
         self.active
     }
 
-    /// Reports `completed` units, throttled and clamped to `[0, total]`.
+    /// Reports `completed` units, throttled and (when determinate) clamped to
+    /// `[0, total]`.
     #[inline]
     pub(crate) fn update(&self, completed: u64) {
         if !self.active {
             return;
         }
-        let clamped = completed.min(self.total);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if clamped <= state.last_emitted || (clamped < state.next_emit && clamped != self.total) {
+        match self.total {
+            Some(total) => self.update_determinate(completed, total),
+            None => self.update_indeterminate(completed),
+        }
+    }
+
+    /// Reports read-phase work while reserving the last tenth of a known total
+    /// for the encode phase, so the bar never shows 100% before the output is
+    /// committed. Unknown totals report their raw unit count unchanged.
+    #[inline]
+    pub(crate) fn update_before_encode(&self, completed: u64) {
+        match self.total {
+            // Overflow-safe 90% headroom: `total * 9 / 10` saturates early for
+            // large totals, while subtracting the last tenth never does. A
+            // total of 1 keeps the single unit for the final commit.
+            Some(total) => self.update(completed.min(total.saturating_sub((total / 10).max(1)))),
+            None => self.update(completed),
+        }
+    }
+
+    fn update_determinate(&self, completed: u64, total: u64) {
+        let clamped = completed.min(total);
+        // Stride-amortized fast path: below the gate nothing can be emitted,
+        // except the final total which must always reach the observer.
+        if clamped < self.next_gate.load(Ordering::Relaxed) && clamped != total {
+            return;
+        }
+        let mut state = self.lock_state();
+        if clamped <= state.last_emitted || (clamped < state.next_emit && clamped != total) {
             return;
         }
         state.last_emitted = clamped;
         state.next_emit = clamped.saturating_add(self.stride);
+        self.next_gate.fetch_max(state.next_emit, Ordering::Relaxed);
+        drop(state);
         // Forward through the shared gate so item-level and intra-file reports
         // can never regress one another under concurrent delivery.
-        self.reporter.report(clamped, Some(self.total));
+        self.reporter.report(clamped, Some(total));
     }
 
-    /// Emits the final `(total, Some(total))` when needed and returns whether
-    /// intra-file reporting was active.
+    fn update_indeterminate(&self, completed: u64) {
+        if completed == 0 {
+            return;
+        }
+        // Track the high-water mark even when this report is throttled away,
+        // so `finish` can flush the tail instead of losing the last units.
+        self.seen.fetch_max(completed, Ordering::Release);
+        if completed < self.next_gate.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut state = self.lock_state();
+        if completed <= state.last_emitted
+            || (state.last_emitted > 0 && completed < state.next_emit)
+        {
+            return;
+        }
+        state.last_emitted = completed;
+        state.next_emit = completed.saturating_add(self.stride);
+        self.next_gate.fetch_max(state.next_emit, Ordering::Relaxed);
+        drop(state);
+        self.reporter.report(completed, None);
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ThrottleState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Emits the final report when needed and returns whether intra-file
+    /// progress was emitted.
     ///
-    /// Callers use the return value to decide whether the usual trailing
-    /// `(1, Some(1))` item-level report must be skipped: emitting it after
-    /// `total` would regress the visible progress bar back to 1.
+    /// Determinate sinks emit `(total, Some(total))`. Indeterminate sinks flush
+    /// the highest observed unit count as `(last_seen, None)`; they return
+    /// `false` when no unit was ever reported so the caller can fall back to the
+    /// usual `(1, Some(1))` item-level report instead of regressing the bar.
+    ///
+    /// Callers use the return value to decide whether the trailing
+    /// `(1, Some(1))` item-level report must be skipped.
     pub(crate) fn finish(&self) -> bool {
         if !self.active {
             return false;
         }
-        self.reporter.report(self.total, Some(self.total));
+        let Some(total) = self.total else {
+            let seen = self.seen.load(Ordering::Acquire);
+            let mut state = self.lock_state();
+            let tail = if seen > state.last_emitted {
+                state.last_emitted = seen;
+                Some(seen)
+            } else {
+                None
+            };
+            let emitted = state.last_emitted > 0;
+            drop(state);
+            if let Some(tail) = tail {
+                self.reporter.report(tail, None);
+            }
+            return emitted;
+        };
+        self.reporter.report(total, Some(total));
         true
     }
 }
@@ -427,6 +551,97 @@ mod tests {
         let progress = ThrottledProgress::new(&reporter, 100);
         assert!(!progress.is_active());
         progress.update(50);
+        assert!(!progress.finish());
+    }
+
+    #[test]
+    fn indeterminate_progress_emits_first_unit_promptly_then_throttles() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new_indeterminate(&reporter, 10);
+        assert!(progress.is_active());
+        progress.update(1);
+        for step in 2..=9_u64 {
+            progress.update(step);
+        }
+        progress.update(11);
+        assert!(progress.finish());
+        assert_eq!(seen_pairs(&observer), vec![(1, None), (11, None)]);
+    }
+
+    #[test]
+    fn indeterminate_progress_finish_flushes_the_throttled_tail() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new_indeterminate(&reporter, 16);
+        progress.update(1);
+        progress.update(5); // throttled, but remembered
+        assert!(progress.finish());
+        assert_eq!(seen_pairs(&observer), vec![(1, None), (5, None)]);
+    }
+
+    #[test]
+    fn indeterminate_progress_without_units_reports_nothing() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new_indeterminate(&reporter, 4);
+        progress.update(0);
+        assert!(
+            !progress.finish(),
+            "no unit was ever reported, so the caller must fall back to (1, Some(1))"
+        );
+        assert_eq!(seen_pairs(&observer), Vec::new());
+    }
+
+    #[test]
+    fn for_total_switches_between_determinate_and_indeterminate() {
+        let determinate_observer = PairRecordingObserver::default();
+        let determinate_reporter = ProgressReporter::new(&determinate_observer);
+        let determinate = ThrottledProgress::for_total(&determinate_reporter, Some(100), 7);
+        determinate.update(50);
+        assert!(determinate.finish());
+        assert_eq!(
+            seen_pairs(&determinate_observer),
+            vec![(50, Some(100)), (100, Some(100))]
+        );
+
+        let zero_observer = PairRecordingObserver::default();
+        let zero_reporter = ProgressReporter::new(&zero_observer);
+        let zero = ThrottledProgress::for_total(&zero_reporter, Some(0), 7);
+        zero.update(3);
+        assert!(zero.finish());
+        assert_eq!(seen_pairs(&zero_observer), vec![(3, None)]);
+
+        let unknown_observer = PairRecordingObserver::default();
+        let unknown_reporter = ProgressReporter::new(&unknown_observer);
+        let unknown = ThrottledProgress::for_total(&unknown_reporter, None, 7);
+        unknown.update(2);
+        assert!(unknown.finish());
+        assert_eq!(seen_pairs(&unknown_observer), vec![(2, None)]);
+    }
+
+    #[test]
+    fn update_before_encode_leaves_headroom_for_the_final_commit() {
+        let observer = PairRecordingObserver::default();
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::new(&reporter, 1_000);
+        progress.update_before_encode(1_000);
+        assert!(progress.finish());
+        let seen = seen_pairs(&observer);
+        assert_eq!(
+            seen,
+            vec![(900, Some(1_000)), (1_000, Some(1_000))],
+            "the read phase must never claim the full total before encoding"
+        );
+    }
+
+    #[test]
+    fn indeterminate_progress_with_inactive_observer_is_inert() {
+        let observer = NoopObserver;
+        let reporter = ProgressReporter::new(&observer);
+        let progress = ThrottledProgress::for_total(&reporter, None, 4);
+        assert!(!progress.is_active());
+        progress.update(9);
         assert!(!progress.finish());
     }
 }

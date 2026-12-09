@@ -41,7 +41,7 @@ use crate::gif::encode_gif_into;
 use crate::heic::encode_heic_into;
 #[cfg(feature = "img-ico")]
 use crate::ico::encode_ico_into;
-use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter, ThrottledProgress};
 use crate::pnm::encode_pnm_to_writer;
 use crate::qoi::encode_qoi_into;
 use crate::staging::StagingTarget;
@@ -326,6 +326,12 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
 
     let reporter = ProgressReporter::from_context(ctx);
     let total = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    // A single-file conversion with a live observer reports intra-image
+    // stages on a 0..=100 scale; batches keep one report per finished item.
+    // An inactive observer never constructs the sink, so benchmark and CLI
+    // paths keep their exact historical code path.
+    let intra_progress = (items.len() == 1 && ctx.observer.is_active())
+        .then(|| ThrottledProgress::new(&reporter, 100));
     // BMP frames are prepared in parallel but committed one at a time: concurrent
     // 25 MiB writes thrash the filesystem and erase the gains from parallel decoding.
     let bmp_write_lock = Mutex::new(());
@@ -339,6 +345,7 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
             ctx,
             &reporter,
             total,
+            intra_progress.as_ref(),
         )?
     } else {
         execute_parallel(
@@ -382,6 +389,7 @@ fn execute_sequential<F: SpatialFilter, O: ExecutionObserver>(
     ctx: &ExecutionContext<'_, O>,
     reporter: &ProgressReporter<'_, O>,
     total: u64,
+    intra: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(u64, u64), PipelineError> {
     let mut scratch = WorkerScratch::new();
     let mut filter_state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
@@ -399,9 +407,15 @@ fn execute_sequential<F: SpatialFilter, O: ExecutionObserver>(
             filter,
             &mut filter_state,
             ctx,
+            intra,
         )?;
         total_in = total_in.saturating_add(in_bytes);
         total_out = total_out.saturating_add(out_bytes);
+        // Intra-image progress already reached its final value: a trailing
+        // item-level report would regress the visible bar.
+        if intra.is_some_and(ThrottledProgress::finish) {
+            continue;
+        }
         reporter.report(u64::try_from(index + 1).unwrap_or(u64::MAX), Some(total));
     }
 
@@ -451,6 +465,7 @@ fn execute_parallel<F: SpatialFilter, O: ExecutionObserver>(
                         filter,
                         &mut filter_state,
                         ctx,
+                        None,
                     ) {
                         Ok((in_bytes, out_bytes)) => {
                             total_in.fetch_add(in_bytes, Ordering::Relaxed);
@@ -546,7 +561,7 @@ pub(crate) fn encode_frame_pixels<O: ExecutionObserver>(
             write_encoded_buffer(target, observer, buffers.encoded)
         }
         CpuImageEncoder::Png { level } => {
-            encode_png_streaming(target, pixels, decoded, level, observer)
+            encode_png_streaming(target, pixels, decoded, level, observer, None)
         }
         CpuImageEncoder::Bmp => encode_bmp_streaming(
             target,
@@ -699,7 +714,14 @@ pub(crate) fn encode_image_to_writer<W: Write + Seek, O: ExecutionObserver>(
             write_buf(writer, buffers.encoded)
         }
         CpuImageEncoder::Png { level } => {
-            let bytes = encode_png_to_writer(target, pixels, decoded, level, &mut *writer)?;
+            let bytes = encode_png_to_writer(
+                target,
+                pixels,
+                decoded,
+                level,
+                &mut *writer,
+                None::<&ThrottledProgress<'_, O>>,
+            )?;
             flush(writer)?;
             Ok(bytes)
         }
@@ -869,14 +891,25 @@ fn convert_single_item<F: SpatialFilter, O: ExecutionObserver>(
     filter: &F,
     filter_state: &mut F::State,
     ctx: &ExecutionContext<'_, O>,
+    intra: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(u64, u64), PipelineError> {
     ctx.check_cancelled()?;
+    // Stage checkpoints on a 0..=100 scale. Each update is one relaxed atomic
+    // load plus (only when it passes the gate) a short mutex; an inactive
+    // observer never constructs `intra` at all.
+    if let Some(progress) = intra {
+        progress.update(2);
+    }
     let mut decoded = decode_image_into(
         item,
         DecodeTargetHint::Native,
         &mut scratch.file_bytes,
         &mut scratch.pixel_buf,
     )?;
+    ctx.check_cancelled()?;
+    if let Some(progress) = intra {
+        progress.update(30);
+    }
     let (pixels, decoded) = if filter.is_active() {
         let source_len = decoded.byte_len;
         let source =
@@ -901,6 +934,10 @@ fn convert_single_item<F: SpatialFilter, O: ExecutionObserver>(
         decoded.height = result.height;
         decoded.format = result.format;
         decoded.byte_len = result.byte_len;
+        ctx.check_cancelled()?;
+        if let Some(progress) = intra {
+            progress.update(50);
+        }
         let pixels = scratch
             .filter_buf
             .get_mut(..result.byte_len)
@@ -920,21 +957,43 @@ fn convert_single_item<F: SpatialFilter, O: ExecutionObserver>(
         (pixels, decoded)
     };
 
+    ctx.check_cancelled()?;
+    if let Some(progress) = intra {
+        progress.update(55);
+    }
     let mut buffers = EncodeBuffers {
         encoded: &mut scratch.encoded_buf,
         aux: &mut scratch.aux_buf,
         bmp_frame: &mut scratch.bmp_frame,
     };
-    let output_bytes = encode_item_pixels(
-        item,
-        encoder,
-        pixels,
-        decoded,
-        &mut buffers,
-        encode_threads,
-        bmp_write_lock,
-        ctx.observer,
-    )?;
+    let output_bytes = match (intra, encoder) {
+        // PNG is fastconv's own streaming writer: report per-row encode
+        // progress instead of one opaque jump from start to done.
+        (Some(progress), CpuImageEncoder::Png { level }) => encode_png_streaming(
+            item.target(),
+            pixels,
+            decoded,
+            level,
+            ctx.observer,
+            Some(progress),
+        )?,
+        _ => encode_item_pixels(
+            item,
+            encoder,
+            pixels,
+            decoded,
+            &mut buffers,
+            encode_threads,
+            bmp_write_lock,
+            ctx.observer,
+        )?,
+    };
+    // The encode is the long pole: catch a cancel request immediately after
+    // it instead of only at the next item boundary.
+    ctx.check_cancelled()?;
+    if let Some(progress) = intra {
+        progress.update(95);
+    }
 
     Ok((decoded.input_file_bytes, output_bytes))
 }
@@ -973,12 +1032,24 @@ const fn png_compression(level: CompressionLevel) -> png::Compression {
     }
 }
 
-fn encode_png_to_writer<W: Write>(
+/// Bytes per pixel for one decoded 8-bit layout; used to split a frame into
+/// rows for intra-encode progress.
+const fn pixel_channels(format: DecodedPixelFormat) -> u64 {
+    match format {
+        DecodedPixelFormat::L8 => 1,
+        DecodedPixelFormat::La8 => 2,
+        DecodedPixelFormat::Rgb8 => 3,
+        DecodedPixelFormat::Rgba8 => 4,
+    }
+}
+
+fn encode_png_to_writer<W: Write, O: ExecutionObserver>(
     target: &Path,
     pixels: &[u8],
     decoded: DecodedFrameMeta,
     level: CompressionLevel,
     sink: W,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<u64, PipelineError> {
     let mut writer = CountingWriter::new(sink);
 
@@ -1008,12 +1079,37 @@ fn encode_png_to_writer<W: Write>(
                     path: target.to_path_buf(),
                     reason: err.to_string(),
                 })?;
-            stream
-                .write_all(pixels)
-                .map_err(|source| PipelineError::Io {
-                    path: target.to_path_buf(),
-                    source,
-                })?;
+            // Report per-row encode progress only when someone listens; an
+            // inactive observer keeps the single bulk write below.
+            if let Some(progress) = progress {
+                let row_bytes = usize::try_from(
+                    u64::from(decoded.width).saturating_mul(pixel_channels(decoded.format)),
+                )
+                .unwrap_or(usize::MAX)
+                .max(1);
+                let rows = u64::from(decoded.height).max(1);
+                for (row, chunk) in pixels.chunks(row_bytes.max(1)).enumerate() {
+                    stream
+                        .write_all(chunk)
+                        .map_err(|source| PipelineError::Io {
+                            path: target.to_path_buf(),
+                            source,
+                        })?;
+                    let done = u64::try_from(row)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1)
+                        .min(rows);
+                    // 60..=90 leaves the last tenth for finalisation/commit.
+                    progress.update(60 + done.saturating_mul(30) / rows);
+                }
+            } else {
+                stream
+                    .write_all(pixels)
+                    .map_err(|source| PipelineError::Io {
+                        path: target.to_path_buf(),
+                        source,
+                    })?;
+            }
             // In `png` 0.18 `Fastest`, `StreamWriter::finish()` drops the final `ChunkWriter`
             // whose `Drop` ignores flush errors; `CountingWriter` latches any sink error so it
             // cannot be lost across finalization.
@@ -1054,10 +1150,11 @@ fn encode_png_streaming<O: ExecutionObserver>(
     decoded: DecodedFrameMeta,
     level: CompressionLevel,
     observer: &O,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<u64, PipelineError> {
     let (staging, file) = StagingTarget::create_for_image(target)?;
     let mut buf_writer = BufWriter::with_capacity(STREAM_IO_BUF_BYTES, file);
-    let bytes = encode_png_to_writer(target, pixels, decoded, level, &mut buf_writer)?;
+    let bytes = encode_png_to_writer(target, pixels, decoded, level, &mut buf_writer, progress)?;
     let file = buf_writer.into_inner().map_err(|err| PipelineError::Io {
         path: target.to_path_buf(),
         source: err.into_error(),
@@ -1684,7 +1781,7 @@ mod tests {
     use crate::PipelineError;
     use crate::bmp::BmpFrameScratch;
     use crate::decode::{DecodedFrameMeta, DecodedPixelFormat};
-    use crate::observer::NoopObserver;
+    use crate::observer::{NoopObserver, ThrottledProgress};
     #[cfg(feature = "img-tiff")]
     use fastconv_domain::TiffCompression;
     use fastconv_domain::{CompressionLevel, ImageQuality};
@@ -1785,6 +1882,7 @@ mod tests {
             meta,
             CompressionLevel::Fast,
             &mut sink,
+            None::<&ThrottledProgress<'_, NoopObserver>>,
         );
         assert!(sink.failed_once, "fault injector should have failed IDAT");
         assert!(matches!(res, Err(PipelineError::Io { .. })));
@@ -1800,6 +1898,7 @@ mod tests {
             meta,
             CompressionLevel::Fast,
             &mut zero_sink,
+            None::<&ThrottledProgress<'_, NoopObserver>>,
         );
         assert!(zero_sink.returned_zero);
         assert!(matches!(
@@ -1842,6 +1941,7 @@ mod tests {
             meta,
             CompressionLevel::Fast,
             &NoopObserver,
+            None,
         )?;
         let mut scratch = BmpFrameScratch::new();
         encode_bmp_streaming(
@@ -1897,7 +1997,8 @@ mod tests {
                 &bad_pixels,
                 meta,
                 CompressionLevel::Fast,
-                &NoopObserver
+                &NoopObserver,
+                None
             )
             .is_err()
         );
@@ -2304,8 +2405,14 @@ mod tests {
             CompressionLevel::Best,
         ] {
             let mut encoded = Vec::new();
-            let written =
-                encode_png_to_writer(Path::new("levels.png"), &pixels, meta, level, &mut encoded)?;
+            let written = encode_png_to_writer(
+                Path::new("levels.png"),
+                &pixels,
+                meta,
+                level,
+                &mut encoded,
+                None::<&ThrottledProgress<'_, NoopObserver>>,
+            )?;
             assert_eq!(usize::try_from(written)?, encoded.len());
 
             let mut reader = png::Decoder::new(Cursor::new(&encoded))

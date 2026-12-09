@@ -58,6 +58,9 @@ const OPUS_BITRATE: i32 = 128_000;
 const RESAMPLE_CHUNK: usize = 1024;
 /// Frames per push into a streaming PCM filter; bounds its scratch working set.
 const AUDIO_FILTER_CHUNK_FRAMES: usize = 4096;
+/// Indeterminate intra-file progress spacing when the source cannot report a
+/// total sample count: one observer update per ~21 ms of 48 kHz audio.
+pub(crate) const AUDIO_UNKNOWN_STRIDE: u64 = 1024;
 const WAV_READ_BUF_BYTES: usize = 256 * 1024;
 const WAV_WRITE_BUF_BYTES: usize = 256 * 1024;
 const OPUS_WRITE_BUF_BYTES: usize = 64 * 1024;
@@ -1013,11 +1016,12 @@ fn s32_bytes_to_i32(data: &[u8], format: PcmFormat) -> Vec<i32> {
 }
 
 /// Decodes a 32-bit integer PCM video track straight into `samples_i32`.
-fn decode_video_pcm_i32(
+fn decode_video_pcm_i32<O: ExecutionObserver>(
     path: &Path,
     track: &ContainerTrack,
     packets: &[ContainerPacket],
     buf: &mut AudioWorkerBuffer,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
     let format = track
         .pcm_format
@@ -1060,6 +1064,7 @@ fn decode_video_pcm_i32(
         buf.samples_i32
             .extend_from_slice(&s32_bytes_to_i32(&packet.data, format));
         written = written.saturating_add(count);
+        report_decode_progress(progress, buf.samples_i32.len() / channels);
     }
     if rate == 0 || buf.samples_i32.is_empty() {
         return Err(PipelineError::EmptyOutput(path.to_path_buf()));
@@ -1080,13 +1085,14 @@ fn video_audio_presentation_edit(track: &ContainerTrack) -> Option<TrackPresenta
 }
 
 /// Bit-exact 32-bit PCM path including the track's presentation window.
-fn decode_video_pcm_i32_presented(
+fn decode_video_pcm_i32_presented<O: ExecutionObserver>(
     path: &Path,
     track: &ContainerTrack,
     packets: &[ContainerPacket],
     buf: &mut AudioWorkerBuffer,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
-    let (rate, channels, bits, format) = decode_video_pcm_i32(path, track, packets, buf)?;
+    let (rate, channels, bits, format) = decode_video_pcm_i32(path, track, packets, buf, progress)?;
     if let Some(edit) = video_audio_presentation_edit(track) {
         let frames = buf.samples_i32.len() / channels;
         trim_presented_frames(
@@ -1101,21 +1107,32 @@ fn decode_video_pcm_i32_presented(
     Ok((rate, channels, bits, format))
 }
 
-/// Decodes one video container audio track into `buf.samples_f32` — or into
-/// `buf.samples_i32` for bit-exact 32-bit PCM — reusing the bounded decoder the
-/// video transcode pipeline uses.
-fn decode_video_audio_track(
-    path: &Path,
+/// Reports decode progress for one chunk while reserving the last tenth of a
+/// known total for the encode that still follows the decode.
+fn report_decode_progress<O: ExecutionObserver>(
+    progress: Option<&ThrottledProgress<'_, O>>,
+    frames: usize,
+) {
+    if let Some(progress) = progress {
+        progress.update_before_encode(u64::try_from(frames).unwrap_or(u64::MAX));
+    }
+}
+
+/// Locates one audio track inside a video container file.
+#[derive(Clone, Copy)]
+struct VideoAudioSource<'a> {
+    path: &'a Path,
     container: VideoAudioContainer,
     track_index: usize,
-    stream: &AudioStreamInfo,
+}
+
+/// Whether the 32-bit PCM track can be copied bit-exactly into `samples_i32`.
+fn is_direct_i32_audio(
+    track: &ContainerTrack,
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
-    buf: &mut AudioWorkerBuffer,
-) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
-    let (track, packets) =
-        demux_video_audio_track(path, container.to_video_container(), track_index)?;
-    let direct_i32 = track.codec == VideoCodec::Pcm
+) -> bool {
+    track.codec == VideoCodec::Pcm
         && matches!(track.pcm_format, Some(PcmFormat::S32Le | PcmFormat::S32Be))
         && codec == AudioTargetCodec::Pcm
         && options
@@ -1126,9 +1143,29 @@ fn decode_video_audio_track(
             .is_none_or(|rate| rate.hz() == track.sample_rate.unwrap_or(0))
         && options.channels().is_none_or(|channels| {
             usize::from(channels.get()) == usize::from(track.channels.unwrap_or(2))
-        });
-    if direct_i32 {
-        return decode_video_pcm_i32_presented(path, &track, &packets, buf);
+        })
+}
+
+/// Decodes one video container audio track into `buf.samples_f32` — or into
+/// `buf.samples_i32` for bit-exact 32-bit PCM — reusing the bounded decoder the
+/// video transcode pipeline uses.
+fn decode_video_audio_track<O: ExecutionObserver>(
+    source: VideoAudioSource<'_>,
+    stream: &AudioStreamInfo,
+    codec: AudioTargetCodec,
+    options: &AudioEncodingOptions,
+    buf: &mut AudioWorkerBuffer,
+    progress: Option<&ThrottledProgress<'_, O>>,
+) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
+    let VideoAudioSource {
+        path,
+        container,
+        track_index,
+    } = source;
+    let (track, packets) =
+        demux_video_audio_track(path, container.to_video_container(), track_index)?;
+    if is_direct_i32_audio(&track, codec, options) {
+        return decode_video_pcm_i32_presented(path, &track, &packets, buf, progress);
     }
     let (source_bits, sample_format) = video_track_pcm_facts(path, &track)?;
     if let Some(frames) = stream.total_samples() {
@@ -1196,6 +1233,10 @@ fn decode_video_audio_track(
             })?;
             buf.samples_f32.extend_from_slice(samples);
             decoded_bytes = decoded_bytes.saturating_add(added_bytes);
+            report_decode_progress(
+                progress,
+                buf.samples_f32.len() / usize::from(channels.max(1)),
+            );
             Ok(())
         },
     )?;
@@ -1213,11 +1254,12 @@ fn decode_video_audio_track(
     Ok((rate, usize::from(channels), source_bits, sample_format))
 }
 
-fn decode_audio(
+fn decode_audio<O: ExecutionObserver>(
     item: &AudioBatchItem,
     codec: AudioTargetCodec,
     options: &AudioEncodingOptions,
     buf: &mut AudioWorkerBuffer,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
     buf.reset();
     let (rate, channels, source_bits, sample_format) = match item.input_format() {
@@ -1235,13 +1277,16 @@ fn decode_audio(
         } => {
             let stream = item.stream();
             decode_video_audio_track(
-                item.source(),
-                container,
-                track_index,
+                VideoAudioSource {
+                    path: item.source(),
+                    container,
+                    track_index,
+                },
                 &stream,
                 codec,
                 options,
                 buf,
+                progress,
             )?
         }
         _ => decode_symphonia(item.source(), item.input_format(), codec, options, buf)?,
@@ -1288,13 +1333,16 @@ pub(crate) fn decode_audio_source_f32(
             container,
             track_index,
         } => decode_video_audio_track(
-            path,
-            container,
-            track_index,
+            VideoAudioSource {
+                path,
+                container,
+                track_index,
+            },
             stream,
             AudioTargetCodec::Vorbis,
             &options,
             &mut buf,
+            None::<&ThrottledProgress<'_, crate::observer::NoopObserver>>,
         )?,
         _ => decode_symphonia(
             path,
@@ -2958,7 +3006,9 @@ fn encode_audio<O: ExecutionObserver>(
             .max(buf.samples_i16.len())
             .max(buf.samples_i32.len());
         let frames = u64::try_from(available / channels.max(1)).unwrap_or(u64::MAX);
-        progress.update(frames);
+        // Decoding/filtering is done; the encoder still has to run, so leave
+        // the last tenth for `finish` after the staged output is committed.
+        progress.update_before_encode(frames);
     }
     let depth = resolve_target_depth(
         item.source(),
@@ -3224,7 +3274,8 @@ fn convert_pcm_wav_to_aiff<O: ExecutionObserver>(
                 u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
             frames_done = frames_done.saturating_add(chunk_frames);
             if let Some(progress) = progress {
-                progress.update(frames_done);
+                // Padding and the final flush still follow the last chunk.
+                progress.update_before_encode(frames_done);
             }
         }
         if pad == 1 {
@@ -3236,10 +3287,14 @@ fn convert_pcm_wav_to_aiff<O: ExecutionObserver>(
 
 /// Reads and converts a canonical 16-bit WAV into interleaved normalized `f32`
 /// samples, checking the cap before the destination buffer can grow.
-fn read_wav_s16le_f32(
+///
+/// When a progress sink is attached every bounded chunk reports the frames read
+/// so far, keeping the last tenth of a known total for the encode that follows.
+fn read_wav_s16le_f32<O: ExecutionObserver>(
     reader: &mut PcmWavChunkReader,
     out: &mut Vec<f32>,
     pcm_cap: u64,
+    progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let samples = u64::try_from(reader.total_samples)
         .unwrap_or(u64::MAX)
@@ -3252,9 +3307,16 @@ fn read_wav_s16le_f32(
     }
     out.clear();
     out.reserve(usize::try_from(samples).unwrap_or(MAX_F32_SAMPLES_PER_FILE));
+    let mut frames_done = 0_u64;
     while let Some(chunk) = reader.next_frame_chunk()? {
         for bytes in chunk.as_chunks::<2>().0 {
             out.push(f32::from(i16::from_le_bytes(*bytes)) / 32_768.0_f32);
+        }
+        if let Some(progress) = progress {
+            frames_done = frames_done.saturating_add(
+                u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX),
+            );
+            progress.update_before_encode(frames_done);
         }
     }
     Ok(())
@@ -3288,7 +3350,8 @@ fn convert_pcm_wav_to_alac<O: ExecutionObserver>(
         if let Some(progress) = progress {
             let frames_done =
                 u64::try_from(pcm_bytes.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
-            progress.update(frames_done);
+            // The ALAC encode still runs after the read: keep headroom.
+            progress.update_before_encode(frames_done);
         }
     }
     let available = std::thread::available_parallelism()
@@ -3357,7 +3420,8 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
                 u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
             frames_done = frames_done.saturating_add(chunk_frames);
             if let Some(progress) = progress {
-                progress.update(frames_done);
+                // The encoder still has to drain its final packets.
+                progress.update_before_encode(frames_done);
             }
         }
         encoder.finish();
@@ -3467,7 +3531,8 @@ fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
             }
             frames_done = frames_done.saturating_add(chunk_frames);
             if let Some(progress) = progress {
-                progress.update(frames_done);
+                // The final partial block is encoded after the loop.
+                progress.update_before_encode(frames_done);
             }
         }
         if !planes[0].is_empty() {
@@ -3548,7 +3613,8 @@ fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
         let chunk_frames = u64::try_from(chunk.len() / frame_bytes.max(1)).unwrap_or(u64::MAX);
         frames_done = frames_done.saturating_add(chunk_frames);
         if let Some(progress) = progress {
-            progress.update(frames_done);
+            // The AAC encode runs after the read: keep headroom for it.
+            progress.update_before_encode(frames_done);
         }
     }
     let aac_bitrate = aac_bitrate_bps(options.rate_control());
@@ -3647,10 +3713,9 @@ fn convert_pcm_wav_to_encoded<O: ExecutionObserver>(
             let channels = reader.channels;
             buf.reset();
             let pcm_cap = buf.pcm_cap();
-            read_wav_s16le_f32(&mut reader, &mut buf.samples_f32, pcm_cap)?;
-            if let Some(progress) = progress {
-                progress.update(u64::try_from(reader.total_samples).unwrap_or(u64::MAX));
-            }
+            // Chunk progress during reading; the final tenth stays reserved for
+            // the Opus encode, so the bar cannot hit 100% before it runs.
+            read_wav_s16le_f32(&mut reader, &mut buf.samples_f32, pcm_cap, progress)?;
             let bytes = encode_staged(item, observer, |temp| {
                 encode_opus(temp, rate, channels, buf, batch_workers, options)
             })?;
@@ -3745,7 +3810,7 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
             return Ok((input_bytes, output_bytes));
         }
     }
-    let (rate, channels, bits, sample_format) = decode_audio(item, codec, options, buf)?;
+    let (rate, channels, bits, sample_format) = decode_audio(item, codec, options, buf, progress)?;
     let wanted_channels = options
         .channels()
         .map_or(channels, |channels| usize::from(channels.get()));
@@ -3859,7 +3924,9 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
                 frames_done = frames_done.saturating_add(
                     u64::try_from(input.len() / current_channels.max(1)).unwrap_or(u64::MAX),
                 );
-                progress.update(frames_done);
+                // Filtering is only the first transform: resampling and
+                // encoding still follow, so never claim the full total here.
+                progress.update_before_encode(frames_done);
             }
         }
         filter
@@ -4418,7 +4485,8 @@ struct AudioWorkerShared<'a, O: ExecutionObserver> {
     observer: &'a O,
     reporter: &'a ProgressReporter<'a, O>,
     /// Intra-file frame progress. Inactive unless this is a single-item batch
-    /// with an active observer and a known total frame count.
+    /// with an active observer; a known sample total is determinate, an
+    /// unknown one reports raw frame units.
     intra_progress: Option<&'a ThrottledProgress<'a, O>>,
 }
 
@@ -4575,13 +4643,17 @@ pub fn execute_audio_batch_with_context<F: AudioPcmFilter, O: ExecutionObserver>
     let options = plan.options();
     let reporter = ProgressReporter::from_context(ctx);
     // Single-file conversions report frame-level progress; multi-item batches
-    // keep the historical one-report-per-item behaviour unchanged.
-    let intra_total = if items.len() == 1 {
-        items[0].stream().total_samples().unwrap_or(0)
+    // keep the historical one-report-per-item behaviour unchanged. An unknown
+    // sample total stays live as indeterminate `(frames, None)` updates.
+    let intra_progress = if items.len() == 1 {
+        ThrottledProgress::for_total(
+            &reporter,
+            items[0].stream().total_samples(),
+            AUDIO_UNKNOWN_STRIDE,
+        )
     } else {
-        0
+        ThrottledProgress::new(&reporter, 0)
     };
-    let intra_progress = ThrottledProgress::new(&reporter, intra_total);
     let single_item = intra_progress.is_active();
     let shared = AudioWorkerShared {
         next: &next,
@@ -8523,8 +8595,13 @@ mod tests {
             data,
         }];
         let mut buf = AudioWorkerBuffer::new();
-        let (rate, channels, bits, format) =
-            decode_video_pcm_i32(Path::new("synthetic.mkv"), &track, &packets, &mut buf)?;
+        let (rate, channels, bits, format) = decode_video_pcm_i32(
+            Path::new("synthetic.mkv"),
+            &track,
+            &packets,
+            &mut buf,
+            None::<&ThrottledProgress<'_, NoopObserver>>,
+        )?;
         assert_eq!(
             (rate, channels, bits, format),
             (48_000, 2, 32, AudioSampleFormat::Int)

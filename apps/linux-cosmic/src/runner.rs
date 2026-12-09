@@ -107,6 +107,35 @@ pub struct GuiExecutionObserver {
     total_unknown: Arc<AtomicBool>,
 }
 
+/// Narrow, lock-free snapshot of an observer's live progress for the UI.
+///
+/// `Starting` and `Indeterminate` deliberately carry no percentage: showing a
+/// frozen `0%` before any work is measurable would be a lie.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ObserverProgress {
+    /// Nothing has been reported yet.
+    Starting,
+    /// A total is known; `fraction` is finite and in `0.0..=1.0`.
+    Determinate {
+        completed: u64,
+        total: u64,
+        fraction: f32,
+    },
+    /// The source cannot predict its total; `units` is the monotonic raw count.
+    Indeterminate { units: u64 },
+}
+
+impl ObserverProgress {
+    /// The determinate fraction, when one is honestly known.
+    #[must_use]
+    pub fn fraction(self) -> Option<f32> {
+        match self {
+            Self::Determinate { fraction, .. } => Some(fraction),
+            Self::Starting | Self::Indeterminate { .. } => None,
+        }
+    }
+}
+
 /// Ratio of completed to total units, narrowed for the UI progress widget.
 fn progress_ratio(completed: u64, total: u64) -> f32 {
     #[allow(
@@ -159,14 +188,43 @@ impl GuiExecutionObserver {
     /// while the total is unknown.
     #[must_use]
     pub fn progress_fraction(&self) -> f32 {
-        if self.total_is_unknown() {
-            return 0.0;
+        match self.progress() {
+            ObserverProgress::Determinate { fraction, .. } => fraction,
+            ObserverProgress::Starting | ObserverProgress::Indeterminate { .. } => 0.0,
         }
-        let total = self.total();
+    }
+
+    /// One narrow snapshot of everything the UI needs, read with Acquire
+    /// ordering so it can never observe a torn progress state.
+    #[must_use]
+    pub fn progress(&self) -> ObserverProgress {
+        if self.total_unknown.load(Ordering::Acquire) {
+            return ObserverProgress::Indeterminate {
+                units: self.units.load(Ordering::Acquire),
+            };
+        }
+        let completed = self.completed.load(Ordering::Acquire);
+        let total = self.total.load(Ordering::Acquire);
         if total == 0 {
-            return 0.0;
+            // Defensive `Some(0)` handling: no denominator, no fake 0%.
+            // Units already seen (from either a raw unit report or a prior
+            // completed count) stay visible as indeterminate progress instead
+            // of dropping the label back to `Starting`.
+            let units = self
+                .completed
+                .load(Ordering::Acquire)
+                .max(self.units.load(Ordering::Acquire));
+            return if units > 0 {
+                ObserverProgress::Indeterminate { units }
+            } else {
+                ObserverProgress::Starting
+            };
         }
-        progress_ratio(self.completed(), total)
+        ObserverProgress::Determinate {
+            completed: completed.min(total),
+            total,
+            fraction: progress_ratio(completed, total),
+        }
     }
 }
 
@@ -179,9 +237,11 @@ impl ExecutionObserver for GuiExecutionObserver {
         // Monotonic high-water marks with atomics only: no lock, no channel,
         // no reentrant notification, so a slow UI can never block a worker.
         if let Some(total) = total {
-            self.total_unknown.store(false, Ordering::Release);
             self.completed.fetch_max(completed, Ordering::Release);
             self.total.fetch_max(total, Ordering::Release);
+            // Clear the indeterminate flag last: a reader that observes
+            // `false` also observes the total stored above.
+            self.total_unknown.store(false, Ordering::Release);
         } else {
             // The source cannot say how much work it has: mark the run
             // indeterminate and keep the raw unit count for the label.
@@ -886,6 +946,82 @@ mod tests {
         assert!(!observer.total_is_unknown());
         assert_eq!(observer.total(), 10);
         assert!((observer.progress_fraction() - 0.7).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn observer_progress_snapshots_every_phase() -> TestResult {
+        let observer = GuiExecutionObserver::new();
+        assert_eq!(observer.progress(), ObserverProgress::Starting);
+
+        // A defensive `Some(0)` total carries no ratio and no fake 0%.
+        observer.on_progress(0, Some(0));
+        assert_eq!(observer.progress(), ObserverProgress::Starting);
+
+        // Units seen against a zero total stay visible as indeterminate.
+        observer.on_progress(3, Some(0));
+        assert_eq!(
+            observer.progress(),
+            ObserverProgress::Indeterminate { units: 3 }
+        );
+
+        observer.on_progress(5, None);
+        assert_eq!(
+            observer.progress(),
+            ObserverProgress::Indeterminate { units: 5 }
+        );
+
+        observer.on_progress(5, Some(10));
+        let ObserverProgress::Determinate {
+            completed,
+            total,
+            fraction,
+        } = observer.progress()
+        else {
+            return Err("expected determinate progress after a known total".into());
+        };
+        assert_eq!((completed, total), (5, 10));
+        assert!((fraction - 0.5).abs() < f32::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn observer_progress_never_regresses_across_phases() -> TestResult {
+        let observer = GuiExecutionObserver::new();
+        observer.on_progress(9, Some(10));
+        let ObserverProgress::Determinate {
+            fraction: before, ..
+        } = observer.progress()
+        else {
+            return Err("expected determinate progress".into());
+        };
+        observer.on_progress(2, None);
+        let after = observer.progress_fraction();
+        assert!(
+            after <= before,
+            "an indeterminate phase reports no fraction instead of a regressed one"
+        );
+        assert_eq!(
+            observer.progress(),
+            ObserverProgress::Indeterminate { units: 2 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_total_after_unknown_units_keeps_the_unit_count_visible() {
+        let observer = GuiExecutionObserver::new();
+        observer.on_progress(7, None);
+        assert_eq!(
+            observer.progress(),
+            ObserverProgress::Indeterminate { units: 7 }
+        );
+        // A defensive `Some(0)` report carries no denominator, but the units
+        // already seen must stay visible instead of dropping to `Starting`.
+        observer.on_progress(0, Some(0));
+        assert_eq!(
+            observer.progress(),
+            ObserverProgress::Indeterminate { units: 7 }
+        );
     }
 
     #[test]
