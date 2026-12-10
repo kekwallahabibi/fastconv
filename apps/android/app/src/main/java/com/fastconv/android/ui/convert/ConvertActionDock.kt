@@ -329,7 +329,7 @@ fun FxSheet(
 fun EncodingSheet(
     options: ConvertOptions,
     capabilities: FfiCompiledCapabilities,
-    opusTarget: Boolean,
+    audioTargets: Set<String>,
     onUpdate: ((ConvertOptions) -> ConvertOptions) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -419,9 +419,12 @@ fun EncodingSheet(
                 style = MaterialTheme.typography.titleSmall,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Show the rate the request will actually use: Opus is 48 kHz
-                // even when 44.1 kHz was selected before retargeting.
-                val effectiveRate = if (opusTarget) 48_000u else options.audioSampleRate
+                // Only collapse the display when every pending target is
+                // Opus: a mixed queue keeps the stored rate, since the WAV
+                // job still uses it while the Opus job is forced to 48 kHz.
+                val opusTarget = "opus" in audioTargets
+                val opusOnly = audioTargets.isNotEmpty() && audioTargets.all { it == "opus" }
+                val effectiveRate = if (opusOnly) 48_000u else options.audioSampleRate
                 listOf(44_100u, 48_000u).forEach { rate ->
                     FilterChip(
                         selected = effectiveRate == rate,

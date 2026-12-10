@@ -158,13 +158,12 @@ fun ConvertRoute(
         EncodingSheet(
             options = state.options,
             capabilities = viewModel.capabilities,
-            opusTarget = state.jobs.any { job ->
-                // Completed history must not restrict the next batch.
-                val target = job.targetFormat
-                !job.status.isTerminal &&
-                    target != null &&
-                    TargetFormatResolver.canonicalFormat(target) == "opus"
-            },
+            // Completed history must not restrict the next batch.
+            audioTargets = state.jobs
+                .filter { job -> !job.status.isTerminal }
+                .mapNotNull { job -> job.targetFormat }
+                .map { format -> TargetFormatResolver.canonicalFormat(format) }
+                .toSet(),
             onUpdate = viewModel::updateOptions,
             onDismiss = { showEncodingSheet = false },
         )
