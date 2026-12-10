@@ -91,8 +91,12 @@ class ConversionCoordinator(
                         // waiting for dispatch: runJob never starts, so its
                         // finally cannot publish a terminal state. Do it here
                         // instead, under the same identity guard.
-                        if (mutableState.value.isActive) {
-                            mutableState.value = ConversionState.Cancelled(request)
+                        when (mutableState.value) {
+                            is ConversionState.Staging,
+                            is ConversionState.Running,
+                            is ConversionState.Committing ->
+                                mutableState.value = ConversionState.Cancelled(request)
+                            else -> Unit
                         }
                     }
                 }
