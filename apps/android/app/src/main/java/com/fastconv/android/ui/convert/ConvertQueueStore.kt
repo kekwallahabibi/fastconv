@@ -56,7 +56,20 @@ class ConvertQueueStore(initial: ConvertQueueState = ConvertQueueState()) {
 
     /** A job can only be retargeted while it is not actively converting. */
     fun setTarget(id: String, format: String?): Boolean = updateJob(id) { job ->
-        if (!job.canChangeTarget) job else job.copy(targetFormat = format)
+        when {
+            !job.canChangeTarget -> job
+            // Retargeting a finished job must not keep its old output around:
+            // the stored URIs would no longer match targetFormat (wrong MIME
+            // type for Open/Share). Put it back in the queue instead.
+            job.status == JobStatus.COMPLETED -> job.copy(
+                targetFormat = format,
+                status = JobStatus.QUEUED,
+                progress = ConversionProgress(),
+                failureReason = null,
+                outputUris = emptyList(),
+            )
+            else -> job.copy(targetFormat = format)
+        }
     }
 
     /** Marks the job dispatched to the driver. */

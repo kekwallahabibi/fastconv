@@ -63,9 +63,13 @@ class ConvertQueueStoreTest {
         assertFalse(store.setTarget("a", "jpeg"))
         assertEquals("webp", store.current.job("a")?.targetFormat)
 
-        store.markCompleted("a", ConversionOutcome("ok"))
+        store.markCompleted("a", ConversionOutcome("ok", listOf("content://out/a.webp")))
         assertTrue(store.setTarget("a", "jpeg"))
-        assertEquals("jpeg", store.current.job("a")?.targetFormat)
+        val retargeted = store.current.job("a")
+        assertEquals("jpeg", retargeted?.targetFormat)
+        // The old output belongs to the old format: retargeting re-queues.
+        assertEquals(JobStatus.QUEUED, retargeted?.status)
+        assertTrue(retargeted?.outputUris?.isEmpty() == true)
     }
 
     @Test
