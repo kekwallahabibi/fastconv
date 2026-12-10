@@ -21,7 +21,8 @@ use fastconv_domain::{
 };
 
 use crate::cpu::{CpuImageEncoder, EncodeBuffers, encode_image_to_writer};
-use crate::decode::{DecodeTargetHint, decode_source_image_from_file};
+use crate::decode::{DecodeTargetHint, DecodedFrameMeta, decode_source_image_from_file};
+use crate::filter_hook::{AudioPcmFilter, PackedSource, SpatialFilter};
 use crate::video_container::{demux_video_from_file, mux_video, validate_mux_request};
 use crate::{ExecutionContext, ExecutionObserver, PipelineError};
 #[cfg(unix)]
@@ -292,6 +293,30 @@ pub fn execute_image_fd<O: ExecutionObserver>(
     request: &ImageFdRequest,
     ctx: &ExecutionContext<'_, O>,
 ) -> Result<(), PipelineError> {
+    execute_image_fd_with_filter(input, output, request, &crate::NoopSpatialFilter, ctx)
+}
+
+/// Same FD image conversion with a caller-provided spatial filter.
+///
+/// The filter runs on the decoded pixels before the encoder, under the same
+/// reusable-buffer and scratch-budget rules as the batch path. An inactive
+/// filter keeps the historical decode/encode path bit-identical.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as [`execute_image_fd`],
+/// plus any error from the filter.
+#[allow(
+    clippy::too_many_lines,
+    reason = "FD preflight, bounded decode, filter staging and encode share one truncation-safe path"
+)]
+pub fn execute_image_fd_with_filter<F: SpatialFilter, O: ExecutionObserver>(
+    input: &mut File,
+    output: &File,
+    request: &ImageFdRequest,
+    filter: &F,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<(), PipelineError> {
     let label = request.item.source().to_path_buf();
     validate_fd_pair(input, output, &label)?;
     if let Some(feature) = image_format_disabled(request.item.input_format()) {
@@ -325,7 +350,59 @@ pub fn execute_image_fd<O: ExecutionObserver>(
         &mut file_bytes,
         &mut pixel_buf,
     )?;
-    let (pixels, decoded) = {
+
+    // A filter keeps its own reusable destination so the decoded buffer stays
+    // intact for the next stage; without one the decoded pixels are used
+    // directly, exactly as before.
+    let mut filter_buf = Vec::new();
+    let (pixels, decoded) = if filter.is_active() {
+        // Reject a filter whose private scratch cannot fit the budget before
+        // it allocates state, exactly like the batch path.
+        let (dst_width, dst_height) = filter.target_dimensions(decoded.width, decoded.height)?;
+        let workspace =
+            filter.workspace_bytes(decoded.width, decoded.height, dst_width, dst_height);
+        let scratch_cap = ctx.budget.max_scratch_bytes().get();
+        if workspace > scratch_cap {
+            return Err(PipelineError::SpatialFilterFailed {
+                reason: format!(
+                    "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                ),
+            });
+        }
+        let mut state = filter.new_state_with_max_bytes(ctx.budget.max_scratch_bytes_usize());
+        let source =
+            pixel_buf
+                .get(..decoded.byte_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
+                    path: label.clone(),
+                    reason: "decoded image frame exceeded the decoded pixel buffer".to_owned(),
+                })?;
+        let result = filter.filter_packed(
+            &mut state,
+            &mut filter_buf,
+            PackedSource {
+                pixels: source,
+                width: decoded.width,
+                height: decoded.height,
+                format: decoded.format,
+            },
+        )?;
+        let filtered = DecodedFrameMeta {
+            width: result.width,
+            height: result.height,
+            format: result.format,
+            byte_len: result.byte_len,
+            ..decoded
+        };
+        let pixels =
+            filter_buf
+                .get_mut(..result.byte_len)
+                .ok_or_else(|| PipelineError::DecodeFailed {
+                    path: label.clone(),
+                    reason: "spatial filter output exceeded its reusable pixel buffer".to_owned(),
+                })?;
+        (pixels, filtered)
+    } else {
         let pixels =
             pixel_buf
                 .get_mut(..decoded.byte_len)
@@ -382,6 +459,30 @@ pub fn execute_audio_fd<O: ExecutionObserver>(
     input: &mut File,
     output: &File,
     request: &AudioFdRequest,
+    ctx: &ExecutionContext<'_, O>,
+) -> Result<(), PipelineError> {
+    execute_audio_fd_with_filter(input, output, request, &crate::NoopAudioPcmFilter, ctx)
+}
+
+/// Same FD audio conversion with a caller-provided PCM filter.
+///
+/// The filter runs on decoded samples at the source rate/channels, before
+/// resampling, and is bounded by the caller's scratch budget. An inactive
+/// filter keeps the historical decode/resample/encode path bit-identical.
+///
+/// # Errors
+///
+/// Returns [`PipelineError`] for the same failures as [`execute_audio_fd`],
+/// plus any error from the filter.
+#[allow(
+    clippy::too_many_lines,
+    reason = "FD preflight, bounded decode, filter staging, resample and WAV encode share one truncation-safe path"
+)]
+pub fn execute_audio_fd_with_filter<F: AudioPcmFilter, O: ExecutionObserver>(
+    input: &mut File,
+    output: &File,
+    request: &AudioFdRequest,
+    filter: &F,
     ctx: &ExecutionContext<'_, O>,
 ) -> Result<(), PipelineError> {
     let label = request.item.source().to_path_buf();
@@ -456,7 +557,52 @@ pub fn execute_audio_fd<O: ExecutionObserver>(
         .channels()
         .map_or(channels, |c| usize::from(c.get()));
     let target_rate = crate::audio::effective_sample_rate(codec, rate, &request.options);
-    crate::audio::resample_f32(rate, target_rate, channels, &mut buf, "fd-audio-resampler")?;
+    // Mirror `convert_item`'s stage order: downmix, filter, resample, upmix.
+    let mut current_channels = channels;
+    if effective_channels < current_channels {
+        crate::audio::remix_channels_for_fd(
+            current_channels,
+            effective_channels,
+            &mut buf,
+            &label,
+        )?;
+        current_channels = effective_channels;
+    }
+    if filter.is_active() {
+        // Filter at the source rate and post-downmix channel count, exactly like
+        // the batch path, then resample the filtered samples.
+        crate::audio::filter_fd_pcm(
+            &mut buf,
+            filter,
+            rate,
+            current_channels,
+            ctx.budget.max_scratch_bytes_usize(),
+            &label,
+        )?;
+    }
+    crate::audio::resample_f32(
+        rate,
+        target_rate,
+        current_channels,
+        &mut buf,
+        "fd-audio-resampler",
+    )?;
+    // A rate-changing resample of a very short selection can produce zero
+    // frames; reject it before truncating the caller's output instead of
+    // writing a header-only WAV that looks successful.
+    if target_rate != rate && buf.f32_len() == 0 {
+        return Err(PipelineError::EmptyOutput(label.clone()));
+    }
+    if effective_channels > current_channels {
+        crate::audio::remix_channels_for_fd(
+            current_channels,
+            effective_channels,
+            &mut buf,
+            &label,
+        )?;
+        current_channels = effective_channels;
+    }
+    crate::audio::materialize_wav_samples(&mut buf, depth, &label)?;
 
     ctx.check_cancelled()?;
     prepare_output(output, &label)?;
@@ -467,7 +613,7 @@ pub fn execute_audio_fd<O: ExecutionObserver>(
     crate::audio::encode_wav_to_writer(
         &label,
         target_rate,
-        effective_channels,
+        current_channels,
         depth,
         &buf,
         &mut writer,
@@ -1278,6 +1424,397 @@ mod tests {
         );
         let _ = std::fs::remove_file(&input_path);
         let _ = std::fs::remove_file(&output_path);
+        Ok(())
+    }
+
+    fn read_png_dimensions(path: &Path) -> Result<(u32, u32), PipelineError> {
+        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path).map_err(
+            |source| PipelineError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?));
+        let reader = decoder
+            .read_info()
+            .map_err(|err| PipelineError::DecodeFailed {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+        Ok((reader.info().width, reader.info().height))
+    }
+
+    #[test]
+    fn converts_image_over_fds_with_a_spatial_filter() -> Result<(), PipelineError> {
+        use crate::filter_hook::tests::TargetFilter;
+
+        let input_path = temp_path("filtered-image-in.png");
+        let label_path = temp_path("filtered-image-label.png");
+        let output_path = temp_path("filtered-image-out.png");
+        let file = File::create(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        let mut encoder = png::Encoder::new(file, 4, 4);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: input_path.clone(),
+                reason: err.to_string(),
+            })?;
+        writer
+            .write_image_data(&[7_u8; 4 * 4 * 3])
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: input_path.clone(),
+                reason: err.to_string(),
+            })?;
+        drop(writer);
+
+        let mut input = File::open(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        let output = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&output_path)
+            .map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?;
+        let request = ImageFdRequest {
+            item: ImageBatchItem::new(
+                label_path.clone(),
+                label_path.with_extension("out.png"),
+                ImageInputFormat::Png,
+                ImageDimensions::new(4, 4).map_err(PipelineError::InvalidDomain)?,
+            )
+            .map_err(PipelineError::InvalidDomain)?,
+            mode: ImageExecutionMode::CpuPng {
+                level: CompressionLevel::Fast,
+            },
+        };
+        let context = ExecutionContext::desktop_default();
+        execute_image_fd_with_filter(
+            &mut input,
+            &output,
+            &request,
+            &TargetFilter {
+                width: 2,
+                height: 2,
+            },
+            &context,
+        )?;
+        assert_eq!(read_png_dimensions(&output_path)?, (2, 2));
+        let _ = std::fs::remove_file(&input_path);
+        let _ = std::fs::remove_file(&output_path);
+        Ok(())
+    }
+
+    /// Test PCM filter that halves every sample.
+    struct HalveFilter;
+
+    impl crate::filter_hook::AudioPcmFilter for HalveFilter {
+        type State = ();
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn new_state(
+            &self,
+            _sample_rate: u32,
+            _channels: u16,
+            _speed_override: Option<f64>,
+        ) -> Result<Self::State, PipelineError> {
+            Ok(())
+        }
+
+        fn push(
+            &self,
+            _state: &mut Self::State,
+            pcm: &[f32],
+            out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            out.extend(pcm.iter().map(|sample| sample * 0.5));
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            _state: &mut Self::State,
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn converts_audio_over_fds_with_a_pcm_filter() -> Result<(), PipelineError> {
+        let input_path = temp_path("filtered-audio-in.wav");
+        let label_path = temp_path("filtered-audio-label.wav");
+        let output_path = temp_path("filtered-audio-out.wav");
+        {
+            let mut writer = hound::WavWriter::create(
+                &input_path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 8_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: input_path.clone(),
+                reason: err.to_string(),
+            })?;
+            for sample in 0_i16..100 {
+                writer
+                    .write_sample(sample)
+                    .map_err(|err| PipelineError::EncodeFailed {
+                        path: input_path.clone(),
+                        reason: err.to_string(),
+                    })?;
+            }
+            writer
+                .finalize()
+                .map_err(|err| PipelineError::EncodeFailed {
+                    path: input_path.clone(),
+                    reason: err.to_string(),
+                })?;
+        }
+
+        let mut input = File::open(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        let output = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&output_path)
+            .map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?;
+        let stream = AudioStreamInfo::new(
+            NonZeroU16::new(1).ok_or(PipelineError::WorkerPanicked)?,
+            NonZeroU32::new(8_000).ok_or(PipelineError::WorkerPanicked)?,
+            NonZeroU16::new(16),
+            Some(100),
+        )
+        .map_err(PipelineError::InvalidDomain)?;
+        let request = AudioFdRequest {
+            item: AudioBatchItem::new(
+                label_path.clone(),
+                label_path.with_extension("out.wav"),
+                AudioInputFormat::Wav,
+                stream,
+            )
+            .map_err(PipelineError::InvalidDomain)?,
+            mode: AudioExecutionMode::CpuWav,
+            options: AudioEncodingOptions::default(),
+        };
+        let context = ExecutionContext::desktop_default();
+        execute_audio_fd_with_filter(&mut input, &output, &request, &HalveFilter, &context)?;
+        drop(output);
+        let mut reader =
+            hound::WavReader::open(&output_path).map_err(|err| PipelineError::DecodeFailed {
+                path: output_path.clone(),
+                reason: err.to_string(),
+            })?;
+        let samples: Vec<i16> = reader
+            .samples::<i16>()
+            .map(|sample| sample.unwrap_or(0))
+            .collect();
+        assert_eq!(samples.len(), 100);
+        assert_eq!(samples.iter().copied().max().unwrap_or(0), 50);
+        let _ = std::fs::remove_file(&input_path);
+        let _ = std::fs::remove_file(&output_path);
+        Ok(())
+    }
+
+    /// Test PCM filter that fails unless it is created with `expected` channels.
+    ///
+    /// This pins the FD stage order: a downmix must happen before the filter and
+    /// an upmix after it, exactly like the batch `convert_item` path.
+    struct ExpectChannelsFilter {
+        expected: u16,
+    }
+
+    impl crate::filter_hook::AudioPcmFilter for ExpectChannelsFilter {
+        type State = ();
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn new_state(
+            &self,
+            _sample_rate: u32,
+            channels: u16,
+            _speed_override: Option<f64>,
+        ) -> Result<Self::State, PipelineError> {
+            if channels != self.expected {
+                return Err(PipelineError::AudioFilterFailed {
+                    reason: format!("filter saw {channels} channels, expected {}", self.expected),
+                });
+            }
+            Ok(())
+        }
+
+        fn push(
+            &self,
+            _state: &mut Self::State,
+            pcm: &[f32],
+            out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            out.extend_from_slice(pcm);
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            _state: &mut Self::State,
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+    }
+
+    fn write_test_wav(path: &Path, channels: u16, frames: usize) -> Result<(), PipelineError> {
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels,
+                sample_rate: 8_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .map_err(|err| PipelineError::EncodeFailed {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+        for frame in 0..frames {
+            for channel in 0..usize::from(channels) {
+                let sample = i16::try_from(frame * 10 + channel).unwrap_or(i16::MAX);
+                writer
+                    .write_sample(sample)
+                    .map_err(|err| PipelineError::EncodeFailed {
+                        path: path.to_path_buf(),
+                        reason: err.to_string(),
+                    })?;
+            }
+        }
+        writer
+            .finalize()
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            })
+    }
+
+    fn channel_override_options(channels: u16) -> Result<AudioEncodingOptions, PipelineError> {
+        AudioEncodingOptions::new(
+            fastconv_domain::AudioOutputFormat::Wav,
+            fastconv_domain::AudioRateControl::Default,
+            None,
+            Some(
+                fastconv_domain::AudioOptionChannels::new(channels)
+                    .map_err(PipelineError::InvalidDomain)?,
+            ),
+            None,
+        )
+        .map_err(PipelineError::InvalidDomain)
+    }
+
+    fn run_audio_fd_with_filter(
+        name: &str,
+        input_channels: u16,
+        options: AudioEncodingOptions,
+        filter: &ExpectChannelsFilter,
+    ) -> Result<(hound::WavSpec, usize), PipelineError> {
+        let input_path = temp_path(&format!("{name}-in.wav"));
+        let label_path = temp_path(&format!("{name}-label.wav"));
+        let output_path = temp_path(&format!("{name}-out.wav"));
+        write_test_wav(&input_path, input_channels, 100)?;
+        let mut input = File::open(&input_path).map_err(|source| PipelineError::Io {
+            path: input_path.clone(),
+            source,
+        })?;
+        let output = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&output_path)
+            .map_err(|source| PipelineError::Io {
+                path: output_path.clone(),
+                source,
+            })?;
+        let stream = AudioStreamInfo::new(
+            NonZeroU16::new(input_channels).ok_or(PipelineError::WorkerPanicked)?,
+            NonZeroU32::new(8_000).ok_or(PipelineError::WorkerPanicked)?,
+            NonZeroU16::new(16),
+            Some(100),
+        )
+        .map_err(PipelineError::InvalidDomain)?;
+        let request = AudioFdRequest {
+            item: AudioBatchItem::new(
+                label_path.clone(),
+                label_path.with_extension("out.wav"),
+                AudioInputFormat::Wav,
+                stream,
+            )
+            .map_err(PipelineError::InvalidDomain)?,
+            mode: AudioExecutionMode::CpuWav,
+            options,
+        };
+        let context = ExecutionContext::desktop_default();
+        execute_audio_fd_with_filter(&mut input, &output, &request, filter, &context)?;
+        drop(output);
+        let mut reader =
+            hound::WavReader::open(&output_path).map_err(|err| PipelineError::DecodeFailed {
+                path: output_path.clone(),
+                reason: err.to_string(),
+            })?;
+        let spec = reader.spec();
+        let sample_count = reader.samples::<i16>().count();
+        let _ = std::fs::remove_file(&input_path);
+        let _ = std::fs::remove_file(&output_path);
+        Ok((spec, sample_count))
+    }
+
+    #[test]
+    fn audio_fd_downmixes_before_filtering() -> Result<(), PipelineError> {
+        // Stereo source, mono override: the filter must see the downmixed mono
+        // stream, so a filter that rejects anything but one channel succeeds
+        // only when the downmix runs first.
+        let (spec, samples) = run_audio_fd_with_filter(
+            "downmix-filter",
+            2,
+            channel_override_options(1)?,
+            &ExpectChannelsFilter { expected: 1 },
+        )?;
+        assert_eq!(spec.channels, 1);
+        assert_eq!(samples, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_fd_upmixes_after_filtering() -> Result<(), PipelineError> {
+        // Mono source, stereo override: the filter must still see mono and the
+        // upmix happens after resampling, so the output carries two channels.
+        let (spec, samples) = run_audio_fd_with_filter(
+            "upmix-filter",
+            1,
+            channel_override_options(2)?,
+            &ExpectChannelsFilter { expected: 1 },
+        )?;
+        assert_eq!(spec.channels, 2);
+        assert_eq!(samples, 200);
         Ok(())
     }
 }

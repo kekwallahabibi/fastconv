@@ -49,6 +49,7 @@ mod bmp;
     reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
 )]
 mod budget_observer_test;
+pub mod capabilities;
 pub mod cpu;
 mod decode;
 pub mod fd;
@@ -114,8 +115,10 @@ pub use audio::execute_audio_batch_with_context;
 pub use audio::execute_audio_batch_with_filter;
 pub use audio::execute_audio_batch_with_filter_and_observer;
 pub use audio::execute_audio_batch_with_observer;
+pub use capabilities::compiled_capabilities;
 pub use fd::{
-    AudioFdRequest, ImageFdRequest, VideoRemuxFdRequest, execute_audio_fd, execute_image_fd,
+    AudioFdRequest, ImageFdRequest, VideoRemuxFdRequest, execute_audio_fd,
+    execute_audio_fd_with_filter, execute_image_fd, execute_image_fd_with_filter,
     execute_video_remux_fd,
 };
 pub use filter_hook::{

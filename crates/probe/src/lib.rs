@@ -16,7 +16,7 @@ pub use fd::{
     ValidatedInputFd, ValidatedOutputFd, probe_audio_fd, probe_image_fd, probe_image_with_alpha_fd,
     probe_video_fd, validate_fd_pair,
 };
-pub use frames::prepare_frame_extraction;
+pub use frames::{prepare_frame_extraction, prepare_frame_extraction_with_scale};
 pub use hardware::detect_host_hardware;
 pub use image::{
     ProbedImage, ProbedImageWithAlpha, prepare_image_batch, prepare_image_batch_with_options,
@@ -25,7 +25,8 @@ pub use image::{
 pub use route::{SmartConvertRoute, resolve_smart_convert_route};
 pub use stack::{
     natural_cmp_bytes, natural_cmp_str, prepare_frame_sequence,
-    prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_scale,
+    prepare_frame_sequence_with_hardware, prepare_frame_sequence_with_hardware_and_scale,
+    prepare_frame_sequence_with_scale, probe_stack_source_dimensions,
 };
 pub use video::{
     ExternalAudioRequest, ProbedVideo, RequestedAudioCodec, RequestedVideoCodec,

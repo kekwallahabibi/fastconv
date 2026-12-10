@@ -345,6 +345,9 @@ pub struct TemporalEmission {
     /// source timestamps exactly; duplicates are spaced from this same origin
     /// instead of switching to the absolute output clock.
     explicit_first: Option<(i64, u64)>,
+    /// Optional exclusive end of the emitted window. A frame that would run
+    /// past it keeps only its partial interval instead of being dropped.
+    clip_end_us: Option<i64>,
 }
 
 impl TemporalEmission {
@@ -356,6 +359,7 @@ impl TemporalEmission {
             count,
             output_fps,
             explicit_first: None,
+            clip_end_us: None,
         }
     }
 
@@ -376,7 +380,42 @@ impl TemporalEmission {
             count,
             output_fps,
             explicit_first: Some((pts_us, duration_us)),
+            clip_end_us: None,
         }
+    }
+
+    /// Clips every emitted frame so it ends no later than `end_us` (exclusive).
+    ///
+    /// Used by a trimmed temporal filter: the final frame keeps its partial
+    /// interval instead of being dropped or extending past the trim end, and
+    /// frames that start at or after the boundary are excluded from the
+    /// emission entirely.
+    #[must_use]
+    pub fn with_clip_end(mut self, end_us: i64) -> Self {
+        self.clip_end_us = Some(end_us);
+        // A frame starting at/after the exclusive end has an empty
+        // intersection with the window; keep only the frames that start
+        // inside it.
+        let original_count = self.count;
+        let mut kept = 0;
+        for offset in 0..original_count {
+            if self.timing(offset).pts_us < end_us {
+                kept = offset.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.count = kept;
+        if kept == 1 && original_count > 1 {
+            // The single remaining frame is one step of the multi-frame output
+            // grid, not the whole source frame: use the output interval so the
+            // duration is clipped to the boundary instead of the source length.
+            let interval = u64::try_from(output_pts_us(1, self.output_fps))
+                .unwrap_or(u64::MAX)
+                .max(1);
+            self.explicit_first = self.explicit_first.map(|(pts, _)| (pts, interval));
+        }
+        self
     }
 
     #[must_use]
@@ -403,31 +442,39 @@ impl TemporalEmission {
     #[must_use]
     pub fn timing(self, offset: u32) -> TemporalFrameTiming {
         let index = self.first_index.saturating_add(u64::from(offset));
-        if let Some((first_pts_us, explicit_duration_us)) = self.explicit_first {
-            // All duplicates share the explicit source PTS as their origin.
-            // Deriving later offsets from the absolute output clock would use
-            // a different origin and emit them out of presentation order.
-            let interval_us = u64::try_from(output_pts_us(1, self.output_fps))
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let delta = u128::from(interval_us).saturating_mul(u128::from(offset));
-            let pts_us = first_pts_us.saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
-            let duration_us = if self.count == 1 {
-                explicit_duration_us.max(1)
+        let (pts_us, duration_us) =
+            if let Some((first_pts_us, explicit_duration_us)) = self.explicit_first {
+                // All duplicates share the explicit source PTS as their origin.
+                // Deriving later offsets from the absolute output clock would use
+                // a different origin and emit them out of presentation order.
+                let interval_us = u64::try_from(output_pts_us(1, self.output_fps))
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                let delta = u128::from(interval_us).saturating_mul(u128::from(offset));
+                let pts_us = first_pts_us.saturating_add(i64::try_from(delta).unwrap_or(i64::MAX));
+                let duration_us = if self.count == 1 {
+                    explicit_duration_us.max(1)
+                } else {
+                    interval_us
+                };
+                (pts_us, duration_us)
             } else {
-                interval_us
+                let pts_us = output_pts_us(index, self.output_fps);
+                let next_pts = output_pts_us(index.saturating_add(1), self.output_fps);
+                let duration_us = u64::try_from(next_pts.saturating_sub(pts_us))
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                (pts_us, duration_us)
             };
-            return TemporalFrameTiming {
-                index,
-                pts_us,
-                duration_us,
-            };
-        }
-        let pts_us = output_pts_us(index, self.output_fps);
-        let next_pts = output_pts_us(index.saturating_add(1), self.output_fps);
-        let duration_us = u64::try_from(next_pts.saturating_sub(pts_us))
-            .unwrap_or(u64::MAX)
-            .max(1);
+        // A clipped window keeps the partial final interval: the frame still
+        // starts inside the trim but must not extend past its end.
+        let duration_us = match self.clip_end_us {
+            Some(end) => {
+                let remaining = u64::try_from(end.saturating_sub(pts_us)).unwrap_or(0);
+                duration_us.min(remaining.max(1))
+            }
+            None => duration_us,
+        };
         TemporalFrameTiming {
             index,
             pts_us,
@@ -693,6 +740,14 @@ pub trait AudioPcmFilter: Send + Sync {
     /// Optional wall-clock trim, shared with the video temporal filter.
     fn trim(&self) -> Option<TrimRange> {
         None
+    }
+
+    /// Trim window this filter selects internally, used only to size the
+    /// filter output buffer. Unlike [`Self::trim`] it also reports a trim the
+    /// filter applies inside `push` itself (standalone audio), so a short
+    /// selection of a long file is not rejected for the untrimmed size.
+    fn sizing_trim(&self) -> Option<TrimRange> {
+        self.trim()
     }
 
     /// Whether the filter can retime audio to a caller-supplied speed itself.
@@ -1172,6 +1227,40 @@ pub(crate) mod tests {
                 duration_us: 78_900,
             }
         );
+    }
+
+    #[test]
+    fn clipped_emission_excludes_frames_past_the_boundary_and_keeps_the_partial_interval() {
+        let fps = RationalFps::new(10, 1).unwrap_or(RationalFps { num: 10, den: 1 });
+        // Five 100 ms frames on the output grid, clipped at 450 ms: every frame
+        // starts inside the window and the last keeps its 50 ms partial interval.
+        let emission = TemporalEmission::new(0, 5, fps).with_clip_end(450_000);
+        let timings: Vec<TemporalFrameTiming> = emission.iter().collect();
+        assert_eq!(timings.len(), 5);
+        assert_eq!(timings[4].pts_us, 400_000);
+        assert_eq!(timings[4].duration_us, 50_000);
+
+        // A frame starting at or after the exclusive boundary is not emitted.
+        assert_eq!(
+            TemporalEmission::new(0, 3, fps)
+                .with_clip_end(250_000)
+                .count(),
+            3
+        );
+        assert_eq!(
+            TemporalEmission::new(0, 3, fps)
+                .with_clip_end(150_000)
+                .count(),
+            2
+        );
+
+        // When a multi-frame emission collapses to one frame, its duration is
+        // the output interval clipped to the boundary, not the whole source
+        // frame duration.
+        let emission =
+            TemporalEmission::with_explicit(0, 5, fps, 0, 1_000_000).with_clip_end(50_000);
+        assert_eq!(emission.count(), 1);
+        assert_eq!(emission.timing(0).duration_us, 50_000);
     }
 
     #[test]

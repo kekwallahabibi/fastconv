@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod budget;
+pub mod capabilities;
 pub mod filters;
 pub mod frames;
 pub mod hardware;
@@ -20,6 +21,7 @@ pub use budget::{
     DEFAULT_MAX_DECODED_VIDEO_FRAME_POOL_BYTES, DEFAULT_MAX_HEAVY_IMAGE_WORKERS,
     DEFAULT_MAX_SCRATCH_BYTES, ResourceBudget,
 };
+pub use capabilities::CompiledCapabilities;
 pub use filters::{
     AudioFilterChain, AudioSpeedMode, CropSpec, FilterError, FlipAxis, FpsMode, ImageFilterChain,
     PadRect, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle, ScaleSpec, SpeedFactor,
@@ -160,6 +162,11 @@ pub enum DomainError {
         codec: VideoCodec,
         backend: HardwareBackend,
         reason: String,
+    },
+    /// A loop count was requested for an output container that cannot store
+    /// one. This is a malformed request, not an unsupported build/backend.
+    LoopCountRequiresAnimation {
+        format: VideoContainerFormat,
     },
     InvalidVideoQuality {
         value: u8,
@@ -512,6 +519,11 @@ impl fmt::Display for DomainError {
             } => write!(
                 f,
                 "backend '{backend}' cannot encode video codec '{codec}': {reason}"
+            ),
+            Self::LoopCountRequiresAnimation { format } => write!(
+                f,
+                "a loop count applies to animation outputs only, not .{}; drop it or target gif/webp/apng/jxl/avif/heic",
+                format.extension()
             ),
             Self::InvalidVideoQuality { value, max } => {
                 write!(f, "video quality must be in 0..={max}, got {value}")

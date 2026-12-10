@@ -3044,6 +3044,18 @@ fn reject_disabled_video_output(
     reject_disabled_video_input(path, format)
 }
 
+/// Rejects a loop count for a non-animation container before any target
+/// directory is created or source probed.
+fn reject_loop_for_video_container(
+    loop_count: Option<AnimationLoop>,
+    format: VideoContainerFormat,
+) -> Result<(), ProbeError> {
+    if loop_count.is_some() && !format.is_animation() {
+        return Err(DomainError::LoopCountRequiresAnimation { format }.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn probe_video_opened(
     path: &Path,
     mut file: File,
@@ -3112,7 +3124,6 @@ fn resolve_single_target(
             .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'));
     if target_is_dir {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
-        reject_disabled_video_output(target, format)?;
         let stem = source
             .file_stem()
             .ok_or_else(|| invalid_video(source, "source path has no file stem"))?;
@@ -3142,7 +3153,8 @@ fn resolve_single_target(
             expected: explicit.extension(),
         });
     }
-    reject_disabled_video_output(target, inferred)?;
+    // The caller checks feature availability after validating options that
+    // depend only on the resolved format (e.g. a loop count on a video target).
     Ok((target.to_path_buf(), inferred))
 }
 
@@ -3396,6 +3408,7 @@ pub fn prepare_video_batch(
     }
 
     let (resolved_target, format) = resolve_single_target(source, target, to, REMUX_TARGETS)?;
+    reject_disabled_video_output(target, format)?;
     if !format.supports_remux() {
         return Err(ProbeError::UnsupportedTargetFormat {
             path: resolved_target,
@@ -3482,6 +3495,7 @@ pub struct VideoTranscodeOptions {
     rate_control: Option<VideoRateControl>,
     audio: AudioEncodeOptions,
     external_audio: Option<ExternalAudioRequest>,
+    loop_count: Option<fastconv_domain::AnimationLoop>,
 }
 
 impl VideoTranscodeOptions {
@@ -3491,6 +3505,7 @@ impl VideoTranscodeOptions {
             rate_control,
             audio,
             external_audio: None,
+            loop_count: None,
         }
     }
 
@@ -3507,7 +3522,15 @@ impl VideoTranscodeOptions {
             rate_control,
             audio: AudioEncodeOptions::new(None, None, None),
             external_audio: None,
+            loop_count: None,
         }
+    }
+
+    /// Attaches an explicit animation loop count to every planned item.
+    #[must_use]
+    pub const fn with_loop_count(mut self, loop_count: fastconv_domain::AnimationLoop) -> Self {
+        self.loop_count = Some(loop_count);
+        self
     }
 
     /// Attaches an external audio track to this single-file transcode request.
@@ -3530,6 +3553,11 @@ impl VideoTranscodeOptions {
     #[must_use]
     pub fn external_audio(&self) -> Option<&ExternalAudioRequest> {
         self.external_audio.as_ref()
+    }
+
+    #[must_use]
+    pub const fn loop_count(&self) -> Option<fastconv_domain::AnimationLoop> {
+        self.loop_count
     }
 }
 
@@ -3696,6 +3724,7 @@ pub fn prepare_video_transcode_batch_with_options(
     let mut specs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let output_format = if source_meta.is_dir() {
         let format = to.ok_or_else(ProbeError::requires_to_for_video_directory)?;
+        reject_loop_for_video_container(options.loop_count(), format)?;
         reject_disabled_video_output(target, format)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
         if !target.is_dir() {
@@ -3737,6 +3766,11 @@ pub fn prepare_video_transcode_batch_with_options(
     } else if source_meta.is_file() {
         let (resolved, format) = resolve_single_target(source, target, to, VIDEO_TARGETS)?;
         validate_explicit_codecs_for_container(video_codec, audio_codec, format)?;
+        // The loop option is invalid for any video container regardless of
+        // which output features this build has, so check it before the feature
+        // gate; a .ts request without a loop still reports FeatureDisabled.
+        reject_loop_for_video_container(options.loop_count(), format)?;
+        reject_disabled_video_output(target, format)?;
         specs.push((source.to_path_buf(), resolved));
         format
     } else {
@@ -3914,7 +3948,7 @@ pub fn prepare_video_transcode_batch_with_options(
             decode_backend
         };
         let decode_mode = resolved_backend.resolve(source_codec, video_action.backend())?;
-        items.push(VideoTranscodeItem::with_external_audio(
+        let mut item = VideoTranscodeItem::with_external_audio(
             input,
             output,
             probed.format,
@@ -3924,7 +3958,11 @@ pub fn prepare_video_transcode_batch_with_options(
             item_audio_action,
             decode_mode,
             external_track,
-        )?);
+        )?;
+        if let Some(loop_count) = options.loop_count() {
+            item = item.with_loop_count(loop_count)?;
+        }
+        items.push(item);
     }
     Ok(VideoTranscodePlan::new(items, threads)?)
 }

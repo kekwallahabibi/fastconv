@@ -4356,13 +4356,14 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
     let decode_packets = select_packets_for_presentation_edit(track.presentation_edit, &packets);
 
     // Loop count and alpha support were validated at the probe boundary;
-    // plain video sources keep infinite playback and opaque pixels.
+    // plain video sources keep infinite playback and opaque pixels. An
+    // explicit per-item override (from --loop) wins over source metadata.
     let animation: AnimationMeta = item
         .streams()
         .iter()
         .find_map(fastconv_domain::VideoStreamInfo::animation)
         .unwrap_or_default();
-    let loop_count = animation.loop_count();
+    let loop_count = item.loop_count().unwrap_or(animation.loop_count());
 
     let staging = StagingTarget::create_with_handle(target, tag)?;
     // An inactive temporal filter must not rewrite the source's presentation
