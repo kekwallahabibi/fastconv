@@ -329,6 +329,7 @@ fun FxSheet(
 fun EncodingSheet(
     options: ConvertOptions,
     capabilities: FfiCompiledCapabilities,
+    opusTarget: Boolean,
     onUpdate: ((ConvertOptions) -> ConvertOptions) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -421,6 +422,8 @@ fun EncodingSheet(
                 listOf(44_100u, 48_000u).forEach { rate ->
                     FilterChip(
                         selected = options.audioSampleRate == rate,
+                        // Opus only encodes 48 kHz.
+                        enabled = rate != 44_100u || !opusTarget,
                         onClick = { onUpdate { it.copy(audioSampleRate = rate) } },
                         label = { Text(sampleRateLabel(rate)) },
                     )

@@ -58,6 +58,9 @@ class ConvertQueueStore(initial: ConvertQueueState = ConvertQueueState()) {
     fun setTarget(id: String, format: String?): Boolean = updateJob(id) { job ->
         when {
             !job.canChangeTarget -> job
+            // Applying the current target again (sheet Apply, global Apply)
+            // must not drop a completed job's result.
+            job.targetFormat == format -> job
             // Retargeting a finished job must not keep its old output around:
             // the stored URIs would no longer match targetFormat (wrong MIME
             // type for Open/Share). Put it back in the queue instead.

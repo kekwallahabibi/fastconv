@@ -124,9 +124,12 @@ fun AdaptiveNavigationShell(
     val currentRoute = backStackEntry?.destination?.route ?: FastconvDestination.CONVERT.route
 
     // A warm share must land on the workspace that consumes it, whichever tab
-    // the user left open.
-    LaunchedEffect(sharedIntake.sequence) {
-        if (sharedIntake.items.isNotEmpty() && currentRoute != FastconvDestination.CONVERT.route) {
+    // the user left open. Key on the restored route too: after rotation the
+    // back stack is initially null, and a pending share must still navigate
+    // once the real route arrives.
+    LaunchedEffect(sharedIntake.sequence, backStackEntry?.destination?.route) {
+        val route = backStackEntry?.destination?.route ?: return@LaunchedEffect
+        if (sharedIntake.items.isNotEmpty() && route != FastconvDestination.CONVERT.route) {
             navController.navigate(FastconvDestination.CONVERT.route) {
                 popUpTo(navController.graph.findStartDestination().id) { saveState = true }
                 launchSingleTop = true

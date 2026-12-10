@@ -158,6 +158,10 @@ fun ConvertRoute(
         EncodingSheet(
             options = state.options,
             capabilities = viewModel.capabilities,
+            opusTarget = state.jobs.any { job ->
+                val target = job.targetFormat
+                target != null && TargetFormatResolver.canonicalFormat(target) == "opus"
+            },
             onUpdate = viewModel::updateOptions,
             onDismiss = { showEncodingSheet = false },
         )
@@ -263,6 +267,9 @@ private fun ConvertTopBar(summary: QueueStatusSummary, onAddMedia: () -> Unit) {
         ) {
             TonalStatusPill(
                 label = statusPillLabel(summary),
+                // Weighted so a long, wrapping status can never push the
+                // trailing action off-screen.
+                modifier = Modifier.weight(1f, fill = false),
                 tone = summary.tone.toStatusTone(),
             )
             // The empty state has its own big action; once the queue is

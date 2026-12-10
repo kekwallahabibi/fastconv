@@ -89,10 +89,13 @@ object ConversionRequestFactory {
             bitrateOnly -> DEFAULT_AAC_BITRATE_KBPS
             else -> null
         }
-        val audioOptions = if (options.audioSampleRate == null && effectiveBitrate == null) {
+        // Opus only encodes 48 kHz; the UI disables 44.1 kHz for it, and this
+        // guard also covers a target changed after the rate was picked.
+        val sampleRate = if (canonical == "opus") 48_000u else options.audioSampleRate
+        val audioOptions = if (sampleRate == null && effectiveBitrate == null) {
             null
         } else {
-            AudioOptions(sampleRate = options.audioSampleRate, bitrateKbps = effectiveBitrate)
+            AudioOptions(sampleRate = sampleRate, bitrateKbps = effectiveBitrate)
         }
         return ConversionRequest.ConvertAudio(
             source = source,
