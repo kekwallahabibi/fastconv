@@ -52,10 +52,30 @@ class ColorContrastTest {
 
     @Test
     fun `translucent foreground is composited over the background`() {
+        // sRGB colors store 8-bit channels, so the effective alpha is 128/255
+        // rather than exactly 0.5; the expected gray must use the same value.
         val translucentBlack = Color.Black.copy(alpha = 0.5f)
-        val composited = ColorContrast(translucentBlack, Color.White).ratio
-        val opaqueMidGray = ColorContrast(Color(0.5f, 0.5f, 0.5f), Color.White).ratio
-        assertFloatEquals(opaqueMidGray, composited, 0.01f)
+        val expectedGray = 1f - translucentBlack.alpha
+        assertFloatEquals(
+            ColorContrast(Color(expectedGray, expectedGray, expectedGray), Color.White).ratio,
+            ColorContrast(translucentBlack, Color.White).ratio,
+            0.001f,
+        )
+
+        val translucentTeal = Color(0.1f, 0.6f, 0.7f).copy(alpha = 0.4f)
+        val background = Color(0.8f, 0.2f, 0.3f)
+        val alpha = translucentTeal.alpha
+        val inverse = 1f - alpha
+        val expectedComposite = Color(
+            red = translucentTeal.red * alpha + background.red * inverse,
+            green = translucentTeal.green * alpha + background.green * inverse,
+            blue = translucentTeal.blue * alpha + background.blue * inverse,
+        )
+        assertFloatEquals(
+            ColorContrast(expectedComposite, background).ratio,
+            ColorContrast(translucentTeal, background).ratio,
+            0.001f,
+        )
     }
 
     @Test
