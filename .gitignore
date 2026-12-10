@@ -28,6 +28,14 @@
 *.profdata
 *.log
 
+# Android build outputs and generated sources (apps/android)
+/apps/android/.gradle
+/apps/android/local.properties
+/apps/android/**/build/
+/apps/android/app/src/main/jniLibs/
+/apps/android/app/src/main/java/uniffi/
+/apps/android/gradle/wrapper/gradle-wrapper.jar
+
 # OS and editor metadata
 .DS_Store
 Thumbs.db

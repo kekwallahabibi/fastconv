@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">fastconv</string>
+    <string name="conversion_channel_name">Conversions</string>
+    <string name="conversion_channel_description">Progress of media conversions running in the background</string>
+    <string name="conversion_notification_title">Converting media</string>
+    <string name="conversion_notification_preparing">Preparing…</string>
+    <string name="conversion_notification_committing">Saving result…</string>
+    <string name="cancel">Cancel</string>
+    <string name="main_title">fastconv</string>
+    <string name="main_subtitle">Rust media conversion engine</string>
+    <string name="main_capabilities">Compiled capabilities</string>
+    <string name="main_hardware">Detected hardware</string>
+    <string name="main_budget">Resource budget</string>
+    <string name="main_profile">Profile: %1$s</string>
+    <string name="main_cpu">CPU: %1$s (%2$s)</string>
+    <string name="main_no_backends">No GPU backends detected</string>
+    <string name="main_worker_budget">Heavy image workers: %1$d</string>
+    <string name="main_scratch_budget">Scratch cap: %1$d MiB</string>
+    <string name="main_loading">Loading native capabilities…</string>
+    <string name="main_native_error">Native engine unavailable: %1$s</string>
+</resources>

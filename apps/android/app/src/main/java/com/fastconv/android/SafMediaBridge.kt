@@ -1,0 +1,351 @@
+package com.fastconv.android
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.fastconv_ffi.FfiMediaEndpoint
+import uniffi.fastconv_ffi.FfiMediaInfo
+import uniffi.fastconv_ffi.FfiResourceBudget
+import java.io.File
+import java.io.IOException
+import java.util.UUID
+
+/**
+ * Bridges Storage Access Framework documents to the native engine.
+ *
+ * Routing is a pure decision ([SafRoutingPolicy]); this class only carries it
+ * out:
+ * - direct descriptors stay open for the whole FFI call and are always closed
+ *   in `finally` blocks;
+ * - staged requests copy inputs into an exclusive app-cache transaction and
+ *   write back only after the native call succeeded;
+ * - the target descriptor is opened `"rw"`, never `"rwt"`, so a rejected
+ *   request cannot truncate the user's document before Rust validates it.
+ */
+class SafMediaBridge(
+    private val context: Context,
+    private val engine: FastconvEngine,
+    private val stagingRoot: File = File(context.cacheDir, STAGING_DIRECTORY),
+    private val maxStagedBytes: Long = DEFAULT_MAX_STAGED_BYTES,
+    private val newJobId: () -> String = { UUID.randomUUID().toString() },
+) : ConversionMediaExecutor {
+
+    private val resolver: ContentResolver get() = context.contentResolver
+
+    /** Probes a document through its descriptor; probing never stages. */
+    suspend fun probeMedia(source: MediaRef): FfiMediaInfo = withContext(Dispatchers.IO) {
+        val uri = Uri.parse(source.uri)
+        openDescriptor(uri, "r").use { descriptor ->
+            engine.probeMedia(FfiMediaEndpoint.Fd(descriptor.fd, displayName(source, uri)))
+        }
+    }
+
+    override suspend fun execute(
+        request: ConversionRequest,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver,
+        onPhase: (ExecutionPhase) -> Unit,
+    ): ConversionOutcome = withContext(Dispatchers.IO) {
+        for (source in request.sources) {
+            // Compare canonical file:// paths too: `dir/../out.png` or a
+            // symlinked alias is the same document as the target.
+            if (sameDocument(source.uri, request.target.uri)) {
+                throw FastconvFailure.InvalidArgument(
+                    "source and target must be different documents: ${request.target.uri}",
+                )
+            }
+        }
+        when (SafRoutingPolicy.decide(request)) {
+            IoRoutingDecision.DirectFd ->
+                executeDirect(request, budget, observer, onPhase)
+            IoRoutingDecision.StagedFile ->
+                executeStagedFile(request, budget, observer, onPhase)
+            IoRoutingDecision.StagedDirectory ->
+                executeStagedDirectory(request, budget, observer, onPhase)
+            IoRoutingDecision.StagedMultiInput ->
+                executeStagedMultiInput(request, budget, observer, onPhase)
+        }
+    }
+
+    private suspend fun executeDirect(
+        request: ConversionRequest,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver,
+        onPhase: (ExecutionPhase) -> Unit,
+    ): ConversionOutcome {
+        onPhase(ExecutionPhase.RUNNING)
+        val sourceRef = request.sources.first()
+        val sourceUri = Uri.parse(sourceRef.uri)
+        val targetUri = Uri.parse(request.target.uri)
+        return openDescriptor(sourceUri, "r").use { sourceDescriptor ->
+            openDescriptor(targetUri, "rw").use { targetDescriptor ->
+                val message = callNative(
+                    request = request,
+                    sourceEndpoint = FfiMediaEndpoint.Fd(
+                        sourceDescriptor.fd,
+                        displayName(sourceRef, sourceUri),
+                    ),
+                    targetEndpoint = FfiMediaEndpoint.Fd(
+                        targetDescriptor.fd,
+                        displayName(request.target, targetUri),
+                    ),
+                    targetPath = null,
+                    outputDir = null,
+                    stackSources = null,
+                    budget = budget,
+                    observer = observer,
+                )
+                ConversionOutcome(message, listOf(targetUri.toString()))
+            }
+        }
+    }
+
+    private suspend fun executeStagedFile(
+        request: ConversionRequest,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver,
+        onPhase: (ExecutionPhase) -> Unit,
+    ): ConversionOutcome {
+        onPhase(ExecutionPhase.STAGING)
+        return AtomicStagingTransaction(jobStagingRoot(), maxStagedBytes, observer::isCancelled).use { staging ->
+            val source = request.sources.first()
+            val input = staging.stageFile("input-${sanitizeDisplayName(source.displayName, "input")}")
+            stageSource(staging, source, input)
+            val output = staging.stageFile("output-${sanitizeDisplayName(request.target.displayName, "output")}")
+
+            onPhase(ExecutionPhase.RUNNING)
+            val message = callNative(
+                request = request,
+                sourceEndpoint = FfiMediaEndpoint.Path(input.absolutePath),
+                targetEndpoint = FfiMediaEndpoint.Path(output.absolutePath),
+                targetPath = null,
+                outputDir = null,
+                stackSources = null,
+                budget = budget,
+                observer = observer,
+            )
+            ensureNotCancelled(observer)
+
+            onPhase(ExecutionPhase.COMMITTING)
+            val targetUri = Uri.parse(request.target.uri)
+            val targetName = displayName(request.target, targetUri)
+            val mimeType = mimeTypeFor(formatOf(request), targetName)
+            var written: Uri? = null
+            staging.commit {
+                written = SafTargetWriter(context).writeFile(targetUri, output, targetName, mimeType)
+            }
+            ConversionOutcome(message, listOfNotNull(written?.toString()))
+        }
+    }
+
+    private suspend fun executeStagedDirectory(
+        request: ConversionRequest,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver,
+        onPhase: (ExecutionPhase) -> Unit,
+    ): ConversionOutcome {
+        onPhase(ExecutionPhase.STAGING)
+        return AtomicStagingTransaction(jobStagingRoot(), maxStagedBytes, observer::isCancelled).use { staging ->
+            val source = request.sources.first()
+            val input = staging.stageFile("input-${sanitizeDisplayName(source.displayName, "input")}")
+            stageSource(staging, source, input)
+            val framesDirectory = staging.stageDirectory("frames")
+
+            onPhase(ExecutionPhase.RUNNING)
+            val message = callNative(
+                request = request,
+                sourceEndpoint = FfiMediaEndpoint.Path(input.absolutePath),
+                targetEndpoint = null,
+                targetPath = null,
+                outputDir = framesDirectory.absolutePath,
+                stackSources = null,
+                budget = budget,
+                observer = observer,
+            )
+            ensureNotCancelled(observer)
+
+            onPhase(ExecutionPhase.COMMITTING)
+            val frames = framesDirectory.listFiles()
+                ?.filter { it.isFile }
+                ?.sortedBy { it.name }
+                .orEmpty()
+            val format = formatOf(request)
+            var written: List<Uri> = emptyList()
+            staging.commit {
+                written = SafTargetWriter(context).writeDirectory(
+                    Uri.parse(request.target.uri),
+                    frames,
+                    { file -> mimeTypeFor(format, file.name) },
+                )
+            }
+            ConversionOutcome(message, written.map { it.toString() })
+        }
+    }
+
+    private suspend fun executeStagedMultiInput(
+        request: ConversionRequest,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver,
+        onPhase: (ExecutionPhase) -> Unit,
+    ): ConversionOutcome {
+        onPhase(ExecutionPhase.STAGING)
+        return AtomicStagingTransaction(jobStagingRoot(), maxStagedBytes, observer::isCancelled).use { staging ->
+            val stagedSources = request.sources.mapIndexed { index, source ->
+                val file = staging.stageFile(
+                    "input-$index-${sanitizeDisplayName(source.displayName, "input")}",
+                )
+                stageSource(staging, source, file)
+                file.absolutePath
+            }
+            val output = staging.stageFile("output-${sanitizeDisplayName(request.target.displayName, "output")}")
+
+            onPhase(ExecutionPhase.RUNNING)
+            val message = callNative(
+                request = request,
+                sourceEndpoint = null,
+                targetEndpoint = null,
+                targetPath = output.absolutePath,
+                outputDir = null,
+                stackSources = stagedSources,
+                budget = budget,
+                observer = observer,
+            )
+            ensureNotCancelled(observer)
+
+            onPhase(ExecutionPhase.COMMITTING)
+            val targetUri = Uri.parse(request.target.uri)
+            val targetName = displayName(request.target, targetUri)
+            val mimeType = mimeTypeFor(formatOf(request), targetName)
+            var written: Uri? = null
+            staging.commit {
+                written = SafTargetWriter(context).writeFile(targetUri, output, targetName, mimeType)
+            }
+            ConversionOutcome(message, listOfNotNull(written?.toString()))
+        }
+    }
+
+    private suspend fun callNative(
+        request: ConversionRequest,
+        sourceEndpoint: FfiMediaEndpoint?,
+        targetEndpoint: FfiMediaEndpoint?,
+        targetPath: String?,
+        outputDir: String?,
+        stackSources: List<String>?,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver?,
+    ): String = when (request) {
+        is ConversionRequest.ConvertImage -> engine.convertImage(
+            source = requireEndpoint(sourceEndpoint, "source"),
+            target = requireEndpoint(targetEndpoint, "target"),
+            format = request.format,
+            quality = request.quality,
+            lossless = request.lossless,
+            budget = budget,
+            observer = observer,
+        )
+        is ConversionRequest.ConvertAudio -> engine.convertAudio(
+            source = requireEndpoint(sourceEndpoint, "source"),
+            target = requireEndpoint(targetEndpoint, "target"),
+            format = request.format,
+            codec = request.codec,
+            quality = request.quality,
+            options = request.options?.toFfi(),
+            budget = budget,
+            observer = observer,
+        )
+        is ConversionRequest.RemuxVideo -> engine.remuxVideo(
+            source = requireEndpoint(sourceEndpoint, "source"),
+            target = requireEndpoint(targetEndpoint, "target"),
+            format = request.format,
+            budget = budget,
+            observer = observer,
+        )
+        is ConversionRequest.TranscodeVideo -> engine.transcodeVideo(
+            source = requireEndpoint(sourceEndpoint, "source"),
+            target = requireEndpoint(targetEndpoint, "target"),
+            format = request.format,
+            vcodec = request.vcodec,
+            acodec = request.acodec,
+            quality = request.quality,
+            vbitrate = request.vbitrate,
+            backendName = request.backendName,
+            hwdecode = request.hwdecode,
+            budget = budget,
+            observer = observer,
+        )
+        is ConversionRequest.ExtractFrames -> engine.extractFrames(
+            source = requireEndpoint(sourceEndpoint, "source"),
+            outputDir = requireNotNull(outputDir) { "frame extraction requires an output directory" },
+            format = request.format,
+            quality = request.quality,
+            every = request.every,
+            fps = request.fps,
+            start = request.start,
+            end = request.end,
+            budget = budget,
+            observer = observer,
+        )
+        is ConversionRequest.StackImages -> engine.stackImages(
+            sources = requireNotNull(stackSources) { "stacking requires staged sources" },
+            target = requireNotNull(targetPath) { "stacking requires a target path" },
+            fps = request.fps,
+            format = request.format,
+            vcodec = request.vcodec,
+            quality = request.quality,
+            loopCount = request.loopCount,
+            backendName = request.backendName,
+            budget = budget,
+            observer = observer,
+        )
+    }
+
+    private fun stageSource(staging: AtomicStagingTransaction, source: MediaRef, target: File) {
+        val uri = Uri.parse(source.uri)
+        val input = resolver.openInputStream(uri)
+            ?: throw IOException("cannot open input stream for $uri")
+        input.use { staging.copyInto(it, target) }
+    }
+
+    private fun openDescriptor(uri: Uri, mode: String): ParcelFileDescriptor =
+        resolver.openFileDescriptor(uri, mode)
+            ?: throw IOException("cannot open '$mode' descriptor for $uri")
+
+    private fun displayName(ref: MediaRef, uri: Uri): String {
+        val queried = resolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+        return sanitizeDisplayName(queried ?: ref.displayName ?: uri.lastPathSegment, "media")
+    }
+
+    private fun jobStagingRoot(): File = File(stagingRoot, "job-${newJobId()}")
+
+    private fun requireEndpoint(endpoint: FfiMediaEndpoint?, role: String): FfiMediaEndpoint =
+        requireNotNull(endpoint) { "$role endpoint missing for this operation" }
+
+    private fun ensureNotCancelled(observer: ConversionObserver) {
+        if (observer.isCancelled()) {
+            throw CancellationException("conversion cancelled before write-back")
+        }
+    }
+
+    private fun formatOf(request: ConversionRequest): String? = when (request) {
+        is ConversionRequest.ConvertImage -> request.format
+        is ConversionRequest.ConvertAudio -> request.format
+        is ConversionRequest.RemuxVideo -> request.format
+        is ConversionRequest.TranscodeVideo -> request.format
+        is ConversionRequest.ExtractFrames -> request.format
+        is ConversionRequest.StackImages -> request.format
+    }
+
+    companion object {
+        const val STAGING_DIRECTORY = "fastconv-staging"
+
+        /** Staging is app-cache space; 512 MiB bounds a single job's disk use. */
+        const val DEFAULT_MAX_STAGED_BYTES = 512L * 1024 * 1024
+    }
+}
