@@ -121,6 +121,13 @@ class ConversionForegroundService : Service() {
                 if (isActive(coordinator.state.value)) {
                     updateNotification(coordinator.state.value)
                 } else {
+                    // Publish a terminal state for this request first: a batch
+                    // coroutine waiting on it must never hang when the service
+                    // refuses the job and stops.
+                    runtimeState.value = ConversionState.Failed(
+                        request,
+                        FastconvFailure.Pipeline("Conversion service could not accept request"),
+                    )
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }

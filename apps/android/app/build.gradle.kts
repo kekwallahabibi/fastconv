@@ -84,3 +84,11 @@ dependencies {
     // Host-JVM tests need the plain jar, not the Android AAR.
     testImplementation(libs.jna)
 }
+
+// Full assertion messages and stack traces on CI test failures; the default
+// SHORT format only prints "AssertionError at File.kt:line".
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}

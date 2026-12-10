@@ -128,7 +128,11 @@ class AtomicStagingTransaction(
         closed = true
         val existed = stagingRoot.exists()
         val removed = stagingRoot.deleteRecursively()
-        if (existed && !removed && stagingRoot.exists()) {
+        // After commit the output is already published: a cleanup failure must
+        // not turn a successful conversion into a failure. The staging root
+        // lives in the cache directory, so the OS reclaims it anyway. Before
+        // commit the rollback is the only cleanup, so its failure must surface.
+        if (!committed && existed && !removed && stagingRoot.exists()) {
             throw IOException("failed to clean staging directory: $stagingRoot")
         }
     }

@@ -1,0 +1,221 @@
+package com.fastconv.android.ui.convert
+
+import uniffi.fastconv_ffi.FfiCompiledCapabilities
+
+/** Codec family of one selectable target. */
+enum class FormatFamily {
+    IMAGE,
+    AUDIO,
+    VIDEO,
+}
+
+/** One target format offered by the compiled build. */
+data class TargetFormatOption(
+    val id: String,
+    val label: String,
+    val family: FormatFamily,
+    /** True when a video source is demuxed and only its audio track kept. */
+    val extractsAudioFromVideo: Boolean = false,
+)
+
+/** Grouped capability highlight for the empty state. */
+data class FormatHighlight(
+    val family: FormatFamily,
+    val formats: List<String>,
+)
+
+/**
+ * Single source of truth for target formats.
+ *
+ * Every list is derived strictly from [FfiCompiledCapabilities]; the UI never
+ * hard-codes a codec that the native build does not contain.
+ */
+object TargetFormatResolver {
+
+    private val formatLabels = mapOf(
+        "png" to "PNG",
+        "jpeg" to "JPEG",
+        "jpg" to "JPEG",
+        "webp" to "WebP",
+        "gif" to "GIF",
+        "bmp" to "BMP",
+        "qoi" to "QOI",
+        "tiff" to "TIFF",
+        "jxl" to "JXL",
+        "avif" to "AVIF",
+        "heic" to "HEIC",
+        "ico" to "ICO",
+        "pnm" to "PNM",
+        "wav" to "WAV",
+        "wave" to "WAV",
+        "flac" to "FLAC",
+        "opus" to "OPUS",
+        "ogg" to "OGG",
+        "mp3" to "MP3",
+        "aac" to "AAC",
+        "m4a" to "M4A",
+        "aiff" to "AIFF",
+        "alac" to "ALAC",
+        "mp4" to "MP4",
+        "mkv" to "MKV",
+        "webm" to "WebM",
+        "mov" to "MOV",
+        "avi" to "AVI",
+        "ts" to "TS",
+    )
+
+    /** Normalizes aliases (`jpg`/`jpeg`, `wave`/`wav`) and casing. */
+    fun canonicalFormat(format: String): String = format
+        .trim()
+        .lowercase()
+        .removePrefix(".")
+        .let {
+            when (it) {
+                "jpg" -> "jpeg"
+                "wave" -> "wav"
+                else -> it
+            }
+        }
+
+    /** Short label used on chips and sheets. */
+    fun conciseLabel(format: String): String {
+        val canonical = canonicalFormat(format)
+        return formatLabels[canonical] ?: canonical.uppercase()
+    }
+
+    fun optionsFor(
+        kind: MediaKind?,
+        capabilities: FfiCompiledCapabilities,
+    ): List<TargetFormatOption> = when (kind) {
+        MediaKind.IMAGE -> capabilities.imageOutputs.map { imageOption(it) }
+        MediaKind.AUDIO -> capabilities.audioOutputs.map { audioOption(it) }
+        MediaKind.VIDEO -> {
+            // A container offered by both lists must stay a video target: a
+            // duplicate audio-extraction entry would make isAudioExtraction
+            // ambiguous for the same id (and show the format twice).
+            val videoOptions = capabilities.videoContainers.map { videoOption(it) }
+            val videoFormats = videoOptions.map { it.id }.toSet()
+            videoOptions + capabilities.audioOutputs
+                .map { audioOption(it, extractsAudioFromVideo = true) }
+                .filterNot { it.id in videoFormats }
+        }
+        null -> emptyList()
+    }
+
+    /** Union offered by the dock's global target sheet. */
+    fun globalOptions(capabilities: FfiCompiledCapabilities): List<TargetFormatOption> {
+        val all = capabilities.imageOutputs.map { imageOption(it) } +
+            capabilities.videoContainers.map { videoOption(it) } +
+            capabilities.audioOutputs.map { audioOption(it) }
+        return all.distinctBy { it.id }
+    }
+
+    /**
+     * Smart default: keep the source format when the build supports it,
+     * otherwise the first format of the source's own family. Video never
+     * defaults to audio extraction.
+     */
+    fun defaultTargetFor(
+        kind: MediaKind?,
+        sourceFormat: String?,
+        displayName: String,
+        capabilities: FfiCompiledCapabilities,
+    ): String? {
+        val options = optionsFor(kind, capabilities).filterNot { it.extractsAudioFromVideo }
+        if (options.isEmpty()) return null
+        // Probe formats are codec names ("Vorbis"), not container ids ("ogg"):
+        // try the file extension as a second candidate before falling back.
+        val candidates = buildList {
+            sourceFormat?.takeIf { it.isNotBlank() }?.let(::add)
+            val extension = displayName.substringAfterLast('.', "")
+            if (extension.isNotBlank()) add(extension)
+        }.map(::canonicalFormat)
+        val match = candidates.firstNotNullOfOrNull { candidate ->
+            options.firstOrNull { canonicalFormat(it.id) == candidate }
+        }
+        return (match ?: options.first()).id
+    }
+
+    /** Family of an explicit format in this build, or null when unknown. */
+    fun familyOf(format: String?, capabilities: FfiCompiledCapabilities): FormatFamily? {
+        val canonical = format?.let(::canonicalFormat) ?: return null
+        return when {
+            capabilities.imageOutputs.any { canonicalFormat(it) == canonical } -> FormatFamily.IMAGE
+            capabilities.videoContainers.any { canonicalFormat(it) == canonical } -> FormatFamily.VIDEO
+            capabilities.audioOutputs.any { canonicalFormat(it) == canonical } -> FormatFamily.AUDIO
+            else -> null
+        }
+    }
+
+    /** True when converting this source to [format] would drop the video. */
+    fun isAudioExtraction(
+        kind: MediaKind?,
+        format: String?,
+        capabilities: FfiCompiledCapabilities,
+    ): Boolean {
+        if (kind != MediaKind.VIDEO || format == null) return false
+        val canonical = canonicalFormat(format)
+        val isAudio = capabilities.audioOutputs.any { canonicalFormat(it) == canonical }
+        val isVideo = capabilities.videoContainers.any { canonicalFormat(it) == canonical }
+        return isAudio && !isVideo
+    }
+
+    /**
+     * Whether the warm warning banner must be visible. Passing the pending
+     * selection covers the sheet before it is applied; passing null evaluates
+     * the already queued targets. A non-audio format clears the warning.
+     */
+    fun shouldWarnAudioExtraction(
+        jobs: List<ConvertJob>,
+        pendingFormat: String?,
+        capabilities: FfiCompiledCapabilities,
+    ): Boolean {
+        if (pendingFormat != null) {
+            return jobs.any { job ->
+                job.kind == MediaKind.VIDEO &&
+                    isAudioExtraction(job.kind, pendingFormat, capabilities)
+            }
+        }
+        return jobs.any { job ->
+            isAudioExtraction(job.kind, job.targetFormat, capabilities)
+        }
+    }
+
+    /** Capability highlights for the empty state, grouped and bounded. */
+    fun highlights(
+        capabilities: FfiCompiledCapabilities,
+        limitPerFamily: Int = 4,
+    ): List<FormatHighlight> = listOfNotNull(
+        capabilities.imageOutputs.takeIf { it.isNotEmpty() }?.let {
+            FormatHighlight(FormatFamily.IMAGE, it.take(limitPerFamily).map(::conciseLabel))
+        },
+        capabilities.videoContainers.takeIf { it.isNotEmpty() }?.let {
+            FormatHighlight(FormatFamily.VIDEO, it.take(limitPerFamily).map(::conciseLabel))
+        },
+        capabilities.audioOutputs.takeIf { it.isNotEmpty() }?.let {
+            FormatHighlight(FormatFamily.AUDIO, it.take(limitPerFamily).map(::conciseLabel))
+        },
+    )
+
+    private fun imageOption(format: String) = TargetFormatOption(
+        id = canonicalFormat(format),
+        label = conciseLabel(format),
+        family = FormatFamily.IMAGE,
+    )
+
+    private fun videoOption(format: String) = TargetFormatOption(
+        id = canonicalFormat(format),
+        label = conciseLabel(format),
+        family = FormatFamily.VIDEO,
+    )
+
+    private fun audioOption(
+        format: String,
+        extractsAudioFromVideo: Boolean = false,
+    ) = TargetFormatOption(
+        id = canonicalFormat(format),
+        label = conciseLabel(format),
+        family = FormatFamily.AUDIO,
+        extractsAudioFromVideo = extractsAudioFromVideo,
+    )
+}

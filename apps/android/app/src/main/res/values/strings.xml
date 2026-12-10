@@ -22,4 +22,87 @@
     <string name="expressive_more_options">More options</string>
     <string name="expressive_warning_title">Heads up</string>
     <string name="expressive_dismiss">Dismiss</string>
+
+    <!-- Adaptive navigation -->
+    <string name="nav_convert">Convert</string>
+    <string name="nav_frames">Frames</string>
+    <string name="nav_stack">Stack</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Placeholder workspaces -->
+    <string name="frames_subtitle">Extract still frames or build animations from any video.</string>
+    <string name="stack_subtitle">Layer image sequences into one animation or video.</string>
+    <string name="placeholder_coming_soon">Coming soon</string>
+    <string name="placeholder_ready_note">The workspace is ready for the next feature slice; nothing is converted from this tab yet.</string>
+
+    <!-- Settings workspace -->
+    <string name="settings_subtitle">Device, engine and appearance.</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_appearance_subtitle">Theme identity and dark mode</string>
+    <string name="settings_theme_dynamic">Dynamic</string>
+    <string name="settings_theme_sleek_white">Sleek White</string>
+    <string name="settings_theme_sleek_dark">Sleek Dark</string>
+    <string name="settings_dark_mode">Dark mode</string>
+    <string name="settings_dark_system">System</string>
+    <string name="settings_dark_light">Light</string>
+    <string name="settings_dark_dark">Dark</string>
+    <string name="settings_native_engine">Native engine</string>
+    <string name="settings_capabilities_images">Images: %1$d in / %2$d out</string>
+    <string name="settings_capabilities_audio">Audio: %1$d in / %2$d out</string>
+    <string name="settings_capabilities_video">Video: %1$d decode / %2$d encode codecs</string>
+    <string name="settings_capabilities_containers">Containers: %1$s</string>
+
+    <!-- Convert workspace -->
+    <string name="convert_status_empty">No media</string>
+    <string name="convert_status_files">%1$d files</string>
+    <string name="convert_status_shown">%1$d shown</string>
+    <string name="convert_status_percent">%1$d%%</string>
+    <string name="convert_status_active">%1$d active</string>
+    <string name="convert_status_failed">%1$d failed</string>
+    <string name="convert_filter_all">All</string>
+    <string name="convert_filter_video">Video</string>
+    <string name="convert_filter_images">Images</string>
+    <string name="convert_filter_audio">Audio</string>
+    <string name="convert_family_image">Image</string>
+    <string name="convert_family_audio">Audio</string>
+    <string name="convert_family_video">Video</string>
+    <string name="convert_empty_title">Bring your media</string>
+    <string name="convert_empty_subtitle">Pick files or share them into fastconv; everything stays on this device.</string>
+    <string name="convert_add_media">Add media</string>
+    <string name="convert_empty_formats">Formats in this build</string>
+    <string name="convert_empty_source_note">Targets are resolved from the compiled engine capabilities, never hard-coded.</string>
+    <string name="convert_no_targets">This build exposes no output formats.</string>
+    <string name="convert_filter_empty_title">Nothing here yet</string>
+    <string name="convert_filter_empty_subtitle">No %1$s files in the queue.</string>
+    <string name="convert_filter_empty_hint">Add media or switch the filter to see the rest of the queue.</string>
+    <string name="convert_remove">Remove from queue</string>
+    <string name="convert_target_none">Target</string>
+    <string name="convert_open">Open</string>
+    <string name="convert_share">Share</string>
+    <string name="convert_share_chooser">Share converted media</string>
+    <string name="convert_no_app">No app can handle this file.</string>
+    <string name="convert_fx">FX</string>
+    <string name="convert_encoding">Encoding</string>
+    <string name="convert_output">Output</string>
+    <string name="convert_output_missing">Choose an output folder to start converting.</string>
+    <string name="convert_target_format">Target format</string>
+    <string name="convert_target_apply">Apply</string>
+    <string name="convert_target_audio_only">audio only, video is dropped</string>
+    <string name="convert_audio_extraction_warning">This target keeps only the audio track. The video stream will be discarded.</string>
+    <string name="convert_audio_extraction_screen_warning">Audio will be extracted: the video stream of the selected video files will be dropped.</string>
+    <string name="convert_retry">Retry</string>
+    <string name="convert_fx_title">Effects</string>
+    <string name="convert_fx_staged_note">Effects are staged for the upcoming FX pipeline and are not applied to this conversion yet.</string>
+    <string name="convert_fx_sharpen">Sharpen</string>
+    <string name="convert_fx_denoise">Denoise</string>
+    <string name="convert_fx_normalize_audio">Normalize audio</string>
+    <string name="convert_encoding_title">Encoding options</string>
+    <string name="convert_image_quality">Image quality · %1$d</string>
+    <string name="convert_lossless">Lossless</string>
+    <string name="convert_audio_quality">Audio quality · %1$d</string>
+    <string name="convert_audio_bitrate">Audio bitrate · %1$d kbps</string>
+    <string name="convert_sample_rate">Sample rate</string>
+    <string name="convert_video_reencode">Re-encode video</string>
+    <string name="convert_video_quality">Video quality · %1$d</string>
+    <string name="convert_video_backend">Video backend</string>
 </resources>

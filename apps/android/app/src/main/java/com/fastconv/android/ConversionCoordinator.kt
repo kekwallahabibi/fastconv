@@ -2,11 +2,14 @@ package com.fastconv.android
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import uniffi.fastconv_ffi.FfiResourceBudget
 import java.io.IOException
@@ -73,12 +76,37 @@ class ConversionCoordinator(
             if (activeJob?.isActive == true) return false
             cancelRequested.set(false)
             mutableState.value = ConversionState.Staging(request)
-            val job = scope.launch { runJob(request) }
+            // LAZY + start() keeps [activeJob] assigned before the coroutine can
+            // run: an eager launch on an immediate dispatcher could complete and
+            // clear the slot before it was stored here.
+            val job = scope.launch(start = CoroutineStart.LAZY) { runJob(request) }
             activeJob = job
+            // Safety net only: runJob clears the slot through complete() before
+            // publishing a terminal state. This covers abnormal cancellation.
             job.invokeOnCompletion {
                 synchronized(lock) {
-                    if (activeJob === job) activeJob = null
+                    if (activeJob === job) {
+                        activeJob = null
+                        // The coroutine can be cancelled while it is still
+                        // waiting for dispatch: runJob never starts, so its
+                        // finally cannot publish a terminal state. Do it here
+                        // instead, under the same identity guard.
+                        when (mutableState.value) {
+                            is ConversionState.Staging,
+                            is ConversionState.Running,
+                            is ConversionState.Committing ->
+                                mutableState.value = ConversionState.Cancelled(request)
+                            else -> Unit
+                        }
+                    }
                 }
+            }
+            if (!job.start()) {
+                // The scope was already cancelled: the body never runs, so the
+                // finally safety net cannot fire. Publish a terminal state so
+                // observers never wait on a Staging state forever.
+                complete(job, ConversionState.Cancelled(request))
+                return false
             }
             return true
         }
@@ -110,7 +138,23 @@ class ConversionCoordinator(
         }
     }
 
+    /**
+     * Publishes a terminal [state]. The active slot is cleared BEFORE the state
+     * becomes visible, so the instant any observer sees Completed/Failed/
+     * Cancelled an immediate follow-up [submit] is guaranteed to be accepted.
+     */
+    private fun complete(job: Job, state: ConversionState) {
+        synchronized(lock) {
+            if (activeJob === job) activeJob = null
+            mutableState.value = state
+        }
+    }
+
     private suspend fun runJob(request: ConversionRequest) {
+        // The job running this coroutine is exactly the one stored in
+        // [activeJob] by submit(); complete() uses the identity to avoid
+        // clearing a newer submission.
+        val job = currentCoroutineContext().job
         val observer = object : ConversionObserver {
             override fun onProgress(completed: ULong, total: ULong?) {
                 mutableState.update { current ->
@@ -132,26 +176,48 @@ class ConversionCoordinator(
                     ExecutionPhase.COMMITTING -> ConversionState.Committing(request)
                 }
             }
-            mutableState.value = ConversionState.Completed(request, outcome)
+            complete(job, ConversionState.Completed(request, outcome))
         } catch (cancelled: CancellationException) {
-            mutableState.value = ConversionState.Cancelled(request)
+            complete(job, ConversionState.Cancelled(request))
             throw cancelled
         } catch (failure: FastconvFailure) {
-            mutableState.value = if (failure is FastconvFailure.Cancelled) {
-                ConversionState.Cancelled(request)
-            } else {
-                ConversionState.Failed(request, failure)
-            }
+            complete(
+                job,
+                if (failure is FastconvFailure.Cancelled) {
+                    ConversionState.Cancelled(request)
+                } else {
+                    ConversionState.Failed(request, failure)
+                },
+            )
         } catch (io: IOException) {
-            mutableState.value = ConversionState.Failed(
-                request,
-                FastconvFailure.Io(io.message ?: io.toString()),
+            complete(
+                job,
+                ConversionState.Failed(
+                    request,
+                    FastconvFailure.Io(io.message ?: io.toString()),
+                ),
             )
         } catch (error: Exception) {
-            mutableState.value = ConversionState.Failed(
-                request,
-                FastconvFailure.Unexpected(error.message ?: error.toString()),
+            complete(
+                job,
+                ConversionState.Failed(
+                    request,
+                    FastconvFailure.Unexpected(error.message ?: error.toString()),
+                ),
             )
+        } finally {
+            synchronized(lock) {
+                // Only an Error (e.g. OutOfMemoryError) can leave the slot
+                // active here: every handled path calls complete(). Publish a
+                // terminal state so an awaitTerminal observer never hangs.
+                if (activeJob === job) {
+                    activeJob = null
+                    mutableState.value = ConversionState.Failed(
+                        request,
+                        FastconvFailure.Unexpected("conversion ended without a terminal state"),
+                    )
+                }
+            }
         }
     }
 }

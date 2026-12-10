@@ -1,49 +1,65 @@
 package com.fastconv.android
 
 import android.Manifest
+import android.content.ContentResolver
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastconv.android.data.ThemePreferences
 import com.fastconv.android.data.themePreferencesDataStore
+import com.fastconv.android.ui.convert.IntakeMedia
+import com.fastconv.android.ui.convert.SharedIntake
+import com.fastconv.android.ui.convert.ShareIntentExtractor
+import com.fastconv.android.ui.convert.SharePayload
+import com.fastconv.android.ui.navigation.AdaptiveNavigationShell
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uniffi.fastconv_ffi.FfiCompiledCapabilities
-import uniffi.fastconv_ffi.FfiHardwareInfo
-import uniffi.fastconv_ffi.FfiResourceBudget
 
+/**
+ * Single activity hosting the adaptive Compose shell.
+ *
+ * It owns the two Android-only intake paths (SAF launchers live in Compose,
+ * share intents here) and converts them into the platform-neutral models the
+ * pure UI core consumes.
+ */
 class MainActivity : ComponentActivity() {
+
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    // A ViewModel survives configuration changes, so a share that is not yet
+    // consumed is not lost on rotation.
+    private val shareIntake: ShareIntakeViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
+        // A configuration change re-delivers the original launch intent. Only
+        // the first creation may enqueue it, or a share the user already
+        // removed from the queue would silently reappear after a rotation.
+        if (savedInstanceState == null) {
+            publishShareIntent(intent)
+        }
         val engine = NativeFastconvEngine(applicationContext)
         // Edge-to-edge (including the system bar icon contrast) is applied by
         // FastconvTheme once the resolved light/dark scheme is known.
@@ -57,10 +73,30 @@ class MainActivity : ComponentActivity() {
             )
             themeSettings?.let { settings ->
                 FastconvTheme(themeSettings = settings) {
-                    FastconvHomeScreen(engine)
+                    val scope = rememberCoroutineScope()
+                    val intake by shareIntake.intake.collectAsStateWithLifecycle()
+                    AdaptiveNavigationShell(
+                        engine = engine,
+                        themeSettings = settings,
+                        onThemeModeSelected = { mode ->
+                            scope.launch { themePreferences.setThemeMode(mode) }
+                        },
+                        onDarkPreferenceSelected = { preference ->
+                            scope.launch { themePreferences.setDarkThemePreference(preference) }
+                        },
+                        sharedIntake = intake,
+                        onSharedIntakeConsumed = { count -> shareIntake.consume(count) },
+                    )
                 }
             }
         }
+    }
+
+    /** Share sheet warm start: singleTop delivers the new intent here. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        publishShareIntent(intent)
     }
 
     /** The foreground conversion notification needs POST_NOTIFICATIONS on Android 13+. */
@@ -74,119 +110,94 @@ class MainActivity : ComponentActivity() {
             requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-}
 
-/** Snapshot of the native engine rendered by the home screen. */
-private sealed interface NativeSnapshot {
-    data object Loading : NativeSnapshot
+    private fun publishShareIntent(intent: Intent?) {
+        val payload = intent?.toSharePayload() ?: return
+        val media = ShareIntentExtractor.extract(payload)
+        // Display names come from a provider binder call: resolve them off the
+        // main thread inside the ViewModel and publish when they arrive.
+        val resolver = applicationContext.contentResolver
+        shareIntake.publish(media) { uri -> queryDisplayName(resolver, uri) }
+    }
 
-    data class Unavailable(val message: String) : NativeSnapshot
-
-    data class Ready(
-        val capabilities: FfiCompiledCapabilities,
-        val hardware: FfiHardwareInfo,
-        val budget: FfiResourceBudget,
-    ) : NativeSnapshot
-}
-
-@Composable
-private fun rememberNativeSnapshot(engine: FastconvEngine): NativeSnapshot {
-    val snapshot by produceState<NativeSnapshot>(initialValue = NativeSnapshot.Loading) {
-        // Hardware probing can touch /proc and /dev; never on the main thread.
-        value = withContext(Dispatchers.IO) {
-            try {
-                NativeSnapshot.Ready(
-                    capabilities = engine.compiledCapabilities(),
-                    hardware = engine.probeHardware(),
-                    budget = engine.deviceResourceBudget(),
-                )
-            } catch (failure: FastconvFailure) {
-                NativeSnapshot.Unavailable(failure.message ?: failure.toString())
+    /**
+     * Reads shared URIs with the typed API 33+ accessors through IntentCompat
+     * (legacy fallback below), plus clipData for providers that only set it.
+     */
+    private fun Intent.toSharePayload(): SharePayload {
+        val clipUris = buildList {
+            val clip = clipData ?: return@buildList
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index).uri?.let { uri -> add(uri.toString()) }
             }
         }
+        val streamUri = if (action == Intent.ACTION_SEND) {
+            IntentCompat
+                .getParcelableExtra(this, Intent.EXTRA_STREAM, Uri::class.java)
+                ?.toString()
+        } else {
+            null
+        }
+        val streamUris = if (action == Intent.ACTION_SEND_MULTIPLE) {
+            IntentCompat
+                .getParcelableArrayListExtra(this, Intent.EXTRA_STREAM, Uri::class.java)
+                ?.map { uri -> uri.toString() }
+                .orEmpty()
+        } else {
+            emptyList()
+        }
+        return SharePayload(
+            action = action,
+            mimeType = type,
+            streamUri = streamUri,
+            streamUris = streamUris,
+            clipUris = clipUris,
+        )
     }
-    return snapshot
+
+    private fun queryDisplayName(resolver: ContentResolver, uri: String): String? = try {
+        resolver
+            .query(Uri.parse(uri), arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    } catch (_: SecurityException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 }
 
-@Composable
-internal fun FastconvHomeScreen(engine: FastconvEngine) {
-    val snapshot = rememberNativeSnapshot(engine)
-    Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
-        Column(
-            modifier = Modifier
-                .padding(padding)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text(stringResource(R.string.main_title), style = MaterialTheme.typography.headlineLarge)
-            Text(stringResource(R.string.main_subtitle), style = MaterialTheme.typography.bodyLarge)
-            when (val current = snapshot) {
-                NativeSnapshot.Loading -> Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CircularProgressIndicator()
-                    Text(stringResource(R.string.main_loading))
-                }
-                is NativeSnapshot.Unavailable -> Text(
-                    stringResource(R.string.main_native_error, current.message),
-                )
-                is NativeSnapshot.Ready -> NativeSummary(current)
-            }
-        }
-    }
-}
+/**
+ * Pending share-sheet intake. Lives in a ViewModel so rotation does not drop
+ * an unconsumed share, and appends instead of replacing when a second share
+ * arrives before the first was consumed.
+ */
+class ShareIntakeViewModel : ViewModel() {
+    private val mutable = MutableStateFlow(SharedIntake())
+    val intake: StateFlow<SharedIntake> = mutable.asStateFlow()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var sequence = 0L
 
-@Composable
-private fun NativeSummary(snapshot: NativeSnapshot.Ready) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.main_capabilities), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.main_profile, snapshot.capabilities.profileName))
-            Text(
-                "Images: ${snapshot.capabilities.imageInputs.size} in / " +
-                    "${snapshot.capabilities.imageOutputs.size} out",
-            )
-            Text(
-                "Audio: ${snapshot.capabilities.audioInputs.size} in / " +
-                    "${snapshot.capabilities.audioOutputs.size} out",
-            )
-            Text(
-                "Video: ${snapshot.capabilities.videoDecodeCodecs.size} decode / " +
-                    "${snapshot.capabilities.videoEncodeCodecs.size} encode",
-            )
-        }
-    }
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.main_hardware), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.main_cpu, snapshot.hardware.cpuModel, snapshot.hardware.architecture))
-            if (snapshot.hardware.backends.isEmpty()) {
-                Text(stringResource(R.string.main_no_backends))
-            } else {
-                snapshot.hardware.backends.forEach { backend ->
-                    Text("${backend.name}: ${backend.capability} (${backend.deviceName})")
+    /** Resolves names off the main thread, then appends to any pending share. */
+    fun publish(items: List<IntakeMedia>, resolveName: (String) -> String?) {
+        if (items.isEmpty()) return
+        scope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                items.map { item ->
+                    item.copy(displayName = item.displayName ?: resolveName(item.uri))
                 }
             }
+            sequence += 1
+            mutable.value = SharedIntake(sequence = sequence, items = mutable.value.items + resolved)
         }
     }
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.main_budget), style = MaterialTheme.typography.titleMedium)
-            Text(
-                stringResource(
-                    R.string.main_worker_budget,
-                    snapshot.budget.maxHeavyImageWorkers.toLong(),
-                ),
-            )
-            Text(
-                stringResource(
-                    R.string.main_scratch_budget,
-                    snapshot.budget.maxScratchBytes.toLong() / (1024L * 1024L),
-                ),
-            )
-        }
+
+    /** Drops exactly the [count] items a consumer enqueued, keeping newer shares. */
+    fun consume(count: Int) {
+        val current = mutable.value
+        mutable.value = current.copy(items = current.items.drop(count.coerceIn(0, current.items.size)))
+    }
+
+    override fun onCleared() {
+        scope.cancel()
     }
 }

@@ -1,0 +1,295 @@
+package com.fastconv.android.ui.convert
+
+import com.fastconv.android.ConversionProgress
+import com.fastconv.android.MediaRef
+import uniffi.fastconv_ffi.FfiMediaInfo
+
+/** Narrow media family derived from the probe's free-form kind string. */
+enum class MediaKind {
+    VIDEO,
+    IMAGE,
+    AUDIO,
+    ;
+
+    val label: String
+        get() = when (this) {
+            VIDEO -> "Video"
+            IMAGE -> "Image"
+            AUDIO -> "Audio"
+        }
+
+    companion object {
+        /** Maps the FFI kind; unknown kinds stay null instead of guessing. */
+        fun fromFfi(kind: String): MediaKind? = when (kind.trim().lowercase()) {
+            "video" -> VIDEO
+            "image" -> IMAGE
+            "audio" -> AUDIO
+            else -> null
+        }
+    }
+}
+
+/** Probe lifecycle of one queued document. */
+sealed interface ProbeState {
+    data object Pending : ProbeState
+
+    data object Probing : ProbeState
+
+    data object Ready : ProbeState
+
+    data class Failed(val reason: String) : ProbeState
+}
+
+/** Per-job lifecycle; the active set is protected from removal and retargeting. */
+enum class JobStatus {
+    QUEUED,
+    STAGING,
+    RUNNING,
+    COMMITTING,
+    COMPLETED,
+    FAILED,
+    CANCELLED,
+    ;
+
+    /** A job the native pipeline is currently working on. */
+    val isActive: Boolean
+        get() = this == STAGING || this == RUNNING || this == COMMITTING
+
+    val isTerminal: Boolean
+        get() = this == COMPLETED || this == FAILED || this == CANCELLED
+}
+
+/** Immutable view of one queued conversion. */
+data class ConvertJob(
+    val id: String,
+    val uri: String,
+    val displayName: String,
+    val kind: MediaKind? = null,
+    val sourceFormat: String? = null,
+    val width: UInt = 0u,
+    val height: UInt = 0u,
+    val streams: UInt = 0u,
+    val probe: ProbeState = ProbeState.Pending,
+    val targetFormat: String? = null,
+    val status: JobStatus = JobStatus.QUEUED,
+    val progress: ConversionProgress = ConversionProgress(),
+    val failureReason: String? = null,
+    val outputUris: List<String> = emptyList(),
+) {
+    /** Both dimensions are needed before a resolution is worth showing. */
+    val hasResolution: Boolean get() = width > 0u && height > 0u
+
+    /** Running jobs cannot be removed from the queue. */
+    val canRemove: Boolean get() = !status.isActive
+
+    /**
+     * Running jobs' target format is immutable, and the available targets
+     * depend on the probed [MediaKind]: before the probe is ready a late
+     * `markProbed` default would silently overwrite the user's choice.
+     */
+    val canChangeTarget: Boolean get() = !status.isActive && isProbeReady
+
+    val isProbeReady: Boolean get() = probe is ProbeState.Ready
+
+    /** One-line probe summary: kind, format, resolution and stream count. */
+    fun metadataLabel(): String = when (probe) {
+        ProbeState.Pending -> "Waiting to read media"
+        ProbeState.Probing -> "Reading media…"
+        is ProbeState.Failed -> probe.reason
+        ProbeState.Ready -> listOfNotNull(
+            kind?.label,
+            sourceFormat?.uppercase()?.takeIf { it.isNotBlank() },
+            if (hasResolution) "$width × $height" else null,
+            if (streams > 0u) "$streams stream${if (streams == 1u) "" else "s"}" else null,
+        ).joinToString(" · ")
+    }
+
+    /** Determinate completion in `1..100`, or null for indeterminate progress. */
+    fun progressPercent(): UInt? = if (status == JobStatus.RUNNING) progress.percentOrNull() else null
+
+    /**
+     * Human status line. A determinate job never renders `Running 0%`: the
+     * percentage is only produced when at least one unit of work completed and
+     * the total is known, and it is clamped to `1..100`.
+     */
+    fun statusLabel(): String = when (status) {
+        JobStatus.QUEUED -> "Queued"
+        JobStatus.STAGING -> "Preparing…"
+        JobStatus.RUNNING -> {
+            val percent = progressPercent()
+            when {
+                percent != null -> "Running $percent%"
+                progress.total == null && progress.completed > 0uL ->
+                    "Processing (${progress.completed})"
+                else -> "Running…"
+            }
+        }
+        JobStatus.COMMITTING -> "Saving…"
+        JobStatus.COMPLETED -> "Done"
+        JobStatus.FAILED -> "Failed"
+        JobStatus.CANCELLED -> "Cancelled"
+    }
+
+    /** True while the bar should animate without a fraction. */
+    val isIndeterminate: Boolean
+        get() = status == JobStatus.RUNNING && progressPercent() == null
+}
+
+/** Deterministic percentage shared by job cards and the top-bar pill. */
+fun ConversionProgress.percentOrNull(): UInt? {
+    val knownTotal = total?.takeIf { it > 0uL } ?: return null
+    if (completed == 0uL) return null
+    return ((completed * 100uL) / knownTotal).coerceIn(1uL, 100uL).toUInt()
+}
+
+/** Filter chips shown above the queue. */
+enum class ConvertFilter {
+    ALL,
+    VIDEO,
+    IMAGES,
+    AUDIO,
+    ;
+
+    fun matches(job: ConvertJob): Boolean = when (this) {
+        ALL -> true
+        VIDEO -> job.kind == MediaKind.VIDEO
+        IMAGES -> job.kind == MediaKind.IMAGE
+        AUDIO -> job.kind == MediaKind.AUDIO
+    }
+}
+
+/** Normalized queue: order lives once in [orderedIds], data in [jobsById]. */
+data class ConvertQueueState(
+    val orderedIds: List<String> = emptyList(),
+    val jobsById: Map<String, ConvertJob> = emptyMap(),
+) {
+    val jobs: List<ConvertJob> get() = orderedIds.mapNotNull(jobsById::get)
+
+    fun job(id: String): ConvertJob? = jobsById[id]
+}
+
+/** Batch runner lifecycle. */
+enum class ConvertBatchState {
+    IDLE,
+    RUNNING,
+    CANCELLING,
+}
+
+/** Tonal intent of the top-bar queue pill, mapped to [StatusTone] by the UI. */
+enum class QueueStatusTone {
+    NEUTRAL,
+    INFO,
+    SUCCESS,
+    WARNING,
+    ERROR,
+}
+
+/** Derived status of the whole queue, independent of the active filter. */
+data class QueueStatusSummary(
+    val totalFiles: Int,
+    val visibleFiles: Int,
+    val activeFiles: Int,
+    val runningPercent: UInt?,
+    val failedFiles: Int,
+    val completedFiles: Int,
+) {
+    val tone: QueueStatusTone
+        get() = when {
+            failedFiles > 0 -> QueueStatusTone.ERROR
+            activeFiles > 0 -> QueueStatusTone.INFO
+            totalFiles > 0 && completedFiles == totalFiles -> QueueStatusTone.SUCCESS
+            totalFiles > 0 -> QueueStatusTone.NEUTRAL
+            else -> QueueStatusTone.NEUTRAL
+        }
+}
+
+/** Everything the Convert screen renders, derived from one snapshot. */
+data class ConvertScreenState(
+    val queue: ConvertQueueState = ConvertQueueState(),
+    val filter: ConvertFilter = ConvertFilter.ALL,
+    val batch: ConvertBatchState = ConvertBatchState.IDLE,
+    val outputTarget: MediaRef? = null,
+    val options: ConvertOptions = ConvertOptions(),
+    /**
+     * True when a visible or queued video job targets an audio-extraction
+     * format. Derived in the ViewModel because it needs the compiled
+     * capabilities; kept on the state so the screen renders one banner.
+     */
+    val hasAudioExtractionWarning: Boolean = false,
+) {
+    val jobs: List<ConvertJob> get() = queue.jobs
+
+    val visibleJobs: List<ConvertJob> get() = jobs.filter(filter::matches)
+
+    val counts: Map<ConvertFilter, Int>
+        get() = ConvertFilter.entries.associateWith { candidate -> jobs.count(candidate::matches) }
+
+    val activeJobs: List<ConvertJob> get() = jobs.filter { it.status.isActive }
+
+    val primaryJob: ConvertJob? get() = activeJobs.firstOrNull()
+
+    val runningPercent: UInt? get() = primaryJob?.progressPercent()
+
+    val statusSummary: QueueStatusSummary
+        get() = QueueStatusSummary(
+            totalFiles = jobs.size,
+            visibleFiles = visibleJobs.size,
+            activeFiles = activeJobs.size,
+            runningPercent = runningPercent,
+            failedFiles = jobs.count { it.status == JobStatus.FAILED },
+            completedFiles = jobs.count { it.status == JobStatus.COMPLETED },
+        )
+
+    val canStart: Boolean
+        get() = batch == ConvertBatchState.IDLE &&
+            outputTarget != null &&
+            jobs.any { it.status == JobStatus.QUEUED && it.isProbeReady }
+
+    val canCancel: Boolean get() = batch != ConvertBatchState.IDLE || activeJobs.isNotEmpty()
+
+    /** Primary dock segment text. */
+    val primaryActionLabel: String
+        get() = if (canCancel) {
+            "Cancel"
+        } else {
+            "Convert (${jobs.count { it.status == JobStatus.QUEUED && it.isProbeReady }})"
+        }
+}
+
+/**
+ * Pure reducer behind [ConvertViewModel.state]; keeping it a function makes
+ * the "never stale across filter switches" guarantee directly testable.
+ */
+fun convertScreenState(
+    queue: ConvertQueueState,
+    filter: ConvertFilter,
+    batch: ConvertBatchState,
+    outputTarget: MediaRef?,
+    options: ConvertOptions,
+): ConvertScreenState = ConvertScreenState(
+    queue = queue,
+    filter = filter,
+    batch = batch,
+    outputTarget = outputTarget,
+    options = options,
+)
+
+/** Maps a probe result onto the queue model without touching Android types. */
+fun ConvertJob.withProbe(info: FfiMediaInfo, targetFormat: String?): ConvertJob {
+    val kind = MediaKind.fromFfi(info.kind)
+    return if (kind == null) {
+        copy(
+            probe = ProbeState.Failed("unsupported media kind: ${info.kind}"),
+        )
+    } else {
+        copy(
+            kind = kind,
+            sourceFormat = info.format,
+            width = info.width,
+            height = info.height,
+            streams = info.streams,
+            probe = ProbeState.Ready,
+            targetFormat = targetFormat,
+        )
+    }
+}

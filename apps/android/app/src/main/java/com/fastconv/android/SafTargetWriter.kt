@@ -38,14 +38,58 @@ internal class SafTargetWriter(private val context: Context) {
         mimeType: String,
         isCancelled: () -> Boolean = { false },
     ): Uri {
-        if (isMediaStoreCollection(target)) {
+        val targetString = target.toString()
+        if (SafRoutingPolicy.isMediaStoreCollection(targetString)) {
             return writeMediaStore(target, staged, displayName, mimeType, isCancelled)
+        }
+        if (SafRoutingPolicy.isTreeUri(targetString)) {
+            return writeTreeFile(target, staged, displayName, mimeType, isCancelled)
         }
         // An existing document cannot be restored once `"wt"` truncates it, so
         // honor cancellation only before the stream is opened, then finish the
         // copy instead of leaving the user's document half written.
         writeDocument(target, staged, isCancelled, abortable = false)
         return target
+    }
+
+    /**
+     * Creates one child document inside a SAF output tree (the
+     * `OpenDocumentTree` result used on API 26-28 or for a custom folder).
+     */
+    private fun writeTreeFile(
+        tree: Uri,
+        staged: File,
+        displayName: String,
+        mimeType: String,
+        isCancelled: () -> Boolean,
+    ): Uri {
+        val directory = DocumentFile.fromTreeUri(context, tree)
+            ?: throw IOException("cannot open output tree: $tree")
+        if (!directory.isDirectory) {
+            throw IOException("output target is not a directory: $tree")
+        }
+        if (isCancelled()) {
+            throw CancellationException("write-back cancelled")
+        }
+        val document = directory.createFile(mimeType, displayName)
+            ?: throw IOException("cannot create $displayName in $tree")
+        try {
+            writeDocument(document.uri, staged, isCancelled, abortable = true)
+        } catch (error: Throwable) {
+            // Never leave a half-written child behind, and never let a failed
+            // cleanup replace the original write error.
+            try {
+                if (!document.delete()) {
+                    error.addSuppressed(
+                        IOException("cannot delete partially written document: ${document.uri}"),
+                    )
+                }
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
+            }
+            throw error
+        }
+        return document.uri
     }
 
     /** Writes every staged file into a target tree and returns the new URIs. */
@@ -114,17 +158,8 @@ internal class SafTargetWriter(private val context: Context) {
         }
     }
 
-    private fun isMediaStoreCollection(uri: Uri): Boolean {
-        if (uri.authority != MediaStore.AUTHORITY) return false
-        val segments = uri.pathSegments
-        val last = segments.lastOrNull() ?: return false
-        if (last in MEDIA_STORE_COLLECTIONS) return true
-        // Collection URIs look like content://media/external/images/media;
-        // item URIs append a numeric id after "media".
-        return last == "media" &&
-            segments.size >= 2 &&
-            segments[segments.size - 2] in MEDIA_STORE_COLLECTIONS
-    }
+    private fun isMediaStoreCollection(uri: Uri): Boolean =
+        SafRoutingPolicy.isMediaStoreCollection(uri.toString())
 
     private fun writeMediaStore(
         collection: Uri,
@@ -173,6 +208,5 @@ internal class SafTargetWriter(private val context: Context) {
 
     private companion object {
         const val COPY_BUFFER_SIZE = 64 * 1024
-        val MEDIA_STORE_COLLECTIONS = setOf("images", "video", "audio", "file", "files", "downloads")
     }
 }
