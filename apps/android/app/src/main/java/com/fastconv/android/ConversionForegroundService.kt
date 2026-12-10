@@ -1,0 +1,263 @@
+package com.fastconv.android
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+
+/**
+ * Runs one conversion in the foreground with a live progress notification and
+ * a Cancel action. The [ConversionCoordinator] owns the job lifecycle; this
+ * service only renders it and keeps the process alive.
+ */
+class ConversionForegroundService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var coordinator: ConversionCoordinator
+
+    /** Serializes conversion starts with terminal cleanup (see [stopForTerminal]). */
+    private val lifecycleLock = Any()
+    private var foregroundStartId = 0
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        val engine = NativeFastconvEngine(applicationContext)
+        val bridge = SafMediaBridge(applicationContext, engine)
+        coordinator = ConversionCoordinator(
+            executor = bridge,
+            budget = engine::deviceResourceBudget,
+            scope = serviceScope,
+            initialState = runtimeState,
+        )
+        // A previous foreground session may have left a terminal state behind;
+        // the coordinator clears it (never an active job) so the collector does
+        // not stop the new service instantly.
+        coordinator.resetIfTerminal()
+        serviceScope.launch {
+            coordinator.state.collect { state ->
+                when (state) {
+                    is ConversionState.Completed,
+                    is ConversionState.Cancelled,
+                    is ConversionState.Failed -> stopForTerminal(state)
+                    is ConversionState.Idle -> Unit
+                    else -> updateNotification(state)
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes the foreground notification and stops the service only when the
+     * terminal state still belongs to the current start. A newer conversion
+     * accepted after this event must keep its notification and its scope.
+     */
+    private fun stopForTerminal(state: ConversionState) {
+        synchronized(lifecycleLock) {
+            if (coordinator.state.value !== state) return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(foregroundStartId)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
+            ACTION_START -> {
+                val request = ConversionRequestIntentCodec.read(intent)
+                if (request == null) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                handleStart(request, startId)
+            }
+            ACTION_CANCEL -> {
+                // The cancel owns the latest start id: once the active job
+                // reaches a terminal state the service may stop with it.
+                synchronized(lifecycleLock) {
+                    foregroundStartId = startId
+                }
+                if (!coordinator.cancel()) {
+                    stopSelf(startId)
+                }
+            }
+            else -> stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun handleStart(request: ConversionRequest, startId: Int) {
+        synchronized(lifecycleLock) {
+            foregroundStartId = startId
+            // A second start while a job is active must not replace the live
+            // notification; the running job owns the foreground. The rejected
+            // duplicate still owns the latest id, so terminal cleanup can stop
+            // the service afterwards.
+            if (isActive(coordinator.state.value)) return
+            startForegroundWithType(buildNotification(ConversionState.Staging(request)))
+            if (!coordinator.submit(request)) {
+                // Another job won the submit race and owns the foreground
+                // notification: restore its state instead of tearing it down.
+                // Only stop when nothing active owns the foreground.
+                if (isActive(coordinator.state.value)) {
+                    updateNotification(coordinator.state.value)
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
+            }
+        }
+    }
+
+    /**
+     * Android 15+ enforces a time limit on `dataSync` foreground services and
+     * calls this when the grace period ends. Stop promptly and let the
+     * coordinator's cancellation reach the native observer; never wait for the
+     * conversion to finish.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        coordinator.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        // Cancelling the scope cancels the active job; the coordinator turns
+        // that cancellation into ConversionState.Cancelled itself.
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startForegroundWithType(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.conversion_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.conversion_channel_description)
+            setShowBadge(false)
+        }
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    private fun updateNotification(state: ConversionState) {
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(state))
+    }
+
+    private fun buildNotification(state: ConversionState): Notification {
+        val progress = (state as? ConversionState.Running)?.progress
+        val percent = progress?.fraction?.let { (it * 100).toInt() }
+        val text = when (state) {
+            is ConversionState.Running ->
+                if (percent != null) "$percent%" else getString(R.string.conversion_notification_preparing)
+            is ConversionState.Committing -> getString(R.string.conversion_notification_committing)
+            else -> getString(R.string.conversion_notification_preparing)
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_fastconv)
+            .setContentTitle(getString(R.string.conversion_notification_title))
+            .setContentText(text)
+            .setContentIntent(contentIntent())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, percent ?: 0, percent == null)
+            .addAction(
+                R.drawable.ic_stat_fastconv,
+                getString(R.string.cancel),
+                cancelIntent(),
+            )
+            .build()
+    }
+
+    private fun contentIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java)
+        return PendingIntent.getActivity(
+            this,
+            CONTENT_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun cancelIntent(): PendingIntent {
+        val intent = Intent(this, ConversionForegroundService::class.java).setAction(ACTION_CANCEL)
+        return PendingIntent.getService(
+            this,
+            CANCEL_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun isActive(state: ConversionState): Boolean = when (state) {
+        is ConversionState.Staging,
+        is ConversionState.Running,
+        is ConversionState.Committing -> true
+        else -> false
+    }
+
+    companion object {
+        const val ACTION_START = "com.fastconv.android.action.START"
+        const val ACTION_CANCEL = "com.fastconv.android.action.CANCEL"
+
+        private const val CHANNEL_ID = "conversion"
+        private const val NOTIFICATION_ID = 1
+        private const val CONTENT_REQUEST_CODE = 10
+        private const val CANCEL_REQUEST_CODE = 11
+
+        private val runtimeState = MutableStateFlow<ConversionState>(ConversionState.Idle)
+
+        /** Shared with the UI; one flow for the whole process. */
+        val state: StateFlow<ConversionState> = runtimeState.asStateFlow()
+
+        /** Starts a conversion in the foreground service. */
+        fun start(context: Context, request: ConversionRequest) {
+            val intent = ConversionRequestIntentCodec.write(
+                Intent(context, ConversionForegroundService::class.java).setAction(ACTION_START),
+                request,
+            )
+            context.startForegroundService(intent)
+        }
+
+        /** Requests cancellation of the running conversion. */
+        fun cancel(context: Context) {
+            context.startService(
+                Intent(context, ConversionForegroundService::class.java).setAction(ACTION_CANCEL),
+            )
+        }
+    }
+}

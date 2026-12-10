@@ -1,0 +1,48 @@
+# Central version catalog for the standalone Android build.
+# compileSdk = 35 (Android 15) is the baseline for every pinned version below.
+[versions]
+agp = "8.9.2"
+kotlin = "2.1.21"
+composeBom = "2025.10.00"
+# Material 3 Expressive ships ahead of the stable BOM; the explicit version
+# overrides the BOM so `MaterialExpressiveTheme` and `ExperimentalMaterial3ExpressiveApi`
+# exist on compileSdk 35.
+material3Expressive = "1.5.0-alpha04"
+coreKtx = "1.15.0"
+activityCompose = "1.10.1"
+lifecycle = "2.8.7"
+navigationCompose = "2.8.7"
+datastore = "1.1.1"
+documentfile = "1.0.1"
+coroutines = "1.10.2"
+jna = "5.17.0"
+junit = "4.13.2"
+
+[libraries]
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+androidx-navigation-compose = { module = "androidx.navigation:navigation-compose", version.ref = "navigationCompose" }
+androidx-datastore-preferences = { module = "androidx.datastore:datastore-preferences", version.ref = "datastore" }
+androidx-documentfile = { module = "androidx.documentfile:documentfile", version.ref = "documentfile" }
+
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+compose-material3 = { module = "androidx.compose.material3:material3", version.ref = "material3Expressive" }
+compose-material-icons-core = { module = "androidx.compose.material:material-icons-core" }
+
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+
+# The AAR variant ships the Android native JNA dispatcher; the plain JVM jar is
+# only needed by local unit tests running on the host JVM.
+jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
+
+junit = { module = "junit:junit", version.ref = "junit" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
