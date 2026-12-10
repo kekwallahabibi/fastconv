@@ -127,12 +127,16 @@ private fun WavyProgressBar(
                 if (contentDescription != null) this.contentDescription = contentDescription
             },
     ) {
+        // The stroke is already bounded in dp above; re-clamping it in pixels
+        // would make that bound density-dependent, so only the wave shape goes
+        // through the unit-agnostic clamp.
+        val stroke = effectiveStrokeWidth.toPx()
         val geometry = WaveGeometry(
             amplitude = amplitude.dp.toPx(),
             wavelength = 24.dp.toPx(),
-            strokeWidth = effectiveStrokeWidth.toPx(),
+            strokeWidth = stroke,
             phase = phase,
-        ).clamped()
+        ).clamped().copy(strokeWidth = stroke)
         drawWaveLine(geometry = geometry, color = trackColor, fraction = 1f)
         drawWaveLine(
             geometry = geometry,
@@ -226,11 +230,13 @@ private fun WavyCircularProgress(
             },
     ) {
         val stroke = effectiveStrokeWidth.toPx()
+        // Same as the linear indicator: keep the dp-bounded stroke instead of
+        // letting the pixel clamp make it density-dependent.
         val geometry = WaveGeometry(
             amplitude = amplitude.dp.toPx(),
             wavelength = 20.dp.toPx(),
             strokeWidth = stroke,
-        ).clamped()
+        ).clamped().copy(strokeWidth = stroke)
         val maxRadius = size.minDimension / 2f - geometry.strokeWidth / 2f
         val radius = (maxRadius - geometry.amplitude).coerceAtLeast(1f)
         val circleCenter = center
