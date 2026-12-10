@@ -488,11 +488,15 @@ impl FfiAudioFilter {
     /// Returns [`FfiError::InvalidArgument`] for an invalid filter request.
     pub(crate) fn audio_chain(self) -> Result<AudioFilterChain, FfiError> {
         let request = self.validate()?;
-        let mut chain = AudioFilterChain::new(
-            request.speed.map(SpeedFactor::new).transpose()?,
-            AudioSpeedMode::PreservePitch,
-        )
-        .map_err(FfiError::from)?;
+        // An explicit unity factor is a no-op and must not look like a tempo
+        // change to the plan validator.
+        let speed = request
+            .speed
+            .filter(|speed| !SpeedFactor::is_unity_value(*speed))
+            .map(SpeedFactor::new)
+            .transpose()?;
+        let mut chain =
+            AudioFilterChain::new(speed, AudioSpeedMode::PreservePitch).map_err(FfiError::from)?;
         if let Some(trim) = request.trim {
             chain = chain.with_trim(trim);
         }

@@ -105,25 +105,6 @@ fn i32_sample_to_f32(value: i32) -> f32 {
     (f64::from(value) / 2_147_483_648.0) as f32
 }
 
-/// Checks the expected filter output against the decoded input that is still
-/// live when the output is reserved. Sizing each buffer separately can admit a
-/// file that then pins both allocations past the per-file budget.
-fn check_filtered_reserve_capacity(
-    decoded_len: usize,
-    expected_out: usize,
-    pcm_cap: u64,
-    target: &Path,
-) -> Result<(), PipelineError> {
-    let max_samples = pcm_cap.saturating_div(4);
-    if u64::try_from(decoded_len.saturating_add(expected_out)).unwrap_or(u64::MAX) > max_samples {
-        return Err(PipelineError::DecodeFailed {
-            path: target.to_path_buf(),
-            reason: format!("filtered PCM exceeds the {pcm_cap}-byte per-file limit"),
-        });
-    }
-    Ok(())
-}
-
 fn check_filtered_capacity(buf: &AudioWorkerBuffer, target: &Path) -> Result<(), PipelineError> {
     let pcm_cap = buf.pcm_cap();
     let max_samples = buf.max_f32_samples();
@@ -151,6 +132,67 @@ fn check_filtered_capacity(buf: &AudioWorkerBuffer, target: &Path) -> Result<(),
     {
         return Err(cap_error());
     }
+    Ok(())
+}
+
+/// Upper bound on a filter's output samples for admission. A speed change
+/// scales the input length; a trim can only shrink it further, so a short trim
+/// of a long file is not rejected for the untrimmed size.
+fn filtered_output_bound<F: AudioPcmFilter>(
+    buf: &AudioWorkerBuffer,
+    filter: &F,
+    rate: u32,
+    channels: usize,
+) -> usize {
+    let stretch = 1.0 / filter.speed_factor();
+    let mut expected = stretched_frame_count(
+        u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
+        stretch,
+    );
+    if let Some(trim) = filter.sizing_trim() {
+        expected = expected.min(stretched_frame_count(
+            trim_selected_samples(trim, rate, channels),
+            stretch,
+        ));
+    }
+    usize::try_from(expected.min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)))
+        .unwrap_or(buf.max_f32_samples())
+}
+
+/// Prepares the filter output allocation within the per-file PCM cap.
+///
+/// The decoded input stays live while the output is reserved, so their
+/// combined footprint is checked first. Retained capacity from earlier items is
+/// reclaimed instead of rejecting a request whose live samples fit, and the
+/// previous output allocation is dropped before the new one is reserved.
+fn prepare_filter_output(
+    buf: &mut AudioWorkerBuffer,
+    expected_out: usize,
+    target: &Path,
+) -> Result<(), PipelineError> {
+    let max_samples = buf.max_f32_samples();
+    let pcm_cap = buf.pcm_cap();
+    let cap_error = || PipelineError::DecodeFailed {
+        path: target.to_path_buf(),
+        reason: format!("filtered PCM exceeds the {pcm_cap}-byte per-file limit"),
+    };
+    if buf.samples_f32.len().saturating_add(expected_out) > max_samples {
+        return Err(cap_error());
+    }
+    buf.resampled_f32 = Vec::new();
+    // `len` already fits, so this keeps at least the decoded samples and
+    // reclaims only unused capacity.
+    buf.samples_f32
+        .shrink_to(max_samples.saturating_sub(expected_out));
+    if buf.samples_f32.capacity().saturating_add(expected_out) > max_samples {
+        return Err(cap_error());
+    }
+    buf.resampled_f32
+        .try_reserve_exact(expected_out)
+        .map_err(|_| PipelineError::DecodeFailed {
+            path: target.to_path_buf(),
+            reason: format!("failed to reserve {expected_out} f32 samples for filtered PCM"),
+        })?;
     Ok(())
 }
 
@@ -2415,40 +2457,8 @@ pub(crate) fn filter_fd_pcm<F: AudioPcmFilter>(
         });
     }
     let mut state = filter.new_state_with_max_bytes(rate, channels_u16, None, max_scratch_bytes)?;
-    // Bound the output before reserving: a slow-down filter expands the input.
-    let stretch = 1.0 / filter.speed_factor();
-    let mut expected_out_samples = stretched_frame_count(
-        u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
-        stretch,
-    );
-    // A trim shrinks the output, so the full input length is not the right bound
-    // for a short trim of a long file. Count the frames the trim stage selects
-    // with its own timestamp rule so the reservation is never short.
-    if let Some(trim) = filter.sizing_trim() {
-        expected_out_samples = expected_out_samples.min(stretched_frame_count(
-            trim_selected_samples(trim, rate, channels),
-            stretch,
-        ));
-    }
-    let expected_out_samples = usize::try_from(
-        expected_out_samples.min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)),
-    )
-    .unwrap_or(buf.max_f32_samples());
-    check_filtered_reserve_capacity(
-        buf.samples_f32.len(),
-        expected_out_samples,
-        buf.pcm_cap(),
-        label,
-    )?;
-    buf.resampled_f32.clear();
-    buf.resampled_f32
-        .try_reserve_exact(expected_out_samples)
-        .map_err(|_| PipelineError::DecodeFailed {
-            path: label.to_path_buf(),
-            reason: format!(
-                "failed to reserve {expected_out_samples} f32 samples for filtered PCM"
-            ),
-        })?;
+    let expected_out_samples = filtered_output_bound(buf, filter, rate, channels);
+    prepare_filter_output(buf, expected_out_samples, label)?;
     let chunk = AUDIO_FILTER_CHUNK_FRAMES.saturating_mul(channels).max(1);
     for input in buf.samples_f32.chunks(chunk) {
         filter.push(&mut state, input, &mut buf.resampled_f32)?;
@@ -4122,35 +4132,10 @@ fn convert_item<F: AudioPcmFilter, O: ExecutionObserver>(
                 reason: err.to_string(),
             })?;
         buf.resampled_f32.clear();
-        // Reserve the expected filter output exactly once. Without this a small
-        // first push grows the vector geometrically and a later large push can
-        // silently retain a capacity far above the per-file cap. The real output
-        // length follows 1/speed_factor: a speed-up shrinks it, so clamping to
-        // 1x would pin an oversized allocation for every speed-up file.
-        let expected_out_samples = usize::try_from(
-            stretched_frame_count(
-                u64::try_from(buf.samples_f32.len()).unwrap_or(u64::MAX),
-                1.0 / filter.speed_factor(),
-            )
-            .min(u64::try_from(buf.max_f32_samples()).unwrap_or(u64::MAX)),
-        )
-        .unwrap_or(buf.max_f32_samples());
-        // The decoded input stays live while the reserve pins the expected
-        // output, so reject their combined footprint before allocating.
-        check_filtered_reserve_capacity(
-            buf.samples_f32.len(),
-            expected_out_samples,
-            buf.pcm_cap(),
-            item.target(),
-        )?;
-        buf.resampled_f32
-            .try_reserve_exact(expected_out_samples)
-            .map_err(|_| PipelineError::DecodeFailed {
-                path: item.target().to_path_buf(),
-                reason: format!(
-                    "failed to reserve {expected_out_samples} f32 samples for filtered PCM"
-                ),
-            })?;
+        // Reserve the expected filter output exactly once, bounded by the
+        // trim/speed-aware estimate, and keep input + output within one cap.
+        let expected_out_samples = filtered_output_bound(buf, filter, rate, current_channels);
+        prepare_filter_output(buf, expected_out_samples, item.target())?;
         let chunk = AUDIO_FILTER_CHUNK_FRAMES
             .saturating_mul(current_channels)
             .max(1);
@@ -4364,7 +4349,13 @@ fn retained_buffer_bytes_with_filter<F: AudioPcmFilter>(
     } else {
         1.0
     };
-    let stretched_frames = stretched_frame_count(frames, stretch);
+    // A trim can only shrink the stream, so size the filtered output by the
+    // selected window rather than the whole source.
+    let filter_frames = match filter.sizing_trim() {
+        Some(trim) => frames.min(trim_selected_samples(trim, source_rate, 1)),
+        None => frames,
+    };
+    let stretched_frames = stretched_frame_count(filter_frames, stretch);
     let source_channels = u64::from(stream.channels().get()).max(1);
     let target_channels = u64::from(
         options
@@ -5210,6 +5201,27 @@ mod tests {
         assert!(check_filtered_capacity(&buffer, Path::new("cap-test")).is_err());
         buffer.resampled_f32 = Vec::with_capacity(400);
         assert!(check_filtered_capacity(&buffer, Path::new("cap-test")).is_ok());
+    }
+
+    #[test]
+    fn prepare_filter_output_reclaims_capacity_instead_of_rejecting() {
+        // The default worker preallocates 96k samples; under a smaller cap the
+        // live input still fits, so the excess capacity must be reclaimed
+        // rather than failing the conversion.
+        let mut buffer = AudioWorkerBuffer::new().with_pcm_cap(64_000);
+        buffer.samples_f32.extend_from_slice(&[0.0_f32; 8]);
+        assert!(prepare_filter_output(&mut buffer, 8, Path::new("trim.wav")).is_ok());
+        assert!(
+            buffer.samples_f32.capacity() + buffer.resampled_f32.capacity()
+                <= buffer.max_f32_samples()
+        );
+
+        // Live samples that cannot coexist with the output are still rejected.
+        let mut buffer = AudioWorkerBuffer::new().with_pcm_cap(64_000);
+        buffer
+            .samples_f32
+            .extend_from_slice(&vec![0.0_f32; buffer.max_f32_samples()]);
+        assert!(prepare_filter_output(&mut buffer, 1, Path::new("full.wav")).is_err());
     }
 
     #[test]
@@ -6669,47 +6681,6 @@ mod tests {
                 MAX_PCM_BYTES_PER_FILE
             )
             .is_err()
-        );
-    }
-
-    #[test]
-    fn filtered_reserve_check_rejects_combined_decoded_and_expected_output() {
-        let path = Path::new("slow.wav");
-        let reason =
-            format!("filtered PCM exceeds the {MAX_PCM_BYTES_PER_FILE}-byte per-file limit");
-        // 50M mono frames at 0.5x: each buffer fits on its own (50M and 100M
-        // samples), but their combined 150M must be rejected before the reserve.
-        let err =
-            check_filtered_reserve_capacity(50_000_000, 100_000_000, MAX_PCM_BYTES_PER_FILE, path)
-                .err()
-                .unwrap_or_else(|| unreachable!("combined reserve must be rejected"));
-        match err {
-            PipelineError::DecodeFailed {
-                path: failed,
-                reason: message,
-            } => {
-                assert_eq!(failed, path);
-                assert_eq!(message, reason);
-            }
-            other => unreachable!("expected DecodeFailed, got {other:?}"),
-        }
-        assert!(
-            check_filtered_reserve_capacity(50_000_000, 78_000_000, MAX_PCM_BYTES_PER_FILE, path)
-                .is_ok()
-        );
-        assert!(
-            check_filtered_reserve_capacity(
-                MAX_F32_SAMPLES_PER_FILE,
-                1,
-                MAX_PCM_BYTES_PER_FILE,
-                path
-            )
-            .is_err()
-        );
-        assert!(
-            check_filtered_reserve_capacity(usize::MAX, usize::MAX, MAX_PCM_BYTES_PER_FILE, path)
-                .is_err(),
-            "saturating addition must not admit an overflowed reservation"
         );
     }
 

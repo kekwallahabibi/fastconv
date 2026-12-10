@@ -1415,8 +1415,17 @@ pub fn stack_images(
         match (chain.scale(), chain.crop(), chain.rotate()) {
             // An exact scale ignores its input, so it is already the final size.
             (Some(exact @ ScaleSpec::Exact { .. }), _, _) => Some(exact),
-            // A crop with no rotation or scale yields exactly the crop rectangle.
-            (None, Some(crop), None) => Some(exact_scale(crop.width.get(), crop.height.get())?),
+            // A crop without a scale yields exactly the crop rectangle, turned
+            // by a quarter rotation (a flip never changes dimensions).
+            (None, Some(crop), rotate) => {
+                let (width, height) = match rotate {
+                    Some(
+                        fastconv_domain::RotateAngle::Deg90 | fastconv_domain::RotateAngle::Deg270,
+                    ) => (crop.height.get(), crop.width.get()),
+                    _ => (crop.width.get(), crop.height.get()),
+                };
+                Some(exact_scale(width, height)?)
+            }
             (scale, _, _) => scale,
         }
     };
