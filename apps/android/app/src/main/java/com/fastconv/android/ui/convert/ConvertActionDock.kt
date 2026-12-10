@@ -419,9 +419,12 @@ fun EncodingSheet(
                 style = MaterialTheme.typography.titleSmall,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Show the rate the request will actually use: Opus is 48 kHz
+                // even when 44.1 kHz was selected before retargeting.
+                val effectiveRate = if (opusTarget) 48_000u else options.audioSampleRate
                 listOf(44_100u, 48_000u).forEach { rate ->
                     FilterChip(
-                        selected = options.audioSampleRate == rate,
+                        selected = effectiveRate == rate,
                         // Opus only encodes 48 kHz.
                         enabled = rate != 44_100u || !opusTarget,
                         onClick = { onUpdate { it.copy(audioSampleRate = rate) } },

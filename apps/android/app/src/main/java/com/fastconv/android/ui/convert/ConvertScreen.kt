@@ -159,8 +159,11 @@ fun ConvertRoute(
             options = state.options,
             capabilities = viewModel.capabilities,
             opusTarget = state.jobs.any { job ->
+                // Completed history must not restrict the next batch.
                 val target = job.targetFormat
-                target != null && TargetFormatResolver.canonicalFormat(target) == "opus"
+                !job.status.isTerminal &&
+                    target != null &&
+                    TargetFormatResolver.canonicalFormat(target) == "opus"
             },
             onUpdate = viewModel::updateOptions,
             onDismiss = { showEncodingSheet = false },

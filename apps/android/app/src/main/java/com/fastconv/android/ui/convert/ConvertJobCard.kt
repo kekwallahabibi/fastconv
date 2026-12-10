@@ -130,11 +130,13 @@ fun ExpressiveJobCard(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                // A terminal non-success job can be put back in the queue with
-                // one tap instead of forcing the user to re-add the document.
+                // A terminal job can be put back in the queue with one tap
+                // instead of forcing the user to re-add the document; completed
+                // jobs need this after changing encoder or FX settings.
                 if (
                     job.status == JobStatus.FAILED ||
                     job.status == JobStatus.CANCELLED ||
+                    job.status == JobStatus.COMPLETED ||
                     job.probe is ProbeState.Failed
                 ) {
                     OutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
