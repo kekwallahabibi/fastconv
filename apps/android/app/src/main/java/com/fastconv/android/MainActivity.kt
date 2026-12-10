@@ -6,7 +6,6 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -29,6 +28,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fastconv.android.data.ThemePreferences
+import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.data.themePreferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
@@ -41,11 +44,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
         requestNotificationPermissionIfNeeded()
         val engine = NativeFastconvEngine(applicationContext)
+        // Edge-to-edge (including the system bar icon contrast) is applied by
+        // FastconvTheme once the resolved light/dark scheme is known.
+        val themePreferences = ThemePreferences(applicationContext.themePreferencesDataStore)
         setContent {
-            FastconvTheme {
+            val themeSettings by themePreferences.settings.collectAsStateWithLifecycle(
+                initialValue = ThemeSettings(),
+            )
+            FastconvTheme(themeSettings = themeSettings) {
                 FastconvHomeScreen(engine)
             }
         }
