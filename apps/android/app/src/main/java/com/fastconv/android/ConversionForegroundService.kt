@@ -81,11 +81,6 @@ class ConversionForegroundService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        // Every delivered start (including a cancel or a rejected duplicate)
-        // owns the latest id, so terminal cleanup can stop the service with it.
-        synchronized(lifecycleLock) {
-            foregroundStartId = startId
-        }
         when (intent.action) {
             ACTION_START -> {
                 val request = ConversionRequestIntentCodec.read(intent)
@@ -96,6 +91,11 @@ class ConversionForegroundService : Service() {
                 handleStart(request, startId)
             }
             ACTION_CANCEL -> {
+                // The cancel owns the latest start id: once the active job
+                // reaches a terminal state the service may stop with it.
+                synchronized(lifecycleLock) {
+                    foregroundStartId = startId
+                }
                 if (!coordinator.cancel()) {
                     stopSelf(startId)
                 }
@@ -107,10 +107,12 @@ class ConversionForegroundService : Service() {
 
     private fun handleStart(request: ConversionRequest, startId: Int) {
         synchronized(lifecycleLock) {
-            // A second start while a job is active must not replace the live
-            // notification; the running job owns the foreground.
-            if (isActive(coordinator.state.value)) return
             foregroundStartId = startId
+            // A second start while a job is active must not replace the live
+            // notification; the running job owns the foreground. The rejected
+            // duplicate still owns the latest id, so terminal cleanup can stop
+            // the service afterwards.
+            if (isActive(coordinator.state.value)) return
             startForegroundWithType(buildNotification(ConversionState.Staging(request)))
             if (!coordinator.submit(request)) {
                 // Another job won the submit race and owns the foreground
