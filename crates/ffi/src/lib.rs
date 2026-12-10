@@ -1194,13 +1194,14 @@ pub fn transcode_video(
     }
     // A video-only item records an audio encode action, but execution creates
     // no audio job, so a requested filter would never run. Every item must have
-    // a filterable audio source, not just one of them.
+    // audio the pipeline can actually retain and process (the demuxers skip
+    // unsupported source codecs like AC-3, which probe maps to Unknown).
     let all_items_have_audio = plan.items().iter().all(|item| {
         item.external_audio().is_some()
-            || item
-                .streams()
-                .iter()
-                .any(|stream| stream.kind() == fastconv_domain::VideoStreamKind::Audio)
+            || item.streams().iter().any(|stream| {
+                stream.kind() == fastconv_domain::VideoStreamKind::Audio
+                    && stream.codec().is_audio()
+            })
     });
     if audio_filter_requested && !all_items_have_audio {
         return Err(FfiError::InvalidArgument {

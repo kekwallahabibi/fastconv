@@ -97,10 +97,10 @@ same way for an iOS target.
   `FfiTemporalFilter` (trim/fps/speed), `FfiAudioFilter` (trim/speed/volume),
   `FfiAudioOptions` (rate/channels/depth/bitrate/track) and `FfiVideoOptions`
   (audio overrides + animation loop count). Invalid combinations raise
-  `FfiError.InvalidArgument`; nothing is silently ignored.
+  `FfiException.InvalidArgument`; nothing is silently ignored.
 
 FD targets have deliberate limits: audio FD always reads the first audio track
 and encodes WAV, and video/container audio is not available over FD (use path
-endpoints there). A non-zero `track_index` on an FD audio endpoint is rejected
-with `FfiError.Unsupported` (not `InvalidArgument`), because the FD probe can
-only read the first track.
+endpoints there). A non-zero `trackIndex` on an FD audio endpoint is rejected
+with `FfiException.Unsupported` (not `InvalidArgument`), because the FD probe
+can only read the first track.
