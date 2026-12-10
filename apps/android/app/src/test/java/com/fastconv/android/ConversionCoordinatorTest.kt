@@ -172,6 +172,68 @@ class ConversionCoordinatorTest {
     }
 
     @Test
+    fun `submit succeeds immediately when completed is observed`() = runTest {
+        val coordinator = ConversionCoordinator(RecordingExecutor(), ::testBudget, this)
+        var resubmitted: Boolean? = null
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            coordinator.state.collect { state ->
+                if (state is ConversionState.Completed && resubmitted == null) {
+                    resubmitted = coordinator.submit(request)
+                }
+            }
+        }
+
+        assertTrue(coordinator.submit(request))
+        advanceUntilIdle()
+
+        assertEquals(true, resubmitted)
+    }
+
+    @Test
+    fun `submit succeeds immediately when failed is observed`() = runTest {
+        val coordinator = ConversionCoordinator(
+            RecordingExecutor(failure = FastconvFailure.Io("boom")),
+            ::testBudget,
+            this,
+        )
+        var resubmitted: Boolean? = null
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            coordinator.state.collect { state ->
+                if (state is ConversionState.Failed && resubmitted == null) {
+                    resubmitted = coordinator.submit(request)
+                }
+            }
+        }
+
+        assertTrue(coordinator.submit(request))
+        advanceUntilIdle()
+
+        assertEquals(true, resubmitted)
+    }
+
+    @Test
+    fun `submit succeeds immediately when cancelled is observed`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val coordinator = ConversionCoordinator(RecordingExecutor(gate = gate), ::testBudget, this)
+        var resubmitted: Boolean? = null
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            coordinator.state.collect { state ->
+                if (state is ConversionState.Cancelled && resubmitted == null) {
+                    resubmitted = coordinator.submit(request)
+                }
+            }
+        }
+
+        assertTrue(coordinator.submit(request))
+        runCurrent()
+        assertTrue(coordinator.cancel())
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(true, resubmitted)
+    }
+
+    @Test
     fun `budget provider is consulted for every job`() = runTest {
         var calls = 0
         val coordinator = ConversionCoordinator(

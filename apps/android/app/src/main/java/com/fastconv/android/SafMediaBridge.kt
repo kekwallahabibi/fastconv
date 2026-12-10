@@ -94,7 +94,7 @@ class SafMediaBridge(
      * non-seekable sources and video-container audio must go through staging.
      */
     private suspend fun resolveDecision(request: ConversionRequest): IoRoutingDecision {
-        val decision = SafRoutingPolicy.decide(request)
+        val decision = SafRoutingPolicy.decideTargetAware(request)
         if (decision != IoRoutingDecision.DirectFd) return decision
         val source = request.sources.first()
         val uri = Uri.parse(source.uri)
@@ -179,7 +179,7 @@ class SafMediaBridge(
 
             onPhase(ExecutionPhase.COMMITTING)
             val targetUri = Uri.parse(request.target.uri)
-            val targetName = displayName(request.target, targetUri)
+            val targetName = targetDisplayName(request, targetUri)
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: Uri? = null
             staging.commit {
@@ -280,7 +280,7 @@ class SafMediaBridge(
 
             onPhase(ExecutionPhase.COMMITTING)
             val targetUri = Uri.parse(request.target.uri)
-            val targetName = displayName(request.target, targetUri)
+            val targetName = targetDisplayName(request, targetUri)
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: Uri? = null
             staging.commit {
@@ -295,6 +295,20 @@ class SafMediaBridge(
             ConversionOutcome(message, listOfNotNull(written?.toString()))
         }
     }
+
+    /**
+     * A collection/tree target has no document name of its own; derive one
+     * from the request so MediaStore rows and tree children get a real name.
+     */
+    private fun targetDisplayName(request: ConversionRequest, targetUri: Uri): String =
+        if (
+            SafRoutingPolicy.isMediaStoreCollection(request.target.uri) ||
+            SafRoutingPolicy.isTreeUri(request.target.uri)
+        ) {
+            stagedOutputName(request)
+        } else {
+            displayName(request.target, targetUri)
+        }
 
     /**
      * Runs [block] with an observer that also enforces the staging quota, and
@@ -459,9 +473,17 @@ class SafMediaBridge(
     private fun displayName(ref: MediaRef, uri: Uri): String =
         sanitizeDisplayName(queryDisplayName(uri) ?: ref.displayName ?: uri.lastPathSegment, "media")
 
-    private fun queryDisplayName(uri: Uri): String? = resolver
-        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    private fun queryDisplayName(uri: Uri): String? = try {
+        resolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    } catch (_: SecurityException) {
+        // Revoked or transient provider grant: the caller's fallback name wins.
+        null
+    } catch (_: IllegalArgumentException) {
+        // Collection/tree URIs are not queryable as documents.
+        null
+    }
 
     private fun jobStagingRoot(): File = File(stagingRoot, "job-${newJobId()}")
 
@@ -474,8 +496,19 @@ class SafMediaBridge(
         val uri = Uri.parse(request.target.uri)
         // The provider may only expose the file name through a query; resolve it
         // before deriving the staged name so the extension is never lost.
+        // A collection or tree URI is not a document: querying it returns a
+        // listing entry (the first existing child), which would name the output
+        // after an unrelated file.
+        val providerName = if (
+            SafRoutingPolicy.isMediaStoreCollection(request.target.uri) ||
+            SafRoutingPolicy.isTreeUri(request.target.uri)
+        ) {
+            null
+        } else {
+            queryDisplayName(uri)
+        }
         val base = sanitizeDisplayName(
-            queryDisplayName(uri) ?: request.target.displayName ?: uri.lastPathSegment,
+            providerName ?: request.target.displayName ?: uri.lastPathSegment,
             "output",
         )
         if (base.substringAfterLast('.', "").isNotEmpty() && !base.endsWith('.')) return base

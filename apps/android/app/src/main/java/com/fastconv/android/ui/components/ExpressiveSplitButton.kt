@@ -69,6 +69,68 @@ fun ExpressiveSplitButton(
     LaunchedEffect(enabled) {
         if (!enabled) expanded = false
     }
+    Box(modifier) {
+        SplitButtonChrome(
+            label = label,
+            enabled = enabled,
+            expanded = expanded,
+            onPrimaryClick = onClick,
+            onTrailingClick = { expanded = true },
+            menuContentDescription = menuContentDescription,
+        )
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            menuItems.forEach { item ->
+                DropdownMenuItem(
+                    text = { Text(item.label) },
+                    onClick = {
+                        expanded = false
+                        item.onClick()
+                    },
+                    enabled = enabled && item.enabled,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Split button whose trailing segment is a pure trigger (for example opening a
+ * modal sheet) instead of a dropdown menu.
+ */
+@Composable
+fun ExpressiveSplitButton(
+    label: String,
+    onClick: () -> Unit,
+    expanded: Boolean,
+    onTrailingClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    menuContentDescription: String? = null,
+) {
+    SplitButtonChrome(
+        label = label,
+        enabled = enabled,
+        expanded = expanded,
+        onPrimaryClick = onClick,
+        onTrailingClick = onTrailingClick,
+        menuContentDescription = menuContentDescription,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SplitButtonChrome(
+    label: String,
+    enabled: Boolean,
+    expanded: Boolean,
+    onPrimaryClick: () -> Unit,
+    onTrailingClick: () -> Unit,
+    menuContentDescription: String?,
+    modifier: Modifier = Modifier,
+) {
     val shapes = LocalExpressiveShapes.current
     val reducedMotion = LocalReducedMotion.current
     val corner by animateDpAsState(
@@ -88,71 +150,54 @@ fun ExpressiveSplitButton(
     val containerColor = if (enabled) scheme.primary else scheme.onSurface.copy(alpha = DisabledContainerAlpha)
     val contentColor = if (enabled) scheme.onPrimary else scheme.onSurface.copy(alpha = DisabledContentAlpha)
 
-    Box(modifier) {
-        Surface(
-            shape = shape,
-            color = containerColor,
-            contentColor = contentColor,
-            modifier = Modifier.height(52.dp),
-        ) {
-            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clickable(
-                            enabled = enabled,
-                            role = Role.Button,
-                            onClick = onClick,
-                        )
-                        .padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+    Surface(
+        shape = shape,
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = modifier.height(52.dp),
+    ) {
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clickable(
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = onPrimaryClick,
                     )
-                }
-                Box(
-                    Modifier
-                        .width(1.dp)
-                        .height(24.dp)
-                        .background(contentColor.copy(alpha = 0.24f)),
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Box(
-                    modifier = Modifier
-                        .width(52.dp)
-                        .fillMaxHeight()
-                        .clickable(
-                            enabled = enabled,
-                            role = Role.Button,
-                            onClick = { expanded = true },
-                        )
-                        .semantics { contentDescription = menuDescription },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowDown,
-                        contentDescription = null,
-                        modifier = Modifier.rotate(chevronRotation),
-                    )
-                }
             }
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            menuItems.forEach { item ->
-                DropdownMenuItem(
-                    text = { Text(item.label) },
-                    onClick = {
-                        expanded = false
-                        item.onClick()
-                    },
-                    enabled = enabled && item.enabled,
+            Box(
+                Modifier
+                    .width(1.dp)
+                    .height(24.dp)
+                    .background(contentColor.copy(alpha = 0.24f)),
+            )
+            Box(
+                modifier = Modifier
+                    .width(52.dp)
+                    .fillMaxHeight()
+                    .clickable(
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = onTrailingClick,
+                    )
+                    .semantics { contentDescription = menuDescription },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.rotate(chevronRotation),
                 )
             }
         }

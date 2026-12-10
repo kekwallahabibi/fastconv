@@ -1,0 +1,431 @@
+package com.fastconv.android.ui.convert
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fastconv.android.R
+import com.fastconv.android.ui.components.ExpressiveSectionCard
+import com.fastconv.android.ui.components.ExpressiveWarningBanner
+import com.fastconv.android.ui.components.StatusTone
+import com.fastconv.android.ui.components.TonalStatusPill
+import com.fastconv.android.ui.icons.FastconvIcons
+import com.fastconv.android.ui.theme.LocalExpressiveShapes
+import com.fastconv.android.ui.theme.LocalExpressiveTypography
+import com.fastconv.android.ui.theme.rememberExpressiveMorphShape
+import uniffi.fastconv_ffi.FfiCompiledCapabilities
+
+/**
+ * Convert workspace entry point: hosts the SAF pickers and the modal sheets,
+ * while the queue itself lives in the shared [ConvertViewModel].
+ */
+@Composable
+fun ConvertRoute(
+    viewModel: ConvertViewModel,
+    sharedIntake: SharedIntake,
+    onSharedIntakeConsumed: () -> Unit,
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    // Survive rotation: an open sheet and its pending format choice are state,
+    // not transient composition state.
+    var targetSheetJobId by rememberSaveable { mutableStateOf<String?>(null) }
+    var targetSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var showFxSheet by rememberSaveable { mutableStateOf(false) }
+    var showEncodingSheet by rememberSaveable { mutableStateOf(false) }
+
+    val addMediaLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addIntake(uris.map { uri -> context.toIntakeMedia(uri) })
+        }
+    }
+    val outputTreeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            context.persistTreePermission(uri)
+            viewModel.setOutputTarget(uri.toString())
+        }
+    }
+
+    LaunchedEffect(sharedIntake.sequence) {
+        if (sharedIntake.items.isNotEmpty()) {
+            viewModel.addIntake(sharedIntake.items)
+            onSharedIntakeConsumed()
+        }
+    }
+
+    ConvertContent(
+        state = state,
+        capabilities = viewModel.capabilities,
+        targetSheetOpen = targetSheetOpen,
+        onAddMedia = {
+            addMediaLauncher.launch(arrayOf("image/*", "video/*", "audio/*"))
+        },
+        onPickOutput = { outputTreeLauncher.launch(null) },
+        onFilter = viewModel::setFilter,
+        onRemove = viewModel::remove,
+        onRetry = viewModel::requeue,
+        onTarget = { job ->
+            targetSheetJobId = job.id
+            targetSheetOpen = true
+        },
+        onPrimary = viewModel::startOrCancel,
+        onTrailing = {
+            targetSheetJobId = null
+            targetSheetOpen = true
+        },
+        onFx = { showFxSheet = true },
+        onEncoding = { showEncodingSheet = true },
+    )
+
+    if (targetSheetOpen) {
+        val jobId = targetSheetJobId
+        val affected = jobId
+            ?.let { id -> state.jobs.filter { it.id == id } }
+            ?: state.jobs
+        val currentFormat = if (jobId == null) {
+            state.jobs.mapNotNull { it.targetFormat }.distinct().singleOrNull()
+        } else {
+            affected.firstOrNull()?.targetFormat
+        }
+        TargetFormatSheet(
+            jobs = affected,
+            currentFormat = currentFormat,
+            capabilities = viewModel.capabilities,
+            onDismiss = { targetSheetOpen = false },
+            onApply = { format ->
+                if (jobId == null) {
+                    viewModel.setTargetForAll(format)
+                } else {
+                    viewModel.setTarget(jobId, format)
+                }
+            },
+        )
+    }
+    if (showFxSheet) {
+        FxSheet(
+            options = state.options,
+            onUpdate = viewModel::updateOptions,
+            onDismiss = { showFxSheet = false },
+        )
+    }
+    if (showEncodingSheet) {
+        EncodingSheet(
+            options = state.options,
+            capabilities = viewModel.capabilities,
+            onUpdate = viewModel::updateOptions,
+            onDismiss = { showEncodingSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun ConvertContent(
+    state: ConvertScreenState,
+    capabilities: FfiCompiledCapabilities,
+    targetSheetOpen: Boolean,
+    onAddMedia: () -> Unit,
+    onPickOutput: () -> Unit,
+    onFilter: (ConvertFilter) -> Unit,
+    onRemove: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onTarget: (ConvertJob) -> Unit,
+    onPrimary: () -> Unit,
+    onTrailing: () -> Unit,
+    onFx: () -> Unit,
+    onEncoding: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        ConvertTopBar(state.statusSummary)
+        FilterChipRow(
+            counts = state.counts,
+            selected = state.filter,
+            onSelected = onFilter,
+        )
+        // Surface the destructive target choice outside the sheet too: the
+        // user must see that the video stream will be dropped before starting.
+        if (state.hasAudioExtractionWarning) {
+            ExpressiveWarningBanner(
+                message = stringResource(R.string.convert_audio_extraction_screen_warning),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+        if (state.jobs.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(max = TabletContentWidth)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+            ) {
+                EmptyStateCard(capabilities = capabilities, onAddMedia = onAddMedia)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(max = TabletContentWidth),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(state.visibleJobs, key = { it.id }) { job ->
+                    ExpressiveJobCard(
+                        job = job,
+                        capabilities = capabilities,
+                        onRemove = { onRemove(job.id) },
+                        onRetry = { onRetry(job.id) },
+                        onTargetClick = { onTarget(job) },
+                    )
+                }
+                if (state.visibleJobs.isEmpty()) {
+                    item { FilterEmptyCard(filter = state.filter) }
+                }
+            }
+        }
+        ConvertActionDock(
+            state = state,
+            targetSheetOpen = targetSheetOpen,
+            onPrimary = onPrimary,
+            onTrailing = onTrailing,
+            onFx = onFx,
+            onEncoding = onEncoding,
+            onPickOutput = onPickOutput,
+        )
+    }
+}
+
+@Composable
+private fun ConvertTopBar(summary: QueueStatusSummary) {
+    val typography = LocalExpressiveTypography.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.app_name),
+            style = typography.emphasized.headlineMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        TonalStatusPill(
+            label = statusPillLabel(summary),
+            tone = summary.tone.toStatusTone(),
+        )
+    }
+}
+
+@Composable
+private fun statusPillLabel(summary: QueueStatusSummary): String {
+    if (summary.totalFiles == 0) return stringResource(R.string.convert_status_empty)
+    val parts = mutableListOf(
+        stringResource(R.string.convert_status_files, summary.totalFiles),
+    )
+    if (summary.visibleFiles != summary.totalFiles) {
+        parts += stringResource(R.string.convert_status_shown, summary.visibleFiles)
+    }
+    if (summary.activeFiles > 0) {
+        parts += summary.runningPercent
+            ?.let { percent -> stringResource(R.string.convert_status_percent, percent.toInt()) }
+            ?: stringResource(R.string.convert_status_active, summary.activeFiles)
+    }
+    if (summary.failedFiles > 0) {
+        parts += stringResource(R.string.convert_status_failed, summary.failedFiles)
+    }
+    return parts.joinToString(" · ")
+}
+
+@Composable
+private fun FilterChipRow(
+    counts: Map<ConvertFilter, Int>,
+    selected: ConvertFilter,
+    onSelected: (ConvertFilter) -> Unit,
+) {
+    val shapes = LocalExpressiveShapes.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ConvertFilter.entries.forEach { filter ->
+            val isSelected = filter == selected
+            val shape = rememberExpressiveMorphShape(
+                expanded = isSelected,
+                collapsedCorner = shapes.mediumCorner,
+                expandedCorner = shapes.largeCorner,
+                label = "ConvertFilterChip",
+            )
+            FilterChip(
+                selected = isSelected,
+                onClick = { onSelected(filter) },
+                label = { Text("${filter.label()} ${counts[filter] ?: 0}") },
+                shape = shape,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyStateCard(capabilities: FfiCompiledCapabilities, onAddMedia: () -> Unit) {
+    val highlights = remember(capabilities) { TargetFormatResolver.highlights(capabilities) }
+    ExpressiveSectionCard(
+        title = stringResource(R.string.convert_empty_title),
+        subtitle = stringResource(R.string.convert_empty_subtitle),
+    ) {
+        Button(onClick = onAddMedia, modifier = Modifier.fillMaxWidth()) {
+            Icon(imageVector = Icons.Filled.Add, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.convert_add_media))
+        }
+        Text(
+            text = stringResource(R.string.convert_empty_formats),
+            style = MaterialTheme.typography.titleSmall,
+        )
+        if (highlights.isEmpty()) {
+            Text(stringResource(R.string.convert_no_targets))
+        }
+        highlights.forEach { highlight ->
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = familyIcon(highlight.family),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "${highlight.family.label()}: ${highlight.formats.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        Text(
+            text = stringResource(R.string.convert_empty_source_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun FilterEmptyCard(filter: ConvertFilter) {
+    ExpressiveSectionCard(
+        title = stringResource(R.string.convert_filter_empty_title),
+        subtitle = stringResource(R.string.convert_filter_empty_subtitle, filter.label()),
+    ) {
+        Text(stringResource(R.string.convert_filter_empty_hint))
+    }
+}
+
+@Composable
+internal fun ConvertFilter.label(): String = when (this) {
+    ConvertFilter.ALL -> stringResource(R.string.convert_filter_all)
+    ConvertFilter.VIDEO -> stringResource(R.string.convert_filter_video)
+    ConvertFilter.IMAGES -> stringResource(R.string.convert_filter_images)
+    ConvertFilter.AUDIO -> stringResource(R.string.convert_filter_audio)
+}
+
+@Composable
+internal fun FormatFamily.label(): String = when (this) {
+    FormatFamily.IMAGE -> stringResource(R.string.convert_family_image)
+    FormatFamily.AUDIO -> stringResource(R.string.convert_family_audio)
+    FormatFamily.VIDEO -> stringResource(R.string.convert_family_video)
+}
+
+internal fun familyIcon(family: FormatFamily) = when (family) {
+    FormatFamily.IMAGE -> FastconvIcons.Image
+    FormatFamily.AUDIO -> FastconvIcons.MusicNote
+    FormatFamily.VIDEO -> FastconvIcons.Movie
+}
+
+private fun QueueStatusTone.toStatusTone(): StatusTone = when (this) {
+    QueueStatusTone.NEUTRAL -> StatusTone.NEUTRAL
+    QueueStatusTone.INFO -> StatusTone.INFO
+    QueueStatusTone.SUCCESS -> StatusTone.SUCCESS
+    QueueStatusTone.WARNING -> StatusTone.WARNING
+    QueueStatusTone.ERROR -> StatusTone.ERROR
+}
+
+/** Persists the read grant when the provider allows it; transient grants still work. */
+private fun Context.toIntakeMedia(uri: Uri): IntakeMedia {
+    try {
+        contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (_: SecurityException) {
+        // Some pickers only grant a transient permission; the URI stays usable
+        // for this process, so it is queued anyway.
+    }
+    return IntakeMedia(uri = uri.toString(), displayName = queryDisplayName(uri))
+}
+
+private fun Context.persistTreePermission(uri: Uri) {
+    try {
+        contentResolver.takePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+    } catch (_: SecurityException) {
+        // Tree access remains transient; writing still works in this process.
+    }
+}
+
+private fun Context.queryDisplayName(uri: Uri): String? = try {
+    contentResolver
+        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+} catch (_: SecurityException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+/** Keeps cards readable on tablets instead of stretching edge to edge. */
+private val TabletContentWidth = 840.dp
