@@ -148,26 +148,35 @@ fun ConvertRoute(
         )
     }
     if (showFxSheet) {
-        FxSheet(
-            options = state.options,
-            onUpdate = viewModel::updateOptions,
+        com.fastconv.android.ui.sheets.FxSheet(
+            initial = state.options.fx,
+            onApply = { draft -> viewModel.updateOptions { it.copy(fx = draft) } },
             onDismiss = { showFxSheet = false },
         )
     }
     if (showEncodingSheet) {
-        EncodingSheet(
-            options = state.options,
+        com.fastconv.android.ui.sheets.OptionsSheet(
+            targets = optionsTargets(state.jobs),
+            initial = state.options.toOptionsDraft(),
             capabilities = viewModel.capabilities,
-            // Completed history must not restrict the next batch.
-            audioTargets = state.jobs
-                .filter { job -> !job.status.isTerminal }
-                .mapNotNull { job -> job.targetFormat }
-                .map { format -> TargetFormatResolver.canonicalFormat(format) }
-                .toSet(),
-            onUpdate = viewModel::updateOptions,
+            onApply = { draft -> viewModel.updateOptions { draft.toConvertOptions(it) } },
             onDismiss = { showEncodingSheet = false },
         )
     }
+}
+
+/** Families present in the queue drive the shared sheet's sections. */
+private fun optionsTargets(jobs: List<ConvertJob>): Set<com.fastconv.android.ui.sheets.OptionsTarget> {
+    val targets = jobs.mapNotNull { it.kind }
+        .map { kind ->
+            when (kind) {
+                MediaKind.IMAGE -> com.fastconv.android.ui.sheets.OptionsTarget.IMAGE
+                MediaKind.AUDIO -> com.fastconv.android.ui.sheets.OptionsTarget.AUDIO
+                MediaKind.VIDEO -> com.fastconv.android.ui.sheets.OptionsTarget.VIDEO
+            }
+        }
+        .toSet()
+    return targets.ifEmpty { com.fastconv.android.ui.sheets.OptionsTarget.entries.toSet() }
 }
 
 @Composable

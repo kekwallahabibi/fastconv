@@ -8,7 +8,9 @@ package com.fastconv.android
  *
  * Source URIs are joined with a newline: a URI never contains a raw line break.
  * Display names are transported too (escaped) because native target inference
- * needs the target extension when no explicit format is supplied.
+ * needs the target extension when no explicit format is supplied. Filter and
+ * video-option records use a `*_ACTIVE` marker so a present-but-empty record
+ * stays distinguishable from an absent one.
  */
 internal object ConversionRequestCodec {
     private const val OPERATION = "com.fastconv.android.OPERATION"
@@ -37,6 +39,49 @@ internal object ConversionRequestCodec {
     private const val END = "com.fastconv.android.END"
     private const val LOOP_COUNT = "com.fastconv.android.LOOP_COUNT"
 
+    // Spatial filter
+    private const val SPATIAL_ACTIVE = "com.fastconv.android.SPATIAL_ACTIVE"
+    private const val SPATIAL_SCALE_ACTIVE = "com.fastconv.android.SPATIAL_SCALE_ACTIVE"
+    private const val SPATIAL_SCALE_WIDTH = "com.fastconv.android.SPATIAL_SCALE_WIDTH"
+    private const val SPATIAL_SCALE_HEIGHT = "com.fastconv.android.SPATIAL_SCALE_HEIGHT"
+    private const val SPATIAL_SCALE_FIT = "com.fastconv.android.SPATIAL_SCALE_FIT"
+    private const val SPATIAL_CROP_WIDTH = "com.fastconv.android.SPATIAL_CROP_WIDTH"
+    private const val SPATIAL_CROP_HEIGHT = "com.fastconv.android.SPATIAL_CROP_HEIGHT"
+    private const val SPATIAL_CROP_X = "com.fastconv.android.SPATIAL_CROP_X"
+    private const val SPATIAL_CROP_Y = "com.fastconv.android.SPATIAL_CROP_Y"
+    private const val SPATIAL_PAD_WIDTH = "com.fastconv.android.SPATIAL_PAD_WIDTH"
+    private const val SPATIAL_PAD_HEIGHT = "com.fastconv.android.SPATIAL_PAD_HEIGHT"
+    private const val SPATIAL_PAD_X = "com.fastconv.android.SPATIAL_PAD_X"
+    private const val SPATIAL_PAD_Y = "com.fastconv.android.SPATIAL_PAD_Y"
+    private const val SPATIAL_PAD_COLOR_HEX = "com.fastconv.android.SPATIAL_PAD_COLOR_HEX"
+    private const val SPATIAL_PAD_COLOR_R = "com.fastconv.android.SPATIAL_PAD_COLOR_R"
+    private const val SPATIAL_PAD_COLOR_G = "com.fastconv.android.SPATIAL_PAD_COLOR_G"
+    private const val SPATIAL_PAD_COLOR_B = "com.fastconv.android.SPATIAL_PAD_COLOR_B"
+    private const val SPATIAL_ROTATE = "com.fastconv.android.SPATIAL_ROTATE"
+    private const val SPATIAL_FLIP_H = "com.fastconv.android.SPATIAL_FLIP_H"
+    private const val SPATIAL_FLIP_V = "com.fastconv.android.SPATIAL_FLIP_V"
+
+    // Temporal filter
+    private const val TEMPORAL_ACTIVE = "com.fastconv.android.TEMPORAL_ACTIVE"
+    private const val TEMPORAL_START_MS = "com.fastconv.android.TEMPORAL_START_MS"
+    private const val TEMPORAL_END_MS = "com.fastconv.android.TEMPORAL_END_MS"
+    private const val TEMPORAL_FPS = "com.fastconv.android.TEMPORAL_FPS"
+    private const val TEMPORAL_SPEED = "com.fastconv.android.TEMPORAL_SPEED"
+
+    // Audio filter
+    private const val AUDIO_FILTER_ACTIVE = "com.fastconv.android.AUDIO_FILTER_ACTIVE"
+    private const val AUDIO_FILTER_START_MS = "com.fastconv.android.AUDIO_FILTER_START_MS"
+    private const val AUDIO_FILTER_END_MS = "com.fastconv.android.AUDIO_FILTER_END_MS"
+    private const val AUDIO_FILTER_SPEED = "com.fastconv.android.AUDIO_FILTER_SPEED"
+    private const val AUDIO_FILTER_VOLUME_DB = "com.fastconv.android.AUDIO_FILTER_VOLUME_DB"
+
+    // Video options
+    private const val VIDEO_OPTIONS_ACTIVE = "com.fastconv.android.VIDEO_OPTIONS_ACTIVE"
+    private const val VIDEO_AUDIO_BITRATE = "com.fastconv.android.VIDEO_AUDIO_BITRATE"
+    private const val VIDEO_AUDIO_SAMPLE_RATE = "com.fastconv.android.VIDEO_AUDIO_SAMPLE_RATE"
+    private const val VIDEO_AUDIO_CHANNELS = "com.fastconv.android.VIDEO_AUDIO_CHANNELS"
+    private const val VIDEO_LOOP_COUNT = "com.fastconv.android.VIDEO_LOOP_COUNT"
+
     private const val OP_IMAGE = "image"
     private const val OP_AUDIO = "audio"
     private const val OP_REMUX = "remux"
@@ -62,6 +107,7 @@ internal object ConversionRequestCodec {
                 values[FORMAT] = request.format
                 values[QUALITY] = request.quality?.toString()
                 values[LOSSLESS] = request.lossless.toString()
+                values += encodeSpatial(request.spatialFilter)
             }
             is ConversionRequest.ConvertAudio -> {
                 values[FORMAT] = request.format
@@ -77,6 +123,7 @@ internal object ConversionRequestCodec {
                     values[BITRATE_KBPS] = options.bitrateKbps?.toString()
                     values[TRACK_INDEX] = options.trackIndex?.toString()
                 }
+                values += encodeAudioFilter(request.audioFilter)
             }
             is ConversionRequest.RemuxVideo -> {
                 values[FORMAT] = request.format
@@ -89,6 +136,10 @@ internal object ConversionRequestCodec {
                 values[VBITRATE] = request.vbitrate?.toString()
                 values[BACKEND] = request.backendName
                 values[HWDECODE] = request.hwdecode
+                values += encodeVideoOptions(request.videoOptions)
+                values += encodeSpatial(request.spatialFilter)
+                values += encodeTemporal(request.temporalFilter)
+                values += encodeAudioFilter(request.audioFilter)
             }
             is ConversionRequest.ExtractFrames -> {
                 values[FORMAT] = request.format
@@ -97,6 +148,7 @@ internal object ConversionRequestCodec {
                 values[FPS] = request.fps?.toString()
                 values[START] = request.start.toString()
                 values[END] = request.end?.toString()
+                values += encodeSpatial(request.spatialFilter)
             }
             is ConversionRequest.StackImages -> {
                 values[FPS] = request.fps.toString()
@@ -105,6 +157,7 @@ internal object ConversionRequestCodec {
                 values[QUALITY] = request.quality?.toString()
                 values[LOOP_COUNT] = request.loopCount?.toString()
                 values[BACKEND] = request.backendName
+                values += encodeSpatial(request.spatialFilter)
             }
         }
         return values
@@ -134,6 +187,7 @@ internal object ConversionRequestCodec {
                 format = text(FORMAT),
                 quality = text(QUALITY)?.toUByteOrNull(),
                 lossless = text(LOSSLESS)?.toBooleanStrictOrNull() ?: false,
+                spatialFilter = decodeSpatial(values),
             )
             OP_AUDIO -> ConversionRequest.ConvertAudio(
                 source = sources.firstOrNull() ?: return null,
@@ -142,6 +196,7 @@ internal object ConversionRequestCodec {
                 codec = text(CODEC),
                 quality = text(QUALITY)?.toUByteOrNull(),
                 options = audioOptions(values),
+                audioFilter = decodeAudioFilter(values),
             )
             OP_REMUX -> ConversionRequest.RemuxVideo(
                 source = sources.firstOrNull() ?: return null,
@@ -158,6 +213,10 @@ internal object ConversionRequestCodec {
                 vbitrate = text(VBITRATE)?.toUIntOrNull(),
                 backendName = text(BACKEND) ?: "auto",
                 hwdecode = text(HWDECODE) ?: "auto",
+                videoOptions = decodeVideoOptions(values),
+                spatialFilter = decodeSpatial(values),
+                temporalFilter = decodeTemporal(values),
+                audioFilter = decodeAudioFilter(values),
             )
             OP_EXTRACT -> ConversionRequest.ExtractFrames(
                 source = sources.firstOrNull() ?: return null,
@@ -168,6 +227,7 @@ internal object ConversionRequestCodec {
                 fps = text(FPS)?.toDoubleOrNull(),
                 start = text(START)?.toULongOrNull() ?: 0uL,
                 end = text(END)?.toULongOrNull(),
+                spatialFilter = decodeSpatial(values),
             )
             OP_STACK -> {
                 if (sources.isEmpty()) return null
@@ -180,6 +240,7 @@ internal object ConversionRequestCodec {
                     quality = text(QUALITY)?.toUByteOrNull(),
                     loopCount = text(LOOP_COUNT)?.toUShortOrNull(),
                     backendName = text(BACKEND) ?: "auto",
+                    spatialFilter = decodeSpatial(values),
                 )
             }
             else -> null
@@ -197,6 +258,158 @@ internal object ConversionRequestCodec {
             },
             bitrateKbps = text(BITRATE_KBPS)?.toUIntOrNull(),
             trackIndex = text(TRACK_INDEX)?.toUIntOrNull(),
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Filter records
+    // ------------------------------------------------------------------
+
+    private fun encodeSpatial(filter: SpatialFilter?): Map<String, String?> {
+        if (filter == null) return emptyMap()
+        val values = linkedMapOf<String, String?>(SPATIAL_ACTIVE to "true")
+        filter.scale?.let { scale ->
+            values[SPATIAL_SCALE_ACTIVE] = "true"
+            values[SPATIAL_SCALE_WIDTH] = scale.width?.toString()
+            values[SPATIAL_SCALE_HEIGHT] = scale.height?.toString()
+            values[SPATIAL_SCALE_FIT] = scale.fit.name
+        }
+        filter.crop?.let { crop ->
+            values[SPATIAL_CROP_WIDTH] = crop.width.toString()
+            values[SPATIAL_CROP_HEIGHT] = crop.height.toString()
+            values[SPATIAL_CROP_X] = crop.x.toString()
+            values[SPATIAL_CROP_Y] = crop.y.toString()
+        }
+        filter.pad?.let { pad ->
+            values[SPATIAL_PAD_WIDTH] = pad.width.toString()
+            values[SPATIAL_PAD_HEIGHT] = pad.height.toString()
+            values[SPATIAL_PAD_X] = pad.x?.toString()
+            values[SPATIAL_PAD_Y] = pad.y?.toString()
+            values[SPATIAL_PAD_COLOR_HEX] = pad.colorHex
+            values[SPATIAL_PAD_COLOR_R] = pad.colorRgb?.r?.toString()
+            values[SPATIAL_PAD_COLOR_G] = pad.colorRgb?.g?.toString()
+            values[SPATIAL_PAD_COLOR_B] = pad.colorRgb?.b?.toString()
+        }
+        values[SPATIAL_ROTATE] = filter.rotateDegrees?.toString()
+        values[SPATIAL_FLIP_H] = filter.flipH.toString()
+        values[SPATIAL_FLIP_V] = filter.flipV.toString()
+        return values
+    }
+
+    private fun decodeSpatial(values: Map<String, String?>): SpatialFilter? {
+        if (values[SPATIAL_ACTIVE] != "true") return null
+        fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
+        val scale = if (values[SPATIAL_SCALE_ACTIVE] == "true") {
+            ScaleFilter(
+                width = text(SPATIAL_SCALE_WIDTH)?.toUIntOrNull(),
+                height = text(SPATIAL_SCALE_HEIGHT)?.toUIntOrNull(),
+                fit = text(SPATIAL_SCALE_FIT)
+                    ?.let { name -> ScaleFit.entries.firstOrNull { it.name == name } }
+                    ?: ScaleFit.EXACT,
+            )
+        } else {
+            null
+        }
+        val crop = text(SPATIAL_CROP_WIDTH)?.toUIntOrNull()?.let { width ->
+            CropFilter(
+                width = width,
+                height = text(SPATIAL_CROP_HEIGHT)?.toUIntOrNull() ?: 0u,
+                x = text(SPATIAL_CROP_X)?.toUIntOrNull() ?: 0u,
+                y = text(SPATIAL_CROP_Y)?.toUIntOrNull() ?: 0u,
+            )
+        }
+        val pad = text(SPATIAL_PAD_WIDTH)?.toUIntOrNull()?.let { width ->
+            PadFilter(
+                width = width,
+                height = text(SPATIAL_PAD_HEIGHT)?.toUIntOrNull() ?: 0u,
+                x = text(SPATIAL_PAD_X)?.toUIntOrNull(),
+                y = text(SPATIAL_PAD_Y)?.toUIntOrNull(),
+                colorHex = text(SPATIAL_PAD_COLOR_HEX),
+                colorRgb = rgbColor { text(it)?.toUByteOrNull() },
+            )
+        }
+        return SpatialFilter(
+            scale = scale,
+            crop = crop,
+            pad = pad,
+            rotateDegrees = text(SPATIAL_ROTATE)?.toUShortOrNull(),
+            flipH = values[SPATIAL_FLIP_H]?.toBooleanStrictOrNull() ?: false,
+            flipV = values[SPATIAL_FLIP_V]?.toBooleanStrictOrNull() ?: false,
+        )
+    }
+
+    /** RGB is present when any channel was encoded; missing channels are 0. */
+    private fun rgbColor(read: (String) -> UByte?): RgbColor? {
+        val r = read(SPATIAL_PAD_COLOR_R)
+        val g = read(SPATIAL_PAD_COLOR_G)
+        val b = read(SPATIAL_PAD_COLOR_B)
+        if (r == null && g == null && b == null) return null
+        return RgbColor(r ?: 0u, g ?: 0u, b ?: 0u)
+    }
+
+    private fun encodeTemporal(filter: TemporalFilter?): Map<String, String?> {
+        if (filter == null) return emptyMap()
+        return linkedMapOf(
+            TEMPORAL_ACTIVE to "true",
+            TEMPORAL_START_MS to filter.startMs?.toString(),
+            TEMPORAL_END_MS to filter.endMs?.toString(),
+            TEMPORAL_FPS to filter.fps?.toString(),
+            TEMPORAL_SPEED to filter.speed?.toString(),
+        )
+    }
+
+    private fun decodeTemporal(values: Map<String, String?>): TemporalFilter? {
+        if (values[TEMPORAL_ACTIVE] != "true") return null
+        fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
+        return TemporalFilter(
+            startMs = text(TEMPORAL_START_MS)?.toULongOrNull(),
+            endMs = text(TEMPORAL_END_MS)?.toULongOrNull(),
+            fps = text(TEMPORAL_FPS)?.toDoubleOrNull(),
+            speed = text(TEMPORAL_SPEED)?.toDoubleOrNull(),
+        )
+    }
+
+    private fun encodeAudioFilter(filter: AudioFilter?): Map<String, String?> {
+        if (filter == null) return emptyMap()
+        return linkedMapOf(
+            AUDIO_FILTER_ACTIVE to "true",
+            AUDIO_FILTER_START_MS to filter.startMs?.toString(),
+            AUDIO_FILTER_END_MS to filter.endMs?.toString(),
+            AUDIO_FILTER_SPEED to filter.speed?.toString(),
+            AUDIO_FILTER_VOLUME_DB to filter.volumeDb?.toString(),
+        )
+    }
+
+    private fun decodeAudioFilter(values: Map<String, String?>): AudioFilter? {
+        if (values[AUDIO_FILTER_ACTIVE] != "true") return null
+        fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
+        return AudioFilter(
+            startMs = text(AUDIO_FILTER_START_MS)?.toULongOrNull(),
+            endMs = text(AUDIO_FILTER_END_MS)?.toULongOrNull(),
+            speed = text(AUDIO_FILTER_SPEED)?.toDoubleOrNull(),
+            volumeDb = text(AUDIO_FILTER_VOLUME_DB)?.toDoubleOrNull(),
+        )
+    }
+
+    private fun encodeVideoOptions(options: VideoOptions?): Map<String, String?> {
+        if (options == null) return emptyMap()
+        return linkedMapOf(
+            VIDEO_OPTIONS_ACTIVE to "true",
+            VIDEO_AUDIO_BITRATE to options.audioBitrateKbps?.toString(),
+            VIDEO_AUDIO_SAMPLE_RATE to options.audioSampleRate?.toString(),
+            VIDEO_AUDIO_CHANNELS to options.audioChannels?.toString(),
+            VIDEO_LOOP_COUNT to options.loopCount?.toString(),
+        )
+    }
+
+    private fun decodeVideoOptions(values: Map<String, String?>): VideoOptions? {
+        if (values[VIDEO_OPTIONS_ACTIVE] != "true") return null
+        fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
+        return VideoOptions(
+            audioBitrateKbps = text(VIDEO_AUDIO_BITRATE)?.toUIntOrNull(),
+            audioSampleRate = text(VIDEO_AUDIO_SAMPLE_RATE)?.toUIntOrNull(),
+            audioChannels = text(VIDEO_AUDIO_CHANNELS)?.toUShortOrNull(),
+            loopCount = text(VIDEO_LOOP_COUNT)?.toUShortOrNull(),
         )
     }
 

@@ -1,0 +1,344 @@
+package com.fastconv.android.ui.sheets
+
+import com.fastconv.android.AudioFilter
+import com.fastconv.android.FxValidationIssue
+import com.fastconv.android.PadFilter
+import com.fastconv.android.CropFilter
+import com.fastconv.android.RgbColor
+import com.fastconv.android.ScaleFilter
+import com.fastconv.android.ScaleFit
+import com.fastconv.android.SpatialFilter
+import com.fastconv.android.TemporalFilter
+import com.fastconv.android.trimIssues
+
+/**
+ * Editable FX draft shared by the Convert, Frames and Stack workspaces.
+ *
+ * Numeric inputs stay raw text while the sheet is open so a partially typed
+ * value is never silently discarded; [validationIssues] is the single source
+ * of truth for whether the draft may be mapped, and [toSpatialFilter] /
+ * [toTemporalFilter] / [toAudioFilter] only build records from parsed values.
+ */
+data class FxDraft(
+    // Spatial
+    val scaleWidth: String = "",
+    val scaleHeight: String = "",
+    val scaleFit: ScaleFit = ScaleFit.EXACT,
+    val cropWidth: String = "",
+    val cropHeight: String = "",
+    val cropX: String = "",
+    val cropY: String = "",
+    val padWidth: String = "",
+    val padHeight: String = "",
+    val padX: String = "",
+    val padY: String = "",
+    val padColorHex: String = "",
+    val padColorR: String = "",
+    val padColorG: String = "",
+    val padColorB: String = "",
+    val rotateDegrees: Int = 0,
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    // Temporal
+    val temporalStartMs: String = "",
+    val temporalEndMs: String = "",
+    val temporalFps: String = "",
+    val temporalSpeed: String = "",
+    // Audio
+    val audioStartMs: String = "",
+    val audioEndMs: String = "",
+    val audioSpeed: String = "",
+    val audioVolumeDb: String = "",
+) {
+    /** Number of filled effect stages, rendered as the FX badge. */
+    val activeCount: Int
+        get() {
+            var count = 0
+            if (scaleWidth.isNotBlank() || scaleHeight.isNotBlank()) count++
+            if (listOf(cropWidth, cropHeight, cropX, cropY).any { it.isNotBlank() }) count++
+            if (listOf(padWidth, padHeight, padX, padY, padColorHex, padColorR, padColorG, padColorB)
+                    .any { it.isNotBlank() }
+            ) {
+                count++
+            }
+            if (rotateDegrees != 0) count++
+            if (flipH) count++
+            if (flipV) count++
+            if (temporalStartMs.isNotBlank() || temporalEndMs.isNotBlank()) count++
+            if (temporalFps.isNotBlank()) count++
+            if (temporalSpeed.isNotBlank()) count++
+            if (audioStartMs.isNotBlank() || audioEndMs.isNotBlank()) count++
+            if (audioSpeed.isNotBlank()) count++
+            if (audioVolumeDb.isNotBlank()) count++
+            return count
+        }
+
+    /** Every domain finding of the current draft, in spatial/temporal/audio order. */
+    fun validationIssues(): List<FxValidationIssue> = buildList {
+        addAll(spatialIssues())
+        addAll(temporalIssues())
+        addAll(audioIssues())
+    }
+
+    /** Spatial record, or null when no spatial stage is filled. */
+    fun toSpatialFilter(): SpatialFilter? {
+        val scale = if (scaleWidth.isNotBlank() || scaleHeight.isNotBlank()) {
+            ScaleFilter(
+                width = scaleWidth.trim().toUIntOrNull(),
+                height = scaleHeight.trim().toUIntOrNull(),
+                fit = scaleFit,
+            )
+        } else {
+            null
+        }
+        val crop = if (listOf(cropWidth, cropHeight, cropX, cropY).any { it.isNotBlank() }) {
+            CropFilter(
+                width = cropWidth.trim().toUIntOrNull() ?: 0u,
+                height = cropHeight.trim().toUIntOrNull() ?: 0u,
+                x = cropX.trim().toUIntOrNull() ?: 0u,
+                y = cropY.trim().toUIntOrNull() ?: 0u,
+            )
+        } else {
+            null
+        }
+        val pad = if (
+            listOf(padWidth, padHeight, padX, padY, padColorHex, padColorR, padColorG, padColorB)
+                .any { it.isNotBlank() }
+        ) {
+            PadFilter(
+                width = padWidth.trim().toUIntOrNull() ?: 0u,
+                height = padHeight.trim().toUIntOrNull() ?: 0u,
+                x = padX.trim().toUIntOrNull(),
+                y = padY.trim().toUIntOrNull(),
+                colorHex = padColorHex.trim().takeIf { it.isNotEmpty() },
+                colorRgb = rgbColor(),
+            )
+        } else {
+            null
+        }
+        val spatial = SpatialFilter(
+            scale = scale,
+            crop = crop,
+            pad = pad,
+            rotateDegrees = rotateDegrees.takeIf { it != 0 }?.toUShort(),
+            flipH = flipH,
+            flipV = flipV,
+        )
+        return spatial.takeIf { it.isActive }
+    }
+
+    /** Temporal record, or null when nothing was entered. */
+    fun toTemporalFilter(): TemporalFilter? {
+        if (
+            temporalStartMs.isBlank() &&
+            temporalEndMs.isBlank() &&
+            temporalFps.isBlank() &&
+            temporalSpeed.isBlank()
+        ) {
+            return null
+        }
+        return TemporalFilter(
+            startMs = temporalStartMs.trim().toULongOrNull(),
+            endMs = temporalEndMs.trim().toULongOrNull(),
+            fps = temporalFps.trim().toDoubleOrNull(),
+            speed = temporalSpeed.trim().toDoubleOrNull(),
+        )
+    }
+
+    /** Audio record, or null when nothing was entered. */
+    fun toAudioFilter(): AudioFilter? {
+        if (
+            audioStartMs.isBlank() &&
+            audioEndMs.isBlank() &&
+            audioSpeed.isBlank() &&
+            audioVolumeDb.isBlank()
+        ) {
+            return null
+        }
+        return AudioFilter(
+            startMs = audioStartMs.trim().toULongOrNull(),
+            endMs = audioEndMs.trim().toULongOrNull(),
+            speed = audioSpeed.trim().toDoubleOrNull(),
+            volumeDb = audioVolumeDb.trim().toDoubleOrNull(),
+        )
+    }
+
+    private fun spatialIssues(): List<FxValidationIssue> = buildList {
+        addAll(scaleIssues())
+        addAll(cropIssues())
+        addAll(padIssues())
+        if (rotateDegrees !in ROTATIONS) {
+            add(FxValidationIssue.RotateUnsupported(rotateDegrees))
+        }
+    }
+
+    private fun scaleIssues(): List<FxValidationIssue> {
+        if (scaleWidth.isBlank() && scaleHeight.isBlank()) return emptyList()
+        val parseIssue = uintIssue(scaleWidth, "scale width")
+            ?: uintIssue(scaleHeight, "scale height")
+        if (parseIssue != null) return listOf(parseIssue)
+        val width = scaleWidth.trim().toUIntOrNull()
+        val height = scaleHeight.trim().toUIntOrNull()
+        return listOfNotNull(
+            when (scaleFit) {
+                ScaleFit.EXACT, ScaleFit.FIT_BOX -> if (width == null || height == null) {
+                    FxValidationIssue.ScaleMissingDimensions
+                } else {
+                    null
+                }
+                ScaleFit.FIT_WIDTH -> when {
+                    width == null -> FxValidationIssue.ScaleMissingDimensions
+                    height != null -> FxValidationIssue.ScaleDerivedDimension(ScaleFit.FIT_WIDTH)
+                    else -> null
+                }
+                ScaleFit.FIT_HEIGHT -> when {
+                    height == null -> FxValidationIssue.ScaleMissingDimensions
+                    width != null -> FxValidationIssue.ScaleDerivedDimension(ScaleFit.FIT_HEIGHT)
+                    else -> null
+                }
+            },
+            if (width == 0u || height == 0u) FxValidationIssue.ScaleZeroDimension else null,
+        )
+    }
+
+    private fun cropIssues(): List<FxValidationIssue> {
+        if (listOf(cropWidth, cropHeight, cropX, cropY).all { it.isBlank() }) return emptyList()
+        val width = cropWidth.trim().toUIntOrNull()
+        val height = cropHeight.trim().toUIntOrNull()
+        return listOfNotNull(
+            uintIssue(cropWidth, "crop width") ?: uintIssue(cropHeight, "crop height")
+                ?: uintIssue(cropX, "crop x") ?: uintIssue(cropY, "crop y"),
+            if (width == null || height == null || width == 0u || height == 0u) {
+                FxValidationIssue.CropZeroDimension
+            } else {
+                null
+            },
+        )
+    }
+
+    private fun padIssues(): List<FxValidationIssue> {
+        val fields = listOf(padWidth, padHeight, padX, padY, padColorHex, padColorR, padColorG, padColorB)
+        if (fields.all { it.isBlank() }) return emptyList()
+        val rgbValues = listOf(padColorR, padColorG, padColorB)
+        val rgbComplete = rgbValues.all { it.isNotBlank() }
+        val rgbPartial = rgbValues.any { it.isNotBlank() } && !rgbComplete
+        val pad = PadFilter(
+            width = padWidth.trim().toUIntOrNull() ?: 0u,
+            height = padHeight.trim().toUIntOrNull() ?: 0u,
+            x = padX.trim().toUIntOrNull(),
+            y = padY.trim().toUIntOrNull(),
+            colorHex = padColorHex.trim().takeIf { it.isNotEmpty() },
+            colorRgb = rgbColor(),
+        )
+        return listOfNotNull(
+            uintIssue(padWidth, "pad width") ?: uintIssue(padHeight, "pad height")
+                ?: uintIssue(padX, "pad x") ?: uintIssue(padY, "pad y")
+                ?: ubyteIssue(padColorR, "pad red") ?: ubyteIssue(padColorG, "pad green")
+                ?: ubyteIssue(padColorB, "pad blue"),
+            pad.validationIssue(),
+            if (rgbPartial) FxValidationIssue.PadInvalidColor("rgb") else null,
+        )
+    }
+
+    private fun temporalIssues(): List<FxValidationIssue> {
+        val start = temporalStartMs.trim().toULongOrNull()
+        val end = temporalEndMs.trim().toULongOrNull()
+        val fps = temporalFps.trim().toDoubleOrNull()
+        val speed = temporalSpeed.trim().toDoubleOrNull()
+        return listOfNotNull(
+            ulongIssue(temporalStartMs, "trim start")
+                ?: ulongIssue(temporalEndMs, "trim end")
+                ?: doubleIssue(temporalFps, "fps")
+                ?: doubleIssue(temporalSpeed, "speed"),
+            *trimIssues(
+                startMs = temporalStartMs.trim().takeIf { it.isNotEmpty() }?.let { start },
+                endMs = temporalEndMs.trim().takeIf { it.isNotEmpty() }?.let { end },
+            ).toTypedArray(),
+            if (temporalFps.isNotBlank() && (fps == null || !fps.isFinite() || fps <= 0.0)) {
+                FxValidationIssue.FpsNotPositiveFinite(fps ?: Double.NaN)
+            } else {
+                null
+            },
+            if (temporalSpeed.isNotBlank() && (speed == null || !speed.isFinite() || speed <= 0.0)) {
+                FxValidationIssue.SpeedNotPositiveFinite(speed ?: Double.NaN)
+            } else {
+                null
+            },
+        )
+    }
+
+    private fun audioIssues(): List<FxValidationIssue> {
+        val start = audioStartMs.trim().toULongOrNull()
+        val end = audioEndMs.trim().toULongOrNull()
+        val speed = audioSpeed.trim().toDoubleOrNull()
+        val volume = audioVolumeDb.trim().toDoubleOrNull()
+        return listOfNotNull(
+            ulongIssue(audioStartMs, "trim start")
+                ?: ulongIssue(audioEndMs, "trim end")
+                ?: doubleIssue(audioSpeed, "speed")
+                ?: doubleIssue(audioVolumeDb, "volume"),
+            *trimIssues(
+                startMs = audioStartMs.trim().takeIf { it.isNotEmpty() }?.let { start },
+                endMs = audioEndMs.trim().takeIf { it.isNotEmpty() }?.let { end },
+            ).toTypedArray(),
+            if (audioSpeed.isNotBlank() && (speed == null || !speed.isFinite() || speed <= 0.0)) {
+                FxValidationIssue.SpeedNotPositiveFinite(speed ?: Double.NaN)
+            } else {
+                null
+            },
+            if (
+                audioVolumeDb.isNotBlank() &&
+                (
+                    volume == null ||
+                        !volume.isFinite() ||
+                        volume < AudioFilter.MIN_VOLUME_DB ||
+                        volume > AudioFilter.MAX_VOLUME_DB
+                    )
+            ) {
+                FxValidationIssue.VolumeOutOfRange(volume ?: Double.NaN)
+            } else {
+                null
+            },
+        )
+    }
+
+    private fun rgbColor(): RgbColor? {
+        val r = padColorR.trim().toUByteOrNull()
+        val g = padColorG.trim().toUByteOrNull()
+        val b = padColorB.trim().toUByteOrNull()
+        if (r == null || g == null || b == null) return null
+        return RgbColor(r, g, b)
+    }
+
+    private fun uintIssue(raw: String, field: String): FxValidationIssue? =
+        if (raw.isNotBlank() && raw.trim().toUIntOrNull() == null) {
+            FxValidationIssue.NotANumber(field, raw)
+        } else {
+            null
+        }
+
+    private fun ubyteIssue(raw: String, field: String): FxValidationIssue? =
+        if (raw.isNotBlank() && raw.trim().toUByteOrNull() == null) {
+            FxValidationIssue.NotANumber(field, raw)
+        } else {
+            null
+        }
+
+    private fun ulongIssue(raw: String, field: String): FxValidationIssue? =
+        if (raw.isNotBlank() && raw.trim().toULongOrNull() == null) {
+            FxValidationIssue.NotANumber(field, raw)
+        } else {
+            null
+        }
+
+    private fun doubleIssue(raw: String, field: String): FxValidationIssue? =
+        if (raw.isNotBlank() && raw.trim().toDoubleOrNull() == null) {
+            FxValidationIssue.NotANumber(field, raw)
+        } else {
+            null
+        }
+
+    private companion object {
+        val ROTATIONS = setOf(0, 90, 180, 270)
+    }
+}

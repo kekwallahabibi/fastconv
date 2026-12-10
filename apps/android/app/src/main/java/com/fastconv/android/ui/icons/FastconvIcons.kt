@@ -178,6 +178,44 @@ object FastconvIcons {
         }
     }
 
+    /** Solid rounded boomerang chevron down (mirrors linux-cosmic's icon). */
+    val ChevronSolidDown: ImageVector by lazy {
+        icon("ChevronSolidDown") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(4.7f, 8.3f)
+                quadTo(6.5f, 6.5f, 8.3f, 8.3f)
+                lineTo(12f, 12f)
+                lineTo(15.7f, 8.3f)
+                quadTo(17.5f, 6.5f, 19.3f, 8.3f)
+                quadTo(21.1f, 10.1f, 19.3f, 11.9f)
+                lineTo(13.9f, 17.3f)
+                quadTo(12f, 19.1f, 10.1f, 17.3f)
+                lineTo(4.7f, 11.9f)
+                quadTo(2.9f, 10.1f, 4.7f, 8.3f)
+                close()
+            }
+        }
+    }
+
+    /** Solid rounded boomerang chevron up: the vertical flip of [ChevronSolidDown]. */
+    val ChevronSolidUp: ImageVector by lazy {
+        icon("ChevronSolidUp") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(4.7f, 15.7f)
+                quadTo(6.5f, 17.5f, 8.3f, 15.7f)
+                lineTo(12f, 12f)
+                lineTo(15.7f, 15.7f)
+                quadTo(17.5f, 17.5f, 19.3f, 15.7f)
+                quadTo(21.1f, 13.9f, 19.3f, 12.1f)
+                lineTo(13.9f, 6.7f)
+                quadTo(12f, 4.9f, 10.1f, 6.7f)
+                lineTo(4.7f, 12.1f)
+                quadTo(2.9f, 13.9f, 4.7f, 15.7f)
+                close()
+            }
+        }
+    }
+
     private fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
         ImageVector.Builder(
             name = name,

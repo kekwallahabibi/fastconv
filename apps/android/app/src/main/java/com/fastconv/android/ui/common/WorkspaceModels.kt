@@ -1,0 +1,36 @@
+package com.fastconv.android.ui.common
+
+import com.fastconv.android.ConversionOutcome
+import com.fastconv.android.ConversionProgress
+import com.fastconv.android.ConversionState
+
+/**
+ * Run lifecycle shared by the Frames and Stack workspaces, derived from the
+ * coordinator's [ConversionState]. The sealed set keeps "completed without an
+ * outcome" or "running without progress" unrepresentable in the UI.
+ */
+sealed interface WorkspaceRunState {
+    data object Idle : WorkspaceRunState
+
+    data class Running(val progress: ConversionProgress = ConversionProgress()) :
+        WorkspaceRunState
+
+    data class Completed(val outcome: ConversionOutcome) : WorkspaceRunState
+
+    data class Failed(val reason: String) : WorkspaceRunState
+
+    data object Cancelled : WorkspaceRunState
+
+    val isRunning: Boolean get() = this is Running
+}
+
+/** Maps one coordinator state onto the workspace lifecycle. */
+fun ConversionState.toWorkspaceRunState(): WorkspaceRunState = when (this) {
+    ConversionState.Idle -> WorkspaceRunState.Idle
+    is ConversionState.Staging -> WorkspaceRunState.Running()
+    is ConversionState.Running -> WorkspaceRunState.Running(progress)
+    is ConversionState.Committing -> WorkspaceRunState.Running(progress = ConversionProgress())
+    is ConversionState.Completed -> WorkspaceRunState.Completed(outcome)
+    is ConversionState.Failed -> WorkspaceRunState.Failed(failure.message ?: failure.toString())
+    is ConversionState.Cancelled -> WorkspaceRunState.Cancelled
+}

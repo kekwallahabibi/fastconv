@@ -3,6 +3,7 @@ package com.fastconv.android.ui.convert
 import com.fastconv.android.AudioOptions
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.MediaRef
+import com.fastconv.android.VideoOptions
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
 /**
@@ -33,6 +34,7 @@ object ConversionRequestFactory {
                 format = format,
                 quality = options.imageQuality,
                 lossless = options.lossless,
+                spatialFilter = options.fx.toSpatialFilter(),
             )
             MediaKind.AUDIO -> audioRequest(source, targetRef, format, options)
             MediaKind.VIDEO -> if (
@@ -44,10 +46,16 @@ object ConversionRequestFactory {
                     source = source,
                     target = targetRef,
                     format = format,
+                    vcodec = options.videoCodec,
+                    acodec = options.videoAudioCodec,
                     quality = options.videoQuality,
                     vbitrate = options.videoBitrateKbps,
                     backendName = options.videoBackend,
                     hwdecode = options.videoHwDecode,
+                    videoOptions = videoOptions(options),
+                    spatialFilter = options.fx.toSpatialFilter(),
+                    temporalFilter = options.fx.toTemporalFilter(),
+                    audioFilter = options.fx.toAudioFilter(),
                 )
             } else {
                 // No video override, or no encoder compiled for this build:
@@ -92,17 +100,47 @@ object ConversionRequestFactory {
         // Opus only encodes 48 kHz; the UI disables 44.1 kHz for it, and this
         // guard also covers a target changed after the rate was picked.
         val sampleRate = if (canonical == "opus") 48_000u else options.audioSampleRate
-        val audioOptions = if (sampleRate == null && effectiveBitrate == null) {
+        val audioOptions = if (
+            sampleRate == null &&
+            effectiveBitrate == null &&
+            options.audioChannels == null &&
+            options.audioBitDepth == null &&
+            options.audioTrackIndex == null
+        ) {
             null
         } else {
-            AudioOptions(sampleRate = sampleRate, bitrateKbps = effectiveBitrate)
+            AudioOptions(
+                sampleRate = sampleRate,
+                channels = options.audioChannels,
+                bitDepth = options.audioBitDepth,
+                bitrateKbps = effectiveBitrate,
+                trackIndex = options.audioTrackIndex,
+            )
         }
         return ConversionRequest.ConvertAudio(
             source = source,
             target = target,
             format = format,
+            codec = options.audioCodec,
             quality = quality,
             options = audioOptions,
+            audioFilter = options.fx.toAudioFilter(),
+        )
+    }
+
+    /** Audio overrides of a video re-encode, or null when none were set. */
+    private fun videoOptions(options: ConvertOptions): VideoOptions? {
+        if (
+            options.videoAudioBitrateKbps == null &&
+            options.videoAudioSampleRate == null &&
+            options.videoAudioChannels == null
+        ) {
+            return null
+        }
+        return VideoOptions(
+            audioBitrateKbps = options.videoAudioBitrateKbps,
+            audioSampleRate = options.videoAudioSampleRate,
+            audioChannels = options.videoAudioChannels,
         )
     }
 

@@ -1,11 +1,15 @@
 package com.fastconv.android
 
+import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import uniffi.fastconv_ffi.FfiHardwareInfo
 import uniffi.fastconv_ffi.FfiMediaEndpoint
 import uniffi.fastconv_ffi.FfiMediaInfo
 import uniffi.fastconv_ffi.FfiResourceBudget
+import uniffi.fastconv_ffi.FfiSpatialFilter
+import uniffi.fastconv_ffi.FfiTemporalFilter
+import uniffi.fastconv_ffi.FfiVideoOptions
 
 /**
  * Deterministic test double for JVM unit tests: records every call and
@@ -89,10 +93,11 @@ class FakeFastconvEngine(
         format: String?,
         quality: UByte?,
         lossless: Boolean,
+        spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
     ): String {
-        calls += "convertImage($source -> $target, format=$format)"
+        calls += "convertImage($source -> $target, format=$format, fx=${spatialFilter != null})"
         return value()
     }
 
@@ -103,6 +108,7 @@ class FakeFastconvEngine(
         codec: String?,
         quality: UByte?,
         options: FfiAudioOptions?,
+        audioFilter: FfiAudioFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
     ): String {
@@ -131,6 +137,10 @@ class FakeFastconvEngine(
         vbitrate: UInt?,
         backendName: String,
         hwdecode: String,
+        videoOptions: FfiVideoOptions?,
+        spatialFilter: FfiSpatialFilter?,
+        temporalFilter: FfiTemporalFilter?,
+        audioFilter: FfiAudioFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
     ): String {
@@ -147,6 +157,7 @@ class FakeFastconvEngine(
         fps: Double?,
         start: ULong,
         end: ULong?,
+        spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
     ): String {
@@ -163,6 +174,7 @@ class FakeFastconvEngine(
         quality: UByte?,
         loopCount: UShort?,
         backendName: String,
+        spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
     ): String {

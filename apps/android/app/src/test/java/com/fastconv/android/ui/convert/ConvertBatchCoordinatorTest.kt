@@ -582,27 +582,32 @@ class ConvertBatchCoordinatorTest {
             val target = FfiMediaEndpoint.Path(request.target.uri)
             val message = when (request) {
                 is ConversionRequest.ConvertImage -> engine.convertImage(
-                    source, target, request.format, request.quality, request.lossless, budget, observer,
+                    source, target, request.format, request.quality, request.lossless,
+                    request.spatialFilter?.toFfi(), budget, observer,
                 )
                 is ConversionRequest.ConvertAudio -> engine.convertAudio(
                     source, target, request.format, request.codec, request.quality,
-                    request.options?.toFfi(), budget, observer,
+                    request.options?.toFfi(), request.audioFilter?.toFfi(), budget, observer,
                 )
                 is ConversionRequest.RemuxVideo -> engine.remuxVideo(
                     source, target, request.format, budget, observer,
                 )
                 is ConversionRequest.TranscodeVideo -> engine.transcodeVideo(
                     source, target, request.format, request.vcodec, request.acodec, request.quality,
-                    request.vbitrate, request.backendName, request.hwdecode, budget, observer,
+                    request.vbitrate, request.backendName, request.hwdecode,
+                    request.videoOptions?.toFfi(), request.spatialFilter?.toFfi(),
+                    request.temporalFilter?.toFfi(), request.audioFilter?.toFfi(),
+                    budget, observer,
                 )
                 is ConversionRequest.ExtractFrames -> engine.extractFrames(
                     source, request.target.uri, request.format, request.quality, request.every,
-                    request.fps, request.start, request.end, budget, observer,
+                    request.fps, request.start, request.end, request.spatialFilter?.toFfi(),
+                    budget, observer,
                 )
                 is ConversionRequest.StackImages -> engine.stackImages(
                     request.sources.map { it.uri }, request.target.uri, request.fps, request.format,
                     request.vcodec, request.quality, request.loopCount, request.backendName,
-                    budget, observer,
+                    request.spatialFilter?.toFfi(), budget, observer,
                 )
             }
             return ConversionOutcome(message, listOf(request.target.uri))

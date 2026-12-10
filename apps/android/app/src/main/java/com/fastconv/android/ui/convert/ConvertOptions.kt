@@ -1,20 +1,19 @@
 package com.fastconv.android.ui.convert
 
+import com.fastconv.android.AudioBitDepth
 import com.fastconv.android.AudioOptions
-
-/** Basic post-processing flags offered by the FX sheet. */
-enum class ConvertFx {
-    SHARPEN,
-    DENOISE,
-    NORMALIZE_AUDIO,
-}
+import com.fastconv.android.ui.sheets.EncodeBackend
+import com.fastconv.android.ui.sheets.FxDraft
+import com.fastconv.android.ui.sheets.OptionsDraft
+import com.fastconv.android.ui.sheets.RateControlMode
 
 /**
  * User-tunable encoder settings for the next batch.
  *
- * Only fields the native [com.fastconv.android.ConversionRequest] surface
- * actually supports are forwarded; FX flags are kept as UI state so a future
- * pipeline option can consume them without changing the screen contract.
+ * Quality and bitrate stay mutually exclusive per track: the UI sets at most
+ * one, and the native encoder rejects both together. [fx] is the shared FX
+ * draft, so the badge and the request mapping come from the same source as the
+ * Frames and Stack workspaces.
  */
 data class ConvertOptions(
     val imageQuality: UByte? = 82.toUByte(),
@@ -24,19 +23,39 @@ data class ConvertOptions(
     // UI sets at most one, and quality is the default mode.
     val audioBitrateKbps: UInt? = null,
     val audioSampleRate: UInt? = 48_000u,
+    val audioCodec: String? = null,
+    val audioChannels: UShort? = null,
+    val audioBitDepth: AudioBitDepth? = null,
+    val audioTrackIndex: UInt? = null,
     val videoQuality: UByte? = null,
     val videoBitrateKbps: UInt? = null,
     val videoBackend: String = "auto",
     val videoHwDecode: String = "auto",
-    val fx: Set<ConvertFx> = emptySet(),
+    val videoCodec: String? = null,
+    val videoAudioCodec: String? = null,
+    val videoAudioBitrateKbps: UInt? = null,
+    val videoAudioSampleRate: UInt? = null,
+    val videoAudioChannels: UShort? = null,
+    val fx: FxDraft = FxDraft(),
 ) {
     /** Audio settings forwarded to the FFI, or null when nothing was chosen. */
     val audioOptions: AudioOptions?
         get() {
-            if (audioBitrateKbps == null && audioSampleRate == null) return null
+            if (
+                audioBitrateKbps == null &&
+                audioSampleRate == null &&
+                audioChannels == null &&
+                audioBitDepth == null &&
+                audioTrackIndex == null
+            ) {
+                return null
+            }
             return AudioOptions(
                 sampleRate = audioSampleRate,
+                channels = audioChannels,
+                bitDepth = audioBitDepth,
                 bitrateKbps = audioBitrateKbps,
+                trackIndex = audioTrackIndex,
             )
         }
 
@@ -48,7 +67,8 @@ data class ConvertOptions(
         get() = videoQuality != null ||
             videoBitrateKbps != null ||
             videoBackend != "auto" ||
-            videoHwDecode != "auto"
+            videoHwDecode != "auto" ||
+            videoCodec != null
 
     /** Number of non-default encoder choices, rendered as the pill badge. */
     val encodingBadgeCount: Int
@@ -60,12 +80,73 @@ data class ConvertOptions(
             if (audioQuality != defaults.audioQuality) count += 1
             if (audioBitrateKbps != defaults.audioBitrateKbps) count += 1
             if (audioSampleRate != defaults.audioSampleRate) count += 1
+            if (audioCodec != defaults.audioCodec) count += 1
+            if (audioChannels != defaults.audioChannels) count += 1
+            if (audioBitDepth != defaults.audioBitDepth) count += 1
+            if (audioTrackIndex != defaults.audioTrackIndex) count += 1
             if (videoQuality != defaults.videoQuality) count += 1
             if (videoBitrateKbps != defaults.videoBitrateKbps) count += 1
             if (videoBackend != defaults.videoBackend) count += 1
             if (videoHwDecode != defaults.videoHwDecode) count += 1
+            if (videoCodec != defaults.videoCodec) count += 1
+            if (videoAudioCodec != defaults.videoAudioCodec) count += 1
+            if (videoAudioBitrateKbps != defaults.videoAudioBitrateKbps) count += 1
+            if (videoAudioSampleRate != defaults.videoAudioSampleRate) count += 1
+            if (videoAudioChannels != defaults.videoAudioChannels) count += 1
             return count
         }
 
-    val fxBadgeCount: Int get() = fx.size
+    val fxBadgeCount: Int get() = fx.activeCount
 }
+
+/** Projects the batch options onto the shared options sheet. */
+fun ConvertOptions.toOptionsDraft(): OptionsDraft = OptionsDraft(
+    imageQuality = imageQuality ?: 82u,
+    lossless = lossless,
+    audioCodec = audioCodec,
+    audioRateControl = audioBitrateKbps
+        ?.let { RateControlMode.Bitrate(it) }
+        ?: RateControlMode.Quality(audioQuality ?: 80u),
+    audioSampleRate = audioSampleRate,
+    audioChannels = audioChannels,
+    audioBitDepth = audioBitDepth,
+    audioTrackIndex = audioTrackIndex,
+    videoCodec = videoCodec,
+    videoRateControl = videoBitrateKbps
+        ?.let { RateControlMode.Bitrate(it) }
+        ?: RateControlMode.Quality(videoQuality ?: 80u),
+    videoAudioCodec = videoAudioCodec,
+    videoAudioBitrateKbps = videoAudioBitrateKbps,
+    videoAudioSampleRate = videoAudioSampleRate,
+    videoAudioChannels = videoAudioChannels,
+    videoBackend = when {
+        videoBackend.equals(EncodeBackend.MediaCodec.backendName, ignoreCase = true) ->
+            EncodeBackend.MediaCodec
+        // "auto" must survive a no-op Apply: the sheet never upgrades it to a
+        // concrete backend behind the user's back.
+        videoBackend.equals(EncodeBackend.Auto.backendName, ignoreCase = true) ->
+            EncodeBackend.Auto
+        else -> EncodeBackend.Cpu
+    },
+)
+
+/** Applies an edited sheet draft back onto the batch options. */
+fun OptionsDraft.toConvertOptions(base: ConvertOptions): ConvertOptions = base.copy(
+    imageQuality = imageQuality,
+    lossless = lossless,
+    audioCodec = audioCodec,
+    audioQuality = (audioRateControl as? RateControlMode.Quality)?.value,
+    audioBitrateKbps = (audioRateControl as? RateControlMode.Bitrate)?.kbps,
+    audioSampleRate = audioSampleRate,
+    audioChannels = audioChannels,
+    audioBitDepth = audioBitDepth,
+    audioTrackIndex = audioTrackIndex,
+    videoCodec = videoCodec,
+    videoQuality = (videoRateControl as? RateControlMode.Quality)?.value,
+    videoBitrateKbps = (videoRateControl as? RateControlMode.Bitrate)?.kbps,
+    videoAudioCodec = videoAudioCodec,
+    videoAudioBitrateKbps = videoAudioBitrateKbps,
+    videoAudioSampleRate = videoAudioSampleRate,
+    videoAudioChannels = videoAudioChannels,
+    videoBackend = videoBackend.backendName,
+)

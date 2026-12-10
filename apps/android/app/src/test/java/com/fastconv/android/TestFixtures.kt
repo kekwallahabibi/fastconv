@@ -55,3 +55,30 @@ internal fun testMediaInfo(
 internal fun assertFloatEquals(expected: Float, actual: Float, delta: Float) {
     org.junit.Assert.assertEquals(expected.toDouble(), actual.toDouble(), delta.toDouble())
 }
+
+/**
+ * Records every dispatched request. An optional [gate] keeps the run active so
+ * tests can observe the intermediate progress state.
+ */
+internal class RecordingExecutor(
+    var result: ConversionOutcome = ConversionOutcome("ok", listOf("content://out/result.png")),
+    var failure: FastconvFailure? = null,
+    private val gate: kotlinx.coroutines.CompletableDeferred<Unit>? = null,
+) : ConversionMediaExecutor {
+    val requests: MutableList<ConversionRequest> = mutableListOf()
+
+    override suspend fun execute(
+        request: ConversionRequest,
+        budget: FfiResourceBudget,
+        observer: ConversionObserver,
+        onPhase: (ExecutionPhase) -> Unit,
+    ): ConversionOutcome {
+        requests += request
+        onPhase(ExecutionPhase.RUNNING)
+        observer.onProgress(3uL, 5uL)
+        gate?.await()
+        if (observer.isCancelled()) throw kotlinx.coroutines.CancellationException("cancelled")
+        failure?.let { throw it }
+        return result
+    }
+}

@@ -1,0 +1,140 @@
+package com.fastconv.android.ui.stack
+
+import com.fastconv.android.FxValidationIssue
+import com.fastconv.android.MediaRef
+import com.fastconv.android.ui.common.WorkspaceRunState
+import com.fastconv.android.ui.sheets.EncodeBackend
+import com.fastconv.android.ui.sheets.FxDraft
+import uniffi.fastconv_ffi.FfiCompiledCapabilities
+
+/** One ordered source image; [id] keeps identity stable across reordering. */
+data class StackItem(
+    val uri: String,
+    val displayName: String? = null,
+    val id: String = uri,
+)
+
+/** Animation repeat strategy; maps directly onto the FFI `loop_count`. */
+sealed interface StackLoopMode {
+    data object Infinite : StackLoopMode
+
+    data object Once : StackLoopMode
+
+    data class Custom(val count: UShort) : StackLoopMode {
+        init {
+            require(count > 0.toUShort()) { "custom loop count must be positive" }
+        }
+    }
+
+    /** `0` loops forever; `1..=65535` plays that many times. */
+    val loopCount: UShort
+        get() = when (this) {
+            Infinite -> 0.toUShort()
+            Once -> 1.toUShort()
+            is Custom -> count
+        }
+}
+
+/** One finding that blocks a stack run. */
+sealed interface StackValidationIssue {
+    data object NoSources : StackValidationIssue
+    data object NoTarget : StackValidationIssue
+    data object NoFormat : StackValidationIssue
+    data class FormatUnsupported(val format: String) : StackValidationIssue
+    data class CodecUnsupported(val codec: String) : StackValidationIssue
+    data class FpsNotPositiveFinite(val value: Double) : StackValidationIssue
+    data class QualityOutOfRange(val value: Int) : StackValidationIssue
+    data class MediaCodecUnavailable(val codec: String?) : StackValidationIssue
+    data object MediaCodecNotForAnimation : StackValidationIssue
+
+    /** A shared FX draft finding; stacking must not start with an invalid FX. */
+    data class FxInvalid(val issue: FxValidationIssue) : StackValidationIssue
+}
+
+/** Everything the Stack workspace renders. */
+data class StackOptions(
+    val format: String? = null,
+    val vcodec: String? = null,
+    val fps: Double = 30.0,
+    val loop: StackLoopMode = StackLoopMode.Infinite,
+    val quality: UByte = 80u,
+    val backend: EncodeBackend = EncodeBackend.Cpu,
+    val fx: FxDraft = FxDraft(),
+) {
+    /** True when [format] is an animated image target rather than a video. */
+    fun isAnimation(capabilities: FfiCompiledCapabilities): Boolean {
+        val current = format ?: return false
+        return capabilities.animatedOutputs.any { it.equals(current, ignoreCase = true) } &&
+            capabilities.videoContainers.none { it.equals(current, ignoreCase = true) }
+    }
+
+    /**
+     * Loop count forwarded to the FFI, or null for video containers: those
+     * have no animation loop and the native planner rejects one.
+     */
+    fun effectiveLoopCount(capabilities: FfiCompiledCapabilities): UShort? =
+        if (isAnimation(capabilities)) loop.loopCount else null
+
+    fun validationIssues(
+        capabilities: FfiCompiledCapabilities,
+        hasSources: Boolean,
+        hasTarget: Boolean,
+    ): List<StackValidationIssue> = buildList {
+        if (!hasSources) add(StackValidationIssue.NoSources)
+        if (!hasTarget) add(StackValidationIssue.NoTarget)
+        val current = format
+        if (current == null) {
+            add(StackValidationIssue.NoFormat)
+        } else {
+            val known = (capabilities.videoContainers + capabilities.animatedOutputs)
+                .any { it.equals(current, ignoreCase = true) }
+            if (!known) add(StackValidationIssue.FormatUnsupported(current))
+        }
+        vcodec?.let {
+            if (capabilities.videoEncodeCodecs.none { codec -> codec.equals(it, ignoreCase = true) }) {
+                add(StackValidationIssue.CodecUnsupported(it))
+            }
+        }
+        if (!fps.isFinite() || fps <= 0.0) add(StackValidationIssue.FpsNotPositiveFinite(fps))
+        if (quality.toInt() !in 1..100) add(StackValidationIssue.QualityOutOfRange(quality.toInt()))
+        if (backend == EncodeBackend.MediaCodec) {
+            if (isAnimation(capabilities)) {
+                add(StackValidationIssue.MediaCodecNotForAnimation)
+            } else if (
+                !capabilities.mediacodecCompiled ||
+                vcodec?.let { codec ->
+                    capabilities.videoEncodeCodecs.none { it.equals(codec, ignoreCase = true) }
+                } == true
+            ) {
+                add(StackValidationIssue.MediaCodecUnavailable(vcodec))
+            }
+        }
+        fx.validationIssues().forEach { add(StackValidationIssue.FxInvalid(it)) }
+    }
+}
+
+/** Everything the Stack workspace renders, derived from one snapshot. */
+data class StackScreenState(
+    val items: List<StackItem> = emptyList(),
+    val options: StackOptions = StackOptions(),
+    val target: MediaRef? = null,
+    val run: WorkspaceRunState = WorkspaceRunState.Idle,
+    val issues: List<StackValidationIssue> = emptyList(),
+) {
+    val canStart: Boolean
+        get() = items.isNotEmpty() && target != null && issues.isEmpty() && !run.isRunning
+
+    val canCancel: Boolean get() = run.isRunning
+
+    val progressFraction: Float?
+        get() = (run as? WorkspaceRunState.Running)?.progress?.fraction
+
+    val completedFrames: ULong
+        get() = (run as? WorkspaceRunState.Running)?.progress?.completed ?: 0uL
+
+    val totalFrames: ULong?
+        get() = (run as? WorkspaceRunState.Running)?.progress?.total
+
+    val outputUris: List<String>
+        get() = (run as? WorkspaceRunState.Completed)?.outcome?.outputUris.orEmpty()
+}
