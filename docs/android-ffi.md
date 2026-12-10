@@ -68,6 +68,8 @@ cargo build --manifest-path crates/ffi/Cargo.toml \
 cargo build --manifest-path crates/ffi/Cargo.toml --features bindgen --bin uniffi-bindgen
 
 # Generate Kotlin into a directory consumed by the Android Gradle module.
+# The host library filename is platform-specific: libfastconv_ffi.so on Linux,
+# libfastconv_ffi.dylib on macOS, fastconv_ffi.dll on Windows.
 cargo run --manifest-path crates/ffi/Cargo.toml --features bindgen \
     --bin uniffi-bindgen -- generate \
     --library crates/ffi/target/debug/libfastconv_ffi.so \
