@@ -1,5 +1,6 @@
 package com.fastconv.android.ui.navigation
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -8,7 +9,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -16,7 +19,10 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -39,6 +45,10 @@ import com.fastconv.android.ui.icons.FastconvIcons
 import com.fastconv.android.ui.placeholders.FramesScreen
 import com.fastconv.android.ui.placeholders.StackScreen
 import com.fastconv.android.ui.settings.SettingsScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
 /** Top-level tabs; [icon] comes from the core icon set or [FastconvIcons]. */
 private enum class FastconvDestination(
@@ -67,15 +77,62 @@ fun AdaptiveNavigationShell(
     onThemeModeSelected: (ThemeMode) -> Unit,
     onDarkPreferenceSelected: (DarkThemePreference) -> Unit,
     sharedIntake: SharedIntake,
-    onSharedIntakeConsumed: () -> Unit,
+    onSharedIntakeConsumed: (Int) -> Unit,
 ) {
     val context = LocalContext.current
+    // Loading the native library can fail on an unsupported device: resolve
+    // capabilities with the previous home screen's error fallback instead of
+    // letting the failure escape composition.
+    val capabilitiesState by produceState<Result<FfiCompiledCapabilities>?>(
+        initialValue = null,
+        engine,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                Result.success(engine.compiledCapabilities())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Result.failure(failure)
+            }
+        }
+    }
+    val capabilities = capabilitiesState
+    if (capabilities == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+    val failure = capabilities.exceptionOrNull()
+    if (failure != null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = stringResource(R.string.main_native_error, failure.message ?: failure.toString()),
+                modifier = Modifier.padding(24.dp),
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        return
+    }
     val convertViewModel: ConvertViewModel = viewModel(
-        factory = ConvertViewModel.factory(context, engine),
+        factory = ConvertViewModel.factory(context, engine, capabilities.getOrThrow()),
     )
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: FastconvDestination.CONVERT.route
+
+    // A warm share must land on the workspace that consumes it, whichever tab
+    // the user left open.
+    LaunchedEffect(sharedIntake.sequence) {
+        if (sharedIntake.items.isNotEmpty() && currentRoute != FastconvDestination.CONVERT.route) {
+            navController.navigate(FastconvDestination.CONVERT.route) {
+                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val widthClass = NavigationWidthClass.classify(maxWidth.value.toInt())

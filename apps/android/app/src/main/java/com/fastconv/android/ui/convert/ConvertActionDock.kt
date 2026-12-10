@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -337,7 +338,10 @@ fun EncodingSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = 24.dp)
+                // In landscape or with enlarged text the controls exceed the
+                // sheet height; every option must stay reachable.
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -379,7 +383,14 @@ fun EncodingSheet(
             Slider(
                 value = (options.audioQuality ?: 0.toUByte()).toFloat(),
                 onValueChange = { value ->
-                    onUpdate { it.copy(audioQuality = value.roundToInt().coerceIn(0, 100).toUByte()) }
+                    // One rate-control mode at a time: the native encoder
+                    // rejects quality and bitrate together.
+                    onUpdate {
+                        it.copy(
+                            audioQuality = value.roundToInt().coerceIn(0, 100).toUByte(),
+                            audioBitrateKbps = null,
+                        )
+                    }
                 },
                 valueRange = 0f..100f,
             )
@@ -393,7 +404,12 @@ fun EncodingSheet(
             Slider(
                 value = (options.audioBitrateKbps ?: DefaultAudioBitrateKbps).toFloat(),
                 onValueChange = { value ->
-                    onUpdate { it.copy(audioBitrateKbps = value.roundToInt().toUInt()) }
+                    onUpdate {
+                        it.copy(
+                            audioBitrateKbps = value.roundToInt().toUInt(),
+                            audioQuality = null,
+                        )
+                    }
                 },
                 valueRange = 64f..320f,
             )
@@ -406,7 +422,7 @@ fun EncodingSheet(
                     FilterChip(
                         selected = options.audioSampleRate == rate,
                         onClick = { onUpdate { it.copy(audioSampleRate = rate) } },
-                        label = { Text("${rate / 1000u} kHz") },
+                        label = { Text(sampleRateLabel(rate)) },
                     )
                 }
             }
@@ -501,6 +517,13 @@ private fun ConvertFx.label(): String = when (this) {
     ConvertFx.SHARPEN -> stringResource(R.string.convert_fx_sharpen)
     ConvertFx.DENOISE -> stringResource(R.string.convert_fx_denoise)
     ConvertFx.NORMALIZE_AUDIO -> stringResource(R.string.convert_fx_normalize_audio)
+}
+
+/** "44.1 kHz" / "48 kHz": never truncate 44,100 to 44. */
+private fun sampleRateLabel(rate: UInt): String {
+    val kHz = rate / 1000u
+    val tenths = (rate % 1000u) / 100u
+    return if (tenths == 0u) "$kHz kHz" else "$kHz.$tenths kHz"
 }
 
 /** Defaults shared by the option labels and their sliders. */

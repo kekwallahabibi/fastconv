@@ -46,15 +46,30 @@ class ConversionRequestFactoryTest {
     @Test
     fun `audio job becomes a convert audio request`() {
         val request = ConversionRequestFactory.create(
-            job = job(MediaKind.AUDIO, "flac", displayName = "song.wav"),
+            job = job(MediaKind.AUDIO, "mp3", displayName = "song.wav"),
             target = target,
             capabilities = capabilities,
             options = ConvertOptions(audioBitrateKbps = 256u),
         )
         assertTrue(request is ConversionRequest.ConvertAudio)
         val audio = request as ConversionRequest.ConvertAudio
-        assertEquals("flac", audio.format)
+        assertEquals("mp3", audio.format)
         assertEquals(256u, audio.options?.bitrateKbps)
+        assertNull(audio.quality)
+    }
+
+    @Test
+    fun `lossless audio target drops rate control`() {
+        val request = ConversionRequestFactory.create(
+            job = job(MediaKind.AUDIO, "flac", displayName = "song.wav"),
+            target = target,
+            capabilities = capabilities,
+        )
+        assertTrue(request is ConversionRequest.ConvertAudio)
+        val audio = request as ConversionRequest.ConvertAudio
+        assertNull(audio.quality)
+        assertNull(audio.options?.bitrateKbps)
+        assertEquals(48_000u, audio.options?.sampleRate)
     }
 
     @Test

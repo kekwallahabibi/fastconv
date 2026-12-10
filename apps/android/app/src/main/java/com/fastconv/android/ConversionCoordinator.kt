@@ -85,7 +85,16 @@ class ConversionCoordinator(
             // publishing a terminal state. This covers abnormal cancellation.
             job.invokeOnCompletion {
                 synchronized(lock) {
-                    if (activeJob === job) activeJob = null
+                    if (activeJob === job) {
+                        activeJob = null
+                        // The coroutine can be cancelled while it is still
+                        // waiting for dispatch: runJob never starts, so its
+                        // finally cannot publish a terminal state. Do it here
+                        // instead, under the same identity guard.
+                        if (mutableState.value.isActive) {
+                            mutableState.value = ConversionState.Cancelled(request)
+                        }
+                    }
                 }
             }
             if (!job.start()) {

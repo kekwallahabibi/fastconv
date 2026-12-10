@@ -85,7 +85,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch { themePreferences.setDarkThemePreference(preference) }
                         },
                         sharedIntake = intake,
-                        onSharedIntakeConsumed = { shareIntake.consume() },
+                        onSharedIntakeConsumed = { count -> shareIntake.consume(count) },
                     )
                 }
             }
@@ -191,8 +191,10 @@ class ShareIntakeViewModel : ViewModel() {
         }
     }
 
-    fun consume() {
-        mutable.value = mutable.value.copy(items = emptyList())
+    /** Drops exactly the [count] items a consumer enqueued, keeping newer shares. */
+    fun consume(count: Int) {
+        val current = mutable.value
+        mutable.value = current.copy(items = current.items.drop(count.coerceIn(0, current.items.size)))
     }
 
     override fun onCleared() {

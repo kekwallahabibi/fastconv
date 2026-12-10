@@ -87,7 +87,11 @@ data class ConvertJob(
      * depend on the probed [MediaKind]: before the probe is ready a late
      * `markProbed` default would silently overwrite the user's choice.
      */
-    val canChangeTarget: Boolean get() = !status.isActive && isProbeReady
+    // A completed job keeps its written output: retargeting it would leave
+    // COMPLETED output URIs whose real format no longer matches targetFormat
+    // (wrong MIME type for Open/Share).
+    val canChangeTarget: Boolean
+        get() = !status.isActive && status != JobStatus.COMPLETED && isProbeReady
 
     val isProbeReady: Boolean get() = probe is ProbeState.Ready
 

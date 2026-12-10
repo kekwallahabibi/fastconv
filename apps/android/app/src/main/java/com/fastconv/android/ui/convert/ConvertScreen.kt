@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -61,7 +62,7 @@ import uniffi.fastconv_ffi.FfiCompiledCapabilities
 fun ConvertRoute(
     viewModel: ConvertViewModel,
     sharedIntake: SharedIntake,
-    onSharedIntakeConsumed: () -> Unit,
+    onSharedIntakeConsumed: (Int) -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -89,9 +90,12 @@ fun ConvertRoute(
     }
 
     LaunchedEffect(sharedIntake.sequence) {
-        if (sharedIntake.items.isNotEmpty()) {
-            viewModel.addIntake(sharedIntake.items)
-            onSharedIntakeConsumed()
+        val queued = sharedIntake.items
+        if (queued.isNotEmpty()) {
+            viewModel.addIntake(queued)
+            // Consume only what this effect enqueued: a share appended while
+            // the effect was pending must stay pending.
+            onSharedIntakeConsumed(queued.size)
         }
     }
 
@@ -180,7 +184,7 @@ private fun ConvertContent(
         Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        ConvertTopBar(state.statusSummary)
+        ConvertTopBar(state.statusSummary, onAddMedia)
         FilterChipRow(
             counts = state.counts,
             selected = state.filter,
@@ -239,7 +243,7 @@ private fun ConvertContent(
 }
 
 @Composable
-private fun ConvertTopBar(summary: QueueStatusSummary) {
+private fun ConvertTopBar(summary: QueueStatusSummary, onAddMedia: () -> Unit) {
     val typography = LocalExpressiveTypography.current
     Row(
         modifier = Modifier
@@ -253,10 +257,25 @@ private fun ConvertTopBar(summary: QueueStatusSummary) {
             style = typography.emphasized.headlineMedium,
             color = MaterialTheme.colorScheme.onSurface,
         )
-        TonalStatusPill(
-            label = statusPillLabel(summary),
-            tone = summary.tone.toStatusTone(),
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TonalStatusPill(
+                label = statusPillLabel(summary),
+                tone = summary.tone.toStatusTone(),
+            )
+            // The empty state has its own big action; once the queue is
+            // nonempty this is the only in-app way to append media.
+            if (summary.totalFiles > 0) {
+                IconButton(onClick = onAddMedia) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = stringResource(R.string.convert_add_media),
+                    )
+                }
+            }
+        }
     }
 }
 

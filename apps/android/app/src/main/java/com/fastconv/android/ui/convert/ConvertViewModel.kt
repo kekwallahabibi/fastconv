@@ -116,7 +116,11 @@ class ConvertViewModel(
     }
 
     companion object {
-        fun factory(context: Context, engine: FastconvEngine): ViewModelProvider.Factory =
+        fun factory(
+            context: Context,
+            engine: FastconvEngine,
+            capabilities: FfiCompiledCapabilities,
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -132,7 +136,6 @@ class ConvertViewModel(
                     val store = ConvertQueueStore()
                     val outputTarget = MutableStateFlow(defaultOutputTarget())
                     val options = MutableStateFlow(ConvertOptions())
-                    val capabilities = engine.compiledCapabilities()
                     val coordinator = ConvertBatchCoordinator(
                         scope = scope,
                         prober = prober,

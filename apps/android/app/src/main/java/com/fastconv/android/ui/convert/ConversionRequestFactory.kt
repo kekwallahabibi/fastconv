@@ -1,5 +1,6 @@
 package com.fastconv.android.ui.convert
 
+import com.fastconv.android.AudioOptions
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.MediaRef
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
@@ -33,23 +34,11 @@ object ConversionRequestFactory {
                 quality = options.imageQuality,
                 lossless = options.lossless,
             )
-            MediaKind.AUDIO -> ConversionRequest.ConvertAudio(
-                source = source,
-                target = targetRef,
-                format = format,
-                quality = options.audioQuality,
-                options = options.audioOptions,
-            )
+            MediaKind.AUDIO -> audioRequest(source, targetRef, format, options)
             MediaKind.VIDEO -> if (
                 TargetFormatResolver.isAudioExtraction(kind, format, capabilities)
             ) {
-                ConversionRequest.ConvertAudio(
-                    source = source,
-                    target = targetRef,
-                    format = format,
-                    quality = options.audioQuality,
-                    options = options.audioOptions,
-                )
+                audioRequest(source, targetRef, format, options)
             } else if (options.wantsVideoTranscode && capabilities.videoEncodeCodecs.isNotEmpty()) {
                 ConversionRequest.TranscodeVideo(
                     source = source,
@@ -73,6 +62,47 @@ object ConversionRequestFactory {
         }
     }
 
+    /**
+     * Audio request with rate control the native encoder accepts: at most one
+     * of quality/bitrate. Lossless targets reject both, AAC only exposes
+     * bitrate, and every other lossy target takes whichever the user set.
+     */
+    private fun audioRequest(
+        source: MediaRef,
+        target: MediaRef,
+        format: String,
+        options: ConvertOptions,
+    ): ConversionRequest.ConvertAudio {
+        val canonical = TargetFormatResolver.canonicalFormat(format)
+        val lossless = canonical in LOSSLESS_AUDIO_FORMATS
+        val bitrateOnly = canonical == "aac" || canonical == "m4a"
+        val bitrate = if (lossless) null else options.audioBitrateKbps
+        val quality = when {
+            lossless -> null
+            bitrateOnly -> null
+            bitrate != null -> null
+            else -> options.audioQuality
+        }
+        val effectiveBitrate = when {
+            lossless -> null
+            bitrate != null -> bitrate
+            bitrateOnly -> DEFAULT_AAC_BITRATE_KBPS
+            else -> null
+        }
+        val audioOptions = if (options.audioSampleRate == null && effectiveBitrate == null) {
+            null
+        } else {
+            AudioOptions(sampleRate = options.audioSampleRate, bitrateKbps = effectiveBitrate)
+        }
+        return ConversionRequest.ConvertAudio(
+            source = source,
+            target = target,
+            format = format,
+            quality = quality,
+            options = audioOptions,
+        )
+    }
+
     /** Output document name keeping the requested format's extension. */
     fun outputName(job: ConvertJob, format: String): String {
         val stem = job.displayName
@@ -80,4 +110,10 @@ object ConversionRequestFactory {
             .ifBlank { "fastconv-output" }
         return "$stem.${TargetFormatResolver.canonicalFormat(format)}"
     }
+
+    /** Targets that store PCM unchanged and reject any rate control. */
+    private val LOSSLESS_AUDIO_FORMATS = setOf("wav", "flac", "alac", "aiff", "aif")
+
+    /** AAC exposes only bitrate; used when the user left it unset. */
+    private const val DEFAULT_AAC_BITRATE_KBPS = 192u
 }

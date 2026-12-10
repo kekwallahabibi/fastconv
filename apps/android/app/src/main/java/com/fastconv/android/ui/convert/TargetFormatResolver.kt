@@ -123,11 +123,16 @@ object TargetFormatResolver {
     ): String? {
         val options = optionsFor(kind, capabilities).filterNot { it.extractsAudioFromVideo }
         if (options.isEmpty()) return null
-        val extension = sourceFormat
-            ?.takeIf { it.isNotBlank() }
-            ?: displayName.substringAfterLast('.', "")
-        val canonical = canonicalFormat(extension)
-        val match = options.firstOrNull { canonicalFormat(it.id) == canonical }
+        // Probe formats are codec names ("Vorbis"), not container ids ("ogg"):
+        // try the file extension as a second candidate before falling back.
+        val candidates = buildList {
+            sourceFormat?.takeIf { it.isNotBlank() }?.let(::add)
+            val extension = displayName.substringAfterLast('.', "")
+            if (extension.isNotBlank()) add(extension)
+        }.map(::canonicalFormat)
+        val match = candidates.firstNotNullOfOrNull { candidate ->
+            options.firstOrNull { canonicalFormat(it.id) == candidate }
+        }
         return (match ?: options.first()).id
     }
 

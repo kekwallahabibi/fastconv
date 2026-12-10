@@ -20,7 +20,9 @@ data class ConvertOptions(
     val imageQuality: UByte? = 82.toUByte(),
     val lossless: Boolean = false,
     val audioQuality: UByte? = 80.toUByte(),
-    val audioBitrateKbps: UInt? = 192u,
+    // Quality and bitrate are mutually exclusive at the native boundary: the
+    // UI sets at most one, and quality is the default mode.
+    val audioBitrateKbps: UInt? = null,
     val audioSampleRate: UInt? = 48_000u,
     val videoQuality: UByte? = null,
     val videoBitrateKbps: UInt? = null,
