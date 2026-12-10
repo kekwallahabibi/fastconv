@@ -1,15 +1,143 @@
 package com.fastconv.android
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.Color as AndroidColor
+import android.os.Build
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
+import com.fastconv.android.data.ThemeMode
+import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.ui.theme.DarkSemanticColors
+import com.fastconv.android.ui.theme.ExpressiveShapes
+import com.fastconv.android.ui.theme.ExpressiveTealDarkColorScheme
+import com.fastconv.android.ui.theme.ExpressiveTealLightColorScheme
+import com.fastconv.android.ui.theme.ExpressiveTypography
+import com.fastconv.android.ui.theme.LightSemanticColors
+import com.fastconv.android.ui.theme.LocalExpressiveShapes
+import com.fastconv.android.ui.theme.LocalExpressiveTypography
+import com.fastconv.android.ui.theme.LocalReducedMotion
+import com.fastconv.android.ui.theme.LocalSemanticColors
+import com.fastconv.android.ui.theme.LocalThemeMode
+import com.fastconv.android.ui.theme.ResolvedThemeSpec
+import com.fastconv.android.ui.theme.SleekDarkColorScheme
+import com.fastconv.android.ui.theme.SleekWhiteColorScheme
+import com.fastconv.android.ui.theme.rememberReducedMotion
+import com.fastconv.android.ui.theme.resolveTheme
 
 /**
- * Material 3 Expressive theme. The expressive entry point is still
- * experimental in `material3:1.5.0-alpha04`, hence the explicit opt-in.
+ * Material 3 Expressive theme.
+ *
+ * Resolves [themeSettings] against the system state, installs the expressive
+ * shape/type/semantic tokens as composition locals and keeps the edge-to-edge
+ * system bar icons in sync with the resolved light/dark scheme. The expressive
+ * entry point is still experimental in `material3:1.5.0-alpha04`, hence the
+ * explicit opt-in.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun FastconvTheme(content: @Composable () -> Unit) {
-    MaterialExpressiveTheme(content = content)
+fun FastconvTheme(
+    themeSettings: ThemeSettings = ThemeSettings(),
+    content: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    val isInspectionMode = LocalInspectionMode.current
+    val resolved = resolveTheme(
+        settings = themeSettings,
+        systemDark = isSystemInDarkTheme(),
+        sdkInt = Build.VERSION.SDK_INT,
+    )
+    val colorScheme = remember(context, resolved, isInspectionMode) {
+        resolveColorScheme(context, resolved, isInspectionMode)
+    }
+    val baseSemanticColors = if (resolved.effectiveDark) DarkSemanticColors else LightSemanticColors
+    // Dynamic schemes own the error roles, so keep the semantic error tokens in
+    // sync with whatever color scheme is actually active.
+    val semanticColors = remember(baseSemanticColors, colorScheme) {
+        baseSemanticColors.copy(
+            error = colorScheme.error,
+            onError = colorScheme.onError,
+            errorContainer = colorScheme.errorContainer,
+            onErrorContainer = colorScheme.onErrorContainer,
+        )
+    }
+    val reducedMotion = rememberReducedMotion()
+    val shapes = remember { ExpressiveShapes.Default }
+    val typography = remember { ExpressiveTypography.Default }
+    val activity = remember(context) { context.findComponentActivity() }
+
+    // SideEffect (not LaunchedEffect) so the system bars are styled in the same
+    // frame as the theme instead of flashing the previous style for one frame.
+    SideEffect {
+        activity?.enableEdgeToEdge(
+            statusBarStyle = systemBarStyle(resolved.effectiveDark),
+            navigationBarStyle = systemBarStyle(resolved.effectiveDark),
+        )
+    }
+
+    CompositionLocalProvider(
+        LocalSemanticColors provides semanticColors,
+        LocalExpressiveShapes provides shapes,
+        LocalExpressiveTypography provides typography,
+        LocalThemeMode provides themeSettings.mode,
+        LocalReducedMotion provides reducedMotion,
+    ) {
+        MaterialExpressiveTheme(
+            colorScheme = colorScheme,
+            shapes = shapes.material,
+            typography = typography.material,
+            content = content,
+        )
+    }
+}
+
+private fun resolveColorScheme(
+    context: Context,
+    resolved: ResolvedThemeSpec,
+    inspectionMode: Boolean,
+): ColorScheme = when {
+    // dynamic*ColorScheme reads the platform resources and is illegal in
+    // Compose preview/inspection mode, so previews use the expressive palette.
+    // The explicit SDK check keeps Android lint's NewApi analysis happy; the
+    // resolver already guarantees this combination is false below API 31.
+    resolved.usesDynamicColor &&
+        !inspectionMode &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+        if (resolved.effectiveDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+
+    resolved.mode == ThemeMode.SLEEK_WHITE -> SleekWhiteColorScheme
+    resolved.mode == ThemeMode.SLEEK_DARK -> SleekDarkColorScheme
+    resolved.effectiveDark -> ExpressiveTealDarkColorScheme
+    else -> ExpressiveTealLightColorScheme
+}
+
+private fun systemBarStyle(dark: Boolean): SystemBarStyle = if (dark) {
+    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+} else {
+    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+}
+
+/**
+ * Finds the hosting [ComponentActivity] through any [ContextWrapper] chain.
+ *
+ * Previews and non-Activity hosts return null, so edge-to-edge styling simply
+ * does nothing there instead of crashing.
+ */
+private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {
+    is ComponentActivity -> this
+    is ContextWrapper -> baseContext.findComponentActivity()
+    else -> null
 }

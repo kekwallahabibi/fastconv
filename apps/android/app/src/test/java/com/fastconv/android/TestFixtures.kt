@@ -11,3 +11,11 @@ internal fun testBudget(): FfiResourceBudget = FfiResourceBudget(
     maxDecodedVideoFramePoolBytes = 128uL * 1024uL * 1024uL,
     preferPerformanceCores = false,
 )
+
+/**
+ * JUnit 4 only ships `double` delta overloads and Kotlin never widens
+ * `Float` to `Double` implicitly, so float comparisons go through here.
+ */
+internal fun assertFloatEquals(expected: Float, actual: Float, delta: Float) {
+    org.junit.Assert.assertEquals(expected.toDouble(), actual.toDouble(), delta.toDouble())
+}

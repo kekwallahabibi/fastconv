@@ -19,4 +19,7 @@
     <string name="main_scratch_budget">Scratch cap: %1$d MiB</string>
     <string name="main_loading">Loading native capabilities…</string>
     <string name="main_native_error">Native engine unavailable: %1$s</string>
+    <string name="expressive_more_options">More options</string>
+    <string name="expressive_warning_title">Heads up</string>
+    <string name="expressive_dismiss">Dismiss</string>
 </resources>
