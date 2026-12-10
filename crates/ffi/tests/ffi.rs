@@ -1078,6 +1078,52 @@ fn stack_images_normalizes_mixed_aspect_frames_with_fit_width() -> Result<(), Ff
 }
 
 #[test]
+fn stack_images_resolves_crop_and_rotation_before_scale_limits() -> Result<(), FfiError> {
+    let root = temp_dir("stack-crop-rotate")?;
+    let wide = root.join("wide.png");
+    let tall = root.join("tall.png");
+    write_png(&wide, 64, 32)?;
+    write_png(&tall, 32, 64)?;
+    let target = root.join("crop-rotate.gif");
+    // Mixed native sizes with crop + rotation + aspect-preserving scale: the
+    // geometry must be resolved before the canvas limits are checked.
+    stack_images(
+        vec![
+            wide.to_string_lossy().into_owned(),
+            tall.to_string_lossy().into_owned(),
+        ],
+        target.to_string_lossy().into_owned(),
+        10.0,
+        Some("gif".to_owned()),
+        None,
+        None,
+        None,
+        Some(spatial(
+            Some(FfiScale {
+                width: Some(16),
+                height: None,
+                fit: FfiScaleFit::FitWidth,
+            }),
+            Some(FfiCrop {
+                width: 16,
+                height: 16,
+                x: 0,
+                y: 0,
+            }),
+            None,
+            Some(90),
+            false,
+            false,
+        )),
+        "cpu".to_owned(),
+        default_resource_budget(),
+        None,
+    )?;
+    assert_eq!(probed_dimensions(&target)?, (16, 16));
+    Ok(())
+}
+
+#[test]
 fn convert_image_fd_failure_preserves_existing_output() -> Result<(), FfiError> {
     let root = temp_dir("image-fd-preserve")?;
     let source = root.join("in.png");

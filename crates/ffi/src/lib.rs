@@ -1395,10 +1395,10 @@ pub fn stack_images(
         });
     }
     let hardware = fastconv_probe::detect_host_hardware()?;
-    // The final canvas is already known without source dimensions when a pad or
-    // an exact scale names it, or when a crop is the only geometry stage. Passing
-    // it to the first probe lets mixed native sizes through and validates the
-    // encoder limit on the size that will actually be encoded.
+    // Resolve the complete spatial geometry before the limit-checked plan:
+    // probe the first frame's native size, run the whole chain (crop -> rotate
+    // -> scale -> pad) once, and hand the planner the final canvas. This is
+    // what lets a crop or rotation shrink an image before its scale is checked.
     let exact_scale = |width: u32, height: u32| -> Result<ScaleSpec, FfiError> {
         Ok(ScaleSpec::Exact {
             width: NonZeroU32::new(width).ok_or_else(|| FfiError::InvalidArgument {
@@ -1409,27 +1409,25 @@ pub fn stack_images(
             })?,
         })
     };
-    let pre_scale = if let Some(pad) = chain.pad() {
-        Some(exact_scale(pad.width, pad.height)?)
+    // Animation containers accept odd canvases; video containers need even axes.
+    let target_animation = target_format
+        .or_else(|| {
+            Path::new(&target)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .and_then(fastconv_domain::VideoContainerFormat::from_extension)
+        })
+        .is_some_and(fastconv_domain::VideoContainerFormat::is_animation);
+    let alignment = if target_animation { 1 } else { 2 };
+    let pre_scale = if chain.is_empty() {
+        None
     } else {
-        match (chain.scale(), chain.crop(), chain.rotate()) {
-            // An exact scale ignores its input, so it is already the final size.
-            (Some(exact @ ScaleSpec::Exact { .. }), _, _) => Some(exact),
-            // A crop without a scale yields exactly the crop rectangle, turned
-            // by a quarter rotation (a flip never changes dimensions).
-            (None, Some(crop), rotate) => {
-                let (width, height) = match rotate {
-                    Some(
-                        fastconv_domain::RotateAngle::Deg90 | fastconv_domain::RotateAngle::Deg270,
-                    ) => (crop.height.get(), crop.width.get()),
-                    _ => (crop.width.get(), crop.height.get()),
-                };
-                Some(exact_scale(width, height)?)
-            }
-            (scale, _, _) => scale,
-        }
+        let native = fastconv_probe::probe_stack_source_dimensions(&paths)?;
+        let (width, height) =
+            chain.resolve_dimensions(native.width().get(), native.height().get(), alignment)?;
+        Some(exact_scale(width, height)?)
     };
-    let mut plan = fastconv_probe::prepare_frame_sequence_with_hardware_and_scale(
+    let plan = fastconv_probe::prepare_frame_sequence_with_hardware_and_scale(
         &paths,
         Path::new(&target),
         fps,
@@ -1443,53 +1441,18 @@ pub fn stack_images(
         Some(&hardware),
         pre_scale,
     )?;
-    // Crop/rotate change geometry even without an explicit scale, so resolve the
-    // canonical chain against the probed source and re-plan once: the fixed
-    // filter below must never resize an already-normalized frame twice.
+    // The planner stores each frame's native size when a canvas was supplied,
+    // so every frame can still be checked against the crop/pad bounds before
+    // execution instead of failing after decoding.
     if !chain.is_empty() {
-        let source = plan
-            .frames()
-            .first()
-            .and_then(fastconv_domain::StackFrame::source_dimensions)
-            .unwrap_or_else(|| plan.dimensions());
-        let alignment = if plan.animation_format().is_some() {
-            1
-        } else {
-            2
-        };
-        let (width, height) =
-            chain.resolve_dimensions(source.width().get(), source.height().get(), alignment)?;
-        // Compare against the plan's canvas, not the native source: an exact
-        // scale already produced the final plan on the first pass, and
-        // replanning it would probe every input twice for nothing.
-        if (width, height)
-            != (
-                plan.dimensions().width().get(),
-                plan.dimensions().height().get(),
-            )
-        {
-            let exact = ScaleSpec::Exact {
-                width: NonZeroU32::new(width).ok_or_else(|| FfiError::InvalidArgument {
-                    reason: "resolved stack width must be non-zero".to_owned(),
-                })?,
-                height: NonZeroU32::new(height).ok_or_else(|| FfiError::InvalidArgument {
-                    reason: "resolved stack height must be non-zero".to_owned(),
-                })?,
-            };
-            plan = fastconv_probe::prepare_frame_sequence_with_hardware_and_scale(
-                &paths,
-                Path::new(&target),
-                fps,
-                target_format,
-                rate_control,
-                requested_codec,
-                loop_count,
-                None,
-                stack_backend,
-                fastconv_pipeline::nvenc_compiled_in(),
-                Some(&hardware),
-                Some(exact),
-            )?;
+        for frame in plan.frames() {
+            if let Some(dimensions) = frame.source_dimensions() {
+                chain.resolve_dimensions(
+                    dimensions.width().get(),
+                    dimensions.height().get(),
+                    alignment,
+                )?;
+            }
         }
     }
     fastconv_filters::validate_frame_sequence_plan(&plan, &chain)?;

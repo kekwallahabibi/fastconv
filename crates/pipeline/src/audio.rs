@@ -2369,9 +2369,10 @@ pub(crate) fn materialize_wav_samples(
     };
     // The float source is still live while the integer target is built, so the
     // peak is both footprints together, exactly like the batch admission check.
+    // Count the source's capacity, not its length: the whole allocation is live.
     let peak_bytes = buf
         .samples_f32
-        .len()
+        .capacity()
         .saturating_mul(std::mem::size_of::<f32>() + integer_sample_bytes);
     if u64::try_from(peak_bytes).unwrap_or(u64::MAX) > buf.pcm_cap() {
         return Err(PipelineError::EncodeFailed {

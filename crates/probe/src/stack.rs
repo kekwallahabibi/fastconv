@@ -142,6 +142,36 @@ fn probe_single_file(path: &Path) -> Result<(StackFrame, ImageDimensions), Probe
     ))
 }
 
+/// Dimensions of the first frame the sequence planner would probe.
+///
+/// Callers that resolve a filter chain before planning need the native
+/// geometry without building a plan; this probes exactly one frame.
+///
+/// # Errors
+///
+/// Returns [`ProbeError`] for an empty source list, I/O failures, an
+/// unsupported image, or an empty source directory.
+pub fn probe_stack_source_dimensions(sources: &[PathBuf]) -> Result<ImageDimensions, ProbeError> {
+    let first = sources
+        .first()
+        .ok_or_else(|| ProbeError::from(DomainError::EmptyFrameSequence))?;
+    let metadata = fs::metadata(first).map_err(|source| ProbeError::Io {
+        path: first.clone(),
+        source,
+    })?;
+    if metadata.is_dir() {
+        probe_source_directory(first)?
+            .into_iter()
+            .next()
+            .map(|(_, dimensions)| dimensions)
+            .ok_or_else(|| ProbeError::from(DomainError::EmptyFrameSequence))
+    } else if metadata.is_file() {
+        probe_single_file(first).map(|(_, dimensions)| dimensions)
+    } else {
+        Err(ProbeError::NotAFileOrDirectory(first.clone()))
+    }
+}
+
 fn probe_source_directory(
     source_dir: &Path,
 ) -> Result<Vec<(StackFrame, ImageDimensions)>, ProbeError> {

@@ -387,10 +387,24 @@ impl TemporalEmission {
     /// Clips every emitted frame so it ends no later than `end_us` (exclusive).
     ///
     /// Used by a trimmed temporal filter: the final frame keeps its partial
-    /// interval instead of being dropped or extending past the trim end.
+    /// interval instead of being dropped or extending past the trim end, and
+    /// frames that start at or after the boundary are excluded from the
+    /// emission entirely.
     #[must_use]
-    pub const fn with_clip_end(mut self, end_us: i64) -> Self {
+    pub fn with_clip_end(mut self, end_us: i64) -> Self {
         self.clip_end_us = Some(end_us);
+        // A frame starting at/after the exclusive end has an empty
+        // intersection with the window; keep only the frames that start
+        // inside it.
+        let mut kept = 0;
+        for offset in 0..self.count {
+            if self.timing(offset).pts_us < end_us {
+                kept = offset.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.count = kept;
         self
     }
 
