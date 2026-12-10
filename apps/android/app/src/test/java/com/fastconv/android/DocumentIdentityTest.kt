@@ -97,4 +97,12 @@ class DocumentIdentityTest {
 
         assertFalse(sameDocument(literalPlus, space))
     }
+
+    @Test
+    fun `a document id literally named document still matches its tree form`() {
+        val document = "content://provider/document/document"
+        val tree = "content://provider/tree/root/document/document"
+
+        assertTrue(sameDocument(document, tree))
+    }
 }

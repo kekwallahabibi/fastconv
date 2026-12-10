@@ -423,12 +423,31 @@ class SafMediaBridge(
         if (!directory.isDirectory && !directory.mkdirs()) {
             throw IOException("cannot create staging directory: $directory")
         }
-        val file = File.createTempFile("probe-", ".media", directory)
+        // Keep the source extension: the native probe dispatches on it, so a
+        // `.media` suffix would classify WAV/MP3 data as video and reject it.
+        val extension = uri.lastPathSegment
+            ?.substringAfterLast('.', "")
+            ?.filter { it.isLetterOrDigit() }
+            ?.take(8)
+            ?.takeIf { it.isNotEmpty() }
+        val file = File.createTempFile("probe-", extension?.let { ".$it" } ?: ".media", directory)
         try {
             val input = resolver.openInputStream(uri)
                 ?: throw IOException("cannot open input stream for $uri")
             input.use { stream ->
-                file.outputStream().use { output -> stream.copyTo(output) }
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(AtomicStagingTransaction.COPY_BUFFER_SIZE)
+                    var copied = 0L
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        copied += read
+                        if (copied > maxStagedBytes) {
+                            throw StagingLimitExceededException(maxStagedBytes)
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
             }
         } catch (error: Throwable) {
             file.delete()
@@ -437,12 +456,12 @@ class SafMediaBridge(
         return file
     }
 
-    private fun displayName(ref: MediaRef, uri: Uri): String {
-        val queried = resolver
-            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-        return sanitizeDisplayName(queried ?: ref.displayName ?: uri.lastPathSegment, "media")
-    }
+    private fun displayName(ref: MediaRef, uri: Uri): String =
+        sanitizeDisplayName(queryDisplayName(uri) ?: ref.displayName ?: uri.lastPathSegment, "media")
+
+    private fun queryDisplayName(uri: Uri): String? = resolver
+        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
 
     private fun jobStagingRoot(): File = File(stagingRoot, "job-${newJobId()}")
 
@@ -452,8 +471,11 @@ class SafMediaBridge(
      * inference never sees an extensionless file.
      */
     private fun stagedOutputName(request: ConversionRequest): String {
+        val uri = Uri.parse(request.target.uri)
+        // The provider may only expose the file name through a query; resolve it
+        // before deriving the staged name so the extension is never lost.
         val base = sanitizeDisplayName(
-            request.target.displayName ?: request.target.uri.substringAfterLast('/'),
+            queryDisplayName(uri) ?: request.target.displayName ?: uri.lastPathSegment,
             "output",
         )
         if (base.substringAfterLast('.', "").isNotEmpty() && !base.endsWith('.')) return base

@@ -57,9 +57,15 @@ private fun safDocumentIdentity(uri: String): SafDocumentIdentity? {
         ?.split('/')
         ?.filter { it.isNotEmpty() }
         ?: return null
-    val documentIndex = segments.lastIndexOf("document")
-    if (documentIndex < 0 || documentIndex + 1 >= segments.size) return null
-    return SafDocumentIdentity(authority, percentDecode(segments[documentIndex + 1]))
+    val documentIndex = segments.indexOf("document")
+    val documentId = when {
+        // content://authority/document/<id>
+        segments.size == 2 && documentIndex == 0 -> segments[1]
+        // content://authority/tree/<treeId>/document/<id>
+        segments.size == 4 && segments[0] == "tree" && documentIndex == 2 -> segments[3]
+        else -> return null
+    }
+    return SafDocumentIdentity(authority, percentDecode(documentId))
 }
 
 /** Decodes %XX escapes like [android.net.Uri] does, without treating '+' as a space. */

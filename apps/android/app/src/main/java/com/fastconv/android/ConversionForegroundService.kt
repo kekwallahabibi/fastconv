@@ -81,6 +81,11 @@ class ConversionForegroundService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        // Every delivered start (including a cancel or a rejected duplicate)
+        // owns the latest id, so terminal cleanup can stop the service with it.
+        synchronized(lifecycleLock) {
+            foregroundStartId = startId
+        }
         when (intent.action) {
             ACTION_START -> {
                 val request = ConversionRequestIntentCodec.read(intent)

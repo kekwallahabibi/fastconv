@@ -41,7 +41,10 @@ internal class SafTargetWriter(private val context: Context) {
         if (isMediaStoreCollection(target)) {
             return writeMediaStore(target, staged, displayName, mimeType, isCancelled)
         }
-        writeDocument(target, staged, isCancelled)
+        // An existing document cannot be restored once `"wt"` truncates it, so
+        // honor cancellation only before the stream is opened, then finish the
+        // copy instead of leaving the user's document half written.
+        writeDocument(target, staged, isCancelled, abortable = false)
         return target
     }
 
@@ -74,13 +77,18 @@ internal class SafTargetWriter(private val context: Context) {
                     directory.createFile(mimeTypeFor(file), file.name)
                         ?: throw IOException("cannot create ${file.name} in $tree"),
                 )
-                writeDocument(document.uri, file, isCancelled)
+                writeDocument(document.uri, file, isCancelled, abortable = true)
                 document.uri
             }
         }
     }
 
-    private fun writeDocument(target: Uri, staged: File, isCancelled: () -> Boolean) {
+    private fun writeDocument(
+        target: Uri,
+        staged: File,
+        isCancelled: () -> Boolean,
+        abortable: Boolean,
+    ) {
         if (isCancelled()) {
             throw CancellationException("write-back cancelled")
         }
@@ -90,7 +98,11 @@ internal class SafTargetWriter(private val context: Context) {
             staged.inputStream().use { source ->
                 val buffer = ByteArray(COPY_BUFFER_SIZE)
                 while (true) {
-                    if (isCancelled()) {
+                    // Only newly created documents (tree frames, pending
+                    // MediaStore rows) can be rolled back, so only they are
+                    // aborted mid-copy; an existing document is finished once
+                    // it has been truncated.
+                    if (abortable && isCancelled()) {
                         throw CancellationException("write-back cancelled")
                     }
                     val read = source.read(buffer)
@@ -138,7 +150,7 @@ internal class SafTargetWriter(private val context: Context) {
         val item = resolver.insert(collection, pending)
             ?: throw IOException("MediaStore rejected the insert into $collection")
         try {
-            writeDocument(item, staged, isCancelled)
+            writeDocument(item, staged, isCancelled, abortable = true)
             val published = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
