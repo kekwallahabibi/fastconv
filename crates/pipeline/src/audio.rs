@@ -4544,7 +4544,14 @@ fn estimate_pcm_bytes_for_budget<F: AudioPcmFilter>(
     } else {
         1.0
     };
-    let stretched_frames = stretched_frame_count(frames, stretch);
+    // The trim can only shrink the transformed stream, so size the filter,
+    // resample and final buffers by the selected window. Decode admission
+    // below keeps the full source size.
+    let filter_frames = match filter.sizing_trim() {
+        Some(trim) => frames.min(trim_selected_samples(trim, source_rate, 1)),
+        None => frames,
+    };
+    let stretched_frames = stretched_frame_count(filter_frames, stretch);
     let scaled_frames = stretched_frames
         .saturating_mul(u64::from(target_rate))
         .div_ceil(u64::from(source_rate).max(1));
