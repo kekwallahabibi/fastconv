@@ -20,7 +20,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -109,7 +109,7 @@ class ConvertBatchCoordinatorTest {
             ),
         )
         assertEquals(2, ids.size)
-        advanceUntilIdle()
+        runCurrent()
 
         val jobs = store.current.jobs
         assertEquals(2, jobs.size)
@@ -136,7 +136,7 @@ class ConvertBatchCoordinatorTest {
                 listOf(IntakeMedia("content://doc/a.png"), IntakeMedia("content://doc/b.png")),
             ).size == 1,
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(listOf("content://doc/a.png", "content://doc/b.png"), store.current.jobs.map { it.uri })
     }
 
@@ -156,11 +156,11 @@ class ConvertBatchCoordinatorTest {
         val coordinator = coordinator(backgroundScope, prober, FakeDriver(), store)
 
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
         assertTrue(started.isCompleted)
 
         assertTrue(coordinator.remove(id))
-        advanceUntilIdle()
+        runCurrent()
 
         assertTrue(cancelled.isCompleted)
         assertTrue(store.current.jobs.isEmpty())
@@ -178,7 +178,7 @@ class ConvertBatchCoordinatorTest {
                 IntakeMedia("content://doc/b.png", "b.png"),
             ),
         )
-        advanceUntilIdle()
+        runCurrent()
 
         driver.onStart = { request ->
             if (request.sources.first().uri == "content://doc/a.png") {
@@ -194,7 +194,7 @@ class ConvertBatchCoordinatorTest {
             // the coordinator must correlate by request and ignore it.
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(2, driver.started.size)
         val jobs = store.current.jobs
@@ -204,12 +204,12 @@ class ConvertBatchCoordinatorTest {
 
         val second = driver.started[1]
         driver.emit(ConversionState.Running(second, ConversionProgress(0uL, null)))
-        advanceUntilIdle()
+        runCurrent()
         assertEquals("Running…", store.current.jobs[1].statusLabel())
         driver.emit(
             ConversionState.Completed(second, ConversionOutcome("ok", listOf("content://out/b.png"))),
         )
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(JobStatus.COMPLETED, store.current.jobs[1].status)
         assertEquals(listOf("content://out/b.png"), store.current.jobs[1].outputUris)
@@ -227,7 +227,7 @@ class ConvertBatchCoordinatorTest {
                 IntakeMedia("content://doc/b.png", "b.png"),
             ),
         )
-        advanceUntilIdle()
+        runCurrent()
         driver.onStart = { request ->
             if (request.sources.first().uri == "content://doc/a.png") {
                 driver.emit(ConversionState.Failed(request, FastconvFailure.Io("broken source")))
@@ -237,7 +237,7 @@ class ConvertBatchCoordinatorTest {
         }
 
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(2, driver.started.size)
         val jobs = store.current.jobs
@@ -253,12 +253,12 @@ class ConvertBatchCoordinatorTest {
         val coordinator = coordinator(backgroundScope, FakeProber(), driver, store)
 
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
         driver.onStart = { request ->
             driver.emit(ConversionState.Running(request, ConversionProgress(1uL, 10uL)))
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(JobStatus.RUNNING, store.current.job(id)?.status)
         assertFalse(coordinator.remove(id))
@@ -279,15 +279,15 @@ class ConvertBatchCoordinatorTest {
                 IntakeMedia("content://doc/b.png", "b.png"),
             ),
         )
-        advanceUntilIdle()
+        runCurrent()
         driver.onStart = { request ->
             driver.emit(ConversionState.Running(request, ConversionProgress(1uL, 10uL)))
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertTrue(coordinator.cancelBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         val jobs = store.current.jobs
         assertEquals(JobStatus.CANCELLED, jobs[0].status)
@@ -309,10 +309,10 @@ class ConvertBatchCoordinatorTest {
                 IntakeMedia("content://doc/b.png", "b.png"),
             ),
         )
-        advanceUntilIdle()
+        runCurrent()
 
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(
             listOf(JobStatus.COMPLETED, JobStatus.COMPLETED),
@@ -327,13 +327,13 @@ class ConvertBatchCoordinatorTest {
         val store = ConvertQueueStore()
         val coordinator = coordinator(backgroundScope, FakeProber(), driver, store)
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
 
         driver.onStart = { request ->
             driver.emit(ConversionState.Failed(request, FastconvFailure.Io("boom")))
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.FAILED, store.current.job(id)?.status)
 
         assertTrue(coordinator.requeue(id))
@@ -341,7 +341,7 @@ class ConvertBatchCoordinatorTest {
         // The driver keeps its Failed instance; the retry must not consume it.
         driver.onStart = {}
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.STAGING, store.current.job(id)?.status)
 
         val retried = driver.started.last()
@@ -349,7 +349,7 @@ class ConvertBatchCoordinatorTest {
         driver.emit(
             ConversionState.Completed(retried, ConversionOutcome("ok", listOf("content://out/a.png"))),
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.COMPLETED, store.current.job(id)?.status)
     }
 
@@ -359,7 +359,7 @@ class ConvertBatchCoordinatorTest {
         val store = ConvertQueueStore()
         val coordinator = coordinator(backgroundScope, FakeProber(), driver, store)
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
 
         driver.onStart = { request ->
             driver.emit(
@@ -370,14 +370,14 @@ class ConvertBatchCoordinatorTest {
             )
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.COMPLETED, store.current.job(id)?.status)
 
         assertTrue(coordinator.requeue(id))
         assertEquals(emptyList<String>(), store.current.job(id)?.outputUris)
         driver.onStart = {}
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.STAGING, store.current.job(id)?.status)
         assertEquals(emptyList<String>(), store.current.job(id)?.outputUris)
 
@@ -388,7 +388,7 @@ class ConvertBatchCoordinatorTest {
                 ConversionOutcome("second", listOf("content://out/second.png")),
             ),
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.COMPLETED, store.current.job(id)?.status)
         assertEquals(listOf("content://out/second.png"), store.current.job(id)?.outputUris)
     }
@@ -399,13 +399,13 @@ class ConvertBatchCoordinatorTest {
         val store = ConvertQueueStore()
         val coordinator = coordinator(backgroundScope, FakeProber(), driver, store)
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
 
         driver.onStart = { request ->
             driver.emit(ConversionState.Completed(request, ConversionOutcome("first")))
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.COMPLETED, store.current.job(id)?.status)
 
         assertTrue(coordinator.requeue(id))
@@ -420,7 +420,7 @@ class ConvertBatchCoordinatorTest {
             )
         }
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(JobStatus.COMPLETED, store.current.job(id)?.status)
         assertEquals(listOf("content://out/second.png"), store.current.job(id)?.outputUris)
         assertEquals(ConvertBatchState.IDLE, coordinator.batch.value)
@@ -437,10 +437,10 @@ class ConvertBatchCoordinatorTest {
                 IntakeMedia("content://doc/b.png", "b.png"),
             ),
         )
-        advanceUntilIdle()
+        runCurrent()
 
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(
             listOf(JobStatus.FAILED, JobStatus.FAILED),
@@ -475,11 +475,11 @@ class ConvertBatchCoordinatorTest {
             (1..8).map { index -> IntakeMedia("content://doc/$index.png") },
         )
         assertEquals(8, ids.size)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(4, maxActive)
 
         gate.complete(Unit)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(4, maxActive)
         assertTrue(store.current.jobs.all { it.isProbeReady })
     }
@@ -490,20 +490,20 @@ class ConvertBatchCoordinatorTest {
         val store = ConvertQueueStore()
         val coordinator = coordinator(backgroundScope, FakeProber(), driver, store)
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
 
         // The driver accepts the request but stays Idle: a cancel now finds no
         // active state and would be lost without the re-delivery in awaitTerminal.
         driver.onStart = {}
         assertTrue(coordinator.startBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         assertTrue(coordinator.cancelBatch())
-        advanceUntilIdle()
+        runCurrent()
 
         val request = driver.started.single()
         driver.emit(ConversionState.Staging(request))
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(JobStatus.CANCELLED, store.current.job(id)?.status)
         assertEquals(ConvertBatchState.IDLE, coordinator.batch.value)
@@ -518,12 +518,12 @@ class ConvertBatchCoordinatorTest {
         val store = ConvertQueueStore()
         val coordinator = coordinator(backgroundScope, prober, FakeDriver(), store)
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
         assertTrue(store.current.job(id)?.probe is ProbeState.Failed)
 
         failing = false
         assertTrue(coordinator.requeue(id))
-        advanceUntilIdle()
+        runCurrent()
 
         val job = store.current.job(id)
         assertEquals(ProbeState.Ready, job?.probe)
@@ -541,13 +541,13 @@ class ConvertBatchCoordinatorTest {
         val store = ConvertQueueStore()
         val coordinator = coordinator(backgroundScope, prober, FakeDriver(), store)
         val id = coordinator.enqueueMedia(listOf(IntakeMedia("content://doc/a.png", "a.png"))).single()
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(false, store.current.job(id)?.canChangeTarget)
         assertFalse(coordinator.setTarget(id, "webp"))
 
         gate.complete(Unit)
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(true, store.current.job(id)?.canChangeTarget)
         assertTrue(coordinator.setTarget(id, "webp"))
