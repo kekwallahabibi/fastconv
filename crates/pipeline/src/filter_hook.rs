@@ -396,8 +396,9 @@ impl TemporalEmission {
         // A frame starting at/after the exclusive end has an empty
         // intersection with the window; keep only the frames that start
         // inside it.
+        let original_count = self.count;
         let mut kept = 0;
-        for offset in 0..self.count {
+        for offset in 0..original_count {
             if self.timing(offset).pts_us < end_us {
                 kept = offset.saturating_add(1);
             } else {
@@ -405,6 +406,15 @@ impl TemporalEmission {
             }
         }
         self.count = kept;
+        if kept == 1 && original_count > 1 {
+            // The single remaining frame is one step of the multi-frame output
+            // grid, not the whole source frame: use the output interval so the
+            // duration is clipped to the boundary instead of the source length.
+            let interval = u64::try_from(output_pts_us(1, self.output_fps))
+                .unwrap_or(u64::MAX)
+                .max(1);
+            self.explicit_first = self.explicit_first.map(|(pts, _)| (pts, interval));
+        }
         self
     }
 
@@ -1217,6 +1227,40 @@ pub(crate) mod tests {
                 duration_us: 78_900,
             }
         );
+    }
+
+    #[test]
+    fn clipped_emission_excludes_frames_past_the_boundary_and_keeps_the_partial_interval() {
+        let fps = RationalFps::new(10, 1).unwrap_or(RationalFps { num: 10, den: 1 });
+        // Five 100 ms frames on the output grid, clipped at 450 ms: every frame
+        // starts inside the window and the last keeps its 50 ms partial interval.
+        let emission = TemporalEmission::new(0, 5, fps).with_clip_end(450_000);
+        let timings: Vec<TemporalFrameTiming> = emission.iter().collect();
+        assert_eq!(timings.len(), 5);
+        assert_eq!(timings[4].pts_us, 400_000);
+        assert_eq!(timings[4].duration_us, 50_000);
+
+        // A frame starting at or after the exclusive boundary is not emitted.
+        assert_eq!(
+            TemporalEmission::new(0, 3, fps)
+                .with_clip_end(250_000)
+                .count(),
+            3
+        );
+        assert_eq!(
+            TemporalEmission::new(0, 3, fps)
+                .with_clip_end(150_000)
+                .count(),
+            2
+        );
+
+        // When a multi-frame emission collapses to one frame, its duration is
+        // the output interval clipped to the boundary, not the whole source
+        // frame duration.
+        let emission =
+            TemporalEmission::with_explicit(0, 5, fps, 0, 1_000_000).with_clip_end(50_000);
+        assert_eq!(emission.count(), 1);
+        assert_eq!(emission.timing(0).duration_us, 50_000);
     }
 
     #[test]

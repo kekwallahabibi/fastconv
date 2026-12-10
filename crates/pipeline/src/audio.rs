@@ -2369,7 +2369,9 @@ pub(crate) fn materialize_wav_samples(
     };
     // The float source is still live while the integer target is built, so the
     // peak is both footprints together, exactly like the batch admission check.
-    // Count the source's capacity, not its length: the whole allocation is live.
+    // Release retained capacity first (the worker preallocates a large buffer),
+    // then count the whole live allocation, not just its length.
+    buf.samples_f32.shrink_to_fit();
     let peak_bytes = buf
         .samples_f32
         .capacity()
@@ -5209,6 +5211,20 @@ mod tests {
         assert!(check_filtered_capacity(&buffer, Path::new("cap-test")).is_err());
         buffer.resampled_f32 = Vec::with_capacity(400);
         assert!(check_filtered_capacity(&buffer, Path::new("cap-test")).is_ok());
+    }
+
+    #[test]
+    fn materialize_releases_retained_capacity_before_the_peak_check() {
+        // The default worker preallocates 96k f32 samples (384 KB), far above
+        // this cap; only the live samples should count.
+        let mut buffer = AudioWorkerBuffer::new().with_pcm_cap(64_000);
+        buffer.samples_f32.extend_from_slice(&[0.25_f32; 8]);
+        assert!(
+            materialize_wav_samples(&mut buffer, AudioBitDepth::Int16, Path::new("short.wav"))
+                .is_ok()
+        );
+        assert_eq!(buffer.samples_i16.len(), 8);
+        assert_eq!(buffer.samples_f32.len(), 0);
     }
 
     #[test]
