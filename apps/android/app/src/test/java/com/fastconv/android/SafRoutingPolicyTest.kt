@@ -140,4 +140,12 @@ class SafRoutingPolicyTest {
         assertTrue(SafRoutingPolicy.isWavTarget(audio(format = null, targetName = "song.Wav")))
         assertFalse(SafRoutingPolicy.isWavTarget(audio(format = "flac")))
     }
+
+    @Test
+    fun `wave aliases canonicalize to wav for routing and execution`() {
+        assertEquals("wav", SafRoutingPolicy.canonicalAudioFormat("WAVE"))
+        assertEquals("wav", SafRoutingPolicy.canonicalAudioFormat(".wave"))
+        assertEquals("wav", SafRoutingPolicy.resolveAudioFormat(audio(format = null, targetName = "x.wave")))
+        assertNull(SafRoutingPolicy.canonicalAudioFormat("  "))
+    }
 }

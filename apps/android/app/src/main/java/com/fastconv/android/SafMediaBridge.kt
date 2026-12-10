@@ -5,6 +5,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,9 +24,12 @@ import java.util.UUID
  * Routing is a pure decision ([SafRoutingPolicy]); this class only carries it
  * out:
  * - direct descriptors stay open for the whole FFI call and are always closed
- *   in `finally` blocks;
- * - staged requests copy inputs into an exclusive app-cache transaction and
- *   write back only after the native call succeeded;
+ *   in `finally` blocks, falling back to staging when a provider returns a
+ *   non-seekable (pipe) descriptor or a video-container audio source the FD
+ *   path cannot decode;
+ * - staged requests copy inputs into an exclusive app-cache transaction, watch
+ *   the staging quota while native output is written, and write back only
+ *   after the native call succeeded and only while the job is not cancelled;
  * - the target descriptor is opened `"rw"`, never `"rwt"`, so a rejected
  *   request cannot truncate the user's document before Rust validates it.
  */
@@ -40,8 +46,19 @@ class SafMediaBridge(
     /** Probes a document through its descriptor; probing never stages. */
     suspend fun probeMedia(source: MediaRef): FfiMediaInfo = withContext(Dispatchers.IO) {
         val uri = Uri.parse(source.uri)
-        openDescriptor(uri, "r").use { descriptor ->
-            engine.probeMedia(FfiMediaEndpoint.Fd(descriptor.fd, displayName(source, uri)))
+        if (openDescriptor(uri, "r").use { isSeekable(it) }) {
+            openDescriptor(uri, "r").use { descriptor ->
+                engine.probeMedia(FfiMediaEndpoint.Fd(descriptor.fd, displayName(source, uri)))
+            }
+        } else {
+            // A pipe cannot be probed through the FD boundary (it seeks to the
+            // end first), so stage the stream and probe the path instead.
+            val staged = stageProbeInput(uri)
+            try {
+                engine.probeMedia(FfiMediaEndpoint.Path(staged.absolutePath))
+            } finally {
+                staged.delete()
+            }
         }
     }
 
@@ -60,7 +77,7 @@ class SafMediaBridge(
                 )
             }
         }
-        when (SafRoutingPolicy.decide(request)) {
+        when (resolveDecision(request)) {
             IoRoutingDecision.DirectFd ->
                 executeDirect(request, budget, observer, onPhase)
             IoRoutingDecision.StagedFile ->
@@ -70,6 +87,31 @@ class SafMediaBridge(
             IoRoutingDecision.StagedMultiInput ->
                 executeStagedMultiInput(request, budget, observer, onPhase)
         }
+    }
+
+    /**
+     * Refines the pure routing decision with facts only the descriptor knows:
+     * non-seekable sources and video-container audio must go through staging.
+     */
+    private suspend fun resolveDecision(request: ConversionRequest): IoRoutingDecision {
+        val decision = SafRoutingPolicy.decide(request)
+        if (decision != IoRoutingDecision.DirectFd) return decision
+        val source = request.sources.first()
+        val uri = Uri.parse(source.uri)
+        if (!openDescriptor(uri, "r").use { isSeekable(it) }) {
+            return IoRoutingDecision.StagedFile
+        }
+        if (request is ConversionRequest.ConvertAudio) {
+            val kind = try {
+                probeMedia(source).kind
+            } catch (failure: FastconvFailure) {
+                return IoRoutingDecision.StagedFile
+            }
+            // The FD audio path rejects audio demuxed from a video container;
+            // the path pipeline supports it.
+            if (kind == "video") return IoRoutingDecision.StagedFile
+        }
+        return decision
     }
 
     private suspend fun executeDirect(
@@ -112,23 +154,27 @@ class SafMediaBridge(
         onPhase: (ExecutionPhase) -> Unit,
     ): ConversionOutcome {
         onPhase(ExecutionPhase.STAGING)
-        return AtomicStagingTransaction(jobStagingRoot(), maxStagedBytes, observer::isCancelled).use { staging ->
+        val root = jobStagingRoot()
+        return AtomicStagingTransaction(root, maxStagedBytes, observer::isCancelled).use { staging ->
             val source = request.sources.first()
             val input = staging.stageFile("input-${sanitizeDisplayName(source.displayName, "input")}")
             stageSource(staging, source, input)
-            val output = staging.stageFile("output-${sanitizeDisplayName(request.target.displayName, "output")}")
+            val output = staging.stageFile("output-${stagedOutputName(request)}")
 
             onPhase(ExecutionPhase.RUNNING)
-            val message = callNative(
-                request = request,
-                sourceEndpoint = FfiMediaEndpoint.Path(input.absolutePath),
-                targetEndpoint = FfiMediaEndpoint.Path(output.absolutePath),
-                targetPath = null,
-                outputDir = null,
-                stackSources = null,
-                budget = budget,
-                observer = observer,
-            )
+            val quota = StagingQuotaGuard(root, maxStagedBytes)
+            val message = callNativeWithQuota(quota, observer) { guarded ->
+                callNative(
+                    request = request,
+                    sourceEndpoint = FfiMediaEndpoint.Path(input.absolutePath),
+                    targetEndpoint = FfiMediaEndpoint.Path(output.absolutePath),
+                    targetPath = null,
+                    outputDir = null,
+                    stackSources = null,
+                    budget = budget,
+                    observer = guarded,
+                )
+            }
             ensureNotCancelled(observer)
 
             onPhase(ExecutionPhase.COMMITTING)
@@ -137,7 +183,13 @@ class SafMediaBridge(
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: Uri? = null
             staging.commit {
-                written = SafTargetWriter(context).writeFile(targetUri, output, targetName, mimeType)
+                written = SafTargetWriter(context).writeFile(
+                    targetUri,
+                    output,
+                    targetName,
+                    mimeType,
+                    observer::isCancelled,
+                )
             }
             ConversionOutcome(message, listOfNotNull(written?.toString()))
         }
@@ -150,23 +202,27 @@ class SafMediaBridge(
         onPhase: (ExecutionPhase) -> Unit,
     ): ConversionOutcome {
         onPhase(ExecutionPhase.STAGING)
-        return AtomicStagingTransaction(jobStagingRoot(), maxStagedBytes, observer::isCancelled).use { staging ->
+        val root = jobStagingRoot()
+        return AtomicStagingTransaction(root, maxStagedBytes, observer::isCancelled).use { staging ->
             val source = request.sources.first()
             val input = staging.stageFile("input-${sanitizeDisplayName(source.displayName, "input")}")
             stageSource(staging, source, input)
             val framesDirectory = staging.stageDirectory("frames")
 
             onPhase(ExecutionPhase.RUNNING)
-            val message = callNative(
-                request = request,
-                sourceEndpoint = FfiMediaEndpoint.Path(input.absolutePath),
-                targetEndpoint = null,
-                targetPath = null,
-                outputDir = framesDirectory.absolutePath,
-                stackSources = null,
-                budget = budget,
-                observer = observer,
-            )
+            val quota = StagingQuotaGuard(root, maxStagedBytes)
+            val message = callNativeWithQuota(quota, observer) { guarded ->
+                callNative(
+                    request = request,
+                    sourceEndpoint = FfiMediaEndpoint.Path(input.absolutePath),
+                    targetEndpoint = null,
+                    targetPath = null,
+                    outputDir = framesDirectory.absolutePath,
+                    stackSources = null,
+                    budget = budget,
+                    observer = guarded,
+                )
+            }
             ensureNotCancelled(observer)
 
             onPhase(ExecutionPhase.COMMITTING)
@@ -181,6 +237,7 @@ class SafMediaBridge(
                     Uri.parse(request.target.uri),
                     frames,
                     { file -> mimeTypeFor(format, file.name) },
+                    observer::isCancelled,
                 )
             }
             ConversionOutcome(message, written.map { it.toString() })
@@ -194,7 +251,8 @@ class SafMediaBridge(
         onPhase: (ExecutionPhase) -> Unit,
     ): ConversionOutcome {
         onPhase(ExecutionPhase.STAGING)
-        return AtomicStagingTransaction(jobStagingRoot(), maxStagedBytes, observer::isCancelled).use { staging ->
+        val root = jobStagingRoot()
+        return AtomicStagingTransaction(root, maxStagedBytes, observer::isCancelled).use { staging ->
             val stagedSources = request.sources.mapIndexed { index, source ->
                 val file = staging.stageFile(
                     "input-$index-${sanitizeDisplayName(source.displayName, "input")}",
@@ -202,19 +260,22 @@ class SafMediaBridge(
                 stageSource(staging, source, file)
                 file.absolutePath
             }
-            val output = staging.stageFile("output-${sanitizeDisplayName(request.target.displayName, "output")}")
+            val output = staging.stageFile("output-${stagedOutputName(request)}")
 
             onPhase(ExecutionPhase.RUNNING)
-            val message = callNative(
-                request = request,
-                sourceEndpoint = null,
-                targetEndpoint = null,
-                targetPath = output.absolutePath,
-                outputDir = null,
-                stackSources = stagedSources,
-                budget = budget,
-                observer = observer,
-            )
+            val quota = StagingQuotaGuard(root, maxStagedBytes)
+            val message = callNativeWithQuota(quota, observer) { guarded ->
+                callNative(
+                    request = request,
+                    sourceEndpoint = null,
+                    targetEndpoint = null,
+                    targetPath = output.absolutePath,
+                    outputDir = null,
+                    stackSources = stagedSources,
+                    budget = budget,
+                    observer = guarded,
+                )
+            }
             ensureNotCancelled(observer)
 
             onPhase(ExecutionPhase.COMMITTING)
@@ -223,10 +284,41 @@ class SafMediaBridge(
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: Uri? = null
             staging.commit {
-                written = SafTargetWriter(context).writeFile(targetUri, output, targetName, mimeType)
+                written = SafTargetWriter(context).writeFile(
+                    targetUri,
+                    output,
+                    targetName,
+                    mimeType,
+                    observer::isCancelled,
+                )
             }
             ConversionOutcome(message, listOfNotNull(written?.toString()))
         }
+    }
+
+    /**
+     * Runs [block] with an observer that also enforces the staging quota, and
+     * turns the resulting native cancellation into a staging-limit error when
+     * the quota is what stopped it.
+     */
+    private suspend fun callNativeWithQuota(
+        quota: StagingQuotaGuard,
+        observer: ConversionObserver,
+        block: suspend (ConversionObserver) -> String,
+    ): String {
+        val guarded = object : ConversionObserver {
+            override fun onProgress(completed: ULong, total: ULong?) = observer.onProgress(completed, total)
+
+            override fun isCancelled(): Boolean = observer.isCancelled() || quota.check()
+        }
+        val message = try {
+            block(guarded)
+        } catch (failure: FastconvFailure) {
+            if (quota.isExceeded) throw StagingLimitExceededException(maxStagedBytes)
+            throw failure
+        }
+        if (quota.isExceeded) throw StagingLimitExceededException(maxStagedBytes)
+        return message
     }
 
     private suspend fun callNative(
@@ -251,7 +343,9 @@ class SafMediaBridge(
         is ConversionRequest.ConvertAudio -> engine.convertAudio(
             source = requireEndpoint(sourceEndpoint, "source"),
             target = requireEndpoint(targetEndpoint, "target"),
-            format = request.format,
+            // Forward the same canonical container routing uses: the native
+            // parser accepts `wav`, not the `.wave`/`wave` aliases.
+            format = SafRoutingPolicy.resolveAudioFormat(request),
             codec = request.codec,
             quality = request.quality,
             options = request.options?.toFfi(),
@@ -315,6 +409,34 @@ class SafMediaBridge(
         resolver.openFileDescriptor(uri, mode)
             ?: throw IOException("cannot open '$mode' descriptor for $uri")
 
+    /** A descriptor is seekable unless the provider handed back a pipe. */
+    private fun isSeekable(descriptor: ParcelFileDescriptor): Boolean = try {
+        Os.lseek(descriptor.fileDescriptor, 0L, OsConstants.SEEK_CUR)
+        true
+    } catch (_: ErrnoException) {
+        false
+    }
+
+    /** Copies a non-seekable provider stream into a temporary probe file. */
+    private fun stageProbeInput(uri: Uri): File {
+        val directory = File(context.cacheDir, STAGING_DIRECTORY)
+        if (!directory.isDirectory && !directory.mkdirs()) {
+            throw IOException("cannot create staging directory: $directory")
+        }
+        val file = File.createTempFile("probe-", ".media", directory)
+        try {
+            val input = resolver.openInputStream(uri)
+                ?: throw IOException("cannot open input stream for $uri")
+            input.use { stream ->
+                file.outputStream().use { output -> stream.copyTo(output) }
+            }
+        } catch (error: Throwable) {
+            file.delete()
+            throw error
+        }
+        return file
+    }
+
     private fun displayName(ref: MediaRef, uri: Uri): String {
         val queried = resolver
             .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -323,6 +445,28 @@ class SafMediaBridge(
     }
 
     private fun jobStagingRoot(): File = File(stagingRoot, "job-${newJobId()}")
+
+    /**
+     * Staging name for a single output. Keeps the target extension and, when
+     * the provider name has none, appends the requested format so native target
+     * inference never sees an extensionless file.
+     */
+    private fun stagedOutputName(request: ConversionRequest): String {
+        val base = sanitizeDisplayName(
+            request.target.displayName ?: request.target.uri.substringAfterLast('/'),
+            "output",
+        )
+        if (base.substringAfterLast('.', "").isNotEmpty() && !base.endsWith('.')) return base
+        val extension = when (request) {
+            is ConversionRequest.ConvertAudio -> SafRoutingPolicy.resolveAudioFormat(request)
+            else -> formatOf(request)
+                ?.trim()
+                ?.lowercase()
+                ?.removePrefix(".")
+                ?.takeIf { it.isNotEmpty() }
+        } ?: return base
+        return "$base.$extension"
+    }
 
     private fun requireEndpoint(endpoint: FfiMediaEndpoint?, role: String): FfiMediaEndpoint =
         requireNotNull(endpoint) { "$role endpoint missing for this operation" }

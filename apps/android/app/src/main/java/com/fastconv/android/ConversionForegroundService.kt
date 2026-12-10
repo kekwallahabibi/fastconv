@@ -31,6 +31,10 @@ class ConversionForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var coordinator: ConversionCoordinator
 
+    /** Serializes conversion starts with terminal cleanup (see [stopForTerminal]). */
+    private val lifecycleLock = Any()
+    private var foregroundStartId = 0
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -51,14 +55,24 @@ class ConversionForegroundService : Service() {
                 when (state) {
                     is ConversionState.Completed,
                     is ConversionState.Cancelled,
-                    is ConversionState.Failed -> {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                    is ConversionState.Failed -> stopForTerminal(state)
                     is ConversionState.Idle -> Unit
                     else -> updateNotification(state)
                 }
             }
+        }
+    }
+
+    /**
+     * Removes the foreground notification and stops the service only when the
+     * terminal state still belongs to the current start. A newer conversion
+     * accepted after this event must keep its notification and its scope.
+     */
+    private fun stopForTerminal(state: ConversionState) {
+        synchronized(lifecycleLock) {
+            if (coordinator.state.value !== state) return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(foregroundStartId)
         }
     }
 
@@ -74,23 +88,7 @@ class ConversionForegroundService : Service() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                // A second start while a job is active must not replace the
-                // live notification; the running job owns the foreground.
-                if (isActive(coordinator.state.value)) {
-                    return START_NOT_STICKY
-                }
-                startForegroundWithType(buildNotification(ConversionState.Staging(request)))
-                if (!coordinator.submit(request)) {
-                    // Another job won the submit race and owns the foreground
-                    // notification: restore its state instead of tearing it
-                    // down. Only stop when nothing active owns the foreground.
-                    if (isActive(coordinator.state.value)) {
-                        updateNotification(coordinator.state.value)
-                    } else {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf(startId)
-                    }
-                }
+                handleStart(request, startId)
             }
             ACTION_CANCEL -> {
                 if (!coordinator.cancel()) {
@@ -100,6 +98,39 @@ class ConversionForegroundService : Service() {
             else -> stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    private fun handleStart(request: ConversionRequest, startId: Int) {
+        synchronized(lifecycleLock) {
+            // A second start while a job is active must not replace the live
+            // notification; the running job owns the foreground.
+            if (isActive(coordinator.state.value)) return
+            foregroundStartId = startId
+            startForegroundWithType(buildNotification(ConversionState.Staging(request)))
+            if (!coordinator.submit(request)) {
+                // Another job won the submit race and owns the foreground
+                // notification: restore its state instead of tearing it down.
+                // Only stop when nothing active owns the foreground.
+                if (isActive(coordinator.state.value)) {
+                    updateNotification(coordinator.state.value)
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
+            }
+        }
+    }
+
+    /**
+     * Android 15+ enforces a time limit on `dataSync` foreground services and
+     * calls this when the grace period ends. Stop promptly and let the
+     * coordinator's cancellation reach the native observer; never wait for the
+     * conversion to finish.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        coordinator.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

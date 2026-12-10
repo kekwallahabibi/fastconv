@@ -241,11 +241,26 @@ class NativeFastconvEngine(
     } catch (error: FfiException) {
         throw FastconvFailure.from(error)
     } catch (error: UnsatisfiedLinkError) {
+        nativeInitFailed = true
         throw FastconvFailure.Unsupported(nativeUnavailable(error))
     } catch (error: ExceptionInInitializerError) {
+        nativeInitFailed = true
+        throw FastconvFailure.Unsupported(nativeUnavailable(error))
+    } catch (error: NoClassDefFoundError) {
+        // A failed native registration poisons the generated initializer: the
+        // first access throws UnsatisfiedLinkError, every later one (even from
+        // a fresh engine after activity recreation) throws NoClassDefFoundError.
+        // Map only that follow-up failure; an unrelated missing class escapes.
+        if (!nativeInitFailed) throw error
         throw FastconvFailure.Unsupported(nativeUnavailable(error))
     }
 
     private fun nativeUnavailable(error: Throwable): String =
         "native library unavailable: ${error.message ?: error.toString()}"
+
+    private companion object {
+        /** Process-wide: a failed native load stays failed for this JVM. */
+        @Volatile
+        var nativeInitFailed = false
+    }
 }

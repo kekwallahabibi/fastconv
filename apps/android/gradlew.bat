@@ -68,6 +68,47 @@ goto fail
 :execute
 @rem Setup the command line
 
+@rem fastconv: the wrapper jar is a gitignored binary; materialize it on demand
+@rem from an installed Gradle, pinned to the same distribution as the wrapper.
+set GRADLE_VERSION=8.11.1
+set GRADLE_WRAPPER_JAR=%APP_HOME%\gradle\wrapper\gradle-wrapper.jar
+set GRADLE_WRAPPER_JAR_SHA256=2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046
+set GRADLE_DISTRIBUTION_SHA256=f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6
+if exist "%GRADLE_WRAPPER_JAR%" goto wrapperReady
+where gradle >nul 2>nul
+if errorlevel 1 (
+    echo gradle-wrapper.jar is missing and no 'gradle' executable is on PATH. 1>&2
+    echo Generate it once with Gradle %GRADLE_VERSION%: 1>&2
+    echo   gradle --project-dir "%APP_HOME%" wrapper --gradle-version %GRADLE_VERSION% --gradle-distribution-sha256-sum %GRADLE_DISTRIBUTION_SHA256% 1>&2
+    goto fail
+)
+set WRAPPER_TMP=%TEMP%\fastconv-gradle-wrapper-%RANDOM%%RANDOM%
+mkdir "%WRAPPER_TMP%" >nul 2>nul
+if errorlevel 1 goto wrapperBootstrapFailed
+type nul > "%WRAPPER_TMP%\settings.gradle"
+call gradle --project-dir "%WRAPPER_TMP%" wrapper --no-daemon --gradle-version %GRADLE_VERSION% --gradle-distribution-sha256-sum %GRADLE_DISTRIBUTION_SHA256%
+if errorlevel 1 goto wrapperBootstrapFailed
+set ACTUAL_WRAPPER_SHA256=
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "%WRAPPER_TMP%\gradle\wrapper\gradle-wrapper.jar" SHA256') do (
+    if not defined ACTUAL_WRAPPER_SHA256 set ACTUAL_WRAPPER_SHA256=%%H
+)
+if defined ACTUAL_WRAPPER_SHA256 set ACTUAL_WRAPPER_SHA256=%ACTUAL_WRAPPER_SHA256: =%
+if /I not "%ACTUAL_WRAPPER_SHA256%"=="%GRADLE_WRAPPER_JAR_SHA256%" (
+    echo gradle-wrapper.jar checksum mismatch: expected %GRADLE_WRAPPER_JAR_SHA256%, got %ACTUAL_WRAPPER_SHA256%. 1>&2
+    goto wrapperBootstrapFailed
+)
+if not exist "%APP_HOME%\gradle\wrapper" mkdir "%APP_HOME%\gradle\wrapper" >nul 2>nul
+move /y "%WRAPPER_TMP%\gradle\wrapper\gradle-wrapper.jar" "%GRADLE_WRAPPER_JAR%" >nul
+if errorlevel 1 goto wrapperBootstrapFailed
+rmdir /s /q "%WRAPPER_TMP%"
+set WRAPPER_TMP=
+goto wrapperReady
+
+:wrapperBootstrapFailed
+if defined WRAPPER_TMP rmdir /s /q "%WRAPPER_TMP%" 2>nul
+goto fail
+
+:wrapperReady
 set CLASSPATH=%APP_HOME%\gradle\wrapper\gradle-wrapper.jar
 
 

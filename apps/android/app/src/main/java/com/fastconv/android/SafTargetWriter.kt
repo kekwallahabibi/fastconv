@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
 
@@ -21,22 +22,36 @@ import java.io.IOException
  *   by clearing the flag, delete the row if publishing fails;
  * - a directory tree URI (frame extraction): one document per staged file via
  *   [DocumentFile].
+ *
+ * Every copy polls [isCancelled] so a cancel accepted by the coordinator stops
+ * publication; directory writes roll back the documents they already created.
  */
 internal class SafTargetWriter(private val context: Context) {
 
     private val resolver: ContentResolver get() = context.contentResolver
 
     /** Writes one staged file and returns the URI that now holds the result. */
-    fun writeFile(target: Uri, staged: File, displayName: String, mimeType: String): Uri {
+    fun writeFile(
+        target: Uri,
+        staged: File,
+        displayName: String,
+        mimeType: String,
+        isCancelled: () -> Boolean = { false },
+    ): Uri {
         if (isMediaStoreCollection(target)) {
-            return writeMediaStore(target, staged, displayName, mimeType)
+            return writeMediaStore(target, staged, displayName, mimeType, isCancelled)
         }
-        writeDocument(target, staged)
+        writeDocument(target, staged, isCancelled)
         return target
     }
 
     /** Writes every staged file into a target tree and returns the new URIs. */
-    fun writeDirectory(tree: Uri, files: List<File>, mimeTypeFor: (File) -> String): List<Uri> {
+    fun writeDirectory(
+        tree: Uri,
+        files: List<File>,
+        mimeTypeFor: (File) -> String,
+        isCancelled: () -> Boolean = { false },
+    ): List<Uri> {
         val directory = DocumentFile.fromTreeUri(context, tree)
             ?: throw IOException("cannot open output tree: $tree")
         if (!directory.isDirectory) {
@@ -45,24 +60,45 @@ internal class SafTargetWriter(private val context: Context) {
         // A tree write is many visible documents, not one atomic replace: if
         // frame N fails (or the job is cancelled) every earlier document must
         // be deleted so the output tree never keeps a partial frame sequence.
-        val guard = RollbackGuard<DocumentFile> { it.delete() }
+        val guard = RollbackGuard<DocumentFile> { document ->
+            if (!document.delete()) {
+                throw IOException("cannot delete partially written document: ${document.uri}")
+            }
+        }
         return guard.guarding {
             files.map { file ->
+                if (isCancelled()) {
+                    throw CancellationException("write-back cancelled")
+                }
                 val document = guard.track(
                     directory.createFile(mimeTypeFor(file), file.name)
                         ?: throw IOException("cannot create ${file.name} in $tree"),
                 )
-                writeDocument(document.uri, file)
+                writeDocument(document.uri, file, isCancelled)
                 document.uri
             }
         }
     }
 
-    private fun writeDocument(target: Uri, staged: File) {
+    private fun writeDocument(target: Uri, staged: File, isCancelled: () -> Boolean) {
+        if (isCancelled()) {
+            throw CancellationException("write-back cancelled")
+        }
         val output = resolver.openOutputStream(target, "wt")
             ?: throw IOException("cannot open output stream for $target")
         output.use { sink ->
-            staged.inputStream().use { source -> source.copyTo(sink) }
+            staged.inputStream().use { source ->
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                while (true) {
+                    if (isCancelled()) {
+                        throw CancellationException("write-back cancelled")
+                    }
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    sink.write(buffer, 0, read)
+                }
+                sink.flush()
+            }
         }
     }
 
@@ -83,6 +119,7 @@ internal class SafTargetWriter(private val context: Context) {
         staged: File,
         displayName: String,
         mimeType: String,
+        isCancelled: () -> Boolean,
     ): Uri {
         // Below API 29 a MediaStore insert needs WRITE_EXTERNAL_STORAGE, which
         // this app does not request (and scoped storage makes unnecessary).
@@ -101,7 +138,7 @@ internal class SafTargetWriter(private val context: Context) {
         val item = resolver.insert(collection, pending)
             ?: throw IOException("MediaStore rejected the insert into $collection")
         try {
-            writeDocument(item, staged)
+            writeDocument(item, staged, isCancelled)
             val published = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
@@ -110,14 +147,20 @@ internal class SafTargetWriter(private val context: Context) {
                 throw IOException("failed to publish MediaStore item $item")
             }
         } catch (error: Throwable) {
-            // Never leave a half-written pending row behind.
-            resolver.delete(item, null, null)
+            // Never leave a half-written pending row behind, and never let a
+            // cleanup failure replace the original publication error.
+            try {
+                resolver.delete(item, null, null)
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
+            }
             throw error
         }
         return item
     }
 
     private companion object {
+        const val COPY_BUFFER_SIZE = 64 * 1024
         val MEDIA_STORE_COLLECTIONS = setOf("images", "video", "audio", "file", "files", "downloads")
     }
 }

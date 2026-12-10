@@ -24,8 +24,6 @@ sealed interface IoRoutingDecision {
  * staged file so the pipeline can probe and demux it.
  */
 object SafRoutingPolicy {
-    private val WAV_EXTENSIONS = setOf("wav", "wave")
-
     fun decide(request: ConversionRequest): IoRoutingDecision = when (request) {
         is ConversionRequest.ConvertImage -> IoRoutingDecision.DirectFd
         is ConversionRequest.RemuxVideo -> IoRoutingDecision.DirectFd
@@ -45,20 +43,26 @@ object SafRoutingPolicy {
 
     /** Resolves the audio container from the explicit format or the target name. */
     fun resolveAudioFormat(request: ConversionRequest.ConvertAudio): String? {
-        val explicit = request.format
-            ?.trim()
-            ?.lowercase()
-            ?.removePrefix(".")
-            ?.takeIf { it.isNotEmpty() }
+        val explicit = canonicalAudioFormat(request.format)
         if (explicit != null) return explicit
         val name = request.target.displayName ?: request.target.uri.substringAfterLast('/')
-        return name.substringAfterLast('.', "").lowercase().ifEmpty { null }
+        return canonicalAudioFormat(name.substringAfterLast('.', ""))
     }
 
-    fun isWavTarget(request: ConversionRequest.ConvertAudio): Boolean {
-        val format = resolveAudioFormat(request) ?: return false
-        return format in WAV_EXTENSIONS
-    }
+    /**
+     * Normalizes an audio container to the spelling the native parser accepts:
+     * trimmed, lowercase, no leading dot, and the `wave` alias mapped to `wav`.
+     * Routing and execution both go through this so they never disagree.
+     */
+    fun canonicalAudioFormat(format: String?): String? = format
+        ?.trim()
+        ?.lowercase()
+        ?.removePrefix(".")
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { if (it == "wave") "wav" else it }
+
+    fun isWavTarget(request: ConversionRequest.ConvertAudio): Boolean =
+        resolveAudioFormat(request) == "wav"
 
     private fun isDefaultTrack(options: AudioOptions?): Boolean {
         val trackIndex = options?.trackIndex

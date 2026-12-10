@@ -16,6 +16,17 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+
+        // Only package ABIs that actually ship a conversion engine. JNA's AAR
+        // carries x86_64/armeabi-v7a natives, but build-native.sh installs
+        // libfastconv_ffi.so only for the ABIs it built; without this filter the
+        // APK would advertise unsupported ABIs and fail at the first native call.
+        // x86_64 is included whenever the script has built it.
+        val builtAbis = listOf("arm64-v8a", "x86_64")
+            .filter { project.file("src/main/jniLibs/$it/libfastconv_ffi.so").isFile }
+        ndk {
+            abiFilters += builtAbis.ifEmpty { listOf("arm64-v8a") }
+        }
     }
 
     buildTypes {

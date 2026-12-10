@@ -24,7 +24,17 @@ internal fun sanitizeDisplayName(raw: String?, fallback: String): String {
         }
         .joinToString("")
         .trim('.', ' ')
-    return cleaned.take(MAX_DISPLAY_NAME_LENGTH).ifEmpty { fallback }
+    if (cleaned.isEmpty()) return fallback
+    if (cleaned.length <= MAX_DISPLAY_NAME_LENGTH) return cleaned
+    // Keep the extension: native target inference needs it when no explicit
+    // format is supplied. Shorten only the stem so the whole name stays bounded.
+    val extension = cleaned
+        .substringAfterLast('.', "")
+        .takeIf { it.isNotEmpty() && it.length < MAX_DISPLAY_NAME_LENGTH }
+        ?: return cleaned.take(MAX_DISPLAY_NAME_LENGTH)
+    val suffix = ".$extension"
+    val stemBudget = MAX_DISPLAY_NAME_LENGTH - suffix.length
+    return cleaned.substring(0, stemBudget).trimEnd('.', ' ') + suffix
 }
 
 private val MIME_BY_EXTENSION = mapOf(

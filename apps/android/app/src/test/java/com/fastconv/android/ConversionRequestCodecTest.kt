@@ -147,4 +147,23 @@ class ConversionRequestCodecTest {
         val decoded = ConversionRequestCodec.decode(encoded) as ConversionRequest.ConvertImage
         assertNull(decoded.quality)
     }
+
+    @Test
+    fun `display names survive the round-trip`() {
+        roundTrip(
+            ConversionRequest.StackImages(
+                sources = listOf(
+                    MediaRef("content://src/a.png", "a.png"),
+                    MediaRef("content://src/b.png", "weird\nname\\x.png"),
+                ),
+                target = MediaRef("content://dst/out.gif", "out.gif"),
+            ),
+        )
+        roundTrip(
+            ConversionRequest.ConvertImage(
+                source = MediaRef("content://src/in.heic", "in.heic"),
+                target = MediaRef("content://dst/out.png", "out.png"),
+            ),
+        )
+    }
 }

@@ -1,6 +1,7 @@
 package com.fastconv.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaNamesTest {
@@ -36,6 +37,20 @@ class MediaNamesTest {
         val long = "x".repeat(500) + ".png"
         val sanitized = sanitizeDisplayName(long, "media")
         assertEquals(MAX_DISPLAY_NAME_LENGTH, sanitized.length)
+    }
+
+    @Test
+    fun `long names keep their extension`() {
+        val sanitized = sanitizeDisplayName("x".repeat(297) + ".png", "media")
+        assertEquals(MAX_DISPLAY_NAME_LENGTH, sanitized.length)
+        assertTrue(sanitized.endsWith(".png"))
+    }
+
+    @Test
+    fun `long names without an extension are simply truncated`() {
+        val sanitized = sanitizeDisplayName("y".repeat(200), "media")
+        assertEquals(MAX_DISPLAY_NAME_LENGTH, sanitized.length)
+        assertEquals("y".repeat(MAX_DISPLAY_NAME_LENGTH), sanitized)
     }
 
     @Test

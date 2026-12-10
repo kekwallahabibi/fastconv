@@ -118,21 +118,18 @@ find_ndk() {
     local sdk_dir
     for var in ANDROID_HOME ANDROID_SDK_ROOT; do
         candidate="${!var:-}"
-        if [[ -n "$candidate" && -d "$candidate/ndk" ]]; then
-            sdk_dir="$candidate/ndk"
-            break
-        fi
-    done
-    if [[ -n "${sdk_dir:-}" && -d "$sdk_dir" ]]; then
+        [[ -n "$candidate" && -d "$candidate/ndk" ]] || continue
+        sdk_dir="$candidate/ndk"
         # Newest NDK by name (version strings sort lexically well enough for
-        # the zero-padded major version directories the SDK uses).
+        # the zero-padded major version directories the SDK uses). Keep
+        # searching the next SDK candidate when this one has no NDK installed.
         local newest
         newest="$(find "$sdk_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1)"
         if [[ -n "$newest" ]]; then
             printf '%s\n' "$newest"
             return 0
         fi
-    fi
+    done
     return 1
 }
 

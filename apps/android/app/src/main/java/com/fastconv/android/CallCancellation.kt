@@ -15,10 +15,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class CallCancellation {
 
     /** One native call's cancellation flag; identity is the generation. */
-    class Token internal constructor(val generation: Long) {
+    class Token internal constructor(val generation: Long, private val owner: Job?) {
         private val cancelled = AtomicBoolean(false)
 
-        val isCancelled: Boolean get() = cancelled.get()
+        /**
+         * True when the call was cancelled explicitly or when the coroutine
+         * running it is being cancelled. Reading [Job.isCancelled] directly
+         * makes scope cancellation visible immediately, even while the
+         * blocking native call is still running (a completion handler would
+         * only fire after the call returns).
+         */
+        val isCancelled: Boolean get() = cancelled.get() || owner?.isCancelled == true
 
         internal fun cancel() {
             cancelled.set(true)
@@ -44,19 +51,19 @@ internal class CallCancellation {
 
     /**
      * Registers a new call. A cancel that arrived while no call was active is
-     * applied here (never wiped), and completion of the calling coroutine also
-     * cancels the token.
+     * applied here (never wiped), and cancellation of the calling coroutine is
+     * observed through the token's owning [Job].
      */
     suspend fun begin(): Token {
+        val owner = currentCoroutineContext()[Job]
         val token: Token
         synchronized(lock) {
             generation += 1
-            token = Token(generation)
+            token = Token(generation, owner)
             if (pendingCancel) token.cancel()
             pendingCancel = false
             active = token
         }
-        currentCoroutineContext()[Job]?.invokeOnCompletion { token.cancel() }
         return token
     }
 
