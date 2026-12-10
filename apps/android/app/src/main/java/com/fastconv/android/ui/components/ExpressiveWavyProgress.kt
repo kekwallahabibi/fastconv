@@ -34,6 +34,7 @@ import com.fastconv.android.ui.theme.ExpressiveMotion
 import com.fastconv.android.ui.theme.LocalReducedMotion
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private val DEG_TO_RAD: Float = (PI / 180.0).toFloat()
@@ -110,7 +111,13 @@ private fun WavyProgressBar(
         // Accessibility reports the real value, not the spring's current frame.
         ProgressBarRangeInfo(fraction, 0f..1f)
     }
-    val barHeight = maxOf(16.dp, strokeWidth + 10.dp)
+    // Clamp in dp before converting so the bound is density-independent and the
+    // canvas height matches the stroke that is actually drawn.
+    val effectiveStrokeWidth = strokeWidth.coerceIn(
+        WaveGeometry.MIN_STROKE_WIDTH.dp,
+        WaveGeometry.MAX_STROKE_WIDTH.dp,
+    )
+    val barHeight = maxOf(16.dp, effectiveStrokeWidth + 10.dp)
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -123,7 +130,7 @@ private fun WavyProgressBar(
         val geometry = WaveGeometry(
             amplitude = amplitude.dp.toPx(),
             wavelength = 24.dp.toPx(),
-            strokeWidth = strokeWidth.toPx(),
+            strokeWidth = effectiveStrokeWidth.toPx(),
             phase = phase,
         ).clamped()
         drawWaveLine(geometry = geometry, color = trackColor, fraction = 1f)
@@ -206,6 +213,10 @@ private fun WavyCircularProgress(
     } else {
         ProgressBarRangeInfo(fraction, 0f..1f)
     }
+    val effectiveStrokeWidth = strokeWidth.coerceIn(
+        WaveGeometry.MIN_STROKE_WIDTH.dp,
+        WaveGeometry.MAX_STROKE_WIDTH.dp,
+    )
     Canvas(
         modifier = modifier
             .size(48.dp)
@@ -214,27 +225,33 @@ private fun WavyCircularProgress(
                 if (contentDescription != null) this.contentDescription = contentDescription
             },
     ) {
-        val stroke = strokeWidth.toPx()
+        val stroke = effectiveStrokeWidth.toPx()
         val geometry = WaveGeometry(
             amplitude = amplitude.dp.toPx(),
             wavelength = 20.dp.toPx(),
             strokeWidth = stroke,
         ).clamped()
-        val maxRadius = size.minDimension / 2f - stroke / 2f
+        val maxRadius = size.minDimension / 2f - geometry.strokeWidth / 2f
         val radius = (maxRadius - geometry.amplitude).coerceAtLeast(1f)
         val circleCenter = center
+        // Integer wave cycles per revolution: the offset at 0 and 2π is then
+        // identical, so neither the indeterminate phase restart nor the end of
+        // a full determinate ring causes a seam.
+        val circumference = 2f * PI.toFloat() * radius
+        val cycles = (circumference / geometry.wavelength).roundToInt().coerceAtLeast(1)
+        val circularGeometry = geometry.copy(wavelength = circumference / cycles)
         drawCircle(
             color = trackColor,
             radius = radius,
             center = circleCenter,
-            style = Stroke(width = stroke),
+            style = Stroke(width = circularGeometry.strokeWidth),
         )
-        val sweepDegrees = if (fraction == null) 270f else 360f * animatedFraction
+        val sweepDegrees = if (fraction == null) 270f else 360f * animatedFraction.coerceIn(0f, 1f)
         val startDegrees = if (fraction == null) phase / DEG_TO_RAD else -90f
         drawWavyArc(
             center = circleCenter,
             radius = radius,
-            geometry = geometry,
+            geometry = circularGeometry,
             color = color,
             startDegrees = startDegrees,
             sweepDegrees = sweepDegrees,

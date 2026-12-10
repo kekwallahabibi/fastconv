@@ -7,7 +7,15 @@ import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 /**
  * A named spring configuration.
@@ -76,13 +84,26 @@ object ExpressiveMotion {
  * Whether animations should be reduced.
  *
  * Honors the system-wide animator duration scale (accessibility "Remove
- * animations") and can be overridden explicitly for previews and tests.
+ * animations") and can be overridden explicitly for previews and tests. The
+ * system value is re-read on every activity resume, because changing it does
+ * not otherwise invalidate the composition.
  */
 @Composable
 fun rememberReducedMotion(explicitValue: Boolean? = null): Boolean {
     if (explicitValue != null) return explicitValue
     if (LocalInspectionMode.current) return false
-    // Authoritative accessibility signal: false when the system animator
-    // duration scale is 0 ("Remove animations").
-    return !ValueAnimator.areAnimatorsEnabled()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var reducedMotion by remember { mutableStateOf(!ValueAnimator.areAnimatorsEnabled()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                // Authoritative accessibility signal: false when the system
+                // animator duration scale is 0 ("Remove animations").
+                reducedMotion = !ValueAnimator.areAnimatorsEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    return reducedMotion
 }

@@ -30,7 +30,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastconv.android.data.ThemePreferences
-import com.fastconv.android.data.ThemeSettings
 import com.fastconv.android.data.themePreferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,11 +49,16 @@ class MainActivity : ComponentActivity() {
         // FastconvTheme once the resolved light/dark scheme is known.
         val themePreferences = ThemePreferences(applicationContext.themePreferencesDataStore)
         setContent {
+            // Unloaded is a distinct state: rendering with defaults first would
+            // flash the wrong theme (and system bar contrast) when the saved
+            // settings differ from the system state.
             val themeSettings by themePreferences.settings.collectAsStateWithLifecycle(
-                initialValue = ThemeSettings(),
+                initialValue = null,
             )
-            FastconvTheme(themeSettings = themeSettings) {
-                FastconvHomeScreen(engine)
+            themeSettings?.let { settings ->
+                FastconvTheme(themeSettings = settings) {
+                    FastconvHomeScreen(engine)
+                }
             }
         }
     }

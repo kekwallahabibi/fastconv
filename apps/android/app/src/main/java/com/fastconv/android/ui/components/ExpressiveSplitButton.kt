@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,11 @@ fun ExpressiveSplitButton(
     menuContentDescription: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    // A caller can disable the button while the menu is open; the menu must not
+    // stay actionable behind a disabled trigger.
+    LaunchedEffect(enabled) {
+        if (!enabled) expanded = false
+    }
     val shapes = LocalExpressiveShapes.current
     val reducedMotion = LocalReducedMotion.current
     val corner by animateDpAsState(
@@ -78,12 +84,15 @@ fun ExpressiveSplitButton(
     val menuDescription = menuContentDescription
         ?: stringResource(R.string.expressive_more_options)
     val shape = RoundedCornerShape(corner)
+    val scheme = MaterialTheme.colorScheme
+    val containerColor = if (enabled) scheme.primary else scheme.onSurface.copy(alpha = DisabledContainerAlpha)
+    val contentColor = if (enabled) scheme.onPrimary else scheme.onSurface.copy(alpha = DisabledContentAlpha)
 
     Box(modifier) {
         Surface(
             shape = shape,
-            color = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
+            color = containerColor,
+            contentColor = contentColor,
             modifier = Modifier.height(52.dp),
         ) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -110,7 +119,7 @@ fun ExpressiveSplitButton(
                     Modifier
                         .width(1.dp)
                         .height(24.dp)
-                        .background(MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.24f)),
+                        .background(contentColor.copy(alpha = 0.24f)),
                 )
                 Box(
                     modifier = Modifier
@@ -143,9 +152,13 @@ fun ExpressiveSplitButton(
                         expanded = false
                         item.onClick()
                     },
-                    enabled = item.enabled,
+                    enabled = enabled && item.enabled,
                 )
             }
         }
     }
 }
+
+// Material 3 disabled-state opacities for filled buttons.
+private const val DisabledContainerAlpha = 0.12f
+private const val DisabledContentAlpha = 0.38f
