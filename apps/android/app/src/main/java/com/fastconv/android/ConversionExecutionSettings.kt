@@ -49,19 +49,23 @@ internal object ConversionSettingsIntentCodec {
     fun read(intent: Intent): ConversionExecutionSettings? {
         val extras = intent.extras ?: return null
         fun unsigned(key: String): ULong? = extras.getString(key)?.toULongOrNull()
+        // Every field fails closed: a partially present bundle must be
+        // rejected instead of running with a guessed strategy or core setting.
+        if (!extras.containsKey(PREFER_PERFORMANCE_CORES)) return null
+        val collisionKey = extras.getString(COLLISION_STRATEGY) ?: return null
+        val collision = CollisionStrategy.entries.firstOrNull { it.storageKey == collisionKey }
+            ?: return null
         val budget = FfiResourceBudget(
             maxHeavyImageWorkers = unsigned(HEAVY_WORKERS) ?: return null,
             maxAnimationWorkers = unsigned(ANIMATION_WORKERS) ?: return null,
             maxCpuVideoFileWorkers = unsigned(CPU_VIDEO_WORKERS) ?: return null,
             maxScratchBytes = unsigned(SCRATCH_BYTES) ?: return null,
             maxDecodedVideoFramePoolBytes = unsigned(FRAME_POOL_BYTES) ?: return null,
-            preferPerformanceCores = extras.getBoolean(PREFER_PERFORMANCE_CORES, false),
+            preferPerformanceCores = extras.getBoolean(PREFER_PERFORMANCE_CORES),
         )
         return ConversionExecutionSettings(
             budget = budget,
-            collisionStrategy = CollisionStrategy.fromStorageKey(
-                extras.getString(COLLISION_STRATEGY),
-            ),
+            collisionStrategy = collision,
         )
     }
 }

@@ -1,6 +1,7 @@
 package com.fastconv.android
 
 import com.fastconv.android.data.CollisionStrategy
+import java.util.Locale
 
 /**
  * Pure output-name resolution shared by the SAF tree and MediaStore writers.
@@ -30,13 +31,13 @@ object OutputNaming {
                 // FAT-style providers (external storage MediaStore) compare
                 // display names case-insensitively, so "Photo.PNG" already
                 // occupies "photo.png".
-                val existing = existingNames.mapTo(HashSet()) { it.lowercase() }
-                if (name.lowercase() !in existing) {
+                val existing = existingNames.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
+                if (name.lowercase(Locale.ROOT) !in existing) {
                     name
                 } else {
                     (1..MAX_COLLISION_ATTEMPTS)
                         .map { index -> numbered(name, index) }
-                        .firstOrNull { candidate -> candidate.lowercase() !in existing }
+                        .firstOrNull { candidate -> candidate.lowercase(Locale.ROOT) !in existing }
                 }
             }
         }

@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +42,9 @@ import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.StatusTone
 import com.fastconv.android.ui.components.TonalStatusPill
 import com.fastconv.android.ui.icons.FastconvIcons
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Recent-conversions sheet: one row per completed conversion with Open/Share
@@ -104,6 +108,7 @@ fun HistorySheet(
 @Composable
 private fun HistoryRow(entry: HistoryEntry, onDelete: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -151,17 +156,26 @@ private fun HistoryRow(entry: HistoryEntry, onDelete: () -> Unit) {
                 TextButton(
                     onClick = {
                         entry.primaryUri?.let { uri ->
-                            val parsed = Uri.parse(uri)
-                            // DocumentsContract.isTreeUri also matches a document
-                            // *inside* a tree (`.../tree/<id>/document/<id>`), which
-                            // is a file. SafRoutingPolicy excludes that shape.
-                            val isDirectory = SafRoutingPolicy.isTreeUri(uri) ||
-                                runCatching { context.contentResolver.getType(parsed) }
-                                    .getOrNull() == DocumentsContract.Document.MIME_TYPE_DIR
-                            if (isDirectory) {
-                                openFolder(context, uri)
-                            } else {
-                                openOutput(context, uri, entry.mimeType)
+                            scope.launch {
+                                val parsed = Uri.parse(uri)
+                                // DocumentsContract.isTreeUri also matches a document
+                                // *inside* a tree (`.../tree/<id>/document/<id>`), which
+                                // is a file. SafRoutingPolicy excludes that shape.
+                                // getType is Binder IPC: never on the main thread.
+                                val type = withContext(Dispatchers.IO) {
+                                    try {
+                                        context.contentResolver.getType(parsed)
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                }
+                                val isDirectory = SafRoutingPolicy.isTreeUri(uri) ||
+                                    type == DocumentsContract.Document.MIME_TYPE_DIR
+                                if (isDirectory) {
+                                    openFolder(context, uri)
+                                } else {
+                                    openOutput(context, uri, entry.mimeType)
+                                }
                             }
                         }
                     },

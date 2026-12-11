@@ -120,6 +120,13 @@ fun SettingsScreen(
                     return@launch
                 }
                 val name = withContext(Dispatchers.IO) { queryDisplayName(context, uri) }
+                // The old folder's persistable grant would otherwise be held
+                // forever (Android caps them per app).
+                if (state.output.customFolderUri != uri.toString()) {
+                    withContext(Dispatchers.IO) {
+                        releaseTreeAccess(context, state.output.customFolderUri)
+                    }
+                }
                 onCustomFolderPicked(uri.toString(), name)
             }
         }
@@ -152,7 +159,10 @@ fun SettingsScreen(
                 settings = state.output,
                 onSaveLocationSelected = onSaveLocationSelected,
                 onPickFolder = { folderPicker.launch(null) },
-                onResetCustomFolder = onResetCustomFolder,
+                onResetCustomFolder = {
+                    releaseTreeAccess(context, state.output.customFolderUri)
+                    onResetCustomFolder()
+                },
                 onCollisionStrategySelected = onCollisionStrategySelected,
                 onKeepScreenAwakeChanged = onKeepScreenAwakeChanged,
             )
@@ -655,6 +665,21 @@ private fun persistTreeAccess(context: Context, uri: Uri): Boolean = try {
     true
 } catch (_: SecurityException) {
     false
+}
+
+/** Releases a previously persisted tree grant; best effort by nature. */
+private fun releaseTreeAccess(context: Context, uri: String?) {
+    val parsed = uri?.let(Uri::parse) ?: return
+    listOf(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+    ).forEach { flag ->
+        try {
+            context.contentResolver.releasePersistableUriPermission(parsed, flag)
+        } catch (_: SecurityException) {
+            // The grant was never held for this flag.
+        }
+    }
 }
 
 /**

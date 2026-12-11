@@ -17,6 +17,7 @@ import uniffi.fastconv_ffi.FfiMediaInfo
 import uniffi.fastconv_ffi.FfiResourceBudget
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -556,7 +557,7 @@ class SafMediaBridge(
             is ConversionRequest.ConvertAudio -> SafRoutingPolicy.resolveAudioFormat(request)
             else -> formatOf(request)
                 ?.trim()
-                ?.lowercase()
+                ?.lowercase(Locale.ROOT)
                 ?.removePrefix(".")
                 ?.takeIf { it.isNotEmpty() }
         } ?: return base

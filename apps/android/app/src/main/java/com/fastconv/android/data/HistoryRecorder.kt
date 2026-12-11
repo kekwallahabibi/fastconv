@@ -4,6 +4,7 @@ import com.fastconv.android.ConversionOutcome
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.requestedFormat
+import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -57,8 +58,7 @@ class HistoryRecorder(
         if (outputUris.isEmpty()) return null
         val primaryName = request.target.displayName
             ?.takeIf { it.isNotBlank() }
-            ?: outputUris.first().substringAfterLast('/').takeIf { it.isNotBlank() }
-            ?: "fastconv-output"
+            ?: fallbackDisplayName(outputUris.first())
         // Negative sizes mean "unknown" from some providers; the codec treats
         // them as corrupt and would drop the whole entry on reload.
         val sourceSizes = request.sources.mapNotNull { it.sizeBytes?.takeIf { size -> size >= 0L } }
@@ -76,5 +76,21 @@ class HistoryRecorder(
             sourceSizeBytes = sourceSize,
             outputSizeBytes = outcome.outputSizeBytes?.takeIf { it >= 0L },
         )
+    }
+
+    /**
+     * A SAF tree-child document id is percent-encoded and can contain slashes
+     * (`primary%3AFrames%2Fframe_00001.png`); decode it and keep only the file
+     * name so the history headline is readable.
+     */
+    private fun fallbackDisplayName(uri: String): String {
+        val raw = uri.substringAfterLast('/')
+        val decoded = try {
+            URLDecoder.decode(raw, "UTF-8")
+        } catch (_: IllegalArgumentException) {
+            raw
+        }
+        return decoded.substringAfterLast('/').substringAfterLast(':').takeIf { it.isNotBlank() }
+            ?: "fastconv-output"
     }
 }

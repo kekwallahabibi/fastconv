@@ -12,6 +12,7 @@ import com.fastconv.android.data.CollisionStrategy
 import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 
 /** A published document plus the exact number of bytes written into it. */
 data class WrittenDocument(val uri: Uri, val sizeBytes: Long)
@@ -122,32 +123,50 @@ internal class SafTargetWriter(
         // document is only truncated/replaced after the new bytes are complete,
         // so a failed write never destroys the previous output.
         val nonce = System.nanoTime().toString(36)
-        val temporaryName = "$resolved.tmp-$nonce"
-        val temporary = directory.createFile(mimeType, temporaryName)
-            ?: throw IOException("cannot create $temporaryName in $tree")
+        val temporary = directory.createFile(mimeType, "$resolved.tmp-$nonce")
+            ?: throw IOException("cannot create a temporary file for $resolved in $tree")
+        val originalName = overwriteTarget.name ?: resolved
+        var originalRenamed = false
+        var replaced = false
         try {
             val written = writeDocument(temporary.uri, staged, isCancelled, abortable = true)
-            val backupName = "$resolved.old-$nonce"
-            if (!overwriteTarget.renameTo(backupName)) {
+            if (isCancelled()) throw CancellationException("write-back cancelled")
+            if (!overwriteTarget.renameTo("$resolved.old-$nonce")) {
                 throw IOException("cannot back up $resolved in $tree")
             }
-            val backup = directory.findFile(backupName)
+            // TreeDocumentFile.renameTo mutates this handle's URI in place, so
+            // the same handle now addresses the backup.
+            originalRenamed = true
             if (!temporary.renameTo(resolved)) {
-                backup?.renameTo(resolved)
                 throw IOException("cannot replace $resolved in $tree")
             }
-            backup?.delete()
-            // renameTo updates the TreeDocumentFile URI in place; the handle is
-            // the final document now.
+            replaced = true
+            if (!overwriteTarget.delete()) {
+                // The new output is complete: a uniquely named leftover backup
+                // is preferable to failing the conversion, and it can never
+                // block the next run.
+            }
             return WrittenDocument(temporary.uri, written)
         } catch (error: Throwable) {
-            // The temporary still carries its own name unless the swap
-            // succeeded (in which case it is the published output and must not
-            // be deleted). Look it up only on this rare error path.
-            try {
-                directory.findFile(temporaryName)?.delete()
-            } catch (cleanup: Throwable) {
-                error.addSuppressed(cleanup)
+            if (!replaced) {
+                try {
+                    if (!temporary.delete()) {
+                        error.addSuppressed(
+                            IOException("cannot delete temporary document ${temporary.uri}"),
+                        )
+                    }
+                } catch (cleanup: Throwable) {
+                    error.addSuppressed(cleanup)
+                }
+                if (originalRenamed) {
+                    try {
+                        if (!overwriteTarget.renameTo(originalName)) {
+                            error.addSuppressed(IOException("cannot restore $originalName"))
+                        }
+                    } catch (cleanup: Throwable) {
+                        error.addSuppressed(cleanup)
+                    }
+                }
             }
             throw error
         }
@@ -176,7 +195,7 @@ internal class SafTargetWriter(
         val entries = directory.listFiles()
         val existingByName = entries
             .filter { it.isFile }
-            .mapNotNull { document -> document.name?.lowercase()?.let { it to document } }
+            .mapNotNull { document -> document.name?.lowercase(Locale.ROOT)?.let { it to document } }
             .toMap()
         val reservedNames = entries.mapNotNullTo(mutableSetOf()) { it.name }
         val nonce = System.nanoTime().toString(36)
@@ -184,6 +203,10 @@ internal class SafTargetWriter(
         // only after every frame was written, so a mid-batch failure keeps the
         // originals instead of leaving a mixed-generation sequence.
         val replacements = mutableListOf<Replacement>()
+        // New, non-replacement documents. Kept as handles so the post-swap
+        // rollback deletes the real documents (ContentResolver.delete refuses
+        // SAF document URIs) and never touches a restored original.
+        val plainCreated = mutableListOf<DocumentFile>()
         val written = guard.guarding {
             files.mapIndexed { index, file ->
                 if (isCancelled()) {
@@ -196,7 +219,7 @@ internal class SafTargetWriter(
                 ) ?: throw IOException("no free output name for ${file.name} in $tree")
                 reservedNames += resolved
                 val existing = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
-                    existingByName[resolved.lowercase()]
+                    existingByName[resolved.lowercase(Locale.ROOT)]
                 } else {
                     null
                 }
@@ -210,28 +233,35 @@ internal class SafTargetWriter(
                     // name (MIME suffix, de-duplication), so re-finding by name
                     // would miss the document or hit a leftover.
                     replacements += Replacement(existing, created, resolved, index)
+                } else {
+                    plainCreated += created
                 }
                 WrittenDocument(created.uri, bytes)
             }
         }
         if (replacements.isEmpty()) return written
         try {
-            swapInReplacements(replacements, nonce)
+            swapInReplacements(replacements, nonce, isCancelled)
         } catch (error: Throwable) {
-            // The guard already returned successfully, so roll back every
-            // document this batch created (originals were restored by the swap).
-            written.forEach { document ->
+            // The guard already returned successfully. The swap restored every
+            // replaced original, so only the plain new documents are left to
+            // delete - through their handles, never by stale URI.
+            plainCreated.forEach { document ->
                 try {
-                    resolver.delete(document.uri, null, null)
+                    if (!document.delete()) {
+                        error.addSuppressed(
+                            IOException("cannot delete document ${document.uri}"),
+                        )
+                    }
                 } catch (cleanup: Throwable) {
                     error.addSuppressed(cleanup)
                 }
             }
             throw error
         }
+        val replacementsByIndex = replacements.associateBy { it.index }
         return written.mapIndexed { index, document ->
-            val replacement = replacements.firstOrNull { it.index == index }
-                ?: return@mapIndexed document
+            val replacement = replacementsByIndex[index] ?: return@mapIndexed document
             WrittenDocument(replacement.temporary.uri, document.sizeBytes)
         }
     }
@@ -253,11 +283,16 @@ internal class SafTargetWriter(
      * backup first and are deleted only after every swap succeeded, so a
      * failure restores them instead of destroying both generations.
      */
-    private fun swapInReplacements(replacements: List<Replacement>, nonce: String) {
+    private fun swapInReplacements(
+        replacements: List<Replacement>,
+        nonce: String,
+        isCancelled: () -> Boolean,
+    ) {
         // Pair each swapped frame with its backup (the renamed original).
         val swapped = mutableListOf<Pair<Replacement, DocumentFile?>>()
         try {
             for (replacement in replacements) {
+                if (isCancelled()) throw CancellationException("write-back cancelled")
                 var backup: DocumentFile? = null
                 if (replacement.original != null) {
                     val backupName = "${replacement.finalName}.old-$nonce"
@@ -268,18 +303,56 @@ internal class SafTargetWriter(
                     backup = replacement.original
                 }
                 if (!replacement.temporary.renameTo(replacement.finalName)) {
-                    backup?.renameTo(replacement.finalName)
-                    throw IOException("cannot replace ${replacement.finalName}")
+                    val failure = IOException("cannot replace ${replacement.finalName}")
+                    if (backup != null) {
+                        try {
+                            if (!backup.renameTo(replacement.finalName)) {
+                                failure.addSuppressed(
+                                    IOException("cannot restore ${replacement.finalName}"),
+                                )
+                            }
+                        } catch (cleanup: Throwable) {
+                            failure.addSuppressed(cleanup)
+                        }
+                    }
+                    throw failure
                 }
                 swapped += replacement to backup
             }
         } catch (error: Throwable) {
             // Roll the already-swapped frames back: delete the new document and
-            // restore the original from its backup.
+            // restore the original from its backup, checking every result.
             swapped.asReversed().forEach { (replacement, backup) ->
                 try {
-                    if (replacement.temporary.delete() && backup != null) {
-                        backup.renameTo(replacement.finalName)
+                    if (!replacement.temporary.delete()) {
+                        error.addSuppressed(
+                            IOException("cannot delete ${replacement.temporary.uri}"),
+                        )
+                    }
+                } catch (cleanup: Throwable) {
+                    error.addSuppressed(cleanup)
+                }
+                if (backup != null) {
+                    try {
+                        if (!backup.renameTo(replacement.finalName)) {
+                            error.addSuppressed(
+                                IOException("cannot restore ${replacement.finalName}"),
+                            )
+                        }
+                    } catch (cleanup: Throwable) {
+                        error.addSuppressed(cleanup)
+                    }
+                }
+            }
+            // Unswapped temporaries (the failed one and any not reached) still
+            // carry their own names.
+            val rolledBack = swapped.mapTo(HashSet()) { it.first }
+            replacements.filterNot { it in rolledBack }.forEach { replacement ->
+                try {
+                    if (!replacement.temporary.delete()) {
+                        error.addSuppressed(
+                            IOException("cannot delete ${replacement.temporary.uri}"),
+                        )
                     }
                 } catch (cleanup: Throwable) {
                     error.addSuppressed(cleanup)

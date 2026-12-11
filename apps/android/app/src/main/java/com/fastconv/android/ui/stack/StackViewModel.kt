@@ -16,6 +16,7 @@ import com.fastconv.android.ui.common.toWorkspaceRunState
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
 import com.fastconv.android.ui.sheets.OptionsDraft
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -230,7 +231,7 @@ class StackViewModel(
         if (!snapshot.canStart) return null
         val output = snapshot.target ?: return null
         val format = snapshot.options.format ?: return null
-        val extension = format.trim().lowercase().removePrefix(".")
+        val extension = format.trim().lowercase(Locale.ROOT).removePrefix(".")
         // A SAF tree target exposes no file name; without a clean display name
         // the tree id (which may contain dots) is mistaken for the extension.
         val target = output.copy(displayName = output.displayName ?: "stack.$extension")
