@@ -75,13 +75,19 @@ data class FxDraft(
             return count
         }
 
-    /** Every domain finding of the current draft, in spatial/temporal/audio order. */
-    fun validationIssues(): List<FxValidationIssue> = buildList {
-        addAll(spatialIssues())
-        addAll(temporalIssues())
-        addAll(audioIssues())
-        addAll(crossIssues())
-    }
+    /**
+     * Every domain finding of the current draft, in spatial/temporal/audio
+     * order. [tabs] limits the checks to the stages the calling workspace
+     * actually applies, so a hidden tab can neither block Apply nor silently
+     * drop an edit.
+     */
+    fun validationIssues(tabs: Collection<FxTab> = FxTab.entries): List<FxValidationIssue> =
+        buildList {
+            if (FxTab.SPATIAL in tabs) addAll(spatialIssues())
+            if (FxTab.TEMPORAL in tabs) addAll(temporalIssues())
+            if (FxTab.AUDIO in tabs) addAll(audioIssues())
+            if (FxTab.TEMPORAL in tabs && FxTab.AUDIO in tabs) addAll(crossIssues())
+        }
 
     /** Spatial record, or null when no spatial stage is filled. */
     fun toSpatialFilter(): SpatialFilter? {
@@ -310,7 +316,10 @@ data class FxDraft(
         if (audioSpeed.isNotBlank()) {
             val temporal = temporalSpeed.trim().toDoubleOrNull()
             val audio = audioSpeed.trim().toDoubleOrNull()
-            if (audio != null && (temporal == null || temporal != audio)) {
+            // Unity audio speed is a no-op in the native layer, so it never
+            // needs a matching temporal stage.
+            val changesSpeed = audio != null && kotlin.math.abs(audio - 1.0) > 1e-9
+            if (changesSpeed && (temporal == null || temporal != audio)) {
                 add(FxValidationIssue.TemporalAudioSpeedMismatch)
             }
         }

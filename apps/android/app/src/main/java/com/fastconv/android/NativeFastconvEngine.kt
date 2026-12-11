@@ -46,7 +46,6 @@ class NativeFastconvEngine(
 ) : FastconvEngine {
 
     private val calls = CallCancellation()
-    private val callMutex = Mutex()
 
     /** Latest progress of the active conversion, safe to collect from the UI. */
     val progress: StateFlow<ConversionProgress> = progressState.asStateFlow()
@@ -91,7 +90,9 @@ class NativeFastconvEngine(
         return runFfi { ffiMobileResourceBudget(total) }
     }
 
-    override suspend fun probeMedia(endpoint: FfiMediaEndpoint): FfiMediaInfo = nativeCall {
+    // Probing is lightweight metadata work: it must never queue behind a
+    // running conversion or consume the conversion's progress/cancel slot.
+    override suspend fun probeMedia(endpoint: FfiMediaEndpoint): FfiMediaInfo = runFfi {
         withContext(Dispatchers.IO) { ffiProbeMedia(endpoint) }
     }
 
@@ -243,9 +244,10 @@ class NativeFastconvEngine(
      */
     private suspend fun <T> nativeCall(block: suspend (CallCancellation.Token) -> T): T =
         // One native pipeline at a time: the Frames, Stack and Convert
-        // workspaces share this engine, and each call would otherwise claim
-        // the full device budget and overwrite the single progress/token slot.
-        callMutex.withLock {
+        // workspaces may use different engine instances (the foreground
+        // service builds its own), so the lock is process-wide. Each call
+        // would otherwise claim the full device budget.
+        CONVERSION_MUTEX.withLock {
             runFfi {
                 progressState.update { ConversionProgress() }
                 val token = calls.begin()
@@ -283,5 +285,12 @@ class NativeFastconvEngine(
         /** Process-wide: a failed native load stays failed for this JVM. */
         @Volatile
         var nativeInitFailed = false
+
+        /**
+         * Serializes native conversion pipelines across every engine instance
+         * in the process, so two workspaces can never each claim the full
+         * device memory budget at once.
+         */
+        val CONVERSION_MUTEX = Mutex()
     }
 }

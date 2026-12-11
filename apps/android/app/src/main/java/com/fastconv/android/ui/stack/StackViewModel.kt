@@ -137,15 +137,16 @@ class StackViewModel(
         }
         options.update { current ->
             val next = current.copy(format = format)
-            // A video container has no animation loop; keeping a stale custom
-            // loop would be silently dropped at request time.
-            if (format != null &&
-                capabilities.videoContainers.any { it.equals(format, ignoreCase = true) } &&
-                next.loop != StackLoopMode.Infinite
-            ) {
-                next.copy(loop = StackLoopMode.Infinite)
-            } else {
-                next
+            when {
+                // Animation targets ignore the codec (and are CPU-only): a
+                // stale hidden choice must not block Start.
+                next.isAnimation(capabilities) -> next.copy(vcodec = null)
+                // A video container has no animation loop; keeping a stale
+                // custom loop would be silently dropped at request time.
+                format != null &&
+                    capabilities.videoContainers.any { it.equals(format, ignoreCase = true) } &&
+                    next.loop != StackLoopMode.Infinite -> next.copy(loop = StackLoopMode.Infinite)
+                else -> next
             }
         }
         return true

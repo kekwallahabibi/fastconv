@@ -139,13 +139,12 @@ class ConversionRequestCodecTest {
     }
 
     @Test
-    fun `out of range quality decodes to null instead of wrapping`() {
+    fun `out of range quality fails the decode instead of wrapping`() {
         val encoded = ConversionRequestCodec
             .encode(ConversionRequest.ConvertImage(source, target))
             .toMutableMap()
         encoded["com.fastconv.android.QUALITY"] = "300"
-        val decoded = ConversionRequestCodec.decode(encoded) as ConversionRequest.ConvertImage
-        assertNull(decoded.quality)
+        assertNull(ConversionRequestCodec.decode(encoded))
     }
 
     @Test

@@ -36,6 +36,7 @@ import com.fastconv.android.ui.components.ExpressiveWarningBanner
 import com.fastconv.android.ui.components.StatusTone
 import com.fastconv.android.ui.components.TonalStatusPill
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import kotlin.math.roundToInt
 
 /**
  * Context-sensitive encoding options shared by the workspaces.
@@ -59,6 +60,13 @@ fun OptionsSheet(
         mutableStateOf(initial)
     }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    // Raw track-index text lives here so Reset clears it and Apply can be
+    // blocked while it is unparseable (the draft would otherwise keep a stale
+    // value the field no longer shows).
+    var trackText by rememberSaveable {
+        mutableStateOf(initial.audioTrackIndex?.toString().orEmpty())
+    }
+    val trackValid = trackText.isBlank() || trackText.trim().toUIntOrNull() != null
     val issues = draft.validationIssues(capabilities, targets)
     val sections = remember(targets) {
         OptionsTarget.entries.filter { it in targets }.ifEmpty { listOf(OptionsTarget.IMAGE) }
@@ -81,7 +89,12 @@ fun OptionsSheet(
                     text = stringResource(R.string.options_sheet_title),
                     style = MaterialTheme.typography.headlineSmall,
                 )
-                TextButton(onClick = { draft = OptionsDraft() }) {
+                TextButton(
+                    onClick = {
+                        draft = OptionsDraft()
+                        trackText = ""
+                    },
+                ) {
                     Text(stringResource(R.string.fx_reset))
                 }
             }
@@ -106,7 +119,22 @@ fun OptionsSheet(
             ) {
                 when (sections[activeTab]) {
                     OptionsTarget.IMAGE -> ImageSection(draft, capabilities) { draft = it }
-                    OptionsTarget.AUDIO -> AudioSection(draft, capabilities) { draft = it }
+                    OptionsTarget.AUDIO -> AudioSection(
+                        draft = draft,
+                        capabilities = capabilities,
+                        trackText = trackText,
+                        trackValid = trackValid,
+                        onTrackText = { text ->
+                            trackText = text
+                            if (text.isBlank()) {
+                                draft = draft.copy(audioTrackIndex = null)
+                            } else {
+                                text.trim().toUIntOrNull()?.let {
+                                    draft = draft.copy(audioTrackIndex = it)
+                                }
+                            }
+                        },
+                    ) { draft = it }
                     OptionsTarget.VIDEO -> VideoSection(draft, capabilities) { draft = it }
                 }
                 if (issues.isNotEmpty()) {
@@ -134,7 +162,7 @@ fun OptionsSheet(
                         onDismiss()
                     },
                     modifier = Modifier.weight(1f),
-                    enabled = issues.isEmpty(),
+                    enabled = issues.isEmpty() && trackValid,
                 ) {
                     Text(stringResource(R.string.fx_apply))
                 }
@@ -155,7 +183,7 @@ private fun ImageSection(
         display = draft.imageQuality.toString(),
         value = draft.imageQuality.toFloat(),
         range = 1f..100f,
-        onValueChange = { onChange(draft.copy(imageQuality = it.toInt().toUByte())) },
+        onValueChange = { onChange(draft.copy(imageQuality = it.roundToInt().toUByte())) },
     )
     ToggleRow(
         label = stringResource(R.string.options_lossless),
@@ -171,6 +199,9 @@ private fun ImageSection(
 private fun AudioSection(
     draft: OptionsDraft,
     capabilities: FfiCompiledCapabilities,
+    trackText: String,
+    trackValid: Boolean,
+    onTrackText: (String) -> Unit,
     onChange: (OptionsDraft) -> Unit,
 ) {
     SectionTitle(stringResource(R.string.options_audio_codec))
@@ -206,21 +237,12 @@ private fun AudioSection(
         label = { it?.name ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(audioBitDepth = it)) },
     )
-    // Buffer the raw text: an intermediate invalid value must not erase the
-    // field or commit a wrong index.
-    var trackText by rememberSaveable { mutableStateOf(draft.audioTrackIndex?.toString().orEmpty()) }
     NumberField(
         label = stringResource(R.string.options_track_index),
         value = trackText,
-        onValueChange = { text ->
-            trackText = text
-            if (text.isBlank()) {
-                onChange(draft.copy(audioTrackIndex = null))
-            } else {
-                text.trim().toUIntOrNull()?.let { onChange(draft.copy(audioTrackIndex = it)) }
-            }
-        },
+        onValueChange = onTrackText,
         modifier = Modifier.fillMaxWidth(),
+        isError = !trackValid,
     )
 }
 
@@ -270,7 +292,20 @@ private fun VideoSection(
             OptionsDraft.VIDEO_AUDIO_PASSTHROUGH,
         selected = draft.videoAudioCodec,
         label = { it ?: stringResource(R.string.options_auto) },
-        onSelect = { onChange(draft.copy(videoAudioCodec = it)) },
+        onSelect = { codec ->
+            onChange(
+                if (codec in OptionsDraft.VIDEO_AUDIO_PASSTHROUGH) {
+                    draft.copy(
+                        videoAudioCodec = codec,
+                        videoAudioBitrateKbps = null,
+                        videoAudioSampleRate = null,
+                        videoAudioChannels = null,
+                    )
+                } else {
+                    draft.copy(videoAudioCodec = codec)
+                },
+            )
+        },
     )
     SliderRow(
         label = stringResource(R.string.options_audio_bitrate),
@@ -282,7 +317,7 @@ private fun VideoSection(
         range = OptionsDraft.BITRATE_RANGE.first.toFloat()..
             OptionsDraft.BITRATE_RANGE.last.toFloat(),
         onValueChange = {
-            onChange(draft.copy(videoAudioBitrateKbps = it.toInt().toUInt()))
+            onChange(draft.copy(videoAudioBitrateKbps = it.roundToInt().toUInt()))
         },
     )
     TextButton(onClick = { onChange(draft.copy(videoAudioBitrateKbps = null)) }) {
@@ -342,7 +377,7 @@ private fun RateControlPicker(
             display = mode.value.toString(),
             value = mode.value.toFloat(),
             range = 1f..100f,
-            onValueChange = { onMode(RateControlMode.Quality(it.toInt().toUByte())) },
+            onValueChange = { onMode(RateControlMode.Quality(it.roundToInt().toUByte())) },
         )
         is RateControlMode.Bitrate -> SliderRow(
             label = stringResource(R.string.options_bitrate),
@@ -355,7 +390,7 @@ private fun RateControlPicker(
                 OptionsDraft.BITRATE_RANGE.first.toFloat()..
                     OptionsDraft.BITRATE_RANGE.last.toFloat()
             },
-            onValueChange = { onMode(RateControlMode.Bitrate(it.toInt().toUInt())) },
+            onValueChange = { onMode(RateControlMode.Bitrate(it.roundToInt().toUInt())) },
         )
     }
 }

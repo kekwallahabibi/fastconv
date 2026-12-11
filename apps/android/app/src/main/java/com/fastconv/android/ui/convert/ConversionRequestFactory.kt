@@ -62,7 +62,7 @@ object ConversionRequestFactory {
                     quality = options.videoQuality
                         .takeIf { options.videoBitrateKbps == null },
                     vbitrate = options.videoBitrateKbps?.times(1_000u),
-                    backendName = resolvedVideoBackend(options, capabilities),
+                    backendName = resolvedVideoBackend(format, options, capabilities),
                     hwdecode = options.videoHwDecode,
                     videoOptions = videoOptions(options),
                     spatialFilter = options.fx.toSpatialFilter(),
@@ -144,6 +144,8 @@ object ConversionRequestFactory {
 
     /** Audio overrides of a video re-encode, or null when none were set. */
     private fun videoOptions(options: ConvertOptions): VideoOptions? {
+        // A copied or dropped audio track cannot carry encoder overrides.
+        if (options.videoAudioCodec in VIDEO_AUDIO_PASSTHROUGH) return null
         if (
             options.videoAudioBitrateKbps == null &&
             options.videoAudioSampleRate == null &&
@@ -173,13 +175,22 @@ object ConversionRequestFactory {
      * otherwise. This is a capability-based choice, not a retry after failure.
      */
     private fun resolvedVideoBackend(
+        format: String,
         options: ConvertOptions,
         capabilities: FfiCompiledCapabilities,
     ): String {
         if (options.videoBackend != "auto") return options.videoBackend
-        val codec = options.videoCodec
+        val canonical = TargetFormatResolver.canonicalFormat(format)
+        // Animation encoders are CPU-only; never hand them to MediaCodec.
+        val isAnimation = capabilities.animatedOutputs.any { it.equals(format, true) } &&
+            capabilities.videoContainers.none { it.equals(format, true) }
+        if (isAnimation) return "cpu"
+        // The effective codec includes the container default (WebM is VP9),
+        // which MediaCodec cannot encode.
+        val effectiveCodec = options.videoCodec?.lowercase()
+            ?: if (canonical == "webm") "vp9" else "h264"
         val mediaCodecServes = capabilities.mediacodecCompiled &&
-            (codec == null || codec.lowercase() in MEDIACODEC_VIDEO_CODECS)
+            effectiveCodec in MEDIACODEC_VIDEO_CODECS
         return if (mediaCodecServes) "mediacodec" else "cpu"
     }
 
@@ -212,6 +223,9 @@ object ConversionRequestFactory {
 
     /** Codecs the MediaCodec encoder can serve. */
     private val MEDIACODEC_VIDEO_CODECS = setOf("h264", "hevc", "av1")
+
+    /** Video-audio actions that carry no encoder options. */
+    private val VIDEO_AUDIO_PASSTHROUGH = setOf("copy", "none")
 
     /** AAC exposes only bitrate; used when the user left it unset. */
     private const val DEFAULT_AAC_BITRATE_KBPS = 192u

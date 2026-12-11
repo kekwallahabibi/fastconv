@@ -72,7 +72,7 @@ fun FxSheet(
         FxTab.entries.filter { it in allowedTabs }.ifEmpty { listOf(FxTab.SPATIAL) }
     }
     val activeTab = tab.coerceIn(0, tabs.lastIndex)
-    val issues = draft.validationIssues()
+    val issues = draft.validationIssues(tabs)
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -393,7 +393,7 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         value = draft.audioVolumeDb.toDoubleOrNull()?.coerceIn(-120.0, 40.0)?.toFloat() ?: 0f,
         range = -120f..40f,
         onValueChange = { value ->
-            onChange(draft.copy(audioVolumeDb = formatNumber(value.toDouble())))
+            onChange(draft.copy(audioVolumeDb = formatNumber(round2(value.toDouble()))))
         },
     )
 }

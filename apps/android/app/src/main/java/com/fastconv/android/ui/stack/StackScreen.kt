@@ -49,6 +49,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fastconv.android.MAX_STACK_FPS
+import com.fastconv.android.MIN_STACK_FPS
 import com.fastconv.android.R
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.ui.common.WorkspaceRunState
@@ -56,7 +58,6 @@ import com.fastconv.android.ui.common.openOutput
 import com.fastconv.android.ui.common.requestedFormat
 import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.ExpressiveSectionCard
-import com.fastconv.android.ui.components.ExpressiveWarningBanner
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar
 import com.fastconv.android.ui.components.StatusTone
 import com.fastconv.android.ui.components.TonalStatusPill
@@ -67,6 +68,7 @@ import com.fastconv.android.ui.sheets.FxTab
 import com.fastconv.android.ui.sheets.formatNumber
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import kotlin.math.roundToInt
 
 /** Stack workspace entry point: SAF pickers, ordered list and FX sheet. */
 @Composable
@@ -100,8 +102,10 @@ fun StackRoute(viewModel: StackViewModel) {
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
-            context.persistTree(uri)
-            viewModel.setTarget(uri.toString())
+            scope.launch {
+                withContext(Dispatchers.IO) { context.persistTree(uri) }
+                viewModel.setTarget(uri.toString())
+            }
         }
     }
 
@@ -179,20 +183,21 @@ private fun StackContent(
         customLoopText = (state.options.loop as? StackLoopMode.Custom)?.count?.toString()
             ?: customLoopText
     }
-    val fpsValid = fpsText.toDoubleOrNull()?.let { it.isFinite() && it > 0.0 } == true
+    val fpsValid = fpsText.toDoubleOrNull()?.let {
+        it.isFinite() && it >= MIN_STACK_FPS && it <= MAX_STACK_FPS
+    } == true
     val customLoopValid = customLoopText.toUShortOrNull()?.let { it > 0.toUShort() } == true
     val animation = state.options.isAnimation(capabilities)
-    // Local selection so tapping Custom always reveals the count field, even
-    // when the remembered text is blank or zero.
-    var customLoopSelected by rememberSaveable {
-        mutableStateOf(state.options.loop is StackLoopMode.Custom)
-    }
-    val loopNeedsCount = animation &&
-        (customLoopSelected || state.options.loop is StackLoopMode.Custom)
+    // Derived from the ViewModel so the chip and the submitted loop can never
+    // diverge after a format switch or process death.
+    val loopNeedsCount = animation && state.options.loop is StackLoopMode.Custom
     val canStart = state.canStart && fpsValid && (!loopNeedsCount || customLoopValid)
-    val mediaCodecIssue = state.issues.any {
-        it is StackValidationIssue.MediaCodecUnavailable ||
-            it == StackValidationIssue.MediaCodecNotForAnimation
+    // Missing-input issues are obvious from the empty pickers; show the rest
+    // so a disabled Start button always has a visible reason.
+    val visibleIssues = state.issues.filter {
+        it != StackValidationIssue.NoSources &&
+            it != StackValidationIssue.NoTarget &&
+            it != StackValidationIssue.NoFormat
     }
 
     Column(
@@ -371,24 +376,18 @@ private fun StackContent(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = state.options.loop == StackLoopMode.Infinite,
-                        onClick = {
-                            customLoopSelected = false
-                            onLoop(StackLoopMode.Infinite)
-                        },
+                        onClick = { onLoop(StackLoopMode.Infinite) },
                         label = { Text(stringResource(R.string.stack_loop_infinite)) },
                     )
                     FilterChip(
                         selected = state.options.loop == StackLoopMode.Once,
-                        onClick = {
-                            customLoopSelected = false
-                            onLoop(StackLoopMode.Once)
-                        },
+                        onClick = { onLoop(StackLoopMode.Once) },
                         label = { Text(stringResource(R.string.stack_loop_once)) },
                     )
                     FilterChip(
                         selected = loopNeedsCount,
                         onClick = {
-                            customLoopSelected = true
+                            // Always commit a valid count so the field appears.
                             val count = customLoopText.toUShortOrNull()
                                 ?.takeIf { it > 0.toUShort() }
                                 ?: 2.toUShort()
@@ -423,7 +422,7 @@ private fun StackContent(
             )
             Slider(
                 value = state.options.quality.toFloat(),
-                onValueChange = { onQuality(it.toInt().toUByte()) },
+                onValueChange = { onQuality(it.roundToInt().toUByte()) },
                 valueRange = 1f..100f,
             )
         }
@@ -448,13 +447,17 @@ private fun StackContent(
                     )
                 }
             }
-            if (mediaCodecIssue) {
-                ExpressiveWarningBanner(
-                    message = stringResource(
-                        R.string.options_mediacodec_unavailable,
-                        state.options.vcodec ?: stringResource(R.string.options_auto),
-                    ),
-                )
+        }
+
+        if (visibleIssues.isNotEmpty()) {
+            ExpressiveSectionCard(title = stringResource(R.string.fx_validation_title)) {
+                visibleIssues.distinct().forEach { issue ->
+                    TonalStatusPill(
+                        label = issue.message,
+                        tone = StatusTone.ERROR,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 

@@ -3,6 +3,7 @@ package com.fastconv.android.ui.frames
 import com.fastconv.android.MediaRef
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.sheets.FxDraft
+import com.fastconv.android.ui.sheets.FxTab
 
 /**
  * Which frames an extraction keeps.
@@ -74,7 +75,7 @@ data class FramesScreenState(
             outputDirectory != null &&
             options.format != null &&
             options.trimIsValid &&
-            options.fx.validationIssues().isEmpty() &&
+            options.fx.validationIssues(listOf(FxTab.SPATIAL)).isEmpty() &&
             !run.isRunning
 
     val canCancel: Boolean get() = run.isRunning

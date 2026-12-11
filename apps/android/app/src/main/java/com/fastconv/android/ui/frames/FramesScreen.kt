@@ -56,6 +56,7 @@ import com.fastconv.android.ui.sheets.FxSheet
 import com.fastconv.android.ui.sheets.FxTab
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import kotlin.math.roundToInt
 
 /** Frames workspace entry point: hosts the SAF pickers and the FX sheet. */
 @Composable
@@ -83,8 +84,10 @@ fun FramesRoute(viewModel: FramesViewModel) {
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
-            context.persistTree(uri)
-            viewModel.setOutputDirectory(uri.toString())
+            scope.launch {
+                withContext(Dispatchers.IO) { context.persistTree(uri) }
+                viewModel.setOutputDirectory(uri.toString())
+            }
         }
     }
 
@@ -234,7 +237,7 @@ private fun FramesContent(
                 )
                 Slider(
                     value = state.options.quality.toFloat(),
-                    onValueChange = { onQuality(it.toInt().toUByte()) },
+                    onValueChange = { onQuality(it.roundToInt().toUByte()) },
                     valueRange = 1f..100f,
                 )
             } else {

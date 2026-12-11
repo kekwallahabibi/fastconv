@@ -166,6 +166,39 @@ internal object ConversionRequestCodec {
     fun decode(values: Map<String, String?>): ConversionRequest? {
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
 
+        // A present but unparseable value means the extras are corrupt or from
+        // an incompatible version: fail the whole decode instead of silently
+        // running with a dropped or defaulted parameter.
+        val quality = text(QUALITY)?.let { it.toUByteOrNull() ?: return null }
+        val lossless = text(LOSSLESS)?.let { it.toBooleanStrictOrNull() ?: return null } ?: false
+        val vbitrate = text(VBITRATE)?.let { it.toUIntOrNull() ?: return null }
+        val every = text(EVERY)?.let { it.toUIntOrNull() ?: return null }
+        val fps = text(FPS)?.let { it.toDoubleOrNull() ?: return null }
+        val start = text(START)?.let { it.toULongOrNull() ?: return null } ?: 0uL
+        val end = text(END)?.let { it.toULongOrNull() ?: return null }
+        val loopCount = text(LOOP_COUNT)?.let { it.toUShortOrNull() ?: return null }
+        val spatial = if (values[SPATIAL_ACTIVE] == "true") {
+            decodeSpatial(values) ?: return null
+        } else {
+            null
+        }
+        val temporal = decodeTemporal(values) ?: if (values[TEMPORAL_ACTIVE] == "true") {
+            return null
+        } else {
+            null
+        }
+        val audioFilter = decodeAudioFilter(values) ?: if (values[AUDIO_FILTER_ACTIVE] == "true") {
+            return null
+        } else {
+            null
+        }
+        val videoOptions = decodeVideoOptions(values) ?: if (values[VIDEO_OPTIONS_ACTIVE] == "true") {
+            return null
+        } else {
+            null
+        }
+        val audioOptions = audioOptions(values)
+
         val sourceUris = values[SOURCES]
             ?.split(SOURCE_SEPARATOR)
             ?.filter { it.isNotEmpty() }
@@ -185,18 +218,18 @@ internal object ConversionRequestCodec {
                 source = sources.firstOrNull() ?: return null,
                 target = target,
                 format = text(FORMAT),
-                quality = text(QUALITY)?.toUByteOrNull(),
-                lossless = text(LOSSLESS)?.toBooleanStrictOrNull() ?: false,
-                spatialFilter = decodeSpatial(values),
+                quality = quality,
+                lossless = lossless,
+                spatialFilter = spatial,
             )
             OP_AUDIO -> ConversionRequest.ConvertAudio(
                 source = sources.firstOrNull() ?: return null,
                 target = target,
                 format = text(FORMAT),
                 codec = text(CODEC),
-                quality = text(QUALITY)?.toUByteOrNull(),
-                options = audioOptions(values),
-                audioFilter = decodeAudioFilter(values),
+                quality = quality,
+                options = audioOptions,
+                audioFilter = audioFilter,
             )
             OP_REMUX -> ConversionRequest.RemuxVideo(
                 source = sources.firstOrNull() ?: return null,
@@ -209,38 +242,38 @@ internal object ConversionRequestCodec {
                 format = text(FORMAT),
                 vcodec = text(VCODEC),
                 acodec = text(ACODEC),
-                quality = text(QUALITY)?.toUByteOrNull(),
-                vbitrate = text(VBITRATE)?.toUIntOrNull(),
+                quality = quality,
+                vbitrate = vbitrate,
                 backendName = text(BACKEND) ?: "auto",
                 hwdecode = text(HWDECODE) ?: "auto",
-                videoOptions = decodeVideoOptions(values),
-                spatialFilter = decodeSpatial(values),
-                temporalFilter = decodeTemporal(values),
-                audioFilter = decodeAudioFilter(values),
+                videoOptions = videoOptions,
+                spatialFilter = spatial,
+                temporalFilter = temporal,
+                audioFilter = audioFilter,
             )
             OP_EXTRACT -> ConversionRequest.ExtractFrames(
                 source = sources.firstOrNull() ?: return null,
                 target = target,
                 format = text(FORMAT),
-                quality = text(QUALITY)?.toUByteOrNull(),
-                every = text(EVERY)?.toUIntOrNull(),
-                fps = text(FPS)?.toDoubleOrNull(),
-                start = text(START)?.toULongOrNull() ?: 0uL,
-                end = text(END)?.toULongOrNull(),
-                spatialFilter = decodeSpatial(values),
+                quality = quality,
+                every = every,
+                fps = fps,
+                start = start,
+                end = end,
+                spatialFilter = spatial,
             )
             OP_STACK -> {
                 if (sources.isEmpty()) return null
                 ConversionRequest.StackImages(
                     sources = sources,
                     target = target,
-                    fps = text(FPS)?.toDoubleOrNull() ?: 30.0,
+                    fps = fps ?: 30.0,
                     format = text(FORMAT),
                     vcodec = text(VCODEC),
-                    quality = text(QUALITY)?.toUByteOrNull(),
-                    loopCount = text(LOOP_COUNT)?.toUShortOrNull(),
+                    quality = quality,
+                    loopCount = loopCount,
                     backendName = text(BACKEND) ?: "auto",
-                    spatialFilter = decodeSpatial(values),
+                    spatialFilter = spatial,
                 )
             }
             else -> null
@@ -251,13 +284,13 @@ internal object ConversionRequestCodec {
         if (values[AUDIO_OPTIONS] == null) return null
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
         return AudioOptions(
-            sampleRate = text(SAMPLE_RATE)?.toUIntOrNull(),
-            channels = text(CHANNELS)?.toUShortOrNull(),
+            sampleRate = text(SAMPLE_RATE)?.let { it.toUIntOrNull() ?: return null },
+            channels = text(CHANNELS)?.let { it.toUShortOrNull() ?: return null },
             bitDepth = text(BIT_DEPTH)?.let { name ->
-                AudioBitDepth.entries.firstOrNull { it.name == name }
+                AudioBitDepth.entries.firstOrNull { it.name == name } ?: return null
             },
-            bitrateKbps = text(BITRATE_KBPS)?.toUIntOrNull(),
-            trackIndex = text(TRACK_INDEX)?.toUIntOrNull(),
+            bitrateKbps = text(BITRATE_KBPS)?.let { it.toUIntOrNull() ?: return null },
+            trackIndex = text(TRACK_INDEX)?.let { it.toUIntOrNull() ?: return null },
         )
     }
 
@@ -331,17 +364,12 @@ internal object ConversionRequestCodec {
         val crop = if (cropKeys.any { text(it) != null }) {
             val width = text(SPATIAL_CROP_WIDTH)?.toUIntOrNull() ?: return null
             val height = text(SPATIAL_CROP_HEIGHT)?.toUIntOrNull() ?: return null
-            CropFilter(
-                width = width,
-                height = height,
-                x = text(SPATIAL_CROP_X)?.toUIntOrNull() ?: 0u,
-                y = text(SPATIAL_CROP_Y)?.toUIntOrNull() ?: 0u,
-            )
+            val x = text(SPATIAL_CROP_X)?.let { it.toUIntOrNull() ?: return null } ?: 0u
+            val y = text(SPATIAL_CROP_Y)?.let { it.toUIntOrNull() ?: return null } ?: 0u
+            CropFilter(width = width, height = height, x = x, y = y)
         } else {
             null
         }
-        if (text(SPATIAL_CROP_X) != null && crop?.x == null) return null
-        if (text(SPATIAL_CROP_Y) != null && crop?.y == null) return null
 
         val padKeys = listOf(
             SPATIAL_PAD_WIDTH,
@@ -370,16 +398,14 @@ internal object ConversionRequestCodec {
             PadFilter(
                 width = width,
                 height = height,
-                x = text(SPATIAL_PAD_X)?.toUIntOrNull(),
-                y = text(SPATIAL_PAD_Y)?.toUIntOrNull(),
+                x = text(SPATIAL_PAD_X)?.let { it.toUIntOrNull() ?: return null },
+                y = text(SPATIAL_PAD_Y)?.let { it.toUIntOrNull() ?: return null },
                 colorHex = text(SPATIAL_PAD_COLOR_HEX),
                 colorRgb = rgb,
             )
         } else {
             null
         }
-        if (text(SPATIAL_PAD_X) != null && pad?.x == null) return null
-        if (text(SPATIAL_PAD_Y) != null && pad?.y == null) return null
 
         val rotate = text(SPATIAL_ROTATE)?.toUShortOrNull()
         if (text(SPATIAL_ROTATE) != null && rotate == null) return null
@@ -413,10 +439,10 @@ internal object ConversionRequestCodec {
         if (values[TEMPORAL_ACTIVE] != "true") return null
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
         return TemporalFilter(
-            startMs = text(TEMPORAL_START_MS)?.toULongOrNull(),
-            endMs = text(TEMPORAL_END_MS)?.toULongOrNull(),
-            fps = text(TEMPORAL_FPS)?.toDoubleOrNull(),
-            speed = text(TEMPORAL_SPEED)?.toDoubleOrNull(),
+            startMs = text(TEMPORAL_START_MS)?.let { it.toULongOrNull() ?: return null },
+            endMs = text(TEMPORAL_END_MS)?.let { it.toULongOrNull() ?: return null },
+            fps = text(TEMPORAL_FPS)?.let { it.toDoubleOrNull() ?: return null },
+            speed = text(TEMPORAL_SPEED)?.let { it.toDoubleOrNull() ?: return null },
         )
     }
 
@@ -435,10 +461,10 @@ internal object ConversionRequestCodec {
         if (values[AUDIO_FILTER_ACTIVE] != "true") return null
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
         return AudioFilter(
-            startMs = text(AUDIO_FILTER_START_MS)?.toULongOrNull(),
-            endMs = text(AUDIO_FILTER_END_MS)?.toULongOrNull(),
-            speed = text(AUDIO_FILTER_SPEED)?.toDoubleOrNull(),
-            volumeDb = text(AUDIO_FILTER_VOLUME_DB)?.toDoubleOrNull(),
+            startMs = text(AUDIO_FILTER_START_MS)?.let { it.toULongOrNull() ?: return null },
+            endMs = text(AUDIO_FILTER_END_MS)?.let { it.toULongOrNull() ?: return null },
+            speed = text(AUDIO_FILTER_SPEED)?.let { it.toDoubleOrNull() ?: return null },
+            volumeDb = text(AUDIO_FILTER_VOLUME_DB)?.let { it.toDoubleOrNull() ?: return null },
         )
     }
 
@@ -457,10 +483,10 @@ internal object ConversionRequestCodec {
         if (values[VIDEO_OPTIONS_ACTIVE] != "true") return null
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
         return VideoOptions(
-            audioBitrateKbps = text(VIDEO_AUDIO_BITRATE)?.toUIntOrNull(),
-            audioSampleRate = text(VIDEO_AUDIO_SAMPLE_RATE)?.toUIntOrNull(),
-            audioChannels = text(VIDEO_AUDIO_CHANNELS)?.toUShortOrNull(),
-            loopCount = text(VIDEO_LOOP_COUNT)?.toUShortOrNull(),
+            audioBitrateKbps = text(VIDEO_AUDIO_BITRATE)?.let { it.toUIntOrNull() ?: return null },
+            audioSampleRate = text(VIDEO_AUDIO_SAMPLE_RATE)?.let { it.toUIntOrNull() ?: return null },
+            audioChannels = text(VIDEO_AUDIO_CHANNELS)?.let { it.toUShortOrNull() ?: return null },
+            loopCount = text(VIDEO_LOOP_COUNT)?.let { it.toUShortOrNull() ?: return null },
         )
     }
 

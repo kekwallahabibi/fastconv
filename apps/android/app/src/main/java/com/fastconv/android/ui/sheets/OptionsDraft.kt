@@ -56,6 +56,9 @@ sealed interface OptionsValidationIssue {
     data class CodecNotCompiled(val target: OptionsTarget, val codec: String) :
         OptionsValidationIssue
 
+    /** Audio overrides cannot be combined with a copied or dropped track. */
+    data class AudioOverrideWithPassthrough(val codec: String) : OptionsValidationIssue
+
     /** MediaCodec was selected but cannot serve the current codec/build. */
     data class MediaCodecUnavailable(val codec: String?) : OptionsValidationIssue
 
@@ -67,6 +70,8 @@ sealed interface OptionsValidationIssue {
             is SampleRateInvalid -> "Sample rate must be greater than zero, got $value"
             is ChannelsInvalid -> "Channel count must be 1..8, got $value"
             is CodecNotCompiled -> "$codec is not compiled into this build"
+            is AudioOverrideWithPassthrough ->
+                "Clear the audio bitrate, sample rate and channels when the track is $codec"
             is MediaCodecUnavailable ->
                 "MediaCodec is unavailable${codec?.let { " for $it" } ?: ""}; pick CPU or another codec"
         }
@@ -148,7 +153,14 @@ data class OptionsDraft(
                 }
             }
             videoCodec?.let {
-                if (it !in selectableVideoCodecs(capabilities)) {
+                // An explicit CPU backend can only serve CPU-compiled codecs;
+                // MediaCodec-only codecs (e.g. HEVC) would fail natively.
+                val allowed = if (videoBackend == EncodeBackend.Cpu) {
+                    cpuVideoCodecs(capabilities)
+                } else {
+                    selectableVideoCodecs(capabilities)
+                }
+                if (it !in allowed) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
                 }
             }
@@ -156,6 +168,16 @@ data class OptionsDraft(
                 if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
                 }
+            }
+            if (
+                videoAudioCodec in VIDEO_AUDIO_PASSTHROUGH &&
+                (
+                    videoAudioBitrateKbps != null ||
+                        videoAudioSampleRate != null ||
+                        videoAudioChannels != null
+                    )
+            ) {
+                add(OptionsValidationIssue.AudioOverrideWithPassthrough(videoAudioCodec ?: ""))
             }
             videoAudioBitrateKbps?.let {
                 // 0 kbps would mute the track; the slider never offers it either.

@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +54,9 @@ import com.fastconv.android.ui.theme.LocalExpressiveShapes
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import com.fastconv.android.ui.theme.rememberExpressiveMorphShape
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Convert workspace entry point: hosts the SAF pickers and the modal sheets,
@@ -66,6 +70,7 @@ fun ConvertRoute(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     // Survive rotation: an open sheet and its pending format choice are state,
     // not transient composition state.
     var targetSheetJobId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -77,15 +82,23 @@ fun ConvertRoute(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
-            viewModel.addIntake(uris.map { uri -> context.toIntakeMedia(uri) })
+            // Grant persistence and name lookup are Binder IPC.
+            scope.launch {
+                val intake = withContext(Dispatchers.IO) {
+                    uris.map { uri -> context.toIntakeMedia(uri) }
+                }
+                viewModel.addIntake(intake)
+            }
         }
     }
     val outputTreeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
-            context.persistTreePermission(uri)
-            viewModel.setOutputTarget(uri.toString())
+            scope.launch {
+                withContext(Dispatchers.IO) { context.persistTreePermission(uri) }
+                viewModel.setOutputTarget(uri.toString())
+            }
         }
     }
 
@@ -152,7 +165,7 @@ fun ConvertRoute(
             initial = state.options.fx,
             onApply = { draft -> viewModel.updateOptions { it.copy(fx = draft) } },
             onDismiss = { showFxSheet = false },
-            allowedTabs = fxTabs(state.jobs),
+            allowedTabs = fxTabs(state.jobs, viewModel.capabilities),
         )
     }
     if (showEncodingSheet) {
@@ -189,17 +202,29 @@ private fun optionsTargets(
     return targets.ifEmpty { com.fastconv.android.ui.sheets.OptionsTarget.entries.toSet() }
 }
 
-/** FX stages the queue's media kinds can actually carry. */
-private fun fxTabs(jobs: List<ConvertJob>): List<com.fastconv.android.ui.sheets.FxTab> {
-    val kinds = jobs.mapNotNull { it.kind }.toSet()
+/** FX stages the queue's resolved request paths can actually carry. */
+private fun fxTabs(
+    jobs: List<ConvertJob>,
+    capabilities: FfiCompiledCapabilities,
+): List<com.fastconv.android.ui.sheets.FxTab> {
+    val targets = optionsTargets(jobs, capabilities)
     return buildList {
-        add(com.fastconv.android.ui.sheets.FxTab.SPATIAL)
-        if (MediaKind.VIDEO in kinds) {
+        if (
+            com.fastconv.android.ui.sheets.OptionsTarget.IMAGE in targets ||
+            com.fastconv.android.ui.sheets.OptionsTarget.VIDEO in targets
+        ) {
+            add(com.fastconv.android.ui.sheets.FxTab.SPATIAL)
+        }
+        if (com.fastconv.android.ui.sheets.OptionsTarget.VIDEO in targets) {
             add(com.fastconv.android.ui.sheets.FxTab.TEMPORAL)
+        }
+        if (
+            com.fastconv.android.ui.sheets.OptionsTarget.AUDIO in targets ||
+            com.fastconv.android.ui.sheets.OptionsTarget.VIDEO in targets
+        ) {
             add(com.fastconv.android.ui.sheets.FxTab.AUDIO)
         }
-        if (MediaKind.AUDIO in kinds) add(com.fastconv.android.ui.sheets.FxTab.AUDIO)
-    }.distinct()
+    }.ifEmpty { listOf(com.fastconv.android.ui.sheets.FxTab.SPATIAL) }
 }
 
 @Composable

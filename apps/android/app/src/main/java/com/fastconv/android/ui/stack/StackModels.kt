@@ -4,9 +4,11 @@ import com.fastconv.android.FxValidationIssue
 import com.fastconv.android.MAX_STACK_FPS
 import com.fastconv.android.MIN_STACK_FPS
 import com.fastconv.android.MediaRef
+import com.fastconv.android.message
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
+import com.fastconv.android.ui.sheets.FxTab
 import com.fastconv.android.ui.sheets.OptionsDraft
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
@@ -55,6 +57,26 @@ sealed interface StackValidationIssue {
     data class FxInvalid(val issue: FxValidationIssue) : StackValidationIssue
 }
 
+/** One-line explanation rendered next to the Start button. */
+val StackValidationIssue.message: String
+    get() = when (this) {
+        StackValidationIssue.NoSources -> "Pick at least one image."
+        StackValidationIssue.NoTarget -> "Pick an output folder."
+        StackValidationIssue.NoFormat -> "Pick an output format."
+        is StackValidationIssue.FormatUnsupported -> "$format is not supported by this build."
+        is StackValidationIssue.CodecUnsupported ->
+            "$codec cannot be encoded by the selected backend."
+        is StackValidationIssue.FpsNotPositiveFinite -> "FPS must be positive, got $value."
+        is StackValidationIssue.FpsOutOfRange ->
+            "FPS must be within ${MIN_STACK_FPS}..${MAX_STACK_FPS}, got $value."
+        is StackValidationIssue.QualityOutOfRange -> "Quality must be 1..100, got $value."
+        is StackValidationIssue.MediaCodecUnavailable ->
+            "MediaCodec is unavailable${codec?.let { " for $it" } ?: ""}; pick a codec or CPU."
+        StackValidationIssue.MediaCodecNotForAnimation ->
+            "MediaCodec cannot encode animation formats; pick CPU."
+        is StackValidationIssue.FxInvalid -> issue.message
+    }
+
 /** Everything the Stack workspace renders. */
 data class StackOptions(
     val format: String? = null,
@@ -94,14 +116,18 @@ data class StackOptions(
                 .any { it.equals(current, ignoreCase = true) }
             if (!known) add(StackValidationIssue.FormatUnsupported(current))
         }
-        vcodec?.let {
-            val supported = if (backend == EncodeBackend.MediaCodec) {
-                OptionsDraft.MEDIACODEC_VIDEO_CODECS
-            } else {
-                capabilities.videoEncodeCodecs.toSet()
-            }
-            if (supported.none { codec -> codec.equals(it, ignoreCase = true) }) {
-                add(StackValidationIssue.CodecUnsupported(it))
+        // Animation targets are CPU-encoded and ignore the codec entirely; a
+        // stale hidden codec must not block Start with no way to clear it.
+        if (!isAnimation(capabilities)) {
+            vcodec?.let {
+                val supported = if (backend == EncodeBackend.MediaCodec) {
+                    OptionsDraft.MEDIACODEC_VIDEO_CODECS
+                } else {
+                    capabilities.videoEncodeCodecs.toSet()
+                }
+                if (supported.none { codec -> codec.equals(it, ignoreCase = true) }) {
+                    add(StackValidationIssue.CodecUnsupported(it))
+                }
             }
         }
         when {
@@ -116,16 +142,13 @@ data class StackOptions(
                 add(StackValidationIssue.MediaCodecNotForAnimation)
             } else if (
                 !capabilities.mediacodecCompiled ||
-                vcodec?.let { codec ->
-                    OptionsDraft.MEDIACODEC_VIDEO_CODECS.none {
-                        it.equals(codec, ignoreCase = true)
-                    }
-                } == true
+                vcodec == null ||
+                OptionsDraft.MEDIACODEC_VIDEO_CODECS.none { it.equals(vcodec, ignoreCase = true) }
             ) {
                 add(StackValidationIssue.MediaCodecUnavailable(vcodec))
             }
         }
-        fx.validationIssues().forEach { add(StackValidationIssue.FxInvalid(it)) }
+        fx.validationIssues(listOf(FxTab.SPATIAL)).forEach { add(StackValidationIssue.FxInvalid(it)) }
     }
 }
 
