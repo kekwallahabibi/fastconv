@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import com.fastconv.android.data.ThemeMode
@@ -99,10 +100,14 @@ private fun FastconvThemeBody(
 
     // SideEffect (not LaunchedEffect) so the system bars are styled in the same
     // frame as the theme instead of flashing the previous style for one frame.
+    // Follow the colors actually on screen, not the target mode: during a
+    // light<->dark transition the target's icon style would sit on the old
+    // background for a frame (white icons on white, or the reverse).
+    val displayedDark = colorScheme.background.luminance() < 0.5f
     SideEffect {
         activity?.enableEdgeToEdge(
-            statusBarStyle = systemBarStyle(resolved.effectiveDark),
-            navigationBarStyle = systemBarStyle(resolved.effectiveDark),
+            statusBarStyle = systemBarStyle(displayedDark),
+            navigationBarStyle = systemBarStyle(displayedDark),
         )
     }
 

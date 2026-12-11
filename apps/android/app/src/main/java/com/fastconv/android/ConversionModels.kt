@@ -159,6 +159,8 @@ data class ConversionOutcome(
     val outputSizeBytes: Long? = null,
     /** Source bytes read by the executor, when the source could be measured. */
     val sourceSizeBytes: Long? = null,
+    /** Name the provider actually published (AUTO_NUMBER may have changed it). */
+    val outputDisplayName: String? = null,
 )
 
 /**

@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 
 /**
  * Cross-fades between two [ColorScheme]s with one spring-driven progress
@@ -46,6 +47,10 @@ fun rememberAnimatedColorScheme(target: ColorScheme, animate: Boolean): ColorSch
     val fraction = progress.value
     if (from === to || fraction >= 1f) return to
     if (fraction <= 0f) return from
+    // Never interpolate across opposite brightness modes: foreground and
+    // background would cross with near-equal luminance and text becomes
+    // unreadable mid-transition. Snap those, keep animating same-mode changes.
+    if ((from.background.luminance() < 0.5f) != (to.background.luminance() < 0.5f)) return to
     return lerpColorScheme(from, to, fraction)
 }
 

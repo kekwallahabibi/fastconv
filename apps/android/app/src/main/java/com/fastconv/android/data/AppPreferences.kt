@@ -10,9 +10,11 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 
 /**
  * Where conversion outputs go when the user has not picked a one-off target.
@@ -100,6 +102,17 @@ data class OutputSettings(
 class AppPreferences(private val dataStore: DataStore<Preferences>) {
 
     val settings: Flow<OutputSettings> = dataStore.data
+        // `catch` completes the flow after an I/O error, which would freeze
+        // every eager subscriber on defaults forever. Retry the upstream read
+        // with a bounded backoff instead; non-I/O failures still propagate.
+        .retryWhen { cause, attempt ->
+            if (cause is IOException && attempt < MAX_READ_RETRIES) {
+                delay((1_000L * (attempt + 1)).coerceAtMost(30_000L))
+                true
+            } else {
+                false
+            }
+        }
         .catch { failure ->
             if (failure is IOException) {
                 emit(emptyPreferences())
@@ -144,6 +157,9 @@ class AppPreferences(private val dataStore: DataStore<Preferences>) {
     }
 
     companion object {
+        /** Bounded retries before the flow falls back to documented defaults. */
+        private const val MAX_READ_RETRIES = 5L
+
         internal val SAVE_LOCATION_KEY = stringPreferencesKey("save_location_mode")
         internal val CUSTOM_FOLDER_URI_KEY = stringPreferencesKey("custom_folder_uri")
         internal val CUSTOM_FOLDER_NAME_KEY = stringPreferencesKey("custom_folder_name")

@@ -15,7 +15,12 @@ import java.io.IOException
 import java.util.Locale
 
 /** A published document plus the exact number of bytes written into it. */
-data class WrittenDocument(val uri: Uri, val sizeBytes: Long)
+data class WrittenDocument(
+    val uri: Uri,
+    val sizeBytes: Long,
+    /** Actual provider-side name; AUTO_NUMBER/MediaStore may have changed it. */
+    val displayName: String? = null,
+)
 
 /**
  * Publishes a fully-written staging file to its SAF target. Three target
@@ -41,6 +46,8 @@ data class WrittenDocument(val uri: Uri, val sizeBytes: Long)
 internal class SafTargetWriter(
     private val context: Context,
     private val collisionStrategy: CollisionStrategy = CollisionStrategy.AUTO_NUMBER,
+    /** Source documents that must never be an OVERWRITE candidate. */
+    private val protectedUris: Set<String> = emptySet(),
 ) {
 
     private val resolver: ContentResolver get() = context.contentResolver
@@ -64,7 +71,7 @@ internal class SafTargetWriter(
         // honor cancellation only before the stream is opened, then finish the
         // copy instead of leaving the user's document half written.
         val written = writeDocument(target, staged, isCancelled, abortable = false)
-        return WrittenDocument(target, written)
+        return WrittenDocument(target, written, displayName)
     }
 
     /**
@@ -92,9 +99,10 @@ internal class SafTargetWriter(
             // Match like the AUTO_NUMBER path does: providers backed by FAT /
             // case-insensitive storage treat "IMG.PNG" and "img.png" as one
             // document, so an exact comparison would attempt a doomed create.
-            existing.firstOrNull {
+            val matches = existing.filter {
                 it.isFile && it.name?.equals(resolved, ignoreCase = true) == true
             }
+            chooseOverwriteTarget(matches, resolved, tree)?.also(::requireNotSource)
         } else {
             null
         }
@@ -103,7 +111,7 @@ internal class SafTargetWriter(
                 ?: throw IOException("cannot create $resolved in $tree")
             try {
                 val written = writeDocument(document.uri, staged, isCancelled, abortable = true)
-                return WrittenDocument(document.uri, written)
+                return WrittenDocument(document.uri, written, resolved)
             } catch (error: Throwable) {
                 // Never leave a half-written child behind, and never let a
                 // failed cleanup replace the original write error.
@@ -146,7 +154,7 @@ internal class SafTargetWriter(
                 // is preferable to failing the conversion, and it can never
                 // block the next run.
             }
-            return WrittenDocument(temporary.uri, written)
+            return WrittenDocument(temporary.uri, written, resolved)
         } catch (error: Throwable) {
             if (!replaced) {
                 try {
@@ -193,10 +201,13 @@ internal class SafTargetWriter(
         // The folded set keeps directories too: a same-named directory also
         // occupies the name for AUTO_NUMBER.
         val entries = directory.listFiles()
-        val existingByName = entries
-            .filter { it.isFile }
-            .mapNotNull { document -> document.name?.lowercase(Locale.ROOT)?.let { it to document } }
-            .toMap()
+        // Keep every case variant: collapsing them by folded key would silently
+        // pick one sibling by listing order.
+        val existingByName = mutableMapOf<String, MutableList<DocumentFile>>()
+        entries.filter { it.isFile }.forEach { document ->
+            val name = document.name ?: return@forEach
+            existingByName.getOrPut(name.lowercase(Locale.ROOT)) { mutableListOf() } += document
+        }
         // Folded once and updated per frame: resolving against the growing raw
         // set re-lowercased it every time (O(N^2) for a frame sequence).
         val reservedLowercase = entries
@@ -222,7 +233,11 @@ internal class SafTargetWriter(
                 ) ?: throw IOException("no free output name for ${file.name} in $tree")
                 reservedLowercase += resolved.lowercase(Locale.ROOT)
                 val existing = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
-                    existingByName[resolved.lowercase(Locale.ROOT)]
+                    chooseOverwriteTarget(
+                        existingByName[resolved.lowercase(Locale.ROOT)].orEmpty(),
+                        resolved,
+                        tree,
+                    )?.also(::requireNotSource)
                 } else {
                     null
                 }
@@ -235,11 +250,17 @@ internal class SafTargetWriter(
                     // Keep the real handles: providers may alter the requested
                     // name (MIME suffix, de-duplication), so re-finding by name
                     // would miss the document or hit a leftover.
-                    replacements += Replacement(existing, created, resolved, index)
+                    replacements += Replacement(
+                        original = existing,
+                        originalName = existing.name ?: resolved,
+                        temporary = created,
+                        finalName = resolved,
+                        index = index,
+                    )
                 } else {
                     plainCreated += created
                 }
-                WrittenDocument(created.uri, bytes)
+                WrittenDocument(created.uri, bytes, resolved)
             }
         }
         if (replacements.isEmpty()) return written
@@ -265,7 +286,7 @@ internal class SafTargetWriter(
         val replacementsByIndex = replacements.associateBy { it.index }
         return written.mapIndexed { index, document ->
             val replacement = replacementsByIndex[index] ?: return@mapIndexed document
-            WrittenDocument(replacement.temporary.uri, document.sizeBytes)
+            WrittenDocument(replacement.temporary.uri, document.sizeBytes, replacement.finalName)
         }
     }
 
@@ -276,6 +297,8 @@ internal class SafTargetWriter(
      */
     private data class Replacement(
         val original: DocumentFile?,
+        /** Name the original had before the backup rename (rollback target). */
+        val originalName: String,
         val temporary: DocumentFile,
         val finalName: String,
         val index: Int,
@@ -314,6 +337,9 @@ internal class SafTargetWriter(
                 }
                 swapped += replacement to backup
             }
+            // Last cancellation point before the backups are dropped: a cancel
+            // accepted here still rolls back instead of reporting Completed.
+            if (isCancelled()) throw CancellationException("write-back cancelled")
         } catch (error: Throwable) {
             // Roll the already-swapped frames back: delete the new document and
             // restore the original from its backup, checking every result.
@@ -329,9 +355,11 @@ internal class SafTargetWriter(
                 }
                 if (backup != null) {
                     try {
-                        if (!backup.renameTo(replacement.finalName)) {
+                        // Restore the name the original actually had, not the
+                        // requested output name (they can differ by case).
+                        if (!backup.renameTo(replacement.originalName)) {
                             error.addSuppressed(
-                                IOException("cannot restore ${replacement.finalName}"),
+                                IOException("cannot restore ${replacement.originalName}"),
                             )
                         }
                     } catch (cleanup: Throwable) {
@@ -363,6 +391,32 @@ internal class SafTargetWriter(
             } catch (_: Exception) {
                 // Nothing useful to report: the new output is already in place.
             }
+        }
+    }
+
+    /**
+     * Picks the document an OVERWRITE replaces: the exact name wins, a single
+     * case-insensitive match is accepted, and several variants are rejected
+     * instead of choosing by listing order.
+     */
+    private fun chooseOverwriteTarget(
+        matches: List<DocumentFile>,
+        resolved: String,
+        tree: Uri,
+    ): DocumentFile? {
+        if (matches.isEmpty()) return null
+        matches.firstOrNull { it.name == resolved }?.let { return it }
+        if (matches.size > 1) {
+            throw IOException("ambiguous case-insensitive output name $resolved in $tree")
+        }
+        return matches.single()
+    }
+
+    /** Never let OVERWRITE replace one of the job's own input documents. */
+    private fun requireNotSource(document: DocumentFile) {
+        val uri = document.uri.toString()
+        if (protectedUris.any { source -> sameDocument(source, uri) }) {
+            throw IOException("refusing to overwrite a source document: $uri")
         }
     }
 
@@ -502,7 +556,7 @@ internal class SafTargetWriter(
                 // Best effort: the output is complete, only its name may differ.
             }
         }
-        return WrittenDocument(item, written)
+        return WrittenDocument(item, written, resolvedName)
     }
 
     /** Public directory MediaStore stores this collection under, with slash. */
@@ -537,11 +591,13 @@ internal class SafTargetWriter(
                         rows += Uri.withAppendedPath(collection, cursor.getString(idColumn))
                     }
                 }
-            }
-        } catch (_: IllegalArgumentException) {
-            // Nothing to replace when the collection cannot be queried.
-        } catch (_: SecurityException) {
-            // The insert below reports the real permission failure.
+            } ?: throw IOException("MediaStore returned no cursor for $collection")
+        } catch (error: IllegalArgumentException) {
+            // A failed lookup must not be mistaken for "nothing to replace":
+            // the caller would publish a duplicate and report an overwrite.
+            throw IOException("cannot list MediaStore rows in $collection", error)
+        } catch (error: SecurityException) {
+            throw IOException("cannot list MediaStore rows in $collection", error)
         }
         return rows
     }

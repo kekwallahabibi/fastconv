@@ -1,6 +1,6 @@
 # fastconv for Android
 
-Native Android front end for the [fastconv](../../README.md) Rust media engine.
+Native Android front end for the [fastconv](../../docs/android-ffi.md) Rust media engine.
 The app is a thin Kotlin/Compose shell around the UniFFI bridge in
 [`crates/ffi`](../../crates/ffi); no FFmpeg is spawned on the device.
 
@@ -37,7 +37,11 @@ render from one `SettingsUiState` snapshot.
 
 ## Building
 
-Requirements: Rust stable, Android SDK with an NDK, JDK 17.
+Requirements: Rust stable with the Android targets
+(`rustup target add aarch64-linux-android`, plus `x86_64-linux-android` for
+`--abi all`), Android SDK with an NDK, JDK 17, and Gradle 8.11.1 for the
+one-time wrapper bootstrap (the wrapper JAR is not committed; afterwards
+`./gradlew` works).
 
 ```bash
 # Generate the Kotlin bindings and cross-compile the native library
@@ -55,7 +59,10 @@ cd apps/android
 ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
 ```
 
-The APK lands in `app/build/outputs/apk/<variant>/app-<variant>.apk`.
+The debug APK lands in `app/build/outputs/apk/debug/app-debug.apk`. The
+default release build has no signing config, so it is written as
+`app/build/outputs/apk/release/app-release-unsigned.apk` and must be signed
+before installing.
 
 ## Sideloading
 

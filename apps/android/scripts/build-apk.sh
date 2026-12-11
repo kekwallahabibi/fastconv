@@ -119,9 +119,17 @@ if [[ "$VARIANT" == "release" && "$APK" == *-unsigned.apk ]]; then
     echo "warning: release APK is unsigned; sign it before installing" >&2
 fi
 
+# Compute before printing: inside echo a missing/failing checksum tool would
+# still produce a successful, empty SHA256 line.
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256="$(sha256sum "$APK" | cut -d' ' -f1)"
+else
+    SHA256="$(shasum -a 256 "$APK" | cut -d' ' -f1)"
+fi
+
 echo
 echo "APK:    $APK"
 echo "Size:   $(wc -c < "$APK") bytes"
-echo "SHA256: $(sha256sum "$APK" | cut -d' ' -f1)"
+echo "SHA256: $SHA256"
 echo "ABIs:"
 unzip -l "$APK" | awk '/lib\/.*\/libfastconv_ffi\.so/ { split($4, parts, "/"); print "  " parts[2] }' | sort -u

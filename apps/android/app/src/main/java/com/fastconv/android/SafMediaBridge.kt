@@ -199,7 +199,7 @@ class SafMediaBridge(
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: WrittenDocument? = null
             staging.commit {
-                written = SafTargetWriter(context, strategy).writeFile(
+                written = SafTargetWriter(context, strategy, request.sources.map { it.uri }.toSet()).writeFile(
                     targetUri,
                     output,
                     targetName,
@@ -212,6 +212,7 @@ class SafMediaBridge(
                 outputUris = listOfNotNull(written?.uri?.toString()),
                 outputSizeBytes = written?.sizeBytes,
                 sourceSizeBytes = input.length(),
+                outputDisplayName = written?.displayName,
             )
         }
     }
@@ -255,7 +256,7 @@ class SafMediaBridge(
             val format = formatOf(request)
             var written: List<WrittenDocument> = emptyList()
             staging.commit {
-                written = SafTargetWriter(context, strategy).writeDirectory(
+                written = SafTargetWriter(context, strategy, request.sources.map { it.uri }.toSet()).writeDirectory(
                     Uri.parse(request.target.uri),
                     frames,
                     { file -> mimeTypeFor(format, file.name) },
@@ -267,6 +268,7 @@ class SafMediaBridge(
                 outputUris = written.map { it.uri.toString() },
                 outputSizeBytes = written.sumOf { it.sizeBytes },
                 sourceSizeBytes = input.length(),
+                outputDisplayName = written.firstOrNull()?.displayName,
             )
         }
     }
@@ -312,7 +314,7 @@ class SafMediaBridge(
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: WrittenDocument? = null
             staging.commit {
-                written = SafTargetWriter(context, strategy).writeFile(
+                written = SafTargetWriter(context, strategy, request.sources.map { it.uri }.toSet()).writeFile(
                     targetUri,
                     output,
                     targetName,
@@ -325,6 +327,7 @@ class SafMediaBridge(
                 outputUris = listOfNotNull(written?.uri?.toString()),
                 outputSizeBytes = written?.sizeBytes,
                 sourceSizeBytes = stagedSources.sumOf { File(it).length() },
+                outputDisplayName = written?.displayName,
             )
         }
     }

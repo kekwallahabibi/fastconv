@@ -7,6 +7,7 @@ import com.fastconv.android.requestedFormat
 import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 
 /**
@@ -31,7 +32,9 @@ class HistoryRecorder(
         targetFormat: String? = request.requestedFormat,
     ) {
         val entry = buildEntry(request, outcome, sourceFormat, targetFormat) ?: return
-        scope.launch {
+        // NonCancellable: a completed conversion's history write must not be
+        // dropped because the ViewModel scope is torn down right after.
+        scope.launch(NonCancellable) {
             try {
                 repository.record(entry)
             } catch (cancellation: CancellationException) {
@@ -56,8 +59,11 @@ class HistoryRecorder(
     ): HistoryEntry? {
         val outputUris = outcome.outputUris.filter { it.isNotBlank() }
         if (outputUris.isEmpty()) return null
-        val primaryName = request.target.displayName
+        // Prefer the name the provider actually published (AUTO_NUMBER may have
+        // appended " (n)"), then the requested target name, then the URI.
+        val primaryName = outcome.outputDisplayName
             ?.takeIf { it.isNotBlank() }
+            ?: request.target.displayName?.takeIf { it.isNotBlank() }
             ?: fallbackDisplayName(outputUris.first())
         // Negative sizes mean "unknown" from some providers; the codec treats
         // them as corrupt and would drop the whole entry on reload.
