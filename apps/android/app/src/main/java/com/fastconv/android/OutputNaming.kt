@@ -23,21 +23,39 @@ object OutputNaming {
         displayName: String,
         existingNames: Set<String>,
         strategy: CollisionStrategy,
+    ): String? = resolveFolded(
+        displayName = displayName,
+        // FAT-style providers (external storage MediaStore) compare display
+        // names case-insensitively, so "Photo.PNG" already occupies
+        // "photo.png". Locale.ROOT keeps Turkish dotless-i out of the fold.
+        existingLowercase = existingNames.mapTo(HashSet()) { it.lowercase(Locale.ROOT) },
+        strategy = strategy,
+    )
+
+    /**
+     * [resolve] for callers that already keep a folded set (batch writers):
+     * the set is neither copied nor re-folded, so N frames stay O(N).
+     */
+    fun resolveFolded(
+        displayName: String,
+        existingLowercase: Set<String>,
+        strategy: CollisionStrategy,
     ): String? {
         val name = displayName.takeIf { it.isNotBlank() } ?: return null
         return when (strategy) {
             CollisionStrategy.OVERWRITE -> name
             CollisionStrategy.AUTO_NUMBER -> {
-                // FAT-style providers (external storage MediaStore) compare
-                // display names case-insensitively, so "Photo.PNG" already
-                // occupies "photo.png".
-                val existing = existingNames.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
-                if (name.lowercase(Locale.ROOT) !in existing) {
+                if (name.lowercase(Locale.ROOT) !in existingLowercase) {
                     name
                 } else {
+                    // Sequence: stop at the first free candidate instead of
+                    // allocating all 999 numbered strings up front.
                     (1..MAX_COLLISION_ATTEMPTS)
+                        .asSequence()
                         .map { index -> numbered(name, index) }
-                        .firstOrNull { candidate -> candidate.lowercase(Locale.ROOT) !in existing }
+                        .firstOrNull { candidate ->
+                            candidate.lowercase(Locale.ROOT) !in existingLowercase
+                        }
                 }
             }
         }

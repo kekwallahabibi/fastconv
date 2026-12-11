@@ -192,7 +192,19 @@ class ConvertBatchCoordinator(
                 when (terminal) {
                     is ConversionState.Completed -> {
                         store.markCompleted(next.id, terminal.outcome)
-                        onCompleted(store.current.job(next.id) ?: next, request, terminal.outcome)
+                        // History is best effort: its failure must never abort
+                        // the remaining batch or the completed job.
+                        try {
+                            onCompleted(
+                                store.current.job(next.id) ?: next,
+                                request,
+                                terminal.outcome,
+                            )
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (_: Exception) {
+                            // Recorded as completed already; nothing else to do.
+                        }
                     }
                     is ConversionState.Failed -> store.markFailed(
                         next.id,

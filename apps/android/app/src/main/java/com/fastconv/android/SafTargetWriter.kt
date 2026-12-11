@@ -190,14 +190,17 @@ internal class SafTargetWriter(
         }
         // One listing for the whole batch: the previous code re-listed the
         // directory for every frame (O(N^2) binder IPC on a frame sequence).
-        // reservedNames keeps directories too: a same-named directory also
+        // The folded set keeps directories too: a same-named directory also
         // occupies the name for AUTO_NUMBER.
         val entries = directory.listFiles()
         val existingByName = entries
             .filter { it.isFile }
             .mapNotNull { document -> document.name?.lowercase(Locale.ROOT)?.let { it to document } }
             .toMap()
-        val reservedNames = entries.mapNotNullTo(mutableSetOf()) { it.name }
+        // Folded once and updated per frame: resolving against the growing raw
+        // set re-lowercased it every time (O(N^2) for a frame sequence).
+        val reservedLowercase = entries
+            .mapNotNullTo(mutableSetOf()) { it.name?.lowercase(Locale.ROOT) }
         val nonce = System.nanoTime().toString(36)
         // OVERWRITE entries are written under a temporary name and swapped in
         // only after every frame was written, so a mid-batch failure keeps the
@@ -212,12 +215,12 @@ internal class SafTargetWriter(
                 if (isCancelled()) {
                     throw CancellationException("write-back cancelled")
                 }
-                val resolved = OutputNaming.resolve(
+                val resolved = OutputNaming.resolveFolded(
                     displayName = file.name,
-                    existingNames = reservedNames,
+                    existingLowercase = reservedLowercase,
                     strategy = collisionStrategy,
                 ) ?: throw IOException("no free output name for ${file.name} in $tree")
-                reservedNames += resolved
+                reservedLowercase += resolved.lowercase(Locale.ROOT)
                 val existing = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
                     existingByName[resolved.lowercase(Locale.ROOT)]
                 } else {
@@ -303,19 +306,11 @@ internal class SafTargetWriter(
                     backup = replacement.original
                 }
                 if (!replacement.temporary.renameTo(replacement.finalName)) {
-                    val failure = IOException("cannot replace ${replacement.finalName}")
-                    if (backup != null) {
-                        try {
-                            if (!backup.renameTo(replacement.finalName)) {
-                                failure.addSuppressed(
-                                    IOException("cannot restore ${replacement.finalName}"),
-                                )
-                            }
-                        } catch (cleanup: Throwable) {
-                            failure.addSuppressed(cleanup)
-                        }
-                    }
-                    throw failure
+                    // Hand this entry to the rollback below: it deletes the
+                    // temporary and retries the backup restore, so a single
+                    // failed restore never strands the original as `.old-*`.
+                    if (backup != null) swapped += replacement to backup
+                    throw IOException("cannot replace ${replacement.finalName}")
                 }
                 swapped += replacement to backup
             }
@@ -360,8 +355,15 @@ internal class SafTargetWriter(
             }
             throw error
         }
-        // Every replacement is in place: drop the backups.
-        swapped.forEach { (_, backup) -> backup?.delete() }
+        // Every replacement is in place: drop the backups. Best effort - a
+        // uniquely named leftover must never fail a completed swap.
+        swapped.forEach { (_, backup) ->
+            try {
+                backup?.delete()
+            } catch (_: Exception) {
+                // Nothing useful to report: the new output is already in place.
+            }
+        }
     }
 
     private fun outputDirectory(tree: Uri): DocumentFile {
@@ -455,6 +457,9 @@ internal class SafTargetWriter(
             ?: throw IOException("MediaStore rejected the insert into $collection")
         val written = try {
             val copied = writeDocument(item, staged, isCancelled, abortable = true)
+            // A cancel that arrived during the final chunk must not publish
+            // the row (or delete the previous output below).
+            if (isCancelled()) throw CancellationException("write-back cancelled")
             val published = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }

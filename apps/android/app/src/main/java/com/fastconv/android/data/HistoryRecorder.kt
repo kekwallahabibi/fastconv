@@ -86,7 +86,9 @@ class HistoryRecorder(
     private fun fallbackDisplayName(uri: String): String {
         val raw = uri.substringAfterLast('/')
         val decoded = try {
-            URLDecoder.decode(raw, "UTF-8")
+            // URLDecoder is form-decoding: escape a literal '+' first so
+            // "frame+1.png" does not become "frame 1.png".
+            URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
         } catch (_: IllegalArgumentException) {
             raw
         }

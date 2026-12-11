@@ -572,6 +572,9 @@ private fun Context.querySize(uri: Uri): Long? = try {
     null
 } catch (_: IllegalArgumentException) {
     null
+} catch (_: UnsupportedOperationException) {
+    // Some providers refuse SIZE queries on tree/collection URIs.
+    null
 }
 
 private fun Context.persistTreePermission(uri: Uri) {
@@ -592,6 +595,9 @@ private fun Context.queryDisplayName(uri: Uri): String? = try {
 } catch (_: SecurityException) {
     null
 } catch (_: IllegalArgumentException) {
+    null
+} catch (_: UnsupportedOperationException) {
+    // Some providers refuse DISPLAY_NAME queries on tree/collection URIs.
     null
 }
 
