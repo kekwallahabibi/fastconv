@@ -1,6 +1,7 @@
 package com.fastconv.android.ui.convert
 
 import com.fastconv.android.ConversionRequest
+import com.fastconv.android.ConversionOutcome
 import com.fastconv.android.ConversionState
 import com.fastconv.android.FastconvFailure
 import com.fastconv.android.MediaRef
@@ -40,8 +41,10 @@ class ConvertBatchCoordinator(
     private val driver: ConversionExecutionDriver,
     private val store: ConvertQueueStore,
     private val capabilities: () -> FfiCompiledCapabilities,
-    private val targetProvider: () -> MediaRef? = { null },
+    private val targetProvider: (ConvertJob) -> MediaRef? = { null },
     private val optionsProvider: () -> ConvertOptions = { ConvertOptions() },
+    private val onCompleted: (ConvertJob, ConversionRequest, ConversionOutcome) -> Unit =
+        { _, _, _ -> },
     private val newJobId: () -> String = { UUID.randomUUID().toString() },
 ) {
 
@@ -73,6 +76,7 @@ class ConvertBatchCoordinator(
                     item.displayName ?: item.uri.substringAfterLast('/'),
                     "media",
                 ),
+                sourceSizeBytes = item.sizeBytes,
             )
             if (!store.add(job)) continue
             ids += job.id
@@ -151,7 +155,7 @@ class ConvertBatchCoordinator(
                 val next = store.current.jobs.firstOrNull { job ->
                     job.status == JobStatus.QUEUED && job.isProbeReady
                 } ?: break
-                val target = targetProvider()
+                val target = targetProvider(next)
                 if (target == null) {
                     // Nothing can be written without a target: stop the batch
                     // and leave the jobs queued so they run once one is picked,
@@ -186,7 +190,22 @@ class ConvertBatchCoordinator(
                 if (isCancellationRequested()) driver.cancel()
                 val terminal = awaitTerminal(request, priorState)
                 when (terminal) {
-                    is ConversionState.Completed -> store.markCompleted(next.id, terminal.outcome)
+                    is ConversionState.Completed -> {
+                        store.markCompleted(next.id, terminal.outcome)
+                        // History is best effort: its failure must never abort
+                        // the remaining batch or the completed job.
+                        try {
+                            onCompleted(
+                                store.current.job(next.id) ?: next,
+                                request,
+                                terminal.outcome,
+                            )
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (_: Exception) {
+                            // Recorded as completed already; nothing else to do.
+                        }
+                    }
                     is ConversionState.Failed -> store.markFailed(
                         next.id,
                         terminal.failure.message ?: terminal.failure.toString(),

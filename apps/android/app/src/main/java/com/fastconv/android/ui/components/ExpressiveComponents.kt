@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -35,7 +36,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
 import com.fastconv.android.data.ThemeMode
-import com.fastconv.android.ui.theme.ExpressiveTealLightColorScheme
 import com.fastconv.android.ui.theme.LocalExpressiveShapes
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import com.fastconv.android.ui.theme.LocalSemanticColors
@@ -193,7 +193,7 @@ fun ThemePreviewCard(
 ) {
     val shapes = LocalExpressiveShapes.current
     val scheme = MaterialTheme.colorScheme
-    val (canvas, accent) = mode.previewColors()
+    val (canvas, accent) = mode.previewColors(scheme)
     Surface(
         // `selectable` with the RadioButton role makes TalkBack announce the
         // swatch's selection state instead of reading it as a plain button.
@@ -245,9 +245,8 @@ fun ThemePreviewCard(
     }
 }
 
-private fun ThemeMode.previewColors(): Pair<Color, Color> = when (this) {
-    ThemeMode.DYNAMIC ->
-        ExpressiveTealLightColorScheme.surface to ExpressiveTealLightColorScheme.primary
+private fun ThemeMode.previewColors(current: ColorScheme): Pair<Color, Color> = when (this) {
+    ThemeMode.DYNAMIC -> current.surface to current.primary
     ThemeMode.SLEEK_WHITE -> SleekWhitePalette.canvas to SleekWhitePalette.primary
     ThemeMode.SLEEK_DARK -> SleekDarkPalette.canvas to SleekDarkPalette.primary
 }

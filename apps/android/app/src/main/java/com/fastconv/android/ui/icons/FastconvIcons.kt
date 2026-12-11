@@ -161,6 +161,72 @@ object FastconvIcons {
         }
     }
 
+    /** Clock face with a counter-clockwise arrow: recent conversions. */
+    val History: ImageVector by lazy {
+        icon("History") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+                moveTo(3f, 12f)
+                quadTo(3f, 5f, 12f, 5f)
+                quadTo(21f, 5f, 21f, 12f)
+                quadTo(21f, 19f, 12f, 19f)
+                quadTo(6f, 19f, 4f, 14f)
+                moveTo(12f, 8f)
+                lineTo(12f, 12f)
+                lineTo(15f, 14f)
+                moveTo(3f, 8f)
+                lineTo(3f, 12f)
+                lineTo(7f, 12f)
+            }
+        }
+    }
+
+    /** Three connected nodes: the platform share action. */
+    val Share: ImageVector by lazy {
+        icon("Share") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
+                moveTo(8f, 12f)
+                lineTo(16f, 7f)
+                moveTo(8f, 12f)
+                lineTo(16f, 17f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                circle(cx = 18f, cy = 6f)
+                circle(cx = 6f, cy = 12f)
+                circle(cx = 18f, cy = 18f)
+            }
+        }
+    }
+
+    /** Trash can with a lid: delete a history entry. */
+    val Delete: ImageVector by lazy {
+        icon("Delete") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
+                moveTo(4f, 7f)
+                lineTo(20f, 7f)
+                moveTo(9f, 7f)
+                verticalLineTo(4f)
+                lineTo(15f, 4f)
+                verticalLineTo(7f)
+                moveTo(6f, 7f)
+                lineTo(7f, 20f)
+                lineTo(17f, 20f)
+                lineTo(18f, 7f)
+                moveTo(10f, 11f)
+                verticalLineTo(16f)
+                moveTo(14f, 11f)
+                verticalLineTo(16f)
+            }
+        }
+    }
+
+    private fun androidx.compose.ui.graphics.vector.PathBuilder.circle(cx: Float, cy: Float) {
+        val radius = 2.2f
+        moveTo(cx - radius, cy)
+        quadTo(cx, cy - radius * 1.4f, cx + radius, cy)
+        quadTo(cx, cy + radius * 1.4f, cx - radius, cy)
+        close()
+    }
+
     val Convert: ImageVector by lazy {
         icon("Convert") {
             path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {

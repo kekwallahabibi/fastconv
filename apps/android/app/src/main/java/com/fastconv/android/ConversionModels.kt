@@ -8,6 +8,8 @@ package com.fastconv.android
 data class MediaRef(
     val uri: String,
     val displayName: String? = null,
+    /** Source byte size when the provider or probe already knows it. */
+    val sizeBytes: Long? = null,
 )
 
 /** PCM depth requested for audio conversion (mirrors the FFI enum). */
@@ -153,7 +155,27 @@ enum class ExecutionPhase {
 data class ConversionOutcome(
     val message: String,
     val outputUris: List<String> = emptyList(),
+    /** Bytes actually published, when the write-back could measure them. */
+    val outputSizeBytes: Long? = null,
+    /** Source bytes read by the executor, when the source could be measured. */
+    val sourceSizeBytes: Long? = null,
+    /** Name the provider actually published (AUTO_NUMBER may have changed it). */
+    val outputDisplayName: String? = null,
 )
+
+/**
+ * The requested output format of any conversion request. One definition for
+ * routing, MIME resolution and history so they can never disagree.
+ */
+val ConversionRequest.requestedFormat: String?
+    get() = when (this) {
+        is ConversionRequest.ConvertImage -> format
+        is ConversionRequest.ConvertAudio -> format
+        is ConversionRequest.RemuxVideo -> format
+        is ConversionRequest.TranscodeVideo -> format
+        is ConversionRequest.ExtractFrames -> format
+        is ConversionRequest.StackImages -> format
+    }
 
 /** Executes one [ConversionRequest]; [SafMediaBridge] is the production impl. */
 interface ConversionMediaExecutor {

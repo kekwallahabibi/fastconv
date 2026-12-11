@@ -1,18 +1,47 @@
 package com.fastconv.android.ui.common
 
 import android.content.ActivityNotFoundException
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.FileUriExposedException
 import android.os.TransactionTooLargeException
 import android.provider.DocumentsContract
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import com.fastconv.android.R
+import java.io.File
+
+/**
+ * Maps a raw `file://` output through the app's [FileProvider] so receivers get
+ * a readable `content://` URI; SAF/media-store URIs pass through unchanged.
+ *
+ * Since Android 7 a bare `file://` in an Intent throws
+ * [android.os.FileUriExposedException], and providers may revoke their own
+ * grants once the app is gone - the history keeps URIs that outlive the
+ * conversion, so both cases must resolve to something the receiver may read.
+ */
+internal fun Context.shareableUri(uri: String): Uri {
+    val parsed = Uri.parse(uri)
+    if (parsed.scheme != ContentResolver.SCHEME_FILE) return parsed
+    // An empty `file://` path has no file behind it; keep the URI so the
+    // caller's launch guard shows a toast instead of the provider crashing.
+    val path = parsed.path?.takeIf { it.isNotBlank() } ?: return parsed
+    return try {
+        FileProvider.getUriForFile(this, "$packageName.fileprovider", File(path))
+    } catch (_: IllegalArgumentException) {
+        // Outside the configured provider roots or no longer on disk: the
+        // viewer cannot open it anyway, so leave the original URI to fail
+        // through the launch guard's toast instead of crashing here.
+        parsed
+    }
+}
 
 /** Opens one output document with the best matching viewer. */
 internal fun openOutput(context: Context, uri: String, mimeType: String) {
     val intent = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(Uri.parse(uri), mimeType)
+        .setDataAndType(context.shareableUri(uri), mimeType)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     launchGuard(context, R.string.convert_no_app) { context.startActivity(intent) }
 }
@@ -36,7 +65,7 @@ internal fun openFolder(context: Context, treeUri: String) {
 /** Shares one or many output documents through the system chooser. */
 internal fun shareOutputs(context: Context, uris: List<String>, mimeType: String) {
     if (uris.isEmpty()) return
-    val parsed = ArrayList(uris.map(Uri::parse))
+    val parsed = ArrayList(uris.map(context::shareableUri))
     val send = (
         if (parsed.size == 1) {
             Intent(Intent.ACTION_SEND)
@@ -72,6 +101,10 @@ private inline fun launchGuard(context: Context, message: Int, block: () -> Unit
         Toast.makeText(context, R.string.workspace_share_denied, Toast.LENGTH_LONG).show()
     } catch (_: TransactionTooLargeException) {
         Toast.makeText(context, R.string.workspace_share_too_many, Toast.LENGTH_LONG).show()
+    } catch (_: FileUriExposedException) {
+        // A bare `file://` URI that could not be mapped to a provider (empty
+        // path or missing file) would crash the app on Android 7+.
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     } catch (error: RuntimeException) {
         val cause = generateSequence<Throwable>(error) { it.cause }
             .firstOrNull { it is TransactionTooLargeException }

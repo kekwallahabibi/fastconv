@@ -61,6 +61,8 @@ class ConversionCoordinator(
     private val budget: () -> FfiResourceBudget,
     private val scope: CoroutineScope,
     initialState: MutableStateFlow<ConversionState> = MutableStateFlow(ConversionState.Idle),
+    /** Called once per successful run, after the terminal state is visible. */
+    private val onCompleted: (ConversionRequest, ConversionOutcome) -> Unit = { _, _ -> },
 ) {
     private val mutableState: MutableStateFlow<ConversionState> = initialState
 
@@ -168,6 +170,7 @@ class ConversionCoordinator(
 
             override fun isCancelled(): Boolean = cancelRequested.get()
         }
+        var completed: ConversionOutcome? = null
         try {
             val outcome = executor.execute(request, budget(), observer) { phase ->
                 mutableState.value = when (phase) {
@@ -177,6 +180,7 @@ class ConversionCoordinator(
                 }
             }
             complete(job, ConversionState.Completed(request, outcome))
+            completed = outcome
         } catch (cancelled: CancellationException) {
             complete(job, ConversionState.Cancelled(request))
             throw cancelled
@@ -217,6 +221,17 @@ class ConversionCoordinator(
                         FastconvFailure.Unexpected("conversion ended without a terminal state"),
                     )
                 }
+            }
+        }
+        // Outside the conversion try/catch: a history-write failure must never
+        // turn an already published Completed state into Failed.
+        completed?.let { outcome ->
+            try {
+                onCompleted(request, outcome)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The conversion itself succeeded; only the history record failed.
             }
         }
     }

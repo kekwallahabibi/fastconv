@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only the conversion staging directory is ever shared through the
+     FileProvider. Exposing whole roots (files/, cache/) would also make the
+     DataStore preferences and unrelated private files addressable. -->
+<paths>
+    <cache-path name="staging" path="fastconv-staging/" />
+</paths>

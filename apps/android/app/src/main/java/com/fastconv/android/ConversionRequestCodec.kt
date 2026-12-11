@@ -16,8 +16,10 @@ internal object ConversionRequestCodec {
     private const val OPERATION = "com.fastconv.android.OPERATION"
     private const val SOURCES = "com.fastconv.android.SOURCES"
     private const val SOURCE_NAMES = "com.fastconv.android.SOURCE_NAMES"
+    private const val SOURCE_SIZES = "com.fastconv.android.SOURCE_SIZES"
     private const val TARGET = "com.fastconv.android.TARGET"
     private const val TARGET_NAME = "com.fastconv.android.TARGET_NAME"
+    private const val TARGET_SIZE = "com.fastconv.android.TARGET_SIZE"
     private const val FORMAT = "com.fastconv.android.FORMAT"
     private const val QUALITY = "com.fastconv.android.QUALITY"
     private const val LOSSLESS = "com.fastconv.android.LOSSLESS"
@@ -99,8 +101,15 @@ internal object ConversionRequestCodec {
             // (StackImages with format = null, staged audio/video outputs); they
             // are escaped so a name containing a separator round-trips.
             SOURCE_NAMES to request.sources.joinToString(SOURCE_SEPARATOR) { escapeName(it.displayName) },
+            // Sizes are part of MediaRef equality: dropping them here makes the
+            // service's decoded request unequal to the dispatched one, so the
+            // batch coordinator would never observe its terminal state.
+            SOURCE_SIZES to request.sources.joinToString(SOURCE_SEPARATOR) {
+                it.sizeBytes?.toString().orEmpty()
+            },
             TARGET to request.target.uri,
             TARGET_NAME to escapeName(request.target.displayName),
+            TARGET_SIZE to request.target.sizeBytes?.toString(),
         )
         when (request) {
             is ConversionRequest.ConvertImage -> {
@@ -211,11 +220,26 @@ internal object ConversionRequestCodec {
             ?.split(SOURCE_SEPARATOR)
             ?.map(::unescapeName)
             .orEmpty()
+        val sourceSizes = values[SOURCE_SIZES]
+            ?.split(SOURCE_SEPARATOR)
+            ?.map { token -> token.takeIf { it.isNotEmpty() }?.let { it.toLongOrNull() ?: return null } }
+            .orEmpty()
         val sources = sourceUris.mapIndexed { index, uri ->
-            MediaRef(uri, sourceNames.getOrNull(index)?.takeIf { it.isNotEmpty() })
+            MediaRef(
+                uri,
+                sourceNames.getOrNull(index)?.takeIf { it.isNotEmpty() },
+                sourceSizes.getOrNull(index),
+            )
         }
+        val targetSize = text(TARGET_SIZE)?.let { it.toLongOrNull() ?: return null }
         val target = text(TARGET)
-            ?.let { MediaRef(it, unescapeName(values[TARGET_NAME]).takeIf { name -> name.isNotEmpty() }) }
+            ?.let {
+                MediaRef(
+                    it,
+                    unescapeName(values[TARGET_NAME]).takeIf { name -> name.isNotEmpty() },
+                    targetSize,
+                )
+            }
             ?: return null
         return when (values[OPERATION]) {
             OP_IMAGE -> ConversionRequest.ConvertImage(

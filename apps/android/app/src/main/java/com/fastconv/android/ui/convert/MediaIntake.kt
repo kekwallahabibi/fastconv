@@ -7,6 +7,8 @@ data class IntakeMedia(
     val uri: String,
     val displayName: String? = null,
     val mimeType: String? = null,
+    /** Document size when the provider already exposed it. */
+    val sizeBytes: Long? = null,
 )
 
 /**

@@ -86,7 +86,7 @@ class ConvertBatchCoordinatorTest {
         driver = driver,
         store = store,
         capabilities = ::testCapabilities,
-        targetProvider = { com.fastconv.android.MediaRef("content://out/downloads") },
+        targetProvider = { _ -> com.fastconv.android.MediaRef("content://out/downloads") },
         newJobId = sequentialIds(),
     )
 

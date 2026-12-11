@@ -25,6 +25,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Button
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,6 +68,8 @@ fun ConvertRoute(
     viewModel: ConvertViewModel,
     sharedIntake: SharedIntake,
     onSharedIntakeConsumed: (Int) -> Unit,
+    historyCount: Int = 0,
+    onOpenHistory: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -120,6 +124,8 @@ fun ConvertRoute(
         onAddMedia = {
             addMediaLauncher.launch(arrayOf("image/*", "video/*", "audio/*"))
         },
+        onOpenHistory = onOpenHistory,
+        historyCount = historyCount,
         onPickOutput = { outputTreeLauncher.launch(null) },
         onFilter = viewModel::setFilter,
         onRemove = viewModel::remove,
@@ -267,6 +273,8 @@ private fun ConvertContent(
     capabilities: FfiCompiledCapabilities,
     targetSheetOpen: Boolean,
     onAddMedia: () -> Unit,
+    onOpenHistory: () -> Unit,
+    historyCount: Int,
     onPickOutput: () -> Unit,
     onFilter: (ConvertFilter) -> Unit,
     onRemove: (String) -> Unit,
@@ -281,7 +289,7 @@ private fun ConvertContent(
         Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        ConvertTopBar(state.statusSummary, onAddMedia)
+        ConvertTopBar(state.statusSummary, onAddMedia, onOpenHistory, historyCount)
         FilterChipRow(
             counts = state.counts,
             selected = state.filter,
@@ -340,7 +348,12 @@ private fun ConvertContent(
 }
 
 @Composable
-private fun ConvertTopBar(summary: QueueStatusSummary, onAddMedia: () -> Unit) {
+private fun ConvertTopBar(
+    summary: QueueStatusSummary,
+    onAddMedia: () -> Unit,
+    onOpenHistory: () -> Unit,
+    historyCount: Int,
+) {
     val typography = LocalExpressiveTypography.current
     Row(
         modifier = Modifier
@@ -365,6 +378,20 @@ private fun ConvertTopBar(summary: QueueStatusSummary, onAddMedia: () -> Unit) {
                 modifier = Modifier.weight(1f, fill = false),
                 tone = summary.tone.toStatusTone(),
             )
+            IconButton(onClick = onOpenHistory) {
+                BadgedBox(
+                    badge = {
+                        if (historyCount > 0) {
+                            Badge { Text(historyCount.toString()) }
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = FastconvIcons.History,
+                        contentDescription = stringResource(R.string.history_title),
+                    )
+                }
+            }
             // The empty state has its own big action; once the queue is
             // nonempty this is the only in-app way to append media.
             if (summary.totalFiles > 0) {
@@ -522,7 +549,32 @@ private fun Context.toIntakeMedia(uri: Uri): IntakeMedia {
         // Some pickers only grant a transient permission; the URI stays usable
         // for this process, so it is queued anyway.
     }
-    return IntakeMedia(uri = uri.toString(), displayName = queryDisplayName(uri))
+    return IntakeMedia(
+        uri = uri.toString(),
+        displayName = queryDisplayName(uri),
+        sizeBytes = querySize(uri),
+    )
+}
+
+private fun Context.querySize(uri: Uri): Long? = try {
+    contentResolver
+        .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+        ?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                // Providers may report -1 for an unknown size; a negative size
+                // would poison the history entry and make the codec drop it.
+                cursor.getLong(0).takeIf { it >= 0L }
+            } else {
+                null
+            }
+        }
+} catch (_: SecurityException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+} catch (_: UnsupportedOperationException) {
+    // Some providers refuse SIZE queries on tree/collection URIs.
+    null
 }
 
 private fun Context.persistTreePermission(uri: Uri) {
@@ -543,6 +595,9 @@ private fun Context.queryDisplayName(uri: Uri): String? = try {
 } catch (_: SecurityException) {
     null
 } catch (_: IllegalArgumentException) {
+    null
+} catch (_: UnsupportedOperationException) {
+    // Some providers refuse DISPLAY_NAME queries on tree/collection URIs.
     null
 }
 

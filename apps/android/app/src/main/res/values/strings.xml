@@ -34,7 +34,7 @@
     <string name="stack_subtitle">Layer image sequences into one animation or video.</string>
 
     <!-- Settings workspace -->
-    <string name="settings_subtitle">Device, engine and appearance.</string>
+    <string name="settings_subtitle">Device, engine, storage and appearance.</string>
     <string name="settings_appearance">Appearance</string>
     <string name="settings_appearance_subtitle">Theme identity and dark mode</string>
     <string name="settings_theme_dynamic">Dynamic</string>
@@ -49,6 +49,61 @@
     <string name="settings_capabilities_audio">Audio: %1$d in / %2$d out</string>
     <string name="settings_capabilities_video">Video: %1$d decode / %2$d encode codecs</string>
     <string name="settings_capabilities_containers">Containers: %1$s</string>
+
+    <!-- Output & storage -->
+    <string name="settings_output_storage">Output &amp; storage</string>
+    <string name="settings_output_storage_subtitle">Where results land and how name collisions are handled</string>
+    <string name="settings_save_location">Default save location</string>
+    <string name="settings_save_media_store">MediaStore</string>
+    <string name="settings_save_media_store_detail">Pictures, Movies, Music or Downloads by media type</string>
+    <string name="settings_save_custom">Custom folder</string>
+    <string name="settings_save_custom_none">No folder selected</string>
+    <string name="settings_pick_folder">Choose folder</string>
+    <string name="settings_reset_folder">Reset to default</string>
+    <string name="settings_collision">If the name already exists</string>
+    <string name="settings_collision_auto">Auto-number</string>
+    <string name="settings_collision_overwrite">Overwrite</string>
+    <string name="settings_keep_awake">Keep screen awake while converting</string>
+    <string name="settings_keep_awake_detail">Only while a conversion is running</string>
+
+    <!-- Performance & memory -->
+    <string name="settings_performance">Performance &amp; memory</string>
+    <string name="settings_performance_subtitle">Mobile memory budget passed to every conversion</string>
+    <string name="settings_memory_auto">Auto (RAM-aware)</string>
+    <string name="settings_memory_low">Low RAM</string>
+    <string name="settings_memory_high">High throughput</string>
+    <string name="settings_memory_preview">Heavy image workers %1$d · scratch %2$d MiB · frame pool %3$d MiB</string>
+
+    <!-- Hardware & codecs -->
+    <string name="settings_hardware">Hardware &amp; codecs</string>
+    <string name="settings_hardware_subtitle">SoC, MediaCodec and the compiled codec matrix</string>
+    <string name="settings_hardware_toggle">Hardware &amp; Codecs</string>
+    <string name="settings_hardware_expand">Expand hardware details</string>
+    <string name="settings_hardware_collapse">Collapse hardware details</string>
+    <string name="settings_hardware_probing">Probing hardware…</string>
+    <string name="settings_hardware_retry">Retry</string>
+    <string name="settings_hardware_media_codec">Android MediaCodec</string>
+    <string name="settings_hardware_decoders">CPU video decoders</string>
+    <string name="settings_hardware_encoders">CPU video encoders</string>
+    <string name="settings_folder_permission_denied">Folder access could not be kept; choose another folder</string>
+    <string name="settings_hardware_no_media_codec">No MediaCodec backend compiled or detected on this device.</string>
+    <string name="settings_hardware_media_codec_not_detected">MediaCodec is compiled in but no backend was detected on this device.</string>
+    <string name="settings_hardware_matrix">Compiled codec matrix</string>
+    <string name="settings_hardware_none">None</string>
+    <string name="settings_hardware_codecs">%1$s %2$s</string>
+    <string name="settings_hardware_codecs_empty">%1$s none</string>
+
+    <!-- Recent conversions -->
+    <string name="settings_history">Recent conversions</string>
+    <string name="settings_history_detail">%1$d entries kept on this device</string>
+    <string name="settings_history_open">Open history</string>
+    <string name="history_title">Recent conversions</string>
+    <string name="history_subtitle">Completed outputs from this device</string>
+    <string name="history_empty">Nothing converted yet. Finished conversions appear here.</string>
+    <string name="history_clear">Clear all</string>
+    <string name="history_delete">Delete entry</string>
+    <string name="history_saved">Saved %1$d%%</string>
+    <string name="history_grew">Grew %1$d%%</string>
 
     <!-- Convert workspace -->
     <string name="convert_status_empty">No media</string>

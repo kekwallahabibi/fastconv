@@ -29,17 +29,6 @@ sealed interface WorkspaceRunState {
     val isRunning: Boolean get() = this is Running
 }
 
-/** The requested output format of any conversion request. */
-val ConversionRequest.requestedFormat: String?
-    get() = when (this) {
-        is ConversionRequest.ConvertImage -> format
-        is ConversionRequest.ConvertAudio -> format
-        is ConversionRequest.RemuxVideo -> format
-        is ConversionRequest.TranscodeVideo -> format
-        is ConversionRequest.ExtractFrames -> format
-        is ConversionRequest.StackImages -> format
-    }
-
 /** Maps one coordinator state onto the workspace lifecycle. */
 fun ConversionState.toWorkspaceRunState(): WorkspaceRunState = when (this) {
     ConversionState.Idle -> WorkspaceRunState.Idle

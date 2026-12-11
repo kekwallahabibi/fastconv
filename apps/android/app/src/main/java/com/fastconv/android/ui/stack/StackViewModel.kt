@@ -8,10 +8,15 @@ import com.fastconv.android.ConversionRequest
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.MediaRef
 import com.fastconv.android.SafMediaBridge
+import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.HistoryRecorder
+import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.ui.common.toWorkspaceRunState
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
 import com.fastconv.android.ui.sheets.OptionsDraft
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import uniffi.fastconv_ffi.FfiResourceBudget
 
@@ -36,12 +42,40 @@ class StackViewModel(
     val capabilities: FfiCompiledCapabilities,
     private val scope: CoroutineScope,
     private val ownsScope: Boolean = false,
+    outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
+    defaultTarget: (OutputSettings, String?) -> MediaRef? = { _, _ -> null },
+    historyRecorder: HistoryRecorder? = null,
 ) : ViewModel() {
 
-    private val coordinator = com.fastconv.android.ConversionCoordinator(executor, budget, scope)
+    private val coordinator = com.fastconv.android.ConversionCoordinator(
+        executor = executor,
+        budget = budget,
+        scope = scope,
+        onCompleted = { request, outcome -> historyRecorder?.record(request, outcome) },
+    )
     private val items = MutableStateFlow<List<StackItem>>(emptyList())
     private val target = MutableStateFlow<MediaRef?>(null)
     private val options = MutableStateFlow(StackOptions(format = defaultFormat()))
+
+    /**
+     * A user-picked target always wins; until then the automatic target keeps
+     * following both the save-location settings and the output format (a video
+     * container must not resolve to the Images collection). The previous
+     * `if (target.value == null)` froze on the first StateFlow seed emission
+     * and silently ignored the persisted folder that arrived later.
+     */
+    private var userPickedTarget = false
+
+    init {
+        scope.launch {
+            combine(outputSettings, options) { settings, opts -> settings to opts.format }
+                .collect { (settings, format) ->
+                    if (!userPickedTarget) {
+                        target.value = defaultTarget(settings, format)
+                    }
+                }
+        }
+    }
 
     val state: StateFlow<StackScreenState> = combine(
         items,
@@ -127,6 +161,7 @@ class StackViewModel(
     }
 
     fun setTarget(uri: String) {
+        userPickedTarget = true
         target.value = MediaRef(uri)
     }
 
@@ -196,7 +231,7 @@ class StackViewModel(
         if (!snapshot.canStart) return null
         val output = snapshot.target ?: return null
         val format = snapshot.options.format ?: return null
-        val extension = format.trim().lowercase().removePrefix(".")
+        val extension = format.trim().lowercase(Locale.ROOT).removePrefix(".")
         // A SAF tree target exposes no file name; without a clean display name
         // the tree id (which may contain dots) is mistaken for the extension.
         val target = output.copy(displayName = output.displayName ?: "stack.$extension")
@@ -238,6 +273,10 @@ class StackViewModel(
             context: Context,
             engine: FastconvEngine,
             capabilities: FfiCompiledCapabilities,
+            outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
+            budgetProvider: () -> FfiResourceBudget = { engine.deviceResourceBudget() },
+            collisionStrategyProvider: () -> CollisionStrategy = { CollisionStrategy.AUTO_NUMBER },
+            historyRepository: HistoryRepository? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -247,11 +286,26 @@ class StackViewModel(
                 val appContext = context.applicationContext
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
                 return StackViewModel(
-                    executor = SafMediaBridge(appContext, engine),
-                    budget = { engine.deviceResourceBudget() },
+                    executor = SafMediaBridge(
+                        context = appContext,
+                        engine = engine,
+                        collisionStrategy = collisionStrategyProvider,
+                    ),
+                    budget = budgetProvider,
                     capabilities = capabilities,
                     scope = scope,
                     ownsScope = true,
+                    outputSettings = outputSettings,
+                    defaultTarget = { settings, format ->
+                        com.fastconv.android.ui.common.OutputTargets.resolveForOutput(
+                            format = format,
+                            displayName = "stack.${format ?: "out"}",
+                            settings = settings,
+                        )
+                    },
+                    historyRecorder = historyRepository?.let { repository ->
+                        HistoryRecorder(repository, scope)
+                    },
                 ) as T
             }
         }

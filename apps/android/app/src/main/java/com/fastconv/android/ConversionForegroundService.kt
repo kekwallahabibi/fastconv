@@ -11,6 +11,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.fastconv.android.data.HistoryRecorder
+import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.historyPreferencesDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +32,16 @@ import kotlinx.coroutines.launch
 class ConversionForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var engine: NativeFastconvEngine
     private lateinit var coordinator: ConversionCoordinator
+
+    /**
+     * Settings of the latest start intent. The coordinator and the bridge read
+     * them through lambdas because they are created once in [onCreate] while
+     * the values arrive with every [ACTION_START].
+     */
+    @Volatile
+    private var executionSettings: ConversionExecutionSettings? = null
 
     /** Serializes conversion starts with terminal cleanup (see [stopForTerminal]). */
     private val lifecycleLock = Any()
@@ -38,13 +50,25 @@ class ConversionForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val engine = NativeFastconvEngine(applicationContext)
-        val bridge = SafMediaBridge(applicationContext, engine)
+        engine = NativeFastconvEngine(applicationContext)
+        val bridge = SafMediaBridge(
+            context = applicationContext,
+            engine = engine,
+            collisionStrategy = { requireNotNull(executionSettings).collisionStrategy },
+        )
+        // History is recorded here, not in the Activity: the service outlives
+        // its ViewModel, so a finished conversion still leaves one entry even
+        // when the user navigates away mid-run.
+        val historyRecorder = HistoryRecorder(
+            repository = HistoryRepository(applicationContext.historyPreferencesDataStore),
+            scope = serviceScope,
+        )
         coordinator = ConversionCoordinator(
             executor = bridge,
-            budget = engine::deviceResourceBudget,
+            budget = { requireNotNull(executionSettings).budget },
             scope = serviceScope,
             initialState = runtimeState,
+            onCompleted = { request, outcome -> historyRecorder.record(request, outcome) },
         )
         // A previous foreground session may have left a terminal state behind;
         // the coordinator clears it (never an active job) so the collector does
@@ -78,17 +102,35 @@ class ConversionForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            stopSelf(startId)
+            rejectStart(startId)
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_START -> {
                 val request = ConversionRequestIntentCodec.read(intent)
                 if (request == null) {
-                    stopSelf(startId)
+                    rejectStart(startId)
                     return START_NOT_STICKY
                 }
-                handleStart(request, startId)
+                // Settings are part of the start contract: a replayed intent
+                // without them must not silently run with a guessed budget or
+                // naming rule.
+                val settings = ConversionSettingsIntentCodec.read(intent)
+                if (settings == null) {
+                    // The request decoded, so a batch waiting on it must still
+                    // see a terminal state.
+                    rejectStart(
+                        startId,
+                        ConversionState.Failed(
+                            request,
+                            FastconvFailure.Pipeline(
+                                "Conversion service rejected request: missing settings",
+                            ),
+                        ),
+                    )
+                    return START_NOT_STICKY
+                }
+                handleStart(request, settings, startId)
             }
             ACTION_CANCEL -> {
                 // The cancel owns the latest start id: once the active job
@@ -100,12 +142,32 @@ class ConversionForegroundService : Service() {
                     stopSelf(startId)
                 }
             }
-            else -> stopSelf(startId)
+            else -> rejectStart(startId)
         }
         return START_NOT_STICKY
     }
 
-    private fun handleStart(request: ConversionRequest, startId: Int) {
+    /**
+     * Rejects a start command that cannot run a job.
+     *
+     * While another job is active it only records the newest start id: that
+     * job owns the foreground notification and its state must never be
+     * clobbered by a terminal state for the rejected request. Otherwise it
+     * satisfies the `startForegroundService()` contract (startForeground is
+     * mandatory before stopping), publishes [failed] if supplied, and stops.
+     */
+    private fun rejectStart(startId: Int, failed: ConversionState? = null) {
+        synchronized(lifecycleLock) {
+            foregroundStartId = startId
+            if (isActive(coordinator.state.value)) return
+            startForegroundWithType(buildNotification(failed ?: ConversionState.Idle))
+            if (failed != null) runtimeState.value = failed
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+        }
+    }
+
+    private fun handleStart(request: ConversionRequest, settings: ConversionExecutionSettings, startId: Int) {
         synchronized(lifecycleLock) {
             foregroundStartId = startId
             // A second start while a job is active must not replace the live
@@ -113,6 +175,10 @@ class ConversionForegroundService : Service() {
             // duplicate still owns the latest id, so terminal cleanup can stop
             // the service afterwards.
             if (isActive(coordinator.state.value)) return
+            // Assign only after the active-job guard: a rejected duplicate
+            // start must not retarget the running job's budget or collision
+            // strategy at commit time.
+            executionSettings = settings
             startForegroundWithType(buildNotification(ConversionState.Staging(request)))
             if (!coordinator.submit(request)) {
                 // Another job won the submit race and owns the foreground
@@ -252,10 +318,14 @@ class ConversionForegroundService : Service() {
         val state: StateFlow<ConversionState> = runtimeState.asStateFlow()
 
         /** Starts a conversion in the foreground service. */
-        fun start(context: Context, request: ConversionRequest) {
-            val intent = ConversionRequestIntentCodec.write(
-                Intent(context, ConversionForegroundService::class.java).setAction(ACTION_START),
-                request,
+        fun start(context: Context, request: ConversionRequest, settings: ConversionExecutionSettings) {
+            val intent = ConversionSettingsIntentCodec.write(
+                ConversionRequestIntentCodec.write(
+                    Intent(context, ConversionForegroundService::class.java)
+                        .setAction(ACTION_START),
+                    request,
+                ),
+                settings,
             )
             context.startForegroundService(intent)
         }
