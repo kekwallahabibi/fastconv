@@ -8,6 +8,7 @@ import android.provider.OpenableColumns
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import com.fastconv.android.data.CollisionStrategy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -38,6 +39,7 @@ class SafMediaBridge(
     private val engine: FastconvEngine,
     private val stagingRoot: File = File(context.cacheDir, STAGING_DIRECTORY),
     private val maxStagedBytes: Long = DEFAULT_MAX_STAGED_BYTES,
+    private val collisionStrategy: () -> CollisionStrategy = { CollisionStrategy.AUTO_NUMBER },
     private val newJobId: () -> String = { UUID.randomUUID().toString() },
 ) : ConversionMediaExecutor {
 
@@ -126,6 +128,7 @@ class SafMediaBridge(
         val targetUri = Uri.parse(request.target.uri)
         return openDescriptor(sourceUri, "r").use { sourceDescriptor ->
             openDescriptor(targetUri, "rw").use { targetDescriptor ->
+                val sourceSize = sourceDescriptor.statSize.takeIf { it >= 0L }
                 val message = callNative(
                     request = request,
                     sourceEndpoint = FfiMediaEndpoint.Fd(
@@ -142,7 +145,13 @@ class SafMediaBridge(
                     budget = budget,
                     observer = observer,
                 )
-                ConversionOutcome(message, listOf(targetUri.toString()))
+                val outputSize = targetDescriptor.statSize.takeIf { it >= 0L }
+                ConversionOutcome(
+                    message = message,
+                    outputUris = listOf(targetUri.toString()),
+                    outputSizeBytes = outputSize,
+                    sourceSizeBytes = sourceSize,
+                )
             }
         }
     }
@@ -181,9 +190,9 @@ class SafMediaBridge(
             val targetUri = Uri.parse(request.target.uri)
             val targetName = targetDisplayName(request, targetUri)
             val mimeType = mimeTypeFor(formatOf(request), targetName)
-            var written: Uri? = null
+            var written: WrittenDocument? = null
             staging.commit {
-                written = SafTargetWriter(context).writeFile(
+                written = SafTargetWriter(context, collisionStrategy()).writeFile(
                     targetUri,
                     output,
                     targetName,
@@ -191,7 +200,12 @@ class SafMediaBridge(
                     observer::isCancelled,
                 )
             }
-            ConversionOutcome(message, listOfNotNull(written?.toString()))
+            ConversionOutcome(
+                message = message,
+                outputUris = listOfNotNull(written?.uri?.toString()),
+                outputSizeBytes = written?.sizeBytes,
+                sourceSizeBytes = input.length(),
+            )
         }
     }
 
@@ -231,16 +245,21 @@ class SafMediaBridge(
                 ?.sortedBy { it.name }
                 .orEmpty()
             val format = formatOf(request)
-            var written: List<Uri> = emptyList()
+            var written: List<WrittenDocument> = emptyList()
             staging.commit {
-                written = SafTargetWriter(context).writeDirectory(
+                written = SafTargetWriter(context, collisionStrategy()).writeDirectory(
                     Uri.parse(request.target.uri),
                     frames,
                     { file -> mimeTypeFor(format, file.name) },
                     observer::isCancelled,
                 )
             }
-            ConversionOutcome(message, written.map { it.toString() })
+            ConversionOutcome(
+                message = message,
+                outputUris = written.map { it.uri.toString() },
+                outputSizeBytes = written.sumOf { it.sizeBytes },
+                sourceSizeBytes = input.length(),
+            )
         }
     }
 
@@ -282,9 +301,9 @@ class SafMediaBridge(
             val targetUri = Uri.parse(request.target.uri)
             val targetName = targetDisplayName(request, targetUri)
             val mimeType = mimeTypeFor(formatOf(request), targetName)
-            var written: Uri? = null
+            var written: WrittenDocument? = null
             staging.commit {
-                written = SafTargetWriter(context).writeFile(
+                written = SafTargetWriter(context, collisionStrategy()).writeFile(
                     targetUri,
                     output,
                     targetName,
@@ -292,7 +311,12 @@ class SafMediaBridge(
                     observer::isCancelled,
                 )
             }
-            ConversionOutcome(message, listOfNotNull(written?.toString()))
+            ConversionOutcome(
+                message = message,
+                outputUris = listOfNotNull(written?.uri?.toString()),
+                outputSizeBytes = written?.sizeBytes,
+                sourceSizeBytes = stagedSources.sumOf { File(it).length() },
+            )
         }
     }
 

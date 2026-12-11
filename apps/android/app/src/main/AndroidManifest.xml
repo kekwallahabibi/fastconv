@@ -46,6 +46,18 @@
             android:name=".ConversionForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Outputs opened/shared from the history can be plain files; the
+             provider turns them into readable content URIs for other apps. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

@@ -1,0 +1,233 @@
+package com.fastconv.android.ui.settings
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import com.fastconv.android.FastconvEngine
+import com.fastconv.android.FastconvFailure
+import com.fastconv.android.data.AppPreferences
+import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.DarkThemePreference
+import com.fastconv.android.data.MemoryBudget
+import com.fastconv.android.data.MemoryPreset
+import com.fastconv.android.data.OutputSettings
+import com.fastconv.android.data.SaveLocationMode
+import com.fastconv.android.data.ThemeMode
+import com.fastconv.android.data.ThemePreferences
+import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.data.appPreferencesDataStore
+import com.fastconv.android.data.themePreferencesDataStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import uniffi.fastconv_ffi.FfiHardwareInfo
+import uniffi.fastconv_ffi.FfiResourceBudget
+
+/** Result of probing the native engine for the Hardware & Codecs card. */
+sealed interface HardwareInspectorState {
+    /** Not probed yet (the card is collapsed or just opened). */
+    data object Idle : HardwareInspectorState
+
+    data object Loading : HardwareInspectorState
+
+    data class Ready(
+        val hardware: FfiHardwareInfo,
+        val capabilities: FfiCompiledCapabilities,
+    ) : HardwareInspectorState
+
+    data class Failed(val message: String) : HardwareInspectorState
+}
+
+/**
+ * Probes hardware information and compiled capabilities off the main thread.
+ *
+ * Both FFI calls touch `/proc` and device files on Android, so they run on
+ * [dispatcher]; the injectable dispatcher keeps the state machine testable on
+ * the JVM.
+ */
+class HardwareInspector(
+    private val engine: FastconvEngine,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    suspend fun inspect(): HardwareInspectorState = withContext(dispatcher) {
+        try {
+            HardwareInspectorState.Ready(
+                hardware = engine.probeHardware(),
+                capabilities = engine.compiledCapabilities(),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: FastconvFailure) {
+            HardwareInspectorState.Failed(failure.message ?: failure.toString())
+        } catch (error: Exception) {
+            // A provider/driver bug must not take the settings screen down:
+            // surface it as a retryable error state instead.
+            HardwareInspectorState.Failed(error.message ?: error.toString())
+        }
+    }
+}
+
+/** Everything the Settings screen renders from one snapshot. */
+data class SettingsUiState(
+    /** False until the first persisted snapshot arrived. */
+    val loaded: Boolean = false,
+    val theme: ThemeSettings = ThemeSettings(),
+    val output: OutputSettings = OutputSettings(),
+    /** Card preview of the budget the current preset resolves to. */
+    val budgetPreview: FfiResourceBudget? = null,
+    val hardware: HardwareInspectorState = HardwareInspectorState.Idle,
+)
+
+/**
+ * Settings state holder.
+ *
+ * One [StateFlow] combines the theme preferences, the output/performance
+ * preferences, the resolved budget preview and the lazily probed hardware
+ * snapshot, so the screen renders a single source of truth. Writes go straight
+ * to the DataStore-backed preference classes.
+ */
+class SettingsViewModel(
+    private val themePreferences: ThemePreferences,
+    private val appPreferences: AppPreferences,
+    private val engine: FastconvEngine,
+    private val hardwareInspector: HardwareInspector,
+    private val scope: CoroutineScope,
+    private val ownsScope: Boolean = false,
+    /** Dispatcher for the budget preview; tests inject their scheduler. */
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : ViewModel() {
+
+    private val hardwareRefreshes = MutableStateFlow<Int?>(null)
+
+    /**
+     * Hardware is probed lazily: collapsing the card never pays for it, and a
+     * retry increments [hardwareRefreshes] to run the probe again.
+     */
+    private val hardwareState: Flow<HardwareInspectorState> = hardwareRefreshes.flatMapLatest { generation ->
+        if (generation == null) {
+            flowOf<HardwareInspectorState>(HardwareInspectorState.Idle)
+        } else {
+            flow<HardwareInspectorState> {
+                emit(HardwareInspectorState.Loading)
+                emit(hardwareInspector.inspect())
+            }
+        }
+    }
+
+    private val budgetPreview: Flow<FfiResourceBudget> = appPreferences.settings
+        .map { settings -> MemoryBudget.resolve(settings.memoryPreset, engine) }
+        .flowOn(ioDispatcher)
+
+    /** Plain settings snapshot for wiring converters and the theme. */
+    val outputSettings: StateFlow<OutputSettings> = appPreferences.settings.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = OutputSettings(),
+    )
+
+    val uiState: StateFlow<SettingsUiState> = combine(
+        themePreferences.settings,
+        appPreferences.settings,
+        hardwareState,
+        budgetPreview,
+    ) { theme, output, hardware, budget ->
+        SettingsUiState(
+            loaded = true,
+            theme = theme,
+            output = output,
+            budgetPreview = budget,
+            hardware = hardware,
+        )
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = SettingsUiState(),
+    )
+
+    /** Budget the current preset resolves to right now, read at conversion time. */
+    fun currentBudget(): FfiResourceBudget =
+        MemoryBudget.resolve(outputSettings.value.memoryPreset, engine)
+
+    fun currentCollisionStrategy(): CollisionStrategy = outputSettings.value.collisionStrategy
+
+    fun setThemeMode(mode: ThemeMode) {
+        scope.launch { themePreferences.setThemeMode(mode) }
+    }
+
+    fun setDarkPreference(preference: DarkThemePreference) {
+        scope.launch { themePreferences.setDarkThemePreference(preference) }
+    }
+
+    fun setSaveLocationMode(mode: SaveLocationMode) {
+        scope.launch { appPreferences.setSaveLocationMode(mode) }
+    }
+
+    fun setCustomFolder(uri: String, name: String?) {
+        scope.launch { appPreferences.setCustomFolder(uri, name) }
+    }
+
+    fun resetCustomFolder() {
+        scope.launch { appPreferences.clearCustomFolder() }
+    }
+
+    fun setCollisionStrategy(strategy: CollisionStrategy) {
+        scope.launch { appPreferences.setCollisionStrategy(strategy) }
+    }
+
+    fun setKeepScreenAwake(enabled: Boolean) {
+        scope.launch { appPreferences.setKeepScreenAwake(enabled) }
+    }
+
+    fun setMemoryPreset(preset: MemoryPreset) {
+        scope.launch { appPreferences.setMemoryPreset(preset) }
+    }
+
+    /** Re-runs the hardware probe after a failure or a device change. */
+    fun refreshHardware() {
+        hardwareRefreshes.update { current -> (current ?: 0) + 1 }
+    }
+
+    override fun onCleared() {
+        if (ownsScope) scope.cancel()
+    }
+
+    companion object {
+        fun factory(context: Context, engine: FastconvEngine): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    require(modelClass.isAssignableFrom(SettingsViewModel::class.java)) {
+                        "Unknown ViewModel class: ${modelClass.name}"
+                    }
+                    val appContext = context.applicationContext
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+                    return SettingsViewModel(
+                        themePreferences = ThemePreferences(appContext.themePreferencesDataStore),
+                        appPreferences = AppPreferences(appContext.appPreferencesDataStore),
+                        engine = engine,
+                        hardwareInspector = HardwareInspector(engine),
+                        scope = scope,
+                        ownsScope = true,
+                    ) as T
+                }
+            }
+    }
+}

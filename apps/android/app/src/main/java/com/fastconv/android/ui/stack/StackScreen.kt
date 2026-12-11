@@ -55,7 +55,7 @@ import com.fastconv.android.R
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.openOutput
-import com.fastconv.android.ui.common.requestedFormat
+import com.fastconv.android.requestedFormat
 import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar

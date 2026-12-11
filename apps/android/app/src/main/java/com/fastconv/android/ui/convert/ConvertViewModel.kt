@@ -3,9 +3,15 @@ package com.fastconv.android.ui.convert
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.fastconv.android.ConversionExecutionSettings
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.MediaRef
 import com.fastconv.android.SafMediaBridge
+import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.HistoryRecorder
+import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.OutputSettings
+import com.fastconv.android.ui.common.OutputTargets
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +24,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import uniffi.fastconv_ffi.FfiResourceBudget
 
 /**
  * Thin Android lifecycle adapter around [ConvertBatchCoordinator].
@@ -32,6 +39,9 @@ class ConvertViewModel(
     private val scope: CoroutineScope,
     private val outputTarget: MutableStateFlow<MediaRef?>,
     private val options: MutableStateFlow<ConvertOptions>,
+    private val outputSettings: StateFlow<OutputSettings>,
+    /** Short label of the automatic target, or null when none resolves. */
+    private val automaticOutputLabel: (OutputSettings) -> String?,
     val capabilities: FfiCompiledCapabilities,
     private val ownsScope: Boolean = false,
 ) : ViewModel() {
@@ -39,13 +49,15 @@ class ConvertViewModel(
     private val filter = MutableStateFlow(ConvertFilter.ALL)
 
     val state: StateFlow<ConvertScreenState> = combine(
-        store.state,
-        filter,
-        coordinator.batch,
-        outputTarget,
-        options,
-    ) { queue, activeFilter, batch, target, currentOptions ->
+        combine(store.state, filter, coordinator.batch) { queue, activeFilter, batch ->
+            Triple(queue, activeFilter, batch)
+        },
+        combine(outputTarget, options, outputSettings) { target, currentOptions, settings ->
+            Triple(target, currentOptions, settings)
+        },
+    ) { (queue, activeFilter, batch), (target, currentOptions, settings) ->
         convertScreenState(queue, activeFilter, batch, target, currentOptions).copy(
+            automaticOutputLabel = if (target == null) automaticOutputLabel(settings) else null,
             hasAudioExtractionWarning = TargetFormatResolver.shouldWarnAudioExtraction(
                 jobs = queue.jobs,
                 pendingFormat = null,
@@ -62,6 +74,11 @@ class ConvertViewModel(
             outputTarget = outputTarget.value,
             options = options.value,
         ).copy(
+            automaticOutputLabel = if (outputTarget.value == null) {
+                automaticOutputLabel(outputSettings.value)
+            } else {
+                null
+            },
             hasAudioExtractionWarning = TargetFormatResolver.shouldWarnAudioExtraction(
                 jobs = store.current.jobs,
                 pendingFormat = null,
@@ -130,6 +147,10 @@ class ConvertViewModel(
             context: Context,
             engine: FastconvEngine,
             capabilities: FfiCompiledCapabilities,
+            outputSettings: StateFlow<OutputSettings>,
+            budgetProvider: () -> FfiResourceBudget,
+            collisionStrategyProvider: () -> CollisionStrategy,
+            historyRepository: HistoryRepository? = null,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -139,21 +160,45 @@ class ConvertViewModel(
                     }
                     val appContext = context.applicationContext
                     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-                    val bridge = SafMediaBridge(appContext, engine)
+                    val historyRecorder = historyRepository?.let { repository ->
+                        HistoryRecorder(repository, scope)
+                    }
+                    val bridge = SafMediaBridge(
+                        context = appContext,
+                        engine = engine,
+                        collisionStrategy = collisionStrategyProvider,
+                    )
                     val prober = MediaProber { uri, displayName ->
                         bridge.probeMedia(MediaRef(uri, displayName))
                     }
                     val store = ConvertQueueStore()
-                    val outputTarget = MutableStateFlow(defaultOutputTarget())
+                    val outputTarget = MutableStateFlow<MediaRef?>(null)
                     val options = MutableStateFlow(ConvertOptions())
                     val coordinator = ConvertBatchCoordinator(
                         scope = scope,
                         prober = prober,
-                        driver = ForegroundServiceDriver(appContext),
+                        driver = ForegroundServiceDriver(appContext) {
+                            ConversionExecutionSettings(
+                                budget = budgetProvider(),
+                                collisionStrategy = collisionStrategyProvider(),
+                            )
+                        },
                         store = store,
                         capabilities = { capabilities },
-                        targetProvider = { outputTarget.value },
+                        targetProvider = { job ->
+                            outputTarget.value ?: OutputTargets.resolve(
+                                kind = job.kind,
+                                settings = outputSettings.value,
+                            )
+                        },
                         optionsProvider = { options.value },
+                        onCompleted = { job, request, outcome ->
+                            historyRecorder?.record(
+                                request = request,
+                                outcome = outcome,
+                                sourceFormat = job.sourceFormat,
+                            )
+                        },
                     )
                     return ConvertViewModel(
                         coordinator = coordinator,
@@ -161,6 +206,14 @@ class ConvertViewModel(
                         scope = scope,
                         outputTarget = outputTarget,
                         options = options,
+                        outputSettings = outputSettings,
+                        automaticOutputLabel = { settings ->
+                            if (OutputTargets.isAvailable(settings)) {
+                                OutputTargets.label(settings)
+                            } else {
+                                null
+                            }
+                        },
                         capabilities = capabilities,
                         ownsScope = true,
                     ) as T

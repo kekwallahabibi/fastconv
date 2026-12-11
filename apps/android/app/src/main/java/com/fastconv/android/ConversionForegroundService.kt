@@ -29,7 +29,16 @@ import kotlinx.coroutines.launch
 class ConversionForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var engine: NativeFastconvEngine
     private lateinit var coordinator: ConversionCoordinator
+
+    /**
+     * Settings of the latest start intent. The coordinator and the bridge read
+     * them through lambdas because they are created once in [onCreate] while
+     * the values arrive with every [ACTION_START].
+     */
+    @Volatile
+    private var executionSettings: ConversionExecutionSettings? = null
 
     /** Serializes conversion starts with terminal cleanup (see [stopForTerminal]). */
     private val lifecycleLock = Any()
@@ -38,11 +47,15 @@ class ConversionForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val engine = NativeFastconvEngine(applicationContext)
-        val bridge = SafMediaBridge(applicationContext, engine)
+        engine = NativeFastconvEngine(applicationContext)
+        val bridge = SafMediaBridge(
+            context = applicationContext,
+            engine = engine,
+            collisionStrategy = { requireNotNull(executionSettings).collisionStrategy },
+        )
         coordinator = ConversionCoordinator(
             executor = bridge,
-            budget = engine::deviceResourceBudget,
+            budget = { requireNotNull(executionSettings).budget },
             scope = serviceScope,
             initialState = runtimeState,
         )
@@ -88,6 +101,15 @@ class ConversionForegroundService : Service() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                // Settings are part of the start contract: a replayed intent
+                // without them must not silently run with a guessed budget or
+                // naming rule.
+                val settings = ConversionSettingsIntentCodec.read(intent)
+                if (settings == null) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                executionSettings = settings
                 handleStart(request, startId)
             }
             ACTION_CANCEL -> {
@@ -252,10 +274,14 @@ class ConversionForegroundService : Service() {
         val state: StateFlow<ConversionState> = runtimeState.asStateFlow()
 
         /** Starts a conversion in the foreground service. */
-        fun start(context: Context, request: ConversionRequest) {
-            val intent = ConversionRequestIntentCodec.write(
-                Intent(context, ConversionForegroundService::class.java).setAction(ACTION_START),
-                request,
+        fun start(context: Context, request: ConversionRequest, settings: ConversionExecutionSettings) {
+            val intent = ConversionSettingsIntentCodec.write(
+                ConversionRequestIntentCodec.write(
+                    Intent(context, ConversionForegroundService::class.java)
+                        .setAction(ACTION_START),
+                    request,
+                ),
+                settings,
             )
             context.startForegroundService(intent)
         }

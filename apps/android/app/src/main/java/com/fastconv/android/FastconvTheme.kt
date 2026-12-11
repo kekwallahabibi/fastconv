@@ -35,6 +35,7 @@ import com.fastconv.android.ui.theme.LocalThemeMode
 import com.fastconv.android.ui.theme.ResolvedThemeSpec
 import com.fastconv.android.ui.theme.SleekDarkColorScheme
 import com.fastconv.android.ui.theme.SleekWhiteColorScheme
+import com.fastconv.android.ui.theme.rememberAnimatedColorScheme
 import com.fastconv.android.ui.theme.rememberReducedMotion
 import com.fastconv.android.ui.theme.resolveTheme
 
@@ -53,16 +54,34 @@ fun FastconvTheme(
     themeSettings: ThemeSettings = ThemeSettings(),
     content: @Composable () -> Unit,
 ) {
+    // Provided before anything else so every animated decision below (and in
+    // the app's screens) can read the same LocalReducedMotion value.
+    val reducedMotion = rememberReducedMotion()
+    CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
+        FastconvThemeBody(themeSettings = themeSettings, content = content)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun FastconvThemeBody(
+    themeSettings: ThemeSettings,
+    content: @Composable () -> Unit,
+) {
     val context = LocalContext.current
     val isInspectionMode = LocalInspectionMode.current
+    val reducedMotion = LocalReducedMotion.current
     val resolved = resolveTheme(
         settings = themeSettings,
         systemDark = isSystemInDarkTheme(),
         sdkInt = Build.VERSION.SDK_INT,
     )
-    val colorScheme = remember(context, resolved, isInspectionMode) {
-        resolveColorScheme(context, resolved, isInspectionMode)
-    }
+    val colorScheme = rememberAnimatedColorScheme(
+        target = remember(context, resolved, isInspectionMode) {
+            resolveColorScheme(context, resolved, isInspectionMode)
+        },
+        animate = !reducedMotion,
+    )
     val baseSemanticColors = if (resolved.effectiveDark) DarkSemanticColors else LightSemanticColors
     // Dynamic schemes own the error roles, so keep the semantic error tokens in
     // sync with whatever color scheme is actually active.
@@ -74,7 +93,6 @@ fun FastconvTheme(
             onErrorContainer = colorScheme.onErrorContainer,
         )
     }
-    val reducedMotion = rememberReducedMotion()
     val shapes = remember { ExpressiveShapes.Default }
     val typography = remember { ExpressiveTypography.Default }
     val activity = remember(context) { context.findComponentActivity() }
@@ -93,7 +111,6 @@ fun FastconvTheme(
         LocalExpressiveShapes provides shapes,
         LocalExpressiveTypography provides typography,
         LocalThemeMode provides themeSettings.mode,
-        LocalReducedMotion provides reducedMotion,
     ) {
         MaterialExpressiveTheme(
             colorScheme = colorScheme,

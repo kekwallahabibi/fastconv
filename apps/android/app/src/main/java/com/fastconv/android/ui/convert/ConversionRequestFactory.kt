@@ -26,7 +26,7 @@ object ConversionRequestFactory {
         val format = job.targetFormat ?: return null
         val kind = job.kind ?: return null
         if (job.probe !is ProbeState.Ready) return null
-        val source = MediaRef(uri = job.uri, displayName = job.displayName)
+        val source = MediaRef(uri = job.uri, displayName = job.displayName, sizeBytes = job.sourceSizeBytes)
         val targetRef = target.copy(displayName = target.displayName ?: outputName(job, format))
         return when (kind) {
             MediaKind.IMAGE -> {

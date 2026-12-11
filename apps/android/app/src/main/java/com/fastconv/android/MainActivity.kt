@@ -8,17 +8,24 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fastconv.android.data.AppPreferences
 import com.fastconv.android.data.ThemePreferences
+import com.fastconv.android.data.appPreferencesDataStore
 import com.fastconv.android.data.themePreferencesDataStore
 import com.fastconv.android.ui.convert.IntakeMedia
 import com.fastconv.android.ui.convert.SharedIntake
@@ -64,6 +71,7 @@ class MainActivity : ComponentActivity() {
         // Edge-to-edge (including the system bar icon contrast) is applied by
         // FastconvTheme once the resolved light/dark scheme is known.
         val themePreferences = ThemePreferences(applicationContext.themePreferencesDataStore)
+        val appPreferences = AppPreferences(applicationContext.appPreferencesDataStore)
         setContent {
             // Unloaded is a distinct state: rendering with defaults first would
             // flash the wrong theme (and system bar contrast) when the saved
@@ -71,21 +79,32 @@ class MainActivity : ComponentActivity() {
             val themeSettings by themePreferences.settings.collectAsStateWithLifecycle(
                 initialValue = null,
             )
+            val outputSettings by appPreferences.settings.collectAsStateWithLifecycle(
+                initialValue = null,
+            )
+            // The shell reports whether a conversion is running; the flag is
+            // only held while the toggle is on and work is actually active, so
+            // an idle app never keeps the screen on.
+            var conversionActive by remember { mutableStateOf(false) }
+            val keepScreenOn = outputSettings?.keepScreenAwake == true && conversionActive
+            LaunchedEffect(keepScreenOn) {
+                if (keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+            DisposableEffect(Unit) {
+                onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
             themeSettings?.let { settings ->
                 FastconvTheme(themeSettings = settings) {
-                    val scope = rememberCoroutineScope()
                     val intake by shareIntake.intake.collectAsStateWithLifecycle()
                     AdaptiveNavigationShell(
                         engine = engine,
-                        themeSettings = settings,
-                        onThemeModeSelected = { mode ->
-                            scope.launch { themePreferences.setThemeMode(mode) }
-                        },
-                        onDarkPreferenceSelected = { preference ->
-                            scope.launch { themePreferences.setDarkThemePreference(preference) }
-                        },
                         sharedIntake = intake,
                         onSharedIntakeConsumed = { count -> shareIntake.consume(count) },
+                        onConversionActiveChanged = { active -> conversionActive = active },
                     )
                 }
             }

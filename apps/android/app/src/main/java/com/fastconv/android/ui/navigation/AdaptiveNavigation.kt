@@ -19,15 +19,22 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -36,20 +43,22 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.R
-import com.fastconv.android.data.DarkThemePreference
-import com.fastconv.android.data.ThemeMode
-import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.historyPreferencesDataStore
 import com.fastconv.android.ui.convert.ConvertRoute
 import com.fastconv.android.ui.convert.ConvertViewModel
 import com.fastconv.android.ui.convert.SharedIntake
 import com.fastconv.android.ui.frames.FramesRoute
 import com.fastconv.android.ui.frames.FramesViewModel
+import com.fastconv.android.ui.history.HistorySheet
 import com.fastconv.android.ui.icons.FastconvIcons
 import com.fastconv.android.ui.settings.SettingsScreen
+import com.fastconv.android.ui.settings.SettingsViewModel
 import com.fastconv.android.ui.stack.StackRoute
 import com.fastconv.android.ui.stack.StackViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
@@ -69,20 +78,19 @@ private enum class FastconvDestination(
  * Adaptive M3 Expressive shell.
  *
  * Compact widths get a [NavigationBar], medium/expanded widths a
- * [NavigationRail]. The [ConvertViewModel] is created here, outside the
- * [NavHost], so the queue survives every tab switch; each destination is
- * restored with `saveState`/`restoreState`.
+ * [NavigationRail]. The workspace ViewModels are created here, outside the
+ * [NavHost], so queue, picked media and in-flight runs survive every tab
+ * switch; each destination is restored with `saveState`/`restoreState`.
  */
 @Composable
 fun AdaptiveNavigationShell(
     engine: FastconvEngine,
-    themeSettings: ThemeSettings,
-    onThemeModeSelected: (ThemeMode) -> Unit,
-    onDarkPreferenceSelected: (DarkThemePreference) -> Unit,
     sharedIntake: SharedIntake,
     onSharedIntakeConsumed: (Int) -> Unit,
+    onConversionActiveChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val appContext = context.applicationContext
     // Loading the native library can fail on an unsupported device: resolve
     // capabilities with the previous home screen's error fallback instead of
     // letting the failure escape composition.
@@ -118,17 +126,77 @@ fun AdaptiveNavigationShell(
         }
         return
     }
+    val compiled = capabilities.getOrThrow()
+
+    val settingsViewModel: SettingsViewModel = viewModel(
+        factory = SettingsViewModel.factory(context, engine),
+    )
+    val settings by settingsViewModel.uiState.collectAsStateWithLifecycle()
+    val outputSettings = settingsViewModel.outputSettings
+
+    val historyRepository = remember(appContext) {
+        HistoryRepository(appContext.historyPreferencesDataStore)
+    }
+    val history by historyRepository.entries.collectAsStateWithLifecycle(
+        initialValue = emptyList(),
+    )
+    val historyScope = rememberCoroutineScope()
+    var showHistory by rememberSaveable { mutableStateOf(false) }
+
+    // Every converter reads the current preset at run time, so switching it in
+    // Settings applies to the next conversion without recreating anything.
+    val budgetProvider = { settingsViewModel.currentBudget() }
+    val collisionProvider = { settingsViewModel.currentCollisionStrategy() }
+
     val convertViewModel: ConvertViewModel = viewModel(
-        factory = ConvertViewModel.factory(context, engine, capabilities.getOrThrow()),
+        factory = ConvertViewModel.factory(
+            context = context,
+            engine = engine,
+            capabilities = compiled,
+            outputSettings = outputSettings,
+            budgetProvider = budgetProvider,
+            collisionStrategyProvider = collisionProvider,
+            historyRepository = historyRepository,
+        ),
     )
     // Hoisted alongside Convert so both workspaces keep their picked media,
     // options and in-flight run across tab switches.
     val framesViewModel: FramesViewModel = viewModel(
-        factory = FramesViewModel.factory(context, engine, capabilities.getOrThrow()),
+        factory = FramesViewModel.factory(
+            context = context,
+            engine = engine,
+            capabilities = compiled,
+            outputSettings = outputSettings,
+            budgetProvider = budgetProvider,
+            collisionStrategyProvider = collisionProvider,
+            historyRepository = historyRepository,
+        ),
     )
     val stackViewModel: StackViewModel = viewModel(
-        factory = StackViewModel.factory(context, engine, capabilities.getOrThrow()),
+        factory = StackViewModel.factory(
+            context = context,
+            engine = engine,
+            capabilities = compiled,
+            outputSettings = outputSettings,
+            budgetProvider = budgetProvider,
+            collisionStrategyProvider = collisionProvider,
+            historyRepository = historyRepository,
+        ),
     )
+
+    // Keep-screen-awake is an Activity concern: report whether any workspace is
+    // converting and let MainActivity combine it with the persisted toggle.
+    val convertState by convertViewModel.state.collectAsStateWithLifecycle()
+    val framesState by framesViewModel.state.collectAsStateWithLifecycle()
+    val stackState by stackViewModel.state.collectAsStateWithLifecycle()
+    val converting = convertState.canCancel || framesState.run.isRunning || stackState.run.isRunning
+    LaunchedEffect(converting) {
+        onConversionActiveChanged(converting)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onConversionActiveChanged(false) }
+    }
+
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: FastconvDestination.CONVERT.route
@@ -211,6 +279,8 @@ fun AdaptiveNavigationShell(
                             viewModel = convertViewModel,
                             sharedIntake = sharedIntake,
                             onSharedIntakeConsumed = onSharedIntakeConsumed,
+                            historyCount = history.size,
+                            onOpenHistory = { showHistory = true },
                         )
                     }
                     composable(FastconvDestination.FRAMES.route) {
@@ -221,14 +291,35 @@ fun AdaptiveNavigationShell(
                     }
                     composable(FastconvDestination.SETTINGS.route) {
                         SettingsScreen(
-                            engine = engine,
-                            themeSettings = themeSettings,
-                            onThemeModeSelected = onThemeModeSelected,
-                            onDarkPreferenceSelected = onDarkPreferenceSelected,
+                            state = settings,
+                            historyCount = history.size,
+                            onThemeModeSelected = settingsViewModel::setThemeMode,
+                            onDarkPreferenceSelected = settingsViewModel::setDarkPreference,
+                            onSaveLocationSelected = settingsViewModel::setSaveLocationMode,
+                            onCustomFolderPicked = settingsViewModel::setCustomFolder,
+                            onResetCustomFolder = settingsViewModel::resetCustomFolder,
+                            onCollisionStrategySelected = settingsViewModel::setCollisionStrategy,
+                            onKeepScreenAwakeChanged = settingsViewModel::setKeepScreenAwake,
+                            onMemoryPresetSelected = settingsViewModel::setMemoryPreset,
+                            onRefreshHardware = settingsViewModel::refreshHardware,
+                            onOpenHistory = { showHistory = true },
                         )
                     }
                 }
             }
         }
+    }
+
+    if (showHistory) {
+        HistorySheet(
+            entries = history,
+            onDismiss = { showHistory = false },
+            onDelete = { id ->
+                historyScope.launch { historyRepository.delete(id) }
+            },
+            onClear = {
+                historyScope.launch { historyRepository.clear() }
+            },
+        )
     }
 }

@@ -71,6 +71,8 @@ data class ConvertJob(
     val streams: UInt = 0u,
     val probe: ProbeState = ProbeState.Pending,
     val targetFormat: String? = null,
+    /** Source document size from intake, when the provider exposed it. */
+    val sourceSizeBytes: Long? = null,
     val status: JobStatus = JobStatus.QUEUED,
     val progress: ConversionProgress = ConversionProgress(),
     val failureReason: String? = null,
@@ -209,6 +211,8 @@ data class ConvertScreenState(
     val filter: ConvertFilter = ConvertFilter.ALL,
     val batch: ConvertBatchState = ConvertBatchState.IDLE,
     val outputTarget: MediaRef? = null,
+    /** Label of the automatic target when no explicit one is picked. */
+    val automaticOutputLabel: String? = null,
     val options: ConvertOptions = ConvertOptions(),
     /**
      * True when a visible or queued video job targets an audio-extraction
@@ -242,7 +246,7 @@ data class ConvertScreenState(
 
     val canStart: Boolean
         get() = batch == ConvertBatchState.IDLE &&
-            outputTarget != null &&
+            (outputTarget != null || automaticOutputLabel != null) &&
             jobs.any { it.status == JobStatus.QUEUED && it.isProbeReady }
 
     val canCancel: Boolean get() = batch != ConvertBatchState.IDLE || activeJobs.isNotEmpty()

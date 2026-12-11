@@ -113,7 +113,12 @@ fun ConvertActionDock(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = state.canCancel || state.canStart,
                 )
-                if (!state.canCancel && state.outputTarget == null && state.jobs.isNotEmpty()) {
+                if (
+                    !state.canCancel &&
+                    state.outputTarget == null &&
+                    state.automaticOutputLabel == null &&
+                    state.jobs.isNotEmpty()
+                ) {
                     Text(
                         text = stringResource(R.string.convert_output_missing),
                         style = MaterialTheme.typography.bodySmall,

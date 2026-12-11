@@ -51,6 +51,8 @@ class FakeFastconvEngine(
         height = 16u,
     ),
     var failure: FastconvFailure? = null,
+    /** Failure thrown by the hardware/capability probes (settings card tests). */
+    var hardwareFailure: FastconvFailure? = null,
 ) : FastconvEngine {
 
     /** Names of the engine calls in invocation order. */
@@ -58,11 +60,13 @@ class FakeFastconvEngine(
 
     override fun compiledCapabilities(): FfiCompiledCapabilities {
         calls += "compiledCapabilities"
+        hardwareFailure?.let { throw it }
         return capabilities
     }
 
     override fun probeHardware(): FfiHardwareInfo {
         calls += "probeHardware"
+        hardwareFailure?.let { throw it }
         return hardware
     }
 

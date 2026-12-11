@@ -8,6 +8,10 @@ import com.fastconv.android.ConversionRequest
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.MediaRef
 import com.fastconv.android.SafMediaBridge
+import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.HistoryRecorder
+import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.ui.common.toWorkspaceRunState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import uniffi.fastconv_ffi.FfiResourceBudget
 
@@ -36,12 +41,33 @@ class FramesViewModel(
     val capabilities: FfiCompiledCapabilities,
     private val scope: CoroutineScope,
     private val ownsScope: Boolean = false,
+    outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
+    defaultOutputDirectory: (OutputSettings) -> MediaRef? = { null },
+    historyRecorder: HistoryRecorder? = null,
 ) : ViewModel() {
 
-    private val coordinator = com.fastconv.android.ConversionCoordinator(executor, budget, scope)
+    private val coordinator = com.fastconv.android.ConversionCoordinator(
+        executor = executor,
+        budget = budget,
+        scope = scope,
+        onCompleted = { request, outcome -> historyRecorder?.record(request, outcome) },
+    )
     private val source = MutableStateFlow<MediaRef?>(null)
     private val outputDirectory = MutableStateFlow<MediaRef?>(null)
     private val options = MutableStateFlow(FramesOptions(format = defaultFormat()))
+
+    init {
+        // Follow the default save location until the user picks a folder.
+        scope.launch {
+            outputSettings.collect { settings ->
+                if (outputDirectory.value == null) {
+                    defaultOutputDirectory(settings)?.let { directory ->
+                        outputDirectory.value = directory
+                    }
+                }
+            }
+        }
+    }
 
     val state: StateFlow<FramesScreenState> = combine(
         source,
@@ -146,6 +172,10 @@ class FramesViewModel(
             context: Context,
             engine: FastconvEngine,
             capabilities: FfiCompiledCapabilities,
+            outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
+            budgetProvider: () -> FfiResourceBudget = { engine.deviceResourceBudget() },
+            collisionStrategyProvider: () -> CollisionStrategy = { CollisionStrategy.AUTO_NUMBER },
+            historyRepository: HistoryRepository? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -155,11 +185,29 @@ class FramesViewModel(
                 val appContext = context.applicationContext
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
                 return FramesViewModel(
-                    executor = SafMediaBridge(appContext, engine),
-                    budget = { engine.deviceResourceBudget() },
+                    executor = SafMediaBridge(
+                        context = appContext,
+                        engine = engine,
+                        collisionStrategy = collisionStrategyProvider,
+                    ),
+                    budget = budgetProvider,
                     capabilities = capabilities,
                     scope = scope,
                     ownsScope = true,
+                    outputSettings = outputSettings,
+                    // Frame extraction writes a directory: only a persisted
+                    // custom folder can be its default target.
+                    defaultOutputDirectory = { settings ->
+                        settings.customFolderUri
+                            ?.takeIf {
+                                settings.effectiveSaveLocation ==
+                                    com.fastconv.android.data.SaveLocationMode.CUSTOM_FOLDER
+                            }
+                            ?.let { uri -> MediaRef(uri) }
+                    },
+                    historyRecorder = historyRepository?.let { repository ->
+                        HistoryRecorder(repository, scope)
+                    },
                 ) as T
             }
         }
