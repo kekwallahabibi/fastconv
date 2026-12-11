@@ -255,8 +255,12 @@ class NativeFastconvEngine(
         // would otherwise claim the full device budget.
         while (!CONVERSION_MUTEX.tryLock()) {
             // A queued job must react to Cancel and to scope cancellation
-            // instead of waiting for the running conversion to finish.
-            if (observer?.isCancelled() == true || !currentCoroutineContext().isActive) {
+            // instead of waiting for the running conversion to finish. A
+            // pending cancel was aimed at this queued call; consume it so it
+            // cannot leak into a later one.
+            val pending = calls.hasPendingCancel()
+            if (observer?.isCancelled() == true || pending || !currentCoroutineContext().isActive) {
+                if (pending) calls.clearPendingCancel()
                 throw CancellationException("conversion cancelled while queued")
             }
             delay(QUEUE_POLL_MS)

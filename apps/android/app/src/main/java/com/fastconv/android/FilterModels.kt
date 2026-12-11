@@ -100,9 +100,11 @@ data class PadFilter(
             return true
         }
         val hex = trimmed.removePrefix("#")
+        // ASCII digits only: Char.isDigit() also accepts other Unicode
+        // decimal digits, which the native colour parser rejects.
         return trimmed.startsWith("#") &&
             hex.length == 6 &&
-            hex.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }
+            hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
     }
 }
 
@@ -201,6 +203,7 @@ sealed interface FxValidationIssue {
     data class RotateUnsupported(val degrees: Int) : FxValidationIssue
     data object TrimIncomplete : FxValidationIssue
     data object TrimReversed : FxValidationIssue
+    data object TrimOutOfRange : FxValidationIssue
     data class FpsNotPositiveFinite(val value: Double) : FxValidationIssue
     data class FpsOutOfRange(val value: Double) : FxValidationIssue
     data class SpeedNotPositiveFinite(val value: Double) : FxValidationIssue
@@ -218,6 +221,9 @@ sealed interface FxValidationIssue {
 internal fun trimIssues(startMs: ULong?, endMs: ULong?): List<FxValidationIssue> {
     if (startMs == null && endMs == null) return emptyList()
     if (startMs == null || endMs == null) return listOf(FxValidationIssue.TrimIncomplete)
+    // Milliseconds become microseconds natively; larger values overflow.
+    val maxMs = ULong.MAX_VALUE / 1_000uL
+    if (startMs > maxMs || endMs > maxMs) return listOf(FxValidationIssue.TrimOutOfRange)
     return if (startMs >= endMs) listOf(FxValidationIssue.TrimReversed) else emptyList()
 }
 
@@ -261,6 +267,7 @@ val FxValidationIssue.message: String
             "Rotation must be 0, 90, 180 or 270 degrees, got $degrees."
         FxValidationIssue.TrimIncomplete -> "Trim needs both start and end."
         FxValidationIssue.TrimReversed -> "Trim end must be greater than start."
+        FxValidationIssue.TrimOutOfRange -> "Trim bounds are too large."
         is FxValidationIssue.FpsNotPositiveFinite ->
             "FPS must be a positive finite number, got $value."
         is FxValidationIssue.FpsOutOfRange ->

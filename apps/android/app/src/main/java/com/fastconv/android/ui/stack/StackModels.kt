@@ -47,6 +47,8 @@ sealed interface StackValidationIssue {
     data object NoFormat : StackValidationIssue
     data class FormatUnsupported(val format: String) : StackValidationIssue
     data class CodecUnsupported(val codec: String) : StackValidationIssue
+    data class CodecUnsupportedForContainer(val codec: String, val format: String) :
+        StackValidationIssue
     data class FpsNotPositiveFinite(val value: Double) : StackValidationIssue
     data class FpsOutOfRange(val value: Double) : StackValidationIssue
     data class QualityOutOfRange(val value: Int) : StackValidationIssue
@@ -71,6 +73,8 @@ val StackValidationIssue.message: String
         is StackValidationIssue.FormatUnsupported -> "$format is not supported by this build."
         is StackValidationIssue.CodecUnsupported ->
             "$codec cannot be encoded by the selected backend."
+        is StackValidationIssue.CodecUnsupportedForContainer ->
+            "$codec cannot be carried by $format."
         is StackValidationIssue.FpsNotPositiveFinite -> "FPS must be positive, got $value."
         is StackValidationIssue.FpsOutOfRange ->
             "FPS must be within ${MIN_STACK_FPS}..${MAX_STACK_FPS}, got $value."
@@ -131,6 +135,12 @@ data class StackOptions(
             val effective = vcodec ?: defaultVideoCodec(current)
             if (capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }) {
                 add(StackValidationIssue.CodecUnsupported(effective))
+            } else if (
+                current != null &&
+                effective.lowercase() !in OptionsDraft.videoCodecsFor(setOf(current))
+            ) {
+                // e.g. MP4 cannot carry MJPEG even though the CPU encoder exists.
+                add(StackValidationIssue.CodecUnsupportedForContainer(effective, current))
             }
         }
         when {

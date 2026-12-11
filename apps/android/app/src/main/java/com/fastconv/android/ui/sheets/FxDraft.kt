@@ -318,7 +318,8 @@ data class FxDraft(
             val audio = audioSpeed.trim().toDoubleOrNull()
             // Unity audio speed is a no-op in the native layer, so it never
             // needs a matching temporal stage.
-            val changesSpeed = audio != null && kotlin.math.abs(audio - 1.0) > 1e-9
+            // Match the native SpeedFactor::UNITY_EPSILON (1e-6).
+            val changesSpeed = audio != null && kotlin.math.abs(audio - 1.0) > 1e-6
             if (changesSpeed && (temporal == null || temporal != audio)) {
                 add(FxValidationIssue.TemporalAudioSpeedMismatch)
             }

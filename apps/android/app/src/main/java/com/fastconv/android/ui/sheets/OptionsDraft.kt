@@ -63,6 +63,9 @@ sealed interface OptionsValidationIssue {
     data class CodecUnsupportedForTarget(val target: OptionsTarget, val codec: String) :
         OptionsValidationIssue
 
+    /** Lossless was requested for an image format that only encodes lossy. */
+    data object LosslessUnsupportedForTarget : OptionsValidationIssue
+
     /** MediaCodec was selected but cannot serve the current codec/build. */
     data class MediaCodecUnavailable(val codec: String?) : OptionsValidationIssue
 
@@ -78,6 +81,8 @@ sealed interface OptionsValidationIssue {
                 "Clear the audio bitrate, sample rate and channels when the track is $codec"
             is CodecUnsupportedForTarget ->
                 "$codec cannot be carried by the selected output container"
+            OptionsValidationIssue.LosslessUnsupportedForTarget ->
+                "Lossless is not supported for the selected image format"
             is MediaCodecUnavailable ->
                 "MediaCodec is unavailable${codec?.let { " for $it" } ?: ""}; pick CPU or another codec"
         }
@@ -115,6 +120,13 @@ data class OptionsDraft(
         if (OptionsTarget.IMAGE in targets) {
             if (imageQuality.toInt() !in QUALITY_RANGE) {
                 add(OptionsValidationIssue.QualityOutOfRange(OptionsTarget.IMAGE, imageQuality.toInt()))
+            }
+            if (
+                lossless &&
+                targetFormats.isNotEmpty() &&
+                targetFormats.all { it in IMAGE_LOSSLESS_UNSUPPORTED }
+            ) {
+                add(OptionsValidationIssue.LosslessUnsupportedForTarget)
             }
         }
         if (OptionsTarget.AUDIO in targets) {
@@ -174,6 +186,11 @@ data class OptionsDraft(
                 }
                 if (it !in allowed) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
+                } else if (
+                    targetFormats.isNotEmpty() &&
+                    it !in videoCodecsFor(targetFormats)
+                ) {
+                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.VIDEO, it))
                 }
             }
             videoAudioCodec?.let {
@@ -350,8 +367,14 @@ data class OptionsDraft(
             capabilities: FfiCompiledCapabilities,
         ): List<String> {
             val supported = supportedAudioCodecs(capabilities).toSet()
-            val allowed = targetFormats
-                .mapNotNull { VIDEO_CONTAINER_AUDIO_CODECS[it.lowercase()] }
+            val videoTargets = targetFormats
+                .map { it.lowercase() }
+                .filter { it in VIDEO_CONTAINER_AUDIO_CODECS || it in ANIMATION_CONTAINERS }
+            if (videoTargets.isEmpty()) return supported.sorted()
+            // Animation containers drop audio entirely.
+            if (videoTargets.any { it in ANIMATION_CONTAINERS }) return emptyList()
+            val allowed = videoTargets
+                .mapNotNull { VIDEO_CONTAINER_AUDIO_CODECS[it] }
                 .reduceOrNull { a, b -> a intersect b }
                 ?: supported
             return (allowed intersect supported).sorted()
@@ -363,13 +386,22 @@ data class OptionsDraft(
 
         /** Every codec the user may pick, whichever backend ends up serving it. */
         fun selectableVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> {
-            val hardware = if (capabilities.mediacodecCompiled) {
+            val hardware = if (
+                capabilities.mediacodecCompiled && MEDIACODEC_VIDEO_OUTPUT_SUPPORTED
+            ) {
                 MEDIACODEC_VIDEO_CODECS
             } else {
                 emptySet()
             }
             return (capabilities.videoEncodeCodecs + hardware).distinct()
         }
+
+        /** Video codecs the pending video containers can carry, intersected. */
+        fun videoCodecsFor(targetFormats: Set<String>): Set<String> =
+            targetFormats
+                .mapNotNull { VIDEO_CONTAINER_CODECS[it.lowercase()] }
+                .reduceOrNull { a, b -> a intersect b }
+                ?: VIDEO_CONTAINER_CODECS.values.flatten().toSet()
 
         /** Native standalone audio container -> carried codecs. */
         private val AUDIO_CONTAINER_CODECS: Map<String, Set<String>> = mapOf(
@@ -394,14 +426,33 @@ data class OptionsDraft(
             "webm" to setOf("opus", "vorbis"),
             "avi" to setOf("aac", "opus", "mp3", "pcm"),
             "ts" to setOf("aac", "opus", "mp3"),
-            "gif" to emptySet(),
-            "webp" to emptySet(),
-            "apng" to emptySet(),
-            "jxl" to emptySet(),
-            "avif" to emptySet(),
-            "heic" to emptySet(),
-            "heif" to emptySet(),
         )
+
+        /** Native video container -> carried video codecs. */
+        private val VIDEO_CONTAINER_CODECS: Map<String, Set<String>> = mapOf(
+            "mp4" to setOf("h264", "hevc", "av1", "vp9"),
+            "m4v" to setOf("h264", "hevc", "av1", "vp9"),
+            "mov" to setOf("h264", "hevc", "av1", "vp9", "mjpeg"),
+            "mkv" to setOf("h264", "hevc", "av1", "vp9", "mjpeg"),
+            "avi" to setOf("h264", "hevc", "av1", "vp9", "mjpeg"),
+            "webm" to setOf("vp9", "av1"),
+            "ts" to setOf("h264", "hevc", "av1"),
+            "gif" to setOf("gif"),
+            "webp" to setOf("webp"),
+            "apng" to setOf("apng"),
+            "jxl" to setOf("jxl"),
+            "avif" to setOf("avif"),
+            "heic" to setOf("heic"),
+            "heif" to setOf("heic"),
+        )
+
+        /** Image targets that reject `lossless = true`. */
+        val IMAGE_LOSSLESS_UNSUPPORTED: Set<String> =
+            setOf("jpg", "jpeg", "avif", "heic", "heif", "gif")
+
+        /** Animation containers carry no audio track. */
+        private val ANIMATION_CONTAINERS: Set<String> =
+            setOf("gif", "webp", "apng", "jxl", "avif", "heic", "heif")
 
         private val CONTAINER_AUDIO_CODEC: Map<String, String> = mapOf(
             "wav" to "pcm",

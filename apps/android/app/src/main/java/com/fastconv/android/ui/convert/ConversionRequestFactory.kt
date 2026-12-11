@@ -4,6 +4,7 @@ import com.fastconv.android.AudioOptions
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.MediaRef
 import com.fastconv.android.VideoOptions
+import com.fastconv.android.ui.sheets.OptionsDraft
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
 /**
@@ -30,6 +31,8 @@ object ConversionRequestFactory {
         return when (kind) {
             MediaKind.IMAGE -> {
                 val canonical = TargetFormatResolver.canonicalFormat(format)
+                // Never silently downgrade an explicit lossless request.
+                if (options.lossless && canonical in IMAGE_NO_LOSSLESS) return null
                 ConversionRequest.ConvertImage(
                     source = source,
                     target = targetRef,
@@ -58,7 +61,7 @@ object ConversionRequestFactory {
                 val audioSpeed = audio?.speed
                 if (
                     audioSpeed != null &&
-                    kotlin.math.abs(audioSpeed - 1.0) > 1e-9 &&
+                    kotlin.math.abs(audioSpeed - 1.0) > 1e-6 &&
                     audioSpeed != temporal?.speed
                 ) {
                     return null
@@ -207,7 +210,10 @@ object ConversionRequestFactory {
         if (capabilities.videoEncodeCodecs.any { it.equals(effectiveCodec, true) }) {
             return "cpu"
         }
-        val mediaCodecServes = capabilities.mediacodecCompiled &&
+        // MediaCodec video output has no container muxer yet, so Auto must
+        // never route there until that is implemented.
+        val mediaCodecServes = OptionsDraft.MEDIACODEC_VIDEO_OUTPUT_SUPPORTED &&
+            capabilities.mediacodecCompiled &&
             effectiveCodec in MEDIACODEC_VIDEO_CODECS
         return if (mediaCodecServes) "mediacodec" else "cpu"
     }
@@ -246,7 +252,7 @@ object ConversionRequestFactory {
     )
 
     /** Image formats whose encoder rejects `lossless = true`. */
-    private val IMAGE_NO_LOSSLESS = setOf("gif", "jpeg", "avif", "heic")
+    private val IMAGE_NO_LOSSLESS = setOf("gif", "jpeg", "avif", "heic", "heif")
 
     /** Codecs the MediaCodec encoder can serve. */
     private val MEDIACODEC_VIDEO_CODECS = setOf("h264", "hevc", "av1")
