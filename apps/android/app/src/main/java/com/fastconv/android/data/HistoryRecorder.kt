@@ -4,6 +4,7 @@ import com.fastconv.android.ConversionOutcome
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.requestedFormat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -29,7 +30,17 @@ class HistoryRecorder(
         targetFormat: String? = request.requestedFormat,
     ) {
         val entry = buildEntry(request, outcome, sourceFormat, targetFormat) ?: return
-        scope.launch { repository.record(entry) }
+        scope.launch {
+            try {
+                repository.record(entry)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // Best effort by contract: a failed history write (disk full,
+                // corrupt store) must never crash the app or fail a conversion
+                // that already completed.
+            }
+        }
     }
 
     /**

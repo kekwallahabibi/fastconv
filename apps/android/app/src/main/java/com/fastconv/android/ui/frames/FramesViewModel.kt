@@ -56,14 +56,17 @@ class FramesViewModel(
     private val outputDirectory = MutableStateFlow<MediaRef?>(null)
     private val options = MutableStateFlow(FramesOptions(format = defaultFormat()))
 
+    /** A user-picked folder always wins over the automatic default. */
+    private var userPickedDirectory = false
+
     init {
         // Follow the default save location until the user picks a folder.
+        // Always recompute while auto: the StateFlow seed emission used to
+        // freeze the first value and hide the persisted folder arriving later.
         scope.launch {
             outputSettings.collect { settings ->
-                if (outputDirectory.value == null) {
-                    defaultOutputDirectory(settings)?.let { directory ->
-                        outputDirectory.value = directory
-                    }
+                if (!userPickedDirectory) {
+                    outputDirectory.value = defaultOutputDirectory(settings)
                 }
             }
         }
@@ -95,6 +98,7 @@ class FramesViewModel(
     }
 
     fun setOutputDirectory(uri: String) {
+        userPickedDirectory = true
         outputDirectory.value = MediaRef(uri)
     }
 

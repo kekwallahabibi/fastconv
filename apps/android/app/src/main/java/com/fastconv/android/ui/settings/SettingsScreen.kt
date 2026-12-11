@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -106,10 +107,19 @@ fun SettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val name = withContext(Dispatchers.IO) {
-                    persistTreeAccess(context, uri)
-                    queryDisplayName(context, uri)
+                val persisted = withContext(Dispatchers.IO) { persistTreeAccess(context, uri) }
+                if (!persisted) {
+                    // Without the persistable grant the folder stops working
+                    // after process death; keep the previous location instead
+                    // of presenting a folder that will fail later.
+                    Toast.makeText(
+                        context,
+                        R.string.settings_folder_permission_denied,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    return@launch
                 }
+                val name = withContext(Dispatchers.IO) { queryDisplayName(context, uri) }
                 onCustomFolderPicked(uri.toString(), name)
             }
         }
@@ -224,11 +234,16 @@ private fun OutputStorageSection(
                 FilterChip(
                     selected = settings.saveLocation == mode,
                     onClick = {
-                        onSaveLocationSelected(mode)
                         // Choosing the custom folder without one picked can
-                        // never take effect: open the picker right away.
+                        // never take effect: open the picker first and only
+                        // persist the mode once a folder exists. Persisting it
+                        // up front would leave "Custom folder" selected after
+                        // the user cancels the picker while writes still fall
+                        // back to MediaStore.
                         if (mode == SaveLocationMode.CUSTOM_FOLDER && settings.customFolderUri == null) {
                             onPickFolder()
+                        } else {
+                            onSaveLocationSelected(mode)
                         }
                     },
                     label = { Text(mode.label()) },
@@ -482,8 +497,6 @@ private fun ReadyHardware(
             text = stringResource(R.string.settings_hardware_media_codec),
             style = MaterialTheme.typography.titleSmall,
         )
-        CodecLine(label = stringResource(R.string.settings_hardware_decoders), codecs = decoders)
-        CodecLine(label = stringResource(R.string.settings_hardware_encoders), codecs = encoders)
     } else {
         Text(
             text = stringResource(R.string.settings_hardware_no_media_codec),
@@ -495,6 +508,9 @@ private fun ReadyHardware(
         text = stringResource(R.string.settings_hardware_matrix),
         style = MaterialTheme.typography.titleSmall,
     )
+    // These come from the compiled CPU codec matrix, not MediaCodec.
+    CodecLine(label = stringResource(R.string.settings_hardware_decoders), codecs = decoders)
+    CodecLine(label = stringResource(R.string.settings_hardware_encoders), codecs = encoders)
     capabilityChips.forEach { (title, values) ->
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
@@ -607,26 +623,42 @@ private fun MemoryPreset.label(): String = when (this) {
     MemoryPreset.HIGH_THROUGHPUT -> stringResource(R.string.settings_memory_high)
 }
 
-/** Persists the tree grant when the provider allows it; transient access still works. */
-private fun persistTreeAccess(context: Context, uri: Uri) {
-    try {
-        context.contentResolver.takePersistableUriPermission(
-            uri,
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-        )
-    } catch (_: SecurityException) {
-        // Tree access remains transient; writing still works in this process.
-    }
+/**
+ * Persists the tree grant and reports whether it succeeded. A transient-only
+ * grant would silently stop working after process death, so the caller must
+ * not persist the folder as the default output location without it.
+ */
+private fun persistTreeAccess(context: Context, uri: Uri): Boolean = try {
+    context.contentResolver.takePersistableUriPermission(
+        uri,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+    )
+    true
+} catch (_: SecurityException) {
+    false
 }
 
-private fun queryDisplayName(context: Context, uri: Uri): String? = try {
-    context.contentResolver
-        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-} catch (_: SecurityException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
+/**
+ * Resolves the picked folder's display name. A tree URI is not a document:
+ * querying it directly can throw [UnsupportedOperationException] on providers
+ * (the external storage provider among them), so tree URIs go through
+ * [androidx.documentfile.provider.DocumentFile].
+ */
+private fun queryDisplayName(context: Context, uri: Uri): String? {
+    if (android.provider.DocumentsContract.isTreeUri(uri)) {
+        return androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+    }
+    return try {
+        context.contentResolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    } catch (_: SecurityException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: UnsupportedOperationException) {
+        null
+    }
 }
 
 private val MIB: ULong = 1024uL * 1024uL

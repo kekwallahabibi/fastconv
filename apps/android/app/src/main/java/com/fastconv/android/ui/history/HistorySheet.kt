@@ -3,6 +3,7 @@ package com.fastconv.android.ui.history
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.text.format.DateUtils
+import com.fastconv.android.SafRoutingPolicy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -151,7 +152,10 @@ private fun HistoryRow(entry: HistoryEntry, onDelete: () -> Unit) {
                     onClick = {
                         entry.primaryUri?.let { uri ->
                             val parsed = Uri.parse(uri)
-                            val isDirectory = DocumentsContract.isTreeUri(parsed) ||
+                            // DocumentsContract.isTreeUri also matches a document
+                            // *inside* a tree (`.../tree/<id>/document/<id>`), which
+                            // is a file. SafRoutingPolicy excludes that shape.
+                            val isDirectory = SafRoutingPolicy.isTreeUri(uri) ||
                                 runCatching { context.contentResolver.getType(parsed) }
                                     .getOrNull() == DocumentsContract.Document.MIME_TYPE_DIR
                             if (isDirectory) {

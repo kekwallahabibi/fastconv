@@ -186,8 +186,9 @@ class ConvertViewModel(
                         store = store,
                         capabilities = { capabilities },
                         targetProvider = { job ->
-                            outputTarget.value ?: OutputTargets.resolve(
-                                kind = job.kind,
+                            outputTarget.value ?: OutputTargets.resolveForOutput(
+                                format = job.targetFormat,
+                                displayName = job.displayName,
                                 settings = outputSettings.value,
                             )
                         },

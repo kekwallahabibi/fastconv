@@ -6,6 +6,7 @@ import android.provider.MediaStore
 import com.fastconv.android.FastconvFailure
 import com.fastconv.android.MediaRef
 import com.fastconv.android.data.OutputSettings
+import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.data.SaveLocationMode
 import com.fastconv.android.ui.convert.MediaKind
 
@@ -28,6 +29,27 @@ object OutputTargets {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         return MediaRef(mediaStoreCollection(kind).toString())
     }
+
+    /**
+     * Resolves the automatic target from the *output* type, not the source:
+     * extracting audio from a video or stacking images into a video container
+     * must land in the collection matching the produced MIME type, otherwise
+     * MediaProvider rejects the insert on Android 10+.
+     */
+    fun resolveForOutput(
+        format: String?,
+        displayName: String,
+        settings: OutputSettings,
+    ): MediaRef? = resolve(kindForOutput(format, displayName), settings)
+
+    /** Media family of the produced file; unknown types fall back to Downloads. */
+    fun kindForOutput(format: String?, displayName: String): MediaKind? =
+        when (mimeTypeFor(format, displayName).substringBefore('/')) {
+            "image" -> MediaKind.IMAGE
+            "video" -> MediaKind.VIDEO
+            "audio" -> MediaKind.AUDIO
+            else -> null
+        }
 
     /** True when an automatic target can be resolved for this configuration. */
     fun isAvailable(settings: OutputSettings): Boolean =

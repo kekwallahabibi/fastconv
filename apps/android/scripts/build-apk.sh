@@ -83,6 +83,17 @@ fi
 echo "==> native library + bindings (ABI: $ABI, profile: $([ "$FULL" = true ] && echo all-codecs || echo mobile-99-hw))"
 "$SCRIPT_DIR/build-native.sh" "${native_args[@]}"
 
+# build.gradle.kts packages every ABI whose .so exists under jniLibs. After an
+# earlier `--abi all` build, a single-ABI build would silently keep the stale
+# libraries, so prune the ones this run did not build.
+if [[ "$ABI" != "all" ]]; then
+    for abi_dir in arm64-v8a x86_64; do
+        if [[ "$abi_dir" != "$ABI" ]]; then
+            rm -rf "${ANDROID_ROOT:?}/app/src/main/jniLibs/$abi_dir"
+        fi
+    done
+fi
+
 TASK="assemble$(printf '%s' "${VARIANT:0:1}" | tr '[:lower:]' '[:upper:]')${VARIANT:1}"
 GRADLE_BIN="${GRADLE_BIN:-./gradlew}"
 echo "==> $GRADLE_BIN $TASK"
@@ -91,8 +102,16 @@ echo "==> $GRADLE_BIN $TASK"
     "$GRADLE_BIN" "$TASK" --no-daemon --stacktrace
 )
 
+# assembleRelease emits app-release-unsigned.apk unless a signing config is
+# supplied, so accept both names instead of failing after a successful build.
 APK="$APK_OUTPUT_DIR/$VARIANT/app-$VARIANT.apk"
-[[ -f "$APK" ]] || { echo "error: expected APK at $APK" >&2; exit 1; }
+if [[ ! -f "$APK" && "$VARIANT" == "release" ]]; then
+    APK="$APK_OUTPUT_DIR/$VARIANT/app-release-unsigned.apk"
+fi
+[[ -f "$APK" ]] || { echo "error: expected APK at $APK_OUTPUT_DIR/$VARIANT" >&2; exit 1; }
+if [[ "$VARIANT" == "release" && "$APK" == *-unsigned.apk ]]; then
+    echo "warning: release APK is unsigned; sign it before installing" >&2
+fi
 
 echo
 echo "APK:    $APK"

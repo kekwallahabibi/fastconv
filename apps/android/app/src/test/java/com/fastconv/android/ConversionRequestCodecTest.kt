@@ -29,6 +29,27 @@ class ConversionRequestCodecTest {
     }
 
     @Test
+    fun `source and target sizes round-trip so the decoded request stays equal`() {
+        roundTrip(
+            ConversionRequest.ConvertImage(
+                source = MediaRef("content://src/in.png", "in.png", sizeBytes = 1_234_567L),
+                target = MediaRef("content://dst/out.webp", "out.webp", sizeBytes = 42L),
+                format = "webp",
+            ),
+        )
+        roundTrip(
+            ConversionRequest.StackImages(
+                sources = listOf(
+                    MediaRef("content://src/a.png", "a.png", sizeBytes = 10L),
+                    MediaRef("content://src/b.png", "b.png"),
+                ),
+                target = target,
+                fps = 24.0,
+            ),
+        )
+    }
+
+    @Test
     fun `convert audio round-trips with every option`() {
         roundTrip(
             ConversionRequest.ConvertAudio(

@@ -42,7 +42,7 @@ class StackViewModel(
     private val scope: CoroutineScope,
     private val ownsScope: Boolean = false,
     outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
-    defaultTarget: (OutputSettings) -> MediaRef? = { null },
+    defaultTarget: (OutputSettings, String?) -> MediaRef? = { _, _ -> null },
     historyRecorder: HistoryRecorder? = null,
 ) : ViewModel() {
 
@@ -56,14 +56,23 @@ class StackViewModel(
     private val target = MutableStateFlow<MediaRef?>(null)
     private val options = MutableStateFlow(StackOptions(format = defaultFormat()))
 
+    /**
+     * A user-picked target always wins; until then the automatic target keeps
+     * following both the save-location settings and the output format (a video
+     * container must not resolve to the Images collection). The previous
+     * `if (target.value == null)` froze on the first StateFlow seed emission
+     * and silently ignored the persisted folder that arrived later.
+     */
+    private var userPickedTarget = false
+
     init {
-        // Follow the default save location until the user picks a target.
         scope.launch {
-            outputSettings.collect { settings ->
-                if (target.value == null) {
-                    defaultTarget(settings)?.let { resolved -> target.value = resolved }
+            combine(outputSettings, options) { settings, opts -> settings to opts.format }
+                .collect { (settings, format) ->
+                    if (!userPickedTarget) {
+                        target.value = defaultTarget(settings, format)
+                    }
                 }
-            }
         }
     }
 
@@ -151,6 +160,7 @@ class StackViewModel(
     }
 
     fun setTarget(uri: String) {
+        userPickedTarget = true
         target.value = MediaRef(uri)
     }
 
@@ -285,9 +295,10 @@ class StackViewModel(
                     scope = scope,
                     ownsScope = true,
                     outputSettings = outputSettings,
-                    defaultTarget = { settings ->
-                        com.fastconv.android.ui.common.OutputTargets.resolve(
-                            kind = com.fastconv.android.ui.convert.MediaKind.IMAGE,
+                    defaultTarget = { settings, format ->
+                        com.fastconv.android.ui.common.OutputTargets.resolveForOutput(
+                            format = format,
+                            displayName = "stack.${format ?: "out"}",
                             settings = settings,
                         )
                     },

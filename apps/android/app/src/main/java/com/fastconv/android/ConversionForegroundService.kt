@@ -106,11 +106,22 @@ class ConversionForegroundService : Service() {
                 // naming rule.
                 val settings = ConversionSettingsIntentCodec.read(intent)
                 if (settings == null) {
+                    // The request decoded, so a batch waiting on it must still
+                    // see a terminal state - and a service started with
+                    // startForegroundService() must call startForeground()
+                    // before it stops, even on this rejection path.
+                    val failed = ConversionState.Failed(
+                        request,
+                        FastconvFailure.Pipeline("Conversion service rejected request: missing settings"),
+                    )
+                    runtimeState.value = failed
+                    synchronized(lifecycleLock) { foregroundStartId = startId }
+                    startForegroundWithType(buildNotification(failed))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                executionSettings = settings
-                handleStart(request, startId)
+                handleStart(request, settings, startId)
             }
             ACTION_CANCEL -> {
                 // The cancel owns the latest start id: once the active job
@@ -127,7 +138,7 @@ class ConversionForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun handleStart(request: ConversionRequest, startId: Int) {
+    private fun handleStart(request: ConversionRequest, settings: ConversionExecutionSettings, startId: Int) {
         synchronized(lifecycleLock) {
             foregroundStartId = startId
             // A second start while a job is active must not replace the live
@@ -135,6 +146,10 @@ class ConversionForegroundService : Service() {
             // duplicate still owns the latest id, so terminal cleanup can stop
             // the service afterwards.
             if (isActive(coordinator.state.value)) return
+            // Assign only after the active-job guard: a rejected duplicate
+            // start must not retarget the running job's budget or collision
+            // strategy at commit time.
+            executionSettings = settings
             startForegroundWithType(buildNotification(ConversionState.Staging(request)))
             if (!coordinator.submit(request)) {
                 // Another job won the submit race and owns the foreground

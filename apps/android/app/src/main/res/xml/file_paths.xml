@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Paths the FileProvider may expose: conversion outputs can live in the
-     app cache (staging), internal files or an external files directory. -->
+<!-- Only the conversion staging directory is ever shared through the
+     FileProvider. Exposing whole roots (files/, cache/) would also make the
+     DataStore preferences and unrelated private files addressable. -->
 <paths>
-    <cache-path name="cache" path="." />
-    <files-path name="files" path="." />
-    <external-files-path name="external_files" path="." />
+    <cache-path name="staging" path="fastconv-staging/" />
 </paths>

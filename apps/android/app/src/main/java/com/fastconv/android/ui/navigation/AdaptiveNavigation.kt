@@ -56,6 +56,7 @@ import com.fastconv.android.ui.settings.SettingsScreen
 import com.fastconv.android.ui.settings.SettingsViewModel
 import com.fastconv.android.ui.stack.StackRoute
 import com.fastconv.android.ui.stack.StackViewModel
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -315,10 +316,26 @@ fun AdaptiveNavigationShell(
             entries = history,
             onDismiss = { showHistory = false },
             onDelete = { id ->
-                historyScope.launch { historyRepository.delete(id) }
+                historyScope.launch {
+                    try {
+                        historyRepository.delete(id)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: IOException) {
+                        // Best-effort history maintenance must not crash the app.
+                    }
+                }
             },
             onClear = {
-                historyScope.launch { historyRepository.clear() }
+                historyScope.launch {
+                    try {
+                        historyRepository.clear()
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: IOException) {
+                        // Best-effort history maintenance must not crash the app.
+                    }
+                }
             },
         )
     }

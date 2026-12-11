@@ -79,15 +79,20 @@ class SafMediaBridge(
                 )
             }
         }
+        // Snapshot the collision strategy when the job starts: it is applied
+        // at commit time, and a Settings change mid-conversion must not
+        // retarget the running job's naming (or turn AUTO_NUMBER into an
+        // overwrite of an existing output).
+        val strategy = collisionStrategy()
         when (resolveDecision(request)) {
             IoRoutingDecision.DirectFd ->
                 executeDirect(request, budget, observer, onPhase)
             IoRoutingDecision.StagedFile ->
-                executeStagedFile(request, budget, observer, onPhase)
+                executeStagedFile(request, budget, observer, onPhase, strategy)
             IoRoutingDecision.StagedDirectory ->
-                executeStagedDirectory(request, budget, observer, onPhase)
+                executeStagedDirectory(request, budget, observer, onPhase, strategy)
             IoRoutingDecision.StagedMultiInput ->
-                executeStagedMultiInput(request, budget, observer, onPhase)
+                executeStagedMultiInput(request, budget, observer, onPhase, strategy)
         }
     }
 
@@ -161,6 +166,7 @@ class SafMediaBridge(
         budget: FfiResourceBudget,
         observer: ConversionObserver,
         onPhase: (ExecutionPhase) -> Unit,
+        strategy: CollisionStrategy,
     ): ConversionOutcome {
         onPhase(ExecutionPhase.STAGING)
         val root = jobStagingRoot()
@@ -192,7 +198,7 @@ class SafMediaBridge(
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: WrittenDocument? = null
             staging.commit {
-                written = SafTargetWriter(context, collisionStrategy()).writeFile(
+                written = SafTargetWriter(context, strategy).writeFile(
                     targetUri,
                     output,
                     targetName,
@@ -214,6 +220,7 @@ class SafMediaBridge(
         budget: FfiResourceBudget,
         observer: ConversionObserver,
         onPhase: (ExecutionPhase) -> Unit,
+        strategy: CollisionStrategy,
     ): ConversionOutcome {
         onPhase(ExecutionPhase.STAGING)
         val root = jobStagingRoot()
@@ -247,7 +254,7 @@ class SafMediaBridge(
             val format = formatOf(request)
             var written: List<WrittenDocument> = emptyList()
             staging.commit {
-                written = SafTargetWriter(context, collisionStrategy()).writeDirectory(
+                written = SafTargetWriter(context, strategy).writeDirectory(
                     Uri.parse(request.target.uri),
                     frames,
                     { file -> mimeTypeFor(format, file.name) },
@@ -268,6 +275,7 @@ class SafMediaBridge(
         budget: FfiResourceBudget,
         observer: ConversionObserver,
         onPhase: (ExecutionPhase) -> Unit,
+        strategy: CollisionStrategy,
     ): ConversionOutcome {
         onPhase(ExecutionPhase.STAGING)
         val root = jobStagingRoot()
@@ -303,7 +311,7 @@ class SafMediaBridge(
             val mimeType = mimeTypeFor(formatOf(request), targetName)
             var written: WrittenDocument? = null
             staging.commit {
-                written = SafTargetWriter(context, collisionStrategy()).writeFile(
+                written = SafTargetWriter(context, strategy).writeFile(
                     targetUri,
                     output,
                     targetName,

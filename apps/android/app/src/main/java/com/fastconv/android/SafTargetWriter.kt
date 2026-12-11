@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.fastconv.android.data.CollisionStrategy
@@ -87,7 +88,12 @@ internal class SafTargetWriter(
             strategy = collisionStrategy,
         ) ?: throw IOException("no free output name for $displayName in $tree")
         val overwriteTarget = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
-            existing.firstOrNull { it.name == resolved }
+            // Match like the AUTO_NUMBER path does: providers backed by FAT /
+            // case-insensitive storage treat "IMG.PNG" and "img.png" as one
+            // document, so an exact comparison would attempt a doomed create.
+            existing.firstOrNull {
+                it.isFile && it.name?.equals(resolved, ignoreCase = true) == true
+            }
         } else {
             null
         }
@@ -138,9 +144,19 @@ internal class SafTargetWriter(
                 throw IOException("cannot delete partially written document: ${document.uri}")
             }
         }
-        val reservedNames = directory.listFiles().mapNotNull { it.name }.toMutableSet()
-        return guard.guarding {
-            files.map { file ->
+        // One listing for the whole batch: the previous code re-listed the
+        // directory for every frame (O(N^2) binder IPC on a frame sequence).
+        val existingFiles = directory.listFiles().filter { it.isFile }
+        val existingByName = existingFiles
+            .mapNotNull { document -> document.name?.lowercase()?.let { it to document } }
+            .toMap()
+        val reservedNames = existingFiles.mapNotNullTo(mutableSetOf()) { it.name }
+        // OVERWRITE entries are written under a temporary name and swapped in
+        // only after every frame was written, so a mid-batch failure keeps the
+        // originals instead of leaving a mixed-generation sequence.
+        val replacements = mutableListOf<Replacement>()
+        val written = guard.guarding {
+            files.mapIndexed { index, file ->
                 if (isCancelled()) {
                     throw CancellationException("write-back cancelled")
                 }
@@ -150,26 +166,79 @@ internal class SafTargetWriter(
                     strategy = collisionStrategy,
                 ) ?: throw IOException("no free output name for ${file.name} in $tree")
                 reservedNames += resolved
-                val overwriteTarget = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
-                    directory.findFile(resolved)
+                val existing = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
+                    existingByName[resolved.lowercase()]
                 } else {
                     null
                 }
-                val created = overwriteTarget
-                    ?: directory.createFile(mimeTypeFor(file), resolved)
-                    ?: throw IOException("cannot create $resolved in $tree")
-                // An overwritten document already existed and must survive a
-                // later rollback; only newly created ones are tracked.
-                val document = if (overwriteTarget != null) created else guard.track(created)
-                val written = writeDocument(
-                    document.uri,
-                    file,
-                    isCancelled,
-                    abortable = overwriteTarget == null,
-                )
-                WrittenDocument(document.uri, written)
+                val createName = if (existing != null) {
+                    val temporary = "$resolved.tmp-$index"
+                    replacements += Replacement(temporary, resolved, index)
+                    temporary
+                } else {
+                    resolved
+                }
+                val created = directory.createFile(mimeTypeFor(file), createName)
+                    ?: throw IOException("cannot create $createName in $tree")
+                guard.track(created)
+                val bytes = writeDocument(created.uri, file, isCancelled, abortable = true)
+                WrittenDocument(created.uri, bytes)
             }
         }
+        if (replacements.isEmpty()) return written
+        swapInReplacements(directory, replacements)
+        return written.mapIndexed { index, document ->
+            val replacement = replacements.firstOrNull { it.index == index }
+                ?: return@mapIndexed document
+            val uri = directory.findFile(replacement.finalName)?.uri
+                ?: throw IOException("lost replaced document ${replacement.finalName}")
+            WrittenDocument(uri, document.sizeBytes)
+        }
+    }
+
+    /** A frame written under [temporary] that must replace [finalName]. */
+    private data class Replacement(val temporary: String, val finalName: String, val index: Int)
+
+    /**
+     * Renames each temporary frame over its original. Originals move to a
+     * backup first and are deleted only after every swap succeeded, so a
+     * failure restores them instead of destroying both generations.
+     */
+    private fun swapInReplacements(directory: DocumentFile, replacements: List<Replacement>) {
+        val swapped = mutableListOf<Pair<String, String>>()
+        try {
+            for (replacement in replacements) {
+                val original = directory.findFile(replacement.finalName)
+                val backupName = original?.let { document ->
+                    val backup = "${replacement.finalName}.old"
+                    if (!document.renameTo(backup)) {
+                        throw IOException("cannot back up ${replacement.finalName}")
+                    }
+                    backup
+                }
+                val temporary = directory.findFile(replacement.temporary)
+                if (temporary == null || !temporary.renameTo(replacement.finalName)) {
+                    if (backupName != null) {
+                        directory.findFile(backupName)?.renameTo(replacement.finalName)
+                    }
+                    throw IOException("cannot replace ${replacement.finalName}")
+                }
+                if (backupName != null) swapped += replacement.finalName to backupName
+            }
+        } catch (error: Throwable) {
+            swapped.asReversed().forEach { (finalName, backupName) ->
+                val backup = directory.findFile(backupName)
+                val current = directory.findFile(finalName)
+                if (backup != null && current != null && current.delete()) {
+                    backup.renameTo(finalName)
+                }
+            }
+            replacements.forEach { replacement ->
+                directory.findFile(replacement.temporary)?.delete()
+            }
+            throw error
+        }
+        swapped.forEach { (_, backupName) -> directory.findFile(backupName)?.delete() }
     }
 
     private fun outputDirectory(tree: Uri): DocumentFile {
@@ -232,10 +301,22 @@ internal class SafTargetWriter(
                 "MediaStore output requires Android 10 (API 29) or newer; choose a document target instead",
             )
         }
+        // Scope every query and insert to one relative path: MediaStore
+        // uniqueness is per (relative path, display name), and a name-only
+        // lookup would delete same-named files in unrelated subfolders.
+        val relativePath = relativePathFor(collection)
+        // Rows to replace, collected BEFORE the insert. Deleting by name after
+        // publishing could match (and delete) the new row itself when the
+        // provider had to de-duplicate the name.
+        val overwriteRows = if (collisionStrategy == CollisionStrategy.OVERWRITE) {
+            mediaStoreRows(collection, displayName, relativePath)
+        } else {
+            emptyList()
+        }
         val resolvedName = when (collisionStrategy) {
             CollisionStrategy.AUTO_NUMBER -> OutputNaming.resolve(
                 displayName = displayName,
-                existingNames = existingMediaStoreNames(collection),
+                existingNames = existingMediaStoreNames(collection, relativePath),
                 strategy = collisionStrategy,
             ) ?: throw IOException("no free MediaStore name for $displayName")
 
@@ -245,6 +326,7 @@ internal class SafTargetWriter(
             put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
         }
         val item = resolver.insert(collection, pending)
             ?: throw IOException("MediaStore rejected the insert into $collection")
@@ -270,17 +352,65 @@ internal class SafTargetWriter(
         }
         if (collisionStrategy == CollisionStrategy.OVERWRITE) {
             // Only after the replacement is safely published: a failed write
-            // above leaves the previous output untouched. This cleanup runs
-            // outside the publication try/catch so a provider failure while
-            // deleting stale rows can never delete the new output row.
+            // above leaves the previous output untouched.
+            overwriteRows.forEach { row ->
+                try {
+                    resolver.delete(row, null, null)
+                } catch (_: Exception) {
+                    // Best effort per row; keep deleting the others.
+                }
+            }
+            // While the old row still existed the provider may have renamed
+            // the fresh one to "name (1).ext". Restore the requested name now
+            // that the old rows are gone.
             try {
-                deleteMediaStoreRowsExcept(collection, resolvedName, keep = item)
+                resolver.update(
+                    item,
+                    ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName) },
+                    null,
+                    null,
+                )
             } catch (_: Exception) {
-                // Best effort: the new output is already complete and visible,
-                // stale rows are only cosmetic duplicates.
+                // Best effort: the output is complete, only its name may differ.
             }
         }
         return WrittenDocument(item, written)
+    }
+
+    /** Public directory MediaStore stores this collection under, with slash. */
+    private fun relativePathFor(collection: Uri): String {
+        val directory = when (collection) {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI -> Environment.DIRECTORY_PICTURES
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI -> Environment.DIRECTORY_MOVIES
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
+        return "$directory/"
+    }
+
+    /** Every row with [displayName] in [relativePath], as deletable item URIs. */
+    private fun mediaStoreRows(collection: Uri, displayName: String, relativePath: String): List<Uri> {
+        val rows = mutableListOf<Uri>()
+        try {
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns._ID),
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+                    "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(displayName, relativePath),
+                null,
+            )?.use { cursor ->
+                val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                while (cursor.moveToNext()) {
+                    rows += Uri.withAppendedPath(collection, cursor.getString(idColumn))
+                }
+            }
+        } catch (_: IllegalArgumentException) {
+            // Nothing to replace when the collection cannot be queried.
+        } catch (_: SecurityException) {
+            // The insert below reports the real permission failure.
+        }
+        return rows
     }
 
     /**
@@ -291,14 +421,14 @@ internal class SafTargetWriter(
      * list the collection fails the write instead of guessing that a name is
      * free (which would overwrite an existing output).
      */
-    private fun existingMediaStoreNames(collection: Uri): Set<String> {
+    private fun existingMediaStoreNames(collection: Uri, relativePath: String): Set<String> {
         val names = mutableSetOf<String>()
         try {
             resolver.query(
                 collection,
                 arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
-                null,
-                null,
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(relativePath),
                 null,
             )?.use { cursor ->
                 val column = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -312,29 +442,6 @@ internal class SafTargetWriter(
             throw IOException("cannot list MediaStore names in $collection", error)
         }
         return names
-    }
-
-    private fun deleteMediaStoreRowsExcept(collection: Uri, displayName: String, keep: Uri) {
-        val keepId = keep.lastPathSegment
-        try {
-            resolver.query(
-                collection,
-                arrayOf(MediaStore.MediaColumns._ID),
-                "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
-                arrayOf(displayName),
-                null,
-            )?.use { cursor ->
-                val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                while (cursor.moveToNext()) {
-                    val id = cursor.getString(idColumn)
-                    if (id == keepId) continue
-                    val row = Uri.withAppendedPath(collection, id)
-                    resolver.delete(row, null, null)
-                }
-            }
-        } catch (_: IllegalArgumentException) {
-            // Nothing to clean up when the collection cannot be queried.
-        }
     }
 
     private companion object {

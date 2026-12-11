@@ -59,7 +59,10 @@ class HistoryRepository(
         timestampMillis = clock(),
         displayName = displayName,
         mimeType = mimeType,
-        outputUris = outputUris,
+        // One frame-extraction outcome can carry thousands of URIs; the entry
+        // cap alone would not stop a single entry from bloating the DataStore
+        // string (rewritten on every history mutation).
+        outputUris = outputUris.filter { it.isNotBlank() }.take(MAX_OUTPUT_URIS_PER_ENTRY),
         sourceFormat = sourceFormat,
         targetFormat = targetFormat,
         sourceSizeBytes = sourceSizeBytes,
@@ -91,6 +94,9 @@ class HistoryRepository(
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 50
+
+        /** Hard per-entry URI cap keeping one frame-extraction entry small. */
+        const val MAX_OUTPUT_URIS_PER_ENTRY = 20
 
         internal val HISTORY_KEY = stringPreferencesKey("history_entries")
     }
