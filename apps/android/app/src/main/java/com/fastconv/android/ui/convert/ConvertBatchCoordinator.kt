@@ -166,7 +166,7 @@ class ConvertBatchCoordinator(
                     options = optionsProvider(),
                 )
                 if (request == null) {
-                    store.markFailed(next.id, "No supported target format")
+                    store.markFailed(next.id, "Unsupported format or incompatible options")
                     continue
                 }
                 synchronized(lock) { activeJobId = next.id }

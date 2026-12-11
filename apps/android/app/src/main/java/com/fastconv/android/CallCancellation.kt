@@ -73,4 +73,16 @@ internal class CallCancellation {
             if (active === token) active = null
         }
     }
+
+    /**
+     * A cancel that arrived while no call was active. A queued call checks
+     * this so `cancel()` reaches it before it acquires the conversion lock,
+     * then [clearPendingCancel] consumes it.
+     */
+    fun hasPendingCancel(): Boolean = synchronized(lock) { pendingCancel }
+
+    /** Consumes the pending cancel so it cannot leak into a later call. */
+    fun clearPendingCancel() {
+        synchronized(lock) { pendingCancel = false }
+    }
 }

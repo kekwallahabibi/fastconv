@@ -1,0 +1,425 @@
+package com.fastconv.android.ui.sheets
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import com.fastconv.android.AudioBitDepth
+import com.fastconv.android.R
+import com.fastconv.android.message
+import com.fastconv.android.ui.components.ExpressiveWarningBanner
+import com.fastconv.android.ui.components.StatusTone
+import com.fastconv.android.ui.components.TonalStatusPill
+import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import kotlin.math.roundToInt
+
+/**
+ * Context-sensitive encoding options shared by the workspaces.
+ *
+ * Only sections whose family is present in [targets] are rendered. A selected
+ * MediaCodec backend that cannot serve the build or codec stays selected and
+ * blocks Apply with an inline warning: it is never rewritten to CPU.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OptionsSheet(
+    targets: Set<OptionsTarget>,
+    initial: OptionsDraft,
+    capabilities: FfiCompiledCapabilities,
+    onApply: (OptionsDraft) -> Unit,
+    onDismiss: () -> Unit,
+    formats: TargetFormats = TargetFormats(),
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    // Saveable so a rotation mid-edit does not silently discard the draft.
+    var draft by rememberSaveable(stateSaver = OptionsDraft.Saver) {
+        mutableStateOf(initial)
+    }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    // Raw track-index text lives here so Reset clears it and Apply can be
+    // blocked while it is unparseable (the draft would otherwise keep a stale
+    // value the field no longer shows).
+    var trackText by rememberSaveable {
+        mutableStateOf(initial.audioTrackIndex?.toString().orEmpty())
+    }
+    // Only the Audio section owns the track index; a hidden tab must never
+    // block Apply.
+    val trackValid = OptionsTarget.AUDIO !in targets ||
+        trackText.isBlank() ||
+        trackText.trim().toUIntOrNull() != null
+    val issues = draft.validationIssues(capabilities, targets, formats)
+    val sections = remember(targets) {
+        OptionsTarget.entries.filter { it in targets }.ifEmpty { listOf(OptionsTarget.IMAGE) }
+    }
+    val activeTab = tab.coerceIn(0, sections.lastIndex)
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.options_sheet_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                TextButton(
+                    onClick = {
+                        draft = OptionsDraft()
+                        trackText = ""
+                    },
+                ) {
+                    Text(stringResource(R.string.fx_reset))
+                }
+            }
+            if (sections.size > 1) {
+                PrimaryTabRow(selectedTabIndex = activeTab) {
+                    sections.forEachIndexed { index, section ->
+                        Tab(
+                            selected = activeTab == index,
+                            onClick = { tab = index },
+                            text = { Text(section.label()) },
+                        )
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (sections[activeTab]) {
+                    OptionsTarget.IMAGE -> ImageSection(draft, capabilities) { draft = it }
+                    OptionsTarget.AUDIO -> AudioSection(
+                        draft = draft,
+                        capabilities = capabilities,
+                        formats = formats,
+                        trackText = trackText,
+                        trackValid = trackValid,
+                        onTrackText = { text ->
+                            trackText = text
+                            if (text.isBlank()) {
+                                draft = draft.copy(audioTrackIndex = null)
+                            } else {
+                                text.trim().toUIntOrNull()?.let {
+                                    draft = draft.copy(audioTrackIndex = it)
+                                }
+                            }
+                        },
+                    ) { draft = it }
+                    OptionsTarget.VIDEO -> VideoSection(draft, capabilities, formats) { draft = it }
+                }
+                if (issues.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.fx_validation_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    issues.distinct().forEach { issue ->
+                        TonalStatusPill(
+                            label = issue.message,
+                            tone = StatusTone.ERROR,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                if (OptionsTarget.AUDIO in targets && !trackValid) {
+                    TonalStatusPill(
+                        label = stringResource(R.string.options_track_index_invalid),
+                        tone = StatusTone.ERROR,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.cancel))
+                }
+                Button(
+                    onClick = {
+                        onApply(draft)
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1f),
+                    enabled = issues.isEmpty() && trackValid,
+                ) {
+                    Text(stringResource(R.string.fx_apply))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageSection(
+    draft: OptionsDraft,
+    capabilities: FfiCompiledCapabilities,
+    onChange: (OptionsDraft) -> Unit,
+) {
+    SectionTitle(stringResource(R.string.options_image_title))
+    SliderRow(
+        label = stringResource(R.string.options_quality),
+        display = draft.imageQuality.toString(),
+        value = draft.imageQuality.toFloat(),
+        range = 1f..100f,
+        onValueChange = { onChange(draft.copy(imageQuality = it.roundToInt().toUByte())) },
+    )
+    ToggleRow(
+        label = stringResource(R.string.options_lossless),
+        checked = draft.lossless,
+        onCheckedChange = { onChange(draft.copy(lossless = it)) },
+    )
+    if (capabilities.imageOutputs.isEmpty()) {
+        Text(stringResource(R.string.options_no_image_outputs))
+    }
+}
+
+@Composable
+private fun AudioSection(
+    draft: OptionsDraft,
+    capabilities: FfiCompiledCapabilities,
+    formats: TargetFormats,
+    trackText: String,
+    trackValid: Boolean,
+    onTrackText: (String) -> Unit,
+    onChange: (OptionsDraft) -> Unit,
+) {
+    SectionTitle(stringResource(R.string.options_audio_codec))
+    ChipRow(
+        values = listOf<String?>(null) + OptionsDraft.audioCodecsFor(formats.audio, capabilities),
+        selected = draft.audioCodec,
+        label = { it ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(audioCodec = it)) },
+    )
+    RateControlPicker(
+        target = OptionsTarget.AUDIO,
+        mode = draft.audioRateControl,
+        onMode = { onChange(draft.copy(audioRateControl = it)) },
+    )
+    SectionTitle(stringResource(R.string.options_sample_rate))
+    ChipRow(
+        values = listOf<UInt?>(null, 44_100u, 48_000u, 96_000u),
+        selected = draft.audioSampleRate,
+        label = { it?.let { rate -> "$rate Hz" } ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(audioSampleRate = it)) },
+    )
+    SectionTitle(stringResource(R.string.options_channels))
+    ChipRow(
+        values = listOf<UShort?>(null, 1u, 2u, 6u, 8u),
+        selected = draft.audioChannels,
+        label = { it?.let { count -> "$count ch" } ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(audioChannels = it)) },
+    )
+    SectionTitle(stringResource(R.string.options_bit_depth))
+    ChipRow(
+        values = listOf<AudioBitDepth?>(null) + AudioBitDepth.entries,
+        selected = draft.audioBitDepth,
+        label = { it?.name ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(audioBitDepth = it)) },
+    )
+    NumberField(
+        label = stringResource(R.string.options_track_index),
+        value = trackText,
+        onValueChange = onTrackText,
+        modifier = Modifier.fillMaxWidth(),
+        isError = !trackValid,
+    )
+}
+
+@Composable
+private fun VideoSection(
+    draft: OptionsDraft,
+    capabilities: FfiCompiledCapabilities,
+    formats: TargetFormats,
+    onChange: (OptionsDraft) -> Unit,
+) {
+    SectionTitle(stringResource(R.string.options_video_codec))
+    ChipRow(
+        values = listOf<String?>(null) + OptionsDraft.selectableVideoCodecs(capabilities),
+        selected = draft.videoCodec,
+        label = { it ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(videoCodec = it)) },
+    )
+    RateControlPicker(
+        target = OptionsTarget.VIDEO,
+        mode = draft.videoRateControl,
+        onMode = { onChange(draft.copy(videoRateControl = it)) },
+    )
+    SectionTitle(stringResource(R.string.options_video_backend))
+    ChipRow(
+        values = EncodeBackend.all,
+        selected = draft.videoBackend,
+        label = { backend ->
+            when (backend) {
+                EncodeBackend.Auto -> stringResource(R.string.options_backend_auto)
+                EncodeBackend.Cpu -> stringResource(R.string.options_backend_cpu)
+                EncodeBackend.MediaCodec -> stringResource(R.string.options_backend_mediacodec)
+            }
+        },
+        onSelect = { onChange(draft.copy(videoBackend = it)) },
+    )
+    if (draft.videoBackend == EncodeBackend.MediaCodec && !draft.mediaCodecAvailable(capabilities)) {
+        ExpressiveWarningBanner(
+            message = stringResource(
+                R.string.options_mediacodec_unavailable,
+                draft.videoCodec ?: stringResource(R.string.options_auto),
+            ),
+        )
+    }
+    SectionTitle(stringResource(R.string.options_audio_codec))
+    ChipRow(
+        values = listOf<String?>(null) +
+            OptionsDraft.videoAudioCodecsFor(formats.video, capabilities) +
+            OptionsDraft.VIDEO_AUDIO_PASSTHROUGH,
+        selected = draft.videoAudioCodec,
+        label = { it ?: stringResource(R.string.options_auto) },
+        onSelect = { codec ->
+            onChange(
+                if (codec in OptionsDraft.VIDEO_AUDIO_PASSTHROUGH) {
+                    draft.copy(
+                        videoAudioCodec = codec,
+                        videoAudioBitrateKbps = null,
+                        videoAudioSampleRate = null,
+                        videoAudioChannels = null,
+                    )
+                } else {
+                    draft.copy(videoAudioCodec = codec)
+                },
+            )
+        },
+    )
+    SliderRow(
+        label = stringResource(R.string.options_audio_bitrate),
+        display = draft.videoAudioBitrateKbps?.let { "$it kbps" }
+            ?: stringResource(R.string.options_auto),
+        value = (draft.videoAudioBitrateKbps ?: OptionsDraft.BITRATE_RANGE.first).toFloat(),
+        // A zero bitrate is never a valid audio setting: the slider starts at
+        // the smallest encoder-supported rate.
+        range = OptionsDraft.BITRATE_RANGE.first.toFloat()..
+            OptionsDraft.BITRATE_RANGE.last.toFloat(),
+        onValueChange = {
+            onChange(draft.copy(videoAudioBitrateKbps = it.roundToInt().toUInt()))
+        },
+    )
+    TextButton(onClick = { onChange(draft.copy(videoAudioBitrateKbps = null)) }) {
+        Text(stringResource(R.string.options_auto))
+    }
+    SectionTitle(stringResource(R.string.options_sample_rate))
+    ChipRow(
+        values = listOf<UInt?>(null, 44_100u, 48_000u, 96_000u),
+        selected = draft.videoAudioSampleRate,
+        label = { it?.let { rate -> "$rate Hz" } ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(videoAudioSampleRate = it)) },
+    )
+    SectionTitle(stringResource(R.string.options_channels))
+    ChipRow(
+        values = listOf<UShort?>(null, 1u, 2u, 6u, 8u),
+        selected = draft.videoAudioChannels,
+        label = { it?.let { count -> "$count ch" } ?: stringResource(R.string.options_auto) },
+        onSelect = { onChange(draft.copy(videoAudioChannels = it)) },
+    )
+}
+
+/** Quality/bitrate segmented control; the sealed mode keeps them exclusive. */
+@Composable
+private fun RateControlPicker(
+    target: OptionsTarget,
+    mode: RateControlMode?,
+    onMode: (RateControlMode?) -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Auto clears the mode again, so a video job can return to stream copy
+        // without resetting every tab.
+        FilterChip(
+            selected = mode == null,
+            onClick = { onMode(null) },
+            label = { Text(stringResource(R.string.options_auto)) },
+        )
+        FilterChip(
+            selected = mode is RateControlMode.Quality,
+            onClick = {
+                onMode(RateControlMode.Quality((mode as? RateControlMode.Quality)?.value ?: 80u))
+            },
+            label = { Text(stringResource(R.string.options_rate_quality)) },
+        )
+        FilterChip(
+            selected = mode is RateControlMode.Bitrate,
+            onClick = {
+                onMode(
+                    RateControlMode.Bitrate(
+                        (mode as? RateControlMode.Bitrate)?.kbps
+                            ?: if (target == OptionsTarget.VIDEO) 4_000u else 192u,
+                    ),
+                )
+            },
+            label = { Text(stringResource(R.string.options_rate_bitrate)) },
+        )
+    }
+    when (mode) {
+        null -> Text(
+            text = stringResource(R.string.options_rate_auto_hint),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        is RateControlMode.Quality -> SliderRow(
+            label = stringResource(R.string.options_quality),
+            display = mode.value.toString(),
+            value = mode.value.toFloat(),
+            range = 1f..100f,
+            onValueChange = { onMode(RateControlMode.Quality(it.roundToInt().toUByte())) },
+        )
+        is RateControlMode.Bitrate -> SliderRow(
+            label = stringResource(R.string.options_bitrate),
+            display = "${mode.kbps} kbps",
+            value = mode.kbps.toFloat(),
+            range = if (target == OptionsTarget.VIDEO) {
+                OptionsDraft.VIDEO_BITRATE_RANGE.first.toFloat()..
+                    OptionsDraft.VIDEO_BITRATE_RANGE.last.toFloat()
+            } else {
+                OptionsDraft.BITRATE_RANGE.first.toFloat()..
+                    OptionsDraft.BITRATE_RANGE.last.toFloat()
+            },
+            onValueChange = { onMode(RateControlMode.Bitrate(it.roundToInt().toUInt())) },
+        )
+    }
+}
+
+@Composable
+private fun OptionsTarget.label(): String = when (this) {
+    OptionsTarget.IMAGE -> stringResource(R.string.options_target_image)
+    OptionsTarget.AUDIO -> stringResource(R.string.options_target_audio)
+    OptionsTarget.VIDEO -> stringResource(R.string.options_target_video)
+}

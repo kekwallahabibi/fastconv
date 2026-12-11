@@ -53,6 +53,9 @@ import com.fastconv.android.ui.theme.LocalExpressiveShapes
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import com.fastconv.android.ui.theme.rememberExpressiveMorphShape
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Convert workspace entry point: hosts the SAF pickers and the modal sheets,
@@ -77,15 +80,26 @@ fun ConvertRoute(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
-            viewModel.addIntake(uris.map { uri -> context.toIntakeMedia(uri) })
+            // Grant persistence and name lookup are Binder IPC, and the
+            // result must survive a rotation: run it in the ViewModel scope.
+            val appContext = context.applicationContext
+            viewModel.runRetained {
+                val intake = withContext(Dispatchers.IO) {
+                    uris.map { uri -> appContext.toIntakeMedia(uri) }
+                }
+                viewModel.addIntake(intake)
+            }
         }
     }
     val outputTreeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
-            context.persistTreePermission(uri)
-            viewModel.setOutputTarget(uri.toString())
+            val appContext = context.applicationContext
+            viewModel.runRetained {
+                withContext(Dispatchers.IO) { appContext.persistTreePermission(uri) }
+                viewModel.setOutputTarget(uri.toString())
+            }
         }
     }
 
@@ -148,26 +162,103 @@ fun ConvertRoute(
         )
     }
     if (showFxSheet) {
-        FxSheet(
-            options = state.options,
-            onUpdate = viewModel::updateOptions,
+        com.fastconv.android.ui.sheets.FxSheet(
+            initial = state.options.fx,
+            onApply = { draft -> viewModel.updateOptions { it.copy(fx = draft) } },
             onDismiss = { showFxSheet = false },
+            allowedTabs = fxTabs(state.jobs, viewModel.capabilities),
         )
     }
     if (showEncodingSheet) {
-        EncodingSheet(
-            options = state.options,
+        com.fastconv.android.ui.sheets.OptionsSheet(
+            targets = optionsTargets(state.jobs, viewModel.capabilities),
+            initial = state.options.toOptionsDraft(),
             capabilities = viewModel.capabilities,
-            // Completed history must not restrict the next batch.
-            audioTargets = state.jobs
-                .filter { job -> !job.status.isTerminal }
-                .mapNotNull { job -> job.targetFormat }
-                .map { format -> TargetFormatResolver.canonicalFormat(format) }
-                .toSet(),
-            onUpdate = viewModel::updateOptions,
+            onApply = { draft -> viewModel.updateOptions { draft.toConvertOptions(it) } },
             onDismiss = { showEncodingSheet = false },
+            formats = targetFormatsFor(state.jobs, viewModel.capabilities),
         )
     }
+}
+
+/** Families present in the queue drive the shared sheet's sections. */
+private fun optionsTargets(
+    jobs: List<ConvertJob>,
+    capabilities: FfiCompiledCapabilities,
+): Set<com.fastconv.android.ui.sheets.OptionsTarget> {
+    val targets = jobs.mapNotNull { job ->
+        val kind = job.kind ?: return@mapNotNull null
+        val format = job.targetFormat
+        when {
+            // A video extracted to audio runs the audio path: show the audio
+            // controls, not video ones the request never reads.
+            kind == MediaKind.VIDEO &&
+                format != null &&
+                TargetFormatResolver.isAudioExtraction(kind, format, capabilities) ->
+                com.fastconv.android.ui.sheets.OptionsTarget.AUDIO
+            kind == MediaKind.IMAGE -> com.fastconv.android.ui.sheets.OptionsTarget.IMAGE
+            kind == MediaKind.AUDIO -> com.fastconv.android.ui.sheets.OptionsTarget.AUDIO
+            else -> com.fastconv.android.ui.sheets.OptionsTarget.VIDEO
+        }
+    }.toSet()
+    return targets.ifEmpty { com.fastconv.android.ui.sheets.OptionsTarget.entries.toSet() }
+}
+
+/**
+ * Pending target formats grouped by the request family that will consume
+ * them. Terminal jobs are excluded so a finished batch never narrows the next
+ * one's codec list, and a video extracted to audio counts as audio.
+ */
+private fun targetFormatsFor(
+    jobs: List<ConvertJob>,
+    capabilities: FfiCompiledCapabilities,
+): com.fastconv.android.ui.sheets.TargetFormats {
+    fun ConvertJob.canonical(): String? =
+        targetFormat?.let(TargetFormatResolver::canonicalFormat)
+
+    val pending = jobs.filter { job -> job.status == JobStatus.QUEUED }
+    val isExtraction = { job: ConvertJob ->
+        job.kind == MediaKind.VIDEO &&
+            job.targetFormat != null &&
+            TargetFormatResolver.isAudioExtraction(
+                MediaKind.VIDEO,
+                job.targetFormat,
+                capabilities,
+            )
+    }
+    return com.fastconv.android.ui.sheets.TargetFormats(
+        image = pending.filter { it.kind == MediaKind.IMAGE }
+            .mapNotNull { it.canonical() }.toSet(),
+        audio = pending.filter { it.kind == MediaKind.AUDIO || isExtraction(it) }
+            .mapNotNull { it.canonical() }.toSet(),
+        video = pending.filter { it.kind == MediaKind.VIDEO && !isExtraction(it) }
+            .mapNotNull { it.canonical() }.toSet(),
+    )
+}
+
+/** FX stages the queue's resolved request paths can actually carry. */
+private fun fxTabs(
+    jobs: List<ConvertJob>,
+    capabilities: FfiCompiledCapabilities,
+): List<com.fastconv.android.ui.sheets.FxTab> {
+    val targets = optionsTargets(jobs, capabilities)
+    return buildList {
+        if (
+            com.fastconv.android.ui.sheets.OptionsTarget.IMAGE in targets ||
+            com.fastconv.android.ui.sheets.OptionsTarget.VIDEO in targets
+        ) {
+            add(com.fastconv.android.ui.sheets.FxTab.SPATIAL)
+        }
+        if (com.fastconv.android.ui.sheets.OptionsTarget.VIDEO in targets) {
+            add(com.fastconv.android.ui.sheets.FxTab.TEMPORAL)
+        }
+        if (
+            com.fastconv.android.ui.sheets.OptionsTarget.AUDIO in targets ||
+            com.fastconv.android.ui.sheets.OptionsTarget.VIDEO in targets
+        ) {
+            add(com.fastconv.android.ui.sheets.FxTab.AUDIO)
+        }
+    }.ifEmpty { listOf(com.fastconv.android.ui.sheets.FxTab.SPATIAL) }
 }
 
 @Composable

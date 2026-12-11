@@ -139,13 +139,12 @@ class ConversionRequestCodecTest {
     }
 
     @Test
-    fun `out of range quality decodes to null instead of wrapping`() {
+    fun `out of range quality fails the decode instead of wrapping`() {
         val encoded = ConversionRequestCodec
             .encode(ConversionRequest.ConvertImage(source, target))
             .toMutableMap()
         encoded["com.fastconv.android.QUALITY"] = "300"
-        val decoded = ConversionRequestCodec.decode(encoded) as ConversionRequest.ConvertImage
-        assertNull(decoded.quality)
+        assertNull(ConversionRequestCodec.decode(encoded))
     }
 
     @Test
@@ -165,5 +164,89 @@ class ConversionRequestCodecTest {
                 target = MediaRef("content://dst/out.png", "out.png"),
             ),
         )
+    }
+
+    @Test
+    fun `image request round-trips the spatial filter`() {
+        roundTrip(
+            ConversionRequest.ConvertImage(
+                source = source,
+                target = target,
+                format = "png",
+                quality = 80u,
+                spatialFilter = SpatialFilter(
+                    scale = ScaleFilter(1920u, 1080u, ScaleFit.FIT_BOX),
+                    crop = CropFilter(100u, 50u, 2u, 3u),
+                    pad = PadFilter(200u, 100u, 4u, 5u, colorHex = "#102030"),
+                    rotateDegrees = 90.toUShort(),
+                    flipH = true,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `transcode round-trips video options and every filter`() {
+        roundTrip(
+            ConversionRequest.TranscodeVideo(
+                source = source,
+                target = target,
+                format = "mp4",
+                vcodec = "h264",
+                acodec = "aac",
+                videoOptions = VideoOptions(
+                    audioBitrateKbps = 128u,
+                    audioSampleRate = 48_000u,
+                    audioChannels = 2u,
+                    loopCount = 3u,
+                ),
+                temporalFilter = TemporalFilter(100uL, 200uL, 24.0, 1.5),
+                audioFilter = AudioFilter(100uL, 200uL, 1.0, -3.0),
+            ),
+        )
+    }
+
+    @Test
+    fun `stack round-trips an rgb pad`() {
+        roundTrip(
+            ConversionRequest.StackImages(
+                sources = listOf(source, MediaRef("content://src/second.png")),
+                target = target,
+                fps = 12.5,
+                format = "gif",
+                loopCount = 0u,
+                spatialFilter = SpatialFilter(
+                    pad = PadFilter(
+                        width = 64u,
+                        height = 64u,
+                        colorRgb = RgbColor(1u.toUByte(), 2u.toUByte(), 3u.toUByte()),
+                    ),
+                    flipV = true,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `extract frames round-trips the spatial filter`() {
+        roundTrip(
+            ConversionRequest.ExtractFrames(
+                source = source,
+                target = target,
+                format = "webp",
+                every = 3u,
+                start = 5uL,
+                end = 15uL,
+                spatialFilter = SpatialFilter(scale = ScaleFilter(320u, null, ScaleFit.FIT_WIDTH)),
+            ),
+        )
+    }
+
+    @Test
+    fun `absent filters decode as null`() {
+        val decoded = ConversionRequestCodec.decode(
+            ConversionRequestCodec.encode(ConversionRequest.ConvertImage(source, target)),
+        ) as ConversionRequest.ConvertImage
+        assertNull(decoded.spatialFilter)
     }
 }

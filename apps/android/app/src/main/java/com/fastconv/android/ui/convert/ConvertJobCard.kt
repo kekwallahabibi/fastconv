@@ -1,10 +1,5 @@
 package com.fastconv.android.ui.convert
 
-import android.content.ActivityNotFoundException
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +43,8 @@ import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar
+import com.fastconv.android.ui.common.openOutput
+import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.icons.FastconvIcons
 import com.fastconv.android.ui.theme.LocalExpressiveShapes
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
@@ -335,7 +332,7 @@ private fun CompletedActions(job: ConvertJob) {
             Spacer(Modifier.width(6.dp))
             Text(stringResource(R.string.convert_open))
         }
-        OutlinedButton(onClick = { shareOutput(context, outputs, mimeType) }) {
+        OutlinedButton(onClick = { shareOutputs(context, outputs, mimeType) }) {
             Icon(
                 imageVector = Icons.Filled.Share,
                 contentDescription = null,
@@ -358,38 +355,5 @@ private fun JobStatus.statusColor(): Color {
         JobStatus.RUNNING,
         JobStatus.COMMITTING -> MaterialTheme.colorScheme.primary
         JobStatus.QUEUED -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-}
-
-private fun openOutput(context: Context, uri: String, mimeType: String) {
-    val intent = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(Uri.parse(uri), mimeType)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    try {
-        context.startActivity(intent)
-    } catch (_: ActivityNotFoundException) {
-        Toast.makeText(context, R.string.convert_no_app, Toast.LENGTH_SHORT).show()
-    }
-}
-
-private fun shareOutput(context: Context, uris: List<String>, mimeType: String) {
-    if (uris.isEmpty()) return
-    val urisParcelable = ArrayList(uris.map { uri -> Uri.parse(uri) })
-    val send = (
-        if (urisParcelable.size == 1) {
-            Intent(Intent.ACTION_SEND)
-                .setType(mimeType)
-                .putExtra(Intent.EXTRA_STREAM, urisParcelable.first())
-        } else {
-            Intent(Intent.ACTION_SEND_MULTIPLE)
-                .setType(mimeType)
-                .putParcelableArrayListExtra(Intent.EXTRA_STREAM, urisParcelable)
-        }
-        ).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    val chooser = Intent.createChooser(send, context.getString(R.string.convert_share_chooser))
-    try {
-        context.startActivity(chooser)
-    } catch (_: ActivityNotFoundException) {
-        Toast.makeText(context, R.string.convert_no_app, Toast.LENGTH_SHORT).show()
     }
 }

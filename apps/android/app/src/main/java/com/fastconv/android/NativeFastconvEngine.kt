@@ -2,12 +2,18 @@ package com.fastconv.android
 
 import android.app.ActivityManager
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import uniffi.fastconv_ffi.FfiException
@@ -16,6 +22,9 @@ import uniffi.fastconv_ffi.FfiHardwareInfo
 import uniffi.fastconv_ffi.FfiMediaEndpoint
 import uniffi.fastconv_ffi.FfiMediaInfo
 import uniffi.fastconv_ffi.FfiResourceBudget
+import uniffi.fastconv_ffi.FfiSpatialFilter
+import uniffi.fastconv_ffi.FfiTemporalFilter
+import uniffi.fastconv_ffi.FfiVideoOptions
 import uniffi.fastconv_ffi.compiledCapabilities as ffiCompiledCapabilities
 import uniffi.fastconv_ffi.convertAudio as ffiConvertAudio
 import uniffi.fastconv_ffi.convertImage as ffiConvertImage
@@ -84,7 +93,9 @@ class NativeFastconvEngine(
         return runFfi { ffiMobileResourceBudget(total) }
     }
 
-    override suspend fun probeMedia(endpoint: FfiMediaEndpoint): FfiMediaInfo = nativeCall {
+    // Probing is lightweight metadata work: it must never queue behind a
+    // running conversion or consume the conversion's progress/cancel slot.
+    override suspend fun probeMedia(endpoint: FfiMediaEndpoint): FfiMediaInfo = runFfi {
         withContext(Dispatchers.IO) { ffiProbeMedia(endpoint) }
     }
 
@@ -94,11 +105,12 @@ class NativeFastconvEngine(
         format: String?,
         quality: UByte?,
         lossless: Boolean,
+        spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
-            ffiConvertImage(source, target, format, quality, lossless, null, budget, observerFor(observer, token))
+            ffiConvertImage(source, target, format, quality, lossless, spatialFilter, budget, observerFor(observer, token))
         }
     }
 
@@ -109,11 +121,12 @@ class NativeFastconvEngine(
         codec: String?,
         quality: UByte?,
         options: FfiAudioOptions?,
+        audioFilter: FfiAudioFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
-            ffiConvertAudio(source, target, format, codec, quality, options, null, budget, observerFor(observer, token))
+            ffiConvertAudio(source, target, format, codec, quality, options, audioFilter, budget, observerFor(observer, token))
         }
     }
 
@@ -123,7 +136,7 @@ class NativeFastconvEngine(
         format: String?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiRemuxVideo(source, target, format, budget, observerFor(observer, token))
         }
@@ -139,9 +152,13 @@ class NativeFastconvEngine(
         vbitrate: UInt?,
         backendName: String,
         hwdecode: String,
+        videoOptions: FfiVideoOptions?,
+        spatialFilter: FfiSpatialFilter?,
+        temporalFilter: FfiTemporalFilter?,
+        audioFilter: FfiAudioFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiTranscodeVideo(
                 source,
@@ -153,10 +170,10 @@ class NativeFastconvEngine(
                 vbitrate,
                 backendName,
                 hwdecode,
-                null,
-                null,
-                null,
-                null,
+                videoOptions,
+                spatialFilter,
+                temporalFilter,
+                audioFilter,
                 budget,
                 observerFor(observer, token),
             )
@@ -172,9 +189,10 @@ class NativeFastconvEngine(
         fps: Double?,
         start: ULong,
         end: ULong?,
+        spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiExtractFrames(
                 source,
@@ -185,7 +203,7 @@ class NativeFastconvEngine(
                 fps,
                 start,
                 end,
-                null,
+                spatialFilter,
                 budget,
                 observerFor(observer, token),
             )
@@ -201,9 +219,10 @@ class NativeFastconvEngine(
         quality: UByte?,
         loopCount: UShort?,
         backendName: String,
+        spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiStackImages(
                 sources,
@@ -213,7 +232,7 @@ class NativeFastconvEngine(
                 vcodec,
                 quality,
                 loopCount,
-                null,
+                spatialFilter,
                 backendName,
                 budget,
                 observerFor(observer, token),
@@ -226,13 +245,38 @@ class NativeFastconvEngine(
      * unregisters it. A cancel racing the call entry is preserved by
      * [CallCancellation].
      */
-    private suspend fun <T> nativeCall(block: suspend (CallCancellation.Token) -> T): T = runFfi {
-        progressState.update { ConversionProgress() }
-        val token = calls.begin()
+    private suspend fun <T> nativeCall(
+        observer: ConversionObserver?,
+        block: suspend (CallCancellation.Token) -> T,
+    ): T {
+        // One native pipeline at a time: the Frames, Stack and Convert
+        // workspaces may use different engine instances (the foreground
+        // service builds its own), so the lock is process-wide. Each call
+        // would otherwise claim the full device budget.
+        while (!CONVERSION_MUTEX.tryLock()) {
+            // A queued job must react to Cancel and to scope cancellation
+            // instead of waiting for the running conversion to finish. A
+            // pending cancel was aimed at this queued call; consume it so it
+            // cannot leak into a later one.
+            val pending = calls.hasPendingCancel()
+            if (observer?.isCancelled() == true || pending || !currentCoroutineContext().isActive) {
+                if (pending) calls.clearPendingCancel()
+                throw CancellationException("conversion cancelled while queued")
+            }
+            delay(QUEUE_POLL_MS)
+        }
         try {
-            block(token)
+            return runFfi {
+                progressState.update { ConversionProgress() }
+                val token = calls.begin()
+                try {
+                    block(token)
+                } finally {
+                    calls.end(token)
+                }
+            }
         } finally {
-            calls.end(token)
+            CONVERSION_MUTEX.unlock()
         }
     }
 
@@ -262,5 +306,15 @@ class NativeFastconvEngine(
         /** Process-wide: a failed native load stays failed for this JVM. */
         @Volatile
         var nativeInitFailed = false
+
+        /**
+         * Serializes native conversion pipelines across every engine instance
+         * in the process, so two workspaces can never each claim the full
+         * device memory budget at once.
+         */
+        val CONVERSION_MUTEX = Mutex()
+
+        /** How often a queued conversion re-checks its cancellation flag. */
+        private const val QUEUE_POLL_MS = 50L
     }
 }

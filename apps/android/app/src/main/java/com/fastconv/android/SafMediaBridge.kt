@@ -351,6 +351,7 @@ class SafMediaBridge(
             format = request.format,
             quality = request.quality,
             lossless = request.lossless,
+            spatialFilter = request.spatialFilter?.toFfi(),
             budget = budget,
             observer = observer,
         )
@@ -363,6 +364,7 @@ class SafMediaBridge(
             codec = request.codec,
             quality = request.quality,
             options = request.options?.toFfi(),
+            audioFilter = request.audioFilter?.toFfi(),
             budget = budget,
             observer = observer,
         )
@@ -383,6 +385,10 @@ class SafMediaBridge(
             vbitrate = request.vbitrate,
             backendName = request.backendName,
             hwdecode = request.hwdecode,
+            videoOptions = request.videoOptions?.toFfi(),
+            spatialFilter = request.spatialFilter?.toFfi(),
+            temporalFilter = request.temporalFilter?.toFfi(),
+            audioFilter = request.audioFilter?.toFfi(),
             budget = budget,
             observer = observer,
         )
@@ -395,6 +401,7 @@ class SafMediaBridge(
             fps = request.fps,
             start = request.start,
             end = request.end,
+            spatialFilter = request.spatialFilter?.toFfi(),
             budget = budget,
             observer = observer,
         )
@@ -407,6 +414,7 @@ class SafMediaBridge(
             quality = request.quality,
             loopCount = request.loopCount,
             backendName = request.backendName,
+            spatialFilter = request.spatialFilter?.toFfi(),
             budget = budget,
             observer = observer,
         )

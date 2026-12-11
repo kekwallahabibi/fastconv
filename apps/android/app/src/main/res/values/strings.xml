@@ -32,8 +32,6 @@
     <!-- Placeholder workspaces -->
     <string name="frames_subtitle">Extract still frames or build animations from any video.</string>
     <string name="stack_subtitle">Layer image sequences into one animation or video.</string>
-    <string name="placeholder_coming_soon">Coming soon</string>
-    <string name="placeholder_ready_note">The workspace is ready for the next feature slice; nothing is converted from this tab yet.</string>
 
     <!-- Settings workspace -->
     <string name="settings_subtitle">Device, engine and appearance.</string>
@@ -91,18 +89,119 @@
     <string name="convert_audio_extraction_warning">This target keeps only the audio track. The video stream will be discarded.</string>
     <string name="convert_audio_extraction_screen_warning">Audio will be extracted: the video stream of the selected video files will be dropped.</string>
     <string name="convert_retry">Retry</string>
-    <string name="convert_fx_title">Effects</string>
-    <string name="convert_fx_staged_note">Effects are staged for the upcoming FX pipeline and are not applied to this conversion yet.</string>
-    <string name="convert_fx_sharpen">Sharpen</string>
-    <string name="convert_fx_denoise">Denoise</string>
-    <string name="convert_fx_normalize_audio">Normalize audio</string>
-    <string name="convert_encoding_title">Encoding options</string>
-    <string name="convert_image_quality">Image quality · %1$d</string>
-    <string name="convert_lossless">Lossless</string>
-    <string name="convert_audio_quality">Audio quality · %1$d</string>
-    <string name="convert_audio_bitrate">Audio bitrate · %1$d kbps</string>
-    <string name="convert_sample_rate">Sample rate</string>
-    <string name="convert_video_reencode">Re-encode video</string>
-    <string name="convert_video_quality">Video quality · %1$d</string>
-    <string name="convert_video_backend">Video backend</string>
+
+    <!-- Shared FX sheet -->
+    <string name="fx_sheet_title">Effects</string>
+    <string name="fx_reset">Reset</string>
+    <string name="fx_apply">Apply</string>
+    <string name="fx_edit">Edit</string>
+    <string name="fx_active_count">%1$d active</string>
+    <string name="fx_validation_title">Fix these before applying</string>
+    <string name="fx_tab_spatial">Spatial</string>
+    <string name="fx_tab_temporal">Temporal</string>
+    <string name="fx_tab_audio">Audio</string>
+    <string name="fx_scale">Scale</string>
+    <string name="fx_width">Width</string>
+    <string name="fx_height">Height</string>
+    <string name="fx_crop">Crop</string>
+    <string name="fx_pad">Pad</string>
+    <string name="fx_pad_color_hex">Pad colour (hex)</string>
+    <string name="fx_rotate">Rotate</string>
+    <string name="fx_flip_h">Flip H</string>
+    <string name="fx_flip_v">Flip V</string>
+    <string name="fx_trim">Trim</string>
+    <string name="fx_trim_start_ms">Start (ms)</string>
+    <string name="fx_trim_end_ms">End (ms)</string>
+    <string name="fx_fps">FPS</string>
+    <string name="fx_speed">Speed</string>
+    <string name="fx_volume">Volume</string>
+    <string name="fx_scale_exact">Exact</string>
+    <string name="fx_scale_fit_width">Fit width</string>
+    <string name="fx_scale_fit_height">Fit height</string>
+    <string name="fx_scale_fit_box">Fit box</string>
+
+    <!-- Shared encoding options sheet -->
+    <string name="options_sheet_title">Encoding options</string>
+    <string name="options_image_title">Image</string>
+    <string name="options_quality">Quality</string>
+    <string name="options_lossless">Lossless</string>
+    <string name="options_no_image_outputs">This build exposes no image output formats.</string>
+    <string name="options_audio_codec">Audio codec</string>
+    <string name="options_auto">Auto</string>
+    <string name="options_sample_rate">Sample rate</string>
+    <string name="options_channels">Channels</string>
+    <string name="options_bit_depth">Bit depth</string>
+    <string name="options_track_index">Track index</string>
+    <string name="options_video_codec">Video codec</string>
+    <string name="options_video_backend">Encode backend</string>
+    <string name="options_backend_auto">Auto</string>
+    <string name="options_backend_cpu">CPU</string>
+    <string name="options_backend_mediacodec">MediaCodec</string>
+    <string name="options_mediacodec_unavailable">MediaCodec cannot encode %1$s on this build. Pick CPU or another codec; the selection is never silently switched.</string>
+    <string name="options_audio_bitrate">Audio bitrate</string>
+    <string name="options_rate_quality">Quality</string>
+    <string name="options_rate_bitrate">Bitrate</string>
+    <string name="options_rate_auto_hint">No rate control: the native encoder keeps its default (stream copy for video).</string>
+    <string name="options_track_index_invalid">Track index must be a whole number</string>
+    <string name="workspace_share_too_many">Too many files to share at once</string>
+    <string name="workspace_share_denied">The selected files can no longer be shared</string>
+    <string name="options_bitrate">Bitrate</string>
+    <string name="options_target_image">Image</string>
+    <string name="options_target_audio">Audio</string>
+    <string name="options_target_video">Video</string>
+
+    <!-- Frames workspace -->
+    <string name="frames_source_title">Source video</string>
+    <string name="frames_source_none">No video picked yet.</string>
+    <string name="frames_pick_video">Pick video</string>
+    <string name="frames_output_title">Output folder</string>
+    <string name="frames_output_none">No output folder picked yet.</string>
+    <string name="frames_pick_output">Pick output folder</string>
+    <string name="frames_format_title">Image format</string>
+    <string name="frames_quality">Quality · %1$d</string>
+    <string name="frames_lossless_note">This format is lossless: the native default compression is used.</string>
+    <string name="frames_cadence_title">Frame cadence</string>
+    <string name="frames_cadence_all">All frames</string>
+    <string name="frames_cadence_every">Every N</string>
+    <string name="frames_cadence_fps">Target FPS</string>
+    <string name="frames_every_n">Keep every N-th frame</string>
+    <string name="frames_target_fps">Frames per second</string>
+    <string name="frames_trim_title">Frame range</string>
+    <string name="frames_trim_start">Start frame</string>
+    <string name="frames_trim_end">End frame (optional)</string>
+    <string name="frames_trim_invalid">End frame must be greater than start frame.</string>
+    <string name="frames_start">Extract frames</string>
+
+    <!-- Stack workspace -->
+    <string name="stack_sources_title">Source images (in order)</string>
+    <string name="stack_sources_empty">No images added yet.</string>
+    <string name="stack_move_up">Move earlier</string>
+    <string name="stack_move_down">Move later</string>
+    <string name="stack_remove">Remove image</string>
+    <string name="stack_add_images">Add images</string>
+    <string name="stack_sort_asc">Sort A→Z</string>
+    <string name="stack_sort_desc">Sort Z→A</string>
+    <string name="stack_reverse">Reverse</string>
+    <string name="stack_clear">Clear</string>
+    <string name="stack_output_title">Output</string>
+    <string name="stack_format_title">Container / animated format</string>
+    <string name="stack_codec_title">Video codec</string>
+    <string name="stack_timing_title">Timing and quality</string>
+    <string name="stack_loop_title">Loop</string>
+    <string name="stack_loop_infinite">Infinite</string>
+    <string name="stack_loop_once">Once</string>
+    <string name="stack_loop_custom">Custom</string>
+    <string name="stack_loop_count">Loop count</string>
+    <string name="stack_start">Stack images</string>
+
+    <!-- Workspace run feedback -->
+    <string name="workspace_extracting">Extracting frames…</string>
+    <string name="workspace_encoding">Encoding…</string>
+    <string name="workspace_frame_count">%1$s / %2$s</string>
+    <string name="workspace_completed">Completed</string>
+    <string name="workspace_outputs">%1$d output(s) written</string>
+    <string name="workspace_dismiss">Dismiss</string>
+    <string name="workspace_failed">Failed</string>
+    <string name="workspace_cancelled">Cancelled</string>
+    <string name="workspace_no_folder_app">No app can open this folder.</string>
 </resources>

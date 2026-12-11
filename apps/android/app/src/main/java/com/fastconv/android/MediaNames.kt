@@ -46,6 +46,7 @@ private val MIME_BY_EXTENSION = mapOf(
     "heic" to "image/heic",
     "heif" to "image/heif",
     "gif" to "image/gif",
+    "apng" to "image/apng",
     "jxl" to "image/jxl",
     "bmp" to "image/bmp",
     "tif" to "image/tiff",

@@ -46,6 +46,7 @@ sealed interface ConversionRequest {
         val format: String? = null,
         val quality: UByte? = null,
         val lossless: Boolean = false,
+        val spatialFilter: SpatialFilter? = null,
     ) : ConversionRequest {
         override val sources: List<MediaRef> get() = listOf(source)
     }
@@ -57,6 +58,7 @@ sealed interface ConversionRequest {
         val codec: String? = null,
         val quality: UByte? = null,
         val options: AudioOptions? = null,
+        val audioFilter: AudioFilter? = null,
     ) : ConversionRequest {
         override val sources: List<MediaRef> get() = listOf(source)
     }
@@ -79,6 +81,10 @@ sealed interface ConversionRequest {
         val vbitrate: UInt? = null,
         val backendName: String = "auto",
         val hwdecode: String = "auto",
+        val videoOptions: VideoOptions? = null,
+        val spatialFilter: SpatialFilter? = null,
+        val temporalFilter: TemporalFilter? = null,
+        val audioFilter: AudioFilter? = null,
     ) : ConversionRequest {
         override val sources: List<MediaRef> get() = listOf(source)
     }
@@ -92,6 +98,7 @@ sealed interface ConversionRequest {
         val fps: Double? = null,
         val start: ULong = 0uL,
         val end: ULong? = null,
+        val spatialFilter: SpatialFilter? = null,
     ) : ConversionRequest {
         override val sources: List<MediaRef> get() = listOf(source)
     }
@@ -105,6 +112,7 @@ sealed interface ConversionRequest {
         val quality: UByte? = null,
         val loopCount: UShort? = null,
         val backendName: String = "auto",
+        val spatialFilter: SpatialFilter? = null,
     ) : ConversionRequest {
         init {
             require(sources.isNotEmpty()) { "stacking requires at least one source" }

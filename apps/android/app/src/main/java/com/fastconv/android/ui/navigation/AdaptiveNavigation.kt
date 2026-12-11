@@ -42,10 +42,12 @@ import com.fastconv.android.data.ThemeSettings
 import com.fastconv.android.ui.convert.ConvertRoute
 import com.fastconv.android.ui.convert.ConvertViewModel
 import com.fastconv.android.ui.convert.SharedIntake
+import com.fastconv.android.ui.frames.FramesRoute
+import com.fastconv.android.ui.frames.FramesViewModel
 import com.fastconv.android.ui.icons.FastconvIcons
-import com.fastconv.android.ui.placeholders.FramesScreen
-import com.fastconv.android.ui.placeholders.StackScreen
 import com.fastconv.android.ui.settings.SettingsScreen
+import com.fastconv.android.ui.stack.StackRoute
+import com.fastconv.android.ui.stack.StackViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -118,6 +120,14 @@ fun AdaptiveNavigationShell(
     }
     val convertViewModel: ConvertViewModel = viewModel(
         factory = ConvertViewModel.factory(context, engine, capabilities.getOrThrow()),
+    )
+    // Hoisted alongside Convert so both workspaces keep their picked media,
+    // options and in-flight run across tab switches.
+    val framesViewModel: FramesViewModel = viewModel(
+        factory = FramesViewModel.factory(context, engine, capabilities.getOrThrow()),
+    )
+    val stackViewModel: StackViewModel = viewModel(
+        factory = StackViewModel.factory(context, engine, capabilities.getOrThrow()),
     )
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -203,8 +213,12 @@ fun AdaptiveNavigationShell(
                             onSharedIntakeConsumed = onSharedIntakeConsumed,
                         )
                     }
-                    composable(FastconvDestination.FRAMES.route) { FramesScreen() }
-                    composable(FastconvDestination.STACK.route) { StackScreen() }
+                    composable(FastconvDestination.FRAMES.route) {
+                        FramesRoute(viewModel = framesViewModel)
+                    }
+                    composable(FastconvDestination.STACK.route) {
+                        StackRoute(viewModel = stackViewModel)
+                    }
                     composable(FastconvDestination.SETTINGS.route) {
                         SettingsScreen(
                             engine = engine,
