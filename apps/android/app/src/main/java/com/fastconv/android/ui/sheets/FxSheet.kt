@@ -337,7 +337,7 @@ private fun TemporalTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
     SliderRow(
         label = stringResource(R.string.fx_speed),
         display = draft.temporalSpeed.ifBlank { "1.0" },
-        value = draft.temporalSpeed.toDoubleOrNull()?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
+        value = draft.temporalSpeed.toDoubleOrNull()?.takeIf(Double::isFinite)?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
         range = 0.25f..4f,
         onValueChange = { value ->
             onChange(draft.copy(temporalSpeed = formatNumber(round2(value.toDouble()))))
@@ -373,7 +373,7 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
     SliderRow(
         label = stringResource(R.string.fx_speed),
         display = draft.audioSpeed.ifBlank { "1.0" },
-        value = draft.audioSpeed.toDoubleOrNull()?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
+        value = draft.audioSpeed.toDoubleOrNull()?.takeIf(Double::isFinite)?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
         range = 0.25f..4f,
         onValueChange = { value ->
             onChange(draft.copy(audioSpeed = formatNumber(round2(value.toDouble()))))
@@ -390,7 +390,7 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
     SliderRow(
         label = stringResource(R.string.fx_volume),
         display = "${draft.audioVolumeDb.ifBlank { "0" }} dB",
-        value = draft.audioVolumeDb.toDoubleOrNull()?.coerceIn(-120.0, 40.0)?.toFloat() ?: 0f,
+        value = draft.audioVolumeDb.toDoubleOrNull()?.takeIf(Double::isFinite)?.coerceIn(-120.0, 40.0)?.toFloat() ?: 0f,
         range = -120f..40f,
         onValueChange = { value ->
             onChange(draft.copy(audioVolumeDb = formatNumber(round2(value.toDouble()))))

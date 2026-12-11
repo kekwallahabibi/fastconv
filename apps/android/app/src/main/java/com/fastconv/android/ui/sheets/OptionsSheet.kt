@@ -66,7 +66,11 @@ fun OptionsSheet(
     var trackText by rememberSaveable {
         mutableStateOf(initial.audioTrackIndex?.toString().orEmpty())
     }
-    val trackValid = trackText.isBlank() || trackText.trim().toUIntOrNull() != null
+    // Only the Audio section owns the track index; a hidden tab must never
+    // block Apply.
+    val trackValid = OptionsTarget.AUDIO !in targets ||
+        trackText.isBlank() ||
+        trackText.trim().toUIntOrNull() != null
     val issues = draft.validationIssues(capabilities, targets)
     val sections = remember(targets) {
         OptionsTarget.entries.filter { it in targets }.ifEmpty { listOf(OptionsTarget.IMAGE) }
@@ -150,6 +154,13 @@ fun OptionsSheet(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
+                }
+                if (OptionsTarget.AUDIO in targets && !trackValid) {
+                    TonalStatusPill(
+                        label = stringResource(R.string.options_track_index_invalid),
+                        tone = StatusTone.ERROR,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -347,6 +358,13 @@ private fun RateControlPicker(
     onMode: (RateControlMode?) -> Unit,
 ) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Auto clears the mode again, so a video job can return to stream copy
+        // without resetting every tab.
+        FilterChip(
+            selected = mode == null,
+            onClick = { onMode(null) },
+            label = { Text(stringResource(R.string.options_auto)) },
+        )
         FilterChip(
             selected = mode is RateControlMode.Quality,
             onClick = {

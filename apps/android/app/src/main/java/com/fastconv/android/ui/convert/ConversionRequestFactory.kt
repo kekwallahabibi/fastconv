@@ -63,7 +63,7 @@ object ConversionRequestFactory {
                         .takeIf { options.videoBitrateKbps == null },
                     vbitrate = options.videoBitrateKbps?.times(1_000u),
                     backendName = resolvedVideoBackend(format, options, capabilities),
-                    hwdecode = options.videoHwDecode,
+                    hwdecode = resolvedHwDecode(options),
                     videoOptions = videoOptions(options),
                     spatialFilter = options.fx.toSpatialFilter(),
                     temporalFilter = options.fx.toTemporalFilter(),
@@ -189,9 +189,23 @@ object ConversionRequestFactory {
         // which MediaCodec cannot encode.
         val effectiveCodec = options.videoCodec?.lowercase()
             ?: if (canonical == "webm") "vp9" else "h264"
+        // Prefer a CPU encoder when one is compiled: MediaCodec video output
+        // has no container muxer yet, so Auto must not route there needlessly.
+        if (capabilities.videoEncodeCodecs.any { it.equals(effectiveCodec, true) }) {
+            return "cpu"
+        }
         val mediaCodecServes = capabilities.mediacodecCompiled &&
             effectiveCodec in MEDIACODEC_VIDEO_CODECS
         return if (mediaCodecServes) "mediacodec" else "cpu"
+    }
+
+    /**
+     * Resolves `auto` decode. MediaCodec zero-copy surfaces cannot carry a CPU
+     * spatial filter, and the pipeline rejects that pair outright.
+     */
+    private fun resolvedHwDecode(options: ConvertOptions): String {
+        if (options.videoHwDecode != "auto") return options.videoHwDecode
+        return if (options.fx.toSpatialFilter() != null) "cpu" else options.videoHwDecode
     }
 
     /** Targets that store PCM unchanged and reject any rate control. */

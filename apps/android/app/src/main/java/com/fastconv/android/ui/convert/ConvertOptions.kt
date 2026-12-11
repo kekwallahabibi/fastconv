@@ -18,7 +18,9 @@ import com.fastconv.android.ui.sheets.RateControlMode
 data class ConvertOptions(
     val imageQuality: UByte? = 82.toUByte(),
     val lossless: Boolean = false,
-    val audioQuality: UByte? = 80.toUByte(),
+    // Null means "let the encoder pick", matching OptionsDraft's null default
+    // so a Reset+Apply never fabricates a non-default badge.
+    val audioQuality: UByte? = null,
     // Quality and bitrate are mutually exclusive at the native boundary: the
     // UI sets at most one, and quality is the default mode.
     val audioBitrateKbps: UInt? = null,

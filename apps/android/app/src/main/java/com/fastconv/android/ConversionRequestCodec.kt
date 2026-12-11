@@ -173,7 +173,7 @@ internal object ConversionRequestCodec {
         val lossless = text(LOSSLESS)?.let { it.toBooleanStrictOrNull() ?: return null } ?: false
         val vbitrate = text(VBITRATE)?.let { it.toUIntOrNull() ?: return null }
         val every = text(EVERY)?.let { it.toUIntOrNull() ?: return null }
-        val fps = text(FPS)?.let { it.toDoubleOrNull() ?: return null }
+        val fps = text(FPS)?.let { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null }
         val start = text(START)?.let { it.toULongOrNull() ?: return null } ?: 0uL
         val end = text(END)?.let { it.toULongOrNull() ?: return null }
         val loopCount = text(LOOP_COUNT)?.let { it.toUShortOrNull() ?: return null }
@@ -197,7 +197,11 @@ internal object ConversionRequestCodec {
         } else {
             null
         }
-        val audioOptions = audioOptions(values)
+        val audioOptions = audioOptions(values) ?: if (values[AUDIO_OPTIONS] != null) {
+            return null
+        } else {
+            null
+        }
 
         val sourceUris = values[SOURCES]
             ?.split(SOURCE_SEPARATOR)
@@ -281,7 +285,7 @@ internal object ConversionRequestCodec {
     }
 
     private fun audioOptions(values: Map<String, String?>): AudioOptions? {
-        if (values[AUDIO_OPTIONS] == null) return null
+        if (values[AUDIO_OPTIONS] != "true") return null
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
         return AudioOptions(
             sampleRate = text(SAMPLE_RATE)?.let { it.toUIntOrNull() ?: return null },
@@ -441,8 +445,8 @@ internal object ConversionRequestCodec {
         return TemporalFilter(
             startMs = text(TEMPORAL_START_MS)?.let { it.toULongOrNull() ?: return null },
             endMs = text(TEMPORAL_END_MS)?.let { it.toULongOrNull() ?: return null },
-            fps = text(TEMPORAL_FPS)?.let { it.toDoubleOrNull() ?: return null },
-            speed = text(TEMPORAL_SPEED)?.let { it.toDoubleOrNull() ?: return null },
+            fps = text(TEMPORAL_FPS)?.let { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null },
+            speed = text(TEMPORAL_SPEED)?.let { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null },
         )
     }
 
@@ -463,8 +467,8 @@ internal object ConversionRequestCodec {
         return AudioFilter(
             startMs = text(AUDIO_FILTER_START_MS)?.let { it.toULongOrNull() ?: return null },
             endMs = text(AUDIO_FILTER_END_MS)?.let { it.toULongOrNull() ?: return null },
-            speed = text(AUDIO_FILTER_SPEED)?.let { it.toDoubleOrNull() ?: return null },
-            volumeDb = text(AUDIO_FILTER_VOLUME_DB)?.let { it.toDoubleOrNull() ?: return null },
+            speed = text(AUDIO_FILTER_SPEED)?.let { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null },
+            volumeDb = text(AUDIO_FILTER_VOLUME_DB)?.let { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null },
         )
     }
 

@@ -149,6 +149,11 @@ private fun FramesContent(
     var fpsText by rememberSaveable {
         mutableStateOf((state.options.cadence as? FrameCadence.TargetFps)?.fps?.toString() ?: "30")
     }
+    // Raw trim text can be unparseable while the ViewModel still holds the
+    // previous bound; block Start until both fields parse. Hoisting the text
+    // lets process death resync it with the restarted ViewModel.
+    var startText by rememberSaveable { mutableStateOf(state.options.startFrame.toString()) }
+    var endText by rememberSaveable { mutableStateOf(state.options.endFrame?.toString().orEmpty()) }
     // After process death the ViewModel restarts at its defaults while the
     // saveable text fields restore the old edit; resync once so the UI can
     // never show a cadence different from the one that will run.
@@ -162,16 +167,16 @@ private fun FramesContent(
             ?: everyText
         fpsText = (state.options.cadence as? FrameCadence.TargetFps)?.fps?.toString()
             ?: fpsText
+        startText = state.options.startFrame.toString()
+        endText = state.options.endFrame?.toString().orEmpty()
     }
     val cadenceValid = when (cadenceMode) {
         1 -> everyText.toUIntOrNull()?.let { it > 0u } == true
         2 -> fpsText.toDoubleOrNull()?.let { it.isFinite() && it > 0.0 } == true
         else -> true
     }
-    // Raw trim text can be unparseable while the ViewModel still holds the
-    // previous bound; block Start until both fields parse.
-    var startTextValid by rememberSaveable { mutableStateOf(true) }
-    var endTextValid by rememberSaveable { mutableStateOf(true) }
+    val startTextValid = startText.toULongOrNull() != null
+    val endTextValid = endText.isBlank() || endText.toULongOrNull() != null
 
     Column(
         modifier = Modifier
@@ -316,15 +321,23 @@ private fun FramesContent(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FrameNumberField(
                     label = stringResource(R.string.frames_trim_start),
-                    value = state.options.startFrame,
-                    onValue = onStartFrame,
-                    onValidity = { startTextValid = it },
+                    text = startText,
+                    onText = { text ->
+                        startText = text
+                        text.toULongOrNull()?.let(onStartFrame)
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 FrameEndField(
-                    value = state.options.endFrame,
-                    onValue = onEndFrame,
-                    onValidity = { endTextValid = it },
+                    text = endText,
+                    onText = { text ->
+                        endText = text
+                        if (text.isBlank()) {
+                            onEndFrame(null)
+                        } else {
+                            text.toULongOrNull()?.let(onEndFrame)
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -373,20 +386,13 @@ private fun FramesContent(
 @Composable
 private fun FrameNumberField(
     label: String,
-    value: ULong,
-    onValue: (ULong) -> Unit,
-    onValidity: (Boolean) -> Unit,
+    text: String,
+    onText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var text by rememberSaveable(value) { mutableStateOf(value.toString()) }
     OutlinedTextField(
         value = text,
-        onValueChange = {
-            text = it
-            val parsed = it.toULongOrNull()
-            onValidity(parsed != null)
-            parsed?.let(onValue)
-        },
+        onValueChange = onText,
         label = { Text(label) },
         singleLine = true,
         isError = text.toULongOrNull() == null,
@@ -397,25 +403,13 @@ private fun FrameNumberField(
 
 @Composable
 private fun FrameEndField(
-    value: ULong?,
-    onValue: (ULong?) -> Unit,
-    onValidity: (Boolean) -> Unit,
+    text: String,
+    onText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var text by rememberSaveable(value) { mutableStateOf(value?.toString().orEmpty()) }
     OutlinedTextField(
         value = text,
-        onValueChange = {
-            text = it
-            if (it.isEmpty()) {
-                onValidity(true)
-                onValue(null)
-            } else {
-                val parsed = it.toULongOrNull()
-                onValidity(parsed != null)
-                parsed?.let(onValue)
-            }
-        },
+        onValueChange = onText,
         label = { Text(stringResource(R.string.frames_trim_end)) },
         singleLine = true,
         isError = text.isNotEmpty() && text.toULongOrNull() == null,
