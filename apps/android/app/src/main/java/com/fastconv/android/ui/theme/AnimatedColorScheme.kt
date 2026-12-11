@@ -41,7 +41,12 @@ fun rememberAnimatedColorScheme(target: ColorScheme, animate: Boolean): ColorSch
             ),
         )
     }
-    return lerpColorScheme(from, to, progress.value)
+    // ColorScheme has no equals(): returning a freshly lerped instance on every
+    // idle recomposition would invalidate LocalColorScheme for the whole tree.
+    val fraction = progress.value
+    if (from === to || fraction >= 1f) return to
+    if (fraction <= 0f) return from
+    return lerpColorScheme(from, to, fraction)
 }
 
 /** Interpolates every Material 3 color role between [start] and [end]. */

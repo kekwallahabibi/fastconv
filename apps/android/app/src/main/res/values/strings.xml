@@ -87,6 +87,7 @@
     <string name="settings_hardware_encoders">CPU video encoders</string>
     <string name="settings_folder_permission_denied">Folder access could not be kept; choose another folder</string>
     <string name="settings_hardware_no_media_codec">No MediaCodec backend compiled or detected on this device.</string>
+    <string name="settings_hardware_media_codec_not_detected">MediaCodec is compiled in but no backend was detected on this device.</string>
     <string name="settings_hardware_matrix">Compiled codec matrix</string>
     <string name="settings_hardware_none">None</string>
     <string name="settings_hardware_codecs">%1$s %2$s</string>

@@ -559,7 +559,15 @@ private fun Context.toIntakeMedia(uri: Uri): IntakeMedia {
 private fun Context.querySize(uri: Uri): Long? = try {
     contentResolver
         .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null }
+        ?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                // Providers may report -1 for an unknown size; a negative size
+                // would poison the history entry and make the codec drop it.
+                cursor.getLong(0).takeIf { it >= 0L }
+            } else {
+                null
+            }
+        }
 } catch (_: SecurityException) {
     null
 } catch (_: IllegalArgumentException) {

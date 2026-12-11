@@ -59,8 +59,10 @@ class HistoryRecorder(
             ?.takeIf { it.isNotBlank() }
             ?: outputUris.first().substringAfterLast('/').takeIf { it.isNotBlank() }
             ?: "fastconv-output"
-        val sourceSizes = request.sources.mapNotNull { it.sizeBytes }
-        val sourceSize = outcome.sourceSizeBytes
+        // Negative sizes mean "unknown" from some providers; the codec treats
+        // them as corrupt and would drop the whole entry on reload.
+        val sourceSizes = request.sources.mapNotNull { it.sizeBytes?.takeIf { size -> size >= 0L } }
+        val sourceSize = outcome.sourceSizeBytes?.takeIf { it >= 0L }
             ?: sourceSizes.takeIf { it.size == request.sources.size }?.sum()
         return repository.newEntry(
             displayName = primaryName,
@@ -72,7 +74,7 @@ class HistoryRecorder(
                 ?.takeIf { it.isNotBlank() },
             targetFormat = targetFormat,
             sourceSizeBytes = sourceSize,
-            outputSizeBytes = outcome.outputSizeBytes,
+            outputSizeBytes = outcome.outputSizeBytes?.takeIf { it >= 0L },
         )
     }
 }

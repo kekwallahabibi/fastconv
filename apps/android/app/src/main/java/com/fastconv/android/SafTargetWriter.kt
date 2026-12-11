@@ -97,23 +97,15 @@ internal class SafTargetWriter(
         } else {
             null
         }
-        val document = overwriteTarget
-            ?: directory.createFile(mimeType, resolved)
-            ?: throw IOException("cannot create $resolved in $tree")
-        try {
-            // Reusing an existing document cannot be rolled back (it was
-            // already truncated), so only a freshly created one is abortable.
-            val written = writeDocument(
-                document.uri,
-                staged,
-                isCancelled,
-                abortable = overwriteTarget == null,
-            )
-            return WrittenDocument(document.uri, written)
-        } catch (error: Throwable) {
-            // Never leave a half-written child behind, and never let a failed
-            // cleanup replace the original write error.
-            if (overwriteTarget == null) {
+        if (overwriteTarget == null) {
+            val document = directory.createFile(mimeType, resolved)
+                ?: throw IOException("cannot create $resolved in $tree")
+            try {
+                val written = writeDocument(document.uri, staged, isCancelled, abortable = true)
+                return WrittenDocument(document.uri, written)
+            } catch (error: Throwable) {
+                // Never leave a half-written child behind, and never let a
+                // failed cleanup replace the original write error.
                 try {
                     if (!document.delete()) {
                         error.addSuppressed(
@@ -123,6 +115,39 @@ internal class SafTargetWriter(
                 } catch (cleanup: Throwable) {
                     error.addSuppressed(cleanup)
                 }
+                throw error
+            }
+        }
+        // OVERWRITE: finish the copy in a temporary sibling first. The old
+        // document is only truncated/replaced after the new bytes are complete,
+        // so a failed write never destroys the previous output.
+        val nonce = System.nanoTime().toString(36)
+        val temporaryName = "$resolved.tmp-$nonce"
+        val temporary = directory.createFile(mimeType, temporaryName)
+            ?: throw IOException("cannot create $temporaryName in $tree")
+        try {
+            val written = writeDocument(temporary.uri, staged, isCancelled, abortable = true)
+            val backupName = "$resolved.old-$nonce"
+            if (!overwriteTarget.renameTo(backupName)) {
+                throw IOException("cannot back up $resolved in $tree")
+            }
+            val backup = directory.findFile(backupName)
+            if (!temporary.renameTo(resolved)) {
+                backup?.renameTo(resolved)
+                throw IOException("cannot replace $resolved in $tree")
+            }
+            backup?.delete()
+            // renameTo updates the TreeDocumentFile URI in place; the handle is
+            // the final document now.
+            return WrittenDocument(temporary.uri, written)
+        } catch (error: Throwable) {
+            // The temporary still carries its own name unless the swap
+            // succeeded (in which case it is the published output and must not
+            // be deleted). Look it up only on this rare error path.
+            try {
+                directory.findFile(temporaryName)?.delete()
+            } catch (cleanup: Throwable) {
+                error.addSuppressed(cleanup)
             }
             throw error
         }
@@ -146,11 +171,15 @@ internal class SafTargetWriter(
         }
         // One listing for the whole batch: the previous code re-listed the
         // directory for every frame (O(N^2) binder IPC on a frame sequence).
-        val existingFiles = directory.listFiles().filter { it.isFile }
-        val existingByName = existingFiles
+        // reservedNames keeps directories too: a same-named directory also
+        // occupies the name for AUTO_NUMBER.
+        val entries = directory.listFiles()
+        val existingByName = entries
+            .filter { it.isFile }
             .mapNotNull { document -> document.name?.lowercase()?.let { it to document } }
             .toMap()
-        val reservedNames = existingFiles.mapNotNullTo(mutableSetOf()) { it.name }
+        val reservedNames = entries.mapNotNullTo(mutableSetOf()) { it.name }
+        val nonce = System.nanoTime().toString(36)
         // OVERWRITE entries are written under a temporary name and swapped in
         // only after every frame was written, so a mid-batch failure keeps the
         // originals instead of leaving a mixed-generation sequence.
@@ -171,74 +200,95 @@ internal class SafTargetWriter(
                 } else {
                     null
                 }
-                val createName = if (existing != null) {
-                    val temporary = "$resolved.tmp-$index"
-                    replacements += Replacement(temporary, resolved, index)
-                    temporary
-                } else {
-                    resolved
-                }
+                val createName = if (existing != null) "$resolved.tmp-$nonce-$index" else resolved
                 val created = directory.createFile(mimeTypeFor(file), createName)
                     ?: throw IOException("cannot create $createName in $tree")
                 guard.track(created)
                 val bytes = writeDocument(created.uri, file, isCancelled, abortable = true)
+                if (existing != null) {
+                    // Keep the real handles: providers may alter the requested
+                    // name (MIME suffix, de-duplication), so re-finding by name
+                    // would miss the document or hit a leftover.
+                    replacements += Replacement(existing, created, resolved, index)
+                }
                 WrittenDocument(created.uri, bytes)
             }
         }
         if (replacements.isEmpty()) return written
-        swapInReplacements(directory, replacements)
+        try {
+            swapInReplacements(replacements, nonce)
+        } catch (error: Throwable) {
+            // The guard already returned successfully, so roll back every
+            // document this batch created (originals were restored by the swap).
+            written.forEach { document ->
+                try {
+                    resolver.delete(document.uri, null, null)
+                } catch (cleanup: Throwable) {
+                    error.addSuppressed(cleanup)
+                }
+            }
+            throw error
+        }
         return written.mapIndexed { index, document ->
             val replacement = replacements.firstOrNull { it.index == index }
                 ?: return@mapIndexed document
-            val uri = directory.findFile(replacement.finalName)?.uri
-                ?: throw IOException("lost replaced document ${replacement.finalName}")
-            WrittenDocument(uri, document.sizeBytes)
+            WrittenDocument(replacement.temporary.uri, document.sizeBytes)
         }
     }
 
-    /** A frame written under [temporary] that must replace [finalName]. */
-    private data class Replacement(val temporary: String, val finalName: String, val index: Int)
+    /**
+     * A frame written to [temporary] that must replace [original] under
+     * [finalName]. Both are the real [DocumentFile] handles from the listing
+     * and from `createFile`, never names re-resolved through the provider.
+     */
+    private data class Replacement(
+        val original: DocumentFile?,
+        val temporary: DocumentFile,
+        val finalName: String,
+        val index: Int,
+    )
 
     /**
      * Renames each temporary frame over its original. Originals move to a
      * backup first and are deleted only after every swap succeeded, so a
      * failure restores them instead of destroying both generations.
      */
-    private fun swapInReplacements(directory: DocumentFile, replacements: List<Replacement>) {
-        val swapped = mutableListOf<Pair<String, String>>()
+    private fun swapInReplacements(replacements: List<Replacement>, nonce: String) {
+        // Pair each swapped frame with its backup (the renamed original).
+        val swapped = mutableListOf<Pair<Replacement, DocumentFile?>>()
         try {
             for (replacement in replacements) {
-                val original = directory.findFile(replacement.finalName)
-                val backupName = original?.let { document ->
-                    val backup = "${replacement.finalName}.old"
-                    if (!document.renameTo(backup)) {
+                var backup: DocumentFile? = null
+                if (replacement.original != null) {
+                    val backupName = "${replacement.finalName}.old-$nonce"
+                    if (!replacement.original.renameTo(backupName)) {
                         throw IOException("cannot back up ${replacement.finalName}")
                     }
-                    backup
+                    // renameTo updates the TreeDocumentFile URI in place.
+                    backup = replacement.original
                 }
-                val temporary = directory.findFile(replacement.temporary)
-                if (temporary == null || !temporary.renameTo(replacement.finalName)) {
-                    if (backupName != null) {
-                        directory.findFile(backupName)?.renameTo(replacement.finalName)
-                    }
+                if (!replacement.temporary.renameTo(replacement.finalName)) {
+                    backup?.renameTo(replacement.finalName)
                     throw IOException("cannot replace ${replacement.finalName}")
                 }
-                if (backupName != null) swapped += replacement.finalName to backupName
+                swapped += replacement to backup
             }
         } catch (error: Throwable) {
-            swapped.asReversed().forEach { (finalName, backupName) ->
-                val backup = directory.findFile(backupName)
-                val current = directory.findFile(finalName)
-                if (backup != null && current != null && current.delete()) {
-                    backup.renameTo(finalName)
+            // Roll the already-swapped frames back: delete the new document and
+            // restore the original from its backup.
+            swapped.asReversed().forEach { (replacement, backup) ->
+                try {
+                    if (replacement.temporary.delete() && backup != null) {
+                        backup.renameTo(replacement.finalName)
+                    }
+                } catch (cleanup: Throwable) {
+                    error.addSuppressed(cleanup)
                 }
-            }
-            replacements.forEach { replacement ->
-                directory.findFile(replacement.temporary)?.delete()
             }
             throw error
         }
-        swapped.forEach { (_, backupName) -> directory.findFile(backupName)?.delete() }
+        // Every replacement is in place: drop the backups.
+        swapped.forEach { (_, backup) -> backup?.delete() }
     }
 
     private fun outputDirectory(tree: Uri): DocumentFile {
@@ -394,15 +444,20 @@ internal class SafTargetWriter(
         try {
             resolver.query(
                 collection,
-                arrayOf(MediaStore.MediaColumns._ID),
-                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
-                    "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
-                arrayOf(displayName, relativePath),
+                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME),
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(relativePath),
                 null,
             )?.use { cursor ->
                 val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
                 while (cursor.moveToNext()) {
-                    rows += Uri.withAppendedPath(collection, cursor.getString(idColumn))
+                    // SQLite's = is case-sensitive while the backing storage is
+                    // not: match in Kotlin so "Photo.PNG" is replaced by
+                    // "photo.png".
+                    if (cursor.getString(nameColumn)?.equals(displayName, ignoreCase = true) == true) {
+                        rows += Uri.withAppendedPath(collection, cursor.getString(idColumn))
+                    }
                 }
             }
         } catch (_: IllegalArgumentException) {

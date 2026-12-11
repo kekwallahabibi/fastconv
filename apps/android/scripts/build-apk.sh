@@ -94,6 +94,12 @@ if [[ "$ABI" != "all" ]]; then
     done
 fi
 
+# Gradle leaves earlier APKs behind when the output name changes (signed vs
+# unsigned release), so clear the candidates to guarantee the reported artifact
+# is the one this run just built.
+rm -f "$APK_OUTPUT_DIR/$VARIANT/app-$VARIANT.apk" \
+      "$APK_OUTPUT_DIR/$VARIANT/app-$VARIANT-unsigned.apk"
+
 TASK="assemble$(printf '%s' "${VARIANT:0:1}" | tr '[:lower:]' '[:upper:]')${VARIANT:1}"
 GRADLE_BIN="${GRADLE_BIN:-./gradlew}"
 echo "==> $GRADLE_BIN $TASK"

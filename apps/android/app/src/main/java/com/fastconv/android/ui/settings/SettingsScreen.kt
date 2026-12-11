@@ -479,15 +479,21 @@ private fun ReadyHardware(
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
+    val mediaCodecBackends = hardware.backends.filter {
+        it.name.contains("mediacodec", ignoreCase = true)
+    }
+    val otherBackends = hardware.backends.filterNot {
+        it.name.contains("mediacodec", ignoreCase = true)
+    }
     if (hardware.backends.isEmpty()) {
         Text(
             text = stringResource(R.string.main_no_backends),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    } else {
+    } else if (otherBackends.isNotEmpty()) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            hardware.backends.forEach { backend ->
+            otherBackends.forEach { backend ->
                 CapabilityChip("${backend.name} · ${backend.capability}")
             }
         }
@@ -497,6 +503,19 @@ private fun ReadyHardware(
             text = stringResource(R.string.settings_hardware_media_codec),
             style = MaterialTheme.typography.titleSmall,
         )
+        if (mediaCodecBackends.isEmpty()) {
+            Text(
+                text = stringResource(R.string.settings_hardware_media_codec_not_detected),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                mediaCodecBackends.forEach { backend ->
+                    CapabilityChip("${backend.name} · ${backend.capability}")
+                }
+            }
+        }
     } else {
         Text(
             text = stringResource(R.string.settings_hardware_no_media_codec),

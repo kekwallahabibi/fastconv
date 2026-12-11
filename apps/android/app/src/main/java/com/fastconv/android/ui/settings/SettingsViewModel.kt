@@ -17,6 +17,7 @@ import com.fastconv.android.data.ThemePreferences
 import com.fastconv.android.data.ThemeSettings
 import com.fastconv.android.data.appPreferencesDataStore
 import com.fastconv.android.data.themePreferencesDataStore
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -168,36 +169,41 @@ class SettingsViewModel(
 
     fun currentCollisionStrategy(): CollisionStrategy = outputSettings.value.collisionStrategy
 
-    fun setThemeMode(mode: ThemeMode) {
-        scope.launch { themePreferences.setThemeMode(mode) }
-    }
+    fun setThemeMode(mode: ThemeMode) = persist { themePreferences.setThemeMode(mode) }
 
-    fun setDarkPreference(preference: DarkThemePreference) {
-        scope.launch { themePreferences.setDarkThemePreference(preference) }
-    }
+    fun setDarkPreference(preference: DarkThemePreference) =
+        persist { themePreferences.setDarkThemePreference(preference) }
 
-    fun setSaveLocationMode(mode: SaveLocationMode) {
-        scope.launch { appPreferences.setSaveLocationMode(mode) }
-    }
+    fun setSaveLocationMode(mode: SaveLocationMode) = persist { appPreferences.setSaveLocationMode(mode) }
 
-    fun setCustomFolder(uri: String, name: String?) {
-        scope.launch { appPreferences.setCustomFolder(uri, name) }
-    }
+    fun setCustomFolder(uri: String, name: String?) =
+        persist { appPreferences.setCustomFolder(uri, name) }
 
-    fun resetCustomFolder() {
-        scope.launch { appPreferences.clearCustomFolder() }
-    }
+    fun resetCustomFolder() = persist { appPreferences.clearCustomFolder() }
 
-    fun setCollisionStrategy(strategy: CollisionStrategy) {
-        scope.launch { appPreferences.setCollisionStrategy(strategy) }
-    }
+    fun setCollisionStrategy(strategy: CollisionStrategy) =
+        persist { appPreferences.setCollisionStrategy(strategy) }
 
-    fun setKeepScreenAwake(enabled: Boolean) {
-        scope.launch { appPreferences.setKeepScreenAwake(enabled) }
-    }
+    fun setKeepScreenAwake(enabled: Boolean) =
+        persist { appPreferences.setKeepScreenAwake(enabled) }
 
-    fun setMemoryPreset(preset: MemoryPreset) {
-        scope.launch { appPreferences.setMemoryPreset(preset) }
+    fun setMemoryPreset(preset: MemoryPreset) = persist { appPreferences.setMemoryPreset(preset) }
+
+    /**
+     * Runs one preference write without letting a storage I/O failure crash
+     * the process (the scope has no exception handler). The in-memory flow
+     * keeps its previous value, which is the honest state after a failed write.
+     */
+    private fun persist(block: suspend () -> Unit) {
+        scope.launch {
+            try {
+                block()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: IOException) {
+                // Best effort: settings stay at their last persisted value.
+            }
+        }
     }
 
     /** Re-runs the hardware probe after a failure or a device change. */

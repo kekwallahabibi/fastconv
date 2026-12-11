@@ -91,14 +91,14 @@ class ConversionForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            stopSelf(startId)
+            rejectStart(startId)
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_START -> {
                 val request = ConversionRequestIntentCodec.read(intent)
                 if (request == null) {
-                    stopSelf(startId)
+                    rejectStart(startId)
                     return START_NOT_STICKY
                 }
                 // Settings are part of the start contract: a replayed intent
@@ -107,18 +107,16 @@ class ConversionForegroundService : Service() {
                 val settings = ConversionSettingsIntentCodec.read(intent)
                 if (settings == null) {
                     // The request decoded, so a batch waiting on it must still
-                    // see a terminal state - and a service started with
-                    // startForegroundService() must call startForeground()
-                    // before it stops, even on this rejection path.
-                    val failed = ConversionState.Failed(
-                        request,
-                        FastconvFailure.Pipeline("Conversion service rejected request: missing settings"),
+                    // see a terminal state.
+                    rejectStart(
+                        startId,
+                        ConversionState.Failed(
+                            request,
+                            FastconvFailure.Pipeline(
+                                "Conversion service rejected request: missing settings",
+                            ),
+                        ),
                     )
-                    runtimeState.value = failed
-                    synchronized(lifecycleLock) { foregroundStartId = startId }
-                    startForegroundWithType(buildNotification(failed))
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(startId)
                     return START_NOT_STICKY
                 }
                 handleStart(request, settings, startId)
@@ -133,9 +131,29 @@ class ConversionForegroundService : Service() {
                     stopSelf(startId)
                 }
             }
-            else -> stopSelf(startId)
+            else -> rejectStart(startId)
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Rejects a start command that cannot run a job.
+     *
+     * While another job is active it only records the newest start id: that
+     * job owns the foreground notification and its state must never be
+     * clobbered by a terminal state for the rejected request. Otherwise it
+     * satisfies the `startForegroundService()` contract (startForeground is
+     * mandatory before stopping), publishes [failed] if supplied, and stops.
+     */
+    private fun rejectStart(startId: Int, failed: ConversionState? = null) {
+        synchronized(lifecycleLock) {
+            foregroundStartId = startId
+            if (isActive(coordinator.state.value)) return
+            startForegroundWithType(buildNotification(failed ?: ConversionState.Idle))
+            if (failed != null) runtimeState.value = failed
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+        }
     }
 
     private fun handleStart(request: ConversionRequest, settings: ConversionExecutionSettings, startId: Int) {
