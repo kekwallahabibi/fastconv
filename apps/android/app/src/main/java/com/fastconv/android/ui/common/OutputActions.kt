@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.TransactionTooLargeException
 import android.provider.DocumentsContract
 import android.widget.Toast
 import com.fastconv.android.R
@@ -61,5 +62,11 @@ internal fun shareOutputs(context: Context, uris: List<String>, mimeType: String
         )
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(context, R.string.convert_no_app, Toast.LENGTH_SHORT).show()
+    } catch (_: TransactionTooLargeException) {
+        // Hundreds of frame URIs exceed the Binder transaction limit.
+        Toast.makeText(context, R.string.workspace_share_too_many, Toast.LENGTH_LONG).show()
+    } catch (_: SecurityException) {
+        // A revoked or ungrantable SAF grant must not crash the app.
+        Toast.makeText(context, R.string.workspace_share_denied, Toast.LENGTH_LONG).show()
     }
 }

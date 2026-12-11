@@ -141,6 +141,9 @@
     <string name="options_audio_bitrate">Audio bitrate</string>
     <string name="options_rate_quality">Quality</string>
     <string name="options_rate_bitrate">Bitrate</string>
+    <string name="options_rate_auto_hint">No rate control: the native encoder keeps its default (stream copy for video).</string>
+    <string name="workspace_share_too_many">Too many files to share at once</string>
+    <string name="workspace_share_denied">The selected files can no longer be shared</string>
     <string name="options_bitrate">Bitrate</string>
     <string name="options_target_image">Image</string>
     <string name="options_target_audio">Audio</string>

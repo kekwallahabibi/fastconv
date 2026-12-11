@@ -299,52 +299,103 @@ internal object ConversionRequestCodec {
     private fun decodeSpatial(values: Map<String, String?>): SpatialFilter? {
         if (values[SPATIAL_ACTIVE] != "true") return null
         fun text(key: String): String? = values[key]?.takeIf { it.isNotEmpty() }
+
+        // Corrupt or legacy extras must fail the whole decode instead of
+        // silently running with different dimensions, fit or colour.
         val scale = if (values[SPATIAL_SCALE_ACTIVE] == "true") {
+            val fit = text(SPATIAL_SCALE_FIT)
+                ?.let { name -> ScaleFit.entries.firstOrNull { it.name == name } }
+                ?: ScaleFit.EXACT
+            if (text(SPATIAL_SCALE_FIT) != null &&
+                ScaleFit.entries.none { it.name == text(SPATIAL_SCALE_FIT) }
+            ) {
+                return null
+            }
             ScaleFilter(
                 width = text(SPATIAL_SCALE_WIDTH)?.toUIntOrNull(),
                 height = text(SPATIAL_SCALE_HEIGHT)?.toUIntOrNull(),
-                fit = text(SPATIAL_SCALE_FIT)
-                    ?.let { name -> ScaleFit.entries.firstOrNull { it.name == name } }
-                    ?: ScaleFit.EXACT,
+                fit = fit,
             )
         } else {
             null
         }
-        val crop = text(SPATIAL_CROP_WIDTH)?.toUIntOrNull()?.let { width ->
+        if (text(SPATIAL_SCALE_WIDTH) != null && scale?.width == null) return null
+        if (text(SPATIAL_SCALE_HEIGHT) != null && scale?.height == null) return null
+
+        val cropKeys = listOf(
+            SPATIAL_CROP_WIDTH,
+            SPATIAL_CROP_HEIGHT,
+            SPATIAL_CROP_X,
+            SPATIAL_CROP_Y,
+        )
+        val crop = if (cropKeys.any { text(it) != null }) {
+            val width = text(SPATIAL_CROP_WIDTH)?.toUIntOrNull() ?: return null
+            val height = text(SPATIAL_CROP_HEIGHT)?.toUIntOrNull() ?: return null
             CropFilter(
                 width = width,
-                height = text(SPATIAL_CROP_HEIGHT)?.toUIntOrNull() ?: 0u,
+                height = height,
                 x = text(SPATIAL_CROP_X)?.toUIntOrNull() ?: 0u,
                 y = text(SPATIAL_CROP_Y)?.toUIntOrNull() ?: 0u,
             )
+        } else {
+            null
         }
-        val pad = text(SPATIAL_PAD_WIDTH)?.toUIntOrNull()?.let { width ->
+        if (text(SPATIAL_CROP_X) != null && crop?.x == null) return null
+        if (text(SPATIAL_CROP_Y) != null && crop?.y == null) return null
+
+        val padKeys = listOf(
+            SPATIAL_PAD_WIDTH,
+            SPATIAL_PAD_HEIGHT,
+            SPATIAL_PAD_X,
+            SPATIAL_PAD_Y,
+            SPATIAL_PAD_COLOR_HEX,
+            SPATIAL_PAD_COLOR_R,
+            SPATIAL_PAD_COLOR_G,
+            SPATIAL_PAD_COLOR_B,
+        )
+        val pad = if (padKeys.any { text(it) != null }) {
+            val width = text(SPATIAL_PAD_WIDTH)?.toUIntOrNull() ?: return null
+            val height = text(SPATIAL_PAD_HEIGHT)?.toUIntOrNull() ?: return null
+            val rgbRaw = listOf(
+                SPATIAL_PAD_COLOR_R,
+                SPATIAL_PAD_COLOR_G,
+                SPATIAL_PAD_COLOR_B,
+            ).map { text(it) }
+            val rgb = if (rgbRaw.all { it == null }) {
+                null
+            } else {
+                val channels = rgbRaw.map { it?.toUByteOrNull() ?: return null }
+                RgbColor(channels[0], channels[1], channels[2])
+            }
             PadFilter(
                 width = width,
-                height = text(SPATIAL_PAD_HEIGHT)?.toUIntOrNull() ?: 0u,
+                height = height,
                 x = text(SPATIAL_PAD_X)?.toUIntOrNull(),
                 y = text(SPATIAL_PAD_Y)?.toUIntOrNull(),
                 colorHex = text(SPATIAL_PAD_COLOR_HEX),
-                colorRgb = rgbColor { text(it)?.toUByteOrNull() },
+                colorRgb = rgb,
             )
+        } else {
+            null
         }
+        if (text(SPATIAL_PAD_X) != null && pad?.x == null) return null
+        if (text(SPATIAL_PAD_Y) != null && pad?.y == null) return null
+
+        val rotate = text(SPATIAL_ROTATE)?.toUShortOrNull()
+        if (text(SPATIAL_ROTATE) != null && rotate == null) return null
+        val flipH = values[SPATIAL_FLIP_H]?.toBooleanStrictOrNull() ?: false
+        val flipV = values[SPATIAL_FLIP_V]?.toBooleanStrictOrNull() ?: false
+        if (text(SPATIAL_FLIP_H) != null && values[SPATIAL_FLIP_H] != flipH.toString()) return null
+        if (text(SPATIAL_FLIP_V) != null && values[SPATIAL_FLIP_V] != flipV.toString()) return null
+
         return SpatialFilter(
             scale = scale,
             crop = crop,
             pad = pad,
-            rotateDegrees = text(SPATIAL_ROTATE)?.toUShortOrNull(),
-            flipH = values[SPATIAL_FLIP_H]?.toBooleanStrictOrNull() ?: false,
-            flipV = values[SPATIAL_FLIP_V]?.toBooleanStrictOrNull() ?: false,
+            rotateDegrees = rotate,
+            flipH = flipH,
+            flipV = flipV,
         )
-    }
-
-    /** RGB is present when any channel was encoded; missing channels are 0. */
-    private fun rgbColor(read: (String) -> UByte?): RgbColor? {
-        val r = read(SPATIAL_PAD_COLOR_R)
-        val g = read(SPATIAL_PAD_COLOR_G)
-        val b = read(SPATIAL_PAD_COLOR_B)
-        if (r == null && g == null && b == null) return null
-        return RgbColor(r ?: 0u, g ?: 0u, b ?: 0u)
     }
 
     private fun encodeTemporal(filter: TemporalFilter?): Map<String, String?> {

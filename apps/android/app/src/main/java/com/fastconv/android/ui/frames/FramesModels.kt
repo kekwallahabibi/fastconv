@@ -33,13 +33,13 @@ data class FramesOptions(
     val format: String? = null,
     val quality: UByte = 90.toUByte(),
     val cadence: FrameCadence = FrameCadence.All,
-    /** Inclusive, zero-based frame range; `end` must be greater than `start`. */
+    /** Inclusive, zero-based frame range; `end` must not precede `start`. */
     val startFrame: ULong = 0uL,
     val endFrame: ULong? = null,
     val fx: FxDraft = FxDraft(),
 ) {
-    /** Trim bounds are usable: no end, or a non-empty forward range. */
-    val trimIsValid: Boolean get() = endFrame == null || endFrame > startFrame
+    /** Trim bounds are usable: no end, or a non-empty inclusive range. */
+    val trimIsValid: Boolean get() = endFrame == null || endFrame >= startFrame
 
     /**
      * Quality only applies to lossy image encoders. An explicit allowlist keeps

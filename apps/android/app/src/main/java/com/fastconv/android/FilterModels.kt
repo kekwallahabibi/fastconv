@@ -148,10 +148,8 @@ data class TemporalFilter(
 
     fun validationIssues(): List<FxValidationIssue> = buildList {
         addAll(trimIssues(startMs, endMs))
-        fps?.let { if (!it.isFinite() || it <= 0.0) add(FxValidationIssue.FpsNotPositiveFinite(it)) }
-        speed?.let {
-            if (!it.isFinite() || it <= 0.0) add(FxValidationIssue.SpeedNotPositiveFinite(it))
-        }
+        fps?.let { addAll(fpsIssues(it)) }
+        speed?.let { addAll(speedIssues(it)) }
     }
 }
 
@@ -167,9 +165,7 @@ data class AudioFilter(
 
     fun validationIssues(): List<FxValidationIssue> = buildList {
         addAll(trimIssues(startMs, endMs))
-        speed?.let {
-            if (!it.isFinite() || it <= 0.0) add(FxValidationIssue.SpeedNotPositiveFinite(it))
-        }
+        speed?.let { addAll(speedIssues(it)) }
         volumeDb?.let {
             if (!it.isFinite() || it < MIN_VOLUME_DB || it > MAX_VOLUME_DB) {
                 add(FxValidationIssue.VolumeOutOfRange(it))
@@ -206,7 +202,11 @@ sealed interface FxValidationIssue {
     data object TrimIncomplete : FxValidationIssue
     data object TrimReversed : FxValidationIssue
     data class FpsNotPositiveFinite(val value: Double) : FxValidationIssue
+    data class FpsOutOfRange(val value: Double) : FxValidationIssue
     data class SpeedNotPositiveFinite(val value: Double) : FxValidationIssue
+    data class SpeedOutOfRange(val value: Double) : FxValidationIssue
+    data object TemporalAudioSpeedMismatch : FxValidationIssue
+    data object TemporalAudioTrimMismatch : FxValidationIssue
     data class VolumeOutOfRange(val db: Double) : FxValidationIssue
     data class NotANumber(val field: String, val raw: String) : FxValidationIssue
 }
@@ -219,6 +219,29 @@ internal fun trimIssues(startMs: ULong?, endMs: ULong?): List<FxValidationIssue>
     if (startMs == null && endMs == null) return emptyList()
     if (startMs == null || endMs == null) return listOf(FxValidationIssue.TrimIncomplete)
     return if (startMs >= endMs) listOf(FxValidationIssue.TrimReversed) else emptyList()
+}
+
+// Mirrors the native domain ranges so the UI never accepts a value the FFI
+// rejects: SpeedFactor 0.0625..=64, TargetFps 1e-6..=1000, StackFps 1e-6..=1e6.
+internal const val MIN_SPEED: Double = 0.0625
+internal const val MAX_SPEED: Double = 64.0
+internal const val MIN_FPS: Double = 1e-6
+internal const val MAX_FPS: Double = 1000.0
+internal const val MIN_STACK_FPS: Double = 1e-6
+internal const val MAX_STACK_FPS: Double = 1_000_000.0
+
+internal fun fpsIssues(value: Double, max: Double = MAX_FPS): List<FxValidationIssue> = when {
+    !value.isFinite() || value <= 0.0 ->
+        listOf(FxValidationIssue.FpsNotPositiveFinite(value))
+    value < MIN_FPS || value > max -> listOf(FxValidationIssue.FpsOutOfRange(value))
+    else -> emptyList()
+}
+
+internal fun speedIssues(value: Double): List<FxValidationIssue> = when {
+    !value.isFinite() || value <= 0.0 ->
+        listOf(FxValidationIssue.SpeedNotPositiveFinite(value))
+    value < MIN_SPEED || value > MAX_SPEED -> listOf(FxValidationIssue.SpeedOutOfRange(value))
+    else -> emptyList()
 }
 
 /** Human-readable validation text, shown in pills and asserted in tests. */
@@ -240,8 +263,16 @@ val FxValidationIssue.message: String
         FxValidationIssue.TrimReversed -> "Trim end must be greater than start."
         is FxValidationIssue.FpsNotPositiveFinite ->
             "FPS must be a positive finite number, got $value."
+        is FxValidationIssue.FpsOutOfRange ->
+            "FPS must be within ${MIN_FPS}..${MAX_FPS}, got $value."
         is FxValidationIssue.SpeedNotPositiveFinite ->
             "Speed must be a positive finite number, got $value."
+        is FxValidationIssue.SpeedOutOfRange ->
+            "Speed must be within $MIN_SPEED..$MAX_SPEED, got $value."
+        FxValidationIssue.TemporalAudioSpeedMismatch ->
+            "Audio speed must match the video speed: the video clock drives audio timing."
+        FxValidationIssue.TemporalAudioTrimMismatch ->
+            "Video and audio trims must match: one trim drives both tracks."
         is FxValidationIssue.VolumeOutOfRange -> "Volume must stay within -120..+40 dB, got $db."
         is FxValidationIssue.NotANumber -> "$field is not a number: \"$raw\""
     }

@@ -1,10 +1,13 @@
 package com.fastconv.android.ui.stack
 
 import com.fastconv.android.FxValidationIssue
+import com.fastconv.android.MAX_STACK_FPS
+import com.fastconv.android.MIN_STACK_FPS
 import com.fastconv.android.MediaRef
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
+import com.fastconv.android.ui.sheets.OptionsDraft
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
 /** One ordered source image; [id] keeps identity stable across reordering. */
@@ -43,6 +46,7 @@ sealed interface StackValidationIssue {
     data class FormatUnsupported(val format: String) : StackValidationIssue
     data class CodecUnsupported(val codec: String) : StackValidationIssue
     data class FpsNotPositiveFinite(val value: Double) : StackValidationIssue
+    data class FpsOutOfRange(val value: Double) : StackValidationIssue
     data class QualityOutOfRange(val value: Int) : StackValidationIssue
     data class MediaCodecUnavailable(val codec: String?) : StackValidationIssue
     data object MediaCodecNotForAnimation : StackValidationIssue
@@ -91,11 +95,21 @@ data class StackOptions(
             if (!known) add(StackValidationIssue.FormatUnsupported(current))
         }
         vcodec?.let {
-            if (capabilities.videoEncodeCodecs.none { codec -> codec.equals(it, ignoreCase = true) }) {
+            val supported = if (backend == EncodeBackend.MediaCodec) {
+                OptionsDraft.MEDIACODEC_VIDEO_CODECS
+            } else {
+                capabilities.videoEncodeCodecs.toSet()
+            }
+            if (supported.none { codec -> codec.equals(it, ignoreCase = true) }) {
                 add(StackValidationIssue.CodecUnsupported(it))
             }
         }
-        if (!fps.isFinite() || fps <= 0.0) add(StackValidationIssue.FpsNotPositiveFinite(fps))
+        when {
+            !fps.isFinite() || fps <= 0.0 ->
+                add(StackValidationIssue.FpsNotPositiveFinite(fps))
+            fps < MIN_STACK_FPS || fps > MAX_STACK_FPS ->
+                add(StackValidationIssue.FpsOutOfRange(fps))
+        }
         if (quality.toInt() !in 1..100) add(StackValidationIssue.QualityOutOfRange(quality.toInt()))
         if (backend == EncodeBackend.MediaCodec) {
             if (isAnimation(capabilities)) {
@@ -103,7 +117,9 @@ data class StackOptions(
             } else if (
                 !capabilities.mediacodecCompiled ||
                 vcodec?.let { codec ->
-                    capabilities.videoEncodeCodecs.none { it.equals(codec, ignoreCase = true) }
+                    OptionsDraft.MEDIACODEC_VIDEO_CODECS.none {
+                        it.equals(codec, ignoreCase = true)
+                    }
                 } == true
             ) {
                 add(StackValidationIssue.MediaCodecUnavailable(vcodec))

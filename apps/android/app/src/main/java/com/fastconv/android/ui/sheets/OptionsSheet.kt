@@ -54,7 +54,10 @@ fun OptionsSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var draft by remember { mutableStateOf(initial) }
+    // Saveable so a rotation mid-edit does not silently discard the draft.
+    var draft by rememberSaveable(stateSaver = OptionsDraft.Saver) {
+        mutableStateOf(initial)
+    }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val issues = draft.validationIssues(capabilities, targets)
     val sections = remember(targets) {
@@ -172,7 +175,7 @@ private fun AudioSection(
 ) {
     SectionTitle(stringResource(R.string.options_audio_codec))
     ChipRow(
-        values = listOf<String?>(null) + capabilities.audioOutputs,
+        values = listOf<String?>(null) + OptionsDraft.supportedAudioCodecs(capabilities),
         selected = draft.audioCodec,
         label = { it ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(audioCodec = it)) },
@@ -203,11 +206,19 @@ private fun AudioSection(
         label = { it?.name ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(audioBitDepth = it)) },
     )
+    // Buffer the raw text: an intermediate invalid value must not erase the
+    // field or commit a wrong index.
+    var trackText by rememberSaveable { mutableStateOf(draft.audioTrackIndex?.toString().orEmpty()) }
     NumberField(
         label = stringResource(R.string.options_track_index),
-        value = draft.audioTrackIndex?.toString().orEmpty(),
+        value = trackText,
         onValueChange = { text ->
-            onChange(draft.copy(audioTrackIndex = text.trim().toUIntOrNull()))
+            trackText = text
+            if (text.isBlank()) {
+                onChange(draft.copy(audioTrackIndex = null))
+            } else {
+                text.trim().toUIntOrNull()?.let { onChange(draft.copy(audioTrackIndex = it)) }
+            }
         },
         modifier = Modifier.fillMaxWidth(),
     )
@@ -221,7 +232,7 @@ private fun VideoSection(
 ) {
     SectionTitle(stringResource(R.string.options_video_codec))
     ChipRow(
-        values = listOf<String?>(null) + capabilities.videoEncodeCodecs,
+        values = listOf<String?>(null) + OptionsDraft.selectableVideoCodecs(capabilities),
         selected = draft.videoCodec,
         label = { it ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(videoCodec = it)) },
@@ -254,7 +265,9 @@ private fun VideoSection(
     }
     SectionTitle(stringResource(R.string.options_audio_codec))
     ChipRow(
-        values = listOf<String?>(null) + capabilities.audioOutputs,
+        values = listOf<String?>(null) +
+            OptionsDraft.supportedAudioCodecs(capabilities) +
+            OptionsDraft.VIDEO_AUDIO_PASSTHROUGH,
         selected = draft.videoAudioCodec,
         label = { it ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(videoAudioCodec = it)) },
@@ -272,6 +285,9 @@ private fun VideoSection(
             onChange(draft.copy(videoAudioBitrateKbps = it.toInt().toUInt()))
         },
     )
+    TextButton(onClick = { onChange(draft.copy(videoAudioBitrateKbps = null)) }) {
+        Text(stringResource(R.string.options_auto))
+    }
     SectionTitle(stringResource(R.string.options_sample_rate))
     ChipRow(
         values = listOf<UInt?>(null, 44_100u, 48_000u, 96_000u),
@@ -292,8 +308,8 @@ private fun VideoSection(
 @Composable
 private fun RateControlPicker(
     target: OptionsTarget,
-    mode: RateControlMode,
-    onMode: (RateControlMode) -> Unit,
+    mode: RateControlMode?,
+    onMode: (RateControlMode?) -> Unit,
 ) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         FilterChip(
@@ -306,12 +322,21 @@ private fun RateControlPicker(
         FilterChip(
             selected = mode is RateControlMode.Bitrate,
             onClick = {
-                onMode(RateControlMode.Bitrate((mode as? RateControlMode.Bitrate)?.kbps ?: 192u))
+                onMode(
+                    RateControlMode.Bitrate(
+                        (mode as? RateControlMode.Bitrate)?.kbps
+                            ?: if (target == OptionsTarget.VIDEO) 4_000u else 192u,
+                    ),
+                )
             },
             label = { Text(stringResource(R.string.options_rate_bitrate)) },
         )
     }
     when (mode) {
+        null -> Text(
+            text = stringResource(R.string.options_rate_auto_hint),
+            style = MaterialTheme.typography.bodySmall,
+        )
         is RateControlMode.Quality -> SliderRow(
             label = stringResource(R.string.options_quality),
             display = mode.value.toString(),
@@ -323,7 +348,13 @@ private fun RateControlPicker(
             label = stringResource(R.string.options_bitrate),
             display = "${mode.kbps} kbps",
             value = mode.kbps.toFloat(),
-            range = if (target == OptionsTarget.VIDEO) 1f..100_000f else 8f..512f,
+            range = if (target == OptionsTarget.VIDEO) {
+                OptionsDraft.VIDEO_BITRATE_RANGE.first.toFloat()..
+                    OptionsDraft.VIDEO_BITRATE_RANGE.last.toFloat()
+            } else {
+                OptionsDraft.BITRATE_RANGE.first.toFloat()..
+                    OptionsDraft.BITRATE_RANGE.last.toFloat()
+            },
             onValueChange = { onMode(RateControlMode.Bitrate(it.toInt().toUInt())) },
         )
     }

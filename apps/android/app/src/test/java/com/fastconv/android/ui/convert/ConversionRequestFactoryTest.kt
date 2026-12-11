@@ -89,7 +89,6 @@ class ConversionRequestFactoryTest {
             target = target,
             capabilities = capabilities,
             options = ConvertOptions(
-                videoQuality = 70.toUByte(),
                 videoBitrateKbps = 4_000u,
                 videoBackend = "mediacodec",
                 videoHwDecode = "mediacodec",
@@ -97,8 +96,9 @@ class ConversionRequestFactoryTest {
         )
         assertTrue(request is ConversionRequest.TranscodeVideo)
         val transcode = request as ConversionRequest.TranscodeVideo
-        assertEquals(70.toUByte(), transcode.quality)
-        assertEquals(4_000u, transcode.vbitrate)
+        assertNull(transcode.quality)
+        // The sheet shows kbps; the FFI contract is bits per second.
+        assertEquals(4_000_000u, transcode.vbitrate)
         assertEquals("mediacodec", transcode.backendName)
         assertEquals("mediacodec", transcode.hwdecode)
     }

@@ -152,11 +152,12 @@ fun ConvertRoute(
             initial = state.options.fx,
             onApply = { draft -> viewModel.updateOptions { it.copy(fx = draft) } },
             onDismiss = { showFxSheet = false },
+            allowedTabs = fxTabs(state.jobs),
         )
     }
     if (showEncodingSheet) {
         com.fastconv.android.ui.sheets.OptionsSheet(
-            targets = optionsTargets(state.jobs),
+            targets = optionsTargets(state.jobs, viewModel.capabilities),
             initial = state.options.toOptionsDraft(),
             capabilities = viewModel.capabilities,
             onApply = { draft -> viewModel.updateOptions { draft.toConvertOptions(it) } },
@@ -166,17 +167,39 @@ fun ConvertRoute(
 }
 
 /** Families present in the queue drive the shared sheet's sections. */
-private fun optionsTargets(jobs: List<ConvertJob>): Set<com.fastconv.android.ui.sheets.OptionsTarget> {
-    val targets = jobs.mapNotNull { it.kind }
-        .map { kind ->
-            when (kind) {
-                MediaKind.IMAGE -> com.fastconv.android.ui.sheets.OptionsTarget.IMAGE
-                MediaKind.AUDIO -> com.fastconv.android.ui.sheets.OptionsTarget.AUDIO
-                MediaKind.VIDEO -> com.fastconv.android.ui.sheets.OptionsTarget.VIDEO
-            }
+private fun optionsTargets(
+    jobs: List<ConvertJob>,
+    capabilities: FfiCompiledCapabilities,
+): Set<com.fastconv.android.ui.sheets.OptionsTarget> {
+    val targets = jobs.mapNotNull { job ->
+        val kind = job.kind ?: return@mapNotNull null
+        val format = job.targetFormat
+        when {
+            // A video extracted to audio runs the audio path: show the audio
+            // controls, not video ones the request never reads.
+            kind == MediaKind.VIDEO &&
+                format != null &&
+                TargetFormatResolver.isAudioExtraction(kind, format, capabilities) ->
+                com.fastconv.android.ui.sheets.OptionsTarget.AUDIO
+            kind == MediaKind.IMAGE -> com.fastconv.android.ui.sheets.OptionsTarget.IMAGE
+            kind == MediaKind.AUDIO -> com.fastconv.android.ui.sheets.OptionsTarget.AUDIO
+            else -> com.fastconv.android.ui.sheets.OptionsTarget.VIDEO
         }
-        .toSet()
+    }.toSet()
     return targets.ifEmpty { com.fastconv.android.ui.sheets.OptionsTarget.entries.toSet() }
+}
+
+/** FX stages the queue's media kinds can actually carry. */
+private fun fxTabs(jobs: List<ConvertJob>): List<com.fastconv.android.ui.sheets.FxTab> {
+    val kinds = jobs.mapNotNull { it.kind }.toSet()
+    return buildList {
+        add(com.fastconv.android.ui.sheets.FxTab.SPATIAL)
+        if (MediaKind.VIDEO in kinds) {
+            add(com.fastconv.android.ui.sheets.FxTab.TEMPORAL)
+            add(com.fastconv.android.ui.sheets.FxTab.AUDIO)
+        }
+        if (MediaKind.AUDIO in kinds) add(com.fastconv.android.ui.sheets.FxTab.AUDIO)
+    }.distinct()
 }
 
 @Composable

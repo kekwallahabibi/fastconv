@@ -28,29 +28,41 @@ object ConversionRequestFactory {
         val source = MediaRef(uri = job.uri, displayName = job.displayName)
         val targetRef = target.copy(displayName = target.displayName ?: outputName(job, format))
         return when (kind) {
-            MediaKind.IMAGE -> ConversionRequest.ConvertImage(
-                source = source,
-                target = targetRef,
-                format = format,
-                quality = options.imageQuality,
-                lossless = options.lossless,
-                spatialFilter = options.fx.toSpatialFilter(),
-            )
+            MediaKind.IMAGE -> {
+                val canonical = TargetFormatResolver.canonicalFormat(format)
+                ConversionRequest.ConvertImage(
+                    source = source,
+                    target = targetRef,
+                    format = format,
+                    // Only lossy-capable encoders take quality; GIF rejects
+                    // both quality and lossless. Sending them fails the job.
+                    quality = options.imageQuality.takeIf { canonical in IMAGE_QUALITY_FORMATS },
+                    lossless = options.lossless && canonical !in IMAGE_NO_LOSSLESS,
+                    spatialFilter = options.fx.toSpatialFilter(),
+                )
+            }
             MediaKind.AUDIO -> audioRequest(source, targetRef, format, options)
             MediaKind.VIDEO -> if (
                 TargetFormatResolver.isAudioExtraction(kind, format, capabilities)
             ) {
                 audioRequest(source, targetRef, format, options)
-            } else if (options.wantsVideoTranscode && capabilities.videoEncodeCodecs.isNotEmpty()) {
+            } else if (
+                options.wantsVideoTranscode &&
+                (capabilities.videoEncodeCodecs.isNotEmpty() || capabilities.mediacodecCompiled)
+            ) {
                 ConversionRequest.TranscodeVideo(
                     source = source,
                     target = targetRef,
                     format = format,
                     vcodec = options.videoCodec,
                     acodec = options.videoAudioCodec,
-                    quality = options.videoQuality,
-                    vbitrate = options.videoBitrateKbps,
-                    backendName = options.videoBackend,
+                    // The sheet edits kbps; the FFI takes bits per second. The
+                    // native encoder rejects quality and bitrate together, so
+                    // bitrate wins if a stale snapshot holds both.
+                    quality = options.videoQuality
+                        .takeIf { options.videoBitrateKbps == null },
+                    vbitrate = options.videoBitrateKbps?.times(1_000u),
+                    backendName = resolvedVideoBackend(options, capabilities),
                     hwdecode = options.videoHwDecode,
                     videoOptions = videoOptions(options),
                     spatialFilter = options.fx.toSpatialFilter(),
@@ -82,8 +94,11 @@ object ConversionRequestFactory {
         options: ConvertOptions,
     ): ConversionRequest.ConvertAudio {
         val canonical = TargetFormatResolver.canonicalFormat(format)
-        val lossless = canonical in LOSSLESS_AUDIO_FORMATS
-        val bitrateOnly = canonical == "aac" || canonical == "m4a"
+        // The container is not the codec: an explicit codec (e.g. FLAC into
+        // ogg) changes which rate control and sample rate the encoder accepts.
+        val codec = options.audioCodec?.lowercase() ?: DEFAULT_AUDIO_CODEC[canonical]
+        val lossless = codec in LOSSLESS_AUDIO_CODECS || canonical in LOSSLESS_AUDIO_FORMATS
+        val bitrateOnly = codec == "aac"
         val bitrate = if (lossless) null else options.audioBitrateKbps
         val quality = when {
             lossless -> null
@@ -97,9 +112,8 @@ object ConversionRequestFactory {
             bitrateOnly -> DEFAULT_AAC_BITRATE_KBPS
             else -> null
         }
-        // Opus only encodes 48 kHz; the UI disables 44.1 kHz for it, and this
-        // guard also covers a target changed after the rate was picked.
-        val sampleRate = if (canonical == "opus") 48_000u else options.audioSampleRate
+        // Opus only encodes 48 kHz, whatever container or codec chip picked it.
+        val sampleRate = if (codec == "opus") 48_000u else options.audioSampleRate
         val audioOptions = if (
             sampleRate == null &&
             effectiveBitrate == null &&
@@ -152,8 +166,52 @@ object ConversionRequestFactory {
         return "$stem.${TargetFormatResolver.canonicalFormat(format)}"
     }
 
+    /**
+     * Resolves the sheet's `Auto` backend to a concrete one. Unlike image
+     * stacking, the video transcode FFI has no `auto` backend, so the app must
+     * decide: MediaCodec when it is compiled and can serve the codec, CPU
+     * otherwise. This is a capability-based choice, not a retry after failure.
+     */
+    private fun resolvedVideoBackend(
+        options: ConvertOptions,
+        capabilities: FfiCompiledCapabilities,
+    ): String {
+        if (options.videoBackend != "auto") return options.videoBackend
+        val codec = options.videoCodec
+        val mediaCodecServes = capabilities.mediacodecCompiled &&
+            (codec == null || codec.lowercase() in MEDIACODEC_VIDEO_CODECS)
+        return if (mediaCodecServes) "mediacodec" else "cpu"
+    }
+
     /** Targets that store PCM unchanged and reject any rate control. */
     private val LOSSLESS_AUDIO_FORMATS = setOf("wav", "flac", "alac", "aiff", "aif")
+
+    /** Audio codecs that reject quality and bitrate. */
+    private val LOSSLESS_AUDIO_CODECS = setOf("flac", "pcm")
+
+    /** Container's default audio codec, used when the user picks none. */
+    private val DEFAULT_AUDIO_CODEC = mapOf(
+        "mp3" to "mp3",
+        "opus" to "opus",
+        "flac" to "flac",
+        "wav" to "pcm",
+        "aiff" to "pcm",
+        "aif" to "pcm",
+        "ogg" to "vorbis",
+        "aac" to "aac",
+        "m4a" to "aac",
+    )
+
+    /** Image formats whose encoder accepts a quality value. */
+    private val IMAGE_QUALITY_FORMATS = setOf(
+        "jpg", "jpeg", "webp", "avif", "heic", "heif", "jxl",
+    )
+
+    /** Image formats whose encoder rejects `lossless = true`. */
+    private val IMAGE_NO_LOSSLESS = setOf("gif", "jpeg", "avif", "heic")
+
+    /** Codecs the MediaCodec encoder can serve. */
+    private val MEDIACODEC_VIDEO_CODECS = setOf("h264", "hevc", "av1")
 
     /** AAC exposes only bitrate; used when the user left it unset. */
     private const val DEFAULT_AAC_BITRATE_KBPS = 192u

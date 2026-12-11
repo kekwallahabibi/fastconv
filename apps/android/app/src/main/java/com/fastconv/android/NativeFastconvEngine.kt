@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
@@ -44,6 +46,7 @@ class NativeFastconvEngine(
 ) : FastconvEngine {
 
     private val calls = CallCancellation()
+    private val callMutex = Mutex()
 
     /** Latest progress of the active conversion, safe to collect from the UI. */
     val progress: StateFlow<ConversionProgress> = progressState.asStateFlow()
@@ -238,15 +241,21 @@ class NativeFastconvEngine(
      * unregisters it. A cancel racing the call entry is preserved by
      * [CallCancellation].
      */
-    private suspend fun <T> nativeCall(block: suspend (CallCancellation.Token) -> T): T = runFfi {
-        progressState.update { ConversionProgress() }
-        val token = calls.begin()
-        try {
-            block(token)
-        } finally {
-            calls.end(token)
+    private suspend fun <T> nativeCall(block: suspend (CallCancellation.Token) -> T): T =
+        // One native pipeline at a time: the Frames, Stack and Convert
+        // workspaces share this engine, and each call would otherwise claim
+        // the full device budget and overwrite the single progress/token slot.
+        callMutex.withLock {
+            runFfi {
+                progressState.update { ConversionProgress() }
+                val token = calls.begin()
+                try {
+                    block(token)
+                } finally {
+                    calls.end(token)
+                }
+            }
         }
-    }
 
     private inline fun <T> runFfi(block: () -> T): T = try {
         block()

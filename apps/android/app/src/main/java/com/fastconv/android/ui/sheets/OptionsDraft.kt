@@ -79,14 +79,16 @@ data class OptionsDraft(
     val lossless: Boolean = false,
     // Audio
     val audioCodec: String? = null,
-    val audioRateControl: RateControlMode = RateControlMode.Quality(80u),
+    // Null means "no explicit rate control": the native encoder keeps its
+    // default (a stream copy for video). The sheet never fabricates a mode.
+    val audioRateControl: RateControlMode? = null,
     val audioSampleRate: UInt? = 48_000u,
     val audioChannels: UShort? = null,
     val audioBitDepth: AudioBitDepth? = null,
     val audioTrackIndex: UInt? = null,
     // Video
     val videoCodec: String? = null,
-    val videoRateControl: RateControlMode = RateControlMode.Quality(80u),
+    val videoRateControl: RateControlMode? = null,
     val videoAudioCodec: String? = null,
     val videoAudioBitrateKbps: UInt? = null,
     val videoAudioSampleRate: UInt? = null,
@@ -105,6 +107,7 @@ data class OptionsDraft(
         }
         if (OptionsTarget.AUDIO in targets) {
             when (val mode = audioRateControl) {
+                null -> Unit
                 is RateControlMode.Quality -> if (mode.value.toInt() !in QUALITY_RANGE) {
                     add(
                         OptionsValidationIssue.QualityOutOfRange(
@@ -124,13 +127,14 @@ data class OptionsDraft(
                 if (it.toInt() !in CHANNEL_RANGE) add(OptionsValidationIssue.ChannelsInvalid(it))
             }
             audioCodec?.let {
-                if (capabilities.audioOutputs.none { output -> output.equals(it, true) }) {
+                if (it !in supportedAudioCodecs(capabilities)) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
                 }
             }
         }
         if (OptionsTarget.VIDEO in targets) {
             when (val mode = videoRateControl) {
+                null -> Unit
                 is RateControlMode.Quality -> if (mode.value.toInt() !in QUALITY_RANGE) {
                     add(
                         OptionsValidationIssue.QualityOutOfRange(
@@ -144,12 +148,12 @@ data class OptionsDraft(
                 }
             }
             videoCodec?.let {
-                if (capabilities.videoEncodeCodecs.none { codec -> codec.equals(it, true) }) {
+                if (it !in selectableVideoCodecs(capabilities)) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
                 }
             }
             videoAudioCodec?.let {
-                if (capabilities.audioOutputs.none { output -> output.equals(it, true) }) {
+                if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
                 }
             }
@@ -178,15 +182,123 @@ data class OptionsDraft(
      */
     fun mediaCodecAvailable(capabilities: FfiCompiledCapabilities): Boolean =
         capabilities.mediacodecCompiled &&
-            (
-                videoCodec == null ||
-                    capabilities.videoEncodeCodecs.any { it.equals(videoCodec, true) }
-                )
+            videoCodec != null &&
+            MEDIACODEC_VIDEO_CODECS.any { it.equals(videoCodec, true) }
 
     companion object {
+        /** Persists the draft across configuration changes (rotation). */
+        val Saver: androidx.compose.runtime.saveable.Saver<OptionsDraft, Any> =
+            androidx.compose.runtime.saveable.listSaver(
+                save = { draft ->
+                    listOf(
+                        draft.imageQuality.toInt(),
+                        draft.lossless,
+                        draft.audioCodec,
+                        draft.audioRateControl?.encode(),
+                        draft.audioSampleRate?.toLong(),
+                        draft.audioChannels?.toInt(),
+                        draft.audioBitDepth?.name,
+                        draft.audioTrackIndex?.toLong(),
+                        draft.videoCodec,
+                        draft.videoRateControl?.encode(),
+                        draft.videoAudioCodec,
+                        draft.videoAudioBitrateKbps?.toLong(),
+                        draft.videoAudioSampleRate?.toLong(),
+                        draft.videoAudioChannels?.toInt(),
+                        draft.videoBackend.backendName,
+                    )
+                },
+                restore = { values ->
+                    OptionsDraft(
+                        imageQuality = (values[0] as Int).toUByte(),
+                        lossless = values[1] as Boolean,
+                        audioCodec = values[2] as String?,
+                        audioRateControl = decodeRate(values[3] as String?),
+                        audioSampleRate = (values[4] as Long?)?.toUInt(),
+                        audioChannels = (values[5] as Int?)?.toUShort(),
+                        audioBitDepth = (values[6] as String?)?.let { name ->
+                            AudioBitDepth.entries.firstOrNull { it.name == name }
+                        },
+                        audioTrackIndex = (values[7] as Long?)?.toUInt(),
+                        videoCodec = values[8] as String?,
+                        videoRateControl = decodeRate(values[9] as String?),
+                        videoAudioCodec = values[10] as String?,
+                        videoAudioBitrateKbps = (values[11] as Long?)?.toUInt(),
+                        videoAudioSampleRate = (values[12] as Long?)?.toUInt(),
+                        videoAudioChannels = (values[13] as Int?)?.toUShort(),
+                        videoBackend = EncodeBackend.all.firstOrNull {
+                            it.backendName == values[14]
+                        } ?: EncodeBackend.Auto,
+                    )
+                },
+            )
+
+        private fun RateControlMode.encode(): String = when (this) {
+            is RateControlMode.Quality -> "q:$value"
+            is RateControlMode.Bitrate -> "b:$kbps"
+        }
+
+        private fun decodeRate(raw: String?): RateControlMode? = when {
+            raw == null -> null
+            raw.startsWith("q:") -> raw.removePrefix("q:").toUByteOrNull()
+                ?.let { RateControlMode.Quality(it) }
+            raw.startsWith("b:") -> raw.removePrefix("b:").toUIntOrNull()
+                ?.let { RateControlMode.Bitrate(it) }
+            else -> null
+        }
+
         val QUALITY_RANGE: IntRange = 1..100
         val BITRATE_RANGE: UIntRange = 8u..512u
-        val VIDEO_BITRATE_RANGE: UIntRange = 1u..100_000u
+
+        // The FFI takes bits per second; the sheet shows kbps. 50 kbps..500 Mbps
+        // mirrors `VideoBitrate`'s 50_000..=500_000_000 bps domain range.
+        val VIDEO_BITRATE_RANGE: UIntRange = 50u..500_000u
         val CHANNEL_RANGE: IntRange = 1..8
+
+        /**
+         * Video codecs the MediaCodec encoder path supports. This is the
+         * hardware encoder's contract, deliberately independent of the CPU
+         * `videoEncodeCodecs` capability list (which on mobile profiles can be
+         * just `mjpeg`).
+         */
+        val MEDIACODEC_VIDEO_CODECS: Set<String> = setOf("h264", "hevc", "av1")
+
+        /** `copy`/`none` are valid video-audio actions, not encoders. */
+        val VIDEO_AUDIO_PASSTHROUGH: Set<String> = setOf("copy", "none")
+
+        /**
+         * Audio codecs the native encoders accept, derived from the compiled
+         * output containers. Containers are not codecs: offering `wav`/`ogg`
+         * directly would fail inside the FFI parser.
+         */
+        fun supportedAudioCodecs(capabilities: FfiCompiledCapabilities): List<String> =
+            capabilities.audioOutputs
+                .mapNotNull { CONTAINER_AUDIO_CODEC[it.lowercase()] }
+                .distinct()
+
+        /** Codecs the CPU encoder path supports. */
+        fun cpuVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> =
+            capabilities.videoEncodeCodecs
+
+        /** Every codec the user may pick, whichever backend ends up serving it. */
+        fun selectableVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> {
+            val hardware = if (capabilities.mediacodecCompiled) {
+                MEDIACODEC_VIDEO_CODECS
+            } else {
+                emptySet()
+            }
+            return (capabilities.videoEncodeCodecs + hardware).distinct()
+        }
+
+        private val CONTAINER_AUDIO_CODEC: Map<String, String> = mapOf(
+            "wav" to "pcm",
+            "aiff" to "pcm",
+            "flac" to "flac",
+            "opus" to "opus",
+            "ogg" to "vorbis",
+            "mp3" to "mp3",
+            "aac" to "aac",
+            "m4a" to "aac",
+        )
     }
 }

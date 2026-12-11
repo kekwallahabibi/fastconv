@@ -9,6 +9,8 @@ import com.fastconv.android.ScaleFilter
 import com.fastconv.android.ScaleFit
 import com.fastconv.android.SpatialFilter
 import com.fastconv.android.TemporalFilter
+import com.fastconv.android.fpsIssues
+import com.fastconv.android.speedIssues
 import com.fastconv.android.trimIssues
 
 /**
@@ -78,6 +80,7 @@ data class FxDraft(
         addAll(spatialIssues())
         addAll(temporalIssues())
         addAll(audioIssues())
+        addAll(crossIssues())
     }
 
     /** Spatial record, or null when no spatial stage is filled. */
@@ -240,66 +243,77 @@ data class FxDraft(
         )
     }
 
-    private fun temporalIssues(): List<FxValidationIssue> {
+    private fun temporalIssues(): List<FxValidationIssue> = buildList {
         val start = temporalStartMs.trim().toULongOrNull()
         val end = temporalEndMs.trim().toULongOrNull()
         val fps = temporalFps.trim().toDoubleOrNull()
         val speed = temporalSpeed.trim().toDoubleOrNull()
-        return listOfNotNull(
-            ulongIssue(temporalStartMs, "trim start")
-                ?: ulongIssue(temporalEndMs, "trim end")
-                ?: doubleIssue(temporalFps, "fps")
-                ?: doubleIssue(temporalSpeed, "speed"),
-            *trimIssues(
+        (ulongIssue(temporalStartMs, "trim start")
+            ?: ulongIssue(temporalEndMs, "trim end")
+            ?: doubleIssue(temporalFps, "fps")
+            ?: doubleIssue(temporalSpeed, "speed"))?.let(::add)
+        addAll(
+            trimIssues(
                 startMs = temporalStartMs.trim().takeIf { it.isNotEmpty() }?.let { start },
                 endMs = temporalEndMs.trim().takeIf { it.isNotEmpty() }?.let { end },
-            ).toTypedArray(),
-            if (temporalFps.isNotBlank() && (fps == null || !fps.isFinite() || fps <= 0.0)) {
-                FxValidationIssue.FpsNotPositiveFinite(fps ?: Double.NaN)
-            } else {
-                null
-            },
-            if (temporalSpeed.isNotBlank() && (speed == null || !speed.isFinite() || speed <= 0.0)) {
-                FxValidationIssue.SpeedNotPositiveFinite(speed ?: Double.NaN)
-            } else {
-                null
-            },
+            ),
         )
+        if (temporalFps.isNotBlank()) addAll(fpsIssues(fps ?: Double.NaN))
+        if (temporalSpeed.isNotBlank()) addAll(speedIssues(speed ?: Double.NaN))
     }
 
-    private fun audioIssues(): List<FxValidationIssue> {
+    private fun audioIssues(): List<FxValidationIssue> = buildList {
         val start = audioStartMs.trim().toULongOrNull()
         val end = audioEndMs.trim().toULongOrNull()
         val speed = audioSpeed.trim().toDoubleOrNull()
         val volume = audioVolumeDb.trim().toDoubleOrNull()
-        return listOfNotNull(
-            ulongIssue(audioStartMs, "trim start")
-                ?: ulongIssue(audioEndMs, "trim end")
-                ?: doubleIssue(audioSpeed, "speed")
-                ?: doubleIssue(audioVolumeDb, "volume"),
-            *trimIssues(
+        (ulongIssue(audioStartMs, "trim start")
+            ?: ulongIssue(audioEndMs, "trim end")
+            ?: doubleIssue(audioSpeed, "speed")
+            ?: doubleIssue(audioVolumeDb, "volume"))?.let(::add)
+        addAll(
+            trimIssues(
                 startMs = audioStartMs.trim().takeIf { it.isNotEmpty() }?.let { start },
                 endMs = audioEndMs.trim().takeIf { it.isNotEmpty() }?.let { end },
-            ).toTypedArray(),
-            if (audioSpeed.isNotBlank() && (speed == null || !speed.isFinite() || speed <= 0.0)) {
-                FxValidationIssue.SpeedNotPositiveFinite(speed ?: Double.NaN)
-            } else {
-                null
-            },
-            if (
-                audioVolumeDb.isNotBlank() &&
-                (
-                    volume == null ||
-                        !volume.isFinite() ||
-                        volume < AudioFilter.MIN_VOLUME_DB ||
-                        volume > AudioFilter.MAX_VOLUME_DB
-                    )
-            ) {
-                FxValidationIssue.VolumeOutOfRange(volume ?: Double.NaN)
-            } else {
-                null
-            },
+            ),
         )
+        if (audioSpeed.isNotBlank()) addAll(speedIssues(speed ?: Double.NaN))
+        if (
+            audioVolumeDb.isNotBlank() &&
+            (
+                volume == null ||
+                    !volume.isFinite() ||
+                    volume < AudioFilter.MIN_VOLUME_DB ||
+                    volume > AudioFilter.MAX_VOLUME_DB
+                )
+        ) {
+            add(FxValidationIssue.VolumeOutOfRange(volume ?: Double.NaN))
+        }
+    }
+
+    /**
+     * Cross-stage rules the native `transcode_video` enforces: one trim drives
+     * both tracks, and audio speed follows the video clock.
+     */
+    private fun crossIssues(): List<FxValidationIssue> = buildList {
+        val temporalStart = temporalStartMs.trim().takeIf { it.isNotEmpty() }?.toULongOrNull()
+        val temporalEnd = temporalEndMs.trim().takeIf { it.isNotEmpty() }?.toULongOrNull()
+        val audioStart = audioStartMs.trim().takeIf { it.isNotEmpty() }?.toULongOrNull()
+        val audioEnd = audioEndMs.trim().takeIf { it.isNotEmpty() }?.toULongOrNull()
+        if (
+            (temporalStart != null || temporalEnd != null) &&
+            (audioStart != null || audioEnd != null) &&
+            (temporalStart != audioStart || temporalEnd != audioEnd)
+        ) {
+            add(FxValidationIssue.TemporalAudioTrimMismatch)
+        }
+        if (audioSpeed.isNotBlank()) {
+            val temporal = temporalSpeed.trim().toDoubleOrNull()
+            val audio = audioSpeed.trim().toDoubleOrNull()
+            if (audio != null && (temporal == null || temporal != audio)) {
+                add(FxValidationIssue.TemporalAudioSpeedMismatch)
+            }
+        }
     }
 
     private fun rgbColor(): RgbColor? {
@@ -338,7 +352,73 @@ data class FxDraft(
             null
         }
 
-    private companion object {
+    companion object {
         val ROTATIONS = setOf(0, 90, 180, 270)
+
+        /** Persists the draft across configuration changes (rotation). */
+        val Saver: androidx.compose.runtime.saveable.Saver<FxDraft, Any> =
+            androidx.compose.runtime.saveable.listSaver(
+                save = { draft ->
+                    listOf(
+                        draft.scaleWidth,
+                        draft.scaleHeight,
+                        draft.scaleFit.name,
+                        draft.cropWidth,
+                        draft.cropHeight,
+                        draft.cropX,
+                        draft.cropY,
+                        draft.padWidth,
+                        draft.padHeight,
+                        draft.padX,
+                        draft.padY,
+                        draft.padColorHex,
+                        draft.padColorR,
+                        draft.padColorG,
+                        draft.padColorB,
+                        draft.rotateDegrees,
+                        draft.flipH,
+                        draft.flipV,
+                        draft.temporalStartMs,
+                        draft.temporalEndMs,
+                        draft.temporalFps,
+                        draft.temporalSpeed,
+                        draft.audioStartMs,
+                        draft.audioEndMs,
+                        draft.audioSpeed,
+                        draft.audioVolumeDb,
+                    )
+                },
+                restore = { values ->
+                    FxDraft(
+                        scaleWidth = values[0] as String,
+                        scaleHeight = values[1] as String,
+                        scaleFit = ScaleFit.entries.firstOrNull { it.name == values[2] }
+                            ?: ScaleFit.EXACT,
+                        cropWidth = values[3] as String,
+                        cropHeight = values[4] as String,
+                        cropX = values[5] as String,
+                        cropY = values[6] as String,
+                        padWidth = values[7] as String,
+                        padHeight = values[8] as String,
+                        padX = values[9] as String,
+                        padY = values[10] as String,
+                        padColorHex = values[11] as String,
+                        padColorR = values[12] as String,
+                        padColorG = values[13] as String,
+                        padColorB = values[14] as String,
+                        rotateDegrees = values[15] as Int,
+                        flipH = values[16] as Boolean,
+                        flipV = values[17] as Boolean,
+                        temporalStartMs = values[18] as String,
+                        temporalEndMs = values[19] as String,
+                        temporalFps = values[20] as String,
+                        temporalSpeed = values[21] as String,
+                        audioStartMs = values[22] as String,
+                        audioEndMs = values[23] as String,
+                        audioSpeed = values[24] as String,
+                        audioVolumeDb = values[25] as String,
+                    )
+                },
+            )
     }
 }

@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
 import com.fastconv.android.ScaleFit
@@ -62,7 +63,10 @@ fun FxSheet(
     allowedTabs: List<FxTab> = FxTab.entries,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var draft by remember { mutableStateOf(initial) }
+    // Saveable so a rotation mid-edit does not silently discard the draft.
+    var draft by rememberSaveable(stateSaver = FxDraft.Saver) {
+        mutableStateOf(initial)
+    }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val tabs = remember(allowedTabs) {
         FxTab.entries.filter { it in allowedTabs }.ifEmpty { listOf(FxTab.SPATIAL) }
@@ -327,6 +331,7 @@ private fun TemporalTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         value = draft.temporalFps,
         onValueChange = { onChange(draft.copy(temporalFps = it)) },
         modifier = Modifier.fillMaxWidth(),
+        keyboardType = KeyboardType.Decimal,
     )
     SectionTitle(stringResource(R.string.fx_speed))
     SliderRow(
@@ -335,7 +340,7 @@ private fun TemporalTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         value = draft.temporalSpeed.toDoubleOrNull()?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
         range = 0.25f..4f,
         onValueChange = { value ->
-            onChange(draft.copy(temporalSpeed = formatNumber(value.toDouble())))
+            onChange(draft.copy(temporalSpeed = formatNumber(round2(value.toDouble()))))
         },
     )
     NumberField(
@@ -343,6 +348,7 @@ private fun TemporalTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         value = draft.temporalSpeed,
         onValueChange = { onChange(draft.copy(temporalSpeed = it)) },
         modifier = Modifier.fillMaxWidth(),
+        keyboardType = KeyboardType.Decimal,
     )
 }
 
@@ -370,7 +376,7 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         value = draft.audioSpeed.toDoubleOrNull()?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
         range = 0.25f..4f,
         onValueChange = { value ->
-            onChange(draft.copy(audioSpeed = formatNumber(value.toDouble())))
+            onChange(draft.copy(audioSpeed = formatNumber(round2(value.toDouble()))))
         },
     )
     NumberField(
@@ -378,6 +384,7 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         value = draft.audioSpeed,
         onValueChange = { onChange(draft.copy(audioSpeed = it)) },
         modifier = Modifier.fillMaxWidth(),
+        keyboardType = KeyboardType.Decimal,
     )
     SectionTitle(stringResource(R.string.fx_volume))
     SliderRow(
@@ -402,6 +409,9 @@ private fun ScaleFit.label(): String = when (this) {
 /** Compact decimal spelling: `1.0` stays `1`, `0.25` keeps its fraction. */
 internal fun formatNumber(value: Double): String =
     if (value == value.toLong().toDouble()) value.toLong().toString() else value.toString()
+
+/** Keeps slider-produced drafts readable (two decimals) instead of long floats. */
+internal fun round2(value: Double): Double = kotlin.math.round(value * 100.0) / 100.0
 
 @Composable
 private fun FxTab.label(): String = stringResource(

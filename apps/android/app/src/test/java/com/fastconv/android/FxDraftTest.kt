@@ -161,12 +161,37 @@ class FxDraftTest {
         val valid = FxDraft(
             temporalFps = "29.97",
             temporalSpeed = "1.5",
-            audioSpeed = "0.5",
+            audioSpeed = "1.5",
             audioVolumeDb = "-6",
         )
         assertTrue(valid.validationIssues().isEmpty())
         assertEquals(29.97, valid.toTemporalFilter()?.fps ?: 0.0, 0.0)
         assertEquals(-6.0, valid.toAudioFilter()?.volumeDb ?: 0.0, 0.0)
+
+        // Native bounds and cross-stage rules are enforced here, not at FFI time.
+        assertTrue(
+            FxDraft(temporalSpeed = "1.5", audioSpeed = "0.5")
+                .validationIssues()
+                .contains(FxValidationIssue.TemporalAudioSpeedMismatch),
+        )
+        assertTrue(
+            FxDraft(
+                temporalStartMs = "0",
+                temporalEndMs = "1000",
+                audioStartMs = "0",
+                audioEndMs = "500",
+            ).validationIssues().contains(FxValidationIssue.TemporalAudioTrimMismatch),
+        )
+        assertTrue(
+            FxDraft(temporalSpeed = "100")
+                .validationIssues()
+                .any { it is FxValidationIssue.SpeedOutOfRange },
+        )
+        assertTrue(
+            FxDraft(temporalFps = "2000")
+                .validationIssues()
+                .any { it is FxValidationIssue.FpsOutOfRange },
+        )
     }
 
     @Test

@@ -68,7 +68,14 @@ data class ConvertOptions(
             videoBitrateKbps != null ||
             videoBackend != "auto" ||
             videoHwDecode != "auto" ||
-            videoCodec != null
+            videoCodec != null ||
+            // Filters and audio overrides only exist on the transcode request;
+            // a remux would silently drop them.
+            fx.activeCount > 0 ||
+            videoAudioCodec != null ||
+            videoAudioBitrateKbps != null ||
+            videoAudioSampleRate != null ||
+            videoAudioChannels != null
 
     /** Number of non-default encoder choices, rendered as the pill badge. */
     val encodingBadgeCount: Int
@@ -104,17 +111,20 @@ fun ConvertOptions.toOptionsDraft(): OptionsDraft = OptionsDraft(
     imageQuality = imageQuality ?: 82u,
     lossless = lossless,
     audioCodec = audioCodec,
+    // Null stays null: a no-op Apply must not invent rate control.
     audioRateControl = audioBitrateKbps
         ?.let { RateControlMode.Bitrate(it) }
-        ?: RateControlMode.Quality(audioQuality ?: 80u),
+        ?: audioQuality?.let { RateControlMode.Quality(it) },
     audioSampleRate = audioSampleRate,
     audioChannels = audioChannels,
     audioBitDepth = audioBitDepth,
     audioTrackIndex = audioTrackIndex,
     videoCodec = videoCodec,
+    // Null stays null so a no-op Apply keeps a stream copy instead of
+    // fabricating `quality = 80` and flipping the job into a transcode.
     videoRateControl = videoBitrateKbps
         ?.let { RateControlMode.Bitrate(it) }
-        ?: RateControlMode.Quality(videoQuality ?: 80u),
+        ?: videoQuality?.let { RateControlMode.Quality(it) },
     videoAudioCodec = videoAudioCodec,
     videoAudioBitrateKbps = videoAudioBitrateKbps,
     videoAudioSampleRate = videoAudioSampleRate,

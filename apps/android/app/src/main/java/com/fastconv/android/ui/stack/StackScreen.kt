@@ -7,6 +7,9 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,10 +32,15 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +53,7 @@ import com.fastconv.android.R
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.openOutput
+import com.fastconv.android.ui.common.requestedFormat
 import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWarningBanner
@@ -55,6 +64,7 @@ import com.fastconv.android.ui.icons.FastconvIcons
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxSheet
 import com.fastconv.android.ui.sheets.FxTab
+import com.fastconv.android.ui.sheets.formatNumber
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
@@ -63,21 +73,27 @@ import uniffi.fastconv_ffi.FfiCompiledCapabilities
 fun StackRoute(viewModel: StackViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showFxSheet by rememberSaveable { mutableStateOf(false) }
 
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
-            uris.forEach(context::persistRead)
-            viewModel.add(
-                uris.map { uri ->
-                    StackItem(
-                        uri = uri.toString(),
-                        displayName = context.displayName(uri),
-                    )
-                },
-            )
+            // Persisting grants and querying display names is Binder IPC: keep
+            // it off the main thread for large sequences and cloud providers.
+            scope.launch {
+                val items = withContext(Dispatchers.IO) {
+                    uris.forEach(context::persistRead)
+                    uris.map { uri ->
+                        StackItem(
+                            uri = uri.toString(),
+                            displayName = context.displayName(uri),
+                        )
+                    }
+                }
+                viewModel.add(items)
+            }
         }
     }
     val outputPicker = rememberLauncherForActivityResult(
@@ -152,12 +168,27 @@ private fun StackContent(
     onCancel: () -> Boolean,
     onReset: () -> Unit,
 ) {
-    var fpsText by rememberSaveable { mutableStateOf("30") }
-    var customLoopText by rememberSaveable { mutableStateOf("2") }
+    var fpsText by rememberSaveable { mutableStateOf(formatNumber(state.options.fps)) }
+    var customLoopText by rememberSaveable {
+        mutableStateOf((state.options.loop as? StackLoopMode.Custom)?.count?.toString() ?: "2")
+    }
+    // Sync once after process death, where the ViewModel restarts at defaults
+    // but the saveable fields restore the previous edit.
+    LaunchedEffect(Unit) {
+        fpsText = formatNumber(state.options.fps)
+        customLoopText = (state.options.loop as? StackLoopMode.Custom)?.count?.toString()
+            ?: customLoopText
+    }
     val fpsValid = fpsText.toDoubleOrNull()?.let { it.isFinite() && it > 0.0 } == true
     val customLoopValid = customLoopText.toUShortOrNull()?.let { it > 0.toUShort() } == true
     val animation = state.options.isAnimation(capabilities)
-    val loopNeedsCount = animation && state.options.loop is StackLoopMode.Custom
+    // Local selection so tapping Custom always reveals the count field, even
+    // when the remembered text is blank or zero.
+    var customLoopSelected by rememberSaveable {
+        mutableStateOf(state.options.loop is StackLoopMode.Custom)
+    }
+    val loopNeedsCount = animation &&
+        (customLoopSelected || state.options.loop is StackLoopMode.Custom)
     val canStart = state.canStart && fpsValid && (!loopNeedsCount || customLoopValid)
     val mediaCodecIssue = state.issues.any {
         it is StackValidationIssue.MediaCodecUnavailable ||
@@ -189,46 +220,54 @@ private fun StackContent(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            state.items.forEachIndexed { index, item ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "${index + 1}.",
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                    Text(
-                        text = item.displayName ?: item.uri,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(
-                        onClick = { onMoveUp(index) },
-                        enabled = index > 0,
+            // Bounded lazy list: hundreds of picked frames must not compose
+            // every row (and its buttons) at once.
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp),
+            ) {
+                itemsIndexed(state.items, key = { _, item -> item.id }) { index, item ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = FastconvIcons.ChevronSolidUp,
-                            contentDescription = stringResource(R.string.stack_move_up),
+                        Text(
+                            text = "${index + 1}.",
+                            style = MaterialTheme.typography.labelLarge,
                         )
-                    }
-                    IconButton(
-                        onClick = { onMoveDown(index) },
-                        enabled = index < state.items.lastIndex,
-                    ) {
-                        Icon(
-                            imageVector = FastconvIcons.ChevronSolidDown,
-                            contentDescription = stringResource(R.string.stack_move_down),
+                        Text(
+                            text = item.displayName ?: item.uri,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                    }
-                    IconButton(onClick = { onRemove(item.id) }) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = stringResource(R.string.stack_remove),
-                        )
+                        IconButton(
+                            onClick = { onMoveUp(index) },
+                            enabled = index > 0,
+                        ) {
+                            Icon(
+                                imageVector = FastconvIcons.ChevronSolidUp,
+                                contentDescription = stringResource(R.string.stack_move_up),
+                            )
+                        }
+                        IconButton(
+                            onClick = { onMoveDown(index) },
+                            enabled = index < state.items.lastIndex,
+                        ) {
+                            Icon(
+                                imageVector = FastconvIcons.ChevronSolidDown,
+                                contentDescription = stringResource(R.string.stack_move_down),
+                            )
+                        }
+                        IconButton(onClick = { onRemove(item.id) }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.stack_remove),
+                            )
+                        }
                     }
                 }
             }
@@ -332,20 +371,31 @@ private fun StackContent(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = state.options.loop == StackLoopMode.Infinite,
-                        onClick = { onLoop(StackLoopMode.Infinite) },
+                        onClick = {
+                            customLoopSelected = false
+                            onLoop(StackLoopMode.Infinite)
+                        },
                         label = { Text(stringResource(R.string.stack_loop_infinite)) },
                     )
                     FilterChip(
                         selected = state.options.loop == StackLoopMode.Once,
-                        onClick = { onLoop(StackLoopMode.Once) },
+                        onClick = {
+                            customLoopSelected = false
+                            onLoop(StackLoopMode.Once)
+                        },
                         label = { Text(stringResource(R.string.stack_loop_once)) },
                     )
                     FilterChip(
                         selected = loopNeedsCount,
                         onClick = {
-                            customLoopText.toUShortOrNull()?.takeIf { it > 0.toUShort() }?.let {
-                                onLoop(StackLoopMode.Custom(it))
+                            customLoopSelected = true
+                            val count = customLoopText.toUShortOrNull()
+                                ?.takeIf { it > 0.toUShort() }
+                                ?: 2.toUShort()
+                            if (count.toString() != customLoopText) {
+                                customLoopText = count.toString()
                             }
+                            onLoop(StackLoopMode.Custom(count))
                         },
                         label = { Text(stringResource(R.string.stack_loop_custom)) },
                     )
@@ -480,7 +530,8 @@ private fun RunCard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val first = run.outcome.outputUris.firstOrNull()
                 if (first != null) {
-                    val mimeType = mimeTypeFor(state.options.format, "stack")
+                    // The completed run's format, not the current picker state.
+                    val mimeType = mimeTypeFor(run.request.requestedFormat, "stack")
                     OutlinedButton(onClick = { openOutput(context, first, mimeType) }) {
                         Text(stringResource(R.string.convert_open))
                     }

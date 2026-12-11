@@ -25,11 +25,16 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +46,7 @@ import com.fastconv.android.R
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.openFolder
+import com.fastconv.android.ui.common.requestedFormat
 import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar
@@ -56,14 +62,21 @@ import uniffi.fastconv_ffi.FfiCompiledCapabilities
 fun FramesRoute(viewModel: FramesViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showFxSheet by rememberSaveable { mutableStateOf(false) }
 
     val videoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            context.persistRead(uri)
-            viewModel.setSource(uri.toString(), context.displayName(uri))
+            // Grant persistence and name lookup are Binder IPC.
+            scope.launch {
+                val name = withContext(Dispatchers.IO) {
+                    context.persistRead(uri)
+                    context.displayName(uri)
+                }
+                viewModel.setSource(uri.toString(), name)
+            }
         }
     }
     val outputPicker = rememberLauncherForActivityResult(
@@ -133,11 +146,29 @@ private fun FramesContent(
     var fpsText by rememberSaveable {
         mutableStateOf((state.options.cadence as? FrameCadence.TargetFps)?.fps?.toString() ?: "30")
     }
+    // After process death the ViewModel restarts at its defaults while the
+    // saveable text fields restore the old edit; resync once so the UI can
+    // never show a cadence different from the one that will run.
+    LaunchedEffect(Unit) {
+        cadenceMode = when (state.options.cadence) {
+            FrameCadence.All -> 0
+            is FrameCadence.EveryN -> 1
+            is FrameCadence.TargetFps -> 2
+        }
+        everyText = (state.options.cadence as? FrameCadence.EveryN)?.count?.toString()
+            ?: everyText
+        fpsText = (state.options.cadence as? FrameCadence.TargetFps)?.fps?.toString()
+            ?: fpsText
+    }
     val cadenceValid = when (cadenceMode) {
         1 -> everyText.toUIntOrNull()?.let { it > 0u } == true
         2 -> fpsText.toDoubleOrNull()?.let { it.isFinite() && it > 0.0 } == true
         else -> true
     }
+    // Raw trim text can be unparseable while the ViewModel still holds the
+    // previous bound; block Start until both fields parse.
+    var startTextValid by rememberSaveable { mutableStateOf(true) }
+    var endTextValid by rememberSaveable { mutableStateOf(true) }
 
     Column(
         modifier = Modifier
@@ -284,11 +315,13 @@ private fun FramesContent(
                     label = stringResource(R.string.frames_trim_start),
                     value = state.options.startFrame,
                     onValue = onStartFrame,
+                    onValidity = { startTextValid = it },
                     modifier = Modifier.weight(1f),
                 )
                 FrameEndField(
                     value = state.options.endFrame,
                     onValue = onEndFrame,
+                    onValidity = { endTextValid = it },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -322,7 +355,8 @@ private fun FramesContent(
         Button(
             onClick = { if (state.canCancel) onCancel() else onStart() },
             modifier = Modifier.fillMaxWidth(),
-            enabled = state.canCancel || (state.canStart && cadenceValid),
+            enabled = state.canCancel ||
+                (state.canStart && cadenceValid && startTextValid && endTextValid),
         ) {
             Text(
                 stringResource(if (state.canCancel) R.string.cancel else R.string.frames_start),
@@ -338,6 +372,7 @@ private fun FrameNumberField(
     label: String,
     value: ULong,
     onValue: (ULong) -> Unit,
+    onValidity: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var text by rememberSaveable(value) { mutableStateOf(value.toString()) }
@@ -345,7 +380,9 @@ private fun FrameNumberField(
         value = text,
         onValueChange = {
             text = it
-            it.toULongOrNull()?.let(onValue)
+            val parsed = it.toULongOrNull()
+            onValidity(parsed != null)
+            parsed?.let(onValue)
         },
         label = { Text(label) },
         singleLine = true,
@@ -359,6 +396,7 @@ private fun FrameNumberField(
 private fun FrameEndField(
     value: ULong?,
     onValue: (ULong?) -> Unit,
+    onValidity: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var text by rememberSaveable(value) { mutableStateOf(value?.toString().orEmpty()) }
@@ -367,9 +405,12 @@ private fun FrameEndField(
         onValueChange = {
             text = it
             if (it.isEmpty()) {
+                onValidity(true)
                 onValue(null)
             } else {
-                it.toULongOrNull()?.let(onValue)
+                val parsed = it.toULongOrNull()
+                onValidity(parsed != null)
+                parsed?.let(onValue)
             }
         },
         label = { Text(stringResource(R.string.frames_trim_end)) },
@@ -418,23 +459,27 @@ private fun RunCard(
                 label = stringResource(R.string.workspace_outputs, run.outcome.outputUris.size),
                 tone = StatusTone.SUCCESS,
             )
-            val output = state.outputDirectory
+            // The completed run's own target, not whatever was picked since.
+            val output = run.request.target
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (output != null) {
-                    OutlinedButton(onClick = { openFolder(context, output.uri) }) {
-                        Text(stringResource(R.string.convert_output))
-                    }
+                OutlinedButton(onClick = { openFolder(context, output.uri) }) {
+                    Text(stringResource(R.string.convert_output))
                 }
-                OutlinedButton(
-                    onClick = {
-                        shareOutputs(
-                            context,
-                            run.outcome.outputUris,
-                            mimeTypeFor(state.options.format, "frame.png"),
-                        )
-                    },
-                ) {
-                    Text(stringResource(R.string.convert_share))
+                if (run.outcome.outputUris.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = {
+                            shareOutputs(
+                                context,
+                                run.outcome.outputUris,
+                                mimeTypeFor(
+                                    run.request.requestedFormat,
+                                    output.displayName ?: "frame.png",
+                                ),
+                            )
+                        },
+                    ) {
+                        Text(stringResource(R.string.convert_share))
+                    }
                 }
             }
             TextButton(onClick = onReset) {

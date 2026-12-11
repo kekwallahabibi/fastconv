@@ -11,6 +11,7 @@ import com.fastconv.android.SafMediaBridge
 import com.fastconv.android.ui.common.toWorkspaceRunState
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
+import com.fastconv.android.ui.sheets.OptionsDraft
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -69,7 +70,7 @@ class StackViewModel(
     val outputFormats: List<String>
         get() = (capabilities.videoContainers + capabilities.animatedOutputs).distinct()
 
-    val codecs: List<String> get() = capabilities.videoEncodeCodecs
+    val codecs: List<String> get() = OptionsDraft.selectableVideoCodecs(capabilities)
 
     /** Appends images in order, skipping duplicates of already listed ones. */
     fun add(itemsToAdd: List<StackItem>): List<StackItem> {
@@ -194,9 +195,13 @@ class StackViewModel(
         if (!snapshot.canStart) return null
         val output = snapshot.target ?: return null
         val format = snapshot.options.format ?: return null
+        val extension = format.trim().lowercase().removePrefix(".")
+        // A SAF tree target exposes no file name; without a clean display name
+        // the tree id (which may contain dots) is mistaken for the extension.
+        val target = output.copy(displayName = output.displayName ?: "stack.$extension")
         return ConversionRequest.StackImages(
             sources = snapshot.items.map { MediaRef(uri = it.uri, displayName = it.displayName) },
-            target = output,
+            target = target,
             fps = snapshot.options.fps,
             format = format,
             // Animation containers are image encoders: a stray video codec
