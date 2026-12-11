@@ -11,6 +11,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.fastconv.android.data.HistoryRecorder
+import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.historyPreferencesDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,11 +56,19 @@ class ConversionForegroundService : Service() {
             engine = engine,
             collisionStrategy = { requireNotNull(executionSettings).collisionStrategy },
         )
+        // History is recorded here, not in the Activity: the service outlives
+        // its ViewModel, so a finished conversion still leaves one entry even
+        // when the user navigates away mid-run.
+        val historyRecorder = HistoryRecorder(
+            repository = HistoryRepository(applicationContext.historyPreferencesDataStore),
+            scope = serviceScope,
+        )
         coordinator = ConversionCoordinator(
             executor = bridge,
             budget = { requireNotNull(executionSettings).budget },
             scope = serviceScope,
             initialState = runtimeState,
+            onCompleted = { request, outcome -> historyRecorder.record(request, outcome) },
         )
         // A previous foreground session may have left a terminal state behind;
         // the coordinator clears it (never an active job) so the collector does

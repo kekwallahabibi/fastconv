@@ -157,7 +157,6 @@ fun AdaptiveNavigationShell(
             outputSettings = outputSettings,
             budgetProvider = budgetProvider,
             collisionStrategyProvider = collisionProvider,
-            historyRepository = historyRepository,
         ),
     )
     // Hoisted alongside Convert so both workspaces keep their picked media,

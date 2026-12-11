@@ -8,8 +8,6 @@ import com.fastconv.android.FastconvEngine
 import com.fastconv.android.MediaRef
 import com.fastconv.android.SafMediaBridge
 import com.fastconv.android.data.CollisionStrategy
-import com.fastconv.android.data.HistoryRecorder
-import com.fastconv.android.data.HistoryRepository
 import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.ui.common.OutputTargets
 import kotlinx.coroutines.CoroutineScope
@@ -150,7 +148,6 @@ class ConvertViewModel(
             outputSettings: StateFlow<OutputSettings>,
             budgetProvider: () -> FfiResourceBudget,
             collisionStrategyProvider: () -> CollisionStrategy,
-            historyRepository: HistoryRepository? = null,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -160,9 +157,6 @@ class ConvertViewModel(
                     }
                     val appContext = context.applicationContext
                     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-                    val historyRecorder = historyRepository?.let { repository ->
-                        HistoryRecorder(repository, scope)
-                    }
                     val bridge = SafMediaBridge(
                         context = appContext,
                         engine = engine,
@@ -193,13 +187,10 @@ class ConvertViewModel(
                             )
                         },
                         optionsProvider = { options.value },
-                        onCompleted = { job, request, outcome ->
-                            historyRecorder?.record(
-                                request = request,
-                                outcome = outcome,
-                                sourceFormat = job.sourceFormat,
-                            )
-                        },
+                        // History is recorded by ConversionForegroundService,
+                        // which outlives this ViewModel; recording here too
+                        // would duplicate every foreground completion.
+                        onCompleted = { _, _, _ -> },
                     )
                     return ConvertViewModel(
                         coordinator = coordinator,
