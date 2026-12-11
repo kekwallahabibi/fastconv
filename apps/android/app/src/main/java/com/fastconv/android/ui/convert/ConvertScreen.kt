@@ -175,13 +175,7 @@ fun ConvertRoute(
             capabilities = viewModel.capabilities,
             onApply = { draft -> viewModel.updateOptions { draft.toConvertOptions(it) } },
             onDismiss = { showEncodingSheet = false },
-            // Only pending jobs constrain the next batch; completed ones must
-            // not narrow the codec list.
-            targetFormats = state.jobs
-                .filter { job -> !job.status.isTerminal }
-                .mapNotNull { it.targetFormat }
-                .map(TargetFormatResolver::canonicalFormat)
-                .toSet(),
+            formats = targetFormatsFor(state.jobs, viewModel.capabilities),
         )
     }
 }
@@ -207,6 +201,38 @@ private fun optionsTargets(
         }
     }.toSet()
     return targets.ifEmpty { com.fastconv.android.ui.sheets.OptionsTarget.entries.toSet() }
+}
+
+/**
+ * Pending target formats grouped by the request family that will consume
+ * them. Terminal jobs are excluded so a finished batch never narrows the next
+ * one's codec list, and a video extracted to audio counts as audio.
+ */
+private fun targetFormatsFor(
+    jobs: List<ConvertJob>,
+    capabilities: FfiCompiledCapabilities,
+): com.fastconv.android.ui.sheets.TargetFormats {
+    fun ConvertJob.canonical(): String? =
+        targetFormat?.let(TargetFormatResolver::canonicalFormat)
+
+    val pending = jobs.filter { job -> !job.status.isTerminal }
+    val isExtraction = { job: ConvertJob ->
+        job.kind == MediaKind.VIDEO &&
+            job.targetFormat != null &&
+            TargetFormatResolver.isAudioExtraction(
+                MediaKind.VIDEO,
+                job.targetFormat,
+                capabilities,
+            )
+    }
+    return com.fastconv.android.ui.sheets.TargetFormats(
+        image = pending.filter { it.kind == MediaKind.IMAGE }
+            .mapNotNull { it.canonical() }.toSet(),
+        audio = pending.filter { it.kind == MediaKind.AUDIO || isExtraction(it) }
+            .mapNotNull { it.canonical() }.toSet(),
+        video = pending.filter { it.kind == MediaKind.VIDEO && !isExtraction(it) }
+            .mapNotNull { it.canonical() }.toSet(),
+    )
 }
 
 /** FX stages the queue's resolved request paths can actually carry. */

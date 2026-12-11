@@ -43,6 +43,13 @@ sealed interface EncodeBackend {
 /** Media family a sheet section applies to. */
 enum class OptionsTarget { IMAGE, AUDIO, VIDEO }
 
+/** Pending output formats grouped by the request family that consumes them. */
+data class TargetFormats(
+    val image: Set<String> = emptySet(),
+    val audio: Set<String> = emptySet(),
+    val video: Set<String> = emptySet(),
+)
+
 /** One validation finding of an [OptionsDraft]. */
 sealed interface OptionsValidationIssue {
     data class QualityOutOfRange(val target: OptionsTarget, val value: Int) :
@@ -115,7 +122,7 @@ data class OptionsDraft(
     fun validationIssues(
         capabilities: FfiCompiledCapabilities,
         targets: Set<OptionsTarget>,
-        targetFormats: Set<String> = emptySet(),
+        formats: TargetFormats = TargetFormats(),
     ): List<OptionsValidationIssue> = buildList {
         if (OptionsTarget.IMAGE in targets) {
             if (imageQuality.toInt() !in QUALITY_RANGE) {
@@ -123,8 +130,8 @@ data class OptionsDraft(
             }
             if (
                 lossless &&
-                targetFormats.isNotEmpty() &&
-                targetFormats.all { it in IMAGE_LOSSLESS_UNSUPPORTED }
+                formats.image.isNotEmpty() &&
+                formats.image.all { it in IMAGE_LOSSLESS_UNSUPPORTED }
             ) {
                 add(OptionsValidationIssue.LosslessUnsupportedForTarget)
             }
@@ -154,8 +161,8 @@ data class OptionsDraft(
                 if (it !in supportedAudioCodecs(capabilities)) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
                 } else if (
-                    targetFormats.isNotEmpty() &&
-                    it !in audioCodecsFor(targetFormats, capabilities)
+                    formats.audio.isNotEmpty() &&
+                    it !in audioCodecsFor(formats.audio, capabilities)
                 ) {
                     add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.AUDIO, it))
                 }
@@ -187,8 +194,8 @@ data class OptionsDraft(
                 if (it !in allowed) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
                 } else if (
-                    targetFormats.isNotEmpty() &&
-                    it !in videoCodecsFor(targetFormats)
+                    formats.video.isNotEmpty() &&
+                    it !in videoCodecsFor(formats.video)
                 ) {
                     add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.VIDEO, it))
                 }
@@ -198,8 +205,8 @@ data class OptionsDraft(
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
                 } else if (
                     it !in VIDEO_AUDIO_PASSTHROUGH &&
-                    targetFormats.isNotEmpty() &&
-                    it !in videoAudioCodecsFor(targetFormats, capabilities)
+                    formats.video.isNotEmpty() &&
+                    it !in videoAudioCodecsFor(formats.video, capabilities)
                 ) {
                     add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.AUDIO, it))
                 }
