@@ -93,9 +93,14 @@ class OptionsDraftTest {
         assertFalse(draft.mediaCodecAvailable(capabilities))
 
         val compiled = capabilities.copy(mediacodecCompiled = true)
-        // MediaCodec needs an explicit codec it can actually serve.
+        // MediaCodec needs an explicit codec it can serve, and video output
+        // muxing is not implemented yet, so it stays explained-but-blocked.
         val servable = draft.copy(videoCodec = "h264")
-        assertTrue(servable.validationIssues(compiled, setOf(OptionsTarget.VIDEO)).isEmpty())
+        assertTrue(
+            servable.validationIssues(compiled, setOf(OptionsTarget.VIDEO))
+                .any { it is OptionsValidationIssue.MediaCodecUnavailable },
+        )
+        assertFalse(servable.mediaCodecAvailable(compiled))
         // The explicit hardware choice survives a capable build unchanged.
         assertEquals("mediacodec", servable.videoBackend.backendName)
     }

@@ -175,6 +175,9 @@ fun ConvertRoute(
             capabilities = viewModel.capabilities,
             onApply = { draft -> viewModel.updateOptions { draft.toConvertOptions(it) } },
             onDismiss = { showEncodingSheet = false },
+            targetFormats = state.jobs.mapNotNull { it.targetFormat }
+                .map(TargetFormatResolver::canonicalFormat)
+                .toSet(),
         )
     }
 }

@@ -50,6 +50,19 @@ object ConversionRequestFactory {
                 options.wantsVideoTranscode &&
                 (capabilities.videoEncodeCodecs.isNotEmpty() || capabilities.mediacodecCompiled)
             ) {
+                val temporal = options.fx.toTemporalFilter()
+                val audio = options.fx.toAudioFilter()
+                // The video clock drives audio timing: an independent audio
+                // speed is rejected natively. Refuse it instead of running a
+                // doomed job (standalone audio still accepts its own speed).
+                val audioSpeed = audio?.speed
+                if (
+                    audioSpeed != null &&
+                    kotlin.math.abs(audioSpeed - 1.0) > 1e-9 &&
+                    audioSpeed != temporal?.speed
+                ) {
+                    return null
+                }
                 ConversionRequest.TranscodeVideo(
                     source = source,
                     target = targetRef,
@@ -66,8 +79,8 @@ object ConversionRequestFactory {
                     hwdecode = resolvedHwDecode(options),
                     videoOptions = videoOptions(options),
                     spatialFilter = options.fx.toSpatialFilter(),
-                    temporalFilter = options.fx.toTemporalFilter(),
-                    audioFilter = options.fx.toAudioFilter(),
+                    temporalFilter = temporal,
+                    audioFilter = audio,
                 )
             } else {
                 // No video override, or no encoder compiled for this build:

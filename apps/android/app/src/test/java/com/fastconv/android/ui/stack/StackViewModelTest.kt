@@ -184,7 +184,7 @@ class StackViewModelTest {
         assertEquals(EncodeBackend.MediaCodec, model.state.value.options.backend)
         assertEquals("mediacodec", model.state.value.options.backend.backendName)
         assertTrue(
-            model.state.value.issues.any { it is StackValidationIssue.MediaCodecUnavailable },
+            model.state.value.issues.any { it is StackValidationIssue.MediaCodecUnsupported },
         )
         assertFalse(model.state.value.canStart)
         assertNull(model.buildRequest(model.state.value))

@@ -52,10 +52,15 @@ sealed interface StackValidationIssue {
     data class QualityOutOfRange(val value: Int) : StackValidationIssue
     data class MediaCodecUnavailable(val codec: String?) : StackValidationIssue
     data object MediaCodecNotForAnimation : StackValidationIssue
+    data object MediaCodecUnsupported : StackValidationIssue
 
     /** A shared FX draft finding; stacking must not start with an invalid FX. */
     data class FxInvalid(val issue: FxValidationIssue) : StackValidationIssue
 }
+
+/** The codec the native planner resolves when none is chosen. */
+private fun defaultVideoCodec(format: String?): String =
+    if (format != null && format.contains("webm", ignoreCase = true)) "vp9" else "h264"
 
 /** One-line explanation rendered next to the Start button. */
 val StackValidationIssue.message: String
@@ -74,6 +79,8 @@ val StackValidationIssue.message: String
             "MediaCodec is unavailable${codec?.let { " for $it" } ?: ""}; pick a codec or CPU."
         StackValidationIssue.MediaCodecNotForAnimation ->
             "MediaCodec cannot encode animation formats; pick CPU."
+        StackValidationIssue.MediaCodecUnsupported ->
+            "MediaCodec cannot encode Stack output yet; pick CPU."
         is StackValidationIssue.FxInvalid -> issue.message
     }
 
@@ -119,15 +126,11 @@ data class StackOptions(
         // Animation targets are CPU-encoded and ignore the codec entirely; a
         // stale hidden codec must not block Start with no way to clear it.
         if (!isAnimation(capabilities)) {
-            vcodec?.let {
-                val supported = if (backend == EncodeBackend.MediaCodec) {
-                    OptionsDraft.MEDIACODEC_VIDEO_CODECS
-                } else {
-                    capabilities.videoEncodeCodecs.toSet()
-                }
-                if (supported.none { codec -> codec.equals(it, ignoreCase = true) }) {
-                    add(StackValidationIssue.CodecUnsupported(it))
-                }
+            // A null codec is resolved by the native planner to the
+            // container's default, so validate that codec too.
+            val effective = vcodec ?: defaultVideoCodec(current)
+            if (capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }) {
+                add(StackValidationIssue.CodecUnsupported(effective))
             }
         }
         when {
@@ -138,14 +141,11 @@ data class StackOptions(
         }
         if (quality.toInt() !in 1..100) add(StackValidationIssue.QualityOutOfRange(quality.toInt()))
         if (backend == EncodeBackend.MediaCodec) {
+            // The Stack encoder has no MediaCodec implementation at all.
             if (isAnimation(capabilities)) {
                 add(StackValidationIssue.MediaCodecNotForAnimation)
-            } else if (
-                !capabilities.mediacodecCompiled ||
-                vcodec == null ||
-                OptionsDraft.MEDIACODEC_VIDEO_CODECS.none { it.equals(vcodec, ignoreCase = true) }
-            ) {
-                add(StackValidationIssue.MediaCodecUnavailable(vcodec))
+            } else {
+                add(StackValidationIssue.MediaCodecUnsupported)
             }
         }
         fx.validationIssues(listOf(FxTab.SPATIAL)).forEach { add(StackValidationIssue.FxInvalid(it)) }

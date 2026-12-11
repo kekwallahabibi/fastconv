@@ -2,13 +2,16 @@ package com.fastconv.android
 
 import android.app.ActivityManager
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
@@ -105,7 +108,7 @@ class NativeFastconvEngine(
         spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiConvertImage(source, target, format, quality, lossless, spatialFilter, budget, observerFor(observer, token))
         }
@@ -121,7 +124,7 @@ class NativeFastconvEngine(
         audioFilter: FfiAudioFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiConvertAudio(source, target, format, codec, quality, options, audioFilter, budget, observerFor(observer, token))
         }
@@ -133,7 +136,7 @@ class NativeFastconvEngine(
         format: String?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiRemuxVideo(source, target, format, budget, observerFor(observer, token))
         }
@@ -155,7 +158,7 @@ class NativeFastconvEngine(
         audioFilter: FfiAudioFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiTranscodeVideo(
                 source,
@@ -189,7 +192,7 @@ class NativeFastconvEngine(
         spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiExtractFrames(
                 source,
@@ -219,7 +222,7 @@ class NativeFastconvEngine(
         spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
-    ): String = nativeCall { token ->
+    ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiStackImages(
                 sources,
@@ -242,13 +245,24 @@ class NativeFastconvEngine(
      * unregisters it. A cancel racing the call entry is preserved by
      * [CallCancellation].
      */
-    private suspend fun <T> nativeCall(block: suspend (CallCancellation.Token) -> T): T =
+    private suspend fun <T> nativeCall(
+        observer: ConversionObserver?,
+        block: suspend (CallCancellation.Token) -> T,
+    ): T {
         // One native pipeline at a time: the Frames, Stack and Convert
         // workspaces may use different engine instances (the foreground
         // service builds its own), so the lock is process-wide. Each call
         // would otherwise claim the full device budget.
-        CONVERSION_MUTEX.withLock {
-            runFfi {
+        while (!CONVERSION_MUTEX.tryLock()) {
+            // A queued job must react to Cancel and to scope cancellation
+            // instead of waiting for the running conversion to finish.
+            if (observer?.isCancelled() == true || !currentCoroutineContext().isActive) {
+                throw CancellationException("conversion cancelled while queued")
+            }
+            delay(QUEUE_POLL_MS)
+        }
+        try {
+            return runFfi {
                 progressState.update { ConversionProgress() }
                 val token = calls.begin()
                 try {
@@ -257,7 +271,10 @@ class NativeFastconvEngine(
                     calls.end(token)
                 }
             }
+        } finally {
+            CONVERSION_MUTEX.unlock()
         }
+    }
 
     private inline fun <T> runFfi(block: () -> T): T = try {
         block()
@@ -292,5 +309,8 @@ class NativeFastconvEngine(
          * device memory budget at once.
          */
         val CONVERSION_MUTEX = Mutex()
+
+        /** How often a queued conversion re-checks its cancellation flag. */
+        private const val QUEUE_POLL_MS = 50L
     }
 }

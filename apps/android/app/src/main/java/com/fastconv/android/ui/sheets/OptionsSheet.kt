@@ -53,6 +53,7 @@ fun OptionsSheet(
     capabilities: FfiCompiledCapabilities,
     onApply: (OptionsDraft) -> Unit,
     onDismiss: () -> Unit,
+    targetFormats: Set<String> = emptySet(),
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     // Saveable so a rotation mid-edit does not silently discard the draft.
@@ -71,7 +72,7 @@ fun OptionsSheet(
     val trackValid = OptionsTarget.AUDIO !in targets ||
         trackText.isBlank() ||
         trackText.trim().toUIntOrNull() != null
-    val issues = draft.validationIssues(capabilities, targets)
+    val issues = draft.validationIssues(capabilities, targets, targetFormats)
     val sections = remember(targets) {
         OptionsTarget.entries.filter { it in targets }.ifEmpty { listOf(OptionsTarget.IMAGE) }
     }
@@ -126,6 +127,7 @@ fun OptionsSheet(
                     OptionsTarget.AUDIO -> AudioSection(
                         draft = draft,
                         capabilities = capabilities,
+                        targetFormats = targetFormats,
                         trackText = trackText,
                         trackValid = trackValid,
                         onTrackText = { text ->
@@ -139,7 +141,7 @@ fun OptionsSheet(
                             }
                         },
                     ) { draft = it }
-                    OptionsTarget.VIDEO -> VideoSection(draft, capabilities) { draft = it }
+                    OptionsTarget.VIDEO -> VideoSection(draft, capabilities, targetFormats) { draft = it }
                 }
                 if (issues.isNotEmpty()) {
                     Text(
@@ -210,6 +212,7 @@ private fun ImageSection(
 private fun AudioSection(
     draft: OptionsDraft,
     capabilities: FfiCompiledCapabilities,
+    targetFormats: Set<String>,
     trackText: String,
     trackValid: Boolean,
     onTrackText: (String) -> Unit,
@@ -217,7 +220,7 @@ private fun AudioSection(
 ) {
     SectionTitle(stringResource(R.string.options_audio_codec))
     ChipRow(
-        values = listOf<String?>(null) + OptionsDraft.supportedAudioCodecs(capabilities),
+        values = listOf<String?>(null) + OptionsDraft.audioCodecsFor(targetFormats, capabilities),
         selected = draft.audioCodec,
         label = { it ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(audioCodec = it)) },
@@ -261,6 +264,7 @@ private fun AudioSection(
 private fun VideoSection(
     draft: OptionsDraft,
     capabilities: FfiCompiledCapabilities,
+    targetFormats: Set<String>,
     onChange: (OptionsDraft) -> Unit,
 ) {
     SectionTitle(stringResource(R.string.options_video_codec))
@@ -299,7 +303,7 @@ private fun VideoSection(
     SectionTitle(stringResource(R.string.options_audio_codec))
     ChipRow(
         values = listOf<String?>(null) +
-            OptionsDraft.supportedAudioCodecs(capabilities) +
+            OptionsDraft.videoAudioCodecsFor(targetFormats, capabilities) +
             OptionsDraft.VIDEO_AUDIO_PASSTHROUGH,
         selected = draft.videoAudioCodec,
         label = { it ?: stringResource(R.string.options_auto) },

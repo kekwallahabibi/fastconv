@@ -59,6 +59,10 @@ sealed interface OptionsValidationIssue {
     /** Audio overrides cannot be combined with a copied or dropped track. */
     data class AudioOverrideWithPassthrough(val codec: String) : OptionsValidationIssue
 
+    /** The codec is compiled but the pending output container cannot carry it. */
+    data class CodecUnsupportedForTarget(val target: OptionsTarget, val codec: String) :
+        OptionsValidationIssue
+
     /** MediaCodec was selected but cannot serve the current codec/build. */
     data class MediaCodecUnavailable(val codec: String?) : OptionsValidationIssue
 
@@ -72,6 +76,8 @@ sealed interface OptionsValidationIssue {
             is CodecNotCompiled -> "$codec is not compiled into this build"
             is AudioOverrideWithPassthrough ->
                 "Clear the audio bitrate, sample rate and channels when the track is $codec"
+            is CodecUnsupportedForTarget ->
+                "$codec cannot be carried by the selected output container"
             is MediaCodecUnavailable ->
                 "MediaCodec is unavailable${codec?.let { " for $it" } ?: ""}; pick CPU or another codec"
         }
@@ -104,6 +110,7 @@ data class OptionsDraft(
     fun validationIssues(
         capabilities: FfiCompiledCapabilities,
         targets: Set<OptionsTarget>,
+        targetFormats: Set<String> = emptySet(),
     ): List<OptionsValidationIssue> = buildList {
         if (OptionsTarget.IMAGE in targets) {
             if (imageQuality.toInt() !in QUALITY_RANGE) {
@@ -134,6 +141,11 @@ data class OptionsDraft(
             audioCodec?.let {
                 if (it !in supportedAudioCodecs(capabilities)) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
+                } else if (
+                    targetFormats.isNotEmpty() &&
+                    it !in audioCodecsFor(targetFormats, capabilities)
+                ) {
+                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.AUDIO, it))
                 }
             }
         }
@@ -167,6 +179,12 @@ data class OptionsDraft(
             videoAudioCodec?.let {
                 if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
                     add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
+                } else if (
+                    it !in VIDEO_AUDIO_PASSTHROUGH &&
+                    targetFormats.isNotEmpty() &&
+                    it !in videoAudioCodecsFor(targetFormats, capabilities)
+                ) {
+                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.AUDIO, it))
                 }
             }
             if (
@@ -203,7 +221,8 @@ data class OptionsDraft(
      * blocks the start; it is never rewritten to CPU.
      */
     fun mediaCodecAvailable(capabilities: FfiCompiledCapabilities): Boolean =
-        capabilities.mediacodecCompiled &&
+        MEDIACODEC_VIDEO_OUTPUT_SUPPORTED &&
+            capabilities.mediacodecCompiled &&
             videoCodec != null &&
             MEDIACODEC_VIDEO_CODECS.any { it.equals(videoCodec, true) }
 
@@ -285,6 +304,13 @@ data class OptionsDraft(
          */
         val MEDIACODEC_VIDEO_CODECS: Set<String> = setOf("h264", "hevc", "av1")
 
+        /**
+         * fastconv-pipeline has no MediaCodec video container muxer yet, so the
+         * backend cannot produce a video output. Flip this when that lands;
+         * until then the choice is kept but explained, never rewritten to CPU.
+         */
+        const val MEDIACODEC_VIDEO_OUTPUT_SUPPORTED: Boolean = false
+
         /** `copy`/`none` are valid video-audio actions, not encoders. */
         val VIDEO_AUDIO_PASSTHROUGH: Set<String> = setOf("copy", "none")
 
@@ -297,6 +323,39 @@ data class OptionsDraft(
             capabilities.audioOutputs
                 .mapNotNull { CONTAINER_AUDIO_CODEC[it.lowercase()] }
                 .distinct()
+
+        /**
+         * Codecs a standalone audio target can carry, intersected across every
+         * pending target. Mirrors the native container/codec matrix; Auto is
+         * always offered separately.
+         */
+        fun audioCodecsFor(
+            targetFormats: Set<String>,
+            capabilities: FfiCompiledCapabilities,
+        ): List<String> {
+            val supported = supportedAudioCodecs(capabilities).toSet()
+            val allowed = targetFormats
+                .mapNotNull { AUDIO_CONTAINER_CODECS[it.lowercase()] }
+                .reduceOrNull { a, b -> a intersect b }
+                ?: supported
+            return (allowed intersect supported).sorted()
+        }
+
+        /**
+         * Video-audio codecs the pending video containers can carry. Animation
+         * containers map to an empty set (no audio track).
+         */
+        fun videoAudioCodecsFor(
+            targetFormats: Set<String>,
+            capabilities: FfiCompiledCapabilities,
+        ): List<String> {
+            val supported = supportedAudioCodecs(capabilities).toSet()
+            val allowed = targetFormats
+                .mapNotNull { VIDEO_CONTAINER_AUDIO_CODECS[it.lowercase()] }
+                .reduceOrNull { a, b -> a intersect b }
+                ?: supported
+            return (allowed intersect supported).sorted()
+        }
 
         /** Codecs the CPU encoder path supports. */
         fun cpuVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> =
@@ -311,6 +370,38 @@ data class OptionsDraft(
             }
             return (capabilities.videoEncodeCodecs + hardware).distinct()
         }
+
+        /** Native standalone audio container -> carried codecs. */
+        private val AUDIO_CONTAINER_CODECS: Map<String, Set<String>> = mapOf(
+            "wav" to setOf("pcm"),
+            "aiff" to setOf("pcm"),
+            "aif" to setOf("pcm"),
+            "flac" to setOf("flac"),
+            "opus" to setOf("opus"),
+            "ogg" to setOf("vorbis", "opus", "flac"),
+            "mp3" to setOf("mp3"),
+            "aac" to setOf("aac"),
+            "m4a" to setOf("aac"),
+            "alac" to emptySet(),
+        )
+
+        /** Native video container -> carried audio codecs. */
+        private val VIDEO_CONTAINER_AUDIO_CODECS: Map<String, Set<String>> = mapOf(
+            "mp4" to setOf("aac", "opus", "mp3", "flac"),
+            "m4v" to setOf("aac", "opus", "mp3", "flac"),
+            "mov" to setOf("aac", "opus", "mp3", "flac", "pcm"),
+            "mkv" to setOf("aac", "opus", "mp3", "vorbis", "flac", "pcm"),
+            "webm" to setOf("opus", "vorbis"),
+            "avi" to setOf("aac", "opus", "mp3", "pcm"),
+            "ts" to setOf("aac", "opus", "mp3"),
+            "gif" to emptySet(),
+            "webp" to emptySet(),
+            "apng" to emptySet(),
+            "jxl" to emptySet(),
+            "avif" to emptySet(),
+            "heic" to emptySet(),
+            "heif" to emptySet(),
+        )
 
         private val CONTAINER_AUDIO_CODEC: Map<String, String> = mapOf(
             "wav" to "pcm",
