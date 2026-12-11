@@ -36,7 +36,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,7 +69,6 @@ fun ConvertRoute(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     // Survive rotation: an open sheet and its pending format choice are state,
     // not transient composition state.
     var targetSheetJobId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -82,10 +80,12 @@ fun ConvertRoute(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
-            // Grant persistence and name lookup are Binder IPC.
-            scope.launch {
+            // Grant persistence and name lookup are Binder IPC, and the
+            // result must survive a rotation: run it in the ViewModel scope.
+            val appContext = context.applicationContext
+            viewModel.runRetained {
                 val intake = withContext(Dispatchers.IO) {
-                    uris.map { uri -> context.toIntakeMedia(uri) }
+                    uris.map { uri -> appContext.toIntakeMedia(uri) }
                 }
                 viewModel.addIntake(intake)
             }
@@ -95,8 +95,9 @@ fun ConvertRoute(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                withContext(Dispatchers.IO) { context.persistTreePermission(uri) }
+            val appContext = context.applicationContext
+            viewModel.runRetained {
+                withContext(Dispatchers.IO) { appContext.persistTreePermission(uri) }
                 viewModel.setOutputTarget(uri.toString())
             }
         }
@@ -215,7 +216,7 @@ private fun targetFormatsFor(
     fun ConvertJob.canonical(): String? =
         targetFormat?.let(TargetFormatResolver::canonicalFormat)
 
-    val pending = jobs.filter { job -> !job.status.isTerminal }
+    val pending = jobs.filter { job -> job.status == JobStatus.QUEUED }
     val isExtraction = { job: ConvertJob ->
         job.kind == MediaKind.VIDEO &&
             job.targetFormat != null &&

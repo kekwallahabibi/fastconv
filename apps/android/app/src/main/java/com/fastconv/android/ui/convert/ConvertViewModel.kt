@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -100,6 +101,15 @@ class ConvertViewModel(
 
     fun updateOptions(transform: (ConvertOptions) -> ConvertOptions) {
         options.update(transform)
+    }
+
+    /**
+     * Runs accepted picker results in the ViewModel scope: a rotation disposes
+     * the composition scope, and ActivityResultRegistry does not replay a
+     * delivered result.
+     */
+    fun runRetained(block: suspend () -> Unit) {
+        scope.launch { block() }
     }
 
     /** Primary dock action: start a batch, or cancel the running one. */

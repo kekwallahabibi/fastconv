@@ -131,7 +131,7 @@ data class OptionsDraft(
             if (
                 lossless &&
                 formats.image.isNotEmpty() &&
-                formats.image.all { it in IMAGE_LOSSLESS_UNSUPPORTED }
+                formats.image.any { it in IMAGE_LOSSLESS_UNSUPPORTED }
             ) {
                 add(OptionsValidationIssue.LosslessUnsupportedForTarget)
             }
