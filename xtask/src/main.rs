@@ -1,6 +1,7 @@
 mod audio_bench;
 mod bench;
 mod fixtures;
+mod gui_verify;
 mod nvenc_bench;
 mod remux_bench;
 
@@ -618,6 +619,22 @@ fn print_usage() {
         "  cargo xtask verify            Check no-ffmpeg invariant, fmt, clippy -D warnings, and tests"
     );
     println!(
+        "  cargo xtask verify-gui        Build + live-verify both GUIs (Linux COSMIC + Android)"
+    );
+    println!("  cargo xtask verify-gui --linux          Linux COSMIC GUI only");
+    println!("  cargo xtask verify-gui --android        Android GUI (plus crates/ffi) only");
+    println!(
+        "  cargo xtask verify-gui --build-only     Build/lint/unit/artifact checks, no live desktop or emulator"
+    );
+    println!(
+        "  cargo xtask verify-gui --keep-emulator  Leave the emulator running when verify-gui booted it"
+    );
+    println!("  cargo xtask verify-gui --artifacts-dir <PATH>");
+    println!(
+        "                                Screenshots, UI XML dumps and gui-verify-report.json output directory"
+    );
+    println!("  cargo xtask verify-gui --help           Show every verify-gui flag");
+    println!(
         "  cargo xtask gen-fixtures      Generate reproducible 4K PNG/JPEG/WebP, WAV, and 1080p60 MP4 fixtures"
     );
     println!("  cargo xtask gen-fixtures --force");
@@ -646,34 +663,40 @@ fn print_usage() {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    let result = match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["verify"] => workspace_root().and_then(|root| cmd_verify(&root)),
-        ["gen-fixtures"] => workspace_root().and_then(|root| fixtures::generate_all(&root, false)),
-        ["gen-fixtures", "--force"] => {
-            workspace_root().and_then(|root| fixtures::generate_all(&root, true))
-        }
-        ["bench"] => workspace_root().and_then(|root| bench::run_head_to_head(&root)),
-        ["bench", "--baseline"] => workspace_root().and_then(|root| bench::run_baseline(&root)),
-        ["bench", "--audio"] => workspace_root().and_then(|root| audio_bench::run(&root)),
-        ["bench", "--audio-speed"] => {
-            workspace_root().and_then(|root| audio_bench::run_audio_speed(&root))
-        }
-        ["bench", "--status"] => workspace_root().map(|root| cmd_bench_status(&root)),
-        ["bench", "--remux"] => workspace_root().and_then(|root| remux_bench::run(&root)),
-        ["bench", "--nvenc"] => workspace_root().and_then(|root| nvenc_bench::run(&root)),
-        [] | ["-h" | "--help"] => {
-            print_usage();
-            Ok(())
-        }
-        _ => {
-            eprintln!("error: unknown xtask subcommand");
-            print_usage();
-            return ExitCode::FAILURE;
+    let result = if args.first().map(String::as_str) == Some("verify-gui") {
+        workspace_root().and_then(|root| gui_verify::run(&root, &args[1..]))
+    } else {
+        match args
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["verify"] => workspace_root().and_then(|root| cmd_verify(&root)),
+            ["gen-fixtures"] => {
+                workspace_root().and_then(|root| fixtures::generate_all(&root, false))
+            }
+            ["gen-fixtures", "--force"] => {
+                workspace_root().and_then(|root| fixtures::generate_all(&root, true))
+            }
+            ["bench"] => workspace_root().and_then(|root| bench::run_head_to_head(&root)),
+            ["bench", "--baseline"] => workspace_root().and_then(|root| bench::run_baseline(&root)),
+            ["bench", "--audio"] => workspace_root().and_then(|root| audio_bench::run(&root)),
+            ["bench", "--audio-speed"] => {
+                workspace_root().and_then(|root| audio_bench::run_audio_speed(&root))
+            }
+            ["bench", "--status"] => workspace_root().map(|root| cmd_bench_status(&root)),
+            ["bench", "--remux"] => workspace_root().and_then(|root| remux_bench::run(&root)),
+            ["bench", "--nvenc"] => workspace_root().and_then(|root| nvenc_bench::run(&root)),
+            [] | ["-h" | "--help"] => {
+                print_usage();
+                Ok(())
+            }
+            _ => {
+                eprintln!("error: unknown xtask subcommand");
+                print_usage();
+                return ExitCode::FAILURE;
+            }
         }
     };
 

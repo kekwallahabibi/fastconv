@@ -13,6 +13,20 @@ From the repo root: `cargo xtask verify`. All three stages must be green:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
 
+### GUI verification (`cargo xtask verify-gui`)
+For GUI changes (Linux COSMIC desktop, Android) also run the GUI gate. It builds, lints and unit-tests both front ends, then live-checks the desktop window (via `computer-use-linux`) and the Android emulator (via `adb`/`uiautomator`), validating screenshots are real, non-blank UI frames:
+
+```bash
+cargo xtask verify-gui                 # both GUIs, full live checks
+cargo xtask verify-gui --linux         # Linux COSMIC GUI only
+cargo xtask verify-gui --android       # Android GUI (plus crates/ffi) only
+cargo xtask verify-gui --build-only    # build/lint/unit/artifact checks, no live desktop or emulator
+```
+
+The live Android check needs the `emulator-up` and `emulator-down` helper scripts: the gate resolves both before it checks whether an emulator is already running, looking on `PATH` and in `$HOME/Android/bin`. Install them there (or extend `PATH`) before running a live Android check; `--build-only` does not need them. The live desktop check needs a graphical session (`DISPLAY`/`WAYLAND_DISPLAY`) and `computer-use-linux`.
+
+Artifacts (screenshots, UI XML dumps, `gui-verify-report.json`) land in `target/gui-verify/<unix-timestamp>/` (a fresh directory per run); override with `--artifacts-dir <PATH>`. `--keep-emulator` leaves an emulator that the gate booted running. The gate never enables NVENC, so it passes on machines without an NVIDIA GPU.
+
 ## 2. Real conversion against `fixtures/`
 When conversion, probe or pipeline logic changed:
 1. Run the real `fastconv` binary on at least one real `fixtures/` input; write output to a temporary, ignored path.
