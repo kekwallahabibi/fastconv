@@ -517,17 +517,8 @@ class SafMediaBridge(
     private fun displayName(ref: MediaRef, uri: Uri): String =
         sanitizeDisplayName(queryDisplayName(uri) ?: ref.displayName ?: uri.lastPathSegment, "media")
 
-    private fun queryDisplayName(uri: Uri): String? = try {
-        resolver
-            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-    } catch (_: SecurityException) {
-        // Revoked or transient provider grant: the caller's fallback name wins.
-        null
-    } catch (_: IllegalArgumentException) {
-        // Collection/tree URIs are not queryable as documents.
-        null
-    }
+    private fun queryDisplayName(uri: Uri): String? =
+        SafDisplayNameResolver.queryDisplayName(resolver, uri)
 
     private fun jobStagingRoot(): File = File(stagingRoot, "job-${newJobId()}")
 

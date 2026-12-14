@@ -5,6 +5,7 @@ import com.fastconv.android.ConversionOutcome
 import com.fastconv.android.ConversionState
 import com.fastconv.android.FastconvFailure
 import com.fastconv.android.MediaRef
+import com.fastconv.android.data.ConvertJobDraft
 import com.fastconv.android.sanitizeDisplayName
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -80,13 +81,43 @@ class ConvertBatchCoordinator(
             )
             if (!store.add(job)) continue
             ids += job.id
-            // LAZY + start() closes the race where an eagerly running probe
-            // removes itself from the map before it was inserted.
-            val probeJob = scope.launch(start = CoroutineStart.LAZY) { probe(job.id) }
-            synchronized(lock) { probeJobs[job.id] = probeJob }
-            probeJob.start()
+            launchProbe(job.id)
         }
         return ids
+    }
+
+    /**
+     * Restores queued jobs persisted before process death. Each job keeps its
+     * saved target format (when this build still supports it) and is probed
+     * again so codec metadata and defaults are fresh for this process.
+     */
+    fun restoreJobs(drafts: List<ConvertJobDraft>): List<String> {
+        val existingUris = store.current.jobs.map { it.uri }.toSet()
+        val ids = mutableListOf<String>()
+        for (draft in drafts) {
+            if (draft.uri.isBlank() || draft.uri in existingUris) continue
+            val id = draft.id.takeIf { it.isNotBlank() && store.current.job(it) == null }
+                ?: newJobId()
+            val job = ConvertJob(
+                id = id,
+                uri = draft.uri,
+                displayName = sanitizeDisplayName(draft.displayName, "media"),
+                targetFormat = draft.targetFormat,
+                sourceSizeBytes = draft.sourceSizeBytes,
+            )
+            if (!store.add(job)) continue
+            ids += id
+            launchProbe(id)
+        }
+        return ids
+    }
+
+    private fun launchProbe(jobId: String) {
+        // LAZY + start() closes the race where an eagerly running probe
+        // removes itself from the map before it was inserted.
+        val probeJob = scope.launch(start = CoroutineStart.LAZY) { probe(jobId) }
+        synchronized(lock) { probeJobs[jobId] = probeJob }
+        probeJob.start()
     }
 
     /** Removes a queued job and cancels its in-flight probe. */
@@ -149,13 +180,21 @@ class ConvertBatchCoordinator(
      */
     suspend fun runBatch() {
         synchronized(lock) { mutableBatch.value = ConvertBatchState.RUNNING }
+        // Snapshot the batch configuration once: options and output targets
+        // are locked for the whole run, so a mid-batch UI edit (the dock is
+        // disabled too) can never retarget a later job with half-new settings.
+        val batchOptions = optionsProvider()
+        val batchTargets: Map<String, MediaRef> = store.current.jobs
+            .filter { it.status == JobStatus.QUEUED && it.isProbeReady }
+            .mapNotNull { job -> targetProvider(job)?.let { job.id to it } }
+            .toMap()
         try {
             while (true) {
                 if (isCancellationRequested()) break
                 val next = store.current.jobs.firstOrNull { job ->
                     job.status == JobStatus.QUEUED && job.isProbeReady
                 } ?: break
-                val target = targetProvider(next)
+                val target = batchTargets[next.id]
                 if (target == null) {
                     // Nothing can be written without a target: stop the batch
                     // and leave the jobs queued so they run once one is picked,
@@ -167,10 +206,14 @@ class ConvertBatchCoordinator(
                     job = next,
                     target = target,
                     capabilities = capabilities,
-                    options = optionsProvider(),
+                    options = batchOptions,
                 )
                 if (request == null) {
-                    store.markFailed(next.id, "Unsupported format or incompatible options")
+                    store.markFailed(
+                        next.id,
+                        ConversionRequestFactory.userFacingError(next, capabilities, batchOptions)
+                            ?: "Unsupported format or incompatible options",
+                    )
                     continue
                 }
                 synchronized(lock) { activeJobId = next.id }
@@ -208,7 +251,7 @@ class ConvertBatchCoordinator(
                     }
                     is ConversionState.Failed -> store.markFailed(
                         next.id,
-                        terminal.failure.message ?: terminal.failure.toString(),
+                        terminal.failure.userMessage,
                     )
                     is ConversionState.Cancelled -> {
                         store.markCancelled(next.id)
@@ -237,20 +280,32 @@ class ConvertBatchCoordinator(
         try {
             probeSemaphore.withPermit {
                 val info = prober.probe(job.uri, job.displayName)
-                val target = TargetFormatResolver.defaultTargetFor(
-                    kind = MediaKind.fromFfi(info.kind),
+                val kind = MediaKind.fromFfi(info.kind)
+                // A restored job keeps its saved target when this build still
+                // supports it; otherwise the smart (non-no-op) default wins.
+                val restoredTarget = job.targetFormat?.takeIf { format ->
+                    TargetFormatResolver.optionsFor(kind, capabilities())
+                        .any { it.id == format }
+                }
+                val target = restoredTarget ?: TargetFormatResolver.defaultTargetFor(
+                    kind = kind,
                     sourceFormat = info.format,
                     displayName = job.displayName,
                     capabilities = capabilities(),
+                    sourceVideoCodec = info.videoCodec,
+                    sourceAudioCodec = info.audioCodec,
                 )
                 store.markProbed(id, info, target)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: FastconvFailure) {
-            store.markProbeFailed(id, failure.message ?: failure.toString())
+            store.markProbeFailed(id, failure.userMessage)
         } catch (error: Exception) {
-            store.markProbeFailed(id, error.message ?: error.toString())
+            store.markProbeFailed(
+                id,
+                FastconvFailure.sanitizeUserMessage(error.message ?: error.toString()),
+            )
         } finally {
             synchronized(lock) {
                 if (probeJobs[id] === probeJob) probeJobs.remove(id)

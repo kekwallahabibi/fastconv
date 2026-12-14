@@ -291,7 +291,22 @@ private fun VideoSection(
             }
         },
         onSelect = { onChange(draft.copy(videoBackend = it)) },
+        // Unavailable MediaCodec is disabled instead of a tappable dead end;
+        // an already-selected unavailable backend stays tappable so the user
+        // can move away from it. The inline hint below says why.
+        enabled = { backend ->
+            backend != EncodeBackend.MediaCodec ||
+                draft.videoBackend == EncodeBackend.MediaCodec ||
+                draft.mediaCodecAvailable(capabilities)
+        },
     )
+    if (!draft.mediaCodecAvailable(capabilities)) {
+        Text(
+            text = stringResource(R.string.options_mediacodec_decode_only),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
     if (draft.videoBackend == EncodeBackend.MediaCodec && !draft.mediaCodecAvailable(capabilities)) {
         ExpressiveWarningBanner(
             message = stringResource(

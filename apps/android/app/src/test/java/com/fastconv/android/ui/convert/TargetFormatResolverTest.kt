@@ -20,7 +20,7 @@ class TargetFormatResolverTest {
         uri = "content://doc/$id",
         displayName = "clip.mp4",
         kind = kind,
-        probe = ProbeState.Ready,
+        probe = ProbeState.Ready(),
         targetFormat = target,
     )
 
@@ -71,14 +71,54 @@ class TargetFormatResolverTest {
     }
 
     @Test
-    fun `default keeps a supported source format`() {
+    fun `default avoids a no-op same-format target`() {
         assertEquals(
-            "jpeg",
+            "png",
             TargetFormatResolver.defaultTargetFor(MediaKind.IMAGE, "jpeg", "photo.jpg", capabilities),
         )
         assertEquals(
-            "mp4",
+            "jpeg",
+            TargetFormatResolver.defaultTargetFor(MediaKind.IMAGE, "png", "photo.png", capabilities),
+        )
+        assertEquals(
+            "mkv",
             TargetFormatResolver.defaultTargetFor(MediaKind.VIDEO, "mp4", "movie.mp4", capabilities),
+        )
+        assertEquals(
+            "flac",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.AUDIO,
+                "wav",
+                "song.wav",
+                capabilities,
+                sourceAudioCodec = "pcm",
+            ),
+        )
+    }
+
+    @Test
+    fun `video default respects the probed source codec`() {
+        // h264 cannot be carried by webm, so the first different container
+        // that carries it wins; mjpeg sources land in mov/mkv/avi only.
+        assertEquals(
+            "mkv",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.VIDEO,
+                "mp4",
+                "movie.mp4",
+                capabilities,
+                sourceVideoCodec = "h264",
+            ),
+        )
+        assertEquals(
+            "mkv",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.VIDEO,
+                "mp4",
+                "movie.mp4",
+                capabilities,
+                sourceVideoCodec = "mjpeg",
+            ),
         )
     }
 

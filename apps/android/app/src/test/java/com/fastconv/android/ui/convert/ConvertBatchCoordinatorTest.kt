@@ -118,9 +118,10 @@ class ConvertBatchCoordinatorTest {
         assertEquals(1920u, jobs[0].width)
         assertEquals(1080u, jobs[0].height)
         assertEquals(3u, jobs[0].streams)
-        assertEquals("mp4", jobs[0].targetFormat)
+        // Defaults avoid no-op same-format targets (mp4 -> mkv, png -> jpeg).
+        assertEquals("mkv", jobs[0].targetFormat)
         assertEquals(MediaKind.IMAGE, jobs[1].kind)
-        assertEquals("png", jobs[1].targetFormat)
+        assertEquals("jpeg", jobs[1].targetFormat)
         assertEquals(listOf("content://doc/clip.mp4", "content://doc/pic.png"), prober.calls)
     }
 
@@ -263,7 +264,7 @@ class ConvertBatchCoordinatorTest {
         assertEquals(JobStatus.RUNNING, store.current.job(id)?.status)
         assertFalse(coordinator.remove(id))
         assertFalse(coordinator.setTarget(id, "webp"))
-        assertEquals("png", store.current.job(id)?.targetFormat)
+        assertEquals("jpeg", store.current.job(id)?.targetFormat)
         assertFalse(coordinator.startBatch())
     }
 
@@ -454,6 +455,57 @@ class ConvertBatchCoordinatorTest {
     }
 
     @Test
+    fun `batch snapshots options at start so mid-batch edits cannot leak in`() = runTest {
+        val driver = FakeDriver()
+        val store = ConvertQueueStore()
+        var liveOptions = ConvertOptions(imageQuality = 70.toUByte())
+        val coordinator = ConvertBatchCoordinator(
+            scope = backgroundScope,
+            prober = FakeProber(),
+            driver = driver,
+            store = store,
+            capabilities = ::testCapabilities,
+            targetProvider = { _ -> com.fastconv.android.MediaRef("content://out/downloads") },
+            optionsProvider = { liveOptions },
+            newJobId = sequentialIds(),
+        )
+        coordinator.enqueueMedia(
+            listOf(
+                IntakeMedia("content://doc/a.png", "a.png"),
+                IntakeMedia("content://doc/b.png", "b.png"),
+            ),
+        )
+        runCurrent()
+        driver.onStart = { request ->
+            if (request.sources.first().uri == "content://doc/a.png") {
+                // The sheet edits options after the first job dispatched.
+                liveOptions = ConvertOptions(imageQuality = 41.toUByte())
+                driver.emit(
+                    ConversionState.Completed(
+                        request,
+                        ConversionOutcome("ok", listOf("content://out/a.png")),
+                    ),
+                )
+            } else {
+                driver.emit(
+                    ConversionState.Completed(
+                        request,
+                        ConversionOutcome("ok", listOf("content://out/b.png")),
+                    ),
+                )
+            }
+        }
+
+        assertTrue(coordinator.startBatch())
+        runCurrent()
+
+        val qualities = driver.started.map {
+            (it as ConversionRequest.ConvertImage).quality
+        }
+        assertEquals(listOf(70.toUByte(), 70.toUByte()), qualities)
+    }
+
+    @Test
     fun `probing is bounded to four concurrent descriptors`() = runTest {
         val gate = CompletableDeferred<Unit>()
         var active = 0
@@ -526,7 +578,7 @@ class ConvertBatchCoordinatorTest {
         runCurrent()
 
         val job = store.current.job(id)
-        assertEquals(ProbeState.Ready, job?.probe)
+        assertEquals(ProbeState.Ready(), job?.probe)
         assertEquals(JobStatus.QUEUED, job?.status)
         assertEquals(2, prober.calls.size)
     }

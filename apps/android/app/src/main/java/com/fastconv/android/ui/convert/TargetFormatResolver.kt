@@ -111,15 +111,21 @@ object TargetFormatResolver {
     }
 
     /**
-     * Smart default: keep the source format when the build supports it,
-     * otherwise the first format of the source's own family. Video never
-     * defaults to audio extraction.
+     * Smart default that avoids a no-op same-format target: when the build
+     * offers another format of the source's family the default is the first
+     * such format (`png` -> `jpeg`, `wav` -> `flac`/`mp3`/`opus`, `mp4` ->
+     * `mov`/`mkv`). A video source codec narrows containers to ones that can
+     * carry it (`h264` never defaults to `webm`). Video never defaults to
+     * audio extraction, and a lone same-format option is still returned so
+     * FX-only conversions remain possible.
      */
     fun defaultTargetFor(
         kind: MediaKind?,
         sourceFormat: String?,
         displayName: String,
         capabilities: FfiCompiledCapabilities,
+        sourceVideoCodec: String? = null,
+        sourceAudioCodec: String? = null,
     ): String? {
         val options = optionsFor(kind, capabilities).filterNot { it.extractsAudioFromVideo }
         if (options.isEmpty()) return null
@@ -130,6 +136,26 @@ object TargetFormatResolver {
             val extension = displayName.substringAfterLast('.', "")
             if (extension.isNotBlank()) add(extension)
         }.map(::canonicalFormat)
+        // The source's own format/codec labels, canonicalized, that a target
+        // must differ from to be a real conversion.
+        val sourceAliases = candidates.toSet() + listOfNotNull(
+            sourceVideoCodec?.let(::canonicalFormat),
+            sourceAudioCodec?.let(::canonicalFormat),
+        )
+        val different = options.filter { canonicalFormat(it.id) !in sourceAliases }
+        val pool = when {
+            kind == MediaKind.VIDEO && sourceVideoCodec != null -> {
+                val codec = sourceVideoCodec.lowercase()
+                val compatible = different.filter { option ->
+                    codec in com.fastconv.android.ui.sheets.OptionsDraft
+                        .videoCodecsFor(setOf(option.id))
+                }
+                compatible.ifEmpty { different }
+            }
+            else -> different
+        }
+        if (pool.isNotEmpty()) return pool.first().id
+        // Only same-format options exist: keep the historic match behaviour.
         val match = candidates.firstNotNullOfOrNull { candidate ->
             options.firstOrNull { canonicalFormat(it.id) == candidate }
         }

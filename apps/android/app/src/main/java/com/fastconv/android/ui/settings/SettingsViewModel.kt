@@ -77,11 +77,11 @@ class HardwareInspector(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: FastconvFailure) {
-            HardwareInspectorState.Failed(failure.message ?: failure.toString())
+            HardwareInspectorState.Failed(failure.userMessage)
         } catch (error: Exception) {
             // A provider/driver bug must not take the settings screen down:
             // surface it as a retryable error state instead.
-            HardwareInspectorState.Failed(error.message ?: error.toString())
+            HardwareInspectorState.Failed(FastconvFailure.userMessageOf(error))
         }
     }
 }

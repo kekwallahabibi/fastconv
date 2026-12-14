@@ -8,11 +8,22 @@ import com.fastconv.android.ConversionRequest
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.MediaRef
 import com.fastconv.android.SafMediaBridge
+import com.fastconv.android.ConversionState
 import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.FramesDraft
 import com.fastconv.android.data.HistoryRecorder
 import com.fastconv.android.data.HistoryRepository
 import com.fastconv.android.data.OutputSettings
+import com.fastconv.android.data.WorkspaceDraftStore
+import com.fastconv.android.data.decodeFxDraft
+import com.fastconv.android.data.encodeFxDraft
+import com.fastconv.android.data.workspaceDraftDataStore
+import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.toWorkspaceRunState
+import com.fastconv.android.ui.convert.ConversionExecutionDriver
+import com.fastconv.android.ui.convert.isActive
+import com.fastconv.android.ui.convert.request
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -44,6 +56,8 @@ class FramesViewModel(
     outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
     defaultOutputDirectory: (OutputSettings) -> MediaRef? = { null },
     historyRecorder: HistoryRecorder? = null,
+    private val driver: ConversionExecutionDriver? = null,
+    private val draftStore: WorkspaceDraftStore? = null,
 ) : ViewModel() {
 
     private val coordinator = com.fastconv.android.ConversionCoordinator(
@@ -55,9 +69,26 @@ class FramesViewModel(
     private val source = MutableStateFlow<MediaRef?>(null)
     private val outputDirectory = MutableStateFlow<MediaRef?>(null)
     private val options = MutableStateFlow(FramesOptions(format = defaultFormat()))
+    private val runDismissed = MutableStateFlow(false)
+    private val restoredGate = CompletableDeferred<Unit>()
+
+    /**
+     * True when the last Start tap lost the foreground service to another
+     * workspace's conversion. Surfaced in the UI instead of silently dropping
+     * the tap; cleared as soon as that other run finishes.
+     */
+    private val startBlocked = MutableStateFlow(false)
+    val startBlockedState: StateFlow<Boolean> = startBlocked
 
     /** A user-picked folder always wins over the automatic default. */
     private var userPickedDirectory = false
+
+    /**
+     * Any options edit made before the persisted draft arrives. The restore
+     * must not overwrite it: the user acted first, so their choice wins over
+     * stale process-death state (the same rule as source/target above).
+     */
+    private var optionsEditedByUser = false
 
     init {
         // Follow the default save location until the user picks a folder.
@@ -70,19 +101,58 @@ class FramesViewModel(
                 }
             }
         }
+        if (draftStore != null) {
+            scope.launch {
+                try {
+                    restoreDraft(draftStore)
+                } finally {
+                    restoredGate.complete(Unit)
+                }
+            }
+            scope.launch {
+                restoredGate.await()
+                var last: FramesDraft? = null
+                state.collect { snapshot ->
+                    val draft = snapshot.toDraft()
+                    if (draft != last) {
+                        last = draft
+                        draftStore.saveFramesDraft(draft)
+                    }
+                }
+            }
+        } else {
+            restoredGate.complete(Unit)
+        }
+    }
+
+    private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
+
+    init {
+        // The blocked-start notice only makes sense while the competing run is
+        // still active: clear it once the service goes idle or terminal. The
+        // sawActive guard keeps an already-idle driver from clearing it before
+        // the competing run is even observed.
+        scope.launch {
+            var sawActive = false
+            conversionState.collect { conversion ->
+                if (conversion.isActive) sawActive = true
+                if (sawActive && !conversion.isActive) startBlocked.value = false
+            }
+        }
     }
 
     val state: StateFlow<FramesScreenState> = combine(
         source,
         outputDirectory,
         options,
-        coordinator.state,
-    ) { currentSource, currentOutput, currentOptions, conversion ->
+        conversionState,
+        runDismissed,
+    ) { currentSource, currentOutput, currentOptions, conversion, dismissed ->
         FramesScreenState(
             source = currentSource,
             outputDirectory = currentOutput,
             options = currentOptions,
-            run = conversion.toWorkspaceRunState(),
+            run = visibleRunState(conversion, dismissed),
         )
     }.stateIn(
         scope = scope,
@@ -93,54 +163,146 @@ class FramesViewModel(
     /** Image outputs this build can write, in capability order. */
     val imageFormats: List<String> get() = capabilities.imageOutputs
 
+    private fun visibleRunState(conversion: ConversionState, dismissed: Boolean): WorkspaceRunState {
+        if (
+            driver != null &&
+            conversion !is ConversionState.Idle &&
+            conversion.request !is ConversionRequest.ExtractFrames
+        ) {
+            return WorkspaceRunState.Idle
+        }
+        val mapped = conversion.toWorkspaceRunState()
+        return if (dismissed && mapped !is WorkspaceRunState.Running) {
+            WorkspaceRunState.Idle
+        } else {
+            mapped
+        }
+    }
+
+    private fun FramesScreenState.toDraft(): FramesDraft = FramesDraft(
+        sourceUri = source?.uri,
+        sourceName = source?.displayName,
+        outputUri = outputDirectory?.uri,
+        outputName = outputDirectory?.displayName,
+        format = options.format,
+        quality = options.quality.toInt(),
+        cadence = when (val cadence = options.cadence) {
+            FrameCadence.All -> "all"
+            is FrameCadence.EveryN -> "every:${cadence.count}"
+            is FrameCadence.TargetFps -> "fps:${cadence.fps}"
+        },
+        startFrame = options.startFrame,
+        endFrame = options.endFrame,
+        fx = options.fx.encodeFxDraft(),
+    )
+
+    private suspend fun restoreDraft(store: WorkspaceDraftStore) {
+        val draft = store.framesDraft.first() ?: return
+        if (draft.sourceUri != null && source.value == null) {
+            source.value = MediaRef(draft.sourceUri, draft.sourceName)
+        }
+        if (draft.outputUri != null && !userPickedDirectory) {
+            userPickedDirectory = true
+            outputDirectory.value = MediaRef(draft.outputUri, draft.outputName)
+        }
+        val cadence = when {
+            draft.cadence.startsWith("every:") ->
+                draft.cadence.removePrefix("every:").toUIntOrNull()
+                    ?.takeIf { it > 0u }?.let(FrameCadence::EveryN)
+            draft.cadence.startsWith("fps:") ->
+                draft.cadence.removePrefix("fps:").toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it > 0.0 }?.let(FrameCadence::TargetFps)
+            else -> null
+        } ?: FrameCadence.All
+        if (!optionsEditedByUser) {
+            options.value = FramesOptions(
+                format = draft.format
+                    ?.takeIf { saved -> imageFormats.any { it.equals(saved, true) } }
+                    ?: defaultFormat(),
+                quality = draft.quality.coerceIn(1, 100).toUByte(),
+                cadence = cadence,
+                startFrame = draft.startFrame,
+                endFrame = draft.endFrame,
+                fx = draft.fx.decodeFxDraft(),
+            )
+        }
+    }
+
+    /** Runs picker work in the ViewModel scope so rotation cannot drop it. */
+    fun runRetained(block: suspend () -> Unit) {
+        scope.launch { block() }
+    }
+
     fun setSource(uri: String, displayName: String? = null) {
+        if (state.value.run.isRunning) return
         source.value = MediaRef(uri = uri, displayName = displayName)
     }
 
     fun setOutputDirectory(uri: String) {
+        if (state.value.run.isRunning) return
         userPickedDirectory = true
         outputDirectory.value = MediaRef(uri)
     }
 
     /** Only formats compiled into this build are accepted. */
     fun setFormat(format: String?): Boolean {
+        if (state.value.run.isRunning) return false
         if (format != null && imageFormats.none { it.equals(format, ignoreCase = true) }) {
             return false
         }
+        optionsEditedByUser = true
         options.update { it.copy(format = format) }
         return true
     }
 
     fun setQuality(quality: UByte) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(quality = quality.coerceIn(1u, 100u)) }
     }
 
     fun setCadence(cadence: FrameCadence) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(cadence = cadence) }
     }
 
     fun setStartFrame(start: ULong) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(startFrame = start) }
     }
 
     fun setEndFrame(end: ULong?) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(endFrame = end) }
     }
 
     fun updateFx(transform: (com.fastconv.android.ui.sheets.FxDraft) -> com.fastconv.android.ui.sheets.FxDraft) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(fx = transform(it.fx)) }
     }
 
     /** Submits the extraction when the current configuration is valid. */
     fun start(): Boolean {
         val request = buildRequest(state.value) ?: return false
-        return coordinator.submit(request)
+        runDismissed.value = false
+        val started = if (driver != null) driver.start(request) else coordinator.submit(request)
+        startBlocked.value = !started
+        return started
     }
 
-    fun cancel(): Boolean = coordinator.cancel()
+    fun cancel(): Boolean {
+        startBlocked.value = false
+        return if (driver != null) driver.cancel() else coordinator.cancel()
+    }
 
     /** Clears a terminal result so the card disappears before the next run. */
     fun resetRun() {
+        runDismissed.value = true
+        startBlocked.value = false
         coordinator.resetIfTerminal()
     }
 
@@ -212,6 +374,13 @@ class FramesViewModel(
                     historyRecorder = historyRepository?.let { repository ->
                         HistoryRecorder(repository, scope)
                     },
+                    driver = com.fastconv.android.ui.convert.ForegroundServiceDriver(appContext) {
+                        com.fastconv.android.ConversionExecutionSettings(
+                            budget = budgetProvider(),
+                            collisionStrategy = collisionStrategyProvider(),
+                        )
+                    },
+                    draftStore = WorkspaceDraftStore(appContext.workspaceDraftDataStore),
                 ) as T
             }
         }

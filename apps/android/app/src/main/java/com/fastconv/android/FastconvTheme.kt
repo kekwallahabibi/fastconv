@@ -15,11 +15,14 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemeSettings
 import com.fastconv.android.ui.theme.DarkSemanticColors
@@ -104,11 +107,26 @@ private fun FastconvThemeBody(
     // light<->dark transition the target's icon style would sit on the old
     // background for a frame (white icons on white, or the reverse).
     val displayedDark = colorScheme.background.luminance() < 0.5f
+    val view = LocalView.current
+    val window = activity?.window
     SideEffect {
         activity?.enableEdgeToEdge(
             statusBarStyle = systemBarStyle(displayedDark),
             navigationBarStyle = systemBarStyle(displayedDark),
         )
+    }
+    // enableEdgeToEdge() alone does not survive every configuration change
+    // (font scale, rotation recreating the Activity): re-assert the icon
+    // appearance explicitly whenever the displayed scheme or the view changes,
+    // so status/navigation icons can never end up white-on-white.
+    DisposableEffect(displayedDark, view, window) {
+        if (window != null) {
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !displayedDark
+                isAppearanceLightNavigationBars = !displayedDark
+            }
+        }
+        onDispose { }
     }
 
     CompositionLocalProvider(

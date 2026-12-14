@@ -290,9 +290,9 @@ private fun JobProgress(job: ConvertJob) {
                 )
                 else -> ExpressiveWavyProgressBar(
                     progress = {
-                        // A completed job is always 100%, even when it never
-                        // emitted an intermediate progress update.
-                        if (job.status == JobStatus.COMPLETED) 1f else job.progress.fraction ?: 0f
+                        // Completed is always 100%; failed/cancelled are
+                        // always exactly 0f, never their last fraction.
+                        job.displayProgressFraction()
                     },
                     modifier = Modifier.weight(1f),
                     color = statusColor,

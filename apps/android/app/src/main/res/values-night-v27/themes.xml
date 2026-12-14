@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark launch theme on API 27+: light status/navigation icons over the dark surface. -->
+    <style name="Theme.Fastconv" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/fastconv_window_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

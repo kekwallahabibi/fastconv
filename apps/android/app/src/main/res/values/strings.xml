@@ -19,6 +19,14 @@
     <string name="main_scratch_budget">Scratch cap: %1$d MiB</string>
     <string name="main_loading">Loading native capabilities…</string>
     <string name="main_native_error">Native engine unavailable: %1$s</string>
+    <string name="main_native_retry">Retry</string>
+    <string name="notifications_rationale_title">Allow conversion notifications?</string>
+    <string name="notifications_rationale_body">fastconv shows a progress notification with a Cancel action while a conversion runs in the background. Without permission, conversions still run but no progress is shown.</string>
+    <string name="notifications_rationale_allow">Allow</string>
+    <string name="notifications_rationale_not_now">Not now</string>
+    <string name="notification_permission_denied">Notifications are off. Background conversions still run, but progress and the Cancel action will not be shown.</string>
+    <string name="workspace_start_blocked_busy">Another conversion is already running. Cancel or wait for it to finish first.</string>
+    <string name="options_mediacodec_decode_only">MediaCodec is decode-only in this build</string>
     <string name="expressive_more_options">More options</string>
     <string name="expressive_warning_title">Heads up</string>
     <string name="expressive_dismiss">Dismiss</string>

@@ -90,18 +90,21 @@ fun ConvertActionDock(
                         icon = FastconvIcons.Tune,
                         label = stringResource(R.string.convert_fx),
                         badgeCount = state.options.fxBadgeCount,
+                        enabled = state.controlsEnabled,
                         onClick = onFx,
                     )
                     DockPill(
                         icon = Icons.Filled.Build,
                         label = stringResource(R.string.convert_encoding),
                         badgeCount = state.options.encodingBadgeCount,
+                        enabled = state.controlsEnabled,
                         onClick = onEncoding,
                     )
                     DockPill(
                         icon = FastconvIcons.FolderOpen,
                         label = stringResource(R.string.convert_output),
                         badgeCount = 0,
+                        enabled = state.controlsEnabled,
                         onClick = onPickOutput,
                     )
                 }
@@ -135,6 +138,7 @@ private fun DockPill(
     icon: ImageVector,
     label: String,
     badgeCount: Int,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val shapes = LocalExpressiveShapes.current
@@ -142,7 +146,11 @@ private fun DockPill(
         shape = shapes.pill,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.clickable(role = Role.Button, onClick = onClick),
+        modifier = Modifier.clickable(
+            enabled = enabled,
+            role = Role.Button,
+            onClick = onClick,
+        ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),

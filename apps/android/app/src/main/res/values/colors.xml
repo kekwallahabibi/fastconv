@@ -2,4 +2,6 @@
 <resources>
     <!-- Brand background behind the adaptive launcher foreground. -->
     <color name="ic_launcher_background">#14171F</color>
+    <!-- Cold-start window surface; values-night overrides it for dark mode. -->
+    <color name="fastconv_window_background">#FFFBFE</color>
 </resources>

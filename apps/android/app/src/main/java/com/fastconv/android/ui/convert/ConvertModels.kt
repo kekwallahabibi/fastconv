@@ -35,7 +35,15 @@ sealed interface ProbeState {
 
     data object Probing : ProbeState
 
-    data object Ready : ProbeState
+    /**
+     * Probe succeeded; carries the source stream codecs from `FfiMediaInfo`
+     * so defaults and preflight never have to guess from the container name.
+     * Both labels are null when the container exposes no stream codec.
+     */
+    data class Ready(
+        val videoCodec: String? = null,
+        val audioCodec: String? = null,
+    ) : ProbeState
 
     data class Failed(val reason: String) : ProbeState
 }
@@ -66,6 +74,10 @@ data class ConvertJob(
     val displayName: String,
     val kind: MediaKind? = null,
     val sourceFormat: String? = null,
+    /** First video stream codec from the probe, when the container has one. */
+    val videoCodec: String? = null,
+    /** Audio format/codec from the probe, when the file carries audio. */
+    val audioCodec: String? = null,
     val width: UInt = 0u,
     val height: UInt = 0u,
     val streams: UInt = 0u,
@@ -98,9 +110,17 @@ data class ConvertJob(
         ProbeState.Pending -> "Waiting to read media"
         ProbeState.Probing -> "Reading media…"
         is ProbeState.Failed -> probe.reason
-        ProbeState.Ready -> listOfNotNull(
+        is ProbeState.Ready -> listOfNotNull(
             kind?.label,
             sourceFormat?.uppercase()?.takeIf { it.isNotBlank() },
+            videoCodec?.uppercase()?.takeIf {
+                it.isNotBlank() && !it.equals(sourceFormat, true)
+            },
+            audioCodec?.uppercase()?.takeIf {
+                it.isNotBlank() &&
+                    !it.equals(sourceFormat, true) &&
+                    !it.equals(videoCodec, true)
+            },
             if (hasResolution) "$width × $height" else null,
             if (streams > 0u) "$streams stream${if (streams == 1u) "" else "s"}" else null,
         ).joinToString(" · ")
@@ -251,6 +271,9 @@ data class ConvertScreenState(
 
     val canCancel: Boolean get() = batch != ConvertBatchState.IDLE || activeJobs.isNotEmpty()
 
+    /** Dock pills and job targets lock while a batch snapshot is running. */
+    val controlsEnabled: Boolean get() = !canCancel
+
     /** Primary dock segment text. */
     val primaryActionLabel: String
         get() = if (canCancel) {
@@ -289,11 +312,26 @@ fun ConvertJob.withProbe(info: FfiMediaInfo, targetFormat: String?): ConvertJob 
         copy(
             kind = kind,
             sourceFormat = info.format,
+            videoCodec = info.videoCodec?.trim()?.takeIf { it.isNotEmpty() },
+            audioCodec = info.audioCodec?.trim()?.takeIf { it.isNotEmpty() },
             width = info.width,
             height = info.height,
             streams = info.streams,
-            probe = ProbeState.Ready,
+            probe = ProbeState.Ready(
+                videoCodec = info.videoCodec?.trim()?.takeIf { it.isNotEmpty() },
+                audioCodec = info.audioCodec?.trim()?.takeIf { it.isNotEmpty() },
+            ),
             targetFormat = targetFormat,
         )
     }
+}
+
+/**
+ * Progress a job card may render: failed/cancelled jobs show exactly `0f`
+ * (never their last ~60% as a red wavy bar), completed jobs show `1f`.
+ */
+fun ConvertJob.displayProgressFraction(): Float = when (status) {
+    JobStatus.COMPLETED -> 1f
+    JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.QUEUED -> 0f
+    JobStatus.STAGING, JobStatus.RUNNING, JobStatus.COMMITTING -> progress.fraction ?: 0f
 }

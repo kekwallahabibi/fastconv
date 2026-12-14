@@ -2,6 +2,9 @@ package com.fastconv.android.ui.convert
 
 import com.fastconv.android.AudioBitDepth
 import com.fastconv.android.AudioOptions
+import com.fastconv.android.data.DraftFieldCodec
+import com.fastconv.android.data.decodeFxDraft
+import com.fastconv.android.data.encodeFxDraft
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
 import com.fastconv.android.ui.sheets.OptionsDraft
@@ -106,6 +109,64 @@ data class ConvertOptions(
         }
 
     val fxBadgeCount: Int get() = fx.activeCount
+}
+
+/** Opaque draft encoding so Convert options survive process death. */
+fun ConvertOptions.encodeForDraft(): String = DraftFieldCodec.encode(
+    listOf(
+        imageQuality?.toString(),
+        lossless.toString(),
+        audioQuality?.toString(),
+        audioBitrateKbps?.toString(),
+        audioSampleRate?.toString(),
+        audioCodec,
+        audioChannels?.toString(),
+        audioBitDepth?.name,
+        audioTrackIndex?.toString(),
+        videoQuality?.toString(),
+        videoBitrateKbps?.toString(),
+        videoBackend,
+        videoHwDecode,
+        videoCodec,
+        videoAudioCodec,
+        videoAudioBitrateKbps?.toString(),
+        videoAudioSampleRate?.toString(),
+        videoAudioChannels?.toString(),
+        fx.encodeFxDraft(),
+    ),
+)
+
+/** Inverse of [encodeForDraft]; malformed payloads fall back per field. */
+fun decodeConvertOptions(raw: String?): ConvertOptions {
+    val fields = DraftFieldCodec.decode(raw)
+    if (fields.size < 19) return ConvertOptions()
+    fun ubyte(index: Int): UByte? =
+        fields[index]?.toIntOrNull()?.coerceIn(0, 255)?.toUByte()
+    fun uint(index: Int): UInt? = fields[index]?.toUIntOrNull()
+    fun ushort(index: Int): UShort? = fields[index]?.toUShortOrNull()
+    return ConvertOptions(
+        imageQuality = ubyte(0),
+        lossless = fields[1]?.toBoolean() ?: false,
+        audioQuality = ubyte(2),
+        audioBitrateKbps = uint(3),
+        audioSampleRate = uint(4),
+        audioCodec = fields[5],
+        audioChannels = ushort(6),
+        audioBitDepth = fields[7]?.let { name ->
+            AudioBitDepth.entries.firstOrNull { it.name == name }
+        },
+        audioTrackIndex = uint(8),
+        videoQuality = ubyte(9),
+        videoBitrateKbps = uint(10),
+        videoBackend = fields[11] ?: "auto",
+        videoHwDecode = fields[12] ?: "auto",
+        videoCodec = fields[13],
+        videoAudioCodec = fields[14],
+        videoAudioBitrateKbps = uint(15),
+        videoAudioSampleRate = uint(16),
+        videoAudioChannels = ushort(17),
+        fx = fields[18].decodeFxDraft(),
+    )
 }
 
 /** Projects the batch options onto the shared options sheet. */

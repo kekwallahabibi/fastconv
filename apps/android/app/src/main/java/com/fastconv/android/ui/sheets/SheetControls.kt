@@ -72,6 +72,7 @@ internal fun <T> ChipRow(
     selected: T?,
     label: @Composable (T) -> String,
     onSelect: (T) -> Unit,
+    enabled: (T) -> Boolean = { true },
 ) {
     Row(
         modifier = Modifier
@@ -83,6 +84,7 @@ internal fun <T> ChipRow(
             FilterChip(
                 selected = value == selected,
                 onClick = { onSelect(value) },
+                enabled = enabled(value),
                 label = { Text(label(value)) },
             )
         }

@@ -217,6 +217,71 @@ class StackViewModelTest {
     }
 
     @Test
+    fun `full build defaults to a valid mp4 h264 start`() = runTest {
+        val model = viewModel(backgroundScope)
+        runCurrent()
+
+        // Zero codec/format findings out of the box (only missing input).
+        assertTrue(
+            model.state.value.issues.none {
+                it is StackValidationIssue.CodecUnsupported ||
+                    it is StackValidationIssue.CodecUnsupportedForContainer ||
+                    it is StackValidationIssue.FormatUnsupported
+            },
+        )
+        assertEquals("mp4", model.state.value.options.format)
+        assertEquals("h264", model.state.value.options.vcodec)
+        assertTrue(model.outputFormats.contains("mp4"))
+        assertTrue(model.codecsFor("mp4").any { it.equals("h264", true) })
+        assertFalse(model.codecsFor("mp4").any { it.equals("mjpeg", true) })
+    }
+
+    @Test
+    fun `slim build defaults to a startable format with no dead ends`() = runTest {
+        val slim = com.fastconv.android.slimCapabilities()
+        val model = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            slim,
+            backgroundScope,
+        )
+        runCurrent()
+
+        assertTrue(
+            "slim default issues: ${model.state.value.issues}",
+            model.state.value.issues.none {
+                it is StackValidationIssue.CodecUnsupported ||
+                    it is StackValidationIssue.CodecUnsupportedForContainer ||
+                    it is StackValidationIssue.FormatUnsupported
+            },
+        )
+        // mp4/webm have no compatible compiled encoder on the slim build.
+        assertFalse(model.outputFormats.contains("mp4"))
+        assertFalse(model.outputFormats.contains("webm"))
+        assertTrue(model.outputFormats.containsAll(listOf("mov", "mkv", "gif", "webp", "apng")))
+        val format = model.state.value.options.format
+        assertTrue(format == "mov" || format == "gif" || format == "mkv")
+        if (format == "gif") {
+            assertNull(model.state.value.options.vcodec)
+        } else {
+            assertEquals("mjpeg", model.state.value.options.vcodec)
+        }
+        // The dead-end formats refuse selection entirely.
+        assertFalse(model.setFormat("mp4"))
+        assertFalse(model.setFormat("webm"))
+        // MJPEG is never offered inside MP4-style code paths, and selecting
+        // mov auto-picks the only compatible compiled codec.
+        assertTrue(model.setFormat("mov"))
+        runCurrent()
+        assertEquals("mjpeg", model.state.value.options.vcodec)
+        assertEquals(listOf("mjpeg"), model.codecsFor("mov"))
+        // Switching to an animation clears the codec and hides the trap.
+        assertTrue(model.setFormat("gif"))
+        runCurrent()
+        assertNull(model.state.value.options.vcodec)
+    }
+
+    @Test
     fun `invalid fps and unknown formats block start`() = runTest {
         val model = viewModel(backgroundScope)
         model.addNamed("a.png")
@@ -234,5 +299,93 @@ class StackViewModelTest {
         assertFalse(model.setFormat("psd"))
         runCurrent()
         assertTrue(model.state.value.canStart)
+    }
+
+    @Test
+    fun `stack draft is restored into a fresh view model after process death`() = runTest {
+        val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+        val store = com.fastconv.android.data.WorkspaceDraftStore(backing)
+        val first = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            draftStore = store,
+        )
+        first.addNamed("a.png", "b.png")
+        first.setTarget("content://tree/out")
+        first.setFormat("gif")
+        first.setLoop(StackLoopMode.Custom(4u))
+        first.setQuality(66u)
+        first.setFps(12.5)
+        runCurrent()
+
+        val restored = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        runCurrent()
+        runCurrent()
+
+        assertEquals(listOf("a.png", "b.png"), restored.order())
+        assertEquals("content://tree/out", restored.state.value.target?.uri)
+        assertEquals("gif", restored.state.value.options.format)
+        assertEquals(StackLoopMode.Custom(4u), restored.state.value.options.loop)
+        assertEquals(66.toUByte(), restored.state.value.options.quality)
+        assertEquals(12.5, restored.state.value.options.fps, 0.0)
+    }
+
+    @Test
+    fun `options edited before the draft arrives are not overwritten`() = runTest {
+        val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+        com.fastconv.android.data.WorkspaceDraftStore(backing).saveStackDraft(
+            com.fastconv.android.data.StackDraft(format = "gif", quality = 66u),
+        )
+        val model = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        // Runs before the restore coroutine is dispatched: the user edited first.
+        model.setQuality(30u)
+        runCurrent()
+        runCurrent()
+
+        assertEquals(30.toUByte(), model.state.value.options.quality)
+    }
+
+    @Test
+    fun `a start refused by a busy foreground service is surfaced`() = runTest {
+        val model = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            driver = BusyDriver(),
+        )
+        model.addNamed("a.png")
+        model.setTarget("content://tree/out")
+        runCurrent()
+
+        assertFalse(model.start())
+        assertTrue(model.startBlockedState.value)
+    }
+
+    private class BusyDriver : com.fastconv.android.ui.convert.ConversionExecutionDriver {
+        private val mutable = kotlinx.coroutines.flow.MutableStateFlow<
+            com.fastconv.android.ConversionState,
+            >(com.fastconv.android.ConversionState.Idle)
+
+        override val state: kotlinx.coroutines.flow.StateFlow<com.fastconv.android.ConversionState> =
+            mutable
+
+        override fun start(request: ConversionRequest): Boolean = false
+
+        override fun cancel(): Boolean = false
     }
 }

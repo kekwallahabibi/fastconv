@@ -36,6 +36,6 @@ fun ConversionState.toWorkspaceRunState(): WorkspaceRunState = when (this) {
     is ConversionState.Running -> WorkspaceRunState.Running(progress)
     is ConversionState.Committing -> WorkspaceRunState.Running(progress = ConversionProgress())
     is ConversionState.Completed -> WorkspaceRunState.Completed(request, outcome)
-    is ConversionState.Failed -> WorkspaceRunState.Failed(failure.message ?: failure.toString())
+    is ConversionState.Failed -> WorkspaceRunState.Failed(failure.userMessage)
     is ConversionState.Cancelled -> WorkspaceRunState.Cancelled
 }

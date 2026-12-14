@@ -172,4 +172,93 @@ class FramesViewModelTest {
         runCurrent()
         assertEquals(WorkspaceRunState.Idle, viewModel.state.value.run)
     }
+
+    @Test
+    fun `frames draft is restored into a fresh view model after process death`() = runTest {
+        val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+        val store = com.fastconv.android.data.WorkspaceDraftStore(backing)
+        val first = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            draftStore = store,
+        )
+        first.prepare()
+        first.setFormat("webp")
+        first.setQuality(55u)
+        first.setCadence(FrameCadence.EveryN(3u))
+        first.setStartFrame(7uL)
+        first.setEndFrame(9uL)
+        runCurrent()
+
+        // Fresh ViewModel over the same persisted preferences == process death.
+        val restored = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        runCurrent()
+        runCurrent()
+
+        assertEquals("content://video/a.mp4", restored.state.value.source?.uri)
+        assertEquals("content://tree/out", restored.state.value.outputDirectory?.uri)
+        assertEquals("webp", restored.state.value.options.format)
+        assertEquals(55.toUByte(), restored.state.value.options.quality)
+        assertEquals(FrameCadence.EveryN(3u), restored.state.value.options.cadence)
+        assertEquals(7uL, restored.state.value.options.startFrame)
+        assertEquals(9uL, restored.state.value.options.endFrame)
+    }
+
+    @Test
+    fun `options edited before the draft arrives are not overwritten`() = runTest {
+        val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+        com.fastconv.android.data.WorkspaceDraftStore(backing).saveFramesDraft(
+            com.fastconv.android.data.FramesDraft(format = "webp", quality = 55, cadence = "every:3"),
+        )
+        val viewModel = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        // Runs before the restore coroutine is dispatched: the user edited first.
+        viewModel.setQuality(20u)
+        runCurrent()
+        runCurrent()
+
+        assertEquals(20.toUByte(), viewModel.state.value.options.quality)
+    }
+
+    @Test
+    fun `a start refused by a busy foreground service is surfaced`() = runTest {
+        val viewModel = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            driver = BusyDriver(),
+        )
+        viewModel.prepare()
+        runCurrent()
+
+        assertFalse(viewModel.start())
+        assertTrue(viewModel.startBlockedState.value)
+    }
+
+    private class BusyDriver : com.fastconv.android.ui.convert.ConversionExecutionDriver {
+        private val mutable = kotlinx.coroutines.flow.MutableStateFlow<
+            com.fastconv.android.ConversionState,
+            >(com.fastconv.android.ConversionState.Idle)
+
+        override val state: kotlinx.coroutines.flow.StateFlow<com.fastconv.android.ConversionState> =
+            mutable
+
+        override fun start(request: ConversionRequest): Boolean = false
+
+        override fun cancel(): Boolean = false
+    }
 }

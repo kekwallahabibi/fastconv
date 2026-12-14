@@ -22,7 +22,7 @@ class ConvertScreenStateTest {
         uri = "content://doc/$id",
         displayName = "$id.bin",
         kind = kind,
-        probe = if (kind == null) ProbeState.Pending else ProbeState.Ready,
+        probe = if (kind == null) ProbeState.Pending else ProbeState.Ready(),
         targetFormat = if (kind == null) null else "png",
         status = status,
         progress = ConversionProgress(completed, total),

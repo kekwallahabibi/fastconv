@@ -556,26 +556,8 @@ private fun Context.toIntakeMedia(uri: Uri): IntakeMedia {
     )
 }
 
-private fun Context.querySize(uri: Uri): Long? = try {
-    contentResolver
-        .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-        ?.use { cursor ->
-            if (cursor.moveToFirst() && !cursor.isNull(0)) {
-                // Providers may report -1 for an unknown size; a negative size
-                // would poison the history entry and make the codec drop it.
-                cursor.getLong(0).takeIf { it >= 0L }
-            } else {
-                null
-            }
-        }
-} catch (_: SecurityException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
-} catch (_: UnsupportedOperationException) {
-    // Some providers refuse SIZE queries on tree/collection URIs.
-    null
-}
+private fun Context.querySize(uri: Uri): Long? =
+    com.fastconv.android.SafDisplayNameResolver.querySize(contentResolver, uri)
 
 private fun Context.persistTreePermission(uri: Uri) {
     try {
@@ -588,18 +570,8 @@ private fun Context.persistTreePermission(uri: Uri) {
     }
 }
 
-private fun Context.queryDisplayName(uri: Uri): String? = try {
-    contentResolver
-        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-} catch (_: SecurityException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
-} catch (_: UnsupportedOperationException) {
-    // Some providers refuse DISPLAY_NAME queries on tree/collection URIs.
-    null
-}
+private fun Context.queryDisplayName(uri: Uri): String? =
+    com.fastconv.android.SafDisplayNameResolver.queryDisplayName(contentResolver, uri)
 
 /** Keeps cards readable on tablets instead of stretching edge to edge. */
 private val TabletContentWidth = 840.dp

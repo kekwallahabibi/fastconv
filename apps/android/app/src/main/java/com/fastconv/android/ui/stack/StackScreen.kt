@@ -3,7 +3,6 @@ package com.fastconv.android.ui.stack
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -35,11 +34,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,8 +71,8 @@ import kotlin.math.roundToInt
 @Composable
 fun StackRoute(viewModel: StackViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val startBlocked by viewModel.startBlockedState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var showFxSheet by rememberSaveable { mutableStateOf(false) }
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -83,8 +80,9 @@ fun StackRoute(viewModel: StackViewModel) {
     ) { uris ->
         if (uris.isNotEmpty()) {
             // Persisting grants and querying display names is Binder IPC: keep
-            // it off the main thread for large sequences and cloud providers.
-            scope.launch {
+            // it off the main thread, and retain it in the ViewModel scope so
+            // a rotation cannot drop a large sequence.
+            viewModel.runRetained {
                 val items = withContext(Dispatchers.IO) {
                     uris.forEach(context::persistRead)
                     uris.map { uri ->
@@ -102,7 +100,7 @@ fun StackRoute(viewModel: StackViewModel) {
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) {
-            scope.launch {
+            viewModel.runRetained {
                 withContext(Dispatchers.IO) { context.persistTree(uri) }
                 viewModel.setTarget(uri.toString())
             }
@@ -111,6 +109,7 @@ fun StackRoute(viewModel: StackViewModel) {
 
     StackContent(
         state = state,
+        startBlocked = startBlocked,
         capabilities = viewModel.capabilities,
         outputFormats = viewModel.outputFormats,
         codecs = viewModel.codecs,
@@ -149,6 +148,7 @@ fun StackRoute(viewModel: StackViewModel) {
 @Composable
 private fun StackContent(
     state: StackScreenState,
+    startBlocked: Boolean,
     capabilities: FfiCompiledCapabilities,
     outputFormats: List<String>,
     codecs: List<String>,
@@ -176,13 +176,29 @@ private fun StackContent(
     var customLoopText by rememberSaveable {
         mutableStateOf((state.options.loop as? StackLoopMode.Custom)?.count?.toString() ?: "2")
     }
-    // Sync once after process death, where the ViewModel restarts at defaults
-    // but the saveable fields restore the previous edit.
-    LaunchedEffect(Unit) {
-        fpsText = formatNumber(state.options.fps)
-        customLoopText = (state.options.loop as? StackLoopMode.Custom)?.count?.toString()
-            ?: customLoopText
+    // Sync after process death / draft restore, where the ViewModel restarts
+    // at defaults but the saveable fields restore the previous edit. Guarded
+    // so a half-typed value is never reformatted under the user's fingers.
+    LaunchedEffect(state.options.fps) {
+        if (fpsText.toDoubleOrNull() != state.options.fps) {
+            fpsText = formatNumber(state.options.fps)
+        }
     }
+    LaunchedEffect(state.options.loop) {
+        (state.options.loop as? StackLoopMode.Custom)?.let { custom ->
+            if (customLoopText.toUShortOrNull() != custom.count) {
+                customLoopText = custom.count.toString()
+            }
+        }
+    }
+    val scrollState = rememberScrollState()
+    val runKind = state.run::class
+    LaunchedEffect(runKind) {
+        if (state.run !is WorkspaceRunState.Idle) {
+            scrollState.animateScrollTo(Int.MAX_VALUE)
+        }
+    }
+    val controlsEnabled = state.controlsEnabled
     val fpsValid = fpsText.toDoubleOrNull()?.let {
         it.isFinite() && it >= MIN_STACK_FPS && it <= MAX_STACK_FPS
     } == true
@@ -203,7 +219,7 @@ private fun StackContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -251,7 +267,7 @@ private fun StackContent(
                         )
                         IconButton(
                             onClick = { onMoveUp(index) },
-                            enabled = index > 0,
+                            enabled = controlsEnabled && index > 0,
                         ) {
                             Icon(
                                 imageVector = FastconvIcons.ChevronSolidUp,
@@ -260,14 +276,14 @@ private fun StackContent(
                         }
                         IconButton(
                             onClick = { onMoveDown(index) },
-                            enabled = index < state.items.lastIndex,
+                            enabled = controlsEnabled && index < state.items.lastIndex,
                         ) {
                             Icon(
                                 imageVector = FastconvIcons.ChevronSolidDown,
                                 contentDescription = stringResource(R.string.stack_move_down),
                             )
                         }
-                        IconButton(onClick = { onRemove(item.id) }) {
+                        IconButton(onClick = { onRemove(item.id) }, enabled = controlsEnabled) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = stringResource(R.string.stack_remove),
@@ -276,7 +292,11 @@ private fun StackContent(
                     }
                 }
             }
-            OutlinedButton(onClick = onPickImages, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onPickImages,
+                enabled = controlsEnabled,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Text(stringResource(R.string.stack_add_images))
             }
             Row(
@@ -285,16 +305,28 @@ private fun StackContent(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TextButton(onClick = onSortAscending, enabled = state.items.size > 1) {
+                TextButton(
+                    onClick = onSortAscending,
+                    enabled = controlsEnabled && state.items.size > 1,
+                ) {
                     Text(stringResource(R.string.stack_sort_asc))
                 }
-                TextButton(onClick = onSortDescending, enabled = state.items.size > 1) {
+                TextButton(
+                    onClick = onSortDescending,
+                    enabled = controlsEnabled && state.items.size > 1,
+                ) {
                     Text(stringResource(R.string.stack_sort_desc))
                 }
-                TextButton(onClick = onReverse, enabled = state.items.size > 1) {
+                TextButton(
+                    onClick = onReverse,
+                    enabled = controlsEnabled && state.items.size > 1,
+                ) {
                     Text(stringResource(R.string.stack_reverse))
                 }
-                TextButton(onClick = onClear, enabled = state.items.isNotEmpty()) {
+                TextButton(
+                    onClick = onClear,
+                    enabled = controlsEnabled && state.items.isNotEmpty(),
+                ) {
                     Text(stringResource(R.string.stack_clear))
                 }
             }
@@ -305,7 +337,11 @@ private fun StackContent(
                 text = state.target?.uri ?: stringResource(R.string.frames_output_none),
                 style = MaterialTheme.typography.bodyMedium,
             )
-            OutlinedButton(onClick = onPickOutput, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onPickOutput,
+                enabled = controlsEnabled,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Text(stringResource(R.string.frames_pick_output))
             }
         }
@@ -321,6 +357,7 @@ private fun StackContent(
                     FilterChip(
                         selected = state.options.format?.equals(format, true) == true,
                         onClick = { onFormat(format) },
+                        enabled = controlsEnabled,
                         label = { Text(format.uppercase()) },
                     )
                 }
@@ -342,12 +379,14 @@ private fun StackContent(
                     FilterChip(
                         selected = state.options.vcodec == null,
                         onClick = { onCodec(null) },
+                        enabled = controlsEnabled,
                         label = { Text(stringResource(R.string.options_auto)) },
                     )
                     codecs.forEach { codec ->
                         FilterChip(
                             selected = state.options.vcodec?.equals(codec, true) == true,
                             onClick = { onCodec(codec) },
+                            enabled = controlsEnabled,
                             label = { Text(codec.uppercase()) },
                         )
                     }
@@ -364,6 +403,7 @@ private fun StackContent(
                 },
                 label = { Text(stringResource(R.string.frames_target_fps)) },
                 singleLine = true,
+                enabled = controlsEnabled,
                 isError = !fpsValid,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 modifier = Modifier.fillMaxWidth(),
@@ -377,15 +417,18 @@ private fun StackContent(
                     FilterChip(
                         selected = state.options.loop == StackLoopMode.Infinite,
                         onClick = { onLoop(StackLoopMode.Infinite) },
+                        enabled = controlsEnabled,
                         label = { Text(stringResource(R.string.stack_loop_infinite)) },
                     )
                     FilterChip(
                         selected = state.options.loop == StackLoopMode.Once,
                         onClick = { onLoop(StackLoopMode.Once) },
+                        enabled = controlsEnabled,
                         label = { Text(stringResource(R.string.stack_loop_once)) },
                     )
                     FilterChip(
                         selected = loopNeedsCount,
+                        enabled = controlsEnabled,
                         onClick = {
                             // Always commit a valid count so the field appears.
                             val count = customLoopText.toUShortOrNull()
@@ -410,6 +453,7 @@ private fun StackContent(
                         },
                         label = { Text(stringResource(R.string.stack_loop_count)) },
                         singleLine = true,
+                        enabled = controlsEnabled,
                         isError = !customLoopValid,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
@@ -423,29 +467,43 @@ private fun StackContent(
             Slider(
                 value = state.options.quality.toFloat(),
                 onValueChange = { onQuality(it.roundToInt().toUByte()) },
+                enabled = controlsEnabled,
                 valueRange = 1f..100f,
             )
         }
 
-        ExpressiveSectionCard(title = stringResource(R.string.options_video_backend)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                EncodeBackend.all.forEach { backend ->
-                    FilterChip(
-                        selected = state.options.backend == backend,
-                        onClick = { onBackend(backend) },
-                        label = {
-                            Text(
-                                stringResource(
-                                    when (backend) {
-                                        EncodeBackend.Auto -> R.string.options_backend_auto
-                                        EncodeBackend.Cpu -> R.string.options_backend_cpu
-                                        EncodeBackend.MediaCodec -> R.string.options_backend_mediacodec
-                                    },
-                                ),
-                            )
-                        },
-                    )
+        // Animation encoders are CPU-only: the backend section (and its
+        // MediaCodec dead end) is hidden entirely for animated formats.
+        if (!animation) {
+            ExpressiveSectionCard(title = stringResource(R.string.options_video_backend)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EncodeBackend.all.forEach { backend ->
+                        val mediaCodecUnavailable = backend == EncodeBackend.MediaCodec &&
+                            state.options.backend != EncodeBackend.MediaCodec
+                        FilterChip(
+                            selected = state.options.backend == backend,
+                            onClick = { onBackend(backend) },
+                            enabled = controlsEnabled && !mediaCodecUnavailable,
+                            label = {
+                                Text(
+                                    stringResource(
+                                        when (backend) {
+                                            EncodeBackend.Auto -> R.string.options_backend_auto
+                                            EncodeBackend.Cpu -> R.string.options_backend_cpu
+                                            EncodeBackend.MediaCodec ->
+                                                R.string.options_backend_mediacodec
+                                        },
+                                    ),
+                                )
+                            },
+                        )
+                    }
                 }
+                Text(
+                    text = stringResource(R.string.options_mediacodec_decode_only),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -474,7 +532,7 @@ private fun StackContent(
                         StatusTone.NEUTRAL
                     },
                 )
-                OutlinedButton(onClick = onFx) {
+                OutlinedButton(onClick = onFx, enabled = controlsEnabled) {
                     Text(stringResource(R.string.fx_edit))
                 }
             }
@@ -488,14 +546,21 @@ private fun StackContent(
             Text(stringResource(if (state.canCancel) R.string.cancel else R.string.stack_start))
         }
 
-        RunCard(state = state, onCancel = onCancel, onReset = onReset)
+        if (startBlocked) {
+            TonalStatusPill(
+                label = stringResource(R.string.workspace_start_blocked_busy),
+                tone = StatusTone.ERROR,
+            )
+        }
+
+        // The primary button above is the single Cancel while running.
+        RunCard(state = state, onReset = onReset)
     }
 }
 
 @Composable
 private fun RunCard(
     state: StackScreenState,
-    onCancel: () -> Boolean,
     onReset: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -519,9 +584,6 @@ private fun RunCard(
                 ),
                 style = MaterialTheme.typography.titleMedium,
             )
-            OutlinedButton(onClick = { onCancel() }, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.cancel))
-            }
         }
         is WorkspaceRunState.Completed -> ExpressiveSectionCard(
             title = stringResource(R.string.workspace_completed),
@@ -586,12 +648,5 @@ private fun Context.persistTree(uri: Uri) {
     }
 }
 
-private fun Context.displayName(uri: Uri): String? = try {
-    contentResolver
-        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-} catch (_: SecurityException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
-}
+private fun Context.displayName(uri: Uri): String? =
+    com.fastconv.android.SafDisplayNameResolver.queryDisplayName(contentResolver, uri)

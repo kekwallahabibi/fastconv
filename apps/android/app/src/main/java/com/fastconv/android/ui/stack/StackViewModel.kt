@@ -12,11 +12,23 @@ import com.fastconv.android.data.CollisionStrategy
 import com.fastconv.android.data.HistoryRecorder
 import com.fastconv.android.data.HistoryRepository
 import com.fastconv.android.data.OutputSettings
+import com.fastconv.android.ConversionState
+import com.fastconv.android.data.StackDraft
+import com.fastconv.android.data.StackItemDraft
+import com.fastconv.android.data.WorkspaceDraftStore
+import com.fastconv.android.data.workspaceDraftDataStore
+import com.fastconv.android.data.decodeFxDraft
+import com.fastconv.android.data.encodeFxDraft
+import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.toWorkspaceRunState
+import com.fastconv.android.ui.convert.ConversionExecutionDriver
+import com.fastconv.android.ui.convert.isActive
+import com.fastconv.android.ui.convert.request
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
 import com.fastconv.android.ui.sheets.OptionsDraft
 import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -45,6 +58,8 @@ class StackViewModel(
     outputSettings: StateFlow<OutputSettings> = MutableStateFlow(OutputSettings()),
     defaultTarget: (OutputSettings, String?) -> MediaRef? = { _, _ -> null },
     historyRecorder: HistoryRecorder? = null,
+    private val driver: ConversionExecutionDriver? = null,
+    private val draftStore: WorkspaceDraftStore? = null,
 ) : ViewModel() {
 
     private val coordinator = com.fastconv.android.ConversionCoordinator(
@@ -55,7 +70,23 @@ class StackViewModel(
     )
     private val items = MutableStateFlow<List<StackItem>>(emptyList())
     private val target = MutableStateFlow<MediaRef?>(null)
-    private val options = MutableStateFlow(StackOptions(format = defaultFormat()))
+    private val defaultFormatValue = defaultFormat()
+    private val options = MutableStateFlow(
+        StackOptions(
+            format = defaultFormatValue,
+            vcodec = OptionsDraft.stackDefaultCodec(defaultFormatValue, capabilities),
+        ),
+    )
+    private val runDismissed = MutableStateFlow(false)
+    private val restoredGate = CompletableDeferred<Unit>()
+
+    /**
+     * True when the last Start tap lost the foreground service to another
+     * workspace's conversion. Surfaced in the UI instead of silently dropping
+     * the tap; cleared as soon as that other run finishes.
+     */
+    private val startBlocked = MutableStateFlow(false)
+    val startBlockedState: StateFlow<Boolean> = startBlocked
 
     /**
      * A user-picked target always wins; until then the automatic target keeps
@@ -66,6 +97,13 @@ class StackViewModel(
      */
     private var userPickedTarget = false
 
+    /**
+     * Any options edit made before the persisted draft arrives. The restore
+     * must not overwrite it: the user acted first, so their choice wins over
+     * stale process-death state (the same rule as the target above).
+     */
+    private var optionsEditedByUser = false
+
     init {
         scope.launch {
             combine(outputSettings, options) { settings, opts -> settings to opts.format }
@@ -75,19 +113,58 @@ class StackViewModel(
                     }
                 }
         }
+        if (draftStore != null) {
+            scope.launch {
+                try {
+                    restoreDraft(draftStore)
+                } finally {
+                    restoredGate.complete(Unit)
+                }
+            }
+            scope.launch {
+                restoredGate.await()
+                var last: StackDraft? = null
+                state.collect { snapshot ->
+                    val draft = snapshot.toDraft(runDismissed.value)
+                    if (draft != last) {
+                        last = draft
+                        draftStore.saveStackDraft(draft)
+                    }
+                }
+            }
+        } else {
+            restoredGate.complete(Unit)
+        }
+    }
+
+    private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
+
+    init {
+        // The blocked-start notice only makes sense while the competing run is
+        // still active: clear it once the service goes idle or terminal. The
+        // sawActive guard keeps an already-idle driver from clearing it before
+        // the competing run is even observed.
+        scope.launch {
+            var sawActive = false
+            conversionState.collect { conversion ->
+                if (conversion.isActive) sawActive = true
+                if (sawActive && !conversion.isActive) startBlocked.value = false
+            }
+        }
     }
 
     val state: StateFlow<StackScreenState> = combine(
         items,
         target,
         options,
-        coordinator.state,
-    ) { currentItems, currentTarget, currentOptions, conversion ->
+        conversionState,
+        runDismissed,
+    ) { currentItems, currentTarget, currentOptions, conversion, dismissed ->
         StackScreenState(
             items = currentItems,
             options = currentOptions,
             target = currentTarget,
-            run = conversion.toWorkspaceRunState(),
+            run = visibleRunState(conversion, dismissed),
             issues = currentOptions.validationIssues(
                 capabilities = capabilities,
                 hasSources = currentItems.isNotEmpty(),
@@ -100,14 +177,110 @@ class StackViewModel(
         initialValue = StackScreenState(options = options.value),
     )
 
-    /** Video containers followed by animation-only outputs, deduplicated. */
+    /**
+     * Selectable outputs with no dead ends: video containers that have at
+     * least one compatible compiled encoder, followed by animation outputs.
+     */
     val outputFormats: List<String>
-        get() = (capabilities.videoContainers + capabilities.animatedOutputs).distinct()
+        get() = OptionsDraft.stackSelectableContainers(capabilities)
 
-    val codecs: List<String> get() = OptionsDraft.selectableVideoCodecs(capabilities)
+    /** Compiled codecs valid for the currently selected format. */
+    val codecs: List<String> get() = codecsFor(options.value.format)
+
+    /** Compiled codecs strictly valid for [format] (never e.g. MJPEG in MP4). */
+    fun codecsFor(format: String?): List<String> =
+        OptionsDraft.compiledVideoCodecsFor(format, capabilities)
+
+    private fun visibleRunState(conversion: ConversionState, dismissed: Boolean): WorkspaceRunState {
+        // The foreground service state is process-wide: another workspace's
+        // run (Convert/Frames) must not render as this workspace's card.
+        if (
+            driver != null &&
+            conversion !is ConversionState.Idle &&
+            conversion.request !is ConversionRequest.StackImages
+        ) {
+            return WorkspaceRunState.Idle
+        }
+        val mapped = conversion.toWorkspaceRunState()
+        return if (dismissed && mapped !is WorkspaceRunState.Running) {
+            WorkspaceRunState.Idle
+        } else {
+            mapped
+        }
+    }
+
+    private fun StackScreenState.toDraft(dismissed: Boolean): StackDraft {
+        val loop = options.loop
+        return StackDraft(
+            items = items.map { StackItemDraft(it.uri, it.displayName) },
+            targetUri = target?.uri,
+            targetName = target?.displayName,
+            format = options.format,
+            vcodec = options.vcodec,
+            fps = options.fps,
+            loop = when (loop) {
+                StackLoopMode.Infinite -> "infinite"
+                StackLoopMode.Once -> "once"
+                is StackLoopMode.Custom -> "custom:${loop.count}"
+            },
+            quality = options.quality,
+            backendName = options.backend.backendName,
+            fx = options.fx.encodeFxDraft(),
+            dismissed = dismissed,
+        )
+    }
+
+    private suspend fun restoreDraft(store: WorkspaceDraftStore) {
+        val draft = store.stackDraft.first() ?: return
+        if (draft.items.isNotEmpty() && items.value.isEmpty()) {
+            items.value = draft.items.map { StackItem(it.uri, it.displayName) }
+        }
+        if (draft.targetUri != null && !userPickedTarget) {
+            userPickedTarget = true
+            target.value = MediaRef(draft.targetUri, draft.targetName)
+        }
+        val format = draft.format
+            ?.takeIf { saved -> outputFormats.any { it.equals(saved, true) } }
+            ?: defaultFormat()
+        val animation = OptionsDraft.isAnimationContainer(format, capabilities)
+        val codec = if (animation) {
+            null
+        } else {
+            draft.vcodec
+                ?.takeIf { saved -> codecsFor(format).any { it.equals(saved, true) } }
+                ?: OptionsDraft.stackDefaultCodec(format, capabilities)
+        }
+        if (!optionsEditedByUser) {
+            options.value = StackOptions(
+                format = format,
+                vcodec = codec,
+                fps = draft.fps.takeIf { it.isFinite() && it > 0.0 } ?: 30.0,
+                loop = when {
+                    draft.loop == "once" -> StackLoopMode.Once
+                    draft.loop.startsWith("custom:") ->
+                        draft.loop.removePrefix("custom:").toUShortOrNull()
+                            ?.takeIf { it > 0.toUShort() }
+                            ?.let(StackLoopMode::Custom) ?: StackLoopMode.Infinite
+                    else -> StackLoopMode.Infinite
+                },
+                quality = draft.quality.coerceIn(1u, 100u),
+                backend = EncodeBackend.all.firstOrNull {
+                    it.backendName.equals(draft.backendName, true)
+                } ?: EncodeBackend.Cpu,
+                fx = draft.fx.decodeFxDraft(),
+            )
+        }
+        runDismissed.value = draft.dismissed
+    }
+
+    /** Runs picker work in the ViewModel scope so rotation cannot drop it. */
+    fun runRetained(block: suspend () -> Unit) {
+        scope.launch { block() }
+    }
 
     /** Appends images in order, skipping duplicates of already listed ones. */
     fun add(itemsToAdd: List<StackItem>): List<StackItem> {
+        if (state.value.run.isRunning) return emptyList()
         val seen = items.value.map { it.uri }.toMutableList()
         val accepted = itemsToAdd.filter { candidate ->
             if (candidate.uri.isBlank() || seen.contains(candidate.uri)) {
@@ -128,6 +301,7 @@ class StackViewModel(
     fun moveDown(index: Int): Boolean = move(from = index, to = index + 1)
 
     private fun move(from: Int, to: Int): Boolean {
+        if (state.value.run.isRunning) return false
         val current = items.value
         if (from !in current.indices || to !in current.indices) return false
         val reordered = current.toMutableList()
@@ -138,18 +312,22 @@ class StackViewModel(
     }
 
     fun sortAscending() {
+        if (state.value.run.isRunning) return
         items.update { it.sortedWith(itemOrder(true)) }
     }
 
     fun sortDescending() {
+        if (state.value.run.isRunning) return
         items.update { it.sortedWith(itemOrder(false)) }
     }
 
     fun reverse() {
+        if (state.value.run.isRunning) return
         items.update { it.reversed() }
     }
 
     fun remove(id: String): Boolean {
+        if (state.value.run.isRunning) return false
         val current = items.value
         if (current.none { it.id == id }) return false
         items.value = current.filterNot { it.id == id }
@@ -157,72 +335,108 @@ class StackViewModel(
     }
 
     fun clear() {
+        if (state.value.run.isRunning) return
         items.value = emptyList()
     }
 
     fun setTarget(uri: String) {
+        if (state.value.run.isRunning) return
         userPickedTarget = true
         target.value = MediaRef(uri)
     }
 
-    /** Only formats compiled into this build are accepted. */
+    /** Only selectable formats (compatible compiled encoder) are accepted. */
     fun setFormat(format: String?): Boolean {
+        if (state.value.run.isRunning) return false
         if (format != null && outputFormats.none { it.equals(format, ignoreCase = true) }) {
             return false
         }
+        optionsEditedByUser = true
         options.update { current ->
-            val next = current.copy(format = format)
+            var next = current.copy(format = format)
             when {
                 // Animation targets ignore the codec (and are CPU-only): a
                 // stale hidden choice must not block Start.
-                next.isAnimation(capabilities) -> next.copy(vcodec = null)
+                next.isAnimation(capabilities) -> next = next.copy(vcodec = null)
                 // A video container has no animation loop; keeping a stale
                 // custom loop would be silently dropped at request time.
                 format != null &&
                     capabilities.videoContainers.any { it.equals(format, ignoreCase = true) } &&
-                    next.loop != StackLoopMode.Infinite -> next.copy(loop = StackLoopMode.Infinite)
-                else -> next
+                    next.loop != StackLoopMode.Infinite ->
+                    next = next.copy(loop = StackLoopMode.Infinite)
+                else -> Unit
             }
+            // A codec the new container cannot carry (or that this build does
+            // not compile) is replaced by the first compatible one instead of
+            // leaving a dead-end validation error the user cannot clear.
+            if (!next.isAnimation(capabilities)) {
+                val compatible = codecsFor(format)
+                val kept = next.vcodec?.takeIf { codec ->
+                    compatible.any { it.equals(codec, true) }
+                }
+                next = next.copy(vcodec = kept ?: compatible.firstOrNull())
+            }
+            next
         }
         return true
     }
 
     fun setCodec(codec: String?): Boolean {
+        if (state.value.run.isRunning) return false
         if (codec != null && codecs.none { it.equals(codec, ignoreCase = true) }) return false
+        optionsEditedByUser = true
         options.update { it.copy(vcodec = codec) }
         return true
     }
 
     fun setFps(fps: Double) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(fps = fps) }
     }
 
     fun setLoop(loop: StackLoopMode) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(loop = loop) }
     }
 
     fun setQuality(quality: UByte) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(quality = quality.coerceIn(1u, 100u)) }
     }
 
     fun setBackend(backend: EncodeBackend) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(backend = backend) }
     }
 
     fun updateFx(transform: (FxDraft) -> FxDraft) {
+        if (state.value.run.isRunning) return
+        optionsEditedByUser = true
         options.update { it.copy(fx = transform(it.fx)) }
     }
 
     /** Submits the stack when the current configuration is valid. */
     fun start(): Boolean {
         val request = buildRequest(state.value) ?: return false
-        return coordinator.submit(request)
+        runDismissed.value = false
+        val started = if (driver != null) driver.start(request) else coordinator.submit(request)
+        startBlocked.value = !started
+        return started
     }
 
-    fun cancel(): Boolean = coordinator.cancel()
+    fun cancel(): Boolean {
+        startBlocked.value = false
+        return if (driver != null) driver.cancel() else coordinator.cancel()
+    }
 
     /** Clears a terminal result so the card disappears before the next run. */
     fun resetRun() {
+        runDismissed.value = true
+        startBlocked.value = false
         coordinator.resetIfTerminal()
     }
 
@@ -261,8 +475,7 @@ class StackViewModel(
         return if (ascending) byName else byName.reversed()
     }
 
-    private fun defaultFormat(): String? = capabilities.videoContainers.firstOrNull()
-        ?: capabilities.animatedOutputs.firstOrNull()
+    private fun defaultFormat(): String? = OptionsDraft.stackDefaultFormat(capabilities)
 
     override fun onCleared() {
         if (ownsScope) scope.cancel()
@@ -306,6 +519,13 @@ class StackViewModel(
                     historyRecorder = historyRepository?.let { repository ->
                         HistoryRecorder(repository, scope)
                     },
+                    driver = com.fastconv.android.ui.convert.ForegroundServiceDriver(appContext) {
+                        com.fastconv.android.ConversionExecutionSettings(
+                            budget = budgetProvider(),
+                            collisionStrategy = collisionStrategyProvider(),
+                        )
+                    },
+                    draftStore = WorkspaceDraftStore(appContext.workspaceDraftDataStore),
                 ) as T
             }
         }

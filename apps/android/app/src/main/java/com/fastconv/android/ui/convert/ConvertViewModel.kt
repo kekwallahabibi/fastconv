@@ -8,8 +8,13 @@ import com.fastconv.android.FastconvEngine
 import com.fastconv.android.MediaRef
 import com.fastconv.android.SafMediaBridge
 import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.ConvertDraft
+import com.fastconv.android.data.ConvertJobDraft
 import com.fastconv.android.data.OutputSettings
+import com.fastconv.android.data.WorkspaceDraftStore
+import com.fastconv.android.data.workspaceDraftDataStore
 import com.fastconv.android.ui.common.OutputTargets
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
@@ -42,6 +48,7 @@ class ConvertViewModel(
     private val automaticOutputLabel: (OutputSettings) -> String?,
     val capabilities: FfiCompiledCapabilities,
     private val ownsScope: Boolean = false,
+    private val draftStore: WorkspaceDraftStore? = null,
 ) : ViewModel() {
 
     private val filter = MutableStateFlow(ConvertFilter.ALL)
@@ -85,6 +92,62 @@ class ConvertViewModel(
         ),
     )
 
+    private val restoredGate = CompletableDeferred<Unit>()
+
+    init {
+        if (draftStore != null) {
+            scope.launch {
+                try {
+                    restoreDraft(draftStore)
+                } finally {
+                    restoredGate.complete(Unit)
+                }
+            }
+            scope.launch {
+                restoredGate.await()
+                var last: ConvertDraft? = null
+                state.collect { snapshot ->
+                    val draft = snapshot.toDraft()
+                    if (draft != last) {
+                        last = draft
+                        draftStore.saveConvertDraft(draft)
+                    }
+                }
+            }
+        } else {
+            restoredGate.complete(Unit)
+        }
+    }
+
+    private fun ConvertScreenState.toDraft(): ConvertDraft = ConvertDraft(
+        jobs = jobs.map { job ->
+            ConvertJobDraft(
+                id = job.id,
+                uri = job.uri,
+                displayName = job.displayName,
+                targetFormat = job.targetFormat,
+                sourceSizeBytes = job.sourceSizeBytes,
+            )
+        },
+        outputTargetUri = outputTarget?.uri,
+        outputTargetName = outputTarget?.displayName,
+        optionsEncoded = options.encodeForDraft(),
+    )
+
+    private suspend fun restoreDraft(store: WorkspaceDraftStore) {
+        val draft = store.convertDraft.first() ?: return
+        if (draft.outputTargetUri != null && outputTarget.value == null) {
+            outputTarget.value = MediaRef(draft.outputTargetUri, draft.outputTargetName)
+        }
+        val restoredOptions = decodeConvertOptions(draft.optionsEncoded)
+        if (options.value == ConvertOptions()) {
+            options.value = restoredOptions
+        }
+        if (draft.jobs.isNotEmpty()) {
+            coordinator.restoreJobs(draft.jobs)
+        }
+    }
+
     fun setFilter(value: ConvertFilter) {
         filter.value = value
     }
@@ -103,18 +166,22 @@ class ConvertViewModel(
     }
 
     fun setTarget(id: String, format: String?) {
+        if (state.value.canCancel) return
         coordinator.setTarget(id, format)
     }
 
     fun setTargetForAll(format: String) {
+        if (state.value.canCancel) return
         coordinator.setTargetForAll(format)
     }
 
     fun setOutputTarget(uri: String) {
+        if (state.value.canCancel) return
         outputTarget.value = MediaRef(uri)
     }
 
     fun updateOptions(transform: (ConvertOptions) -> ConvertOptions) {
+        if (state.value.canCancel) return
         options.update(transform)
     }
 
@@ -208,6 +275,7 @@ class ConvertViewModel(
                         },
                         capabilities = capabilities,
                         ownsScope = true,
+                        draftStore = WorkspaceDraftStore(appContext.workspaceDraftDataStore),
                     ) as T
                 }
             }

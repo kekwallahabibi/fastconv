@@ -665,19 +665,14 @@ private fun persistTreeAccess(context: Context, uri: Uri): Boolean = try {
  */
 private fun queryDisplayName(context: Context, uri: Uri): String? {
     if (android.provider.DocumentsContract.isTreeUri(uri)) {
-        return androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+        return com.fastconv.android.SafDisplayNameResolver.querySafely {
+            androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+        }
     }
-    return try {
-        context.contentResolver
-            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-    } catch (_: SecurityException) {
-        null
-    } catch (_: IllegalArgumentException) {
-        null
-    } catch (_: UnsupportedOperationException) {
-        null
-    }
+    return com.fastconv.android.SafDisplayNameResolver.queryDisplayName(
+        context.contentResolver,
+        uri,
+    )
 }
 
 private val MIB: ULong = 1024uL * 1024uL
