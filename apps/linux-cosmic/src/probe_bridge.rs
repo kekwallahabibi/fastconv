@@ -875,6 +875,12 @@ fn expand_one(
         return Ok(());
     }
 
+    // A full folder scan stops retaining paths: once the queue is full every
+    // later file would only bloat `seen` for an entry that is never queued.
+    if !explicit && report.accepted.len() >= MAX_QUEUED_JOBS {
+        report.skipped_queue_full += 1;
+        return Ok(());
+    }
     let key = identity(path);
     if !seen.insert(key) {
         if explicit {
