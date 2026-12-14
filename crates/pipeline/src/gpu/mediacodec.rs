@@ -80,7 +80,9 @@ pub enum MediaCodecColorFormat {
     Surface = 0x7F00_0789,
     Yuv420Flexible = 0x7F42_0888,
     Yuv420SemiPlanar = 21,
+    Yuv420PackedSemiPlanar = 39,
     Yuv420Planar = 19,
+    Yuv420PackedPlanar = 20,
     Rgba8888 = 1,
 }
 
@@ -94,6 +96,432 @@ impl MediaCodecColorFormat {
     pub const fn is_surface(self) -> bool {
         matches!(self, Self::Surface)
     }
+
+    /// Maps the platform integer reported by `MediaFormat` back to a known
+    /// layout. Unknown vendor values stay `None` instead of being guessed.
+    #[must_use]
+    pub const fn from_value(value: i32) -> Option<Self> {
+        match value {
+            0x7F00_0789 => Some(Self::Surface),
+            0x7F42_0888 => Some(Self::Yuv420Flexible),
+            21 => Some(Self::Yuv420SemiPlanar),
+            39 => Some(Self::Yuv420PackedSemiPlanar),
+            19 => Some(Self::Yuv420Planar),
+            20 => Some(Self::Yuv420PackedPlanar),
+            1 => Some(Self::Rgba8888),
+            _ => None,
+        }
+    }
+
+    /// Whether this build knows how to read the codec's byte-buffer layout.
+    #[must_use]
+    pub const fn is_byte_yuv420(self) -> bool {
+        matches!(
+            self,
+            Self::Yuv420SemiPlanar
+                | Self::Yuv420PackedSemiPlanar
+                | Self::Yuv420Planar
+                | Self::Yuv420PackedPlanar
+        )
+    }
+}
+
+/// Visible window inside a decoded frame, in pixels. `right` and `bottom` are
+/// exclusive, unlike Android's inclusive `crop-right`/`crop-bottom` keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaCodecCropRect {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl MediaCodecCropRect {
+    #[must_use]
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }
+    }
+
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.bottom.saturating_sub(self.top)
+    }
+}
+
+/// Converts Android's optional, inclusive `crop-*` format keys into the
+/// exclusive rectangle used by the packer. All four keys are absent on codecs
+/// that expose the full frame, and a partial set is rejected rather than
+/// guessed.
+#[cfg(any(test, all(target_os = "android", feature = "mediacodec")))]
+fn crop_rect_from_platform(
+    width: u32,
+    height: u32,
+    left: Option<u32>,
+    top: Option<u32>,
+    right: Option<u32>,
+    bottom: Option<u32>,
+) -> Result<MediaCodecCropRect, String> {
+    match (left, top, right, bottom) {
+        (None, None, None, None) => Ok(MediaCodecCropRect::full(width, height)),
+        (Some(left), Some(top), Some(right), Some(bottom)) => Ok(MediaCodecCropRect {
+            left,
+            top,
+            right: right
+                .checked_add(1)
+                .ok_or_else(|| "crop-right overflows u32".to_owned())?,
+            bottom: bottom
+                .checked_add(1)
+                .ok_or_else(|| "crop-bottom overflows u32".to_owned())?,
+        }),
+        _ => Err("output format has a partial crop rectangle".to_owned()),
+    }
+}
+
+fn pack_error(reason: impl Into<String>) -> PipelineError {
+    PipelineError::GpuBackendFailed {
+        backend: GpuBackend::MediaCodec,
+        reason: reason.into(),
+    }
+}
+
+fn checked_offset(row: usize, stride: usize, column: usize) -> Option<usize> {
+    row.checked_mul(stride)?.checked_add(column)
+}
+
+/// Streams one decoded `MediaCodec` 4:2:0 byte buffer into the caller's NV12
+/// destination, one row at a time.
+///
+/// `src` is the codec-owned output slice; no intermediate frame is allocated.
+/// `frame_width`/`frame_height` are the coded dimensions reported by the output
+/// format, `src_stride`/`slice_height` its row pitch and luma slice height, and
+/// `crop` the visible window. The destination needs `dst_pitch * (h + h / 2)`
+/// bytes for the cropped height `h`; padding past the visible width is never
+/// touched.
+///
+/// Layouts (all 8-bit 4:2:0, luma first):
+/// - 21 `Yuv420SemiPlanar`: interleaved UV starting after the luma slice.
+/// - 39 `Yuv420PackedSemiPlanar`: interleaved UV packed directly after the
+///   coded luma rows (no slice padding).
+/// - 19 `Yuv420Planar`: U then V planes, each starting after the luma slice.
+/// - 20 `Yuv420PackedPlanar`: U then V planes packed directly after the coded
+///   luma rows.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::GpuBackendFailed`] for an unsupported colour
+/// format, a crop outside the frame or on an odd 4:2:0 boundary, or a source or
+/// destination buffer too small for the requested rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each value is one independent fact of the platform buffer layout"
+)]
+#[allow(
+    clippy::similar_names,
+    reason = "U and V are the standard names of the two chroma planes"
+)]
+pub fn pack_yuv_buffer_to_nv12(
+    src: &[u8],
+    dst: &mut [u8],
+    dst_pitch: usize,
+    frame_width: u32,
+    frame_height: u32,
+    color_format: MediaCodecColorFormat,
+    src_stride: usize,
+    slice_height: usize,
+    crop: MediaCodecCropRect,
+) -> Result<(), PipelineError> {
+    if !color_format.is_byte_yuv420() {
+        return Err(pack_error(format!(
+            "MediaCodec output colour format {} is not a supported 4:2:0 byte layout",
+            color_format.value()
+        )));
+    }
+    if frame_width == 0 || frame_height == 0 {
+        return Err(pack_error("MediaCodec output has zero dimensions"));
+    }
+    if !frame_width.is_multiple_of(2) || !frame_height.is_multiple_of(2) {
+        return Err(pack_error(format!(
+            "MediaCodec 4:2:0 output needs even dimensions, got {frame_width}x{frame_height}"
+        )));
+    }
+    if crop.left >= crop.right
+        || crop.top >= crop.bottom
+        || crop.right > frame_width
+        || crop.bottom > frame_height
+    {
+        return Err(pack_error(format!(
+            "MediaCodec crop {crop:?} is outside the {frame_width}x{frame_height} frame"
+        )));
+    }
+    if !crop.left.is_multiple_of(2)
+        || !crop.top.is_multiple_of(2)
+        || !crop.width().is_multiple_of(2)
+        || !crop.height().is_multiple_of(2)
+    {
+        return Err(pack_error(format!(
+            "MediaCodec 4:2:0 crop {crop:?} must be even on every edge"
+        )));
+    }
+    let frame_width = usize::try_from(frame_width)
+        .map_err(|_| pack_error("MediaCodec frame width overflows usize"))?;
+    let frame_height = usize::try_from(frame_height)
+        .map_err(|_| pack_error("MediaCodec frame height overflows usize"))?;
+    if src_stride < frame_width {
+        return Err(pack_error(format!(
+            "MediaCodec stride {src_stride} is smaller than width {frame_width}"
+        )));
+    }
+    if slice_height < frame_height || !slice_height.is_multiple_of(2) {
+        return Err(pack_error(format!(
+            "MediaCodec slice height {slice_height} cannot hold {frame_height} even rows"
+        )));
+    }
+    let width = usize::try_from(crop.width())
+        .map_err(|_| pack_error("MediaCodec crop width overflows usize"))?;
+    let height = usize::try_from(crop.height())
+        .map_err(|_| pack_error("MediaCodec crop height overflows usize"))?;
+    let left = usize::try_from(crop.left)
+        .map_err(|_| pack_error("MediaCodec crop left overflows usize"))?;
+    let top =
+        usize::try_from(crop.top).map_err(|_| pack_error("MediaCodec crop top overflows usize"))?;
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    if dst_pitch < width {
+        return Err(pack_error(format!(
+            "NV12 destination pitch {dst_pitch} is smaller than width {width}"
+        )));
+    }
+    let dst_rows = height
+        .checked_add(chroma_height)
+        .ok_or_else(|| pack_error("NV12 row count overflow"))?;
+    let dst_required = dst_pitch
+        .checked_mul(dst_rows)
+        .ok_or_else(|| pack_error("NV12 destination size overflow"))?;
+    if dst.len() < dst_required {
+        return Err(pack_error(format!(
+            "NV12 destination of {} bytes is smaller than required {dst_required}",
+            dst.len()
+        )));
+    }
+
+    let geometry = PackGeometry {
+        width,
+        height,
+        chroma_width,
+        chroma_height,
+        left,
+        top,
+        chroma_left: left / 2,
+        chroma_top: top / 2,
+    };
+    // Luma plane: every layout stores it identically.
+    copy_luma_rows(src, dst, dst_pitch, geometry, src_stride)?;
+
+    // Chroma planes: packed layouts leave no slice padding between luma and
+    // chroma; non-packed layouts start after the full luma slice.
+    let (u_base, v_base, semiplanar) =
+        chroma_plane_bases(color_format, src_stride, slice_height, frame_height)?;
+    let uv_dst_base = height
+        .checked_mul(dst_pitch)
+        .ok_or_else(|| pack_error("NV12 chroma plane offset overflow"))?;
+    let dst_uv = dst
+        .get_mut(uv_dst_base..)
+        .ok_or_else(|| pack_error("NV12 chroma plane out of bounds"))?;
+    if semiplanar {
+        copy_semiplanar_chroma_rows(src, dst_uv, dst_pitch, geometry, src_stride, u_base)
+    } else {
+        copy_planar_chroma_rows(src, dst_uv, dst_pitch, geometry, src_stride, u_base, v_base)
+    }
+}
+
+/// One validated 4:2:0 pack geometry, in pixels.
+#[derive(Debug, Clone, Copy)]
+struct PackGeometry {
+    width: usize,
+    height: usize,
+    chroma_width: usize,
+    chroma_height: usize,
+    left: usize,
+    top: usize,
+    chroma_left: usize,
+    chroma_top: usize,
+}
+
+fn copy_luma_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    dst_pitch: usize,
+    geometry: PackGeometry,
+    src_stride: usize,
+) -> Result<(), PipelineError> {
+    for row in 0..geometry.height {
+        let src_start = checked_offset(geometry.top.saturating_add(row), src_stride, geometry.left)
+            .ok_or_else(|| pack_error("MediaCodec luma row offset overflow"))?;
+        let src_row = src
+            .get(src_start..src_start.saturating_add(geometry.width))
+            .ok_or_else(|| pack_error("MediaCodec luma row out of bounds"))?;
+        let dst_start = row
+            .checked_mul(dst_pitch)
+            .ok_or_else(|| pack_error("NV12 luma row offset overflow"))?;
+        let dst_row = dst
+            .get_mut(dst_start..dst_start.saturating_add(geometry.width))
+            .ok_or_else(|| pack_error("NV12 luma row out of bounds"))?;
+        dst_row.copy_from_slice(src_row);
+    }
+    Ok(())
+}
+
+/// Byte offsets of the U and V planes plus whether chroma is interleaved.
+fn chroma_plane_bases(
+    color_format: MediaCodecColorFormat,
+    src_stride: usize,
+    slice_height: usize,
+    frame_height: usize,
+) -> Result<(usize, usize, bool), PipelineError> {
+    let luma_slice_bytes = slice_height
+        .checked_mul(src_stride)
+        .ok_or_else(|| pack_error("MediaCodec luma plane size overflow"))?;
+    let packed_luma_bytes = frame_height
+        .checked_mul(src_stride)
+        .ok_or_else(|| pack_error("MediaCodec packed luma plane size overflow"))?;
+    match color_format {
+        // Semi-planar UV is interleaved, so a chroma row spans the full stride.
+        MediaCodecColorFormat::Yuv420SemiPlanar => Ok((luma_slice_bytes, luma_slice_bytes, true)),
+        MediaCodecColorFormat::Yuv420PackedSemiPlanar => {
+            Ok((packed_luma_bytes, packed_luma_bytes, true))
+        }
+        // Planar I420 stores U and V as separate half-width planes: the V
+        // plane starts after `slice_height / 2` chroma rows of `stride / 2`.
+        MediaCodecColorFormat::Yuv420Planar => {
+            let chroma_stride = planar_chroma_stride(src_stride)?;
+            let chroma_plane_bytes = (slice_height / 2)
+                .checked_mul(chroma_stride)
+                .ok_or_else(|| pack_error("MediaCodec chroma plane size overflow"))?;
+            Ok((
+                luma_slice_bytes,
+                luma_slice_bytes
+                    .checked_add(chroma_plane_bytes)
+                    .ok_or_else(|| pack_error("MediaCodec V plane offset overflow"))?,
+                false,
+            ))
+        }
+        MediaCodecColorFormat::Yuv420PackedPlanar => {
+            let chroma_stride = planar_chroma_stride(src_stride)?;
+            let packed_chroma_bytes = (frame_height / 2)
+                .checked_mul(chroma_stride)
+                .ok_or_else(|| pack_error("MediaCodec packed chroma plane size overflow"))?;
+            Ok((
+                packed_luma_bytes,
+                packed_luma_bytes
+                    .checked_add(packed_chroma_bytes)
+                    .ok_or_else(|| pack_error("MediaCodec packed V plane offset overflow"))?,
+                false,
+            ))
+        }
+        _ => Err(pack_error("MediaCodec output is not a byte 4:2:0 layout")),
+    }
+}
+
+/// Row stride of one planar U/V plane: half the luma stride, because each
+/// chroma sample covers two luma columns. An odd luma stride cannot describe
+/// that layout, so it is rejected instead of truncated.
+fn planar_chroma_stride(src_stride: usize) -> Result<usize, PipelineError> {
+    if !src_stride.is_multiple_of(2) {
+        return Err(pack_error(format!(
+            "MediaCodec planar chroma needs an even stride, got {src_stride}"
+        )));
+    }
+    Ok(src_stride / 2)
+}
+
+fn copy_semiplanar_chroma_rows(
+    src: &[u8],
+    dst_uv: &mut [u8],
+    dst_pitch: usize,
+    geometry: PackGeometry,
+    src_stride: usize,
+    uv_base: usize,
+) -> Result<(), PipelineError> {
+    for row in 0..geometry.chroma_height {
+        let src_start = checked_offset(
+            geometry.chroma_top.saturating_add(row),
+            src_stride,
+            geometry.chroma_left.saturating_mul(2),
+        )
+        .and_then(|start| start.checked_add(uv_base))
+        .ok_or_else(|| pack_error("MediaCodec UV row offset overflow"))?;
+        let src_row = src
+            .get(src_start..src_start.saturating_add(geometry.width))
+            .ok_or_else(|| pack_error("MediaCodec UV row out of bounds"))?;
+        let dst_start = row
+            .checked_mul(dst_pitch)
+            .ok_or_else(|| pack_error("NV12 chroma row offset overflow"))?;
+        let dst_row = dst_uv
+            .get_mut(dst_start..dst_start.saturating_add(geometry.width))
+            .ok_or_else(|| pack_error("NV12 chroma row out of bounds"))?;
+        // The NV12 destination interleaves U,V exactly like the source.
+        dst_row.copy_from_slice(src_row);
+    }
+    Ok(())
+}
+
+fn copy_planar_chroma_rows(
+    src: &[u8],
+    dst_uv: &mut [u8],
+    dst_pitch: usize,
+    geometry: PackGeometry,
+    src_stride: usize,
+    u_base: usize,
+    v_base: usize,
+) -> Result<(), PipelineError> {
+    // Planar U/V rows are half-width, so the row step is half the luma stride
+    // and `chroma_left` is already a byte offset inside the chroma plane.
+    let chroma_stride = planar_chroma_stride(src_stride)?;
+    for row in 0..geometry.chroma_height {
+        let row_start = checked_offset(
+            geometry.chroma_top.saturating_add(row),
+            chroma_stride,
+            geometry.chroma_left,
+        );
+        let u_start = row_start
+            .and_then(|start| start.checked_add(u_base))
+            .ok_or_else(|| pack_error("MediaCodec U row offset overflow"))?;
+        let v_start = row_start
+            .and_then(|start| start.checked_add(v_base))
+            .ok_or_else(|| pack_error("MediaCodec V row offset overflow"))?;
+        let u_row = src
+            .get(u_start..u_start.saturating_add(geometry.chroma_width))
+            .ok_or_else(|| pack_error("MediaCodec U row out of bounds"))?;
+        let v_row = src
+            .get(v_start..v_start.saturating_add(geometry.chroma_width))
+            .ok_or_else(|| pack_error("MediaCodec V row out of bounds"))?;
+        let dst_start = row
+            .checked_mul(dst_pitch)
+            .ok_or_else(|| pack_error("NV12 chroma row offset overflow"))?;
+        let dst_row = dst_uv
+            .get_mut(dst_start..dst_start.saturating_add(geometry.width))
+            .ok_or_else(|| pack_error("NV12 chroma row out of bounds"))?;
+        for (pair, (&u, &v)) in dst_row
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(u_row.iter().zip(v_row.iter()))
+        {
+            pair[0] = u;
+            pair[1] = v;
+        }
+    }
+    Ok(())
 }
 
 /// `MediaFormat.KEY_BITRATE_MODE` values.
@@ -430,13 +858,38 @@ pub fn encode_video_mediacodec(
     Err(backend_error())
 }
 
+/// Decodes one video track through the Android `MediaCodec` byte-buffer path,
+/// streaming each frame into the caller's NV12 buffer.
+///
+/// # Errors
+///
+/// Returns [`PipelineError::GpuBackendFailed`] when the NDK is unavailable or
+/// the codec output layout is unsupported, and [`PipelineError::DecodeFailed`]
+/// for invalid bitstream data. Never silently falls back to CPU.
+#[cfg(all(target_os = "android", feature = "mediacodec"))]
+pub(crate) fn decode_video_track_mediacodec_streaming<F>(
+    path: &Path,
+    track: &crate::video_container::ContainerTrack,
+    ordered: &[&crate::video_container::ContainerPacket],
+    packets: &[crate::video_container::ContainerPacket],
+    on_frame: &mut F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(
+        crate::video_codecs::DecodedFrameInfo,
+        &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError>,
+{
+    ffi::decode_video_track_mediacodec_streaming(path, track, ordered, packets, on_frame)
+}
+
 #[cfg(all(test, not(all(target_os = "android", feature = "mediacodec"))))]
 mod tests {
     use super::{
-        MediaCodecBitrateConfig, MediaCodecBitrateMode, MediaCodecColorFormat,
+        MediaCodecBitrateConfig, MediaCodecBitrateMode, MediaCodecColorFormat, MediaCodecCropRect,
         MediaCodecHeicConfig, MediaCodecMime, MediaCodecProfileLevel, MediaCodecSessionEvent,
         MediaCodecSessionState, MediaCodecTranscodePath, backend_error, encode_video_mediacodec,
-        mediacodec_compiled_in,
+        mediacodec_compiled_in, pack_yuv_buffer_to_nv12,
     };
     use crate::PipelineError;
     use fastconv_domain::{
@@ -460,10 +913,391 @@ mod tests {
         assert_eq!(MediaCodecColorFormat::Surface.value(), 0x7F00_0789);
         assert_eq!(MediaCodecColorFormat::Yuv420Flexible.value(), 0x7F42_0888);
         assert_eq!(MediaCodecColorFormat::Yuv420SemiPlanar.value(), 21);
+        assert_eq!(MediaCodecColorFormat::Yuv420PackedSemiPlanar.value(), 39);
         assert_eq!(MediaCodecColorFormat::Yuv420Planar.value(), 19);
+        assert_eq!(MediaCodecColorFormat::Yuv420PackedPlanar.value(), 20);
         assert_eq!(MediaCodecColorFormat::Rgba8888.value(), 1);
         assert!(MediaCodecColorFormat::Surface.is_surface());
         assert!(!MediaCodecColorFormat::Yuv420Flexible.is_surface());
+        for format in [
+            MediaCodecColorFormat::Yuv420SemiPlanar,
+            MediaCodecColorFormat::Yuv420PackedSemiPlanar,
+            MediaCodecColorFormat::Yuv420Planar,
+            MediaCodecColorFormat::Yuv420PackedPlanar,
+        ] {
+            assert_eq!(
+                MediaCodecColorFormat::from_value(format.value()),
+                Some(format)
+            );
+            assert!(format.is_byte_yuv420());
+        }
+        assert_eq!(
+            MediaCodecColorFormat::from_value(MediaCodecColorFormat::Surface.value()),
+            Some(MediaCodecColorFormat::Surface)
+        );
+        assert_eq!(MediaCodecColorFormat::from_value(0x1234), None);
+        assert!(!MediaCodecColorFormat::Yuv420Flexible.is_byte_yuv420());
+        assert!(!MediaCodecColorFormat::Rgba8888.is_byte_yuv420());
+    }
+
+    #[test]
+    fn platform_crop_keys_convert_from_inclusive_to_exclusive() -> Result<(), String> {
+        assert_eq!(
+            super::crop_rect_from_platform(8, 6, None, None, None, None)?,
+            MediaCodecCropRect::full(8, 6)
+        );
+        // Android reports the last visible column/row, hence the +1.
+        assert_eq!(
+            super::crop_rect_from_platform(8, 6, Some(2), Some(1), Some(7), Some(4))?,
+            MediaCodecCropRect {
+                left: 2,
+                top: 1,
+                right: 8,
+                bottom: 5,
+            }
+        );
+        assert!(super::crop_rect_from_platform(8, 6, Some(2), None, Some(7), Some(4)).is_err());
+        assert!(
+            super::crop_rect_from_platform(8, 6, Some(0), Some(0), Some(u32::MAX), Some(0))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn pattern(value: usize) -> u8 {
+        u8::try_from(value % 251).unwrap_or(0)
+    }
+
+    fn write_plane(
+        buf: &mut [u8],
+        base: usize,
+        stride: usize,
+        rows: usize,
+        cols: usize,
+        seed: usize,
+    ) {
+        for row in 0..rows {
+            for col in 0..cols {
+                buf[base + row * stride + col] = pattern(seed + row * stride + col);
+            }
+        }
+    }
+
+    /// Source buffer plus chroma base offsets for one legacy layout.
+    #[allow(
+        clippy::similar_names,
+        reason = "U and V are the standard names of the two chroma planes"
+    )]
+    fn packer_source(format: MediaCodecColorFormat) -> (Vec<u8>, usize, usize) {
+        let (stride, slice, frame_w, frame_h) = (16_usize, 8_usize, 8_usize, 6_usize);
+        let luma = slice * stride;
+        let plane_rows = slice / 2;
+        // Planar I420 planes are half-width; semi-planar UV spans the full stride.
+        let planar = matches!(
+            format,
+            MediaCodecColorFormat::Yuv420Planar | MediaCodecColorFormat::Yuv420PackedPlanar
+        );
+        let chroma_stride = if planar { stride / 2 } else { stride };
+        let plane_bytes = plane_rows * chroma_stride;
+        let mut src = vec![0_u8; luma + 2 * plane_bytes];
+        // Only the visible luma rows are meaningful; slice padding stays free
+        // for packed chroma that starts right after the coded rows.
+        write_plane(&mut src, 0, stride, frame_h, frame_w, 1);
+        let (u_base, v_base) = match format {
+            MediaCodecColorFormat::Yuv420SemiPlanar => (luma, luma),
+            MediaCodecColorFormat::Yuv420PackedSemiPlanar => (frame_h * stride, frame_h * stride),
+            MediaCodecColorFormat::Yuv420Planar => (luma, luma + plane_bytes),
+            MediaCodecColorFormat::Yuv420PackedPlanar => (
+                frame_h * stride,
+                frame_h * stride + (frame_h / 2) * chroma_stride,
+            ),
+            _ => (0, 0),
+        };
+        write_plane(
+            &mut src,
+            u_base,
+            chroma_stride,
+            plane_rows,
+            chroma_stride,
+            101,
+        );
+        write_plane(
+            &mut src,
+            v_base,
+            chroma_stride,
+            plane_rows,
+            chroma_stride,
+            201,
+        );
+        (src, u_base, v_base)
+    }
+
+    #[test]
+    fn packer_streams_every_legacy_yuv420_layout() -> Result<(), PipelineError> {
+        let (pitch, stride, slice) = (8_usize, 16_usize, 8_usize);
+        let (width, height) = (8_u32, 6_u32);
+        for format in [
+            MediaCodecColorFormat::Yuv420SemiPlanar,
+            MediaCodecColorFormat::Yuv420PackedSemiPlanar,
+            MediaCodecColorFormat::Yuv420Planar,
+            MediaCodecColorFormat::Yuv420PackedPlanar,
+        ] {
+            let (src, u_base, v_base) = packer_source(format);
+            let mut dst = vec![0_u8; pitch * 9];
+            pack_yuv_buffer_to_nv12(
+                &src,
+                &mut dst,
+                pitch,
+                width,
+                height,
+                format,
+                stride,
+                slice,
+                MediaCodecCropRect::full(width, height),
+            )?;
+            for row in 0..6 {
+                for col in 0..8 {
+                    assert_eq!(
+                        dst[row * pitch + col],
+                        src[row * stride + col],
+                        "{format:?} luma {row},{col}"
+                    );
+                }
+            }
+            let semiplanar = matches!(
+                format,
+                MediaCodecColorFormat::Yuv420SemiPlanar
+                    | MediaCodecColorFormat::Yuv420PackedSemiPlanar
+            );
+            // Planar U/V rows are half-width, semi-planar UV rows are full-width.
+            let chroma_stride = if semiplanar { stride } else { stride / 2 };
+            for row in 0..3 {
+                for col in 0..8 {
+                    let expected = if semiplanar {
+                        src[u_base + row * chroma_stride + col]
+                    } else if col % 2 == 0 {
+                        src[u_base + row * chroma_stride + col / 2]
+                    } else {
+                        src[v_base + row * chroma_stride + col / 2]
+                    };
+                    assert_eq!(
+                        dst[(6 + row) * pitch + col],
+                        expected,
+                        "{format:?} chroma {row},{col}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packer_applies_crop_and_stride_offsets() -> Result<(), PipelineError> {
+        let (stride, slice, pitch) = (16_usize, 8_usize, 6_usize);
+        let crop = MediaCodecCropRect {
+            left: 2,
+            top: 2,
+            right: 8,
+            bottom: 6,
+        };
+        assert_eq!((crop.width(), crop.height()), (6, 4));
+        for format in [
+            MediaCodecColorFormat::Yuv420SemiPlanar,
+            MediaCodecColorFormat::Yuv420Planar,
+            MediaCodecColorFormat::Yuv420PackedPlanar,
+        ] {
+            let (src, u_base, v_base) = packer_source(format);
+            let mut dst = vec![0_u8; pitch * 6];
+            pack_yuv_buffer_to_nv12(&src, &mut dst, pitch, 8, 6, format, stride, slice, crop)?;
+            assert_eq!(dst[0], src[2 * stride + 2], "{format:?} luma origin");
+            assert_eq!(dst[5], src[2 * stride + 7], "{format:?} luma edge");
+            // Chroma starts one row and one sample pair into the source plane.
+            if format == MediaCodecColorFormat::Yuv420SemiPlanar {
+                assert_eq!(dst[4 * pitch], src[u_base + stride + 2], "{format:?} U");
+                assert_eq!(dst[4 * pitch + 5], src[u_base + stride + 7], "{format:?} V");
+            } else {
+                // Planar I420 rows are half-width: even columns are U, odd are V.
+                let chroma_stride = stride / 2;
+                assert_eq!(
+                    dst[4 * pitch],
+                    src[u_base + chroma_stride + 1],
+                    "{format:?} U"
+                );
+                assert_eq!(
+                    dst[4 * pitch + 1],
+                    src[v_base + chroma_stride + 1],
+                    "{format:?} V"
+                );
+                assert_eq!(
+                    dst[4 * pitch + 5],
+                    src[v_base + chroma_stride + 3],
+                    "{format:?} V edge"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packer_planar_handles_padded_stride() -> Result<(), PipelineError> {
+        // 10x8 coded frame in a 24-byte luma stride: chroma rows are 12 bytes,
+        // wider than the visible 5 chroma samples.
+        let (stride, slice, pitch) = (24_usize, 10_usize, 10_usize);
+        let (width, height) = (10_u32, 8_u32);
+        let visible_h = usize::try_from(height).unwrap_or(usize::MAX);
+        let visible_w = usize::try_from(width).unwrap_or(usize::MAX);
+        let chroma_stride = stride / 2;
+        let plane_rows = slice / 2;
+        let plane_bytes = plane_rows * chroma_stride;
+        let luma = slice * stride;
+        for format in [
+            MediaCodecColorFormat::Yuv420Planar,
+            MediaCodecColorFormat::Yuv420PackedPlanar,
+        ] {
+            let mut src = vec![0_u8; luma + 2 * plane_bytes];
+            write_plane(&mut src, 0, stride, visible_h, visible_w, 1);
+            let (u_base, v_base) = match format {
+                MediaCodecColorFormat::Yuv420Planar => (luma, luma + plane_bytes),
+                MediaCodecColorFormat::Yuv420PackedPlanar => (
+                    visible_h * stride,
+                    visible_h * stride + (visible_h / 2) * chroma_stride,
+                ),
+                _ => (0, 0),
+            };
+            write_plane(
+                &mut src,
+                u_base,
+                chroma_stride,
+                plane_rows,
+                chroma_stride,
+                101,
+            );
+            write_plane(
+                &mut src,
+                v_base,
+                chroma_stride,
+                plane_rows,
+                chroma_stride,
+                201,
+            );
+            let mut dst = vec![0_u8; pitch * (visible_h + visible_h / 2)];
+            pack_yuv_buffer_to_nv12(
+                &src,
+                &mut dst,
+                pitch,
+                width,
+                height,
+                format,
+                stride,
+                slice,
+                MediaCodecCropRect::full(width, height),
+            )?;
+            for row in 0..visible_h / 2 {
+                for col in 0..visible_w {
+                    let expected = if col % 2 == 0 {
+                        src[u_base + row * chroma_stride + col / 2]
+                    } else {
+                        src[v_base + row * chroma_stride + col / 2]
+                    };
+                    assert_eq!(
+                        dst[(visible_h + row) * pitch + col],
+                        expected,
+                        "{format:?} chroma {row},{col}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packer_rejects_odd_planar_stride() {
+        let src = vec![0_u8; 9 * 8 + 2 * (4 * 4)];
+        let mut dst = vec![0_u8; 8 * 12];
+        // Width 8 fits an odd 9-byte stride, so only the planar half-stride
+        // check can reject this buffer.
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(
+                &src,
+                &mut dst,
+                8,
+                8,
+                8,
+                MediaCodecColorFormat::Yuv420Planar,
+                9,
+                8,
+                MediaCodecCropRect::full(8, 8),
+            ),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn packer_rejects_invalid_geometry_and_short_buffers() {
+        let format = MediaCodecColorFormat::Yuv420SemiPlanar;
+        let (src, _, _) = packer_source(format);
+        let mut dst = vec![0_u8; 8 * 9];
+        let full = MediaCodecCropRect::full(8, 6);
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(
+                &src,
+                &mut dst,
+                8,
+                8,
+                6,
+                MediaCodecColorFormat::Surface,
+                16,
+                8,
+                full
+            ),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(
+                &src,
+                &mut dst,
+                8,
+                8,
+                6,
+                format,
+                16,
+                8,
+                MediaCodecCropRect { left: 1, ..full }
+            ),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(
+                &src,
+                &mut dst,
+                8,
+                8,
+                6,
+                format,
+                16,
+                8,
+                MediaCodecCropRect { right: 10, ..full }
+            ),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(&src, &mut dst, 8, 8, 6, format, 4, 8, full),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(&src, &mut dst, 4, 8, 6, format, 16, 8, full),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+        let mut short_dst = vec![0_u8; 8];
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(&src, &mut short_dst, 8, 8, 6, format, 16, 8, full),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
+        let short_src = [0_u8; 8];
+        assert!(matches!(
+            pack_yuv_buffer_to_nv12(&short_src, &mut dst, 8, 8, 6, format, 16, 8, full),
+            Err(PipelineError::GpuBackendFailed { .. })
+        ));
     }
 
     #[test]
@@ -604,24 +1438,28 @@ mod ffi {
         reason = "encoder/decoder handle pairs are named symmetrically to mirror the NDK session"
     )]
 
+    use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::marker::PhantomData;
     use std::path::Path;
     use std::sync::OnceLock;
 
     use fastconv_domain::{
-        GpuBackend, ImageBatchPlan, ImageConversionReport, ImageQuality, VideoDecodeMode,
-        VideoEncodeMode, VideoRateControl,
+        GpuBackend, ImageBatchPlan, ImageConversionReport, ImageQuality, VideoCodec,
+        VideoDecodeMode, VideoEncodeMode, VideoRateControl, YuvColor,
     };
     use libloading::Library;
 
     use super::{
-        MediaCodecBitrateConfig, MediaCodecColorFormat, MediaCodecHeicConfig, MediaCodecMime,
-        MediaCodecProfileLevel,
+        MediaCodecBitrateConfig, MediaCodecColorFormat, MediaCodecCropRect, MediaCodecHeicConfig,
+        MediaCodecMime, MediaCodecProfileLevel, crop_rect_from_platform, pack_yuv_buffer_to_nv12,
     };
     use crate::PipelineError;
     use crate::filter_hook::SpatialFilter;
     use crate::observer::{ExecutionContext, ExecutionObserver};
+    use crate::video_bitstream::{avcc_to_annex_b, hvcc_to_annex_b};
+    use crate::video_codecs::DecodedFrameInfo;
+    use crate::video_container::{ContainerPacket, ContainerTrack};
 
     type AMediaCodec = c_void;
     type AMediaFormat = c_void;
@@ -644,6 +1482,7 @@ mod ffi {
     // The setters return void (media_status_t is not propagated by these NDK
     // calls), so a Rust `bool`/status check here would read garbage.
     type FormatSetI32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32) -> ();
+    type FormatGetI32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *mut i32) -> bool;
     type FormatSetStringFn =
         unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char) -> ();
     // NDK: AMediaCodec_createDecoderByType / createEncoderByType take exactly
@@ -676,6 +1515,8 @@ mod ffi {
         unsafe extern "C" fn(*mut AMediaCodec, *mut AMediaCodecBufferInfo, i64) -> isize;
     type CodecGetOutputBufferFn =
         unsafe extern "C" fn(*mut AMediaCodec, usize, *mut usize) -> *mut u8;
+    // Returns an owned AMediaFormat that the caller must delete.
+    type CodecGetOutputFormatFn = unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat;
     type CodecReleaseOutputBufferFn = unsafe extern "C" fn(*mut AMediaCodec, usize, bool) -> c_int;
     // NDK: AImageReader_new has FIVE arguments (no callback handler pointer).
     type ImageReaderNewFn =
@@ -689,6 +1530,9 @@ mod ffi {
     type NativeWindowReleaseFn = unsafe extern "C" fn(*mut ANativeWindow);
 
     const FLAG_ENCODE: u32 = 1;
+    /// `BUFFER_FLAG_CODEC_CONFIG`: the input buffer carries parameter sets,
+    /// not a decodable access unit.
+    const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
     const FLAG_END_OF_STREAM: u32 = 4;
     const INFO_TRY_AGAIN_LATER: isize = -1;
     const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -696,6 +1540,10 @@ mod ffi {
     const BUFFER_TIMEOUT_US: i64 = 10_000;
     const MAX_NON_PROGRESS_EVENTS: usize = 16;
     const MAX_DRAIN_ITERATIONS: usize = 64;
+    /// Bound on consecutive iterations where neither pool made progress.
+    // 2000 iterations x 10 ms poll timeout = 20 s of idle budget, enough for
+    // slow emulator decoders to finish a large GOP without being declared stuck.
+    const MAX_IDLE_ITERATIONS: usize = 2000;
 
     /// Outcomes of `AMediaCodec_dequeueOutputBuffer`. The informational codes
     /// are signals to re-poll, not end-of-stream: collapsing them into `None`
@@ -714,6 +1562,7 @@ mod ffi {
         format_new: FormatNewFn,
         format_delete: FormatDeleteFn,
         format_set_i32: FormatSetI32Fn,
+        format_get_i32: FormatGetI32Fn,
         format_set_string: FormatSetStringFn,
         codec_decoder_by_type: CodecByTypeFn,
         codec_encoder_by_type: CodecByTypeFn,
@@ -730,6 +1579,7 @@ mod ffi {
         codec_queue_input_buffer: CodecQueueInputBufferFn,
         codec_dequeue_output_buffer: CodecDequeueOutputBufferFn,
         codec_get_output_buffer: CodecGetOutputBufferFn,
+        codec_get_output_format: CodecGetOutputFormatFn,
         codec_release_output_buffer: CodecReleaseOutputBufferFn,
         image_reader_new: ImageReaderNewFn,
         image_reader_delete: ImageReaderDeleteFn,
@@ -787,6 +1637,7 @@ mod ffi {
                 format_new: symbol(&library, b"AMediaFormat_new\0")?,
                 format_delete: symbol(&library, b"AMediaFormat_delete\0")?,
                 format_set_i32: symbol(&library, b"AMediaFormat_setInt32\0")?,
+                format_get_i32: symbol(&library, b"AMediaFormat_getInt32\0")?,
                 format_set_string: symbol(&library, b"AMediaFormat_setString\0")?,
                 codec_decoder_by_type: symbol(&library, b"AMediaCodec_createDecoderByType\0")?,
                 codec_encoder_by_type: symbol(&library, b"AMediaCodec_createEncoderByType\0")?,
@@ -811,6 +1662,7 @@ mod ffi {
                     b"AMediaCodec_dequeueOutputBuffer\0",
                 )?,
                 codec_get_output_buffer: symbol(&library, b"AMediaCodec_getOutputBuffer\0")?,
+                codec_get_output_format: symbol(&library, b"AMediaCodec_getOutputFormat\0")?,
                 codec_release_output_buffer: symbol(
                     &library,
                     b"AMediaCodec_releaseOutputBuffer\0",
@@ -857,6 +1709,13 @@ mod ffi {
         }
     }
 
+    fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
+        PipelineError::DecodeFailed {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+        }
+    }
+
     fn buffer_index(index: isize, call: &str) -> Result<usize, PipelineError> {
         usize::try_from(index).map_err(|_| backend_error(format!("{call} returned {index}")))
     }
@@ -867,6 +1726,15 @@ mod ffi {
     }
 
     impl<'a> MediaFormatHandle<'a> {
+        /// Takes ownership of a format returned by the NDK (for example by
+        /// `AMediaCodec_getOutputFormat`); it is deleted exactly once on drop.
+        fn from_raw(api: &'a NdkApi, raw: *mut AMediaFormat) -> Result<Self, PipelineError> {
+            if raw.is_null() {
+                return Err(backend_error("NDK returned a null AMediaFormat"));
+            }
+            Ok(Self { api, raw })
+        }
+
         #[allow(
             unsafe_code,
             reason = "AMediaFormat_new allocates a native format owned by this RAII handle"
@@ -903,6 +1771,21 @@ mod ffi {
             // `AMediaFormat_setInt32` returns void; no status can be validated.
             unsafe { (self.api.format_set_i32)(self.raw, key.as_ptr(), value) };
             Ok(())
+        }
+
+        /// Reads an integer key, returning `None` when the codec does not
+        /// report it instead of inventing a platform default here.
+        #[allow(
+            unsafe_code,
+            reason = "AMediaFormat_getInt32 reads a key from the live format owned by this handle into a stack int32"
+        )]
+        fn get_i32(&self, key: &CStr) -> Option<i32> {
+            let mut value = 0_i32;
+            // SAFETY: `self.raw` is live for this borrow, `key` is
+            // NUL-terminated and `value` is a valid int32_t destination.
+            let found =
+                unsafe { (self.api.format_get_i32)(self.raw, key.as_ptr(), &raw mut value) };
+            found.then_some(value)
         }
     }
 
@@ -1119,6 +2002,42 @@ mod ffi {
             Ok(handle)
         }
 
+        /// Opens Android's platform decoder for CPU-filtered transcodes and
+        /// frame extraction when no fastconv hardware decoder is compiled in.
+        ///
+        /// Unlike [`Self::new`], software platform components
+        /// (`c2.android.*`/`OMX.google.*`) are accepted: on real devices
+        /// Android still prefers hardware decoders, while emulators and
+        /// devices without a hardware decoder only expose the software one.
+        /// API < 28 has no `AMediaCodec_getName`, which is fine here because
+        /// this path makes no hardware claim that would need verifying.
+        #[allow(
+            unsafe_code,
+            reason = "the NDK create-by-type function returns an owned AMediaCodec selected by the exact MIME type"
+        )]
+        fn new_platform_decoder(
+            api: &'a NdkApi,
+            mime: MediaCodecMime,
+        ) -> Result<Self, PipelineError> {
+            let name = CString::new(mime.as_str())
+                .map_err(|source| backend_error(format!("invalid MIME name: {source}")))?;
+            // SAFETY: `name` stays alive for the call; the returned decoder is
+            // owned by this handle.
+            let raw = unsafe { (api.codec_decoder_by_type)(name.as_ptr()) };
+            if raw.is_null() {
+                return Err(backend_error(format!(
+                    "no MediaCodec decoder for {}",
+                    mime.as_str()
+                )));
+            }
+            Ok(Self {
+                api,
+                raw,
+                is_encoder: false,
+                configured: false,
+            })
+        }
+
         #[allow(
             unsafe_code,
             reason = "AMediaCodec_configure binds a live format and optional ANativeWindow surface to this codec"
@@ -1201,19 +2120,35 @@ mod ffi {
             unsafe_code,
             reason = "AMediaCodec_dequeueInputBuffer returns an index into the codec-owned input buffer array"
         )]
-        fn dequeue_input(&self) -> Result<usize, PipelineError> {
-            // SAFETY: `self.raw` is a started codec and the index is validated.
+        fn try_dequeue_input(&self) -> Result<Option<usize>, PipelineError> {
+            // SAFETY: `self.raw` is a started codec; a negative index is the
+            // documented "no buffer yet" signal, not an error.
             let index =
                 unsafe { (self.api.codec_dequeue_input_buffer)(self.raw, BUFFER_TIMEOUT_US) };
-            buffer_index(index, "AMediaCodec_dequeueInputBuffer")
+            if index == INFO_TRY_AGAIN_LATER {
+                return Ok(None);
+            }
+            buffer_index(index, "AMediaCodec_dequeueInputBuffer").map(Some)
         }
 
+        fn dequeue_input(&self) -> Result<usize, PipelineError> {
+            self.try_dequeue_input()?.ok_or_else(|| {
+                backend_error("AMediaCodec_dequeueInputBuffer returned no input buffer")
+            })
+        }
+
+        /// Copies one access unit into a dequeued input slot and submits it.
         #[allow(
             unsafe_code,
             reason = "AMediaCodec_getInputBuffer exposes the writable byte buffer for one dequeued input index"
         )]
-        fn queue_encoded_input(&self, data: &[u8], pts_us: u64) -> Result<(), PipelineError> {
-            let index = self.dequeue_input()?;
+        fn queue_input_at(
+            &self,
+            index: usize,
+            data: &[u8],
+            pts_us: u64,
+            flags: u32,
+        ) -> Result<(), PipelineError> {
             let mut capacity = 0usize;
             // SAFETY: `index` is a live input index and `capacity` is written by NDK.
             let buffer =
@@ -1227,10 +2162,17 @@ mod ffi {
                     data.len()
                 )));
             }
-            // SAFETY: `buffer` is valid for `capacity` bytes and `data` is a
-            // distinct Rust slice, so the ranges cannot overlap.
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer, data.len()) };
-            self.queue_input(index, data.len(), pts_us, 0)
+            if !data.is_empty() {
+                // SAFETY: `buffer` is valid for `capacity` bytes and `data` is a
+                // distinct Rust slice, so the ranges cannot overlap.
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer, data.len()) };
+            }
+            self.queue_input(index, data.len(), pts_us, flags)
+        }
+
+        fn queue_encoded_input(&self, data: &[u8], pts_us: u64) -> Result<(), PipelineError> {
+            let index = self.dequeue_input()?;
+            self.queue_input_at(index, data, pts_us, 0)
         }
 
         #[allow(
@@ -1292,6 +2234,19 @@ mod ffi {
             }
         }
 
+        /// Current output format. The NDK returns an owned format, wrapped here
+        /// in [`MediaFormatHandle`] so every early return still deletes it.
+        #[allow(
+            unsafe_code,
+            reason = "AMediaCodec_getOutputFormat returns an owned AMediaFormat that the RAII handle deletes exactly once"
+        )]
+        fn output_format(&self) -> Result<MediaFormatHandle<'a>, PipelineError> {
+            // SAFETY: `self.raw` is a started codec; ownership of the returned
+            // format transfers to the handle, which rejects null.
+            let raw = unsafe { (self.api.codec_get_output_format)(self.raw) };
+            MediaFormatHandle::from_raw(self.api, raw)
+        }
+
         #[allow(
             unsafe_code,
             reason = "AMediaCodec_getOutputBuffer exposes the codec-owned output bytes for one dequeued index"
@@ -1310,9 +2265,22 @@ mod ffi {
             }
             let size = usize::try_from(info.size)
                 .map_err(|_| backend_error("negative AMediaCodecBufferInfo size"))?;
-            // SAFETY: on API 35 and older `info.offset` and the reported buffer
-            // capacity are unreliable, so `ptr` is the start of the access unit
-            // and `info.size` bytes are valid until `release_output(index)`.
+            let mut ptr = ptr;
+            if info.offset > 0 {
+                let offset = usize::try_from(info.offset)
+                    .map_err(|_| backend_error("negative AMediaCodecBufferInfo offset"))?;
+                // Some platforms report a non-zero offset into the buffer. Only
+                // advance when the access unit provably fits inside the
+                // reported capacity; otherwise `ptr` already points at the
+                // access unit on older APIs where `offset` is unreliable.
+                if out_size > 0 && offset.checked_add(size).is_some_and(|end| end <= out_size) {
+                    // SAFETY: `offset + size <= out_size`, so the advanced
+                    // pointer still points at `size` readable bytes.
+                    ptr = unsafe { ptr.add(offset) };
+                }
+            }
+            // SAFETY: `ptr` points at the access unit start and `info.size`
+            // bytes are valid until `release_output(index)`.
             // The slice borrows the codec that owns the buffer and must be
             // consumed before that release; callers do so.
             Ok(unsafe { std::slice::from_raw_parts(ptr, size) })
@@ -1773,6 +2741,279 @@ mod ffi {
         }
     }
 
+    /// Byte layout of one decoder output stream, as reported by
+    /// `AMediaCodec_getOutputFormat`.
+    #[derive(Debug, Clone, Copy)]
+    struct YuvOutputLayout {
+        width: u32,
+        height: u32,
+        stride: usize,
+        slice_height: usize,
+        color_format: MediaCodecColorFormat,
+        crop: MediaCodecCropRect,
+    }
+
+    fn format_i32(
+        format: &MediaFormatHandle<'_>,
+        key: &CStr,
+        name: &str,
+    ) -> Result<i32, PipelineError> {
+        format
+            .get_i32(key)
+            .ok_or_else(|| backend_error(format!("output format is missing '{name}'")))
+    }
+
+    fn optional_u32(
+        format: &MediaFormatHandle<'_>,
+        key: &CStr,
+        name: &str,
+    ) -> Result<Option<u32>, PipelineError> {
+        match format.get_i32(key) {
+            None => Ok(None),
+            Some(value) => u32::try_from(value)
+                .map(Some)
+                .map_err(|_| backend_error(format!("output format '{name}' is negative: {value}"))),
+        }
+    }
+
+    fn optional_usize(
+        format: &MediaFormatHandle<'_>,
+        key: &CStr,
+        name: &str,
+    ) -> Result<Option<usize>, PipelineError> {
+        match format.get_i32(key) {
+            None => Ok(None),
+            Some(value) => usize::try_from(value)
+                .map(Some)
+                .map_err(|_| backend_error(format!("output format '{name}' is negative: {value}"))),
+        }
+    }
+
+    fn read_output_layout(codec: &MediaCodecHandle<'_>) -> Result<YuvOutputLayout, PipelineError> {
+        // RAII: every `?` below still deletes the format returned by the NDK.
+        let format = codec.output_format()?;
+        let width = u32::try_from(format_i32(&format, c"width", "width")?)
+            .map_err(|_| backend_error("output width is negative"))?;
+        let height = u32::try_from(format_i32(&format, c"height", "height")?)
+            .map_err(|_| backend_error("output height is negative"))?;
+        let stride = optional_usize(&format, c"stride", "stride")?
+            .unwrap_or(usize::try_from(width).unwrap_or(usize::MAX));
+        let slice_height = optional_usize(&format, c"slice-height", "slice-height")?
+            .unwrap_or(usize::try_from(height).unwrap_or(usize::MAX));
+        let color_value = format_i32(&format, c"color-format", "color-format")?;
+        let color_format = MediaCodecColorFormat::from_value(color_value).ok_or_else(|| {
+            backend_error(format!(
+                "unknown MediaCodec output colour format {color_value}"
+            ))
+        })?;
+        let crop_left = optional_u32(&format, c"crop-left", "crop-left")?;
+        let crop_top = optional_u32(&format, c"crop-top", "crop-top")?;
+        let crop_right = optional_u32(&format, c"crop-right", "crop-right")?;
+        let crop_bottom = optional_u32(&format, c"crop-bottom", "crop-bottom")?;
+        let crop =
+            crop_rect_from_platform(width, height, crop_left, crop_top, crop_right, crop_bottom)
+                .map_err(|reason| backend_error(reason))?;
+        Ok(YuvOutputLayout {
+            width,
+            height,
+            stride,
+            slice_height,
+            color_format,
+            crop,
+        })
+    }
+
+    /// PTS-to-duration lookup plus the median duration fallback.
+    fn duration_index(packets: &[ContainerPacket]) -> (HashMap<i64, u64>, u64) {
+        let mut by_pts = HashMap::with_capacity(packets.len());
+        let mut durations: Vec<u64> = Vec::with_capacity(packets.len());
+        for packet in packets {
+            by_pts.entry(packet.pts).or_insert(packet.duration);
+            if packet.duration > 0 {
+                durations.push(packet.duration);
+            }
+        }
+        durations.sort_unstable();
+        let fallback = if durations.is_empty() {
+            1_000_000 / 30
+        } else {
+            let mid = durations.len() / 2;
+            if durations.len().is_multiple_of(2) {
+                durations[mid.saturating_sub(1)].saturating_add(durations[mid]) / 2
+            } else {
+                durations[mid]
+            }
+        };
+        (by_pts, fallback)
+    }
+
+    /// Decodes one track through `MediaCodec` byte buffers and streams every
+    /// frame straight into the caller's NV12 buffer.
+    ///
+    /// Input and output pools are serviced in one interleaved loop, so a
+    /// decoder that needs its output drained before accepting more input can
+    /// never deadlock. Every dequeued output slot is released before this
+    /// function returns, including on callback early-stop and on errors.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the interleaved input/output state machine is clearer as one linear loop"
+    )]
+    pub(super) fn decode_video_track_mediacodec_streaming<F>(
+        path: &Path,
+        track: &ContainerTrack,
+        ordered: &[&ContainerPacket],
+        packets: &[ContainerPacket],
+        on_frame: &mut F,
+    ) -> Result<(), PipelineError>
+    where
+        F: FnMut(
+            DecodedFrameInfo,
+            &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
+        ) -> Result<(), PipelineError>,
+    {
+        let api = api()?;
+        let mime = MediaCodecMime::from_codec(track.codec)
+            .ok_or_else(|| backend_error(format!("MediaCodec cannot decode {}", track.codec)))?;
+        let format = MediaFormatHandle::new(api, mime)?;
+        if let Some(width) = track.width {
+            format.set_i32(c"width", i32::from(width))?;
+        }
+        if let Some(height) = track.height {
+            format.set_i32(c"height", i32::from(height))?;
+        }
+        // This is Android's platform decoder for CPU-filtered transcodes and
+        // frame extraction, so software components are allowed here.
+        let mut codec = MediaCodecHandle::new_platform_decoder(api, mime)?;
+        codec.configure(&format, None)?;
+        codec.start()?;
+
+        // Parameter sets are queued once as a CODEC_CONFIG buffer; per-access
+        // unit conversion below also re-prepends them for the first packet and
+        // for keyframes, which is what decoders expect after seeks.
+        let config = match track.codec {
+            VideoCodec::H264 => avcc_to_annex_b(&track.config, &[], true)
+                .map_err(|reason| decode_error(path, reason))?,
+            VideoCodec::Hevc => hvcc_to_annex_b(&track.config, &[], true)
+                .map_err(|reason| decode_error(path, reason))?,
+            _ => Vec::new(),
+        };
+        let (durations, fallback_duration) = duration_index(packets);
+        let mut config_pending = !config.is_empty();
+        let mut next_packet = 0usize;
+        let mut eos_queued = false;
+        let mut eos_seen = false;
+        let mut layout: Option<YuvOutputLayout> = None;
+        let mut idle = 0usize;
+        while !eos_seen {
+            if !eos_queued {
+                if let Some(index) = codec.try_dequeue_input()? {
+                    idle = 0;
+                    if config_pending {
+                        config_pending = false;
+                        codec.queue_input_at(index, &config, 0, BUFFER_FLAG_CODEC_CONFIG)?;
+                    } else if let Some(packet) = ordered.get(next_packet) {
+                        // MediaCodec timestamps are unsigned microseconds.
+                        let pts = u64::try_from(packet.pts).unwrap_or(0);
+                        // Decoders need parameter sets at stream start and
+                        // after a seek, which always lands on a keyframe;
+                        // re-prepending them to every access unit is wasted
+                        // work (and some decoders dislike repeated in-band
+                        // sets mid-stream).
+                        let prepend_config = next_packet == 0 || packet.keyframe;
+                        match track.codec {
+                            VideoCodec::H264 => {
+                                let annex_b =
+                                    avcc_to_annex_b(&track.config, &packet.data, prepend_config)
+                                        .map_err(|reason| decode_error(path, reason))?;
+                                codec.queue_input_at(index, &annex_b, pts, 0)?;
+                            }
+                            VideoCodec::Hevc => {
+                                let annex_b =
+                                    hvcc_to_annex_b(&track.config, &packet.data, prepend_config)
+                                        .map_err(|reason| decode_error(path, reason))?;
+                                codec.queue_input_at(index, &annex_b, pts, 0)?;
+                            }
+                            _ => codec.queue_input_at(index, &packet.data, pts, 0)?,
+                        }
+                        next_packet = next_packet.saturating_add(1);
+                    } else {
+                        codec.queue_input(index, 0, 0, FLAG_END_OF_STREAM)?;
+                        eos_queued = true;
+                    }
+                }
+            }
+
+            match codec.dequeue_output()? {
+                OutputEvent::Buffer(index, buffer_info) => {
+                    idle = 0;
+                    let end_of_stream = buffer_info.flags & FLAG_END_OF_STREAM != 0;
+                    let codec_config = buffer_info.flags & BUFFER_FLAG_CODEC_CONFIG != 0;
+                    let processed = (|| -> Result<(), PipelineError> {
+                        // Parameter-set and empty EOS buffers carry no pixels.
+                        if codec_config || buffer_info.size <= 0 {
+                            return Ok(());
+                        }
+                        if layout.is_none() {
+                            layout = Some(read_output_layout(&codec)?);
+                        }
+                        let frame_layout = layout
+                            .as_ref()
+                            .ok_or_else(|| backend_error("output layout is missing"))?;
+                        let bytes = codec.output_bytes(index, &buffer_info)?;
+                        let info = DecodedFrameInfo {
+                            width: frame_layout.crop.width(),
+                            height: frame_layout.crop.height(),
+                            pts_us: buffer_info.presentation_time_us,
+                            duration_us: durations
+                                .get(&buffer_info.presentation_time_us)
+                                .copied()
+                                .unwrap_or(fallback_duration),
+                            color: YuvColor::default(),
+                        };
+                        let mut pack = |dst: &mut [u8], pitch: usize| {
+                            pack_yuv_buffer_to_nv12(
+                                bytes,
+                                dst,
+                                pitch,
+                                frame_layout.width,
+                                frame_layout.height,
+                                frame_layout.color_format,
+                                frame_layout.stride,
+                                frame_layout.slice_height,
+                                frame_layout.crop,
+                            )
+                        };
+                        on_frame(info, &mut pack)
+                    })();
+                    // Release exactly once on every path, before propagating an
+                    // early-stop or decode error from the callback.
+                    let released = codec.release_output(index, false);
+                    processed?;
+                    released?;
+                    if end_of_stream {
+                        eos_seen = true;
+                    }
+                }
+                OutputEvent::FormatChanged => {
+                    idle = 0;
+                    layout = Some(read_output_layout(&codec)?);
+                }
+                OutputEvent::BuffersChanged => {
+                    idle = 0;
+                }
+                OutputEvent::TryAgainLater => {
+                    idle = idle.saturating_add(1);
+                    if idle > MAX_IDLE_ITERATIONS {
+                        return Err(backend_error(
+                            "MediaCodec decoder made no progress while draining",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn execute_heic_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
         _plan: &ImageBatchPlan,
         _quality: ImageQuality,
@@ -1785,7 +3026,6 @@ mod ffi {
             "MediaCodec HEIC session is open but writing the HEIF container is not wired yet",
         ))
     }
-
     #[allow(
         dead_code,
         reason = "scaffold for the wired path; intentionally unreachable until container muxing lands"
