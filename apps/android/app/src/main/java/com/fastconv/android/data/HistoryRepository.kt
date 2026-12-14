@@ -10,12 +10,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 
 /**
  * Persisted recent-conversions history with a hard entry cap.
@@ -38,7 +37,7 @@ class HistoryRepository(
 
     /** Called by [HistoryRecorder] when a best-effort write failed. */
     internal fun reportWriteFailure() {
-        _writeFailures.tryEmit(Unit)
+        _writeFailures.trySend(Unit)
     }
 
     val entries: Flow<List<HistoryEntry>> = dataStore.data
@@ -115,11 +114,13 @@ class HistoryRepository(
 
         // One channel for the whole process: the foreground service records
         // history with its own repository instance while the visible shell
-        // collects the failure, so the event cannot live on one instance.
-        private val _writeFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        // collects the failure, so the event cannot live on one instance. A
+        // channel (not a SharedFlow) retains an undelivered failure while no
+        // shell collector exists, e.g. when the Activity is destroyed mid-run.
+        private val _writeFailures = Channel<Unit>(capacity = Channel.BUFFERED)
 
         /** Emits once per failed background write so the UI can show a snackbar. */
-        val failures: SharedFlow<Unit> = _writeFailures.asSharedFlow()
+        val failures: Flow<Unit> = _writeFailures.receiveAsFlow()
 
         /** Hard per-entry URI cap keeping one frame-extraction entry small. */
         const val MAX_OUTPUT_URIS_PER_ENTRY = 20

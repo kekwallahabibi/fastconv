@@ -120,6 +120,19 @@ class TargetFormatResolverTest {
                 sourceVideoCodec = "mjpeg",
             ),
         )
+        // The FFI reports "H.264", not "h264": it must normalize before the
+        // container compatibility check or every alternative is rejected.
+        assertEquals(
+            "mov",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.VIDEO,
+                "mp4",
+                "movie.mp4",
+                capabilities,
+                sourceVideoCodec = "H.264",
+                sourceAudioCodec = "AAC",
+            ),
+        )
     }
 
     @Test

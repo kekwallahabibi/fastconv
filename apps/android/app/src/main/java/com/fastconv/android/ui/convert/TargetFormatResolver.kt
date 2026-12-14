@@ -45,6 +45,16 @@ object TargetFormatResolver {
             }
         }
 
+    /**
+     * Codec label from the probe/FFI (`"H.264"`, `"HEVC"`) as a container-table
+     * id (`"h264"`, `"hevc"`): lowercasing alone leaves `"h.264"`.
+     */
+    fun canonicalCodecName(codec: String): String = when (val name = codec.trim().lowercase()) {
+        "h.264", "h264", "avc" -> "h264"
+        "h.265", "h265", "hevc" -> "hevc"
+        else -> name
+    }
+
     /** Short label used on chips and sheets, with the shared brand casing. */
     fun conciseLabel(format: String): String =
         com.fastconv.android.formatDisplayName(canonicalFormat(format))
@@ -111,7 +121,7 @@ object TargetFormatResolver {
         val different = options.filter { canonicalFormat(it.id) !in sourceAliases }
         val pool = when {
             kind == MediaKind.VIDEO && (sourceVideoCodec != null || sourceAudioCodec != null) -> {
-                val video = sourceVideoCodec?.lowercase()
+                val video = sourceVideoCodec?.let(::canonicalCodecName)
                 val audio = sourceAudioCodec?.lowercase()
                 val compatible = different.filter { option ->
                     val carriesVideo = video == null ||

@@ -20,6 +20,15 @@ fun interface MediaProber {
  * Production binds this to [com.fastconv.android.ConversionForegroundService]
  * (process-wide state), tests to a [com.fastconv.android.ConversionCoordinator].
  */
+/** Why [ConversionExecutionDriver.start] refused a request. */
+enum class StartRejection {
+    /** Another conversion owns the driver; retry once it finishes. */
+    Busy,
+
+    /** The service could not be started at all; this is an error, not a wait. */
+    Failed,
+}
+
 interface ConversionExecutionDriver {
     val state: StateFlow<ConversionState>
 
@@ -28,6 +37,9 @@ interface ConversionExecutionDriver {
 
     /** Requests cooperative cancellation; false when nothing is active. */
     fun cancel(): Boolean
+
+    /** Reason the last [start] returned false; null when accepted or unknown. */
+    fun startRejection(): StartRejection? = null
 }
 
 /** The request a lifecycle state belongs to, or null for Idle. */

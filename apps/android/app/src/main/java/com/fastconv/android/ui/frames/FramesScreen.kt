@@ -70,6 +70,7 @@ import kotlin.math.roundToInt
 fun FramesRoute(viewModel: FramesViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val startBlocked by viewModel.startBlockedState.collectAsStateWithLifecycle()
+    val startFailed by viewModel.startFailedState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showFxSheet by rememberSaveable { mutableStateOf(false) }
 
@@ -102,6 +103,7 @@ fun FramesRoute(viewModel: FramesViewModel) {
     FramesContent(
         state = state,
         startBlocked = startBlocked,
+        startFailed = startFailed,
         capabilities = viewModel.capabilities,
         onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
         onPickOutput = { outputPicker.launch(null) },
@@ -132,6 +134,7 @@ fun FramesRoute(viewModel: FramesViewModel) {
 private fun FramesContent(
     state: FramesScreenState,
     startBlocked: Boolean,
+    startFailed: Boolean,
     capabilities: FfiCompiledCapabilities,
     onPickVideo: () -> Unit,
     onPickOutput: () -> Unit,
@@ -444,9 +447,15 @@ private fun FramesContent(
             )
         }
 
-        if (startBlocked) {
+        if (startBlocked || startFailed) {
             TonalStatusPill(
-                label = stringResource(R.string.workspace_start_blocked_busy),
+                label = stringResource(
+                    if (startFailed) {
+                        R.string.workspace_start_failed
+                    } else {
+                        R.string.workspace_start_blocked_busy
+                    },
+                ),
                 tone = StatusTone.ERROR,
             )
         }

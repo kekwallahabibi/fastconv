@@ -23,6 +23,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,6 +69,7 @@ fun HistorySheet(
     onDismiss: () -> Unit,
     onDelete: (String) -> Unit,
     onClear: () -> Unit,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var confirmClear by remember { mutableStateOf(false) }
@@ -114,6 +117,9 @@ fun HistorySheet(
                     }
                 }
             }
+            // Rendered inside the sheet's own window so a failure snackbar is
+            // visible above the sheet instead of behind it.
+            SnackbarHost(hostState = snackbarHostState, modifier = Modifier.fillMaxWidth())
         }
     }
     // Clearing is destructive and not undoable: confirm first.

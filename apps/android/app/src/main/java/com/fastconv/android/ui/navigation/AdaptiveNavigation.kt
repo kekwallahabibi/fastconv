@@ -164,16 +164,21 @@ fun AdaptiveNavigationShell(
     )
     val historyScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    // The history sheet is a separate modal window: a snackbar on the shell
+    // host would render underneath it, so while it is open failures go to a
+    // host rendered inside the sheet instead.
+    val historySnackbarHostState = remember { SnackbarHostState() }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
     val historyWriteFailed = stringResource(R.string.history_update_failed)
     // Best-effort history writes report failures here instead of vanishing.
     LaunchedEffect(historyWriteFailed) {
         // Process-wide channel: the foreground service records history with
         // its own repository instance, so collect the companion flow.
         HistoryRepository.failures.collect {
-            snackbarHostState.showSnackbar(historyWriteFailed)
+            val host = if (showHistory) historySnackbarHostState else snackbarHostState
+            host.showSnackbar(historyWriteFailed)
         }
     }
-    var showHistory by rememberSaveable { mutableStateOf(false) }
 
     // Every converter reads the current preset at run time, so switching it in
     // Settings applies to the next conversion without recreating anything.
@@ -359,9 +364,8 @@ fun AdaptiveNavigationShell(
                     } catch (_: IOException) {
                         // Best-effort maintenance must not crash the app, but
                         // silently keeping the entry would look like a no-op.
-                        snackbarHostState.showSnackbar(
-                            context.getString(R.string.history_update_failed),
-                        )
+                        (if (showHistory) historySnackbarHostState else snackbarHostState)
+                            .showSnackbar(context.getString(R.string.history_update_failed))
                     }
                 }
             },
@@ -372,12 +376,12 @@ fun AdaptiveNavigationShell(
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: IOException) {
-                        snackbarHostState.showSnackbar(
-                            context.getString(R.string.history_update_failed),
-                        )
+                        (if (showHistory) historySnackbarHostState else snackbarHostState)
+                            .showSnackbar(context.getString(R.string.history_update_failed))
                     }
                 }
             },
+            snackbarHostState = historySnackbarHostState,
         )
     }
 }

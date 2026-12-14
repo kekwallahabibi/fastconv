@@ -18,6 +18,7 @@
     <string name="notifications_rationale_not_now">Not now</string>
     <string name="notification_permission_denied">Notifications are off. Background conversions still run, but progress and the Cancel action will not be shown.</string>
     <string name="workspace_start_blocked_busy">Another conversion is already running. Cancel or wait for it to finish first.</string>
+    <string name="workspace_start_failed">The conversion service could not be started. Try again.</string>
     <string name="options_mediacodec_decode_only">MediaCodec is decode-only in this build</string>
     <string name="expressive_more_options">More options</string>
     <string name="expressive_warning_title">Heads up</string>

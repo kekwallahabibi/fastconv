@@ -83,6 +83,7 @@ import kotlin.math.roundToInt
 fun StackRoute(viewModel: StackViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val startBlocked by viewModel.startBlockedState.collectAsStateWithLifecycle()
+    val startFailed by viewModel.startFailedState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showFxSheet by rememberSaveable { mutableStateOf(false) }
 
@@ -121,6 +122,7 @@ fun StackRoute(viewModel: StackViewModel) {
     StackContent(
         state = state,
         startBlocked = startBlocked,
+        startFailed = startFailed,
         capabilities = viewModel.capabilities,
         outputFormats = viewModel.outputFormats,
         codecs = viewModel.codecs,
@@ -161,6 +163,7 @@ fun StackRoute(viewModel: StackViewModel) {
 private fun StackContent(
     state: StackScreenState,
     startBlocked: Boolean,
+    startFailed: Boolean,
     capabilities: FfiCompiledCapabilities,
     outputFormats: List<String>,
     codecs: List<String>,
@@ -565,10 +568,16 @@ private fun StackContent(
                 }
             }
 
-            if (startBlocked) {
+            if (startBlocked || startFailed) {
                 item {
                     TonalStatusPill(
-                        label = stringResource(R.string.workspace_start_blocked_busy),
+                        label = stringResource(
+                            if (startFailed) {
+                                R.string.workspace_start_failed
+                            } else {
+                                R.string.workspace_start_blocked_busy
+                            },
+                        ),
                         tone = StatusTone.ERROR,
                     )
                 }

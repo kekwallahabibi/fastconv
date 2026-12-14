@@ -130,7 +130,9 @@ class ConvertViewModel(
     }
 
     private fun ConvertScreenState.toDraft(): ConvertDraft = ConvertDraft(
-        jobs = jobs.map { job ->
+        // Completed conversions must not come back as queued work after a
+        // restart; unfinished jobs stay in the draft for recovery.
+        jobs = jobs.filter { it.status != JobStatus.COMPLETED }.map { job ->
             ConvertJobDraft(
                 id = job.id,
                 uri = job.uri,

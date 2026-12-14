@@ -22,6 +22,7 @@ import com.fastconv.android.data.encodeFxDraft
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.toWorkspaceRunState
 import com.fastconv.android.ui.convert.ConversionExecutionDriver
+import com.fastconv.android.ui.convert.StartRejection
 import com.fastconv.android.ui.convert.isActive
 import com.fastconv.android.ui.convert.request
 import com.fastconv.android.ui.sheets.EncodeBackend
@@ -89,6 +90,10 @@ class StackViewModel(
     private val startBlocked = MutableStateFlow(false)
     val startBlockedState: StateFlow<Boolean> = startBlocked
 
+    /** True when the start failed for a reason other than a busy service. */
+    private val startFailed = MutableStateFlow(false)
+    val startFailedState: StateFlow<Boolean> = startFailed
+
     /**
      * A user-picked target always wins; until then the automatic target keeps
      * following both the save-location settings and the output format (a video
@@ -104,6 +109,12 @@ class StackViewModel(
      * stale process-death state (the same rule as the target above).
      */
     private var optionsEditedByUser = false
+
+    /** A local Start/reset changed dismissal; a delayed draft must not undo it. */
+    private var dismissalEditedByUser = false
+
+    /** A local list edit wins over a delayed draft restore. */
+    private var itemsEditedByUser = false
 
     private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
 
@@ -246,7 +257,7 @@ class StackViewModel(
 
     private suspend fun restoreDraft(store: WorkspaceDraftStore) {
         val draft = store.stackDraft.first() ?: return
-        if (draft.items.isNotEmpty() && items.value.isEmpty()) {
+        if (draft.items.isNotEmpty() && items.value.isEmpty() && !itemsEditedByUser) {
             items.value = draft.items.map { StackItem(it.uri, it.displayName) }
         }
         if (draft.targetUri != null && !pickedTarget.value) {
@@ -288,7 +299,7 @@ class StackViewModel(
                 fx = draft.fx.decodeFxDraft(),
             )
         }
-        runDismissed.value = draft.dismissed
+        if (!dismissalEditedByUser) runDismissed.value = draft.dismissed
     }
 
     /** Runs picker work in the ViewModel scope so rotation cannot drop it. */
@@ -308,7 +319,10 @@ class StackViewModel(
                 true
             }
         }
-        if (accepted.isNotEmpty()) items.update { it + accepted }
+        if (accepted.isNotEmpty()) {
+            items.update { it + accepted }
+            itemsEditedByUser = true
+        }
         return accepted
     }
 
@@ -326,22 +340,26 @@ class StackViewModel(
         val moved = reordered.removeAt(from)
         reordered.add(to, moved)
         items.value = reordered
+        itemsEditedByUser = true
         return true
     }
 
     fun sortAscending() {
         if (state.value.run.isRunning) return
         items.update { it.sortedWith(itemOrder(true)) }
+        itemsEditedByUser = true
     }
 
     fun sortDescending() {
         if (state.value.run.isRunning) return
         items.update { it.sortedWith(itemOrder(false)) }
+        itemsEditedByUser = true
     }
 
     fun reverse() {
         if (state.value.run.isRunning) return
         items.update { it.reversed() }
+        itemsEditedByUser = true
     }
 
     fun remove(id: String): Boolean {
@@ -349,12 +367,14 @@ class StackViewModel(
         val current = items.value
         if (current.none { it.id == id }) return false
         items.value = current.filterNot { it.id == id }
+        itemsEditedByUser = true
         return true
     }
 
     fun clear() {
         if (state.value.run.isRunning) return
         items.value = emptyList()
+        itemsEditedByUser = true
     }
 
     fun setTarget(uri: String) {
@@ -441,20 +461,28 @@ class StackViewModel(
     fun start(): Boolean {
         val request = buildRequest(state.value) ?: return false
         runDismissed.value = false
+        dismissalEditedByUser = true
         val started = if (driver != null) driver.start(request) else coordinator.submit(request)
-        startBlocked.value = !started
+        // A refused start is either "someone else is running" (wait) or a
+        // real failure to start the service (show an error, not a busy hint).
+        val failed = !started && driver?.startRejection() == StartRejection.Failed
+        startBlocked.value = !started && !failed
+        startFailed.value = failed
         return started
     }
 
     fun cancel(): Boolean {
         startBlocked.value = false
+        startFailed.value = false
         return if (driver != null) driver.cancel() else coordinator.cancel()
     }
 
     /** Clears a terminal result so the card disappears before the next run. */
     fun resetRun() {
         runDismissed.value = true
+        dismissalEditedByUser = true
         startBlocked.value = false
+        startFailed.value = false
         coordinator.resetIfTerminal()
     }
 

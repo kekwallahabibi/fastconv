@@ -21,6 +21,7 @@ import com.fastconv.android.data.workspaceDraftDataStore
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.common.toWorkspaceRunState
 import com.fastconv.android.ui.convert.ConversionExecutionDriver
+import com.fastconv.android.ui.convert.StartRejection
 import com.fastconv.android.ui.convert.isActive
 import com.fastconv.android.ui.convert.request
 import java.io.IOException
@@ -80,6 +81,10 @@ class FramesViewModel(
      */
     private val startBlocked = MutableStateFlow(false)
     val startBlockedState: StateFlow<Boolean> = startBlocked
+
+    /** True when the start failed for a reason other than a busy service. */
+    private val startFailed = MutableStateFlow(false)
+    val startFailedState: StateFlow<Boolean> = startFailed
 
     /**
      * A user-picked folder always wins over the automatic default. A flow, not
@@ -313,12 +318,17 @@ class FramesViewModel(
         val request = buildRequest(state.value) ?: return false
         runDismissed.value = false
         val started = if (driver != null) driver.start(request) else coordinator.submit(request)
-        startBlocked.value = !started
+        // A refused start is either "someone else is running" (wait) or a
+        // real failure to start the service (show an error, not a busy hint).
+        val failed = !started && driver?.startRejection() == StartRejection.Failed
+        startBlocked.value = !started && !failed
+        startFailed.value = failed
         return started
     }
 
     fun cancel(): Boolean {
         startBlocked.value = false
+        startFailed.value = false
         return if (driver != null) driver.cancel() else coordinator.cancel()
     }
 
@@ -326,6 +336,7 @@ class FramesViewModel(
     fun resetRun() {
         runDismissed.value = true
         startBlocked.value = false
+        startFailed.value = false
         coordinator.resetIfTerminal()
     }
 
