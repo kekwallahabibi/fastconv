@@ -179,8 +179,7 @@ fn push_sanitized_token(out: &mut String, token: &str) {
 /// Android's private `/data/user/` or `/data/data/` app storage. A user-chosen
 /// path that merely contains a `cache` component stays fully visible.
 fn internal_path_name(token: &str) -> Option<&str> {
-    if let Some(staging) = token.find("fastconv-staging") {
-        let tail = token.get(staging.saturating_add("fastconv-staging".len())..)?;
+    if let Some(tail) = staging_tail(token) {
         let name = tail
             .rsplit('/')
             .find(|part| !part.is_empty())
@@ -197,6 +196,21 @@ fn internal_path_name(token: &str) -> Option<&str> {
         return last_path_segment(token);
     }
     None
+}
+
+/// Returns the path after a complete `fastconv-staging` directory component.
+///
+/// A filename such as `my-fastconv-staging-notes.png` merely contains the
+/// text, so it must not be treated as an internal staging path.
+fn staging_tail(token: &str) -> Option<&str> {
+    const COMPONENT: &str = "fastconv-staging";
+    token.match_indices(COMPONENT).find_map(|(index, _)| {
+        let starts_component = index == 0 || token.get(..index)?.ends_with('/');
+        let end = index.checked_add(COMPONENT.len())?;
+        let tail = token.get(end..)?;
+        let ends_component = tail.is_empty() || tail.starts_with('/');
+        (starts_component && ends_component).then_some(tail)
+    })
 }
 
 fn last_path_segment(token: &str) -> Option<&str> {
@@ -795,14 +809,19 @@ fn audio_codec_label(
     format: fastconv_domain::AudioInputFormat,
     stream: fastconv_domain::AudioStreamInfo,
 ) -> String {
+    let bits = stream.bits_per_sample().map_or(16, NonZeroU16::get);
     match format {
-        fastconv_domain::AudioInputFormat::Wav | fastconv_domain::AudioInputFormat::Aiff => {
-            let bits = stream.bits_per_sample().map_or(16, NonZeroU16::get);
-            match stream.sample_format() {
-                fastconv_domain::AudioSampleFormat::Float => format!("pcm_f{bits}le"),
-                fastconv_domain::AudioSampleFormat::Int => format!("pcm_s{bits}le"),
-            }
-        }
+        fastconv_domain::AudioInputFormat::Wav => match stream.sample_format() {
+            fastconv_domain::AudioSampleFormat::Float => format!("pcm_f{bits}le"),
+            fastconv_domain::AudioSampleFormat::Int => format!("pcm_s{bits}le"),
+        },
+        // AIFF is big-endian by default but AIFF-C can signal little-endian
+        // PCM, and the stream metadata carries no byte order: use a
+        // non-specific label instead of claiming one.
+        fastconv_domain::AudioInputFormat::Aiff => match stream.sample_format() {
+            fastconv_domain::AudioSampleFormat::Float => format!("pcm_f{bits}"),
+            fastconv_domain::AudioSampleFormat::Int => format!("pcm_s{bits}"),
+        },
         other => other.to_string(),
     }
 }
@@ -1683,6 +1702,20 @@ mod tests {
             backend: HardwareBackend::Gpu(GpuBackend::MediaCodec),
         });
         assert!(matches!(err, FfiError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn staging_redaction_matches_a_complete_directory_component() {
+        use super::{collapse_internal_paths, internal_path_name};
+        assert_eq!(
+            internal_path_name("/cache/fastconv-staging/input-holiday.mp4"),
+            Some("holiday.mp4")
+        );
+        assert_eq!(internal_path_name("my-fastconv-staging-notes.png"), None);
+        assert_eq!(
+            collapse_internal_paths("open '/tmp/fastconv-staging/output-clip.mkv' failed"),
+            "open 'clip.mkv' failed"
+        );
     }
 
     #[test]
