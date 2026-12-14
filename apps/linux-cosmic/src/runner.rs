@@ -32,7 +32,7 @@ use crate::options::{
 pub fn budget_readout() -> String {
     let budget = ResourceBudget::desktop_default();
     format!(
-        "Desktop budget · {} heavy image workers · {} video workers · {} MiB scratch",
+        "Image workers {} · Video workers {} · Scratch {} MiB",
         budget.max_heavy_image_workers().get(),
         budget.max_cpu_video_file_workers().get(),
         budget.max_scratch_bytes().get() / 1_048_576,
@@ -698,7 +698,7 @@ fn has_transcode_flags(
 fn execution_summary(request: &JobRequest, backend: HardwareBackend) -> ExecutionSummary {
     ExecutionSummary {
         output: request.target.clone(),
-        backend: backend.to_string(),
+        backend: crate::model::backend_display(backend),
     }
 }
 
@@ -2135,5 +2135,40 @@ mod tests {
             AudioSpeedMode::Resample
         );
         Ok(())
+    }
+
+    #[test]
+    fn completion_backend_uses_gui_casing() {
+        let request = JobRequest::default();
+        assert_eq!(
+            execution_summary(&request, HardwareBackend::Cpu).backend,
+            "CPU"
+        );
+        assert_eq!(
+            execution_summary(&request, HardwareBackend::Gpu(GpuBackend::Nvenc)).backend,
+            "NVENC"
+        );
+        assert_eq!(
+            execution_summary(&request, HardwareBackend::Gpu(GpuBackend::Vaapi)).backend,
+            "VA-API"
+        );
+        // The domain's lowercase debug form never reaches the user.
+        for backend in [
+            HardwareBackend::Cpu,
+            HardwareBackend::Gpu(GpuBackend::Nvenc),
+        ] {
+            let label = execution_summary(&request, backend).backend;
+            assert!(!label.contains("gpu:"));
+            assert_ne!(label, label.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn budget_readout_uses_plain_worker_wording() {
+        let readout = budget_readout();
+        assert!(readout.contains("Image workers"));
+        assert!(readout.contains("Video workers"));
+        assert!(readout.contains("MiB"));
+        assert!(!readout.contains("heavy image workers"));
     }
 }

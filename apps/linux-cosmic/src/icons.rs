@@ -112,7 +112,7 @@ pub const CLEAR: &[u8] = b"
   <path d='M16.5 5.5 19 8' stroke='currentColor' stroke-width='1.4' stroke-linecap='round'/>
 </svg>";
 
-/// FX drawer toggle: sliders.
+/// Encoding drawer toggle: sliders.
 pub const SLIDERS: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
   <path d='M4 6h16M4 12h16M4 18h16' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'/>
@@ -121,16 +121,28 @@ pub const SLIDERS: &[u8] = b"
   <circle cx='8' cy='18' r='2.2' fill='currentColor'/>
 </svg>";
 
-/// Chevron down (drawer open state).
-pub const CHEVRON_DOWN: &[u8] = b"
+/// FX drawer toggle: a wand with sparkles, deliberately distinct from the
+/// Encoding sliders so the two drawer buttons never read as the same control.
+pub const FX: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
-  <path d='m6 9 6 6 6-6' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>
+  <path d='M4.5 19.5 15 9' stroke='currentColor' stroke-width='3' stroke-linecap='round'/>
+  <path d='M17.5 4.5 18.5 7 21 8 18.5 9 17.5 11.5 16.5 9 14 8 16.5 7z' fill='currentColor'/>
+  <path d='M7.5 3.5v3M6 5h3M19.5 15.5v2.5M18.25 16.75h2.5' stroke='currentColor' stroke-width='1.4' stroke-linecap='round'/>
 </svg>";
 
-/// Chevron up (drawer closed state).
-pub const CHEVRON_UP: &[u8] = b"
+/// Active conversion: a rotating arrow ring, replacing the queued clock so a
+/// running row never looks like a waiting one.
+pub const RUNNING: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
-  <path d='m6 15 6-6 6 6' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>
+  <path d='M20 12a8 8 0 1 1-2.34-5.66' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/>
+  <path d='M20.5 4v5h-5' stroke='currentColor' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>
+</svg>";
+
+/// Open a folder in the desktop file manager.
+pub const FOLDER_OPEN: &[u8] = b"
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
+  <path d='M3.5 7.5a2 2 0 0 1 2-2h3.7l2 2.4h6.3a2 2 0 0 1 2 2v1.6' stroke='currentColor' stroke-width='1.6' stroke-linejoin='round'/>
+  <path d='M3.2 11.3a1.4 1.4 0 0 1 1.36-1.7h15.9a1.4 1.4 0 0 1 1.36 1.73l-1.7 7.2a2 2 0 0 1-1.95 1.55H5.83a2 2 0 0 1-1.95-1.55z' stroke='currentColor' stroke-width='1.6' stroke-linejoin='round'/>
 </svg>";
 
 /// Solid rounded boomerang chevron pointing down (Stack "move later").
@@ -144,12 +156,6 @@ pub const CHEVRON_SOLID_DOWN: &[u8] = b"
 pub const CHEVRON_SOLID_UP: &[u8] = b"
 <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
   <path d='M4.7 15.7Q6.5 17.5 8.3 15.7L12 12L15.7 15.7Q17.5 17.5 19.3 15.7Q21.1 13.9 19.3 12.1L13.9 6.7Q12 4.9 10.1 6.7L4.7 12.1Q2.9 13.9 4.7 15.7Z' fill='currentColor'/>
-</svg>";
-
-/// Tapered rounded-diamond separator for the resizable column headers.
-pub const COLUMN_SEPARATOR: &[u8] = b"
-<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'>
-  <path d='M12 2.6c.75 0 1.45.4 1.85 1.05 1.45 2.4 2.15 5.2 2.15 8.35s-.7 5.95-2.15 8.35a2.1 2.1 0 0 1-3.7 0c-1.45-2.4-2.15-5.2-2.15-8.35s.7-5.95 2.15-8.35A2.1 2.1 0 0 1 12 2.6Z' fill='currentColor'/>
 </svg>";
 
 /// CPU badge icon: chip with pins.
@@ -205,11 +211,11 @@ pub const ALL: &[&[u8]] = &[
     REMOVE,
     CLEAR,
     SLIDERS,
-    CHEVRON_DOWN,
-    CHEVRON_UP,
+    FX,
+    RUNNING,
+    FOLDER_OPEN,
     CHEVRON_SOLID_DOWN,
     CHEVRON_SOLID_UP,
-    COLUMN_SEPARATOR,
     CPU,
     GPU,
     CHECK,
@@ -237,8 +243,21 @@ mod tests {
         assert!(ALL.contains(&CHECK));
         assert!(ALL.contains(&STATUS_X));
         assert!(ALL.contains(&CLOCK));
+        assert!(ALL.contains(&RUNNING));
         assert_ne!(CHECK, STATUS_X);
         assert_ne!(CHECK, CLOCK);
+        assert_ne!(RUNNING, CLOCK, "a running row must not reuse the clock");
+        assert_ne!(RUNNING, STATUS_X);
+    }
+
+    #[test]
+    fn drawer_and_folder_icons_are_registered_and_distinct() {
+        assert!(ALL.contains(&SLIDERS));
+        assert!(ALL.contains(&FX));
+        assert!(ALL.contains(&FOLDER_OPEN));
+        assert_ne!(FX, SLIDERS, "Encoding and FX need distinct drawer icons");
+        assert_ne!(FX, FOLDER_OPEN);
+        assert_ne!(FOLDER_OPEN, OUTPUT);
     }
 
     /// The `d` attribute of an icon's single path, for shape invariants.
@@ -287,7 +306,7 @@ mod tests {
 
     #[test]
     fn table_icons_are_registered_filled_and_distinct() {
-        for icon in [COLUMN_SEPARATOR, CHEVRON_SOLID_DOWN, CHEVRON_SOLID_UP] {
+        for icon in [CHEVRON_SOLID_DOWN, CHEVRON_SOLID_UP] {
             assert!(ALL.contains(&icon), "every icon must be registered in ALL");
             let text = core::str::from_utf8(icon).unwrap_or("");
             assert!(
@@ -300,8 +319,6 @@ mod tests {
             );
         }
         assert_ne!(CHEVRON_SOLID_DOWN, CHEVRON_SOLID_UP);
-        assert_ne!(CHEVRON_SOLID_DOWN, COLUMN_SEPARATOR);
-        assert_ne!(CHEVRON_SOLID_UP, COLUMN_SEPARATOR);
     }
 
     #[test]

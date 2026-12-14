@@ -10,3 +10,7 @@ Icon=com.fastconv.Fastconv
 Terminal=false
 Categories=AudioVideo;AudioVideoEditing;
 StartupNotify=true
+# iced_winit sets WM_CLASS(instance) = WM_CLASS(class) = application_id on X11,
+# so the desktop entry must name that class explicitly or the WM shows the
+# window and the launcher as two separate entries.
+StartupWMClass=com.fastconv.Fastconv

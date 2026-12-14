@@ -238,6 +238,15 @@ mod tests {
     }
 
     #[test]
+    fn desktop_entry_matches_the_application_id() {
+        let entry = include_str!("../assets/com.fastconv.Fastconv.desktop");
+        assert!(entry.contains("Icon=com.fastconv.Fastconv"));
+        // iced gives X11 the same id as WM_CLASS instance and class; the entry
+        // must name that class or the taskbar shows a duplicate launcher.
+        assert!(entry.contains("StartupWMClass=com.fastconv.Fastconv"));
+    }
+
+    #[test]
     fn decode_failures_are_cached_not_discarded() {
         static BAD: OnceLock<Result<Raster, String>> = OnceLock::new();
         assert!(cached_raster(b"not a png", &BAD).is_none());

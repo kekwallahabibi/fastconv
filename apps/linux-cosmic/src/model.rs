@@ -363,20 +363,73 @@ impl HardwareProbeReport {
     }
 }
 
-/// Human-readable byte count using binary units, with no floating point.
+/// Human-readable byte count using binary units with one decimal place, so a
+/// 15.6 GiB machine never rounds to a misleading "16 GiB".
 #[must_use]
-fn format_memory(bytes: NonZeroU64) -> String {
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "memory readout only; byte counts are far below the f64 exact-integer limit in practice and the display keeps one decimal"
+)]
+pub fn format_memory(bytes: NonZeroU64) -> String {
     let value = bytes.get();
     if value < 1024 {
         return format!("{value} B");
     }
-    if value < 1024 * 1024 {
-        return format!("{} KiB", value / 1024);
+    let kib = value as f64 / 1024.0;
+    if kib < 1024.0 {
+        return format!("{kib:.1} KiB");
     }
-    if value < 1024 * 1024 * 1024 {
-        return format!("{} MiB", value / (1024 * 1024));
+    let mib = kib / 1024.0;
+    if mib < 1024.0 {
+        return format!("{mib:.1} MiB");
     }
-    format!("{} GiB", value / (1024 * 1024 * 1024))
+    format!("{:.1} GiB", mib / 1024.0)
+}
+
+/// GUI label for a resolved hardware backend: consistent `CPU` / `NVENC` /
+/// `VA-API` casing in every completion message instead of the domain's
+/// lowercase `cpu` / `gpu:nvenc` debug form.
+#[must_use]
+pub fn backend_display(backend: HardwareBackend) -> String {
+    match backend {
+        HardwareBackend::Cpu => BackendChoice::Cpu.label().to_owned(),
+        HardwareBackend::Gpu(gpu) => match gpu {
+            GpuBackend::Nvenc => BackendChoice::Nvenc.label().to_owned(),
+            GpuBackend::Vaapi => BackendChoice::Vaapi.label().to_owned(),
+            GpuBackend::Qsv => BackendChoice::Qsv.label().to_owned(),
+            GpuBackend::Amf => BackendChoice::Amf.label().to_owned(),
+            GpuBackend::VideoToolbox => BackendChoice::VideoToolbox.label().to_owned(),
+            GpuBackend::Vulkan => BackendChoice::Vulkan.label().to_owned(),
+            GpuBackend::MediaCodec => BackendChoice::MediaCodec.label().to_owned(),
+            GpuBackend::V4l2 => BackendChoice::V4l2.label().to_owned(),
+        },
+    }
+}
+
+/// Human-readable boolean for option pickers and summaries.
+#[must_use]
+pub const fn yes_no(value: bool) -> &'static str {
+    if value { "Yes" } else { "No" }
+}
+
+/// Pick-list entry for a boolean option: displays `Yes` / `No` instead of the
+/// lowercase Rust literals `true` / `false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoolChoice(pub bool);
+
+impl BoolChoice {
+    pub const ALL: [Self; 2] = [Self(false), Self(true)];
+
+    #[must_use]
+    pub const fn value(self) -> bool {
+        self.0
+    }
+}
+
+impl fmt::Display for BoolChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(yes_no(self.0))
+    }
 }
 
 /// Media classification of a queued job.
@@ -1086,8 +1139,13 @@ impl JobEntry {
 }
 
 /// Average rendered width of one glyph, as a fraction of the font size.
-/// Proportional sans fonts average slightly over half an em for mixed text.
-const AVG_GLYPH_WIDTH: f32 = 0.6;
+/// Proportional sans fonts average just over half an em for mixed text; a
+/// slightly conservative 0.55 keeps the estimate from truncating early.
+const AVG_GLYPH_WIDTH: f32 = 0.55;
+
+/// Single-character ellipsis used by every truncation, so no cell mixes ASCII
+/// `...` with the Unicode marker.
+pub const ELLIPSIS: char = '…';
 
 /// Replace line breaks so a table cell stays strictly single-line.
 fn sanitize_newlines(input: &str) -> String {
@@ -1098,7 +1156,7 @@ fn sanitize_newlines(input: &str) -> String {
 }
 
 /// Truncate to at most `max_chars` characters, keeping both a readable prefix
-/// and suffix around a `...` marker (e.g. `k3b_aud..._04.wav`).
+/// and suffix around a `…` marker (e.g. `k3b_aud…_04.wav`).
 ///
 /// UTF-8 safe (operates on chars, not bytes) and single-line (newlines become
 /// spaces). An empty string is returned for a zero budget.
@@ -1111,9 +1169,9 @@ pub fn truncate_middle(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         return input;
     }
-    let keep = max_chars.saturating_sub(3);
+    let keep = max_chars.saturating_sub(1);
     if keep == 0 {
-        return input.chars().take(max_chars).collect();
+        return ELLIPSIS.to_string();
     }
     let head = keep.div_ceil(2);
     let tail = keep - head;
@@ -1122,7 +1180,7 @@ pub fn truncate_middle(input: &str, max_chars: usize) -> String {
         .chars()
         .skip(input.chars().count().saturating_sub(tail))
         .collect();
-    format!("{prefix}...{suffix}")
+    format!("{prefix}{ELLIPSIS}{suffix}")
 }
 
 /// Truncate to at most `max_chars` characters by cutting the end.
@@ -1138,11 +1196,11 @@ pub fn truncate_end(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         return input;
     }
-    if max_chars <= 3 {
-        return input.chars().take(max_chars).collect();
+    if max_chars <= 1 {
+        return ELLIPSIS.to_string();
     }
-    let head: String = input.chars().take(max_chars - 3).collect();
-    format!("{head}...")
+    let head: String = input.chars().take(max_chars - 1).collect();
+    format!("{head}{ELLIPSIS}")
 }
 
 /// Character budget for a fixed pixel width, based on the average glyph width.
@@ -1344,7 +1402,7 @@ mod tests {
     fn truncate_middle_keeps_prefix_and_suffix() {
         assert_eq!(
             truncate_middle("k3b_audio_track_04.wav", 17),
-            "k3b_aud..._04.wav"
+            "k3b_audi…k_04.wav"
         );
         assert_eq!(truncate_middle("short.png", 17), "short.png");
         assert_eq!(truncate_middle("short.png", 9), "short.png");
@@ -1355,10 +1413,10 @@ mod tests {
         let unicode = "日本語のファイル名.mp4";
         let middle = truncate_middle(unicode, 8);
         assert_eq!(middle.chars().count(), 8);
-        assert_eq!(middle, "日本語...p4");
+        assert_eq!(middle, "日本語の…mp4");
         let end = truncate_end(unicode, 6);
         assert_eq!(end.chars().count(), 6);
-        assert!(end.ends_with("..."));
+        assert!(end.ends_with('…'));
 
         assert_eq!(truncate_middle("a\nb\rc", 10), "a b c");
         assert_eq!(truncate_end("a\nb", 10), "a b");
@@ -1368,22 +1426,84 @@ mod tests {
     fn truncation_handles_tiny_and_zero_budgets() {
         assert_eq!(truncate_middle("anything", 0), "");
         assert_eq!(truncate_end("anything", 0), "");
-        assert_eq!(truncate_middle("anything", 2), "an");
-        assert_eq!(truncate_end("anything", 2), "an");
-        assert_eq!(truncate_end("anything", 3), "any");
-        assert_eq!(truncate_middle("anything", 4), "a...");
+        assert_eq!(truncate_middle("anything", 2), "a…");
+        assert_eq!(truncate_end("anything", 2), "a…");
+        assert_eq!(truncate_end("anything", 3), "an…");
+        assert_eq!(truncate_middle("anything", 4), "an…g");
+    }
+
+    #[test]
+    fn truncation_uses_the_unicode_ellipsis_only() {
+        for text in [
+            truncate_middle("some very long filename.png", 10),
+            truncate_end("some very long filename.png", 10),
+        ] {
+            assert!(text.contains('…'), "expected the Unicode ellipsis: {text}");
+            assert!(!text.contains("..."), "ASCII dots must not remain: {text}");
+        }
     }
 
     #[test]
     fn character_budget_is_width_aware_and_nan_safe() {
-        // 12 px font, 0.6 em glyph width -> 7.2 px per char.
-        assert_eq!(max_chars_for_width(100.0, 12.0, 16.0), 11);
+        // 12 px font, 0.55 em glyph width -> 6.6 px per char.
+        assert_eq!(max_chars_for_width(100.0, 12.0, 16.0), 12);
         assert_eq!(max_chars_for_width(0.0, 12.0, 16.0), 1);
         assert_eq!(max_chars_for_width(100.0, 0.0, 0.0), 1);
         assert_eq!(max_chars_for_width(f32::NAN, 12.0, 0.0), 1);
         assert_eq!(max_chars_for_width(f32::INFINITY, 12.0, 0.0), 1);
         assert_eq!(max_chars_for_width(100.0, f32::NAN, 0.0), 1);
-        assert_eq!(max_chars_for_width(100.0, 12.0, f32::NAN), 13);
+        assert_eq!(max_chars_for_width(100.0, 12.0, f32::NAN), 15);
+    }
+
+    #[test]
+    fn memory_readout_keeps_one_decimal_and_binary_units() {
+        assert_eq!(format_memory(NonZeroU64::MIN), "1 B");
+        assert_eq!(
+            format_memory(NonZeroU64::new(1536).unwrap_or(NonZeroU64::MIN)),
+            "1.5 KiB"
+        );
+        let gib = 16 * 1024 * 1024 * 1024_u64 - 400 * 1024 * 1024;
+        assert_eq!(
+            format_memory(NonZeroU64::new(gib).unwrap_or(NonZeroU64::MIN)),
+            "15.6 GiB"
+        );
+    }
+
+    #[test]
+    fn backend_display_unifies_casing() {
+        assert_eq!(backend_display(HardwareBackend::Cpu), "CPU");
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Nvenc)),
+            "NVENC"
+        );
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Vaapi)),
+            "VA-API"
+        );
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Qsv)),
+            "QSV"
+        );
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Vulkan)),
+            "Vulkan"
+        );
+        assert!(!backend_display(HardwareBackend::Gpu(GpuBackend::Nvenc)).contains("gpu:"));
+    }
+
+    #[test]
+    fn bool_choice_displays_yes_and_no() {
+        assert_eq!(BoolChoice::ALL.len(), 2);
+        assert_eq!(BoolChoice(false).to_string(), "No");
+        assert_eq!(BoolChoice(true).to_string(), "Yes");
+        assert_eq!(yes_no(false), "No");
+        assert_eq!(yes_no(true), "Yes");
+        // No lowercase Rust literal survives.
+        for choice in BoolChoice::ALL {
+            let text = choice.to_string();
+            assert_ne!(text, "true");
+            assert_ne!(text, "false");
+        }
     }
 
     #[test]

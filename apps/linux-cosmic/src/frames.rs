@@ -44,6 +44,50 @@ pub const OUTPUT_FORMATS: [ImageOutputFormat; 12] = [
     ImageOutputFormat::Heic,
 ];
 
+/// Display wrapper for a Frames output format: `PNG`, `JPEG`, `WebP`, matching
+/// the Convert and Stack labels instead of the domain's lowercase extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatChoice(pub ImageOutputFormat);
+
+impl FormatChoice {
+    /// Every choice in display order.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        OUTPUT_FORMATS.iter().copied().map(Self).collect()
+    }
+
+    /// The underlying domain format.
+    #[must_use]
+    pub const fn format(self) -> ImageOutputFormat {
+        self.0
+    }
+}
+
+impl std::fmt::Display for FormatChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(format_label(self.0))
+    }
+}
+
+/// Stable, properly cased label of one still-image output format.
+#[must_use]
+pub const fn format_label(format: ImageOutputFormat) -> &'static str {
+    match format {
+        ImageOutputFormat::Png => "PNG",
+        ImageOutputFormat::Jpeg => "JPEG",
+        ImageOutputFormat::Webp => "WebP",
+        ImageOutputFormat::Qoi => "QOI",
+        ImageOutputFormat::Bmp => "BMP",
+        ImageOutputFormat::Tiff => "TIFF",
+        ImageOutputFormat::Jxl => "JXL",
+        ImageOutputFormat::Avif => "AVIF",
+        ImageOutputFormat::Gif => "GIF",
+        ImageOutputFormat::Ico => "ICO",
+        ImageOutputFormat::Pnm => "PNM",
+        ImageOutputFormat::Heic => "HEIC",
+    }
+}
+
 /// How frames are picked from a source. Mirrors `--fps` / `--every`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SelectionChoice {
@@ -553,7 +597,7 @@ impl FramesDraft {
                 if !supports_lossless(self.format) {
                     return Err(format!(
                         "{} does not accept lossless output; choose a lossless-capable format",
-                        self.format
+                        format_label(self.format)
                     ));
                 }
                 if !self.quality.trim().is_empty() {
@@ -565,7 +609,7 @@ impl FramesDraft {
                 if !supports_lossy(self.format) {
                     return Err(format!(
                         "{} is lossless-only and does not accept a quality factor",
-                        self.format
+                        format_label(self.format)
                     ));
                 }
                 let raw = self.quality.trim();
@@ -943,13 +987,13 @@ impl FramesCompletion {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "Extracted {} frame(s) [{}x{} | .{}] into {}: {:.2} MB in {} ms ({:.2} fps)",
+            "Extracted {} frame(s) [{}x{} | {}] into {}: {:.2} MiB in {} ms ({:.2} FPS)",
             self.frames_extracted,
             self.width,
             self.height,
-            self.format,
+            format_label(self.format),
             self.output_dir.display(),
-            u64_to_f64(self.bytes) / 1_000_000.0,
+            u64_to_f64(self.bytes) / 1_048_576.0,
             self.elapsed_ms,
             self.fps
         )
@@ -1650,5 +1694,38 @@ mod tests {
                 .iter()
                 .any(|error| error.field == FramesField::Threads)
         );
+    }
+
+    #[test]
+    fn format_labels_are_capitalized_and_summary_uses_mib_and_fps() {
+        assert_eq!(format_label(ImageOutputFormat::Png), "PNG");
+        assert_eq!(format_label(ImageOutputFormat::Jpeg), "JPEG");
+        assert_eq!(format_label(ImageOutputFormat::Webp), "WebP");
+        assert_eq!(format_label(ImageOutputFormat::Gif), "GIF");
+        let choices = FormatChoice::all();
+        assert_eq!(choices.len(), OUTPUT_FORMATS.len());
+        assert_eq!(choices[0].to_string(), "PNG");
+        assert_eq!(choices[2].to_string(), "WebP");
+        // No lowercase extension leaks into a picker label.
+        for choice in choices {
+            assert_ne!(choice.to_string(), choice.format().extension());
+        }
+
+        let completion = FramesCompletion {
+            frames_extracted: 4,
+            width: 64,
+            height: 32,
+            format: ImageOutputFormat::Png,
+            output_dir: PathBuf::from("/tmp/frames"),
+            bytes: 1_048_576,
+            elapsed_ms: 500,
+            fps: 8.0,
+        };
+        let summary = completion.summary();
+        assert!(summary.contains("PNG"));
+        assert!(summary.contains("MiB"));
+        assert!(summary.contains("FPS"));
+        assert!(!summary.contains(" MB"));
+        assert!(!summary.contains(" fps"));
     }
 }

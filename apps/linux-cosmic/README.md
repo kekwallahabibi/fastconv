@@ -96,6 +96,9 @@ Mirrors `fastconv stack` exactly:
 cargo build --release
 cargo run --release
 
+# Queue files or folders on launch (same bounded intake as a drop)
+cargo run --release -- video.mp4 photos/ audio.flac
+
 # Native NVENC path (requires an encoding-capable GPU and the pipeline's
 # `nvenc` feature; the GUI never silently falls back to CPU):
 cargo run --release --bin fastconv-cosmic --features nvenc
@@ -123,7 +126,9 @@ PNG cannot be decoded; a failed taskbar icon decode leaves the window icon
 unset. Wayland ignores a winit window icon: the compositor matches the
 taskbar entry by the `com.fastconv.Fastconv` application ID set in
 `window_settings()`, so the desktop entry and icon file must use that same
-name.
+name. On X11, iced passes that one ID as both the `WM_CLASS` instance and
+class, so the desktop entry declares `StartupWMClass=com.fastconv.Fastconv`
+to keep the window and its launcher a single taskbar entry.
 
 File dialogs use the XDG Desktop Portal (`rfd` with `xdg-portal`, no GTK C
 dependencies). Drag-and-drop is supported via Wayland/X11 window events.

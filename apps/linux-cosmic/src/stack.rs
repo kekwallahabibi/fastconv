@@ -727,9 +727,11 @@ impl StackDraft {
             })?;
         let elapsed = started.elapsed();
         let backend = match (report.backend(), report.hardware_device()) {
-            (HardwareBackend::Cpu, _) => "cpu".to_owned(),
-            (backend, Some(device)) => format!("{backend} on {device}"),
-            (backend, None) => backend.to_string(),
+            (HardwareBackend::Cpu, _) => crate::model::backend_display(HardwareBackend::Cpu),
+            (backend, Some(device)) => {
+                format!("{} on {device}", crate::model::backend_display(backend))
+            }
+            (backend, None) => crate::model::backend_display(backend),
         };
         Ok(StackCompletion {
             frames_encoded: report.frames_encoded().get(),
@@ -796,7 +798,7 @@ impl StackCompletion {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "Encoded {} frame(s) [{}x{} | .{} | {} | {} fps | {}] into {}: {:.2} MB in {} ms ({:.2} fps)",
+            "Encoded {} frame(s) [{}x{} | .{} | {} | {} FPS | {}] into {}: {:.2} MiB in {} ms ({:.2} FPS)",
             self.frames_encoded,
             self.width,
             self.height,
@@ -805,7 +807,7 @@ impl StackCompletion {
             self.fps,
             self.backend,
             self.target.display(),
-            u64_to_f64(self.bytes) / 1_000_000.0,
+            u64_to_f64(self.bytes) / 1_048_576.0,
             self.elapsed_ms,
             self.speed
         )
@@ -1396,5 +1398,28 @@ mod tests {
                 .iter()
                 .any(|error| error.field == StackField::Threads)
         );
+    }
+
+    #[test]
+    fn completion_summary_uses_fps_and_mib() {
+        let completion = StackCompletion {
+            frames_encoded: 10,
+            width: 320,
+            height: 240,
+            container: VideoContainerFormat::Gif,
+            codec: TargetVideoCodec::Gif,
+            fps: "15".to_owned(),
+            backend: "CPU".to_owned(),
+            target: PathBuf::from("/tmp/stack.gif"),
+            bytes: 2 * 1_048_576,
+            elapsed_ms: 1000,
+            speed: 10.0,
+        };
+        let summary = completion.summary();
+        assert!(summary.contains("FPS"));
+        assert!(summary.contains("MiB"));
+        assert!(summary.contains("CPU"));
+        assert!(!summary.contains(" fps"));
+        assert!(!summary.contains(" MB"));
     }
 }
