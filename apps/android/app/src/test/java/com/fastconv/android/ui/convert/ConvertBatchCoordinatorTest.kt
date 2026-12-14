@@ -118,8 +118,8 @@ class ConvertBatchCoordinatorTest {
         assertEquals(1920u, jobs[0].width)
         assertEquals(1080u, jobs[0].height)
         assertEquals(3u, jobs[0].streams)
-        // Defaults avoid no-op same-format targets (mp4 -> mkv, png -> jpeg).
-        assertEquals("mkv", jobs[0].targetFormat)
+        // Defaults avoid no-op same-format targets (mp4 -> mov, png -> jpeg).
+        assertEquals("mov", jobs[0].targetFormat)
         assertEquals(MediaKind.IMAGE, jobs[1].kind)
         assertEquals("jpeg", jobs[1].targetFormat)
         assertEquals(listOf("content://doc/clip.mp4", "content://doc/pic.png"), prober.calls)

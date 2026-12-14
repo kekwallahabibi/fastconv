@@ -104,6 +104,34 @@ class StackViewModel(
      */
     private var optionsEditedByUser = false
 
+    private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
+
+    // Declared before `init` so eager coroutines on Dispatchers.Main.immediate
+    // never observe an uninitialized `state` reference when draft restore completes.
+    val state: StateFlow<StackScreenState> = combine(
+        items,
+        target,
+        options,
+        conversionState,
+        runDismissed,
+    ) { currentItems, currentTarget, currentOptions, conversion, dismissed ->
+        StackScreenState(
+            items = currentItems,
+            options = currentOptions,
+            target = currentTarget,
+            run = visibleRunState(conversion, dismissed),
+            issues = currentOptions.validationIssues(
+                capabilities = capabilities,
+                hasSources = currentItems.isNotEmpty(),
+                hasTarget = currentTarget != null,
+            ),
+        )
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = StackScreenState(options = options.value),
+    )
+
     init {
         scope.launch {
             combine(outputSettings, options) { settings, opts -> settings to opts.format }
@@ -135,11 +163,6 @@ class StackViewModel(
         } else {
             restoredGate.complete(Unit)
         }
-    }
-
-    private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
-
-    init {
         // The blocked-start notice only makes sense while the competing run is
         // still active: clear it once the service goes idle or terminal. The
         // sawActive guard keeps an already-idle driver from clearing it before
@@ -152,30 +175,6 @@ class StackViewModel(
             }
         }
     }
-
-    val state: StateFlow<StackScreenState> = combine(
-        items,
-        target,
-        options,
-        conversionState,
-        runDismissed,
-    ) { currentItems, currentTarget, currentOptions, conversion, dismissed ->
-        StackScreenState(
-            items = currentItems,
-            options = currentOptions,
-            target = currentTarget,
-            run = visibleRunState(conversion, dismissed),
-            issues = currentOptions.validationIssues(
-                capabilities = capabilities,
-                hasSources = currentItems.isNotEmpty(),
-                hasTarget = currentTarget != null,
-            ),
-        )
-    }.stateIn(
-        scope = scope,
-        started = SharingStarted.Eagerly,
-        initialValue = StackScreenState(options = options.value),
-    )
 
     /**
      * Selectable outputs with no dead ends: video containers that have at

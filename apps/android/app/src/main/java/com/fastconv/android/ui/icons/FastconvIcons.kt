@@ -107,10 +107,10 @@ object FastconvIcons {
         icon("ErrorOutline") {
             path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
                 moveTo(12f, 3f)
-                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 21f, y1 = 12f)
-                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 12f, y1 = 21f)
-                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 3f, y1 = 12f)
-                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 12f, y1 = 3f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = 21f, y1 = 12f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = 12f, y1 = 21f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = 3f, y1 = 12f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = 12f, y1 = 3f)
                 close()
             }
             path(fill = SolidColor(Color.Black)) {
@@ -145,18 +145,29 @@ object FastconvIcons {
 
     val Tune: ImageVector by lazy {
         icon("Tune") {
+            // Material Tune sliders: three horizontal tracks broken by vertical
+            // thumb bars so the glyph never reads as a hamburger menu at 18dp.
             path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
-                moveTo(4f, 7f)
-                lineTo(20f, 7f)
-                moveTo(4f, 12f)
-                lineTo(20f, 12f)
-                moveTo(4f, 17f)
-                lineTo(20f, 17f)
-            }
-            path(fill = SolidColor(Color.Black)) {
-                knob(cx = 9f, cy = 7f)
-                knob(cx = 15f, cy = 12f)
-                knob(cx = 7f, cy = 17f)
+                moveTo(3f, 6f)
+                lineTo(7f, 6f)
+                moveTo(13f, 6f)
+                lineTo(21f, 6f)
+                moveTo(10f, 3.5f)
+                lineTo(10f, 8.5f)
+
+                moveTo(3f, 12f)
+                lineTo(13f, 12f)
+                moveTo(19f, 12f)
+                lineTo(21f, 12f)
+                moveTo(16f, 9.5f)
+                lineTo(16f, 14.5f)
+
+                moveTo(3f, 18f)
+                lineTo(5f, 18f)
+                moveTo(11f, 18f)
+                lineTo(21f, 18f)
+                moveTo(8f, 15.5f)
+                lineTo(8f, 20.5f)
             }
         }
     }
@@ -361,13 +372,6 @@ object FastconvIcons {
         moveTo(cx - 2f, cy)
         quadTo(cx, cy - 1.5f, cx + 2f, cy)
         quadTo(cx, cy + 1.5f, cx - 2f, cy)
-        close()
-    }
-
-    private fun androidx.compose.ui.graphics.vector.PathBuilder.knob(cx: Float, cy: Float) {
-        moveTo(cx - 1.5f, cy)
-        quadTo(cx, cy - 1.5f, cx + 1.5f, cy)
-        quadTo(cx, cy + 1.5f, cx - 1.5f, cy)
         close()
     }
 }

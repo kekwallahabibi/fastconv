@@ -120,7 +120,14 @@ object TargetFormatResolver {
             }
             else -> different
         }
-        if (pool.isNotEmpty()) return pool.first().id
+        if (pool.isNotEmpty()) {
+            // MP4 inputs frequently carry ISO BMFF edit-list preroll (e.g. AAC)
+            // that Matroska cannot represent; prefer MOV over MKV when available.
+            if (kind == MediaKind.VIDEO && "mp4" in sourceAliases) {
+                pool.firstOrNull { canonicalFormat(it.id) == "mov" }?.let { return it.id }
+            }
+            return pool.first().id
+        }
         // Only same-format options exist: keep the historic match behaviour.
         val match = candidates.firstNotNullOfOrNull { candidate ->
             options.firstOrNull { canonicalFormat(it.id) == candidate }

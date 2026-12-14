@@ -6,9 +6,10 @@ import androidx.compose.animation.core.snap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -101,10 +102,17 @@ fun ExpressiveSplitButton(
         color = containerColor,
         contentColor = contentColor,
         // heightIn, not a fixed height: at 2.0x font scale the label grows and
-        // must not be clipped by a hard 52dp box.
+        // must not be clipped by a hard 52dp box. IntrinsicSize.Min prevents
+        // fillMaxHeight() children from expanding the button to the full screen.
         modifier = modifier.heightIn(min = 52.dp),
     ) {
-        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+                .heightIn(min = 52.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -114,7 +122,7 @@ fun ExpressiveSplitButton(
                         role = Role.Button,
                         onClick = onClick,
                     )
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(

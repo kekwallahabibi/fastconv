@@ -7,6 +7,7 @@ import com.fastconv.android.testCapabilities
 import com.fastconv.android.ui.common.WorkspaceRunState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -248,6 +249,26 @@ class FramesViewModelTest {
         assertFalse(viewModel.start())
         assertTrue(viewModel.startBlockedState.value)
     }
+
+    @Test
+    fun `eager init on immediate dispatcher restores draft without null state crash`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+            com.fastconv.android.data.WorkspaceDraftStore(backing).saveFramesDraft(
+                com.fastconv.android.data.FramesDraft(format = "webp", quality = 64, cadence = "every:2"),
+            )
+            val viewModel = FramesViewModel(
+                RecordingExecutor(),
+                ::testBudget,
+                testCapabilities(),
+                backgroundScope,
+                draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+            )
+
+            assertEquals("webp", viewModel.state.value.options.format)
+            assertEquals(64.toUByte(), viewModel.state.value.options.quality)
+            assertEquals(FrameCadence.EveryN(2u), viewModel.state.value.options.cadence)
+        }
 
     private class BusyDriver : com.fastconv.android.ui.convert.ConversionExecutionDriver {
         private val mutable = kotlinx.coroutines.flow.MutableStateFlow<

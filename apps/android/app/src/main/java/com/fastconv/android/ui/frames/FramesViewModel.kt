@@ -90,6 +90,29 @@ class FramesViewModel(
      */
     private var optionsEditedByUser = false
 
+    private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
+
+    // Declared before `init` so eager coroutines on Dispatchers.Main.immediate
+    // never observe an uninitialized `state` reference when draft restore completes.
+    val state: StateFlow<FramesScreenState> = combine(
+        source,
+        outputDirectory,
+        options,
+        conversionState,
+        runDismissed,
+    ) { currentSource, currentOutput, currentOptions, conversion, dismissed ->
+        FramesScreenState(
+            source = currentSource,
+            outputDirectory = currentOutput,
+            options = currentOptions,
+            run = visibleRunState(conversion, dismissed),
+        )
+    }.stateIn(
+        scope = scope,
+        started = SharingStarted.Eagerly,
+        initialValue = FramesScreenState(options = options.value),
+    )
+
     init {
         // Follow the default save location until the user picks a folder.
         // Always recompute while auto: the StateFlow seed emission used to
@@ -123,11 +146,6 @@ class FramesViewModel(
         } else {
             restoredGate.complete(Unit)
         }
-    }
-
-    private val conversionState: StateFlow<ConversionState> = driver?.state ?: coordinator.state
-
-    init {
         // The blocked-start notice only makes sense while the competing run is
         // still active: clear it once the service goes idle or terminal. The
         // sawActive guard keeps an already-idle driver from clearing it before
@@ -140,25 +158,6 @@ class FramesViewModel(
             }
         }
     }
-
-    val state: StateFlow<FramesScreenState> = combine(
-        source,
-        outputDirectory,
-        options,
-        conversionState,
-        runDismissed,
-    ) { currentSource, currentOutput, currentOptions, conversion, dismissed ->
-        FramesScreenState(
-            source = currentSource,
-            outputDirectory = currentOutput,
-            options = currentOptions,
-            run = visibleRunState(conversion, dismissed),
-        )
-    }.stateIn(
-        scope = scope,
-        started = SharingStarted.Eagerly,
-        initialValue = FramesScreenState(options = options.value),
-    )
 
     /** Image outputs this build can write, in capability order. */
     val imageFormats: List<String> get() = capabilities.imageOutputs

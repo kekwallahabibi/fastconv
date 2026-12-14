@@ -81,7 +81,7 @@ class TargetFormatResolverTest {
             TargetFormatResolver.defaultTargetFor(MediaKind.IMAGE, "png", "photo.png", capabilities),
         )
         assertEquals(
-            "mkv",
+            "mov",
             TargetFormatResolver.defaultTargetFor(MediaKind.VIDEO, "mp4", "movie.mp4", capabilities),
         )
         assertEquals(
@@ -98,10 +98,10 @@ class TargetFormatResolverTest {
 
     @Test
     fun `video default respects the probed source codec`() {
-        // h264 cannot be carried by webm, so the first different container
-        // that carries it wins; mjpeg sources land in mov/mkv/avi only.
+        // MP4 inputs prefer MOV over MKV so ISO BMFF edit lists (AAC preroll)
+        // stay representable and slim builds can re-encode with MJPEG.
         assertEquals(
-            "mkv",
+            "mov",
             TargetFormatResolver.defaultTargetFor(
                 MediaKind.VIDEO,
                 "mp4",
@@ -111,7 +111,7 @@ class TargetFormatResolverTest {
             ),
         )
         assertEquals(
-            "mkv",
+            "mov",
             TargetFormatResolver.defaultTargetFor(
                 MediaKind.VIDEO,
                 "mp4",

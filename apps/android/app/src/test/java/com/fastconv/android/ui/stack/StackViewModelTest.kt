@@ -7,6 +7,7 @@ import com.fastconv.android.testCapabilities
 import com.fastconv.android.ui.sheets.EncodeBackend
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -375,6 +376,25 @@ class StackViewModelTest {
         assertFalse(model.start())
         assertTrue(model.startBlockedState.value)
     }
+
+    @Test
+    fun `eager init on immediate dispatcher restores draft without null state crash`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+            com.fastconv.android.data.WorkspaceDraftStore(backing).saveStackDraft(
+                com.fastconv.android.data.StackDraft(format = "gif", quality = 72u),
+            )
+            val model = StackViewModel(
+                RecordingExecutor(),
+                ::testBudget,
+                testCapabilities(),
+                backgroundScope,
+                draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+            )
+
+            assertEquals("gif", model.state.value.options.format)
+            assertEquals(72.toUByte(), model.state.value.options.quality)
+        }
 
     private class BusyDriver : com.fastconv.android.ui.convert.ConversionExecutionDriver {
         private val mutable = kotlinx.coroutines.flow.MutableStateFlow<
