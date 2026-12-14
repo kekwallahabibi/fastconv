@@ -2082,16 +2082,11 @@ mod streaming {
     /// signature `FnMut(&mut [u8], usize)`. It supplies the destination buffer and
     /// pitch; the closure writes one NV12 frame directly into it. Returning `Err`
     /// from the callback aborts decoding immediately.
-    // One branch per codec keeps decode-order and timestamp handling explicit.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one explicit decode branch per supported codec"
-    )]
     pub(crate) fn decode_video_track_streaming<F>(
         path: &Path,
         track: &ContainerTrack,
         packets: &[ContainerPacket],
-        mut on_frame: F,
+        on_frame: F,
     ) -> Result<(), PipelineError>
     where
         F: FnMut(
@@ -2099,6 +2094,34 @@ mod streaming {
             &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
         ) -> Result<(), PipelineError>,
     {
+        decode_video_track_streaming_with_cancel(path, track, packets, on_frame, &|| false)
+    }
+
+    /// [`decode_video_track_streaming`] with a cancellation predicate. Backends
+    /// that can wait for output without delivering a frame (the Android
+    /// `MediaCodec` drain) check it between polls; other decoders only observe
+    /// it through the frame callback.
+    // One branch per codec keeps decode-order and timestamp handling explicit.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one explicit decode branch per supported codec"
+    )]
+    fn decode_video_track_streaming_with_cancel<F>(
+        path: &Path,
+        track: &ContainerTrack,
+        packets: &[ContainerPacket],
+        mut on_frame: F,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), PipelineError>
+    where
+        F: FnMut(
+            DecodedFrameInfo,
+            &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
+        ) -> Result<(), PipelineError>,
+    {
+        if cancel() {
+            return Err(PipelineError::Cancelled);
+        }
         let ordered = decode_order(packets);
         // Derive the source colour description once per track. Frames whose
         // decoder signals its own colour (AV1) keep that; everything else gets
@@ -2126,6 +2149,7 @@ mod streaming {
                 &ordered,
                 packets,
                 &mut deliver,
+                cancel,
             ),
             #[cfg(feature = "video-cpu-h265-dec")]
             VideoCodec::Hevc => stream_hevc(path, track, &ordered, packets, &mut deliver),
@@ -2140,6 +2164,7 @@ mod streaming {
                 &ordered,
                 packets,
                 &mut deliver,
+                cancel,
             ),
             #[cfg(feature = "video-cpu-av1-dec")]
             VideoCodec::Av1 => stream_av1(path, &ordered, packets, &mut deliver),
@@ -2154,6 +2179,7 @@ mod streaming {
                 &ordered,
                 packets,
                 &mut deliver,
+                cancel,
             ),
             #[cfg(feature = "video-cpu-vp9-dec")]
             VideoCodec::Vp9 => stream_vp9(path, &ordered, packets, &mut deliver),
@@ -2168,6 +2194,7 @@ mod streaming {
                 &ordered,
                 packets,
                 &mut deliver,
+                cancel,
             ),
             VideoCodec::Mjpeg => stream_mjpeg(path, &ordered, &mut deliver),
             VideoCodec::Gif => {
@@ -2296,6 +2323,7 @@ mod streaming {
         track: &ContainerTrack,
         packets: &[ContainerPacket],
         mut on_frame: F,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<()>, PipelineError>
     where
         F: FnMut(
@@ -2314,7 +2342,7 @@ mod streaming {
                     }
                 }
             };
-        match decode_video_track_streaming(path, track, packets, wrapped) {
+        match decode_video_track_streaming_with_cancel(path, track, packets, wrapped, cancel) {
             Ok(()) => Ok(ControlFlow::Continue(())),
             Err(PipelineError::DecodeFailed { reason, .. })
                 if stopped && reason == crate::video_anim::FRAMES_EARLY_STOP =>

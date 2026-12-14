@@ -873,6 +873,7 @@ pub(crate) fn decode_video_track_mediacodec_streaming<F>(
     ordered: &[&crate::video_container::ContainerPacket],
     packets: &[crate::video_container::ContainerPacket],
     on_frame: &mut F,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<(), PipelineError>
 where
     F: FnMut(
@@ -880,7 +881,7 @@ where
         &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>,
 {
-    ffi::decode_video_track_mediacodec_streaming(path, track, ordered, packets, on_frame)
+    ffi::decode_video_track_mediacodec_streaming(path, track, ordered, packets, on_frame, cancel)
 }
 
 #[cfg(all(test, not(all(target_os = "android", feature = "mediacodec"))))]
@@ -1446,7 +1447,7 @@ mod ffi {
 
     use fastconv_domain::{
         GpuBackend, ImageBatchPlan, ImageConversionReport, ImageQuality, VideoCodec,
-        VideoDecodeMode, VideoEncodeMode, VideoRateControl, YuvColor,
+        VideoDecodeMode, VideoEncodeMode, VideoRateControl, YuvColor, YuvMatrix, YuvRange,
     };
     use libloading::Library;
 
@@ -2265,20 +2266,10 @@ mod ffi {
             }
             let size = usize::try_from(info.size)
                 .map_err(|_| backend_error("negative AMediaCodecBufferInfo size"))?;
-            let mut ptr = ptr;
-            if info.offset > 0 {
-                let offset = usize::try_from(info.offset)
-                    .map_err(|_| backend_error("negative AMediaCodecBufferInfo offset"))?;
-                // Some platforms report a non-zero offset into the buffer. Only
-                // advance when the access unit provably fits inside the
-                // reported capacity; otherwise `ptr` already points at the
-                // access unit on older APIs where `offset` is unreliable.
-                if out_size > 0 && offset.checked_add(size).is_some_and(|end| end <= out_size) {
-                    // SAFETY: `offset + size <= out_size`, so the advanced
-                    // pointer still points at `size` readable bytes.
-                    ptr = unsafe { ptr.add(offset) };
-                }
-            }
+            // `AMediaCodec_getOutputBuffer` returns the payload start:
+            // `AMediaCodecBufferInfo.offset` is documented as invalid and
+            // ignorable at or before API 35 and always 0 after it, so applying
+            // it here would shift the slice into the payload.
             // SAFETY: `ptr` points at the access unit start and `info.size`
             // bytes are valid until `release_output(index)`.
             // The slice borrows the codec that owns the buffer and must be
@@ -2751,6 +2742,26 @@ mod ffi {
         slice_height: usize,
         color_format: MediaCodecColorFormat,
         crop: MediaCodecCropRect,
+        color: YuvColor,
+    }
+
+    /// Maps the decoder output's `color-standard`/`color-range` keys to the
+    /// pipeline colour description. Absent or unknown keys stay unsignalled so
+    /// the container's own colour description still wins downstream.
+    fn output_color(format: &MediaFormatHandle<'_>) -> YuvColor {
+        let matrix = match format.get_i32(c"color-standard") {
+            // 1 = BT709, 2/4 = BT601 PAL/NTSC, 6 = BT2020.
+            Some(1) => YuvMatrix::Bt709,
+            Some(2 | 4) => YuvMatrix::Bt601,
+            Some(6) => YuvMatrix::Bt2020,
+            _ => return YuvColor::default(),
+        };
+        let range = match format.get_i32(c"color-range") {
+            Some(1) => YuvRange::Full,
+            Some(2) => YuvRange::Limited,
+            _ => return YuvColor::default(),
+        };
+        YuvColor::specified(matrix, range)
     }
 
     fn format_i32(
@@ -2820,6 +2831,7 @@ mod ffi {
             slice_height,
             color_format,
             crop,
+            color: output_color(&format),
         })
     }
 
@@ -2864,6 +2876,7 @@ mod ffi {
         ordered: &[&ContainerPacket],
         packets: &[ContainerPacket],
         on_frame: &mut F,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(), PipelineError>
     where
         F: FnMut(
@@ -2912,8 +2925,12 @@ mod ffi {
                         config_pending = false;
                         codec.queue_input_at(index, &config, 0, BUFFER_FLAG_CODEC_CONFIG)?;
                     } else if let Some(packet) = ordered.get(next_packet) {
-                        // MediaCodec timestamps are unsigned microseconds.
-                        let pts = u64::try_from(packet.pts).unwrap_or(0);
+                        // The NDK timestamp argument is a 64-bit value and the
+                        // decoder returns it unchanged: pass the raw bits so a
+                        // negative edit-list preroll PTS round-trips instead
+                        // of collapsing onto 0 and colliding with the first
+                        // visible frame.
+                        let pts = packet.pts.cast_unsigned();
                         // Decoders need parameter sets at stream start and
                         // after a seek, which always lands on a keyframe;
                         // re-prepending them to every access unit is wasted
@@ -2968,7 +2985,7 @@ mod ffi {
                                 .get(&buffer_info.presentation_time_us)
                                 .copied()
                                 .unwrap_or(fallback_duration),
-                            color: YuvColor::default(),
+                            color: frame_layout.color,
                         };
                         let mut pack = |dst: &mut [u8], pitch: usize| {
                             pack_yuv_buffer_to_nv12(
@@ -3002,6 +3019,12 @@ mod ffi {
                     idle = 0;
                 }
                 OutputEvent::TryAgainLater => {
+                    // No output slot is held here, so a pending cancellation
+                    // can be honoured between polls instead of draining until
+                    // the idle limit reports a backend failure.
+                    if cancel() {
+                        return Err(PipelineError::Cancelled);
+                    }
                     idle = idle.saturating_add(1);
                     if idle > MAX_IDLE_ITERATIONS {
                         return Err(backend_error(
