@@ -750,6 +750,64 @@ pub enum OptionField {
     AudioInChannels,
 }
 
+impl OptionField {
+    /// Human label of the input this field identifies.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Threads => "Workers",
+            Self::ImageQuality => "Quality",
+            Self::AudioRateValue => "Bitrate / quality",
+            Self::AudioSampleRate => "Sample rate",
+            Self::AudioChannels => "Channels",
+            Self::AudioTrack => "Audio track",
+            Self::VideoRateValue => "Quality / bitrate",
+            Self::AudioInBitrate => "Audio bitrate",
+            Self::AudioInSampleRate => "Audio sample rate",
+            Self::AudioInChannels => "Audio channels",
+        }
+    }
+}
+
+/// One validation failure of the encoding options, carrying the field whose
+/// input must render with the error border.
+///
+/// `field` is `None` for picker-level conflicts (an unsupported codec for the
+/// target, mutually exclusive modes) that no text input owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionValidationError {
+    pub field: Option<OptionField>,
+    pub message: String,
+}
+
+impl OptionValidationError {
+    /// Error owned by one text input.
+    #[must_use]
+    pub fn field(field: OptionField, message: impl Into<String>) -> Self {
+        Self {
+            field: Some(field),
+            message: message.into(),
+        }
+    }
+
+    /// Error not owned by a single text input.
+    #[must_use]
+    pub fn general(message: impl Into<String>) -> Self {
+        Self {
+            field: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for OptionValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OptionValidationError {}
+
 /// Validated image compression + encoder options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedImageOptions {
@@ -785,22 +843,35 @@ pub struct PreparedVideoOptions {
 ///
 /// Returns an error for a fixed choice with empty, non-numeric, zero or
 /// overflowing input.
-pub fn parse_threads(choice: ThreadChoice, raw: &str) -> Result<Option<NonZeroUsize>, String> {
+pub fn parse_threads(
+    choice: ThreadChoice,
+    raw: &str,
+) -> Result<Option<NonZeroUsize>, OptionValidationError> {
     match choice {
         ThreadChoice::Auto => Ok(None),
         ThreadChoice::Explicit => {
             let trimmed = raw.trim();
             if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(format!(
-                    "invalid --threads '{raw}' (expected a positive whole number)"
+                return Err(OptionValidationError::field(
+                    OptionField::Threads,
+                    "Worker count must be a positive whole number",
                 ));
             }
             match trimmed.parse::<usize>() {
-                Ok(0) => Err("--threads must be at least 1".to_owned()),
+                Ok(0) => Err(OptionValidationError::field(
+                    OptionField::Threads,
+                    "Worker count must be at least 1",
+                )),
                 Ok(value) => NonZeroUsize::new(value).map(Some).ok_or_else(|| {
-                    format!("invalid --threads '{raw}' (expected a positive whole number)")
+                    OptionValidationError::field(
+                        OptionField::Threads,
+                        "Worker count must be a positive whole number",
+                    )
                 }),
-                Err(err) => Err(format!("invalid --threads '{raw}': {err}")),
+                Err(_) => Err(OptionValidationError::field(
+                    OptionField::Threads,
+                    "Worker count is too large",
+                )),
             }
         }
     }
@@ -825,13 +896,13 @@ pub fn format_audio_bitrate_kbps(raw: &str) -> Result<String, String> {
         if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Ok(trimmed.to_owned());
         }
-        return Err(format!("invalid bitrate '{raw}' (expected whole kbps)"));
+        return Err("Bitrate must be a whole number in kbps (e.g. 192)".to_owned());
     }
     if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("invalid bitrate '{raw}' (expected whole kbps)"));
+        return Err("Bitrate must be a whole number in kbps (e.g. 192)".to_owned());
     }
     if trimmed == "0" {
-        return Err("bitrate must be greater than zero".to_owned());
+        return Err("Bitrate must be greater than zero".to_owned());
     }
     Ok(format!("{trimmed}k"))
 }
@@ -845,7 +916,9 @@ pub fn format_audio_bitrate_kbps(raw: &str) -> Result<String, String> {
 pub fn parse_image(
     format: ImageOutputFormat,
     draft: &ImageOptionsDraft,
-) -> Result<PreparedImageOptions, String> {
+) -> Result<PreparedImageOptions, OptionValidationError> {
+    use OptionValidationError as Error;
+
     let lossy_capable = matches!(
         format,
         ImageOutputFormat::Webp
@@ -858,20 +931,25 @@ pub fn parse_image(
 
     let quality_raw = draft.quality.trim();
     if !quality_raw.is_empty() && draft.lossless {
-        return Err("cannot combine --lossless with --quality".to_owned());
+        return Err(Error::general(
+            "Lossless output cannot be combined with a quality value",
+        ));
     }
     let quality = if quality_raw.is_empty() {
         None
     } else {
         if !lossy_capable {
-            return Err(format!(
-                "{format} is a lossless format and does not accept --quality"
-            ));
+            return Err(Error::general(format!(
+                "{format} is a lossless format; remove the quality value"
+            )));
         }
-        let value = quality_raw
-            .parse::<u8>()
-            .map_err(|err| format!("invalid --quality '{quality_raw}': {err}"))?;
-        Some(ImageQuality::new(value).map_err(|err| err.to_string())?)
+        let value = parse_quality(OptionField::ImageQuality, quality_raw)?;
+        Some(ImageQuality::new(value).map_err(|_| {
+            Error::field(
+                OptionField::ImageQuality,
+                "Quality must be a whole number from 0 to 100",
+            )
+        })?)
     };
     if draft.lossless
         && !lossless_toggle
@@ -882,9 +960,9 @@ pub fn parse_image(
         && format != ImageOutputFormat::Ico
         && format != ImageOutputFormat::Pnm
     {
-        return Err(format!(
-            "{format} does not support --lossless; use a lossy quality instead"
-        ));
+        return Err(Error::general(format!(
+            "{format} does not support lossless output; use a lossy quality instead"
+        )));
     }
 
     let level = draft.compression.level();
@@ -898,24 +976,30 @@ pub fn parse_image(
                 | ImageOutputFormat::Tiff
         );
         if !allowed {
-            return Err(format!("--compression-level is not supported for {format}"));
+            return Err(Error::general(format!(
+                "Compression level is not available for {format}"
+            )));
         }
     }
     let tiff = draft.tiff.kind();
     if tiff.is_some() && format != ImageOutputFormat::Tiff {
-        return Err("--tiff-compression is only supported for TIFF".to_owned());
+        return Err(Error::general(
+            "TIFF compression is only available for TIFF targets",
+        ));
     }
     if tiff.is_some_and(|kind| kind != TiffCompressionKind::Deflate)
         && level.is_some()
         && format == ImageOutputFormat::Tiff
     {
-        return Err(
-            "TIFF compression does not accept --compression-level; use deflate or Auto".to_owned(),
-        );
+        return Err(Error::general(
+            "TIFF compression with a non-Deflate mode does not use a compression level; choose Deflate or Auto",
+        ));
     }
     let chroma = draft.chroma.chroma();
     if chroma.is_some() && !matches!(format, ImageOutputFormat::Jpeg | ImageOutputFormat::Avif) {
-        return Err("--chroma is only supported for JPEG and AVIF".to_owned());
+        return Err(Error::general(
+            "Chroma subsampling is only available for JPEG and AVIF",
+        ));
     }
 
     let compression = if draft.lossless {
@@ -931,6 +1015,22 @@ pub fn parse_image(
             chroma,
         },
     })
+}
+
+/// Parse a `0..=100` quality value with a GUI message, never a raw
+/// `ParseIntError`.
+fn parse_quality(field: OptionField, raw: &str) -> Result<u8, OptionValidationError> {
+    let message = "Quality must be a whole number from 0 to 100";
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(OptionValidationError::field(field, message));
+    }
+    let value = raw
+        .parse::<u8>()
+        .map_err(|_| OptionValidationError::field(field, message))?;
+    if value > 100 {
+        return Err(OptionValidationError::field(field, message));
+    }
+    Ok(value)
 }
 
 /// Validate that an explicit backend is available for this build/host.
@@ -950,7 +1050,7 @@ pub fn validate_backend_available(
         return Ok(());
     };
     if gpu == GpuBackend::Nvenc && !nvenc_compiled {
-        return Err("NVENC is not compiled into this build".to_owned());
+        return Err("NVENC is not enabled in this build".to_owned());
     }
     let Some(hardware) = hardware else {
         return Err(format!(
@@ -973,30 +1073,64 @@ pub fn validate_backend_available(
 pub fn parse_audio(
     format: AudioOutputFormat,
     draft: &AudioOptionsDraft,
-) -> Result<PreparedAudioOptions, String> {
+) -> Result<PreparedAudioOptions, OptionValidationError> {
+    use OptionValidationError as Error;
+
     if !draft.codec.supported_for(format) {
-        return Err(format!(
+        return Err(Error::general(format!(
             "{} cannot carry the {} codec",
             format.container_label(),
             draft.codec
-        ));
+        )));
     }
     // A Default rate choice means "no rate control": stray text must not be
     // silently discarded, or a typo would produce a wrong-quality encode.
     if matches!(draft.rate, AudioRateMode::Default) && !draft.rate_value.trim().is_empty() {
-        return Err(format!(
-            "Default audio rate mode rejects stray rate text '{}'",
-            draft.rate_value.trim()
+        return Err(Error::field(
+            OptionField::AudioRateValue,
+            "Default rate control ignores rate text; clear the field or choose Bitrate/Quality",
         ));
     }
     let codec = draft.codec.cli_name();
     let (bitrate, quality) = match draft.rate {
         AudioRateMode::Default => (None, None),
-        AudioRateMode::Bitrate => (Some(format_audio_bitrate_kbps(&draft.rate_value)?), None),
-        AudioRateMode::Quality => (None, Some(draft.rate_value.trim().to_owned())),
+        AudioRateMode::Bitrate => (
+            Some(
+                format_audio_bitrate_kbps(&draft.rate_value)
+                    .map_err(|message| Error::field(OptionField::AudioRateValue, message))?,
+            ),
+            None,
+        ),
+        AudioRateMode::Quality => {
+            let raw = draft.rate_value.trim();
+            if raw.is_empty() {
+                return Err(Error::field(
+                    OptionField::AudioRateValue,
+                    "Quality must be a whole number from 0 to 100",
+                ));
+            }
+            parse_quality(OptionField::AudioRateValue, raw)?;
+            (None, Some(raw.to_owned()))
+        }
     };
     let sample_rate = non_empty(&draft.sample_rate);
+    if let Some(raw) = sample_rate
+        && raw.parse::<u32>().is_err()
+    {
+        return Err(Error::field(
+            OptionField::AudioSampleRate,
+            "Sample rate must be a whole number in Hz (e.g. 48000)",
+        ));
+    }
     let channels = non_empty(&draft.channels);
+    if let Some(raw) = channels
+        && raw.parse::<u16>().is_err()
+    {
+        return Err(Error::field(
+            OptionField::AudioChannels,
+            "Channels must be a whole number from 1 to 8",
+        ));
+    }
     let bit_depth = draft.bit_depth.probe_value();
     let request = parse_audio_encoding_request(
         codec,
@@ -1005,14 +1139,15 @@ pub fn parse_audio(
         sample_rate,
         channels,
         bit_depth,
-    )?;
+    )
+    .map_err(|error| Error::general(crate::model::gui_error_text(&error)))?;
     // The probe parser checks each field in isolation; compatibility with the
     // output format's resolved codec is otherwise checked only once planning
     // starts. Surface it here so live validation catches e.g. WAV + Auto +
     // bitrate before the job is queued, with the planner's own diagnostic.
     let resolved = format
         .resolve_codec(request.codec)
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| Error::general(crate::model::gui_error_text(&err.to_string())))?;
     AudioEncodingOptions::for_codec(
         format,
         resolved,
@@ -1021,11 +1156,16 @@ pub fn parse_audio(
         request.channels,
         request.bit_depth,
     )
-    .map_err(|err| err.to_string())?;
+    .map_err(|err| Error::general(crate::model::gui_error_text(&err.to_string())))?;
     let track = non_empty(&draft.track)
         .map(parse_audio_track)
         .transpose()
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| {
+            Error::field(
+                OptionField::AudioTrack,
+                crate::model::gui_error_text(&err.to_string()),
+            )
+        })?;
     let request = AudioEncodingRequest { track, ..request };
     Ok(PreparedAudioOptions { request, track })
 }
@@ -1098,20 +1238,22 @@ pub fn validate_remux(
 pub fn parse_video(
     container: VideoContainerFormat,
     draft: &VideoOptionsDraft,
-) -> Result<PreparedVideoOptions, String> {
+) -> Result<PreparedVideoOptions, OptionValidationError> {
+    use OptionValidationError as Error;
+
     if !draft.vcodec.supported_for(container) {
-        return Err(format!(
+        return Err(Error::general(format!(
             "{} cannot carry the {} video codec",
             container.label(),
             draft.vcodec
-        ));
+        )));
     }
     if !draft.acodec.supported_for(container) {
-        return Err(format!(
+        return Err(Error::general(format!(
             "{} cannot carry the {} audio codec",
             container.label(),
             draft.acodec
-        ));
+        )));
     }
 
     let vcodec = match draft.vcodec {
@@ -1128,7 +1270,9 @@ pub fn parse_video(
 
     let copy = vcodec == Some(RequestedVideoCodec::Copy);
     if copy && draft.rate != VideoRateMode::Default {
-        return Err("rate control cannot be combined with --vcodec copy".to_owned());
+        return Err(Error::general(
+            "Rate control cannot be combined with stream copy",
+        ));
     }
     let rate_control = parse_video_rate_control(container, draft)?;
 
@@ -1138,17 +1282,19 @@ pub fn parse_video(
         parse_optional_channels(&draft.achannels)?,
     );
     if !audio_options.is_empty() && !container.supports_audio() {
-        return Err(format!(
+        return Err(Error::general(format!(
             "{} containers have no audio track",
             container.label()
-        ));
+        )));
     }
     let copy_or_drop = matches!(
         acodec,
         Some(RequestedAudioCodec::Copy | RequestedAudioCodec::Drop)
     );
     if copy_or_drop && !audio_options.is_empty() {
-        return Err("audio-in-video options require audio re-encoding".to_owned());
+        return Err(Error::general(
+            "Audio-in-video options require audio re-encoding",
+        ));
     }
 
     let external_audio = parse_external_audio(container, draft, copy_or_drop)?;
@@ -1169,41 +1315,54 @@ pub fn parse_video(
 fn parse_video_rate_control(
     container: VideoContainerFormat,
     draft: &VideoOptionsDraft,
-) -> Result<Option<VideoRateControl>, String> {
+) -> Result<Option<VideoRateControl>, OptionValidationError> {
+    use OptionValidationError as Error;
+
     match draft.rate {
         VideoRateMode::Default => {
             // Default means "no explicit rate control": reject stray text
             // instead of silently dropping a value the user typed.
             let stray = draft.rate_value.trim();
             if !stray.is_empty() {
-                return Err(format!(
-                    "Default video rate mode rejects stray rate text '{stray}'"
+                return Err(Error::field(
+                    OptionField::VideoRateValue,
+                    "Default rate control ignores rate text; clear the field or choose Quality/Bitrate",
                 ));
             }
             Ok(None)
         }
         VideoRateMode::Quality => {
             let raw = draft.rate_value.trim();
-            let value = raw
-                .parse::<u8>()
-                .map_err(|err| format!("invalid --quality '{raw}': {err}"))?;
+            let value = parse_quality(OptionField::VideoRateValue, raw)?;
             Ok(Some(VideoRateControl::Quality(
-                VideoQuality::new(value).map_err(|err| err.to_string())?,
+                VideoQuality::new(value).map_err(|_| {
+                    Error::field(
+                        OptionField::VideoRateValue,
+                        "Quality must be a whole number from 0 to 100",
+                    )
+                })?,
             )))
         }
         VideoRateMode::Bitrate => {
             let raw = draft.rate_value.trim();
             if container.is_animation() {
-                return Err(format!(
-                    "{} animation encoding accepts only --quality, not --vbitrate",
+                return Err(Error::general(format!(
+                    "{} animation encoding accepts only quality, not bitrate",
                     container.label()
-                ));
+                )));
             }
             if draft.vcodec.target() == Some(TargetVideoCodec::Mjpeg) {
-                return Err("MJPEG encoding accepts only --quality, not --vbitrate".to_owned());
+                return Err(Error::general(
+                    "MJPEG encoding accepts only quality, not bitrate",
+                ));
             }
             Ok(Some(VideoRateControl::Bitrate(
-                VideoBitrate::parse(raw).map_err(|err| err.to_string())?,
+                VideoBitrate::parse(raw).map_err(|err| {
+                    Error::field(
+                        OptionField::VideoRateValue,
+                        crate::model::gui_error_text(&err.to_string()),
+                    )
+                })?,
             )))
         }
     }
@@ -1213,9 +1372,13 @@ fn parse_external_audio(
     container: VideoContainerFormat,
     draft: &VideoOptionsDraft,
     copy_or_drop: bool,
-) -> Result<Option<ExternalAudioRequest>, String> {
+) -> Result<Option<ExternalAudioRequest>, OptionValidationError> {
+    use OptionValidationError as Error;
+
     if draft.add_audio.is_some() && draft.replace_audio.is_some() {
-        return Err("--add-audio and --replace-audio are mutually exclusive".to_owned());
+        return Err(Error::general(
+            "Add audio and Replace audio are mutually exclusive",
+        ));
     }
     let external = match (&draft.add_audio, &draft.replace_audio) {
         (Some(path), _) => Some(ExternalAudioRequest {
@@ -1230,47 +1393,74 @@ fn parse_external_audio(
     };
     if external.is_some() {
         if !container.supports_audio() {
-            return Err(format!(
+            return Err(Error::general(format!(
                 "{} containers have no audio track",
                 container.label()
-            ));
+            )));
         }
         if copy_or_drop {
-            return Err("external audio requires audio re-encoding".to_owned());
+            return Err(Error::general("External audio requires audio re-encoding"));
         }
     }
     Ok(external)
 }
 
-fn parse_optional_bitrate(raw: &str) -> Result<Option<AudioBitrate>, String> {
+fn parse_optional_bitrate(raw: &str) -> Result<Option<AudioBitrate>, OptionValidationError> {
     non_empty(raw)
         .map(|raw| {
-            let formatted = format_audio_bitrate_kbps(raw)?;
-            let bps =
-                fastconv_probe::parse_audio_bitrate(&formatted).map_err(|err| err.to_string())?;
-            AudioBitrate::new(bps.bps()).map_err(|err| err.to_string())
+            let formatted = format_audio_bitrate_kbps(raw).map_err(|message| {
+                OptionValidationError::field(OptionField::AudioInBitrate, message)
+            })?;
+            let bps = fastconv_probe::parse_audio_bitrate(&formatted).map_err(|err| {
+                OptionValidationError::field(
+                    OptionField::AudioInBitrate,
+                    crate::model::gui_error_text(&err.to_string()),
+                )
+            })?;
+            AudioBitrate::new(bps.bps()).map_err(|err| {
+                OptionValidationError::field(
+                    OptionField::AudioInBitrate,
+                    crate::model::gui_error_text(&err.to_string()),
+                )
+            })
         })
         .transpose()
 }
 
-fn parse_optional_sample_rate(raw: &str) -> Result<Option<AudioSampleRate>, String> {
+fn parse_optional_sample_rate(raw: &str) -> Result<Option<AudioSampleRate>, OptionValidationError> {
     non_empty(raw)
         .map(|raw| {
-            let hz = raw
-                .parse::<u32>()
-                .map_err(|err| format!("invalid sample rate '{raw}': {err}"))?;
-            AudioSampleRate::new(hz).map_err(|err| err.to_string())
+            let hz = raw.parse::<u32>().map_err(|_| {
+                OptionValidationError::field(
+                    OptionField::AudioInSampleRate,
+                    "Sample rate must be a whole number in Hz (e.g. 48000)",
+                )
+            })?;
+            AudioSampleRate::new(hz).map_err(|err| {
+                OptionValidationError::field(
+                    OptionField::AudioInSampleRate,
+                    crate::model::gui_error_text(&err.to_string()),
+                )
+            })
         })
         .transpose()
 }
 
-fn parse_optional_channels(raw: &str) -> Result<Option<AudioChannels>, String> {
+fn parse_optional_channels(raw: &str) -> Result<Option<AudioChannels>, OptionValidationError> {
     non_empty(raw)
         .map(|raw| {
-            let count = raw
-                .parse::<u16>()
-                .map_err(|err| format!("invalid channel count '{raw}': {err}"))?;
-            AudioChannels::new(count).map_err(|err| err.to_string())
+            let count = raw.parse::<u16>().map_err(|_| {
+                OptionValidationError::field(
+                    OptionField::AudioInChannels,
+                    "Channels must be a whole number from 1 to 8",
+                )
+            })?;
+            AudioChannels::new(count).map_err(|err| {
+                OptionValidationError::field(
+                    OptionField::AudioInChannels,
+                    crate::model::gui_error_text(&err.to_string()),
+                )
+            })
         })
         .transpose()
 }
@@ -1554,10 +1744,11 @@ mod tests {
         };
         let error = match parse_audio(AudioOutputFormat::Wav, &with_bitrate) {
             Ok(_) => "WAV + Auto + bitrate must be rejected".to_owned(),
-            Err(error) => error,
+            Err(error) => error.to_string(),
         };
-        assert!(error.contains("--bitrate"), "{error}");
+        assert!(error.contains("Bitrate"), "{error}");
         assert!(error.contains("lossless"), "{error}");
+        assert!(!error.contains("--"), "no CLI flag may leak: {error}");
 
         let explicit_pcm = AudioOptionsDraft {
             codec: AudioCodecChoice::Pcm,
@@ -1898,6 +2089,126 @@ mod tests {
         );
         assert_eq!(hardware_backend(BackendChoice::Auto), HardwareBackend::Cpu);
         Ok(())
+    }
+
+    #[test]
+    fn validation_errors_name_their_field_and_never_a_cli_flag() {
+        let quality = parse_image(
+            ImageOutputFormat::Webp,
+            &ImageOptionsDraft {
+                quality: "abc".to_owned(),
+                ..ImageOptionsDraft::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| OptionValidationError::general("expected an error"));
+        assert_eq!(quality.field, Some(OptionField::ImageQuality));
+        assert_eq!(
+            quality.message,
+            "Quality must be a whole number from 0 to 100"
+        );
+        assert!(!quality.message.contains("--"));
+        assert!(!quality.message.contains("invalid digit"));
+
+        let threads = parse_threads(ThreadChoice::Explicit, "0")
+            .err()
+            .unwrap_or_else(|| OptionValidationError::general("expected an error"));
+        assert_eq!(threads.field, Some(OptionField::Threads));
+        assert_eq!(threads.message, "Worker count must be at least 1");
+
+        let sample_rate = parse_audio(
+            AudioOutputFormat::Opus,
+            &AudioOptionsDraft {
+                sample_rate: "not-a-number".to_owned(),
+                ..AudioOptionsDraft::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| OptionValidationError::general("expected an error"));
+        assert_eq!(sample_rate.field, Some(OptionField::AudioSampleRate));
+        assert!(!sample_rate.message.contains("invalid digit"));
+
+        let video_quality = parse_video(
+            VideoContainerFormat::Mp4,
+            &VideoOptionsDraft {
+                rate: VideoRateMode::Quality,
+                rate_value: "101".to_owned(),
+                ..VideoOptionsDraft::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| OptionValidationError::general("expected an error"));
+        assert_eq!(video_quality.field, Some(OptionField::VideoRateValue));
+        assert!(!video_quality.message.contains("--"));
+
+        // Picker-level conflicts carry no field: no text input owns them.
+        let codec = parse_audio(
+            AudioOutputFormat::Wav,
+            &AudioOptionsDraft {
+                codec: AudioCodecChoice::Flac,
+                ..AudioOptionsDraft::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| OptionValidationError::general("expected an error"));
+        assert_eq!(codec.field, None);
+    }
+
+    #[test]
+    fn every_option_error_message_is_cli_and_parser_free() {
+        let image_drafts = [
+            ImageOptionsDraft {
+                quality: "abc".to_owned(),
+                ..ImageOptionsDraft::default()
+            },
+            ImageOptionsDraft {
+                quality: "80".to_owned(),
+                lossless: true,
+                ..ImageOptionsDraft::default()
+            },
+            ImageOptionsDraft {
+                tiff: TiffCompressionChoice::Lzw,
+                ..ImageOptionsDraft::default()
+            },
+        ];
+        for draft in image_drafts {
+            if let Err(error) = parse_image(ImageOutputFormat::Webp, &draft) {
+                assert_no_cli_text(&error.message);
+            }
+        }
+        let audio_drafts = [
+            AudioOptionsDraft {
+                rate: AudioRateMode::Bitrate,
+                rate_value: "abc".to_owned(),
+                ..AudioOptionsDraft::default()
+            },
+            AudioOptionsDraft {
+                channels: "999".to_owned(),
+                ..AudioOptionsDraft::default()
+            },
+            AudioOptionsDraft {
+                track: "abc".to_owned(),
+                ..AudioOptionsDraft::default()
+            },
+        ];
+        for draft in audio_drafts {
+            if let Err(error) = parse_audio(AudioOutputFormat::Opus, &draft) {
+                assert_no_cli_text(&error.message);
+            }
+        }
+    }
+
+    /// CLI flags and raw std parser text must never reach the GUI.
+    fn assert_no_cli_text(message: &str) {
+        assert!(!message.contains("--"), "{message}");
+        for leak in [
+            "invalid digit found in string",
+            "number too large to fit in target type",
+            "invalid float literal",
+            "explicit subcommand",
+        ] {
+            assert!(!message.contains(leak), "'{leak}' leaked in: {message}");
+        }
     }
 
     #[test]

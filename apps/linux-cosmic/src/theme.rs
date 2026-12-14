@@ -296,6 +296,22 @@ pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_inpu
     }
 }
 
+/// Text input style for a field that currently fails validation: the error
+/// border stays visible in every state, so the offending input is identifiable
+/// without reading the pill text.
+#[must_use]
+pub fn text_input_error_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: background(SURFACE_BG),
+        border: border(ERROR, if focused { 1.5 } else { 1.0 }, CONTROL_RADIUS),
+        icon: ERROR,
+        placeholder: ERROR,
+        value: TEXT,
+        selection: SELECTION_FILL,
+    }
+}
+
 /// Progress bar style: cyan bar on a charcoal track.
 #[must_use]
 pub fn progress_bar_style(_theme: &Theme) -> progress_bar::Style {
@@ -734,6 +750,28 @@ mod tests {
         assert_eq!(danger.text_color, Some(ERROR));
         assert_ne!(danger.background, muted.background);
         assert!(tooltip_box(&theme).background.is_some());
+    }
+
+    #[test]
+    fn invalid_input_style_uses_the_error_border_in_every_state() {
+        let theme = Theme::Dark;
+        for status in [
+            text_input::Status::Active,
+            text_input::Status::Hovered,
+            text_input::Status::Focused { is_hovered: false },
+            text_input::Status::Disabled,
+        ] {
+            let style = text_input_error_style(&theme, status);
+            assert_eq!(style.border.color, ERROR, "{status:?}");
+            assert!(
+                style.border.width >= 1.0,
+                "the error edge must stay visible: {status:?}"
+            );
+            assert_eq!(style.placeholder, ERROR);
+            // Valid inputs keep their neutral edge: the error style is a
+            // distinct state, not a repaint of every input.
+            assert_ne!(text_input_style(&theme, status).border.color, ERROR);
+        }
     }
 
     #[test]

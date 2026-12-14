@@ -397,6 +397,151 @@ impl JobMediaKind {
             Self::Audio => "Audio",
         }
     }
+
+    /// Plural label for the queue-composition note.
+    #[must_use]
+    pub const fn plural_label(self) -> &'static str {
+        match self {
+            Self::Image => "Images",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+        }
+    }
+}
+
+/// Capabilities of one probed source that the chosen target must respect.
+///
+/// `has_audio` is the authoritative audio-track fact from the container probe:
+/// an animated image or a silent video must never be queued for audio
+/// extraction. `is_animated_image` separates animated still-image formats
+/// (GIF/WebP/APNG/AVIF/JXL/HEIC) from real video containers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaFacts {
+    pub has_audio: bool,
+    pub is_animated_image: bool,
+}
+
+impl MediaFacts {
+    /// Whether an audio-only extraction target is guaranteed to fail for this
+    /// source: there is no audio track, or the source is an animated image.
+    #[must_use]
+    pub const fn cannot_extract_audio(self) -> bool {
+        !self.has_audio || self.is_animated_image
+    }
+}
+
+/// One validation message attached to the form field that produced it.
+///
+/// The GUI styles the matching input with the error border; the message stays
+/// human-readable and never contains a CLI flag or a raw parser error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldError<F> {
+    pub field: F,
+    pub message: String,
+}
+
+impl<F> FieldError<F> {
+    #[must_use]
+    pub fn new(field: F, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl<F> fmt::Display for FieldError<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Target-format preferences captured when an intake starts, so files probed
+/// off-thread are queued for the format that was active at drop/pick time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatPreferences {
+    pub image: TargetFormat,
+    pub audio: TargetFormat,
+    pub video: TargetFormat,
+}
+
+impl FormatPreferences {
+    #[must_use]
+    pub const fn for_kind(self, kind: JobMediaKind) -> TargetFormat {
+        match kind {
+            JobMediaKind::Image => self.image,
+            JobMediaKind::Audio => self.audio,
+            JobMediaKind::Video => self.video,
+        }
+    }
+}
+
+/// Translate boundary error text into GUI wording.
+///
+/// The domain, probe and pipeline crates are CLI-first libraries: their
+/// diagnostics name flags (`--quality`, `--features nvenc`) and sometimes embed
+/// raw `ParseIntError` text. The GUI must never show those, so every string that
+/// crosses into the UI passes through this one documented translation. It is a
+/// boundary adapter, not error classification: the typed error is already
+/// known, only its phrasing is rewritten.
+#[must_use]
+pub fn gui_error_text(raw: &str) -> String {
+    // Longest flag first so a shorter flag never rewrites part of a longer one.
+    const FLAG_REPLACEMENTS: &[(&str, &str)] = &[
+        ("--features nvenc", "NVENC support"),
+        ("--tiff-compression", "TIFF compression"),
+        ("--compression-level", "Compression level"),
+        ("--asample-rate", "Audio sample rate"),
+        ("--sample-rate", "Sample rate"),
+        ("--replace-audio", "Replace audio"),
+        ("--bit-depth", "Bit depth"),
+        ("--hwdecode", "Hardware decode"),
+        ("--abitrate", "Audio bitrate"),
+        ("--achannels", "Audio channels"),
+        ("--channels", "Channels"),
+        ("--add-audio", "Add audio"),
+        ("--backend", "Backend"),
+        ("--vbitrate", "Bitrate"),
+        ("--vcodec", "Video codec"),
+        ("--acodec", "Audio codec"),
+        ("--quality", "Quality"),
+        ("--lossless", "Lossless"),
+        ("--bitrate", "Bitrate"),
+        ("--threads", "Worker count"),
+        ("--fps-mode", "FPS mode"),
+        ("--chroma", "Chroma"),
+        ("--speed", "Speed"),
+        ("--scale", "Scale"),
+        ("--loop", "Loop"),
+        ("--fps", "FPS"),
+        ("--to", "Target format"),
+    ];
+    // Raw std parser text. The GUI parsers build their own messages; these only
+    // appear when a library forwarded a `ParseIntError`/`ParseFloatError`.
+    const PARSER_REPLACEMENTS: &[(&str, &str)] = &[
+        ("number too large to fit in target type", "is too large"),
+        ("number too small to fit in target type", "is too small"),
+        ("invalid digit found in string", "is not a whole number"),
+        ("cannot parse integer from empty string", "is empty"),
+        ("invalid float literal", "is not a number"),
+        ("cannot parse float from empty string", "is empty"),
+    ];
+    let mut text = raw.to_owned();
+    // The smart-convert hint is the CLI's escape hatch for a subcommand router
+    // the GUI does not have; drop the whole suffix instead of showing it.
+    if let Some(index) = text.find("use an explicit subcommand") {
+        text.truncate(index);
+        while text.ends_with([';', ' ', '\t']) {
+            text.pop();
+        }
+    }
+    for (from, to) in FLAG_REPLACEMENTS {
+        text = text.replace(from, to);
+    }
+    for (from, to) in PARSER_REPLACEMENTS {
+        text = text.replace(from, to);
+    }
+    text
 }
 
 /// One of the output formats exposed by the CLI and the GUI.
@@ -582,6 +727,26 @@ impl TargetFormat {
     #[must_use]
     pub const fn is_audio_extraction(self, source_kind: JobMediaKind) -> bool {
         matches!(source_kind, JobMediaKind::Video) && self.audio().is_some()
+    }
+
+    /// Safe target for a video/animated source that cannot be audio-extracted
+    /// (no audio track or an animated image). Keeps an animation container
+    /// matching the source extension and falls back to MKV.
+    #[must_use]
+    pub fn safe_video_target(source: &std::path::Path) -> Self {
+        let extension = source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("gif") => Self::AnimatedGif,
+            Some("webp") => Self::AnimatedWebp,
+            Some("apng" | "png") => Self::Apng,
+            Some("jxl") => Self::AnimatedJxl,
+            Some("avif") => Self::AnimatedAvif,
+            Some("heic" | "heif" | "heics" | "heifs") => Self::AnimatedHeic,
+            _ => Self::Mkv,
+        }
     }
 
     /// Label adjusted for extraction targets in the Video tab and video rows.
@@ -866,6 +1031,9 @@ pub struct JobEntry {
     pub status: JobStatus,
     /// Integer percent in `0..=100` (avoids float equality in tests).
     pub progress: u8,
+    /// Probed capabilities of the source, so target validation can reject a
+    /// guaranteed-failing audio extraction instead of queueing it.
+    pub facts: MediaFacts,
 }
 
 impl JobEntry {
@@ -893,7 +1061,15 @@ impl JobEntry {
             backend,
             status: JobStatus::Queued,
             progress: 0,
+            facts: MediaFacts::default(),
         }
+    }
+
+    /// Attach the probed media facts to this row.
+    #[must_use]
+    pub fn with_facts(mut self, facts: MediaFacts) -> Self {
+        self.facts = facts;
+        self
     }
 
     /// Short display path for the `Source` / `Target` columns.
@@ -1065,8 +1241,31 @@ impl FxValidationState {
         match self {
             Self::Idle => "No filters".to_owned(),
             Self::Valid { summary } => format!("Valid: {summary}"),
-            Self::Invalid { field, message } => format!("{field}: {message}"),
+            Self::Invalid { field, message } => {
+                format!("{}: {message}", fx_field_label(field))
+            }
         }
+    }
+}
+
+/// Human label for the machine field name carried by [`FxValidationState`].
+#[must_use]
+pub fn fx_field_label(field: &str) -> &str {
+    match field {
+        "scale" => "Scale",
+        "crop" => "Crop",
+        "pad" => "Pad",
+        "trim" => "Trim",
+        "fps" => "FPS",
+        "speed" => "Speed",
+        "volume" => "Volume",
+        "algorithm" => "Algorithm",
+        "rotate" => "Rotate",
+        "flip" => "Flip",
+        "fps_mode" => "FPS mode",
+        "audio_speed_mode" => "Speed mode",
+        "plan" => "Filter plan",
+        other => other,
     }
 }
 
@@ -1388,5 +1587,101 @@ mod tests {
     fn max_chars_for_width_clamps_sub_unit_estimate_to_one() {
         // 1px usable width with 12px font yields estimate < 1.0; must clamp to 1, not 0.
         assert_eq!(max_chars_for_width(9.0, 12.0, 8.0), 1);
+    }
+
+    #[test]
+    fn gui_error_text_rewrites_cli_flags_and_raw_parser_text() {
+        let text = gui_error_text(
+            "cannot combine --bitrate with --quality: invalid digit found in string",
+        );
+        assert_eq!(
+            text,
+            "cannot combine Bitrate with Quality: is not a whole number"
+        );
+        assert!(!text.contains("--"));
+
+        // Longest flag wins: TIFF compression is not rewritten into "Target format".
+        assert_eq!(
+            gui_error_text("--tiff-compression is only supported for .tiff"),
+            "TIFF compression is only supported for .tiff"
+        );
+        assert_eq!(
+            gui_error_text("rebuild with --features nvenc"),
+            "rebuild with NVENC support"
+        );
+
+        let routed =
+            gui_error_text("cannot route 'x.bin': unknown; use an explicit subcommand: `image`");
+        assert_eq!(routed, "cannot route 'x.bin': unknown");
+        assert!(!routed.contains("subcommand"));
+
+        assert_eq!(gui_error_text("plain message"), "plain message");
+    }
+
+    #[test]
+    fn media_facts_gate_audio_extraction() {
+        assert!(MediaFacts::default().cannot_extract_audio());
+        assert!(
+            !MediaFacts {
+                has_audio: true,
+                is_animated_image: false,
+            }
+            .cannot_extract_audio()
+        );
+        // An animated image has no extractable audio track even if a stale
+        // stream flag claims one.
+        assert!(
+            MediaFacts {
+                has_audio: true,
+                is_animated_image: true,
+            }
+            .cannot_extract_audio()
+        );
+    }
+
+    #[test]
+    fn format_preferences_route_each_media_kind() {
+        let formats = FormatPreferences {
+            image: TargetFormat::Png,
+            audio: TargetFormat::Flac,
+            video: TargetFormat::Mp4,
+        };
+        assert_eq!(formats.for_kind(JobMediaKind::Image), TargetFormat::Png);
+        assert_eq!(formats.for_kind(JobMediaKind::Audio), TargetFormat::Flac);
+        assert_eq!(formats.for_kind(JobMediaKind::Video), TargetFormat::Mp4);
+    }
+
+    #[test]
+    fn fx_field_labels_are_human_readable() {
+        assert_eq!(fx_field_label("fps_mode"), "FPS mode");
+        assert_eq!(fx_field_label("audio_speed_mode"), "Speed mode");
+        assert_eq!(fx_field_label("scale"), "Scale");
+        // Unknown machine fields stay visible instead of disappearing.
+        assert_eq!(fx_field_label("future_field"), "future_field");
+    }
+
+    #[test]
+    fn field_errors_display_only_the_human_message() {
+        let error = FieldError::new("fps", "FPS must be a positive number");
+        assert_eq!(error.to_string(), "FPS must be a positive number");
+        assert_eq!(error.field, "fps");
+    }
+
+    #[test]
+    fn job_facts_start_unknown_and_are_attached_explicitly() {
+        let entry = JobEntry::new(
+            1,
+            PathBuf::from("/tmp/clip.gif"),
+            PathBuf::from("/tmp/clip.webp"),
+            JobMediaKind::Video,
+            TargetFormat::AnimatedWebp,
+            BackendChoice::Auto,
+        );
+        assert_eq!(entry.facts, MediaFacts::default());
+        let facts = MediaFacts {
+            has_audio: false,
+            is_animated_image: true,
+        };
+        assert_eq!(entry.with_facts(facts).facts, facts);
     }
 }

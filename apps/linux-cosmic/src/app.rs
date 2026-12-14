@@ -19,27 +19,28 @@ use fastconv_domain::{GpuBackend, ImageOutputFormat, TargetVideoCodec, VideoCont
 use crate::branding;
 use crate::frames::{
     self, BackendChoice as FramesBackendChoice, CompressionChoice as FramesCompressionChoice,
-    FramesCompletion, FramesDraft, SelectionChoice as FramesSelectionChoice,
+    FramesCompletion, FramesDraft, FramesField, SelectionChoice as FramesSelectionChoice,
 };
 use crate::fx_bridge;
 use crate::icons;
 use crate::model::{
-    BackendChoice, FxDraft, FxValidationState, HardwareBadgeState, HardwareProbeReport, JobEntry,
-    JobMediaKind, JobStatus, SidebarFilter, TargetFormat, WorkspaceRunError, WorkspaceTab,
-    max_chars_for_width, truncate_end, truncate_middle,
+    BackendChoice, FormatPreferences, FxDraft, FxValidationState, HardwareBadgeState,
+    HardwareProbeReport, JobEntry, JobMediaKind, JobStatus, SidebarFilter, TargetFormat,
+    WorkspaceRunError, WorkspaceTab, gui_error_text, max_chars_for_width, truncate_end,
+    truncate_middle,
 };
 use crate::options::{
     AudioBitDepthChoice, AudioCodecChoice, AudioOptionsDraft, AudioRateMode, ChromaChoice,
-    CompressionChoice, EncodingOptions, HwDecodeChoice, OptionField, RemuxContext, ThreadChoice,
-    TiffCompressionChoice, VideoAudioCodecChoice, VideoCodecChoice, VideoOptionsDraft,
-    VideoRateMode, parse_audio, parse_image, parse_threads, parse_video,
+    CompressionChoice, EncodingOptions, HwDecodeChoice, OptionField, OptionValidationError,
+    RemuxContext, ThreadChoice, TiffCompressionChoice, VideoAudioCodecChoice, VideoCodecChoice,
+    VideoOptionsDraft, VideoRateMode, parse_audio, parse_image, parse_threads, parse_video,
     validate_backend_available, validate_remux,
 };
-use crate::probe_bridge;
+use crate::probe_bridge::{self, ProbedSource};
 use crate::runner::{self, GuiExecutionObserver, JobOutcome, JobRequest, ObserverProgress};
 use crate::stack::{
     self, BackendChoice as StackBackendChoice, FolderScan, LoopChoice as StackLoopChoice,
-    RateMode as StackRateMode, StackCompletion, StackDraft,
+    RateMode as StackRateMode, StackCompletion, StackDraft, StackField,
 };
 use crate::theme;
 
@@ -58,6 +59,27 @@ pub enum FxField {
     Flip,
     FpsMode,
     AudioSpeedMode,
+}
+
+impl FxField {
+    /// Machine field name produced by [`crate::fx_bridge`] for this input.
+    #[must_use]
+    pub const fn validation_name(self) -> &'static str {
+        match self {
+            Self::Scale => "scale",
+            Self::Crop => "crop",
+            Self::Pad => "pad",
+            Self::Trim => "trim",
+            Self::Fps => "fps",
+            Self::Speed => "speed",
+            Self::Volume => "volume",
+            Self::Algorithm => "algorithm",
+            Self::Rotate => "rotate",
+            Self::Flip => "flip",
+            Self::FpsMode => "fps_mode",
+            Self::AudioSpeedMode => "audio_speed_mode",
+        }
+    }
 }
 
 /// Every message the GUI can process.
@@ -149,8 +171,11 @@ pub enum Message {
     },
     PathsProbed {
         generation: u64,
-        items: Vec<(PathBuf, JobMediaKind)>,
+        items: Vec<ProbedSource>,
         note: Option<String>,
+        /// Formats captured when the intake started, so a toolbar change while
+        /// probing cannot retarget already-dropped files.
+        formats: FormatPreferences,
     },
     // Workspace rail.
     SetWorkspaceTab(WorkspaceTab),
@@ -159,9 +184,11 @@ pub enum Message {
     FramesFilesPicked(Option<Vec<PathBuf>>),
     /// Folder picker result for a bounded source-folder scan.
     FramesFolderPicked(Option<PathBuf>),
-    /// Bounded source-folder scan result; `generation` invalidates it on Clear.
+    /// Bounded source-folder scan result; `generation` invalidates it on Clear
+    /// and `seq` commits concurrent scans in request order.
     FramesFolderScanned {
         generation: u64,
+        seq: u64,
         path: PathBuf,
         scanned: Result<frames::SourceFolderScan, String>,
     },
@@ -266,6 +293,9 @@ pub struct Gui {
     extraction_audio: AudioOptionsDraft,
     options_open: bool,
     options_state: Option<String>,
+    /// Fields whose inputs currently carry a validation error, so the drawer
+    /// can render their error border without re-parsing error text.
+    options_invalid: Vec<OptionField>,
     /// Full host probe report backing the clickable hardware inspector.
     hw_report: HardwareProbeReport,
     hw_available: Option<fastconv_domain::HostHardware>,
@@ -286,12 +316,30 @@ pub struct Gui {
     /// text must never hide it, so it renders on its own line and is cleared
     /// only by the next run or a successful retry of the same workspace.
     status_notice: Option<StatusNotice>,
+    /// Drag-hover hint scoped to the workspace tab that was hovered: it is
+    /// only rendered while its tab is active. Cleared when the pointer leaves
+    /// the window or the tab changes, so a stale "Drop to add" never sticks
+    /// and never leaks into another workspace's status line.
+    hover_note: Option<(WorkspaceTab, String)>,
+    /// Convert path probes still in flight. Start stays disabled until every
+    /// dropped file has been classified.
+    pending_probes: usize,
     observer: GuiExecutionObserver,
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
     /// Jobs in the running batch (Start pressed) and how many have finished.
     batch_total: usize,
     batch_completed: usize,
+    /// Jobs of the current batch that failed. The percentage label never
+    /// claims 100% while this is non-zero.
+    batch_failed: usize,
+    /// Jobs that were requested for the current batch but could not start
+    /// (incompatible options) and stayed queued. Counted separately from
+    /// `batch_failed` so the bar and label never claim 100% for a partial run.
+    batch_skipped: usize,
+    /// Immutable Convert configuration captured at Start: queued jobs read
+    /// this snapshot, never the live (locked) drafts.
+    batch_snapshot: Option<BatchRunSnapshot>,
     /// Job-table column widths, user-resizable via the header handles.
     column_widths: [f32; COLUMN_COUNT],
     /// The header resize handle currently being dragged.
@@ -331,6 +379,12 @@ pub struct Gui {
     frames_folder_generation: u64,
     /// Folder scans still in flight; Start waits until they have landed.
     frames_pending_scans: usize,
+    /// Request-order bookkeeping for concurrent Frames folder scans: `seq` is
+    /// the next request number, `next` the next result allowed to commit, and
+    /// `pending` holds finished scans whose predecessors are still running.
+    frames_scan_seq: u64,
+    frames_scan_next: u64,
+    frames_scan_pending: BTreeMap<u64, PendingFramesScan>,
     stack: StackDraft,
     stack_running: bool,
     stack_report: Option<StackCompletion>,
@@ -372,16 +426,52 @@ enum PendingStackIntake {
     Files(Vec<PathBuf>),
 }
 
+/// A Frames folder scan waiting for its turn to be committed in request order.
+struct PendingFramesScan {
+    path: PathBuf,
+    scanned: Result<frames::SourceFolderScan, String>,
+}
+
+/// Immutable Convert configuration captured when a batch starts.
+///
+/// Queued jobs launch one after another while the batch runs; reading the live
+/// drafts at each launch would let a mid-batch edit silently change a job that
+/// already passed Start. The snapshot is the single source for the whole batch.
+#[derive(Clone, Debug)]
+struct BatchRunSnapshot {
+    options: EncodingOptions,
+    extraction_audio: AudioOptionsDraft,
+    fx: FxDraft,
+    backend: BackendChoice,
+    output_dir: Option<PathBuf>,
+}
+
+impl BatchRunSnapshot {
+    fn capture(state: &Gui) -> Self {
+        Self {
+            options: state.options.clone(),
+            extraction_audio: state.extraction_audio.clone(),
+            fx: state.fx.clone(),
+            backend: state.backend,
+            output_dir: state.output_dir.clone(),
+        }
+    }
+}
+
 /// What raised a mid-run notice, so a successful retry only clears the cause
 /// it actually resolves (an output change never fixes a folder-scan error).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoticeSource {
     /// A rejected output-folder change in Convert.
     ConvertOutput,
+    /// A Convert intake warning (cap, collision, skipped extraction).
+    ConvertIntake,
     /// A Frames folder-scan error.
     FramesScan,
     /// A Stack intake, drop or option error.
     StackIntake,
+    /// An edit refused because a workspace run owns the state.
+    Locked,
 }
 
 /// A mid-run error or warning plus its cause, so a successful retry only
@@ -398,6 +488,17 @@ impl StatusNotice {
             source,
             message: message.into(),
         }
+    }
+}
+
+/// Drop the lock refusal once the run that caused it has ended.
+fn clear_locked_notice(state: &mut Gui) {
+    if state
+        .status_notice
+        .as_ref()
+        .is_some_and(|notice| notice.source == NoticeSource::Locked)
+    {
+        state.status_notice = None;
     }
 }
 
@@ -745,6 +846,24 @@ pub fn batch_progress_fraction(
     }
 }
 
+/// Batch fraction for display: a batch that had failed or skipped jobs never
+/// fills the bar completely, matching the capped percentage label. The bar and
+/// the label must tell the same story.
+#[must_use]
+pub fn batch_display_fraction(
+    batch_completed: usize,
+    batch_total: usize,
+    batch_failed: usize,
+    current_job_fraction: f32,
+) -> f32 {
+    let fraction = batch_progress_fraction(batch_completed, batch_total, current_job_fraction);
+    if batch_failed > 0 {
+        fraction.min(0.99)
+    } else {
+        fraction
+    }
+}
+
 /// Label for a running job whose total unit count is not known yet: the
 /// pipeline has processed `units` units but cannot predict the total, so the
 /// frozen "Running 0%" would be a lie.
@@ -787,6 +906,18 @@ fn supported_backend_choices() -> &'static [BackendChoice] {
 fn backend_supported(choice: BackendChoice) -> bool {
     matches!(choice, BackendChoice::Auto | BackendChoice::Cpu)
         || (choice == BackendChoice::Nvenc && fastconv_pipeline::nvenc_compiled_in())
+}
+
+/// Stack backends this build and host can actually offer. NVENC is filtered
+/// out unless it is compiled in *and* an encode-capable NVIDIA GPU was probed,
+/// so the picker never promises a path validation would reject.
+#[must_use]
+fn stack_available_backends(state: &Gui) -> Vec<StackBackendChoice> {
+    let compiled = fastconv_pipeline::nvenc_compiled_in();
+    StackBackendChoice::ALL
+        .into_iter()
+        .filter(|choice| choice.available(compiled, state.hw_available.as_ref()))
+        .collect()
 }
 
 /// Mirror the runner's media/codec backend legality checks at preflight so a
@@ -848,6 +979,10 @@ fn clear_audio_in_video_fields(draft: &mut VideoOptionsDraft) {
 impl Gui {
     /// Boot state: probe the host once and derive the honest badge.
     #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one flat constructor mirroring the state struct; splitting it would hide field ownership"
+    )]
     pub fn new() -> Self {
         let hardware = fastconv_probe::detect_host_hardware().ok();
         let compiled = fastconv_pipeline::nvenc_compiled_in();
@@ -891,6 +1026,7 @@ impl Gui {
             extraction_audio: AudioOptionsDraft::default(),
             options_open: false,
             options_state: None,
+            options_invalid: Vec::new(),
             hw_report,
             hw_available: hardware,
             hw_open: false,
@@ -906,11 +1042,16 @@ impl Gui {
             status: String::new(),
             skipped_note: None,
             status_notice: None,
+            hover_note: None,
+            pending_probes: 0,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
             batch_total: 0,
             batch_completed: 0,
+            batch_failed: 0,
+            batch_skipped: 0,
+            batch_snapshot: None,
             column_widths: DEFAULT_COLUMN_WIDTHS,
             active_resize: None,
             resize_hover: None,
@@ -932,6 +1073,9 @@ impl Gui {
             frames_run: WorkspaceRunState::default(),
             frames_folder_generation: 0,
             frames_pending_scans: 0,
+            frames_scan_seq: 0,
+            frames_scan_next: 0,
+            frames_scan_pending: BTreeMap::new(),
             stack: StackDraft::default(),
             stack_running: false,
             stack_report: None,
@@ -955,9 +1099,10 @@ impl Gui {
     }
 
     /// Re-validate every option draft for the active category. The indicator
-    /// is live: malformed numbers and unsupported combinations show at once.
+    /// is live: malformed numbers and unsupported combinations show at once,
+    /// and the offending inputs are recorded by field for the error border.
     fn refresh_options(&mut self) {
-        let mut errors = Vec::new();
+        let mut errors: Vec<OptionValidationError> = Vec::new();
         // A backend the planner cannot honour must never survive in the drawer,
         // even if it arrived from a message outside the picker.
         if !backend_supported(self.options.shared.backend) {
@@ -1017,7 +1162,7 @@ impl Gui {
                 transcode_flags: has_remux_transcode_flags(&self.options.video),
             };
             if let Err(err) = validate_remux(container, &context) {
-                errors.push(err);
+                errors.push(OptionValidationError::general(err));
             }
         }
         if let Err(err) = validate_backend_available(
@@ -1025,9 +1170,21 @@ impl Gui {
             fastconv_pipeline::nvenc_compiled_in(),
             self.hw_available.as_ref(),
         ) {
-            errors.push(err);
+            errors.push(OptionValidationError::general(err));
         }
-        self.options_state = (!errors.is_empty()).then(|| errors.join(" · "));
+        self.options_invalid = errors.iter().filter_map(|error| error.field).collect();
+        self.options_state = (!errors.is_empty()).then(|| {
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+    }
+
+    /// Whether the input bound to `field` currently has a validation error.
+    fn option_invalid(&self, field: OptionField) -> bool {
+        self.options_invalid.contains(&field)
     }
 
     fn format_for_kind(&self, kind: JobMediaKind) -> TargetFormat {
@@ -1120,6 +1277,14 @@ impl Gui {
             return Task::none();
         }
         let generation = self.intake_generation;
+        // Capture the target preferences now: probing is asynchronous and a
+        // toolbar change while it runs must not retarget these files.
+        let formats = FormatPreferences {
+            image: self.image_format,
+            audio: self.audio_format,
+            video: self.video_format,
+        };
+        self.pending_probes = self.pending_probes.saturating_add(1);
         Task::perform(
             async move {
                 match tokio::task::spawn_blocking(move || probe_paths(&paths, capacity)).await {
@@ -1131,10 +1296,11 @@ impl Gui {
                     ),
                 }
             },
-            |(generation, items, note)| Message::PathsProbed {
+            move |(generation, items, note)| Message::PathsProbed {
                 generation,
                 items,
                 note,
+                formats,
             },
         )
     }
@@ -1200,55 +1366,75 @@ impl Gui {
     /// toolbar-scoped errors must not disable a legal retry (and vice versa).
     #[must_use]
     fn launch_validation_error(&self, candidates: &VecDeque<u64>) -> Option<String> {
+        // During a batch, validate the immutable Start snapshot; before one
+        // starts (can_start/start) the live drafts are the only state.
+        let options = self
+            .batch_snapshot
+            .as_ref()
+            .map_or(&self.options, |snapshot| &snapshot.options);
+        let extraction_audio = self
+            .batch_snapshot
+            .as_ref()
+            .map_or(&self.extraction_audio, |snapshot| {
+                &snapshot.extraction_audio
+            });
+        let fx = self
+            .batch_snapshot
+            .as_ref()
+            .map_or(&self.fx, |snapshot| &snapshot.fx);
         let mut errors = Vec::new();
-        if let Err(err) = parse_threads(
-            self.options.shared.threads,
-            &self.options.shared.threads_value,
-        ) {
-            errors.push(err);
+        if let Err(err) = parse_threads(options.shared.threads, &options.shared.threads_value) {
+            errors.push(err.message);
         }
         let compiled = fastconv_pipeline::nvenc_compiled_in();
         for id in candidates {
             let Some(job) = self.jobs.iter().find(|job| job.id == *id) else {
                 continue;
             };
+            // An audio-only target for a source without audio can only fail.
+            if job.format.is_audio_extraction(job.kind) && job.facts.cannot_extract_audio() {
+                errors.push(format!(
+                    "{} has no audio track to extract; choose a video or image target",
+                    job.name
+                ));
+            }
             let mut resolved = None;
             match job.kind {
                 JobMediaKind::Image => {
                     if let Some(format) = job.format.image()
-                        && let Err(err) = parse_image(format, &self.options.image)
+                        && let Err(err) = parse_image(format, &options.image)
                     {
-                        errors.push(err);
+                        errors.push(err.message);
                     }
                 }
                 JobMediaKind::Audio => {
                     if let Some(format) = job.format.audio()
-                        && let Err(err) = parse_audio(format, &self.options.audio)
+                        && let Err(err) = parse_audio(format, &options.audio)
                     {
-                        errors.push(err);
+                        errors.push(err.message);
                     }
                 }
                 JobMediaKind::Video => {
                     if job.format.audio().is_some() {
                         if let Some(format) = job.format.audio()
-                            && let Err(err) = parse_audio(format, &self.extraction_audio)
+                            && let Err(err) = parse_audio(format, extraction_audio)
                         {
-                            errors.push(err);
+                            errors.push(err.message);
                         }
                     } else if let Some(container) = job.format.video() {
-                        match parse_video(container, &self.options.video) {
+                        match parse_video(container, &options.video) {
                             Ok(prepared) => {
                                 resolved = runner::resolved_video_codec(job.format, &prepared);
                             }
-                            Err(err) => errors.push(err),
+                            Err(err) => errors.push(err.message),
                         }
-                        if self.options.video.remux {
+                        if options.video.remux {
                             let context = RemuxContext {
-                                has_fx: !fx_bridge::parse_draft(&self.fx)
+                                has_fx: !fx_bridge::parse_draft(fx)
                                     .is_ok_and(|parsed| parsed == fx_bridge::ParsedFx::default()),
                                 video_to_audio: false,
                                 explicit_gpu_backend: job.backend.is_explicit_gpu(),
-                                transcode_flags: has_remux_transcode_flags(&self.options.video),
+                                transcode_flags: has_remux_transcode_flags(&options.video),
                             };
                             if let Err(err) = validate_remux(container, &context) {
                                 errors.push(err);
@@ -1257,7 +1443,7 @@ impl Gui {
                     }
                 }
             }
-            if let Some(err) = backend_media_error(job, &self.options.video, resolved) {
+            if let Some(err) = backend_media_error(job, &options.video, resolved) {
                 errors.push(err);
             }
             if let Err(err) =
@@ -1288,7 +1474,10 @@ impl Gui {
             return Task::none();
         }
         if let FxValidationState::Invalid { field, message } = &self.fx_state {
-            self.status = format!("Invalid FX ({field}): {message}");
+            self.status = format!(
+                "Invalid FX ({}): {message}",
+                crate::model::fx_field_label(field)
+            );
             return Task::none();
         }
         // The retry warning belongs to the batch that is about to run.
@@ -1309,7 +1498,12 @@ impl Gui {
         self.status_notice = None;
         self.batch_total = batch.len();
         self.batch_completed = 0;
+        self.batch_failed = 0;
+        self.batch_skipped = skipped;
         self.progress = 0.0;
+        // The whole batch reads one immutable snapshot: later edits (even
+        // programmatic ones) cannot change a job that already passed Start.
+        self.batch_snapshot = Some(BatchRunSnapshot::capture(self));
         self.pending_batch = batch;
         let Some(job_id) = self.pending_batch.pop_front() else {
             "Add or select a job to start".clone_into(&mut self.status);
@@ -1328,12 +1522,19 @@ impl Gui {
     }
 
     /// Options for one job. Extraction carries its own audio draft so the
-    /// standalone Audio tab settings stay independent.
+    /// standalone Audio tab settings stay independent. During a batch the
+    /// Start-time snapshot wins over the live drafts.
     #[must_use]
     fn options_for(&self, kind: JobMediaKind, format: TargetFormat) -> EncodingOptions {
-        let mut options = self.options.clone();
+        let mut options = self
+            .batch_snapshot
+            .as_ref()
+            .map_or_else(|| self.options.clone(), |snapshot| snapshot.options.clone());
         if kind == JobMediaKind::Video && format.audio().is_some() {
-            options.audio = self.extraction_audio.clone();
+            options.audio = self.batch_snapshot.as_ref().map_or_else(
+                || self.extraction_audio.clone(),
+                |snapshot| snapshot.extraction_audio.clone(),
+            );
             // The toolbar may have switched to a remux-capable container while
             // this extraction row was running; its flag cannot apply here.
             options.video.remux = false;
@@ -1342,17 +1543,18 @@ impl Gui {
     }
 
     /// Start one job with a brand-new observer, never a reused cancelled one.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "linear launch sequence: validate, retarget, reserve, snapshot, spawn"
+    )]
     fn launch_job(&mut self, job_id: u64) -> Task<Message> {
         let Some(index) = self.jobs.iter().position(|job| job.id == job_id) else {
             // A pending job was removed while this batch was running. Let the
             // batch driver skip it and keep the queue moving.
-            return finish_job(
-                self,
-                job_id,
-                JobOutcome::Failed("job was removed before it could start".to_owned()),
-            );
+            self.batch_failed = self.batch_failed.saturating_add(1);
+            return advance_batch(self);
         };
-        let (source, target, kind, backend, status, format) = {
+        let (source, target, kind, job_backend, status, format, facts) = {
             let job = &self.jobs[index];
             (
                 job.source.clone(),
@@ -1361,20 +1563,36 @@ impl Gui {
                 job.backend,
                 job.status.clone(),
                 job.format,
+                job.facts,
             )
         };
+        if format.is_audio_extraction(kind) && facts.cannot_extract_audio() {
+            let reason = format!(
+                "{} has no audio track to extract; choose a video or image target",
+                source.display()
+            );
+            if let Some(job) = self.jobs.get_mut(index) {
+                job.status = JobStatus::Failed(reason.clone());
+            }
+            if self.batch_total > 0 {
+                self.batch_completed = self.batch_completed.saturating_add(1);
+            }
+            self.batch_failed = self.batch_failed.saturating_add(1);
+            self.status = format!("Failed: {reason}");
+            return advance_batch(self);
+        }
         if let Err(err) = format.validate_for_source_path(kind, &source) {
             if let Some(job) = self.jobs.get_mut(index) {
                 job.status = JobStatus::Failed(err.clone());
             }
+            if self.batch_total > 0 {
+                self.batch_completed = self.batch_completed.saturating_add(1);
+            }
+            self.batch_failed = self.batch_failed.saturating_add(1);
             self.status = format!("Failed: {err}");
-            self.running = false;
-            self.active_job_id = None;
-            self.progress = 0.0;
-            self.batch_total = 0;
-            self.batch_completed = 0;
-            self.pending_batch.clear();
-            return Task::none();
+            // One bad job must not wipe the rest of the batch: count it and
+            // move on to the next pending job.
+            return advance_batch(self);
         }
         // A finished row is a retry: retarget against the current format and
         // output folder. A queued job keeps its target but rejects a stale
@@ -1384,7 +1602,10 @@ impl Gui {
         let target = if !status.is_finished() && extension_matches {
             target
         } else {
-            let output_dir = self.output_dir.clone();
+            let output_dir = self.batch_snapshot.as_ref().map_or_else(
+                || self.output_dir.clone(),
+                |snapshot| snapshot.output_dir.clone(),
+            );
             match unique_output_target(
                 &self.jobs,
                 Some(index),
@@ -1407,13 +1628,26 @@ impl Gui {
             return finish_job(self, job_id, JobOutcome::Failed(reason));
         }
         let options = self.options_for(kind, format);
+        // Queued rows follow the Start snapshot; a retried finished row keeps
+        // the backend it was created with.
+        let backend = if status == JobStatus::Queued {
+            self.batch_snapshot
+                .as_ref()
+                .map_or(job_backend, |snapshot| snapshot.backend)
+        } else {
+            job_backend
+        };
+        let fx = self
+            .batch_snapshot
+            .as_ref()
+            .map_or_else(|| self.fx.clone(), |snapshot| snapshot.fx.clone());
         let request = JobRequest {
             source: source.clone(),
             target: target.clone(),
             kind,
             backend,
             format,
-            fx: self.fx.clone(),
+            fx,
             options,
         };
         self.observer = GuiExecutionObserver::new();
@@ -1469,12 +1703,16 @@ impl Gui {
 
     /// Whether the Start action can do meaningful work right now.
     ///
-    /// False while a batch runs, while the FX draft is invalid, or when a
-    /// candidate job's own options are invalid. Toolbar-only errors do not
-    /// block a legal retry of a finished row with its saved backend.
+    /// False while a batch runs, while dropped files are still being probed,
+    /// while the FX draft is invalid, or when a candidate job's own options are
+    /// invalid. Toolbar-only errors do not block a legal retry of a finished row
+    /// with its saved backend.
     #[must_use]
     pub fn can_start(&self) -> bool {
-        if self.running || matches!(self.fx_state, FxValidationState::Invalid { .. }) {
+        if self.running
+            || self.pending_probes > 0
+            || matches!(self.fx_state, FxValidationState::Invalid { .. })
+        {
             return false;
         }
         let has_queued = self.jobs.iter().any(|job| job.status == JobStatus::Queued);
@@ -1485,6 +1723,37 @@ impl Gui {
                 .is_some_and(|job| job.status != JobStatus::Running)
         });
         (has_queued || selected_restartable) && !self.launchable_candidates().is_empty()
+    }
+
+    /// Why Start is disabled, in user language, or `None` when it can run.
+    ///
+    /// Shown inline (and as a tooltip) next to the disabled Start button so the
+    /// reason is never only implied by a closed drawer's pill.
+    #[must_use]
+    pub fn convert_start_blocker(&self) -> Option<String> {
+        if self.running {
+            return None;
+        }
+        if self.pending_probes > 0 {
+            return Some(format!("Probing {} file(s)…", self.pending_probes));
+        }
+        if let FxValidationState::Invalid { field, message } = &self.fx_state {
+            return Some(format!(
+                "FX ({}): {message}",
+                crate::model::fx_field_label(field)
+            ));
+        }
+        if let Some(error) = &self.options_state {
+            return Some(format!("Encoding options: {error}"));
+        }
+        let candidates = self.launch_candidates();
+        if candidates.is_empty() {
+            return Some("Add or select a job to start".to_owned());
+        }
+        if let Some(errors) = self.launch_validation_error(&candidates) {
+            return Some(errors);
+        }
+        None
     }
 
     /// Selected jobs that may be removed right now (nothing running among them).
@@ -1562,28 +1831,34 @@ fn release_empty_reservation(path: &Path) {
 }
 
 /// Bounded path expansion + media probing, run only on a blocking worker.
-fn probe_paths(
-    paths: &[PathBuf],
-    capacity: usize,
-) -> (Vec<(PathBuf, JobMediaKind)>, Option<String>) {
+fn probe_paths(paths: &[PathBuf], capacity: usize) -> (Vec<ProbedSource>, Option<String>) {
     // Expansion probes each file exactly once and returns the media kind with
     // it; probing again here would double the I/O for every accepted path.
-    let accepted = match probe_bridge::expand_and_probe_paths(paths) {
-        Ok(accepted) => accepted,
+    let report = match probe_bridge::expand_and_probe_paths(paths) {
+        Ok(report) => report,
         Err(err) => return (Vec::new(), Some(err.to_string())),
     };
-    let mut items = Vec::with_capacity(accepted.len().min(capacity));
-    let mut note = None;
-    for (source, kind) in accepted {
+    let mut items = Vec::with_capacity(report.accepted.len().min(capacity));
+    let mut notes: Vec<String> = Vec::new();
+    let skipped_summary = report.skip_summary();
+    let mut capped = false;
+    for source in report.accepted {
         if items.len() >= capacity {
-            note = Some(format!(
-                "Queue capped at {} jobs",
-                probe_bridge::MAX_QUEUED_JOBS
-            ));
+            capped = true;
             break;
         }
-        items.push((source, kind));
+        items.push(source);
     }
+    if let Some(summary) = skipped_summary {
+        notes.push(format!("Added {} file(s), {summary}", items.len()));
+    }
+    if capped {
+        notes.push(format!(
+            "Queue capped at {} jobs",
+            probe_bridge::MAX_QUEUED_JOBS
+        ));
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" — "));
     (items, note)
 }
 
@@ -1635,6 +1910,15 @@ fn unique_output_target(
     Err(probe_bridge::InputError::CollisionExhausted(base))
 }
 
+/// Result of planning fresh targets for a retarget: the committed updates plus
+/// rows kept at their old target because the new one could only fail (an audio
+/// extraction target for a source without audio).
+#[derive(Debug, Default)]
+struct TargetPlan {
+    updates: Vec<(usize, TargetFormat, PathBuf)>,
+    skipped_no_audio: usize,
+}
+
 /// Plan fresh targets for every job that can be started again.
 ///
 /// Finished rows are included because selecting one retries it: its target
@@ -1647,9 +1931,9 @@ fn plan_target_updates(
     kind_filter: Option<JobMediaKind>,
     output_dir: Option<&Path>,
     format_override: Option<(JobMediaKind, TargetFormat)>,
-) -> Result<Vec<(usize, TargetFormat, PathBuf)>, String> {
+) -> Result<TargetPlan, String> {
     let mut working: Vec<JobEntry> = jobs.to_vec();
-    let mut updates = Vec::new();
+    let mut plan = TargetPlan::default();
     for index in 0..working.len() {
         let job = &working[index];
         if job.status == JobStatus::Running || !kind_filter.is_none_or(|kind| job.kind == kind) {
@@ -1661,6 +1945,12 @@ fn plan_target_updates(
             .filter(|(override_kind, _)| *override_kind == kind)
             .map_or(job.format, |(_, format)| format);
         format.validate_for_source_path(kind, &source)?;
+        // Never silently retarget an audio-less source to an audio-only
+        // extraction target: it would be a guaranteed failure.
+        if format.is_audio_extraction(kind) && job.facts.cannot_extract_audio() {
+            plan.skipped_no_audio = plan.skipped_no_audio.saturating_add(1);
+            continue;
+        }
         let target = unique_output_target(
             &working,
             Some(index),
@@ -1671,9 +1961,9 @@ fn plan_target_updates(
         .map_err(|err| err.to_string())?;
         working[index].format = format;
         working[index].target.clone_from(&target);
-        updates.push((index, format, target));
+        plan.updates.push((index, format, target));
     }
-    Ok(updates)
+    Ok(plan)
 }
 
 fn apply_target_updates(state: &mut Gui, updates: Vec<(usize, TargetFormat, PathBuf)>) {
@@ -1698,8 +1988,8 @@ fn set_format(state: &mut Gui, format: TargetFormat) {
         output_dir.as_deref(),
         Some((scope, format)),
     ) {
-        Ok(updates) => {
-            apply_target_updates(state, updates);
+        Ok(plan) => {
+            apply_target_updates(state, plan.updates);
             state.set_format_for_kind(scope, format);
             clamp_options_for_format(&mut state.options, scope, format);
             if scope == JobMediaKind::Video
@@ -1707,6 +1997,12 @@ fn set_format(state: &mut Gui, format: TargetFormat) {
                 && !state.extraction_audio.codec.supported_for(audio)
             {
                 state.extraction_audio.codec = AudioCodecChoice::Auto;
+            }
+            if plan.skipped_no_audio > 0 {
+                state.status = format!(
+                    "{} file(s) kept their previous target: no audio track to extract",
+                    plan.skipped_no_audio
+                );
             }
             state.refresh_options();
         }
@@ -2112,13 +2408,24 @@ fn frames_cap_note(capped: usize, scan_truncated: bool) -> String {
     }
 }
 
+/// Reserve the next Frames scan sequence number so concurrent folder scans
+/// commit in the order the user requested them.
+#[must_use]
+fn take_frames_scan_seq(state: &mut Gui) -> u64 {
+    let seq = state.frames_scan_seq;
+    state.frames_scan_seq = seq.wrapping_add(1);
+    seq
+}
+
 /// Scan a Frames source folder on a blocking worker.
 ///
 /// Only the bounded source list, the truncation flag and any diagnostic cross
 /// back to the Elm loop. The generation travels with the result so a Clear
-/// cannot be repopulated by a scan that was already in flight.
+/// cannot be repopulated by a scan that was already in flight, and `seq` keeps
+/// rapid intake commits in request order.
 fn queue_frames_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
     let generation = state.frames_folder_generation;
+    let seq = take_frames_scan_seq(state);
     state.frames_pending_scans = state.frames_pending_scans.saturating_add(1);
     "Scanning folder…".clone_into(&mut state.frames_status);
     Task::perform(
@@ -2132,14 +2439,68 @@ fn queue_frames_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
                 Ok(result) => result,
                 Err(error) => Err(format!("folder scan task failed: {error}")),
             };
-            (generation, display_path, scanned)
+            (generation, seq, display_path, scanned)
         },
-        |(generation, path, scanned)| Message::FramesFolderScanned {
+        |(generation, seq, path, scanned)| Message::FramesFolderScanned {
             generation,
+            seq,
             path,
             scanned,
         },
     )
+}
+
+/// Commit every buffered Frames scan whose sequence is ready, in request order.
+fn drain_frames_scans(state: &mut Gui) {
+    let mut notes: Vec<String> = Vec::new();
+    let mut committed = false;
+    loop {
+        let next = state.frames_scan_next;
+        let Some(PendingFramesScan { path, scanned }) = state.frames_scan_pending.remove(&next)
+        else {
+            break;
+        };
+        state.frames_scan_next = next.wrapping_add(1);
+        state.frames_pending_scans = state.frames_pending_scans.saturating_sub(1);
+        committed = true;
+        match scanned {
+            Ok(scan) => {
+                let outcome = state.frames.add_sources(scan.sources);
+                state.frames_run.added(outcome.added);
+                let note = frames_cap_note(outcome.capped, scan.truncated);
+                state.frames_report = None;
+                if outcome.added == 0 {
+                    if note.is_empty() {
+                        notes.push(format!("No video sources in {}", path.display()));
+                    } else {
+                        notes.push(format!("No sources added from {}{}", path.display(), note));
+                    }
+                } else if !note.is_empty() {
+                    notes.push(format!(
+                        "{} source(s) added from {}{}",
+                        outcome.added,
+                        path.display(),
+                        note
+                    ));
+                }
+            }
+            Err(error) => {
+                if state.frames_running {
+                    state.status_notice =
+                        Some(StatusNotice::new(NoticeSource::FramesScan, error.clone()));
+                }
+                notes.push(error);
+            }
+        }
+    }
+    if committed {
+        // A drained scan replaces its "Scanning folder…" note; outstanding
+        // requests keep the progress note from the sequence counters.
+        if state.frames_scan_next != state.frames_scan_seq {
+            notes.push("Scanning folder…".to_owned());
+        }
+        state.frames_status = notes.join("; ");
+    }
 }
 
 /// Apply a row click in a workspace source table with the current modifiers.
@@ -2558,14 +2919,11 @@ fn clear_jobs(state: &mut Gui) {
         return;
     }
     state.jobs.clear();
-    state.pending_batch.clear();
     state.intake_generation = state.intake_generation.wrapping_add(1);
     state.selected_ids.clear();
     state.selection_anchor = None;
     state.focused_id = None;
-    state.batch_total = 0;
-    state.batch_completed = 0;
-    state.progress = 0.0;
+    reset_batch(state);
     state.skipped_note = None;
     // The status bar now derives the empty-queue prompt from live state.
     state.status.clear();
@@ -2624,9 +2982,13 @@ fn tick(state: &mut Gui) {
         // less (e.g. determinate -> indeterminate mid-run).
         let progress = state.observer.progress();
         let fraction = progress.fraction().unwrap_or(0.0);
-        state.progress =
-            batch_progress_fraction(state.batch_completed, state.batch_total, fraction)
-                .max(state.progress);
+        state.progress = batch_display_fraction(
+            state.batch_completed,
+            state.batch_total,
+            state.batch_failed.saturating_add(state.batch_skipped),
+            fraction,
+        )
+        .max(state.progress);
         if state.observer.is_cancelled() {
             "Cancelling…".clone_into(&mut state.status);
         }
@@ -2652,83 +3014,145 @@ fn tick(state: &mut Gui) {
 /// Apply a typed outcome to the job that actually finished, then continue the
 /// batch. Cancellation stops it; failures continue with the next queued job.
 fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message> {
-    let cancelled = matches!(outcome, JobOutcome::Cancelled);
     match outcome {
         JobOutcome::Completed(summary) => {
             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
                 job.progress = 100;
                 job.status = JobStatus::Completed;
             }
-            // A finished job counts toward the batch whether it saved or
-            // failed, so the bar never moves backwards between queued jobs.
-            // The fraction slot now belongs to the next job (0.0 until its
-            // pipeline reports progress).
-            state.batch_completed = (state.batch_completed + 1).min(state.batch_total.max(1));
-            state.progress = batch_progress_fraction(state.batch_completed, state.batch_total, 0.0);
+            // A finished job counts toward the batch so the bar never moves
+            // backwards between queued jobs. The fraction slot now belongs to
+            // the next job (0.0 until its pipeline reports progress).
+            if state.batch_total > 0 {
+                state.batch_completed = (state.batch_completed + 1).min(state.batch_total);
+                state.progress = batch_display_fraction(
+                    state.batch_completed,
+                    state.batch_total,
+                    state.batch_failed.saturating_add(state.batch_skipped),
+                    0.0,
+                );
+            }
             state.status = format!("Saved {} ({})", summary.output.display(), summary.backend);
         }
         JobOutcome::Cancelled => {
             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
                 job.status = JobStatus::Cancelled;
             }
-            state.progress = 0.0;
-            state.batch_total = 0;
-            state.batch_completed = 0;
-            state.pending_batch.clear();
+            reset_batch(state);
             "Conversion cancelled".clone_into(&mut state.status);
+            return Task::none();
         }
         JobOutcome::Failed(reason) => {
             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
                 job.status = JobStatus::Failed(reason.clone());
             }
-            // Same accounting as Completed: the failed job is terminally done
-            // and the fraction slot belongs to the next job in the batch.
-            state.batch_completed = (state.batch_completed + 1).min(state.batch_total.max(1));
-            state.progress = batch_progress_fraction(state.batch_completed, state.batch_total, 0.0);
-            state.status = format!("Failed: {reason}");
+            // Same accounting as Completed, plus the failure mark that keeps
+            // the percentage label from ever claiming 100%.
+            state.batch_failed = state.batch_failed.saturating_add(1);
+            if state.batch_total > 0 {
+                state.batch_completed = (state.batch_completed + 1).min(state.batch_total);
+                state.progress = batch_display_fraction(
+                    state.batch_completed,
+                    state.batch_total,
+                    state.batch_failed.saturating_add(state.batch_skipped),
+                    0.0,
+                );
+            }
+            state.status = format!("Failed: {}", gui_error_text(&reason));
         }
     }
-    if cancelled {
-        state.running = false;
-        state.active_job_id = None;
-        return Task::none();
-    }
+    advance_batch(state)
+}
+
+/// Continue the running batch with the next pending job.
+///
+/// A job whose request no longer validates is skipped, stays queued for a
+/// later retry and is counted as not completed; the rest of the batch keeps
+/// running instead of being wiped by one bad row.
+fn advance_batch(state: &mut Gui) -> Task<Message> {
     while let Some(next_id) = state.pending_batch.pop_front() {
         if !state.jobs.iter().any(|job| job.id == next_id) {
+            state.batch_failed = state.batch_failed.saturating_add(1);
             continue;
         }
-        // Drafts can change while the batch runs. Re-validate each pending
-        // candidate before `launch_job` reserves an output, so an edit made
-        // mid-batch cannot silently change a job that already passed Start.
-        let rejection = if let FxValidationState::Invalid { field, message } = &state.fx_state {
-            Some(format!("Invalid FX ({field}): {message}"))
+        // The batch runs from its Start snapshot; validation must read the
+        // same immutable drafts, not whatever the live drawer shows now.
+        let fx_state = state.batch_snapshot.as_ref().map_or_else(
+            || state.fx_state.clone(),
+            |snapshot| fx_bridge::validate_draft(&snapshot.fx),
+        );
+        let rejection = if let FxValidationState::Invalid { field, message } = &fx_state {
+            Some(format!(
+                "FX ({}): {message}",
+                crate::model::fx_field_label(field)
+            ))
         } else {
             state.launch_validation_error(&VecDeque::from([next_id]))
         };
         if let Some(errors) = rejection {
-            // Keep the row queued: a temporary bad draft must not strand the
-            // batch as Failed with no way to recover it. Stop here so the user
-            // can correct the draft and press Start to resume the queue.
-            state.status =
+            state.batch_failed = state.batch_failed.saturating_add(1);
+            let message =
                 format!("Pending job not started: {errors} — correct it and press Start again");
-            state.pending_batch.clear();
-            break;
+            state.status.clone_from(&message);
+            // Keep the reason visible even after the next job takes the
+            // status line: progress text must never swallow a refusal.
+            state.status_notice = Some(StatusNotice::new(NoticeSource::ConvertIntake, message));
+            continue;
         }
         return state.launch_job(next_id);
     }
+    stop_batch(state);
+    Task::none()
+}
+
+/// Tear down the finished batch while keeping the honest partial progress.
+fn stop_batch(state: &mut Gui) {
     state.running = false;
     state.active_job_id = None;
-    // A failed job still counts toward the batch, so the bar keeps the
-    // fraction it reached; the failure itself is reported in the status line
-    // and in the row's status cell.
-    Task::none()
+    state.batch_snapshot = None;
+    clear_locked_notice(state);
+    state.progress = state.progress.max(batch_display_fraction(
+        state.batch_completed,
+        state.batch_total,
+        state.batch_failed.saturating_add(state.batch_skipped),
+        0.0,
+    ));
+}
+
+/// Drop every batch counter after a cancellation or a cleared queue.
+fn reset_batch(state: &mut Gui) {
+    state.running = false;
+    state.active_job_id = None;
+    state.progress = 0.0;
+    state.batch_total = 0;
+    state.batch_completed = 0;
+    state.batch_failed = 0;
+    state.batch_skipped = 0;
+    state.pending_batch.clear();
+    state.batch_snapshot = None;
+    clear_locked_notice(state);
 }
 
 /// Add probed paths to the queue, deduplicating against existing sources and
 /// keeping displayed targets unique without ever exceeding the hard cap.
-fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note: Option<String>) {
+///
+/// `formats` is the target preference captured when the intake started; a file
+/// probed after a toolbar change keeps the format it was dropped under.
+fn apply_probed_paths(
+    state: &mut Gui,
+    items: Vec<ProbedSource>,
+    note: Option<String>,
+    formats: FormatPreferences,
+) {
     let mut warning: Option<String> = None;
-    for (source, kind) in items {
+    let mut retargeted_audio = 0_usize;
+    let mut audio_retarget_detail: Option<String> = None;
+    for item in items {
+        let ProbedSource {
+            path: source,
+            kind,
+            facts,
+        } = item;
         if state.jobs.len() >= probe_bridge::MAX_QUEUED_JOBS {
             warning = Some(format!(
                 "Queue capped at {} jobs",
@@ -2744,7 +3168,20 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
         {
             continue;
         }
-        let format = state.format_for_kind(kind);
+        let format = formats.for_kind(kind);
+        // An audio-only extraction target on a source without audio (or an
+        // animated image) can never succeed. Retarget it to a safe container
+        // instead of dropping the file or queueing a guaranteed failure, and
+        // say so visibly.
+        let format = if format.is_audio_extraction(kind) && facts.cannot_extract_audio() {
+            let safe = TargetFormat::safe_video_target(&source);
+            retargeted_audio = retargeted_audio.saturating_add(1);
+            audio_retarget_detail
+                .get_or_insert_with(|| format!("{} → {}", format.label(), safe.label()));
+            safe
+        } else {
+            format
+        };
         if let Err(err) = format.validate_for_source_path(kind, &source) {
             warning = Some(err);
             continue;
@@ -2764,33 +3201,41 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
         };
         let id = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
-        state.jobs.push(JobEntry::new(
-            id,
-            source,
-            target,
-            kind,
-            format,
-            state.backend,
-        ));
+        state
+            .jobs
+            .push(JobEntry::new(id, source, target, kind, format, state.backend).with_facts(facts));
         if state.selected_ids.is_empty() {
             state.selected_ids.insert(id);
             state.selection_anchor = Some(id);
             state.focused_id = Some(id);
         }
     }
-    // Cap and target-collision warnings are outcomes that must survive; a
-    // plain successful insertion is already visible as the live queue count,
-    // so it leaves the status line empty instead of going stale.
+    // Cap, target-collision and extraction warnings are outcomes that must
+    // survive; a plain successful insertion is already visible as the live
+    // queue count, so it leaves the status line empty instead of going stale.
     let mut parts: Vec<String> = Vec::new();
     if let Some(warning) = warning {
         parts.push(warning);
+    }
+    if retargeted_audio > 0 {
+        let detail = audio_retarget_detail.unwrap_or_default();
+        parts.push(format!(
+            "No audio track: re-targeted {retargeted_audio} file(s) ({detail}) instead of audio extraction"
+        ));
     }
     if let Some(note) = note
         && !parts.contains(&note)
     {
         parts.push(note);
     }
-    state.status = parts.join(" — ");
+    let message = parts.join(" — ");
+    if state.running && !message.is_empty() {
+        // The progress line owns `status` during a batch; keep the intake
+        // warning on the notice line that progress text never hides.
+        state.status_notice = Some(StatusNotice::new(NoticeSource::ConvertIntake, message));
+    } else {
+        state.status = message;
+    }
     // Intake may change which category the toolbar is showing.
     state.refresh_options();
 }
@@ -2803,6 +3248,8 @@ fn apply_probed_paths(state: &mut Gui, items: Vec<(PathBuf, JobMediaKind)>, note
 /// longer rendered and let a stale drag keep resizing it.
 fn set_workspace_tab(state: &mut Gui, tab: WorkspaceTab) {
     state.workspace_tab = tab;
+    // A drag-hover hint belongs to the workspace it was raised in.
+    state.hover_note = None;
     let handles = resize_handle_count(tab);
     if state.resize_hover.is_some_and(|column| column >= handles) {
         state.resize_hover = None;
@@ -2815,11 +3262,139 @@ fn set_workspace_tab(state: &mut Gui, tab: WorkspaceTab) {
     }
 }
 
+/// Whether a workspace run currently owns (and locks) its drafts.
+#[must_use]
+fn workspace_locked(state: &Gui, tab: WorkspaceTab) -> bool {
+    match tab {
+        WorkspaceTab::Convert => state.running,
+        WorkspaceTab::Frames => state.frames_running,
+        WorkspaceTab::Stack => state.stack_running,
+    }
+}
+
+/// Why a message is refused while a workspace runs: kept on the notice line so
+/// the progress text never swallows it.
+fn refuse_locked(state: &mut Gui, tab: WorkspaceTab) {
+    state.status_notice = Some(StatusNotice::new(
+        NoticeSource::Locked,
+        format!(
+            "{} is running: editing is locked until it finishes",
+            tab.label()
+        ),
+    ));
+}
+
+/// Workspace whose active run owns this mutation, if any.
+///
+/// Routed messages (`AddFiles`, drops, Delete) follow the active tab; the rest
+/// belong to exactly one workspace. Navigation, selection and Cancel are never
+/// locked, and Start keeps its own "already running" diagnostics.
+fn lock_target(message: &Message, active_tab: WorkspaceTab) -> Option<WorkspaceTab> {
+    use Message as M;
+    match message {
+        // Routed by the active workspace.
+        M::AddFiles | M::AddFolder | M::ChooseOutput | M::QueueDeleteSelected | M::ResetOptions => {
+            Some(active_tab)
+        }
+        // Convert-only mutations.
+        M::FilesPicked(_)
+        | M::FolderPicked(_)
+        | M::OutputPicked(_)
+        | M::SetFormat(_)
+        | M::SetBackend(_)
+        | M::FxInput(..)
+        | M::OptionText(..)
+        | M::SetThreadChoice(_)
+        | M::SetCompression(_)
+        | M::ToggleLossless(_)
+        | M::SetTiffCompression(_)
+        | M::SetChroma(_)
+        | M::SetAudioCodec(_)
+        | M::SetAudioRateMode(_)
+        | M::SetAudioBitDepth(_)
+        | M::SetExtractionAudioCodec(_)
+        | M::SetExtractionAudioRateMode(_)
+        | M::SetExtractionAudioBitDepth(_)
+        | M::ExtractionAudioText(..)
+        | M::SetVideoCodec(_)
+        | M::SetVideoAudioCodec(_)
+        | M::SetVideoRateMode(_)
+        | M::SetHwDecode(_)
+        | M::ToggleRemux(_)
+        | M::PickAddAudio
+        | M::PickReplaceAudio
+        | M::AddAudioPicked(_)
+        | M::ReplaceAudioPicked(_)
+        | M::ClearAddAudio
+        | M::ClearReplaceAudio
+        | M::ResetFx
+        | M::RemoveJob(_)
+        | M::RemoveSelected
+        | M::Clear => Some(WorkspaceTab::Convert),
+        // Frames-only mutations.
+        M::FramesAddFiles
+        | M::FramesFilesPicked(_)
+        | M::FramesFolderPicked(_)
+        | M::FramesPickOutput
+        | M::FramesOutputPicked(_)
+        | M::FramesOutputText(_)
+        | M::FramesToggleSubdir(_)
+        | M::FramesSetFormat(_)
+        | M::FramesSetCompression(_)
+        | M::FramesSetQuality(_)
+        | M::FramesSetSelection(_)
+        | M::FramesSetFps(_)
+        | M::FramesSetEvery(_)
+        | M::FramesSetStart(_)
+        | M::FramesSetEnd(_)
+        | M::FramesSetThreadChoice(_)
+        | M::FramesSetThreadsValue(_)
+        | M::FramesSetBackend(_)
+        | M::FramesAddSource(_)
+        | M::FramesRemoveSource(_)
+        | M::FramesClearSources
+        | M::FramesRemoveSelected => Some(WorkspaceTab::Frames),
+        // Stack-only mutations.
+        M::StackAddFiles
+        | M::StackFilesPicked(_)
+        | M::StackAddFolder
+        | M::StackFolderPicked(_)
+        | M::StackAddSource(_)
+        | M::StackTargetText(_)
+        | M::StackPickTargetFile
+        | M::StackTargetFilePicked(_)
+        | M::StackPickTargetFolder
+        | M::StackTargetFolderPicked(_)
+        | M::StackMoveUp(_)
+        | M::StackMoveDown(_)
+        | M::StackRemoveSource(_)
+        | M::StackClearSources
+        | M::StackSetContainer(_)
+        | M::StackSetCodec(_)
+        | M::StackSetRate(_)
+        | M::StackSetFps(_)
+        | M::StackSetQuality(_)
+        | M::StackSetBitrate(_)
+        | M::StackSetLoop(_)
+        | M::StackSetLoopTimes(_)
+        | M::StackSetThreadChoice(_)
+        | M::StackSetThreadsValue(_)
+        | M::StackSetBackend(_) => Some(WorkspaceTab::Stack),
+        _ => None,
+    }
+}
+
 /// Elm `update`.
 // Each Elm message variant is handled explicitly; splitting the dispatcher
 // would obscure which state mutation belongs to which user action.
 #[allow(clippy::too_many_lines, reason = "explicit Elm message dispatcher")]
 pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
+    if let Some(tab) = lock_target(&message, state.workspace_tab)
+        && workspace_locked(state, tab)
+    {
+        refuse_locked(state, tab);
+        return Task::none();
+    }
     match message {
         Message::AddFiles => match state.workspace_tab {
             WorkspaceTab::Convert => pick_files_task(),
@@ -2852,10 +3427,17 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::FolderPicked(Some(path)) => state.queue_paths_task(vec![path]),
         Message::OutputPicked(Some(path)) => {
             match plan_target_updates(&state.jobs, None, Some(&path), None) {
-                Ok(updates) => {
+                Ok(plan) => {
                     state.output_dir = Some(path.clone());
-                    apply_target_updates(state, updates);
+                    apply_target_updates(state, plan.updates);
                     state.status = format!("Output: {}", path.display());
+                    if plan.skipped_no_audio > 0 {
+                        state.status.push_str(" — ");
+                        state.status.push_str(&plan.skipped_no_audio.to_string());
+                        state
+                            .status
+                            .push_str(" file(s) kept their target: no audio track");
+                    }
                     // A successful retarget resolves an earlier Convert
                     // rejection, never a notice raised by another workspace.
                     clear_status_notice(state, NoticeSource::ConvertOutput);
@@ -2879,22 +3461,41 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             generation,
             items,
             note,
+            formats,
         } => {
+            state.pending_probes = state.pending_probes.saturating_sub(1);
             if generation == state.intake_generation {
-                apply_probed_paths(state, items, note);
+                apply_probed_paths(state, items, note, formats);
             }
             Task::none()
         }
         Message::FileHovered(path) => {
             state.hovered = true;
-            state.status = format!("Drop to add: {}", path.display());
+            // A hover hint belongs to the tab that received the hover and is
+            // cleared on leave or tab switch; it never overwrites a real
+            // status message and never shows on another workspace.
+            state.hover_note = Some((
+                state.workspace_tab,
+                format!("Drop to add: {}", path.display()),
+            ));
             Task::none()
         }
         Message::FileDropped(path) => {
             state.hovered = false;
             match state.workspace_tab {
-                WorkspaceTab::Convert => state.queue_paths_task(vec![path]),
+                WorkspaceTab::Convert => {
+                    if state.running {
+                        refuse_locked(state, WorkspaceTab::Convert);
+                        return Task::none();
+                    }
+                    state.queue_paths_task(vec![path])
+                }
                 WorkspaceTab::Frames => {
+                    let intake = path.is_dir() || frames::is_source_candidate(&path);
+                    if intake && state.frames_running {
+                        refuse_locked(state, WorkspaceTab::Frames);
+                        return Task::none();
+                    }
                     if path.is_dir() {
                         queue_frames_folder(state, path)
                     } else if frames::is_source_candidate(&path) {
@@ -2921,6 +3522,11 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     }
                 }
                 WorkspaceTab::Stack => {
+                    let intake = path.is_dir() || stack::is_image_candidate(&path);
+                    if intake && state.stack_running {
+                        refuse_locked(state, WorkspaceTab::Stack);
+                        return Task::none();
+                    }
                     if path.is_dir() {
                         let seq = take_stack_intake_seq(state);
                         queue_stack_folder(state, path, seq)
@@ -2950,6 +3556,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         }
         Message::HoverLeft => {
             state.hovered = false;
+            state.hover_note = None;
             Task::none()
         }
         Message::SetFilter(filter) => {
@@ -2958,9 +3565,13 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             // The table now shows other rows: the selection follows the filter
             // so Remove and Delete can never act on a hidden row.
             prune_hidden_selection(state);
-            let scope = state.active_format_scope();
-            let format = state.format_for_kind(scope);
-            clamp_options_for_format(&mut state.options, scope, format);
+            // A running workspace owns its drafts: filtering must not clamp
+            // options out from under the batch snapshot.
+            if !state.running && !state.frames_running && !state.stack_running {
+                let scope = state.active_format_scope();
+                let format = state.format_for_kind(scope);
+                clamp_options_for_format(&mut state.options, scope, format);
+            }
             state.refresh_options();
             Task::none()
         }
@@ -3386,49 +3997,15 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
         Message::FramesFolderPicked(Some(path)) => queue_frames_folder(state, path),
         Message::FramesFolderScanned {
             generation,
+            seq,
             path,
             scanned,
         } => {
-            if generation == state.frames_folder_generation {
-                state.frames_pending_scans = state.frames_pending_scans.saturating_sub(1);
-                match scanned {
-                    Ok(scan) => {
-                        let outcome = state.frames.add_sources(scan.sources);
-                        state.frames_run.added(outcome.added);
-                        let note = frames_cap_note(outcome.capped, scan.truncated);
-                        state.frames_report = None;
-                        state.frames_status = if outcome.added == 0 {
-                            if note.is_empty() {
-                                format!("No video sources in {}", path.display())
-                            } else {
-                                format!("No sources added from {}{}", path.display(), note)
-                            }
-                        } else if note.is_empty() {
-                            // Another scan is still in flight; otherwise the
-                            // live source count carries the result.
-                            if state.frames_pending_scans > 0 {
-                                "Scanning folder…".to_owned()
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            format!(
-                                "{} source(s) added from {}{}",
-                                outcome.added,
-                                path.display(),
-                                note
-                            )
-                        };
-                    }
-                    Err(error) => {
-                        if state.frames_running {
-                            state.status_notice =
-                                Some(StatusNotice::new(NoticeSource::FramesScan, error));
-                        } else {
-                            state.frames_status = error;
-                        }
-                    }
-                }
+            if generation == state.frames_folder_generation && seq >= state.frames_scan_next {
+                state
+                    .frames_scan_pending
+                    .insert(seq, PendingFramesScan { path, scanned });
+                drain_frames_scans(state);
             }
             Task::none()
         }
@@ -3581,6 +4158,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             // repopulate the list the user just emptied.
             state.frames_folder_generation = state.frames_folder_generation.wrapping_add(1);
             state.frames_pending_scans = 0;
+            state.frames_scan_pending.clear();
+            state.frames_scan_next = state.frames_scan_seq;
             // The status bar now derives the empty-list prompt from live state.
             state.frames_status.clear();
             Task::none()
@@ -3622,6 +4201,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames_running = false;
             // The run is over: its interim cancel flag must not outlive it.
             state.frames_cancelled = false;
+            clear_locked_notice(state);
             match result {
                 Ok(report) => {
                     state.frames_run.outcome = Some(WorkspaceRunOutcome::Completed);
@@ -3869,6 +4449,15 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::StackSetBackend(choice) => {
+            if !stack_available_backends(state).contains(&choice) {
+                let text = format!("{} is not available on this build/host", choice.label());
+                if state.stack_running {
+                    state.status_notice = Some(StatusNotice::new(NoticeSource::StackIntake, text));
+                } else {
+                    state.stack_status = text;
+                }
+                return Task::none();
+            }
             state.stack.backend = choice;
             state.stack_report = None;
             if choice == StackBackendChoice::Nvenc && !state.badge.is_nvenc_ready() {
@@ -3888,7 +4477,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                     .clone_into(&mut state.stack_status);
                 return Task::none();
             }
-            if let Err(error) = state.stack.validate() {
+            if let Err(error) = state.stack.validate(state.hw_available.as_ref()) {
                 format!("Invalid stack options: {error}").clone_into(&mut state.stack_status);
                 return Task::none();
             }
@@ -3942,6 +4531,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_running = false;
             // The run is over: its interim cancel flag must not outlive it.
             state.stack_cancelled = false;
+            clear_locked_notice(state);
             match result {
                 Ok(report) => {
                     state.stack_run.outcome = Some(WorkspaceRunOutcome::Completed);
@@ -4283,7 +4873,17 @@ fn rail_item<'a>(
     .into()
 }
 
-fn fx_input<'a>(label: &'static str, field: FxField, value: &'a str) -> Element<'a, Message> {
+fn fx_input<'a>(
+    label: &'static str,
+    field: FxField,
+    value: &'a str,
+    invalid: bool,
+) -> Element<'a, Message> {
+    let style: fn(&Theme, text_input::Status) -> text_input::Style = if invalid {
+        theme::text_input_error_style
+    } else {
+        theme::text_input_style
+    };
     column![
         text(label).size(11).color(theme::MUTED),
         text_input("—", value)
@@ -4291,7 +4891,7 @@ fn fx_input<'a>(label: &'static str, field: FxField, value: &'a str) -> Element<
             .padding([5, 8])
             .size(12)
             .width(Length::Fill)
-            .style(theme::text_input_style),
+            .style(style),
     ]
     .spacing(3)
     .width(Length::Fill)
@@ -4320,49 +4920,25 @@ const fn fx_enabled(tab: WorkspaceTab) -> bool {
     matches!(tab, WorkspaceTab::Convert)
 }
 
-/// One neutral top-bar action button.
+/// One neutral top-bar action button. `on_press` is `None` while the active
+/// workspace is locked by a run, which renders the control visibly disabled.
 fn top_bar_button(
     glyph: &'static [u8],
     label: &'static str,
-    on_press: Message,
+    on_press: Option<Message>,
 ) -> Element<'static, Message> {
+    let enabled = on_press.is_some();
     button(
-        row![icon(glyph, IconTint::Neutral), text(label).size(13)]
-            .spacing(6)
-            .align_y(iced::alignment::Vertical::Center),
-    )
-    .padding([7, 10])
-    .on_press(on_press)
-    .style(theme::tool_button)
-    .into()
-}
-
-fn top_bar(state: &Gui) -> Element<'_, Message> {
-    // Branding plus the three intake actions, all routed by `update` to the
-    // active workspace: the same bar works for Convert, Frames and Stack.
-    let mut controls = row![
-        brand_mark(),
-        text("fastconv").size(19).color(theme::TEXT),
-        space().width(Length::Fixed(18.0)),
-        top_bar_button(icons::ADD_FILES, "Add Files", Message::AddFiles),
-        top_bar_button(icons::ADD_FOLDER, "Add Folder", Message::AddFolder),
-        top_bar_button(icons::OUTPUT, "Output", Message::ChooseOutput),
-        space().width(Length::Fill),
-        top_bar_button(icons::SLIDERS, "Encoding", Message::ToggleOptions),
-    ]
-    .spacing(10)
-    .align_y(iced::alignment::Vertical::Center);
-
-    let enabled = fx_enabled(state.workspace_tab);
-    let tint = if enabled {
-        IconTint::Neutral
-    } else {
-        IconTint::Muted
-    };
-    let fx = button(
         row![
-            icon(icons::SLIDERS, tint),
-            text("FX")
+            icon(
+                glyph,
+                if enabled {
+                    IconTint::Neutral
+                } else {
+                    IconTint::Muted
+                }
+            ),
+            text(label)
                 .size(13)
                 .color(if enabled { theme::TEXT } else { theme::MUTED })
         ]
@@ -4370,13 +4946,96 @@ fn top_bar(state: &Gui) -> Element<'_, Message> {
         .align_y(iced::alignment::Vertical::Center),
     )
     .padding([7, 10])
-    .on_press_maybe(enabled.then_some(Message::ToggleFx))
-    .style(theme::tool_button);
-    let fx_control: Element<'_, Message> = if enabled {
-        fx.into()
+    .on_press_maybe(on_press)
+    .style(theme::tool_button)
+    .into()
+}
+
+/// Small red dot marking a closed drawer with an active validation error.
+fn error_dot() -> Element<'static, Message> {
+    text("●").size(10).color(theme::ERROR).into()
+}
+
+/// Top-bar drawer toggle that carries an error dot (and its reason on hover)
+/// while the drawer is closed with invalid contents.
+fn drawer_toggle_button(
+    glyph: &'static [u8],
+    label: &'static str,
+    on_press: Option<Message>,
+    error: Option<String>,
+) -> Element<'static, Message> {
+    let enabled = on_press.is_some();
+    let tint = if enabled {
+        IconTint::Neutral
+    } else {
+        IconTint::Muted
+    };
+    let mut content = row![
+        icon(glyph, tint),
+        text(label)
+            .size(13)
+            .color(if enabled { theme::TEXT } else { theme::MUTED })
+    ]
+    .spacing(6)
+    .align_y(iced::alignment::Vertical::Center);
+    if error.is_some() {
+        content = content.push(error_dot());
+    }
+    let toggle = button(content)
+        .padding([7, 10])
+        .on_press_maybe(on_press)
+        .style(theme::tool_button);
+    if let Some(error) = error {
+        tooltip(toggle, full_text_tooltip(error), tooltip::Position::Bottom).into()
+    } else {
+        toggle.into()
+    }
+}
+
+fn top_bar(state: &Gui) -> Element<'_, Message> {
+    // Intake actions mutate the active workspace's list, so a run on that
+    // workspace disables them; the drawer toggles stay usable (read-only).
+    let intake_enabled = !workspace_locked(state, state.workspace_tab);
+    let intake = |message: Message| intake_enabled.then_some(message);
+    let mut controls = row![
+        brand_mark(),
+        text("fastconv").size(19).color(theme::TEXT),
+        space().width(Length::Fixed(18.0)),
+        top_bar_button(icons::ADD_FILES, "Add Files", intake(Message::AddFiles)),
+        top_bar_button(icons::ADD_FOLDER, "Add Folder", intake(Message::AddFolder)),
+        top_bar_button(icons::OUTPUT, "Output", intake(Message::ChooseOutput)),
+        space().width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(iced::alignment::Vertical::Center);
+
+    // A closed drawer with an active error shows a dot: the pill is not
+    // visible, so the top bar must carry the signal.
+    let options_error = (!state.options_open)
+        .then(|| active_options_error(state))
+        .flatten();
+    controls = controls.push(drawer_toggle_button(
+        icons::SLIDERS,
+        "Encoding",
+        Some(Message::ToggleOptions),
+        options_error,
+    ));
+
+    let enabled = fx_enabled(state.workspace_tab);
+    let fx_error = (enabled && !state.fx_open)
+        .then(|| active_fx_error(state))
+        .flatten();
+    let fx_control = drawer_toggle_button(
+        icons::SLIDERS,
+        "FX",
+        enabled.then_some(Message::ToggleFx),
+        fx_error,
+    );
+    controls = controls.push(if enabled {
+        fx_control
     } else {
         tooltip(
-            fx,
+            fx_control,
             container(
                 text("FX filters apply to Convert tabs only")
                     .size(11)
@@ -4387,8 +5046,7 @@ fn top_bar(state: &Gui) -> Element<'_, Message> {
             tooltip::Position::Bottom,
         )
         .into()
-    };
-    controls = controls.push(fx_control);
+    });
 
     container(controls)
         .width(Length::Fill)
@@ -4626,8 +5284,9 @@ fn workspace_remove_button(count: usize, message: Message) -> Element<'static, M
     .into()
 }
 
-/// Clear danger control shared by every toolbar.
-fn workspace_clear_button(message: Message) -> Element<'static, Message> {
+/// Clear danger control shared by every toolbar; disabled while a run owns the
+/// workspace state.
+fn workspace_clear_button(message: Message, enabled: bool) -> Element<'static, Message> {
     button(
         row![
             icon(icons::CLEAR, IconTint::OnDanger),
@@ -4636,7 +5295,7 @@ fn workspace_clear_button(message: Message) -> Element<'static, Message> {
         .spacing(6)
         .align_y(iced::alignment::Vertical::Center),
     )
-    .on_press(message)
+    .on_press_maybe(enabled.then_some(message))
     .padding([7, 14])
     .style(theme::danger_button)
     .into()
@@ -4652,8 +5311,14 @@ fn workspace_toolbar(state: &Gui) -> Element<'_, Message> {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat toolbar layout: selectors, wrapped actions and the disabled-Start hint"
+)]
 fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
     let draft = &state.frames;
+    let field_errors = draft.field_errors();
+    let invalid = |field: FramesField| field_errors.iter().any(|error| error.field == field);
     let mut left = row![
         text("Format").size(13).color(theme::MUTED),
         pick_list(
@@ -4682,7 +5347,11 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
                     .padding([5, 8])
                     .size(12)
                     .width(Length::Fixed(60.0))
-                    .style(theme::text_input_style),
+                    .style(if invalid(FramesField::Fps) {
+                        theme::text_input_error_style
+                    } else {
+                        theme::text_input_style
+                    }),
             );
         }
         FramesSelectionChoice::Every => {
@@ -4692,7 +5361,11 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
                     .padding([5, 8])
                     .size(12)
                     .width(Length::Fixed(60.0))
-                    .style(theme::text_input_style),
+                    .style(if invalid(FramesField::Every) {
+                        theme::text_input_error_style
+                    } else {
+                        theme::text_input_style
+                    }),
             );
         }
         FramesSelectionChoice::All => {}
@@ -4718,8 +5391,15 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
             Message::FramesStart,
             Message::FramesCancel,
         ),
-        workspace_remove_button(state.frames_selected.len(), Message::FramesRemoveSelected),
-        workspace_clear_button(Message::FramesClearSources),
+        workspace_remove_button(
+            if state.frames_running {
+                0
+            } else {
+                state.frames_selected.len()
+            },
+            Message::FramesRemoveSelected,
+        ),
+        workspace_clear_button(Message::FramesClearSources, !state.frames_running),
     ]
     .spacing(12)
     .align_y(iced::alignment::Vertical::Center);
@@ -4753,7 +5433,7 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
 fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
     let draft = &state.stack;
     let intake_settled = state.stack_intake_next == state.stack_intake_seq;
-    let options_error = stack_options_error(draft);
+    let options_error = stack_options_error(draft, state.hw_available.as_ref());
     let can_start = intake_settled && !draft.sources.is_empty() && options_error.is_none();
     let selectors = row![
         text("Format").size(13).color(theme::MUTED),
@@ -4770,10 +5450,20 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
             .padding([5, 8])
             .size(12)
             .width(Length::Fixed(60.0))
-            .style(theme::text_input_style),
+            .style(
+                if draft
+                    .field_errors(state.hw_available.as_ref())
+                    .iter()
+                    .any(|error| error.field == StackField::Fps)
+                {
+                    theme::text_input_error_style
+                } else {
+                    theme::text_input_style
+                }
+            ),
         text("Backend").size(13).color(theme::MUTED),
         pick_list(
-            StackBackendChoice::ALL.to_vec(),
+            stack_available_backends(state),
             Some(draft.backend),
             Message::StackSetBackend
         )
@@ -4789,8 +5479,15 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
             Message::StackStart,
             Message::StackCancel,
         ),
-        workspace_remove_button(state.stack_selected.len(), Message::StackRemoveSelected),
-        workspace_clear_button(Message::StackClearSources),
+        workspace_remove_button(
+            if state.stack_running {
+                0
+            } else {
+                state.stack_selected.len()
+            },
+            Message::StackRemoveSelected,
+        ),
+        workspace_clear_button(Message::StackClearSources, !state.stack_running),
     ]
     .spacing(12)
     .align_y(iced::alignment::Vertical::Center);
@@ -4853,86 +5550,109 @@ fn target_format_control(state: &Gui) -> Element<'_, Message> {
 }
 
 fn convert_toolbar(state: &Gui) -> Element<'_, Message> {
-    container(
-        row![
-            text(state.format_picker_label())
-                .size(13)
-                .color(theme::MUTED),
-            target_format_control(state),
-            text("Backend").size(13).color(theme::MUTED),
-            pick_list(
-                supported_backend_choices(),
-                Some(state.backend),
-                Message::SetBackend
-            )
-            .style(theme::pick_list_style)
-            .width(Length::Fixed(95.0)),
-            space().width(Length::Fill),
-            if state.running {
-                button(
-                    row![
-                        icon(icons::CANCEL, IconTint::OnDanger),
-                        text("Cancel").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .on_press(Message::Cancel)
-                .padding([7, 14])
-                .style(theme::danger_button)
-            } else {
-                let can_start = state.can_start();
-                let tint = start_tint(can_start);
-                button(
-                    row![
-                        icon(icons::PLAY, tint),
-                        text("Start").size(13).color(tint.color())
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .padding([7, 14])
-                .on_press_maybe(can_start.then_some(Message::Start))
-                .style(theme::start_button)
-            },
-            {
-                let removable = state.removable_selected_count();
-                let label = if removable > 1 {
-                    format!("Remove ({removable})")
-                } else {
-                    "Remove".to_owned()
-                };
-                button(
-                    row![
-                        icon(icons::REMOVE, IconTint::OnDanger),
-                        text(label).size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-                )
-                .on_press_maybe((removable > 0).then_some(Message::RemoveSelected))
-                .padding([7, 14])
-                .style(theme::danger_button)
-            },
+    let locked = state.running;
+    let selectors = row![
+        text(state.format_picker_label())
+            .size(13)
+            .color(theme::MUTED),
+        target_format_control(state),
+        text("Backend").size(13).color(theme::MUTED),
+        pick_list(
+            supported_backend_choices(),
+            Some(state.backend),
+            Message::SetBackend
+        )
+        .style(theme::pick_list_style)
+        .width(Length::Fixed(95.0)),
+    ]
+    .spacing(8)
+    .align_y(iced::alignment::Vertical::Center);
+    let actions = row![
+        if state.running {
             button(
                 row![
-                    icon(icons::CLEAR, IconTint::OnDanger),
-                    text("Clear").size(13)
+                    icon(icons::CANCEL, IconTint::OnDanger),
+                    text("Cancel").size(13)
                 ]
                 .spacing(6)
                 .align_y(iced::alignment::Vertical::Center),
             )
-            .on_press(Message::Clear)
+            .on_press(Message::Cancel)
             .padding([7, 14])
-            .style(theme::danger_button),
+            .style(theme::danger_button)
+        } else {
+            let can_start = state.can_start();
+            let tint = start_tint(can_start);
+            button(
+                row![
+                    icon(icons::PLAY, tint),
+                    text("Start").size(13).color(tint.color())
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding([7, 14])
+            .on_press_maybe(can_start.then_some(Message::Start))
+            .style(theme::start_button)
+        },
+        {
+            let removable = if locked {
+                0
+            } else {
+                state.removable_selected_count()
+            };
+            let label = if removable > 1 {
+                format!("Remove ({removable})")
+            } else {
+                "Remove".to_owned()
+            };
+            button(
+                row![
+                    icon(icons::REMOVE, IconTint::OnDanger),
+                    text(label).size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .on_press_maybe((removable > 0 && !locked).then_some(Message::RemoveSelected))
+            .padding([7, 14])
+            .style(theme::danger_button)
+        },
+        workspace_clear_button(Message::Clear, !locked),
+    ]
+    .spacing(12)
+    .align_y(iced::alignment::Vertical::Center);
+
+    // Below the compact threshold the selectors and actions no longer fit one
+    // row: wrapping keeps Remove a full button (never an empty square) and
+    // Clear inside the viewport at the 920px minimum width.
+    let controls: Element<'_, Message> = if toolbar_wraps(state.window_width) {
+        column![
+            selectors,
+            row![space().width(Length::Fill), actions].align_y(iced::alignment::Vertical::Center),
         ]
-        .spacing(12)
-        .align_y(iced::alignment::Vertical::Center),
-    )
-    .width(Length::Fill)
-    .padding([9, 12])
-    .style(theme::control)
-    .into()
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
+    } else {
+        row![selectors, space().width(Length::Fill), actions]
+            .spacing(12)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+    };
+    let mut body = column![controls].spacing(6).width(Length::Fill);
+    // A disabled Start always explains itself, inline and on hover, even when
+    // the options drawer is closed and its pill is not visible.
+    if !state.running
+        && let Some(reason) = state.convert_start_blocker()
+    {
+        body = body.push(start_hint(&reason));
+    }
+    container(body)
+        .width(Length::Fill)
+        .padding([9, 12])
+        .style(theme::control)
+        .into()
 }
 
 /// One file-manager-style job row. Cells share the exact widths and handle
@@ -5113,20 +5833,28 @@ fn progress_percent(progress: f32) -> u32 {
 /// or indeterminate. A single-file job has no honest percentage before the
 /// pipeline reports a total, and units are shown by `processing_label`
 /// instead; a multi-file batch still has a meaningful overall fraction.
+///
+/// `batch_failed` counts failed or skipped jobs: the label then never claims
+/// 100%, because part of the requested batch did not succeed.
 fn progress_percent_label(
     observer: &GuiExecutionObserver,
     running: bool,
     batch_total: usize,
     progress: f32,
+    batch_failed: usize,
 ) -> Option<String> {
+    let percent = progress_percent(progress);
+    let percent = if batch_failed > 0 {
+        percent.min(99)
+    } else {
+        percent
+    };
     if !running {
-        return Some(format!("{}%", progress_percent(progress)));
+        return Some(format!("{percent}%"));
     }
     match observer.progress() {
-        ObserverProgress::Determinate { .. } => Some(format!("{}%", progress_percent(progress))),
-        ObserverProgress::Indeterminate { .. } if batch_total > 1 => {
-            Some(format!("{}%", progress_percent(progress)))
-        }
+        ObserverProgress::Determinate { .. } => Some(format!("{percent}%")),
+        ObserverProgress::Indeterminate { .. } if batch_total > 1 => Some(format!("{percent}%")),
         ObserverProgress::Starting | ObserverProgress::Indeterminate { .. } => None,
     }
 }
@@ -5162,6 +5890,14 @@ fn convert_status_text(state: &Gui) -> String {
             "Converting…".to_owned()
         };
     }
+    if let Some((tab, hover)) = &state.hover_note
+        && *tab == WorkspaceTab::Convert
+    {
+        return hover.clone();
+    }
+    if state.pending_probes > 0 {
+        return format!("Probing {} file(s)…", state.pending_probes);
+    }
     if !state.status.is_empty() {
         return state.status.clone();
     }
@@ -5187,6 +5923,11 @@ fn frames_status_text(state: &Gui) -> String {
             "Extracting frames…".to_owned()
         };
     }
+    if let Some((tab, hover)) = &state.hover_note
+        && *tab == WorkspaceTab::Frames
+    {
+        return hover.clone();
+    }
     if !state.frames_status.is_empty() {
         return state.frames_status.clone();
     }
@@ -5207,6 +5948,11 @@ fn stack_status_text(state: &Gui) -> String {
             "Encoding stack…".to_owned()
         };
     }
+    if let Some((tab, hover)) = &state.hover_note
+        && *tab == WorkspaceTab::Stack
+    {
+        return hover.clone();
+    }
     if !state.stack_status.is_empty() {
         return state.stack_status.clone();
     }
@@ -5221,29 +5967,33 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
     // One panel for every workspace: the active tab owns the live status text,
     // progress fraction and observer. The processing count is shown *next to*
     // the status line, never instead of it.
-    let (progress, running, observer, skipped, batch_total) = match state.workspace_tab {
-        WorkspaceTab::Convert => (
-            state.progress,
-            state.running,
-            &state.observer,
-            state.skipped_note.as_deref(),
-            state.batch_total,
-        ),
-        WorkspaceTab::Frames => (
-            state.frames_progress,
-            state.frames_running,
-            &state.frames_observer,
-            None,
-            1,
-        ),
-        WorkspaceTab::Stack => (
-            state.stack_progress,
-            state.stack_running,
-            &state.stack_observer,
-            None,
-            1,
-        ),
-    };
+    let (progress, running, observer, skipped, batch_total, batch_failed) =
+        match state.workspace_tab {
+            WorkspaceTab::Convert => (
+                state.progress,
+                state.running,
+                &state.observer,
+                state.skipped_note.as_deref(),
+                state.batch_total,
+                state.batch_failed.saturating_add(state.batch_skipped),
+            ),
+            WorkspaceTab::Frames => (
+                state.frames_progress,
+                state.frames_running,
+                &state.frames_observer,
+                None,
+                1,
+                0,
+            ),
+            WorkspaceTab::Stack => (
+                state.stack_progress,
+                state.stack_running,
+                &state.stack_observer,
+                None,
+                1,
+                0,
+            ),
+        };
     let processing = running.then(|| processing_label(observer)).flatten();
     // The status text is the only fluid child, so iced lays out the fixed
     // processing label and percentage first and gives the status what is
@@ -5274,7 +6024,9 @@ fn progress_panel(state: &Gui) -> Element<'_, Message> {
                 .wrapping(text::Wrapping::None),
         );
     }
-    if let Some(percent) = progress_percent_label(observer, running, batch_total, progress) {
+    if let Some(percent) =
+        progress_percent_label(observer, running, batch_total, progress, batch_failed)
+    {
         status_row = status_row.push(text(percent).size(12).color(theme::ACCENT));
     }
     let mut panel = column![
@@ -5462,6 +6214,7 @@ fn workspace_table(state: &Gui) -> Element<'_, Message> {
             index,
             row_count,
             state.workspace_tab,
+            state.stack_running,
         ));
     }
     if rows.is_empty() {
@@ -5561,6 +6314,7 @@ fn workspace_table_row(
     index: usize,
     row_count: usize,
     tab: WorkspaceTab,
+    locked: bool,
 ) -> Element<'static, Message> {
     let row_style = theme::row_style(selected, false);
     let tint = if selected {
@@ -5598,7 +6352,7 @@ fn workspace_table_row(
         // The Stack header carries a sixth handle after Status and the Order
         // column; every other tab ends at the Status column.
         cells = cells.push(row_spacer());
-        cells = cells.push(stack_reorder_controls(index, row_count));
+        cells = cells.push(stack_reorder_controls(index, row_count, locked));
     }
     cells = cells.push(space().width(Length::Fill));
     let (press, right_press) = match tab {
@@ -5625,16 +6379,20 @@ fn workspace_table_row(
 
 /// Compact Stack reorder controls in the fixed Order column: move earlier and
 /// move later, disabled at the ends of the list.
-fn stack_reorder_controls(index: usize, row_count: usize) -> Element<'static, Message> {
+fn stack_reorder_controls(
+    index: usize,
+    row_count: usize,
+    locked: bool,
+) -> Element<'static, Message> {
     container(
         row![
             reorder_button(
                 icons::CHEVRON_SOLID_UP,
-                (index > 0).then_some(Message::StackMoveUp(index)),
+                (!locked && index > 0).then_some(Message::StackMoveUp(index)),
             ),
             reorder_button(
                 icons::CHEVRON_SOLID_DOWN,
-                (index + 1 < row_count).then_some(Message::StackMoveDown(index)),
+                (!locked && index + 1 < row_count).then_some(Message::StackMoveDown(index)),
             ),
         ]
         .spacing(2)
@@ -5786,14 +6544,65 @@ fn drawer_section<'a>(
         .into()
 }
 
-/// Compact labelled text input: 11px muted label above a 12px input.
-fn compact_input<'a>(
+/// Audio rate-control value input, shown only for the active mode. `Default`
+/// has no value field; Bitrate and Quality use their own label and placeholder.
+fn audio_rate_value_input<'a>(
+    mode: AudioRateMode,
+    value: &'a str,
+    invalid: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Option<Element<'a, Message>> {
+    let (label, placeholder) = match mode {
+        AudioRateMode::Default => return None,
+        AudioRateMode::Bitrate => ("Bitrate (kbps)", "192"),
+        AudioRateMode::Quality => ("Quality (0-100)", "80"),
+    };
+    Some(compact_input_flagged(
+        label,
+        placeholder,
+        value,
+        Length::Fill,
+        invalid,
+        on_input,
+    ))
+}
+
+/// Video rate-control value input, shown only for the active mode.
+fn video_rate_value_input<'a>(
+    mode: VideoRateMode,
+    value: &'a str,
+    invalid: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Option<Element<'a, Message>> {
+    let (label, placeholder) = match mode {
+        VideoRateMode::Default => return None,
+        VideoRateMode::Quality => ("Quality (0-100)", "80"),
+        VideoRateMode::Bitrate => ("Bitrate (e.g. 500k)", "500k"),
+    };
+    Some(compact_input_flagged(
+        label,
+        placeholder,
+        value,
+        Length::Fill,
+        invalid,
+        on_input,
+    ))
+}
+
+/// Compact labelled text input with an optional error border.
+fn compact_input_flagged<'a>(
     label: &'static str,
     placeholder: &'static str,
     value: &'a str,
     width: Length,
+    invalid: bool,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
+    let style: fn(&Theme, text_input::Status) -> text_input::Style = if invalid {
+        theme::text_input_error_style
+    } else {
+        theme::text_input_style
+    };
     column![
         text(label).size(11).color(theme::MUTED),
         text_input(placeholder, value)
@@ -5801,7 +6610,7 @@ fn compact_input<'a>(
             .padding([5, 8])
             .size(12)
             .width(Length::Fill)
-            .style(theme::text_input_style),
+            .style(style),
     ]
     .spacing(3)
     .width(width)
@@ -5832,59 +6641,183 @@ where
     .into()
 }
 
+/// FX drawer sections applicable to the queued media kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FxSections {
+    spatial: bool,
+    temporal: bool,
+    audio: bool,
+}
+
+impl FxSections {
+    const ALL: Self = Self {
+        spatial: true,
+        temporal: true,
+        audio: true,
+    };
+}
+
+/// Media kinds present in the Convert queue, in display order.
+fn queued_media_kinds(state: &Gui) -> Vec<JobMediaKind> {
+    [
+        JobMediaKind::Image,
+        JobMediaKind::Video,
+        JobMediaKind::Audio,
+    ]
+    .into_iter()
+    .filter(|kind| state.jobs.iter().any(|job| job.kind == *kind))
+    .collect()
+}
+
+/// Which FX sections apply to the queue: still images only need Spatial,
+/// audio-only queues only Audio, video adds Temporal and (unless every video is
+/// an animated image) Audio. An empty queue keeps every section editable.
+fn fx_sections(state: &Gui, kinds: &[JobMediaKind]) -> FxSections {
+    if kinds.is_empty() {
+        return FxSections::ALL;
+    }
+    let has_image = kinds.contains(&JobMediaKind::Image);
+    let has_video = kinds.contains(&JobMediaKind::Video);
+    let has_audio = kinds.contains(&JobMediaKind::Audio);
+    let video_may_carry_audio = state
+        .jobs
+        .iter()
+        .any(|job| job.kind == JobMediaKind::Video && !job.facts.is_animated_image);
+    FxSections {
+        spatial: has_image || has_video,
+        temporal: has_video,
+        audio: has_audio || (has_video && video_may_carry_audio),
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat drawer layout: header plus conditional Spatial/Temporal/Audio sections"
+)]
 fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
     let status = match &state.fx_state {
         FxValidationState::Idle => validation_pill("No filters active".to_owned(), false),
         FxValidationState::Valid { summary } => validation_pill(format!("Valid: {summary}"), false),
-        FxValidationState::Invalid { field, message } => {
-            validation_pill(format!("{field}: {message}"), true)
-        }
+        FxValidationState::Invalid { field, message } => validation_pill(
+            format!("{}: {message}", crate::model::fx_field_label(field)),
+            true,
+        ),
     };
-    let body = column![
+    let invalid_field = match &state.fx_state {
+        FxValidationState::Invalid { field, .. } => Some(*field),
+        FxValidationState::Idle | FxValidationState::Valid { .. } => None,
+    };
+    let invalid = |field: FxField| invalid_field == Some(field.validation_name());
+    let kinds = queued_media_kinds(state);
+    let sections = fx_sections(state, &kinds);
+
+    let locked = workspace_locked(state, WorkspaceTab::Convert);
+    let mut body = column![
         drawer_header("fastconv-fx", status, Message::ResetFx, Message::ToggleFx),
         rule::horizontal(1).style(theme::rule_style),
+    ]
+    .spacing(8);
+    // A run executes a frozen FX snapshot: editable inputs would only suggest
+    // the running job could still change. The header and close button above
+    // stay usable so the drawer can be collapsed.
+    if locked {
+        body = body.push(locked_notice(
+            "FX filters are locked while a conversion runs.",
+        ));
+    }
+    if !locked && sections.spatial {
         // Spatial group: geometry, cropping and orientation.
-        drawer_section(
+        body = body.push(drawer_section(
             "Spatial",
             vec![vec![
-                fx_input("Scale (WxH / fit:WxH)", FxField::Scale, &state.fx.scale),
-                fx_input("Crop (WxH+X+Y)", FxField::Crop, &state.fx.crop),
-                fx_input("Pad (WxH:X:Y:#RRGGBB)", FxField::Pad, &state.fx.pad),
-                fx_input("Rotate (90/180/270)", FxField::Rotate, &state.fx.rotate),
-                fx_input("Flip (h/v)", FxField::Flip, &state.fx.flip),
-                fx_input("Algorithm", FxField::Algorithm, &state.fx.algorithm),
+                fx_input(
+                    "Scale (WxH / fit:WxH)",
+                    FxField::Scale,
+                    &state.fx.scale,
+                    invalid(FxField::Scale),
+                ),
+                fx_input(
+                    "Crop (WxH+X+Y)",
+                    FxField::Crop,
+                    &state.fx.crop,
+                    invalid(FxField::Crop),
+                ),
+                fx_input(
+                    "Pad (WxH:X:Y:#RRGGBB)",
+                    FxField::Pad,
+                    &state.fx.pad,
+                    invalid(FxField::Pad),
+                ),
+                fx_input(
+                    "Rotate (90/180/270)",
+                    FxField::Rotate,
+                    &state.fx.rotate,
+                    invalid(FxField::Rotate),
+                ),
+                fx_input(
+                    "Flip (h/v)",
+                    FxField::Flip,
+                    &state.fx.flip,
+                    invalid(FxField::Flip),
+                ),
+                fx_input(
+                    "Algorithm",
+                    FxField::Algorithm,
+                    &state.fx.algorithm,
+                    invalid(FxField::Algorithm),
+                ),
             ]],
-        ),
+        ));
+    }
+    if !locked && sections.temporal {
         // Temporal group: trimming, frame rate and playback speed.
-        drawer_section(
+        body = body.push(drawer_section(
             "Temporal",
             vec![vec![
-                fx_input("Trim (start..end)", FxField::Trim, &state.fx.trim),
-                fx_input("FPS", FxField::Fps, &state.fx.fps),
+                fx_input(
+                    "Trim (start..end)",
+                    FxField::Trim,
+                    &state.fx.trim,
+                    invalid(FxField::Trim),
+                ),
+                fx_input("FPS", FxField::Fps, &state.fx.fps, invalid(FxField::Fps)),
                 fx_input(
                     "FPS mode (resample/conform)",
                     FxField::FpsMode,
-                    &state.fx.fps_mode
+                    &state.fx.fps_mode,
+                    invalid(FxField::FpsMode),
                 ),
-                fx_input("Speed", FxField::Speed, &state.fx.speed),
+                fx_input(
+                    "Speed",
+                    FxField::Speed,
+                    &state.fx.speed,
+                    invalid(FxField::Speed),
+                ),
             ]],
-        ),
+        ));
+    }
+    if !locked && sections.audio {
         // Audio group: PCM retiming and gain. The trailing filler keeps the
         // two fields at the same visual rhythm as the four-field rows above.
-        drawer_section(
+        body = body.push(drawer_section(
             "Audio",
             vec![vec![
-                fx_input("Volume", FxField::Volume, &state.fx.volume),
+                fx_input(
+                    "Volume",
+                    FxField::Volume,
+                    &state.fx.volume,
+                    invalid(FxField::Volume),
+                ),
                 fx_input(
                     "Speed mode (preserve-pitch/resample)",
                     FxField::AudioSpeedMode,
-                    &state.fx.audio_speed_mode
+                    &state.fx.audio_speed_mode,
+                    invalid(FxField::AudioSpeedMode),
                 ),
                 space().width(Length::FillPortion(2)).into(),
             ]],
-        ),
-    ]
-    .spacing(8);
+        ));
+    }
     container(
         scrollable(body)
             .direction(vertical_scrollbar())
@@ -5900,54 +6833,49 @@ fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
 /// Live validation of the Frames drawer fields. Source/output checks stay in
 /// [`FramesDraft::validate`], which needs a complete draft.
 fn frames_options_error(draft: &FramesDraft) -> Option<String> {
-    let mut errors = Vec::new();
-    if let Err(error) = draft.resolve_compression() {
-        errors.push(error);
-    }
-    if let Err(error) = draft.resolve_selection() {
-        errors.push(error);
-    }
-    if let Err(error) = draft.resolve_range() {
-        errors.push(error);
-    }
-    if let Err(error) = draft.resolve_threads() {
-        errors.push(error);
-    }
-    (!errors.is_empty()).then(|| errors.join(" · "))
+    let errors = draft.field_errors();
+    (!errors.is_empty()).then(|| {
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    })
 }
 
-/// Live validation of the Stack drawer fields.
-fn stack_options_error(draft: &StackDraft) -> Option<String> {
-    let mut errors = Vec::new();
-    if !draft.target.trim().is_empty()
-        && let Err(error) = draft.resolve_target()
-    {
-        errors.push(error);
+/// Live validation of the Stack drawer fields against the real host hardware.
+fn stack_options_error(
+    draft: &StackDraft,
+    host: Option<&fastconv_domain::HostHardware>,
+) -> Option<String> {
+    let errors = draft.field_errors(host);
+    (!errors.is_empty()).then(|| {
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    })
+}
+
+/// Validation error of the Encoding drawer for the active workspace.
+fn active_options_error(state: &Gui) -> Option<String> {
+    match state.workspace_tab {
+        WorkspaceTab::Convert => state.options_state.clone(),
+        WorkspaceTab::Frames => frames_options_error(&state.frames),
+        WorkspaceTab::Stack => stack_options_error(&state.stack, state.hw_available.as_ref()),
     }
-    if let Err(error) = draft.resolve_fps() {
-        errors.push(error);
+}
+
+/// Validation error of the FX drawer, if any.
+fn active_fx_error(state: &Gui) -> Option<String> {
+    match &state.fx_state {
+        FxValidationState::Invalid { field, message } => Some(format!(
+            "{}: {message}",
+            crate::model::fx_field_label(field)
+        )),
+        FxValidationState::Idle | FxValidationState::Valid { .. } => None,
     }
-    if let Err(error) = draft.resolve_rate_control() {
-        errors.push(error);
-    }
-    if let Err(error) = draft.resolve_loop() {
-        errors.push(error);
-    }
-    if let Err(error) = draft.resolve_threads() {
-        errors.push(error);
-    }
-    // The same backend/codec check Start runs, so the pill never says Valid
-    // for a combination the execution boundary rejects (e.g. NVENC + GIF).
-    if let Err(error) = stack::validate_backend(
-        draft.backend,
-        draft.vcodec,
-        draft.container,
-        fastconv_pipeline::nvenc_compiled_in(),
-        None,
-    ) {
-        errors.push(error);
-    }
-    (!errors.is_empty()).then(|| errors.join(" · "))
 }
 
 /// Read-only field value rendered like a compact input.
@@ -5996,12 +6924,28 @@ fn compact_audio_pick<'a>(
     .into()
 }
 
+/// Read-only stand-in for an editable drawer body while its workspace runs.
+/// The header and close button stay outside it, so the drawer can still be
+/// collapsed while a job is in flight.
+fn locked_notice(reason: &'static str) -> Element<'static, Message> {
+    container(
+        text(reason)
+            .size(11)
+            .color(theme::WARNING)
+            .wrapping(text::Wrapping::Word),
+    )
+    .width(Length::Fill)
+    .padding([7, 10])
+    .style(theme::warning_banner)
+    .into()
+}
+
 /// Encoding options drawer shared by every workspace.
 ///
 /// The layout is the FX drawer's twin: one header bar, accent section
 /// subheaders separated by rules and compact horizontal field rows.
 fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
-    let (title, error, body) = match state.workspace_tab {
+    let (title, error, editable_body) = match state.workspace_tab {
         WorkspaceTab::Convert => (
             "Encoding Options",
             state.options_state.clone(),
@@ -6014,20 +6958,27 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
         ),
         WorkspaceTab::Stack => (
             "Stack Options",
-            stack_options_error(&state.stack),
+            stack_options_error(&state.stack, state.hw_available.as_ref()),
             stack_options_body(state),
         ),
+    };
+    // A run executes a frozen draft snapshot: editable controls would only
+    // suggest the running job could still change.
+    let body = if workspace_locked(state, state.workspace_tab) {
+        locked_notice("Encoding options are locked while this workspace runs.")
+    } else {
+        editable_body
     };
     let status = error.map_or_else(
         || validation_pill("Valid".to_owned(), false),
         |error| validation_pill(error, true),
     );
-    let content = column![
+    let mut content = column![
         drawer_header(title, status, Message::ResetOptions, Message::ToggleOptions),
         rule::horizontal(1).style(theme::rule_style),
-        body,
     ]
     .spacing(8);
+    content = content.push(body);
     container(
         scrollable(content)
             .direction(vertical_scrollbar())
@@ -6055,11 +7006,12 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
         Message::SetThreadChoice,
     )];
     if worker_count_visible(state.options.shared.threads) {
-        shared.push(compact_input(
+        shared.push(compact_input_flagged(
             "Workers",
             "e.g. 4",
             &state.options.shared.threads_value,
             Length::Fixed(SHARED_WORKERS_WIDTH),
+            state.option_invalid(OptionField::Threads),
             |value| Message::OptionText(OptionField::Threads, value),
         ));
     }
@@ -6073,6 +7025,23 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
     // The row ends in a filler so short fields never stretch across the drawer.
     shared.push(space().width(Length::Fill).into());
     let mut body = column![drawer_section("Shared", vec![shared])].spacing(6);
+    // In a mixed queue the drawer only shows the active category, but the FX
+    // sections and per-kind options differ: name what is actually queued.
+    let queued = queued_media_kinds(state);
+    if queued.len() > 1 {
+        body = body.push(
+            text(format!(
+                "Queued media: {}",
+                queued
+                    .iter()
+                    .map(|kind| kind.plural_label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .size(10)
+            .color(theme::MUTED),
+        );
+    }
 
     match state.active_format_scope() {
         JobMediaKind::Image => {
@@ -6089,11 +7058,12 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
                         | ImageOutputFormat::Heic
                 )
             }) {
-                fields.push(compact_input(
+                fields.push(compact_input_flagged(
                     "Quality (0-100)",
                     "80",
                     &state.options.image.quality,
                     Length::Fill,
+                    state.option_invalid(OptionField::ImageQuality),
                     |value| Message::OptionText(OptionField::ImageQuality, value),
                 ));
             }
@@ -6163,7 +7133,7 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
                 .audio_format
                 .audio()
                 .unwrap_or(fastconv_domain::AudioOutputFormat::Wav);
-            let fields = vec![
+            let mut fields = vec![
                 compact_pick(
                     "Codec",
                     AudioCodecChoice::supported_choices(codec),
@@ -6178,42 +7148,46 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
                     Length::Fill,
                     Message::SetAudioRateMode,
                 ),
-                compact_input(
-                    "Bitrate / quality",
-                    "192",
-                    &state.options.audio.rate_value,
-                    Length::Fill,
-                    |value| Message::OptionText(OptionField::AudioRateValue, value),
-                ),
-                compact_input(
-                    "Sample rate (Hz)",
-                    "48000",
-                    &state.options.audio.sample_rate,
-                    Length::Fill,
-                    |value| Message::OptionText(OptionField::AudioSampleRate, value),
-                ),
-                compact_input(
-                    "Channels (1-8)",
-                    "2",
-                    &state.options.audio.channels,
-                    Length::Fill,
-                    |value| Message::OptionText(OptionField::AudioChannels, value),
-                ),
-                compact_pick(
-                    "Bit depth",
-                    AudioBitDepthChoice::ALL.to_vec(),
-                    state.options.audio.bit_depth,
-                    Length::Fill,
-                    Message::SetAudioBitDepth,
-                ),
-                compact_input(
-                    "Audio track",
-                    "0",
-                    &state.options.audio.track,
-                    Length::Fill,
-                    |value| Message::OptionText(OptionField::AudioTrack, value),
-                ),
             ];
+            if let Some(input) = audio_rate_value_input(
+                state.options.audio.rate,
+                &state.options.audio.rate_value,
+                state.option_invalid(OptionField::AudioRateValue),
+                |value| Message::OptionText(OptionField::AudioRateValue, value),
+            ) {
+                fields.push(input);
+            }
+            fields.push(compact_input_flagged(
+                "Sample rate (Hz)",
+                "48000",
+                &state.options.audio.sample_rate,
+                Length::Fill,
+                state.option_invalid(OptionField::AudioSampleRate),
+                |value| Message::OptionText(OptionField::AudioSampleRate, value),
+            ));
+            fields.push(compact_input_flagged(
+                "Channels (1-8)",
+                "2",
+                &state.options.audio.channels,
+                Length::Fill,
+                state.option_invalid(OptionField::AudioChannels),
+                |value| Message::OptionText(OptionField::AudioChannels, value),
+            ));
+            fields.push(compact_pick(
+                "Bit depth",
+                AudioBitDepthChoice::ALL.to_vec(),
+                state.options.audio.bit_depth,
+                Length::Fill,
+                Message::SetAudioBitDepth,
+            ));
+            fields.push(compact_input_flagged(
+                "Audio track",
+                "0",
+                &state.options.audio.track,
+                Length::Fill,
+                state.option_invalid(OptionField::AudioTrack),
+                |value| Message::OptionText(OptionField::AudioTrack, value),
+            ));
             body = body.push(drawer_section("Audio", chunk_fields(fields)));
         }
         JobMediaKind::Video => {
@@ -6233,81 +7207,90 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
                         Message::ToggleRemux,
                     ));
                 }
-                fields.push(compact_pick(
-                    "Video codec",
-                    VideoCodecChoice::supported_choices(container),
-                    state.options.video.vcodec,
-                    Length::Fill,
-                    Message::SetVideoCodec,
-                ));
-                fields.push(compact_pick(
-                    "Rate control",
-                    VideoRateMode::ALL.to_vec(),
-                    state.options.video.rate,
-                    Length::Fill,
-                    Message::SetVideoRateMode,
-                ));
-                fields.push(compact_input(
-                    "Quality / bitrate",
-                    "80 or 500k",
-                    &state.options.video.rate_value,
-                    Length::Fill,
-                    |value| Message::OptionText(OptionField::VideoRateValue, value),
-                ));
-                fields.push(compact_pick(
-                    "HW decode",
-                    HwDecodeChoice::ALL.to_vec(),
-                    state.options.video.hwdecode,
-                    Length::Fill,
-                    Message::SetHwDecode,
-                ));
-                if container.supports_audio() {
+                // Stream copy has no encoder, decoder or rate control: hide
+                // every dependent field instead of leaving illegal controls
+                // visible (their drafts are also cleared when Remux is enabled).
+                if !state.options.video.remux {
                     fields.push(compact_pick(
-                        "Audio codec",
-                        VideoAudioCodecChoice::supported_choices(container),
-                        state.options.video.acodec,
+                        "Video codec",
+                        VideoCodecChoice::supported_choices(container),
+                        state.options.video.vcodec,
                         Length::Fill,
-                        Message::SetVideoAudioCodec,
+                        Message::SetVideoCodec,
                     ));
-                    // Copy/None drop or stream-copy the audio track: there is
-                    // no re-encode for these fields to configure.
-                    if !matches!(
-                        state.options.video.acodec,
-                        VideoAudioCodecChoice::Copy | VideoAudioCodecChoice::None
+                    fields.push(compact_pick(
+                        "Rate control",
+                        VideoRateMode::ALL.to_vec(),
+                        state.options.video.rate,
+                        Length::Fill,
+                        Message::SetVideoRateMode,
+                    ));
+                    if let Some(input) = video_rate_value_input(
+                        state.options.video.rate,
+                        &state.options.video.rate_value,
+                        state.option_invalid(OptionField::VideoRateValue),
+                        |value| Message::OptionText(OptionField::VideoRateValue, value),
                     ) {
-                        fields.push(compact_input(
-                            "Audio bitrate (kbps)",
-                            "128",
-                            &state.options.video.abitrate,
+                        fields.push(input);
+                    }
+                    fields.push(compact_pick(
+                        "HW decode",
+                        HwDecodeChoice::ALL.to_vec(),
+                        state.options.video.hwdecode,
+                        Length::Fill,
+                        Message::SetHwDecode,
+                    ));
+                    if container.supports_audio() {
+                        fields.push(compact_pick(
+                            "Audio codec",
+                            VideoAudioCodecChoice::supported_choices(container),
+                            state.options.video.acodec,
                             Length::Fill,
-                            |value| Message::OptionText(OptionField::AudioInBitrate, value),
+                            Message::SetVideoAudioCodec,
                         ));
-                        fields.push(compact_input(
-                            "Audio sample rate",
-                            "48000",
-                            &state.options.video.asample_rate,
-                            Length::Fill,
-                            |value| Message::OptionText(OptionField::AudioInSampleRate, value),
-                        ));
-                        fields.push(compact_input(
-                            "Audio channels",
-                            "2",
-                            &state.options.video.achannels,
-                            Length::Fill,
-                            |value| Message::OptionText(OptionField::AudioInChannels, value),
-                        ));
-                        fields.push(compact_audio_pick(
-                            "Add audio",
-                            state.options.video.add_audio.as_deref(),
-                            Message::PickAddAudio,
-                            Message::ClearAddAudio,
-                        ));
-                        fields.push(compact_audio_pick(
-                            "Replace audio",
-                            state.options.video.replace_audio.as_deref(),
-                            Message::PickReplaceAudio,
-                            Message::ClearReplaceAudio,
-                        ));
+                        // Copy/None drop or stream-copy the audio track: there
+                        // is no re-encode for these fields to configure.
+                        if !matches!(
+                            state.options.video.acodec,
+                            VideoAudioCodecChoice::Copy | VideoAudioCodecChoice::None
+                        ) {
+                            fields.push(compact_input_flagged(
+                                "Audio bitrate (kbps)",
+                                "128",
+                                &state.options.video.abitrate,
+                                Length::Fill,
+                                state.option_invalid(OptionField::AudioInBitrate),
+                                |value| Message::OptionText(OptionField::AudioInBitrate, value),
+                            ));
+                            fields.push(compact_input_flagged(
+                                "Audio sample rate",
+                                "48000",
+                                &state.options.video.asample_rate,
+                                Length::Fill,
+                                state.option_invalid(OptionField::AudioInSampleRate),
+                                |value| Message::OptionText(OptionField::AudioInSampleRate, value),
+                            ));
+                            fields.push(compact_input_flagged(
+                                "Audio channels",
+                                "2",
+                                &state.options.video.achannels,
+                                Length::Fill,
+                                state.option_invalid(OptionField::AudioInChannels),
+                                |value| Message::OptionText(OptionField::AudioInChannels, value),
+                            ));
+                            fields.push(compact_audio_pick(
+                                "Add audio",
+                                state.options.video.add_audio.as_deref(),
+                                Message::PickAddAudio,
+                                Message::ClearAddAudio,
+                            ));
+                            fields.push(compact_audio_pick(
+                                "Replace audio",
+                                state.options.video.replace_audio.as_deref(),
+                                Message::PickReplaceAudio,
+                                Message::ClearReplaceAudio,
+                            ));
+                        }
                     }
                 }
             } else {
@@ -6332,25 +7315,28 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
                     Length::Fill,
                     Message::SetExtractionAudioRateMode,
                 ));
-                fields.push(compact_input(
-                    "Bitrate / quality",
-                    "192",
+                if let Some(input) = audio_rate_value_input(
+                    state.extraction_audio.rate,
                     &state.extraction_audio.rate_value,
-                    Length::Fill,
+                    state.option_invalid(OptionField::AudioRateValue),
                     |value| Message::ExtractionAudioText(OptionField::AudioRateValue, value),
-                ));
-                fields.push(compact_input(
+                ) {
+                    fields.push(input);
+                }
+                fields.push(compact_input_flagged(
                     "Sample rate (Hz)",
                     "48000",
                     &state.extraction_audio.sample_rate,
                     Length::Fill,
+                    state.option_invalid(OptionField::AudioSampleRate),
                     |value| Message::ExtractionAudioText(OptionField::AudioSampleRate, value),
                 ));
-                fields.push(compact_input(
+                fields.push(compact_input_flagged(
                     "Channels (1-8)",
                     "2",
                     &state.extraction_audio.channels,
                     Length::Fill,
+                    state.option_invalid(OptionField::AudioChannels),
                     |value| Message::ExtractionAudioText(OptionField::AudioChannels, value),
                 ));
                 fields.push(compact_pick(
@@ -6360,11 +7346,12 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
                     Length::Fill,
                     Message::SetExtractionAudioBitDepth,
                 ));
-                fields.push(compact_input(
+                fields.push(compact_input_flagged(
                     "Audio track",
                     "0",
                     &state.extraction_audio.track,
                     Length::Fill,
+                    state.option_invalid(OptionField::AudioTrack),
                     |value| Message::ExtractionAudioText(OptionField::AudioTrack, value),
                 ));
             }
@@ -6381,6 +7368,8 @@ fn convert_options_body(state: &Gui) -> Element<'_, Message> {
 )]
 fn frames_options_body(state: &Gui) -> Element<'_, Message> {
     let draft = &state.frames;
+    let errors = draft.field_errors();
+    let invalid = |field: FramesField| errors.iter().any(|error| error.field == field);
     let mut shared = vec![compact_pick(
         "Threads",
         ThreadChoice::ALL.to_vec(),
@@ -6389,11 +7378,12 @@ fn frames_options_body(state: &Gui) -> Element<'_, Message> {
         Message::FramesSetThreadChoice,
     )];
     if worker_count_visible(draft.threads) {
-        shared.push(compact_input(
+        shared.push(compact_input_flagged(
             "Workers",
             "e.g. 4",
             &draft.threads_value,
             Length::Fixed(SHARED_WORKERS_WIDTH),
+            invalid(FramesField::Threads),
             Message::FramesSetThreadsValue,
         ));
     }
@@ -6407,6 +7397,12 @@ fn frames_options_body(state: &Gui) -> Element<'_, Message> {
     shared.push(space().width(Length::Fill).into());
     let mut body = column![drawer_section("Shared", vec![shared])].spacing(6);
 
+    let output_style: fn(&Theme, text_input::Status) -> text_input::Style =
+        if invalid(FramesField::OutputDir) {
+            theme::text_input_error_style
+        } else {
+            theme::text_input_style
+        };
     let output = column![
         text("Output directory").size(11).color(theme::MUTED),
         row![
@@ -6415,7 +7411,7 @@ fn frames_options_body(state: &Gui) -> Element<'_, Message> {
                 .padding([5, 8])
                 .size(12)
                 .width(Length::Fill)
-                .style(theme::text_input_style),
+                .style(output_style),
             button(text("Browse").size(10))
                 .padding([3, 8])
                 .on_press(Message::FramesPickOutput)
@@ -6460,11 +7456,12 @@ fn frames_options_body(state: &Gui) -> Element<'_, Message> {
     // Only Lossy uses a quality factor; showing it elsewhere would promise a
     // setting that `resolve_compression` ignores or rejects.
     if draft.compression == FramesCompressionChoice::Lossy {
-        rows.push(vec![compact_input(
+        rows.push(vec![compact_input_flagged(
             "Quality (0-100)",
             "80",
             &draft.quality,
             Length::Fixed(COMPACT_FIELD_WIDTH),
+            invalid(FramesField::Quality),
             Message::FramesSetQuality,
         )]);
     }
@@ -6476,34 +7473,38 @@ fn frames_options_body(state: &Gui) -> Element<'_, Message> {
         Message::FramesSetSelection,
     )];
     match draft.selection {
-        FramesSelectionChoice::TargetFps => selection.push(compact_input(
+        FramesSelectionChoice::TargetFps => selection.push(compact_input_flagged(
             "Target FPS",
             "30",
             &draft.fps,
             Length::Fill,
+            invalid(FramesField::Fps),
             Message::FramesSetFps,
         )),
-        FramesSelectionChoice::Every => selection.push(compact_input(
+        FramesSelectionChoice::Every => selection.push(compact_input_flagged(
             "Every Nth frame",
             "2",
             &draft.every,
             Length::Fill,
+            invalid(FramesField::Every),
             Message::FramesSetEvery,
         )),
         FramesSelectionChoice::All => {}
     }
-    selection.push(compact_input(
+    selection.push(compact_input_flagged(
         "Start frame",
         "0",
         &draft.start,
         Length::Fill,
+        invalid(FramesField::Start),
         Message::FramesSetStart,
     ));
-    selection.push(compact_input(
+    selection.push(compact_input_flagged(
         "End frame",
         "—",
         &draft.end,
         Length::Fill,
+        invalid(FramesField::End),
         Message::FramesSetEnd,
     ));
     rows.push(selection);
@@ -6518,6 +7519,8 @@ fn frames_options_body(state: &Gui) -> Element<'_, Message> {
 )]
 fn stack_options_body(state: &Gui) -> Element<'_, Message> {
     let draft = &state.stack;
+    let errors = draft.field_errors(state.hw_available.as_ref());
+    let invalid = |field: StackField| errors.iter().any(|error| error.field == field);
     let mut shared = vec![compact_pick(
         "Threads",
         ThreadChoice::ALL.to_vec(),
@@ -6526,17 +7529,18 @@ fn stack_options_body(state: &Gui) -> Element<'_, Message> {
         Message::StackSetThreadChoice,
     )];
     if worker_count_visible(draft.threads) {
-        shared.push(compact_input(
+        shared.push(compact_input_flagged(
             "Workers",
             "e.g. 4",
             &draft.threads_value,
             Length::Fixed(SHARED_WORKERS_WIDTH),
+            invalid(StackField::Threads),
             Message::StackSetThreadsValue,
         ));
     }
     shared.push(compact_pick(
         "Backend",
-        StackBackendChoice::ALL.to_vec(),
+        stack_available_backends(state),
         draft.backend,
         Length::Fixed(SHARED_BACKEND_WIDTH),
         Message::StackSetBackend,
@@ -6544,6 +7548,12 @@ fn stack_options_body(state: &Gui) -> Element<'_, Message> {
     shared.push(space().width(Length::Fill).into());
     let mut body = column![drawer_section("Shared", vec![shared])].spacing(6);
 
+    let target_style: fn(&Theme, text_input::Status) -> text_input::Style =
+        if invalid(StackField::Target) {
+            theme::text_input_error_style
+        } else {
+            theme::text_input_style
+        };
     let target = column![
         text("Output target").size(11).color(theme::MUTED),
         row![
@@ -6552,7 +7562,7 @@ fn stack_options_body(state: &Gui) -> Element<'_, Message> {
                 .padding([5, 8])
                 .size(12)
                 .width(Length::Fill)
-                .style(theme::text_input_style),
+                .style(target_style),
             button(text("Save As").size(10))
                 .padding([3, 8])
                 .on_press(Message::StackPickTargetFile)
@@ -6581,6 +7591,44 @@ fn stack_options_body(state: &Gui) -> Element<'_, Message> {
     };
     // The output row pairs the path widget with one field; the remaining
     // controls share a second row so no row can exceed the workspace width.
+    let mut rate_fields = vec![
+        codec,
+        compact_pick(
+            "Rate control",
+            StackRateMode::ALL.to_vec(),
+            draft.rate,
+            Length::Fill,
+            Message::StackSetRate,
+        ),
+    ];
+    // Only the active mode's value exists: Default has neither field, Quality
+    // only quality and Bitrate only bitrate.
+    match draft.rate {
+        StackRateMode::Quality => rate_fields.push(compact_input_flagged(
+            "Quality (0-100)",
+            "80",
+            &draft.quality,
+            Length::Fill,
+            invalid(StackField::Quality),
+            Message::StackSetQuality,
+        )),
+        StackRateMode::Bitrate => rate_fields.push(compact_input_flagged(
+            "Bitrate (e.g. 2M)",
+            "2M",
+            &draft.bitrate,
+            Length::Fill,
+            invalid(StackField::Bitrate),
+            Message::StackSetBitrate,
+        )),
+    }
+    rate_fields.push(compact_input_flagged(
+        "FPS",
+        "15",
+        &draft.fps,
+        Length::Fill,
+        invalid(StackField::Fps),
+        Message::StackSetFps,
+    ));
     let mut rows = vec![
         vec![
             target.into(),
@@ -6592,34 +7640,8 @@ fn stack_options_body(state: &Gui) -> Element<'_, Message> {
                 Message::StackSetContainer,
             ),
         ],
-        vec![
-            codec,
-            compact_pick(
-                "Rate control",
-                StackRateMode::ALL.to_vec(),
-                draft.rate,
-                Length::Fill,
-                Message::StackSetRate,
-            ),
-            compact_input(
-                "Quality (0-100)",
-                "80",
-                &draft.quality,
-                Length::Fill,
-                Message::StackSetQuality,
-            ),
-            compact_input("FPS", "15", &draft.fps, Length::Fill, Message::StackSetFps),
-        ],
+        rate_fields,
     ];
-    if stack::supports_bitrate(draft.container, draft.vcodec) {
-        rows.push(vec![compact_input(
-            "Bitrate (e.g. 2M)",
-            "2M",
-            &draft.bitrate,
-            Length::Fixed(COMPACT_FIELD_WIDTH),
-            Message::StackSetBitrate,
-        )]);
-    }
     if draft.container.is_animation() {
         let mut loop_fields = vec![compact_pick(
             "Loop",
@@ -6629,11 +7651,12 @@ fn stack_options_body(state: &Gui) -> Element<'_, Message> {
             Message::StackSetLoop,
         )];
         if draft.loop_mode == StackLoopChoice::Times {
-            loop_fields.push(compact_input(
+            loop_fields.push(compact_input_flagged(
                 "Loop count",
                 "3",
                 &draft.loop_times,
                 Length::Fill,
+                invalid(StackField::LoopTimes),
                 Message::StackSetLoopTimes,
             ));
         }
@@ -6893,7 +7916,12 @@ fn hardware_inspector(state: &Gui, max_height: f32) -> Element<'_, Message> {
 /// ID is also applied on X11 as the WM class/name by iced.
 fn window_settings() -> window::Settings {
     window::Settings {
-        transparent: true,
+        // Decorated windows are resized by the compositor/WM, which repaints
+        // the grown area from the surface. A transparent surface leaves that
+        // area uninitialized on X11 (ghost bleed-through while expanding), so
+        // the natively decorated window stays opaque and paints the theme
+        // background itself.
+        transparent: false,
         decorations: true,
         size: Size::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         min_size: Some(Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
@@ -6948,6 +7976,7 @@ mod tests {
             extraction_audio: AudioOptionsDraft::default(),
             options_open: false,
             options_state: None,
+            options_invalid: Vec::new(),
             hw_report: HardwareProbeReport::failed("test", false),
             hw_available: None,
             hw_open: false,
@@ -6963,11 +7992,16 @@ mod tests {
             status: String::new(),
             skipped_note: None,
             status_notice: None,
+            hover_note: None,
+            pending_probes: 0,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
             batch_total: 0,
             batch_completed: 0,
+            batch_failed: 0,
+            batch_skipped: 0,
+            batch_snapshot: None,
             column_widths: DEFAULT_COLUMN_WIDTHS,
             active_resize: None,
             resize_hover: None,
@@ -6989,6 +8023,9 @@ mod tests {
             frames_run: WorkspaceRunState::default(),
             frames_folder_generation: 0,
             frames_pending_scans: 0,
+            frames_scan_seq: 0,
+            frames_scan_next: 0,
+            frames_scan_pending: BTreeMap::new(),
             stack: StackDraft::default(),
             stack_running: false,
             stack_report: None,
@@ -7138,10 +8175,31 @@ mod tests {
         }
     }
 
+    /// One probed source with no special capability facts.
+    fn probed(path: &str, kind: JobMediaKind) -> ProbedSource {
+        ProbedSource {
+            path: PathBuf::from(path),
+            kind,
+            facts: crate::model::MediaFacts::default(),
+        }
+    }
+
+    /// Current target preferences, as an intake would capture them.
+    fn formats(gui: &Gui) -> FormatPreferences {
+        FormatPreferences {
+            image: gui.image_format,
+            audio: gui.audio_format,
+            video: gui.video_format,
+        }
+    }
+
     #[test]
     fn window_settings_match_the_visual_spec() {
         let settings = window_settings();
-        assert!(settings.transparent);
+        assert!(
+            !settings.transparent,
+            "an opaque surface avoids X11 ghost bleed-through while resizing"
+        );
         assert!(settings.decorations);
         assert_eq!(settings.size, Size::new(1180.0, 740.0));
         assert_eq!(settings.min_size, Some(Size::new(920.0, 620.0)));
@@ -7480,11 +8538,13 @@ mod tests {
     fn probed_paths_reject_an_incompatible_category_preference_without_fallback() {
         let mut gui = test_gui();
         gui.image_format = TargetFormat::Wav;
+        let formats = formats(&gui);
 
         apply_probed_paths(
             &mut gui,
-            vec![(PathBuf::from("source.webp"), JobMediaKind::Image)],
+            vec![probed("source.webp", JobMediaKind::Image)],
             None,
+            formats,
         );
 
         assert_eq!(gui.jobs.len(), 0);
@@ -7632,9 +8692,17 @@ mod tests {
         );
         assert_ne!(gui.jobs[0].progress, 100);
         assert!(gui.status.contains("encoder exploded"));
-        // A failed job is terminally done, so the batch bar keeps the fraction
-        // it reached; the failure is reported in the status line and the row.
-        assert_eq!(gui.progress, 1.0);
+        // The failure is terminal but never reported as full completion: the
+        // failure mark keeps the percentage label below 100%.
+        assert_eq!(gui.batch_failed, 1);
+        let label = progress_percent_label(
+            &gui.observer,
+            gui.running,
+            gui.batch_total,
+            gui.progress,
+            gui.batch_failed,
+        );
+        assert_ne!(label, Some("100%".to_owned()));
     }
 
     #[test]
@@ -7823,12 +8891,14 @@ mod tests {
         let mut gui = test_gui();
         let stale = gui.intake_generation;
         clear_jobs(&mut gui);
+        let formats = formats(&gui);
         let _task = update(
             &mut gui,
             Message::PathsProbed {
                 generation: stale,
-                items: vec![(PathBuf::from("/tmp/stale.png"), JobMediaKind::Image)],
+                items: vec![probed("/tmp/stale.png", JobMediaKind::Image)],
                 note: None,
+                formats,
             },
         );
         assert_eq!(gui.jobs.len(), 0);
@@ -7874,28 +8944,36 @@ mod tests {
         gui.active_job_id = Some(1);
         gui.jobs[0].status = JobStatus::Running;
 
-        // The running row is skipped by the planner and retains its own format.
+        // A running batch locks the toolbar: the preference and the row keep
+        // their format, and the refusal is kept on the notice line.
         let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
-        assert_eq!(gui.image_format, TargetFormat::Png);
+        assert_eq!(gui.image_format, TargetFormat::Webp);
         assert_eq!(
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
             Some("webp")
         );
         assert_eq!(gui.jobs[0].format, TargetFormat::Webp);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
 
         let _task = finish_job(&mut gui, 1, JobOutcome::Failed("boom".to_owned()));
         gui.selected_ids.insert(1);
+        // The toolbar can change again once the run ended; the retry then uses it.
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(gui.image_format, TargetFormat::Png);
         let _task = update(&mut gui, Message::Start);
+        assert!(gui.running);
         assert_eq!(
             gui.jobs[0].target.extension().and_then(|ext| ext.to_str()),
-            Some("webp")
+            Some("png")
         );
-        assert!(gui.running);
         Ok(())
     }
 
     #[test]
-    fn retry_uses_the_output_folder_selected_during_the_previous_attempt()
+    fn retry_uses_the_output_folder_selected_after_the_previous_attempt()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let old_out = dir.path().join("old");
@@ -7915,10 +8993,14 @@ mod tests {
         gui.active_job_id = Some(1);
         gui.jobs[0].status = JobStatus::Running;
 
+        // The output folder is a locked control during a run.
         let _task = update(&mut gui, Message::OutputPicked(Some(new_out.clone())));
         assert_eq!(gui.jobs[0].target, old_out.join("clip.webp"));
+        assert_eq!(gui.output_dir, None);
 
         let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
+        let _task = update(&mut gui, Message::OutputPicked(Some(new_out.clone())));
+        assert_eq!(gui.output_dir, Some(new_out.clone()));
         gui.selected_ids.insert(1);
         let _task = gui.start();
         assert_eq!(gui.jobs[0].target.parent(), Some(new_out.as_path()));
@@ -8503,10 +9585,12 @@ mod tests {
 
         // A successful probe intake leaves the count visible instead of a
         // one-off "queued" note, while cap/collision warnings survive.
+        let formats = formats(&gui);
         apply_probed_paths(
             &mut gui,
-            vec![(PathBuf::from("clip.mkv"), JobMediaKind::Video)],
+            vec![probed("clip.mkv", JobMediaKind::Video)],
             None,
+            formats,
         );
         assert!(gui.status.is_empty(), "{}", gui.status);
         assert_eq!(status_bar_text(&gui), "2 files in queue");
@@ -8514,6 +9598,7 @@ mod tests {
             &mut gui,
             Vec::new(),
             Some("3 incompatible job(s) left queued".to_owned()),
+            formats,
         );
         assert_eq!(status_bar_text(&gui), "3 incompatible job(s) left queued");
     }
@@ -8616,25 +9701,37 @@ mod tests {
             &mut gui,
             Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output"))),
         );
+        // While the batch runs the output control is locked; the refusal is a
+        // notice, not a silent no-op.
         let notice = gui
             .status_notice
             .as_ref()
             .map_or_else(String::new, |notice| notice.message.clone());
         assert!(
-            notice.contains("Output folder not changed"),
-            "the rejection reason must be kept: {notice}"
+            notice.contains("locked"),
+            "the refusal reason must be kept: {notice}"
         );
 
         // Completion text replaces `status`, never the notice.
         let _task = finish_job(&mut gui, 1, JobOutcome::Cancelled);
         assert!(!gui.running);
         assert_eq!(gui.status, "Conversion cancelled");
-        assert_eq!(
-            gui.status_notice
-                .as_ref()
-                .map(|notice| notice.message.as_str()),
-            Some(notice.as_str())
+        assert!(
+            gui.status_notice.is_none(),
+            "the lock notice ends with the run"
         );
+
+        // A rejected retarget after the run keeps its reason in the status line.
+        let _task = update(
+            &mut gui,
+            Message::OutputPicked(Some(PathBuf::from("/tmp/fastconv-output"))),
+        );
+        assert!(
+            gui.status.contains("Output folder not changed"),
+            "the rejection reason must be kept: {}",
+            gui.status
+        );
+        assert!(gui.status_notice.is_none());
 
         // A successful retarget resolves only the Convert rejection.
         gui.jobs.remove(1);
@@ -8660,10 +9757,12 @@ mod tests {
         // A Frames folder-scan error is not resolved by changing the output.
         gui.frames_running = true;
         let generation = gui.frames_folder_generation;
+        let seq = gui.frames_scan_next;
         let _task = update(
             &mut gui,
             Message::FramesFolderScanned {
                 generation,
+                seq,
                 path: PathBuf::from("/tmp/frames"),
                 scanned: Err("scan exploded".to_owned()),
             },
@@ -8672,6 +9771,9 @@ mod tests {
             gui.status_notice.as_ref().map(|notice| notice.source),
             Some(NoticeSource::FramesScan)
         );
+        // End the Frames run so the output picker is unlocked; the scan error
+        // must still survive the successful output change.
+        gui.frames_running = false;
         let _task = update(
             &mut gui,
             Message::FramesOutputPicked(Some(PathBuf::from("/tmp/frames-out"))),
@@ -8802,7 +9904,14 @@ mod tests {
             &mut gui,
             Message::StackSetBackend(StackBackendChoice::Nvenc),
         );
-        assert_eq!(gui.stack.backend, StackBackendChoice::Nvenc);
+        // No hardware was probed in this fixture: NVENC is not offered and the
+        // message is refused instead of promising an unusable backend.
+        assert_eq!(gui.stack.backend, StackBackendChoice::Auto);
+        assert!(
+            gui.stack_status.contains("not available"),
+            "{}",
+            gui.stack_status
+        );
         assert_eq!(gui.jobs.len(), 1);
     }
 
@@ -8884,11 +9993,22 @@ mod tests {
         let _task = update(&mut gui, Message::FramesStart);
         assert!(gui.frames_running, "{}", gui.frames_status);
 
-        // A source added mid-run is not part of the worker's snapshot.
+        // Intake is locked while extracting: a late source cannot be added.
+        let before = gui.frames.sources.len();
         let _task = update(
             &mut gui,
             Message::FramesAddSource(PathBuf::from("late.mp4")),
         );
+        assert_eq!(gui.frames.sources.len(), before);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
+        // A row an intake raced in before the lock still stays outside the
+        // run's snapshot: the alignment marks it uncovered.
+        gui.frames.add_sources([PathBuf::from("late.mp4")]);
+        gui.frames_run.added(1);
+        assert_eq!(gui.frames_run.covered, vec![true, false]);
         gui.frames_running = false;
         let _task = update(
             &mut gui,
@@ -8925,17 +10045,14 @@ mod tests {
         let _task = update(&mut gui, Message::FramesStart);
         assert!(gui.frames_running, "{}", gui.frames_status);
 
-        // A duplicate added mid-run is a separate occurrence; removing the
-        // new row must leave the running row covered.
-        let _task = update(
-            &mut gui,
-            Message::FramesAddSource(PathBuf::from("clip-0.mp4")),
-        );
+        // A duplicate added by an intake that raced Start is a separate
+        // occurrence; removing the new row must leave the running row covered.
+        gui.frames.add_sources([PathBuf::from("clip-0.mp4")]);
+        gui.frames_run.added(1);
         assert_eq!(gui.frames_run.covered, vec![true, false]);
+        gui.frames_running = false;
         let _task = update(&mut gui, Message::FramesRemoveSource(1));
         assert_eq!(gui.frames_run.covered, vec![true]);
-        assert_eq!(workspace_rows(&gui)[0].status, WorkspaceItemStatus::Running);
-        gui.frames_running = false;
     }
 
     #[test]
@@ -8946,12 +10063,22 @@ mod tests {
         add_stack_sources(&mut gui, 1);
         let _task = update(&mut gui, Message::StackStart);
         assert!(gui.stack_running, "{}", gui.stack_status);
+        // Reordering is locked during a run; the snapshot alignment is
+        // exercised directly for a reorder that raced the lock.
         let _task = update(
             &mut gui,
             Message::StackAddSource(PathBuf::from("frame-1.png")),
         );
+        assert_eq!(
+            gui.stack.sources.len(),
+            1,
+            "intake is locked while encoding"
+        );
+        gui.stack.add_files([PathBuf::from("frame-1.png")]);
+        gui.stack_run.added(1);
         assert_eq!(gui.stack_run.covered, vec![true, false]);
-        let _task = update(&mut gui, Message::StackMoveDown(0));
+        gui.stack.move_down(0);
+        gui.stack_run.swapped(0, 1);
         assert_eq!(gui.stack_run.covered, vec![false, true]);
         gui.stack_running = false;
     }
@@ -9068,14 +10195,20 @@ mod tests {
         assert!(!gui.stack_cancelled);
         assert_eq!(gui.stack_progress, 0.0);
 
-        // A running extraction keeps its live cancelled/progress state.
+        // A running extraction locks Clear: its live cancelled/progress state
+        // stays, and the refusal is reported instead of silently ignored.
         gui.frames_running = true;
         gui.frames_cancelled = true;
         gui.frames_progress = 0.5;
         let _task = update(&mut gui, Message::FramesClearSources);
         assert!(gui.frames_cancelled);
         assert!((gui.frames_progress - 0.5).abs() < f32::EPSILON);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
         gui.frames_running = false;
+        gui.status_notice = None;
 
         gui.stack_running = true;
         gui.stack_cancelled = true;
@@ -9083,6 +10216,10 @@ mod tests {
         let _task = update(&mut gui, Message::StackClearSources);
         assert!(gui.stack_cancelled);
         assert!((gui.stack_progress - 0.25).abs() < f32::EPSILON);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
     }
 
     #[test]
@@ -9309,8 +10446,18 @@ mod tests {
         let _task = update(&mut gui, Message::FramesStart);
         assert!(gui.frames_running, "{}", gui.frames_status);
         assert_eq!(gui.frames_progress, 0.0);
-        assert_eq!(gui.frames.output_dirs(), vec![picked]);
+        assert_eq!(gui.frames.output_dirs(), vec![picked.clone()]);
 
+        // The output is locked during extraction.
+        let _task = update(&mut gui, Message::FramesOutputText("typed/out".to_owned()));
+        assert_eq!(gui.frames.picked_output_dir, Some(picked.clone()));
+        assert_eq!(gui.frames.output_dirs(), vec![picked.clone()]);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
+
+        gui.frames_running = false;
         let _task = update(&mut gui, Message::FramesOutputText("typed/out".to_owned()));
         assert_eq!(gui.frames.picked_output_dir, None);
         assert_eq!(gui.frames.output_dirs(), vec![PathBuf::from("typed/out")]);
@@ -9431,7 +10578,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_job_is_revalidated_before_a_late_draft_edit_launches_it()
+    fn pending_job_uses_the_start_snapshot_not_a_late_draft_edit()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let mut gui = test_gui();
@@ -9454,31 +10601,16 @@ mod tests {
         let _task = gui.start();
         assert_eq!(gui.pending_batch.len(), 1);
         assert_eq!(gui.pending_batch[0], 2);
-        // Editing quality after Start must not silently apply to job 2.
+        // A late edit of the live draft (a message would be locked) must not
+        // leak into the running batch: it is validated against the snapshot.
         gui.options.image.quality = "101".to_owned();
         assert!(
-            gui.launch_validation_error(&VecDeque::from([2])).is_some(),
-            "the edited draft must be invalid for the pending job"
+            gui.launch_validation_error(&VecDeque::from([2])).is_none(),
+            "the batch must read the Start snapshot, not the edited draft"
         );
         let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
-        assert_eq!(
-            gui.jobs[1].status,
-            JobStatus::Queued,
-            "the pending row must stay recoverable: {:?}",
-            gui.jobs[1].status
-        );
-        assert!(
-            gui.status.contains("Pending job not started"),
-            "{}",
-            gui.status
-        );
-        assert!(!gui.running);
-
-        // Correcting the draft lets the still-queued job be started again.
-        gui.options.image.quality.clear();
-        let _task = gui.start();
-        assert!(gui.running);
         assert_eq!(gui.jobs[1].status, JobStatus::Running);
+        assert!(gui.running);
         Ok(())
     }
 
@@ -9491,6 +10623,46 @@ mod tests {
         assert_eq!(batch_progress_fraction(1, 4, f32::NAN), 0.25);
         assert_eq!(batch_progress_fraction(1, 4, f32::INFINITY), 0.25);
         assert_eq!(batch_progress_fraction(9, 4, 1.0), 1.0);
+    }
+
+    #[test]
+    fn batch_display_fraction_never_fills_after_a_failure() {
+        assert_eq!(batch_display_fraction(2, 2, 0, 0.0), 1.0);
+        assert_eq!(batch_display_fraction(2, 2, 1, 0.0), 0.99);
+        assert_eq!(batch_display_fraction(1, 2, 1, 0.5), 0.75);
+        // No failure: exactly the base fraction, including its clamps.
+        assert_eq!(batch_display_fraction(0, 4, 0, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn a_skipped_batch_member_keeps_progress_below_full() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        add_job_in(&mut gui, dir.path(), 1, JobMediaKind::Image, "webp");
+        add_job_in(&mut gui, dir.path(), 2, JobMediaKind::Image, "webp");
+        add_job_in(&mut gui, dir.path(), 3, JobMediaKind::Video, "mkv");
+        // Job 3 can never run: a silent video with an audio-only target.
+        gui.jobs[2].format = TargetFormat::Mp3;
+
+        let _task = gui.start();
+        assert_eq!(gui.batch_total, 2, "only the runnable jobs form the batch");
+        assert_eq!(gui.batch_skipped, 1, "the incompatible job is skipped");
+
+        // Both runnable jobs finish: the bar and label must still not claim
+        // 100%, because a requested job never ran.
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+        let _task = finish_job(&mut gui, 2, JobOutcome::Completed(completed_summary(2)));
+        assert!(gui.progress < 1.0, "progress was {}", gui.progress);
+        let label = progress_percent_label(
+            &gui.observer,
+            false,
+            gui.batch_total,
+            gui.progress,
+            gui.batch_failed.saturating_add(gui.batch_skipped),
+        );
+        assert_eq!(label, Some("99%".to_owned()));
+        Ok(())
     }
 
     #[test]
@@ -9529,10 +10701,11 @@ mod tests {
         assert_eq!(gui.batch_completed, 2);
         assert_eq!(gui.progress, 2.0 / 3.0);
 
-        // Last job completes: the bar reaches 100%.
+        // Last job completes, but one batch member failed earlier: the bar
+        // stops just short of full instead of claiming success.
         let _task = finish_job(&mut gui, 3, JobOutcome::Completed(completed_summary(3)));
         assert!(!gui.running);
-        assert_eq!(gui.progress, 1.0);
+        assert_eq!(gui.progress, 0.99);
         Ok(())
     }
 
@@ -9964,7 +11137,7 @@ mod tests {
         assert!(!toolbar_wraps(COMPACT_TOOLBAR_WRAP_WIDTH));
 
         let mut gui = test_gui();
-        for tab in [WorkspaceTab::Frames, WorkspaceTab::Stack] {
+        for tab in WorkspaceTab::ALL {
             gui.workspace_tab = tab;
             for width in [MIN_WINDOW_WIDTH, DEFAULT_WINDOW_WIDTH] {
                 gui.window_width = width;
@@ -10061,24 +11234,24 @@ mod tests {
     fn progress_percent_label_hides_unmeasurable_zero() {
         let observer = GuiExecutionObserver::new();
         // Startup: no total and no units yet, so no percentage is honest.
-        assert_eq!(progress_percent_label(&observer, true, 1, 0.0), None);
+        assert_eq!(progress_percent_label(&observer, true, 1, 0.0, 0), None);
         // Indeterminate units: the unit count is shown instead.
         observer.on_progress(3, None);
-        assert_eq!(progress_percent_label(&observer, true, 1, 0.0), None);
+        assert_eq!(progress_percent_label(&observer, true, 1, 0.0, 0), None);
         // A multi-file batch keeps its meaningful overall fraction.
         assert_eq!(
-            progress_percent_label(&observer, true, 2, 0.25),
+            progress_percent_label(&observer, true, 2, 0.25, 0),
             Some("25%".to_owned())
         );
         // Determinate progress always shows the percentage.
         observer.on_progress(1, Some(4));
         assert_eq!(
-            progress_percent_label(&observer, true, 1, 0.25),
+            progress_percent_label(&observer, true, 1, 0.25, 0),
             Some("25%".to_owned())
         );
         // After the run there is a final fraction to show.
         assert_eq!(
-            progress_percent_label(&observer, false, 1, 1.0),
+            progress_percent_label(&observer, false, 1, 1.0, 0),
             Some("100%".to_owned())
         );
     }
@@ -10881,25 +12054,39 @@ mod tests {
         assert!(frames_options_error(&frames).is_some());
         let fixed = FramesDraft {
             fps: "30".to_owned(),
+            output_dir: "/tmp/out".to_owned(),
             ..frames
         };
         assert_eq!(frames_options_error(&fixed), None);
+        // Empty output is a live error: the pill must never say Valid and
+        // Start must stay disabled until a destination exists.
+        let missing_output = FramesDraft {
+            output_dir: String::new(),
+            ..fixed
+        };
+        assert!(frames_options_error(&missing_output).is_some());
 
         let stack = StackDraft {
             fps: "0".to_owned(),
             ..StackDraft::default()
         };
-        assert!(stack_options_error(&stack).is_some());
+        assert!(stack_options_error(&stack, None).is_some());
         let fixed = StackDraft {
             fps: "15".to_owned(),
+            target: "/tmp/out.gif".to_owned(),
             ..stack
         };
-        assert_eq!(stack_options_error(&fixed), None);
+        assert_eq!(stack_options_error(&fixed, None), None);
         let invalid_quality = StackDraft {
             quality: "101".to_owned(),
+            ..fixed.clone()
+        };
+        assert!(stack_options_error(&invalid_quality, None).is_some());
+        let missing_target = StackDraft {
+            target: String::new(),
             ..fixed
         };
-        assert!(stack_options_error(&invalid_quality).is_some());
+        assert!(stack_options_error(&missing_target, None).is_some());
     }
 
     #[test]
@@ -11025,12 +12212,14 @@ mod tests {
         );
         assert!(gui.frames_status.contains("Scanning folder"));
         let stale = gui.frames_folder_generation;
+        let seq = gui.frames_scan_next;
 
         let scan = frames::scan_source_folder_with_limit(dir.path(), frames::MAX_FOLDER_ENTRIES)?;
         let _task = update(
             &mut gui,
             Message::FramesFolderScanned {
                 generation: stale,
+                seq,
                 path: dir.path().to_path_buf(),
                 scanned: Ok(scan.clone()),
             },
@@ -11045,6 +12234,7 @@ mod tests {
             &mut gui,
             Message::FramesFolderScanned {
                 generation: stale,
+                seq,
                 path: dir.path().to_path_buf(),
                 scanned: Ok(scan),
             },
@@ -11079,10 +12269,12 @@ mod tests {
         // The scan landing unblocks Start.
         let scan = frames::scan_source_folder_with_limit(dir.path(), frames::MAX_FOLDER_ENTRIES)?;
         let generation = gui.frames_folder_generation;
+        let seq = gui.frames_scan_next;
         let _task = update(
             &mut gui,
             Message::FramesFolderScanned {
                 generation,
+                seq,
                 path: dir.path().to_path_buf(),
                 scanned: Ok(scan),
             },
@@ -11311,6 +12503,663 @@ mod tests {
                 assert!(!line.contains('\n'), "a line must not embed a newline");
                 assert!(line.len() <= 80, "unformatted long dump: {line}");
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // P1 regression coverage: layout, validation, intake and batch state.
+    // ------------------------------------------------------------------
+
+    /// Host hardware with a genuinely encode-capable NVENC adapter.
+    fn nvenc_host() -> Result<fastconv_domain::HostHardware, Box<dyn std::error::Error>> {
+        use std::num::NonZeroUsize;
+
+        let cores = NonZeroUsize::new(4).ok_or("nonzero cores")?;
+        let cpu = fastconv_domain::CpuInfo::new(
+            "Test CPU",
+            "x86_64",
+            cores,
+            cores,
+            fastconv_domain::SimdLevel::X86Avx2,
+            None,
+        )?;
+        let nvenc = fastconv_domain::DetectedGpuBackend::new(
+            GpuBackend::Nvenc,
+            fastconv_domain::GpuCapability::VideoEncodeAndDecode,
+            "Test GPU",
+            "test",
+        )?;
+        Ok(fastconv_domain::HostHardware::new(
+            cpu,
+            Vec::new(),
+            vec![nvenc],
+        ))
+    }
+
+    #[test]
+    fn convert_toolbar_wraps_at_the_minimum_width() {
+        // The Convert toolbar follows the same compact threshold as Frames and
+        // Stack: at 920px the selectors and actions cannot share one row.
+        assert!(toolbar_wraps(MIN_WINDOW_WIDTH));
+        let mut gui = test_gui();
+        gui.window_width = MIN_WINDOW_WIDTH;
+        {
+            let _element = view(&gui);
+        }
+        gui.window_width = DEFAULT_WINDOW_WIDTH;
+        assert!(!toolbar_wraps(gui.window_width));
+        let _element = view(&gui);
+    }
+
+    #[test]
+    fn batch_snapshot_freezes_convert_drafts_for_the_whole_run()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        for id in 1..=2 {
+            gui.jobs.push(JobEntry::new(
+                id,
+                dir.path().join(format!("in-{id}.png")),
+                dir.path().join(format!("out-{id}.webp")),
+                JobMediaKind::Image,
+                TargetFormat::Webp,
+                BackendChoice::Auto,
+            ));
+        }
+        let _task = gui.start();
+        assert!(gui.running, "{}", gui.status);
+        assert!(gui.batch_snapshot.is_some());
+
+        // Direct mutations (a message would be locked) must not reach the
+        // running batch: it reads the Start snapshot.
+        gui.options.image.quality = "42".to_owned();
+        gui.fx.scale = "128x128".to_owned();
+        gui.backend = BackendChoice::Cpu;
+
+        let options = gui.options_for(JobMediaKind::Image, TargetFormat::Webp);
+        assert_eq!(options.image.quality, "", "the snapshot wins over the edit");
+        let snapshot = gui.batch_snapshot.as_ref();
+        assert_eq!(
+            snapshot.map(|snapshot| snapshot.fx.scale.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            snapshot.map(|snapshot| snapshot.backend),
+            Some(BackendChoice::Auto)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mutating_messages_are_refused_while_each_workspace_runs() {
+        let mut gui = test_gui();
+        gui.running = true;
+        let before = gui.image_format;
+        let _task = update(&mut gui, Message::SetFormat(TargetFormat::Png));
+        assert_eq!(gui.image_format, before);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
+
+        let mut gui = test_gui();
+        gui.frames_running = true;
+        let before = gui.frames.format;
+        let _task = update(&mut gui, Message::FramesSetFormat(ImageOutputFormat::Jpeg));
+        assert_eq!(gui.frames.format, before);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
+
+        let mut gui = test_gui();
+        gui.stack_running = true;
+        let before = gui.stack.fps.clone();
+        let _task = update(&mut gui, Message::StackSetFps("99".to_owned()));
+        assert_eq!(gui.stack.fps, before);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
+
+        // A drop of real media is intake too, and is refused while encoding.
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack_running = true;
+        let before = gui.stack.sources.len();
+        let _task = update(&mut gui, Message::FileDropped(PathBuf::from("frame.png")));
+        assert_eq!(gui.stack.sources.len(), before);
+        assert_eq!(
+            gui.status_notice.as_ref().map(|notice| notice.source),
+            Some(NoticeSource::Locked)
+        );
+    }
+
+    #[test]
+    fn progress_label_never_claims_completion_after_a_failure() {
+        let observer = GuiExecutionObserver::new();
+        assert_eq!(
+            progress_percent_label(&observer, false, 2, 1.0, 0),
+            Some("100%".to_owned())
+        );
+        assert_eq!(
+            progress_percent_label(&observer, false, 2, 1.0, 1),
+            Some("99%".to_owned()),
+            "a failed batch member must keep the label below 100%"
+        );
+        assert_eq!(
+            progress_percent_label(&observer, false, 2, 0.5, 1),
+            Some("50%".to_owned())
+        );
+    }
+
+    #[test]
+    fn failed_job_keeps_the_batch_below_full_completion() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        gui.batch_total = 1;
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        let _task = finish_job(
+            &mut gui,
+            1,
+            JobOutcome::Failed("encoder exploded".to_owned()),
+        );
+        assert_eq!(gui.batch_failed, 1);
+        let label = progress_percent_label(
+            &gui.observer,
+            gui.running,
+            gui.batch_total,
+            gui.progress,
+            gui.batch_failed,
+        );
+        assert_eq!(label, Some("99%".to_owned()));
+    }
+
+    #[test]
+    fn a_rejected_pending_job_advances_the_batch_instead_of_wiping_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut gui = test_gui();
+        for id in 1..=3 {
+            gui.jobs.push(JobEntry::new(
+                id,
+                dir.path().join(format!("in-{id}.png")),
+                dir.path().join(format!("out-{id}.webp")),
+                JobMediaKind::Image,
+                TargetFormat::Webp,
+                BackendChoice::Cpu,
+            ));
+        }
+        // Job 2 can never run (image source, audio target); job 3 is fine.
+        gui.jobs[1].format = TargetFormat::Wav;
+        gui.jobs[0].status = JobStatus::Running;
+        gui.jobs[1].status = JobStatus::Queued;
+        gui.jobs[2].status = JobStatus::Queued;
+        gui.running = true;
+        gui.active_job_id = Some(1);
+        gui.batch_total = 3;
+        gui.pending_batch.push_back(2);
+        gui.pending_batch.push_back(3);
+
+        let _task = finish_job(&mut gui, 1, JobOutcome::Completed(completed_summary(1)));
+
+        assert!(matches!(gui.jobs[1].status, JobStatus::Failed(_)));
+        assert_eq!(
+            gui.jobs[2].status,
+            JobStatus::Running,
+            "the batch must continue with the next valid job"
+        );
+        assert!(gui.running);
+        assert_eq!(gui.batch_failed, 1);
+        let label = progress_percent_label(
+            &gui.observer,
+            gui.running,
+            gui.batch_total,
+            gui.progress,
+            gui.batch_failed,
+        );
+        assert_ne!(label, Some("100%".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn hover_note_is_scoped_to_the_active_workspace_and_cleared() {
+        let mut gui = test_gui();
+        let _task = update(
+            &mut gui,
+            Message::FileHovered(PathBuf::from("/tmp/clip.mp4")),
+        );
+        assert!(gui.hovered);
+        assert!(matches!(&gui.hover_note, Some((WorkspaceTab::Convert, _))));
+        assert!(status_bar_text(&gui).contains("Drop to add"));
+        // Even if the tab changed without clearing the note, the render is
+        // scoped: a Convert hover never shows on Frames or Stack.
+        assert!(!frames_status_text(&gui).contains("Drop to add"));
+        assert!(!stack_status_text(&gui).contains("Drop to add"));
+        gui.workspace_tab = WorkspaceTab::Frames;
+        assert!(!status_bar_text(&gui).contains("Drop to add"));
+        gui.workspace_tab = WorkspaceTab::Convert;
+
+        // Switching workspace drops the hint raised in the other one.
+        let _task = update(&mut gui, Message::SetWorkspaceTab(WorkspaceTab::Frames));
+        assert_eq!(gui.hover_note, None);
+        let _task = update(
+            &mut gui,
+            Message::FileHovered(PathBuf::from("/tmp/clip.mp4")),
+        );
+        assert!(status_bar_text(&gui).contains("Drop to add"));
+        let _task = update(&mut gui, Message::HoverLeft);
+        assert!(!gui.hovered);
+        assert_eq!(gui.hover_note, None);
+    }
+
+    #[test]
+    fn probing_blocks_start_and_reports_busy_status() {
+        let mut gui = test_gui();
+        add_test_job(&mut gui, 1);
+        assert!(gui.can_start());
+        gui.pending_probes = 1;
+        assert!(!gui.can_start(), "Start waits for the probe");
+        assert_eq!(convert_status_text(&gui), "Probing 1 file(s)…");
+        assert!(
+            gui.convert_start_blocker()
+                .is_some_and(|reason| reason.contains("Probing"))
+        );
+        gui.pending_probes = 0;
+        assert!(gui.can_start());
+    }
+
+    #[test]
+    fn audio_extraction_retargets_sources_without_audio() {
+        let mut gui = test_gui();
+        gui.video_format = TargetFormat::Mp3;
+        let captured = formats(&gui);
+        apply_probed_paths(
+            &mut gui,
+            vec![probed("silent.gif", JobMediaKind::Video)],
+            None,
+            captured,
+        );
+        // The file is kept with a safe animation target, never dropped and
+        // never queued as an impossible `.mp3`.
+        assert_eq!(gui.jobs.len(), 1);
+        assert_eq!(gui.jobs[0].format, TargetFormat::AnimatedGif);
+        assert!(gui.status.contains("No audio track"), "{}", gui.status);
+        assert!(gui.status.contains("Animated GIF"), "{}", gui.status);
+
+        let with_audio = ProbedSource {
+            path: PathBuf::from("clip.mkv"),
+            kind: JobMediaKind::Video,
+            facts: crate::model::MediaFacts {
+                has_audio: true,
+                is_animated_image: false,
+            },
+        };
+        apply_probed_paths(&mut gui, vec![with_audio], None, captured);
+        assert_eq!(gui.jobs.len(), 2);
+        assert_eq!(gui.jobs[1].format, TargetFormat::Mp3);
+    }
+
+    #[test]
+    fn plan_target_updates_keeps_audio_less_rows_on_their_old_target() {
+        let jobs = vec![JobEntry::new(
+            1,
+            PathBuf::from("clip.mkv"),
+            PathBuf::from("out.mkv"),
+            JobMediaKind::Video,
+            TargetFormat::Mkv,
+            BackendChoice::Cpu,
+        )];
+        let plan = plan_target_updates(
+            &jobs,
+            Some(JobMediaKind::Video),
+            None,
+            Some((JobMediaKind::Video, TargetFormat::Mp3)),
+        )
+        .unwrap_or_default();
+        assert_eq!(plan.updates.len(), 0);
+        assert_eq!(plan.skipped_no_audio, 1);
+
+        let audible = vec![jobs[0].clone().with_facts(crate::model::MediaFacts {
+            has_audio: true,
+            is_animated_image: false,
+        })];
+        let plan = plan_target_updates(
+            &audible,
+            Some(JobMediaKind::Video),
+            None,
+            Some((JobMediaKind::Video, TargetFormat::Mp3)),
+        )
+        .unwrap_or_default();
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.skipped_no_audio, 0);
+    }
+
+    #[test]
+    fn fx_sections_follow_the_queued_media_kinds() {
+        let all = FxSections {
+            spatial: true,
+            temporal: true,
+            audio: true,
+        };
+        let mut gui = test_gui();
+        assert_eq!(fx_sections(&gui, &queued_media_kinds(&gui)), all);
+
+        add_job_in(&mut gui, Path::new("/tmp"), 1, JobMediaKind::Image, "webp");
+        assert_eq!(
+            fx_sections(&gui, &queued_media_kinds(&gui)),
+            FxSections {
+                spatial: true,
+                temporal: false,
+                audio: false,
+            }
+        );
+
+        let mut audio = test_gui();
+        add_job_in(
+            &mut audio,
+            Path::new("/tmp"),
+            1,
+            JobMediaKind::Audio,
+            "flac",
+        );
+        assert_eq!(
+            fx_sections(&audio, &queued_media_kinds(&audio)),
+            FxSections {
+                spatial: false,
+                temporal: false,
+                audio: true,
+            }
+        );
+
+        let mut mixed = test_gui();
+        add_job_in(
+            &mut mixed,
+            Path::new("/tmp"),
+            1,
+            JobMediaKind::Image,
+            "webp",
+        );
+        add_job_in(
+            &mut mixed,
+            Path::new("/tmp"),
+            2,
+            JobMediaKind::Audio,
+            "flac",
+        );
+        assert_eq!(
+            fx_sections(&mixed, &queued_media_kinds(&mixed)),
+            FxSections {
+                spatial: true,
+                temporal: false,
+                audio: true,
+            }
+        );
+
+        // An animated image is a Video job but has no audio track: the Audio
+        // section must stay hidden for it.
+        let mut animated = test_gui();
+        let mut job = JobEntry::new(
+            1,
+            PathBuf::from("anim.gif"),
+            PathBuf::from("anim.webp"),
+            JobMediaKind::Video,
+            TargetFormat::AnimatedWebp,
+            BackendChoice::Auto,
+        );
+        job.facts = crate::model::MediaFacts {
+            has_audio: false,
+            is_animated_image: true,
+        };
+        animated.jobs.push(job);
+        let sections = fx_sections(&animated, &queued_media_kinds(&animated));
+        assert!(sections.spatial);
+        assert!(sections.temporal);
+        assert!(!sections.audio);
+    }
+
+    #[test]
+    fn rate_value_inputs_only_exist_for_the_active_mode() {
+        assert!(
+            audio_rate_value_input(AudioRateMode::Default, "", false, |_| Message::Tick).is_none()
+        );
+        assert!(
+            audio_rate_value_input(AudioRateMode::Bitrate, "", false, |_| Message::Tick).is_some()
+        );
+        assert!(
+            audio_rate_value_input(AudioRateMode::Quality, "", true, |_| Message::Tick).is_some()
+        );
+        assert!(
+            video_rate_value_input(VideoRateMode::Default, "", false, |_| Message::Tick).is_none()
+        );
+        assert!(
+            video_rate_value_input(VideoRateMode::Quality, "", false, |_| Message::Tick).is_some()
+        );
+        assert!(
+            video_rate_value_input(VideoRateMode::Bitrate, "", false, |_| Message::Tick).is_some()
+        );
+    }
+
+    #[test]
+    fn stack_backend_picker_filters_unavailable_nvenc() -> Result<(), Box<dyn std::error::Error>> {
+        let mut gui = test_gui();
+        let choices = stack_available_backends(&gui);
+        assert!(choices.contains(&StackBackendChoice::Auto));
+        assert!(choices.contains(&StackBackendChoice::Cpu));
+        assert!(
+            !choices.contains(&StackBackendChoice::Nvenc),
+            "no confirmed host means no NVENC offer"
+        );
+
+        gui.hw_available = Some(nvenc_host()?);
+        assert_eq!(
+            stack_available_backends(&gui).contains(&StackBackendChoice::Nvenc),
+            fastconv_pipeline::nvenc_compiled_in()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frames_scan_results_commit_in_request_order() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let folder_a = dir.path().join("a");
+        let folder_b = dir.path().join("b");
+        std::fs::create_dir(&folder_a)?;
+        std::fs::create_dir(&folder_b)?;
+        let image_a = folder_a.join("a.png");
+        let image_b = folder_b.join("b.png");
+        crate::test_support::write_tiny_png(&image_a, 2, 2)?;
+        crate::test_support::write_tiny_png(&image_b, 2, 2)?;
+
+        let mut gui = test_gui();
+        gui.workspace_tab = WorkspaceTab::Frames;
+        let seq_a = gui.frames_scan_seq;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderPicked(Some(folder_a.clone())),
+        );
+        let seq_b = gui.frames_scan_seq;
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderPicked(Some(folder_b.clone())),
+        );
+
+        let scanned_a =
+            frames::scan_source_folder_with_limit(&folder_a, frames::MAX_FOLDER_ENTRIES)?;
+        let scanned_b =
+            frames::scan_source_folder_with_limit(&folder_b, frames::MAX_FOLDER_ENTRIES)?;
+        let generation = gui.frames_folder_generation;
+        // B finishes first: its files must wait for A instead of landing early.
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderScanned {
+                generation,
+                seq: seq_b,
+                path: folder_b,
+                scanned: Ok(scanned_b),
+            },
+        );
+        assert_eq!(gui.frames.sources.len(), 0);
+        let _task = update(
+            &mut gui,
+            Message::FramesFolderScanned {
+                generation,
+                seq: seq_a,
+                path: folder_a,
+                scanned: Ok(scanned_a),
+            },
+        );
+        assert_eq!(gui.frames.sources, vec![image_a, image_b]);
+        assert_eq!(gui.frames_pending_scans, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn paths_probed_clears_pending_probe_even_for_a_stale_generation() {
+        let mut gui = test_gui();
+        gui.pending_probes = 2;
+        let stale = gui.intake_generation;
+        clear_jobs(&mut gui);
+        let captured = formats(&gui);
+        let _task = update(
+            &mut gui,
+            Message::PathsProbed {
+                generation: stale,
+                items: vec![probed("/tmp/stale.png", JobMediaKind::Image)],
+                note: None,
+                formats: captured,
+            },
+        );
+        assert_eq!(gui.pending_probes, 1, "an ignored result still settles");
+        assert_eq!(gui.jobs.len(), 0);
+    }
+
+    #[test]
+    fn intake_uses_the_format_captured_when_probing_started() {
+        let mut gui = test_gui();
+        gui.image_format = TargetFormat::Png;
+        let captured = FormatPreferences {
+            image: TargetFormat::Webp,
+            audio: gui.audio_format,
+            video: gui.video_format,
+        };
+        apply_probed_paths(
+            &mut gui,
+            vec![probed("clip.png", JobMediaKind::Image)],
+            None,
+            captured,
+        );
+        assert_eq!(gui.jobs.len(), 1);
+        assert_eq!(
+            gui.jobs[0].format,
+            TargetFormat::Webp,
+            "the format at drop time wins over a later toolbar change"
+        );
+    }
+
+    #[test]
+    fn probe_paths_reports_skipped_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        crate::test_support::write_tiny_png(&dir.path().join("ok.png"), 2, 2)?;
+        std::fs::write(dir.path().join("notes.txt"), b"not media")?;
+        let (items, note) = probe_paths(&[dir.path().to_path_buf()], 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, JobMediaKind::Image);
+        assert!(
+            note.as_deref().is_some_and(
+                |note| note.contains("Added 1 file(s), skipped 1 unsupported/duplicate")
+            ),
+            "{note:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn top_bar_badges_follow_closed_drawer_errors() {
+        let mut gui = test_gui();
+        gui.fx_state = FxValidationState::Invalid {
+            field: "scale",
+            message: "bad size".to_owned(),
+        };
+        assert!(
+            active_fx_error(&gui).is_some_and(|error| error.contains("Scale")),
+            "{:?}",
+            active_fx_error(&gui)
+        );
+        assert_eq!(active_options_error(&gui), gui.options_state);
+
+        // Frames has no output directory yet: the Encoding button carries an
+        // error even though the drawer was never opened.
+        gui.workspace_tab = WorkspaceTab::Frames;
+        assert!(active_options_error(&gui).is_some());
+        gui.frames.output_dir = "/tmp/out".to_owned();
+        assert_eq!(active_options_error(&gui), None);
+
+        // Both open and closed drawers render with the badge path.
+        {
+            let _element = view(&gui);
+        }
+        gui.options_open = true;
+        gui.fx_open = true;
+        {
+            let _element = view(&gui);
+        }
+    }
+
+    #[test]
+    fn audio_extraction_job_without_audio_is_not_launchable() {
+        let mut gui = test_gui();
+        gui.filter = SidebarFilter::Video;
+        gui.jobs.push(JobEntry::new(
+            1,
+            PathBuf::from("clip.mkv"),
+            PathBuf::from("out.mp3"),
+            JobMediaKind::Video,
+            TargetFormat::Mp3,
+            BackendChoice::Cpu,
+        ));
+        assert!(
+            !gui.can_start(),
+            "a guaranteed-failing extraction is skipped"
+        );
+        assert!(
+            gui.convert_start_blocker()
+                .is_some_and(|reason| reason.contains("no audio track")),
+            "{:?}",
+            gui.convert_start_blocker()
+        );
+    }
+
+    #[test]
+    fn drawers_render_remux_scoped_fx_and_rate_states() {
+        let mut gui = video_gui();
+        gui.options_open = true;
+        gui.fx_open = true;
+        gui.options.video.remux = true;
+        gui.options.video.rate = VideoRateMode::Bitrate;
+        gui.options.video.rate_value = "500k".to_owned();
+        add_job_in(&mut gui, Path::new("/tmp"), 1, JobMediaKind::Image, "webp");
+        // An invalid FX field renders its error border and pill.
+        gui.fx.scale = "not-a-size".to_owned();
+        gui.refresh_fx();
+        {
+            let _element = view(&gui);
+        }
+
+        // Mixed queue: the drawer names the queued kinds while scoping FX.
+        add_job_in(&mut gui, Path::new("/tmp"), 2, JobMediaKind::Audio, "flac");
+        {
+            let _element = view(&gui);
+        }
+
+        // Stack rate control renders each mode (quality / bitrate).
+        gui.workspace_tab = WorkspaceTab::Stack;
+        gui.stack.target = "/tmp/out.mp4".to_owned();
+        gui.stack.set_container(VideoContainerFormat::Mp4);
+        for rate in StackRateMode::ALL {
+            gui.stack.rate = rate;
+            let _element = view(&gui);
         }
     }
 }

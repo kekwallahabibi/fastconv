@@ -24,7 +24,7 @@ use fastconv_pipeline::{
     Yuv420Destination, Yuv420Source,
 };
 
-use crate::model::{FxDraft, FxValidationState};
+use crate::model::{FxDraft, FxValidationState, fx_field_label, gui_error_text};
 
 /// An FX error names the field that caused it, so the drawer can point at it.
 #[derive(Debug)]
@@ -39,8 +39,13 @@ pub enum FxError {
 impl fmt::Display for FxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Parse { field, source } => write!(f, "{field}: {source}"),
-            Self::Validation(reason) => write!(f, "filter plan: {reason}"),
+            Self::Parse { field, source } => write!(
+                f,
+                "{}: {}",
+                fx_field_label(field),
+                gui_error_text(&source.to_string())
+            ),
+            Self::Validation(reason) => write!(f, "Filter plan: {}", gui_error_text(reason)),
         }
     }
 }
@@ -330,8 +335,8 @@ pub fn validate_draft(draft: &FxDraft) -> FxValidationState {
 
 fn invalid_state(err: &FxError) -> FxValidationState {
     let (field, message) = match err {
-        FxError::Parse { field, source } => (*field, source.to_string()),
-        FxError::Validation(reason) => ("plan", reason.clone()),
+        FxError::Parse { field, source } => (*field, gui_error_text(&source.to_string())),
+        FxError::Validation(reason) => ("plan", gui_error_text(reason)),
     };
     FxValidationState::Invalid { field, message }
 }
@@ -1342,7 +1347,7 @@ mod tests {
         assert!(
             validate_draft(&conform_with_speed)
                 .label()
-                .contains("fps_mode")
+                .contains("FPS mode")
         );
 
         let resample_without_speed = FxDraft {

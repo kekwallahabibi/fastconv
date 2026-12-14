@@ -599,7 +599,7 @@ pub fn execute_job(
         request.options.shared.threads,
         &request.options.shared.threads_value,
     )
-    .map_err(|err| decode_error(&request.source, err))?;
+    .map_err(|err| decode_error(&request.source, err.to_string()))?;
 
     let video_options = if request.kind == JobMediaKind::Video
         && request.format.audio().is_none()
@@ -607,7 +607,7 @@ pub fn execute_job(
     {
         Some(
             parse_video(container, &request.options.video)
-                .map_err(|err| decode_error(&request.source, err))?,
+                .map_err(|err| decode_error(&request.source, err.to_string()))?,
         )
     } else {
         None
@@ -714,7 +714,7 @@ fn execute_image_job(
         .image()
         .ok_or_else(|| decode_error(&request.source, "not an image format"))?;
     let prepared = parse_image(format, &request.options.image)
-        .map_err(|err| decode_error(&request.source, err))?;
+        .map_err(|err| decode_error(&request.source, err.to_string()))?;
     let plan = fastconv_probe::prepare_image_batch_with_options(
         &request.source,
         &request.target,
@@ -750,7 +750,7 @@ fn execute_audio_job(
         to.ok_or_else(|| decode_error(&request.source, "not an audio format"))?,
         &request.options.audio,
     )
-    .map_err(|err| decode_error(&request.source, err))?;
+    .map_err(|err| decode_error(&request.source, err.to_string()))?;
     let plan = fastconv_probe::prepare_audio_batch(
         &request.source,
         &request.target,
@@ -2053,12 +2053,12 @@ mod tests {
         let source = dir.path().join("input.png");
         crate::test_support::write_tiny_png(&source, 16, 16)?;
         let source_kind = crate::probe_bridge::probe_media_file(&source)?;
-        assert_eq!(source_kind, JobMediaKind::Image);
+        assert_eq!(source_kind.kind, JobMediaKind::Image);
         let target = crate::probe_bridge::choose_output_path(&source, Some(dir.path()), "webp")?;
         let request = JobRequest {
             source,
             target: target.clone(),
-            kind: source_kind,
+            kind: source_kind.kind,
             backend: BackendChoice::Cpu,
             format: TargetFormat::Webp,
             fx: FxDraft {
