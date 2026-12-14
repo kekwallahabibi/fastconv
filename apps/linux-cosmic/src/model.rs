@@ -363,20 +363,73 @@ impl HardwareProbeReport {
     }
 }
 
-/// Human-readable byte count using binary units, with no floating point.
+/// Human-readable byte count using binary units with one decimal place, so a
+/// 15.6 GiB machine never rounds to a misleading "16 GiB".
 #[must_use]
-fn format_memory(bytes: NonZeroU64) -> String {
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "memory readout only; byte counts are far below the f64 exact-integer limit in practice and the display keeps one decimal"
+)]
+pub fn format_memory(bytes: NonZeroU64) -> String {
     let value = bytes.get();
     if value < 1024 {
         return format!("{value} B");
     }
-    if value < 1024 * 1024 {
-        return format!("{} KiB", value / 1024);
+    let kib = value as f64 / 1024.0;
+    if kib < 1024.0 {
+        return format!("{kib:.1} KiB");
     }
-    if value < 1024 * 1024 * 1024 {
-        return format!("{} MiB", value / (1024 * 1024));
+    let mib = kib / 1024.0;
+    if mib < 1024.0 {
+        return format!("{mib:.1} MiB");
     }
-    format!("{} GiB", value / (1024 * 1024 * 1024))
+    format!("{:.1} GiB", mib / 1024.0)
+}
+
+/// GUI label for a resolved hardware backend: consistent `CPU` / `NVENC` /
+/// `VA-API` casing in every completion message instead of the domain's
+/// lowercase `cpu` / `gpu:nvenc` debug form.
+#[must_use]
+pub fn backend_display(backend: HardwareBackend) -> String {
+    match backend {
+        HardwareBackend::Cpu => BackendChoice::Cpu.label().to_owned(),
+        HardwareBackend::Gpu(gpu) => match gpu {
+            GpuBackend::Nvenc => BackendChoice::Nvenc.label().to_owned(),
+            GpuBackend::Vaapi => BackendChoice::Vaapi.label().to_owned(),
+            GpuBackend::Qsv => BackendChoice::Qsv.label().to_owned(),
+            GpuBackend::Amf => BackendChoice::Amf.label().to_owned(),
+            GpuBackend::VideoToolbox => BackendChoice::VideoToolbox.label().to_owned(),
+            GpuBackend::Vulkan => BackendChoice::Vulkan.label().to_owned(),
+            GpuBackend::MediaCodec => BackendChoice::MediaCodec.label().to_owned(),
+            GpuBackend::V4l2 => BackendChoice::V4l2.label().to_owned(),
+        },
+    }
+}
+
+/// Human-readable boolean for option pickers and summaries.
+#[must_use]
+pub const fn yes_no(value: bool) -> &'static str {
+    if value { "Yes" } else { "No" }
+}
+
+/// Pick-list entry for a boolean option: displays `Yes` / `No` instead of the
+/// lowercase Rust literals `true` / `false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoolChoice(pub bool);
+
+impl BoolChoice {
+    pub const ALL: [Self; 2] = [Self(false), Self(true)];
+
+    #[must_use]
+    pub const fn value(self) -> bool {
+        self.0
+    }
+}
+
+impl fmt::Display for BoolChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(yes_no(self.0))
+    }
 }
 
 /// Media classification of a queued job.
@@ -397,6 +450,151 @@ impl JobMediaKind {
             Self::Audio => "Audio",
         }
     }
+
+    /// Plural label for the queue-composition note.
+    #[must_use]
+    pub const fn plural_label(self) -> &'static str {
+        match self {
+            Self::Image => "Images",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+        }
+    }
+}
+
+/// Capabilities of one probed source that the chosen target must respect.
+///
+/// `has_audio` is the authoritative audio-track fact from the container probe:
+/// an animated image or a silent video must never be queued for audio
+/// extraction. `is_animated_image` separates animated still-image formats
+/// (GIF/WebP/APNG/AVIF/JXL/HEIC) from real video containers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaFacts {
+    pub has_audio: bool,
+    pub is_animated_image: bool,
+}
+
+impl MediaFacts {
+    /// Whether an audio-only extraction target is guaranteed to fail for this
+    /// source: there is no audio track, or the source is an animated image.
+    #[must_use]
+    pub const fn cannot_extract_audio(self) -> bool {
+        !self.has_audio || self.is_animated_image
+    }
+}
+
+/// One validation message attached to the form field that produced it.
+///
+/// The GUI styles the matching input with the error border; the message stays
+/// human-readable and never contains a CLI flag or a raw parser error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldError<F> {
+    pub field: F,
+    pub message: String,
+}
+
+impl<F> FieldError<F> {
+    #[must_use]
+    pub fn new(field: F, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl<F> fmt::Display for FieldError<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Target-format preferences captured when an intake starts, so files probed
+/// off-thread are queued for the format that was active at drop/pick time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatPreferences {
+    pub image: TargetFormat,
+    pub audio: TargetFormat,
+    pub video: TargetFormat,
+}
+
+impl FormatPreferences {
+    #[must_use]
+    pub const fn for_kind(self, kind: JobMediaKind) -> TargetFormat {
+        match kind {
+            JobMediaKind::Image => self.image,
+            JobMediaKind::Audio => self.audio,
+            JobMediaKind::Video => self.video,
+        }
+    }
+}
+
+/// Translate boundary error text into GUI wording.
+///
+/// The domain, probe and pipeline crates are CLI-first libraries: their
+/// diagnostics name flags (`--quality`, `--features nvenc`) and sometimes embed
+/// raw `ParseIntError` text. The GUI must never show those, so every string that
+/// crosses into the UI passes through this one documented translation. It is a
+/// boundary adapter, not error classification: the typed error is already
+/// known, only its phrasing is rewritten.
+#[must_use]
+pub fn gui_error_text(raw: &str) -> String {
+    // Longest flag first so a shorter flag never rewrites part of a longer one.
+    const FLAG_REPLACEMENTS: &[(&str, &str)] = &[
+        ("--features nvenc", "NVENC support"),
+        ("--tiff-compression", "TIFF compression"),
+        ("--compression-level", "Compression level"),
+        ("--asample-rate", "Audio sample rate"),
+        ("--sample-rate", "Sample rate"),
+        ("--replace-audio", "Replace audio"),
+        ("--bit-depth", "Bit depth"),
+        ("--hwdecode", "Hardware decode"),
+        ("--abitrate", "Audio bitrate"),
+        ("--achannels", "Audio channels"),
+        ("--channels", "Channels"),
+        ("--add-audio", "Add audio"),
+        ("--backend", "Backend"),
+        ("--vbitrate", "Bitrate"),
+        ("--vcodec", "Video codec"),
+        ("--acodec", "Audio codec"),
+        ("--quality", "Quality"),
+        ("--lossless", "Lossless"),
+        ("--bitrate", "Bitrate"),
+        ("--threads", "Worker count"),
+        ("--fps-mode", "FPS mode"),
+        ("--chroma", "Chroma"),
+        ("--speed", "Speed"),
+        ("--scale", "Scale"),
+        ("--loop", "Loop"),
+        ("--fps", "FPS"),
+        ("--to", "Target format"),
+    ];
+    // Raw std parser text. The GUI parsers build their own messages; these only
+    // appear when a library forwarded a `ParseIntError`/`ParseFloatError`.
+    const PARSER_REPLACEMENTS: &[(&str, &str)] = &[
+        ("number too large to fit in target type", "is too large"),
+        ("number too small to fit in target type", "is too small"),
+        ("invalid digit found in string", "is not a whole number"),
+        ("cannot parse integer from empty string", "is empty"),
+        ("invalid float literal", "is not a number"),
+        ("cannot parse float from empty string", "is empty"),
+    ];
+    let mut text = raw.to_owned();
+    // The smart-convert hint is the CLI's escape hatch for a subcommand router
+    // the GUI does not have; drop the whole suffix instead of showing it.
+    if let Some(index) = text.find("use an explicit subcommand") {
+        text.truncate(index);
+        while text.ends_with([';', ' ', '\t']) {
+            text.pop();
+        }
+    }
+    for (from, to) in FLAG_REPLACEMENTS {
+        text = text.replace(from, to);
+    }
+    for (from, to) in PARSER_REPLACEMENTS {
+        text = text.replace(from, to);
+    }
+    text
 }
 
 /// One of the output formats exposed by the CLI and the GUI.
@@ -582,6 +780,26 @@ impl TargetFormat {
     #[must_use]
     pub const fn is_audio_extraction(self, source_kind: JobMediaKind) -> bool {
         matches!(source_kind, JobMediaKind::Video) && self.audio().is_some()
+    }
+
+    /// Safe target for a video/animated source that cannot be audio-extracted
+    /// (no audio track or an animated image). Keeps an animation container
+    /// matching the source extension and falls back to MKV.
+    #[must_use]
+    pub fn safe_video_target(source: &std::path::Path) -> Self {
+        let extension = source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("gif") => Self::AnimatedGif,
+            Some("webp") => Self::AnimatedWebp,
+            Some("apng" | "png") => Self::Apng,
+            Some("jxl") => Self::AnimatedJxl,
+            Some("avif") => Self::AnimatedAvif,
+            Some("heic" | "heif" | "heics" | "heifs") => Self::AnimatedHeic,
+            _ => Self::Mkv,
+        }
     }
 
     /// Label adjusted for extraction targets in the Video tab and video rows.
@@ -866,6 +1084,9 @@ pub struct JobEntry {
     pub status: JobStatus,
     /// Integer percent in `0..=100` (avoids float equality in tests).
     pub progress: u8,
+    /// Probed capabilities of the source, so target validation can reject a
+    /// guaranteed-failing audio extraction instead of queueing it.
+    pub facts: MediaFacts,
 }
 
 impl JobEntry {
@@ -893,7 +1114,15 @@ impl JobEntry {
             backend,
             status: JobStatus::Queued,
             progress: 0,
+            facts: MediaFacts::default(),
         }
+    }
+
+    /// Attach the probed media facts to this row.
+    #[must_use]
+    pub fn with_facts(mut self, facts: MediaFacts) -> Self {
+        self.facts = facts;
+        self
     }
 
     /// Short display path for the `Source` / `Target` columns.
@@ -910,8 +1139,13 @@ impl JobEntry {
 }
 
 /// Average rendered width of one glyph, as a fraction of the font size.
-/// Proportional sans fonts average slightly over half an em for mixed text.
-const AVG_GLYPH_WIDTH: f32 = 0.6;
+/// Proportional sans fonts average just over half an em for mixed text; a
+/// slightly conservative 0.55 keeps the estimate from truncating early.
+const AVG_GLYPH_WIDTH: f32 = 0.55;
+
+/// Single-character ellipsis used by every truncation, so no cell mixes ASCII
+/// `...` with the Unicode marker.
+pub const ELLIPSIS: char = '…';
 
 /// Replace line breaks so a table cell stays strictly single-line.
 fn sanitize_newlines(input: &str) -> String {
@@ -922,7 +1156,7 @@ fn sanitize_newlines(input: &str) -> String {
 }
 
 /// Truncate to at most `max_chars` characters, keeping both a readable prefix
-/// and suffix around a `...` marker (e.g. `k3b_aud..._04.wav`).
+/// and suffix around a `…` marker (e.g. `k3b_aud…_04.wav`).
 ///
 /// UTF-8 safe (operates on chars, not bytes) and single-line (newlines become
 /// spaces). An empty string is returned for a zero budget.
@@ -935,9 +1169,9 @@ pub fn truncate_middle(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         return input;
     }
-    let keep = max_chars.saturating_sub(3);
+    let keep = max_chars.saturating_sub(1);
     if keep == 0 {
-        return input.chars().take(max_chars).collect();
+        return ELLIPSIS.to_string();
     }
     let head = keep.div_ceil(2);
     let tail = keep - head;
@@ -946,7 +1180,7 @@ pub fn truncate_middle(input: &str, max_chars: usize) -> String {
         .chars()
         .skip(input.chars().count().saturating_sub(tail))
         .collect();
-    format!("{prefix}...{suffix}")
+    format!("{prefix}{ELLIPSIS}{suffix}")
 }
 
 /// Truncate to at most `max_chars` characters by cutting the end.
@@ -962,11 +1196,11 @@ pub fn truncate_end(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         return input;
     }
-    if max_chars <= 3 {
-        return input.chars().take(max_chars).collect();
+    if max_chars <= 1 {
+        return ELLIPSIS.to_string();
     }
-    let head: String = input.chars().take(max_chars - 3).collect();
-    format!("{head}...")
+    let head: String = input.chars().take(max_chars - 1).collect();
+    format!("{head}{ELLIPSIS}")
 }
 
 /// Character budget for a fixed pixel width, based on the average glyph width.
@@ -1065,8 +1299,31 @@ impl FxValidationState {
         match self {
             Self::Idle => "No filters".to_owned(),
             Self::Valid { summary } => format!("Valid: {summary}"),
-            Self::Invalid { field, message } => format!("{field}: {message}"),
+            Self::Invalid { field, message } => {
+                format!("{}: {message}", fx_field_label(field))
+            }
         }
+    }
+}
+
+/// Human label for the machine field name carried by [`FxValidationState`].
+#[must_use]
+pub fn fx_field_label(field: &str) -> &str {
+    match field {
+        "scale" => "Scale",
+        "crop" => "Crop",
+        "pad" => "Pad",
+        "trim" => "Trim",
+        "fps" => "FPS",
+        "speed" => "Speed",
+        "volume" => "Volume",
+        "algorithm" => "Algorithm",
+        "rotate" => "Rotate",
+        "flip" => "Flip",
+        "fps_mode" => "FPS mode",
+        "audio_speed_mode" => "Speed mode",
+        "plan" => "Filter plan",
+        other => other,
     }
 }
 
@@ -1145,7 +1402,7 @@ mod tests {
     fn truncate_middle_keeps_prefix_and_suffix() {
         assert_eq!(
             truncate_middle("k3b_audio_track_04.wav", 17),
-            "k3b_aud..._04.wav"
+            "k3b_audi…k_04.wav"
         );
         assert_eq!(truncate_middle("short.png", 17), "short.png");
         assert_eq!(truncate_middle("short.png", 9), "short.png");
@@ -1156,10 +1413,10 @@ mod tests {
         let unicode = "日本語のファイル名.mp4";
         let middle = truncate_middle(unicode, 8);
         assert_eq!(middle.chars().count(), 8);
-        assert_eq!(middle, "日本語...p4");
+        assert_eq!(middle, "日本語の…mp4");
         let end = truncate_end(unicode, 6);
         assert_eq!(end.chars().count(), 6);
-        assert!(end.ends_with("..."));
+        assert!(end.ends_with('…'));
 
         assert_eq!(truncate_middle("a\nb\rc", 10), "a b c");
         assert_eq!(truncate_end("a\nb", 10), "a b");
@@ -1169,22 +1426,84 @@ mod tests {
     fn truncation_handles_tiny_and_zero_budgets() {
         assert_eq!(truncate_middle("anything", 0), "");
         assert_eq!(truncate_end("anything", 0), "");
-        assert_eq!(truncate_middle("anything", 2), "an");
-        assert_eq!(truncate_end("anything", 2), "an");
-        assert_eq!(truncate_end("anything", 3), "any");
-        assert_eq!(truncate_middle("anything", 4), "a...");
+        assert_eq!(truncate_middle("anything", 2), "a…");
+        assert_eq!(truncate_end("anything", 2), "a…");
+        assert_eq!(truncate_end("anything", 3), "an…");
+        assert_eq!(truncate_middle("anything", 4), "an…g");
+    }
+
+    #[test]
+    fn truncation_uses_the_unicode_ellipsis_only() {
+        for text in [
+            truncate_middle("some very long filename.png", 10),
+            truncate_end("some very long filename.png", 10),
+        ] {
+            assert!(text.contains('…'), "expected the Unicode ellipsis: {text}");
+            assert!(!text.contains("..."), "ASCII dots must not remain: {text}");
+        }
     }
 
     #[test]
     fn character_budget_is_width_aware_and_nan_safe() {
-        // 12 px font, 0.6 em glyph width -> 7.2 px per char.
-        assert_eq!(max_chars_for_width(100.0, 12.0, 16.0), 11);
+        // 12 px font, 0.55 em glyph width -> 6.6 px per char.
+        assert_eq!(max_chars_for_width(100.0, 12.0, 16.0), 12);
         assert_eq!(max_chars_for_width(0.0, 12.0, 16.0), 1);
         assert_eq!(max_chars_for_width(100.0, 0.0, 0.0), 1);
         assert_eq!(max_chars_for_width(f32::NAN, 12.0, 0.0), 1);
         assert_eq!(max_chars_for_width(f32::INFINITY, 12.0, 0.0), 1);
         assert_eq!(max_chars_for_width(100.0, f32::NAN, 0.0), 1);
-        assert_eq!(max_chars_for_width(100.0, 12.0, f32::NAN), 13);
+        assert_eq!(max_chars_for_width(100.0, 12.0, f32::NAN), 15);
+    }
+
+    #[test]
+    fn memory_readout_keeps_one_decimal_and_binary_units() {
+        assert_eq!(format_memory(NonZeroU64::MIN), "1 B");
+        assert_eq!(
+            format_memory(NonZeroU64::new(1536).unwrap_or(NonZeroU64::MIN)),
+            "1.5 KiB"
+        );
+        let gib = 16 * 1024 * 1024 * 1024_u64 - 400 * 1024 * 1024;
+        assert_eq!(
+            format_memory(NonZeroU64::new(gib).unwrap_or(NonZeroU64::MIN)),
+            "15.6 GiB"
+        );
+    }
+
+    #[test]
+    fn backend_display_unifies_casing() {
+        assert_eq!(backend_display(HardwareBackend::Cpu), "CPU");
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Nvenc)),
+            "NVENC"
+        );
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Vaapi)),
+            "VA-API"
+        );
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Qsv)),
+            "QSV"
+        );
+        assert_eq!(
+            backend_display(HardwareBackend::Gpu(GpuBackend::Vulkan)),
+            "Vulkan"
+        );
+        assert!(!backend_display(HardwareBackend::Gpu(GpuBackend::Nvenc)).contains("gpu:"));
+    }
+
+    #[test]
+    fn bool_choice_displays_yes_and_no() {
+        assert_eq!(BoolChoice::ALL.len(), 2);
+        assert_eq!(BoolChoice(false).to_string(), "No");
+        assert_eq!(BoolChoice(true).to_string(), "Yes");
+        assert_eq!(yes_no(false), "No");
+        assert_eq!(yes_no(true), "Yes");
+        // No lowercase Rust literal survives.
+        for choice in BoolChoice::ALL {
+            let text = choice.to_string();
+            assert_ne!(text, "true");
+            assert_ne!(text, "false");
+        }
     }
 
     #[test]
@@ -1388,5 +1707,101 @@ mod tests {
     fn max_chars_for_width_clamps_sub_unit_estimate_to_one() {
         // 1px usable width with 12px font yields estimate < 1.0; must clamp to 1, not 0.
         assert_eq!(max_chars_for_width(9.0, 12.0, 8.0), 1);
+    }
+
+    #[test]
+    fn gui_error_text_rewrites_cli_flags_and_raw_parser_text() {
+        let text = gui_error_text(
+            "cannot combine --bitrate with --quality: invalid digit found in string",
+        );
+        assert_eq!(
+            text,
+            "cannot combine Bitrate with Quality: is not a whole number"
+        );
+        assert!(!text.contains("--"));
+
+        // Longest flag wins: TIFF compression is not rewritten into "Target format".
+        assert_eq!(
+            gui_error_text("--tiff-compression is only supported for .tiff"),
+            "TIFF compression is only supported for .tiff"
+        );
+        assert_eq!(
+            gui_error_text("rebuild with --features nvenc"),
+            "rebuild with NVENC support"
+        );
+
+        let routed =
+            gui_error_text("cannot route 'x.bin': unknown; use an explicit subcommand: `image`");
+        assert_eq!(routed, "cannot route 'x.bin': unknown");
+        assert!(!routed.contains("subcommand"));
+
+        assert_eq!(gui_error_text("plain message"), "plain message");
+    }
+
+    #[test]
+    fn media_facts_gate_audio_extraction() {
+        assert!(MediaFacts::default().cannot_extract_audio());
+        assert!(
+            !MediaFacts {
+                has_audio: true,
+                is_animated_image: false,
+            }
+            .cannot_extract_audio()
+        );
+        // An animated image has no extractable audio track even if a stale
+        // stream flag claims one.
+        assert!(
+            MediaFacts {
+                has_audio: true,
+                is_animated_image: true,
+            }
+            .cannot_extract_audio()
+        );
+    }
+
+    #[test]
+    fn format_preferences_route_each_media_kind() {
+        let formats = FormatPreferences {
+            image: TargetFormat::Png,
+            audio: TargetFormat::Flac,
+            video: TargetFormat::Mp4,
+        };
+        assert_eq!(formats.for_kind(JobMediaKind::Image), TargetFormat::Png);
+        assert_eq!(formats.for_kind(JobMediaKind::Audio), TargetFormat::Flac);
+        assert_eq!(formats.for_kind(JobMediaKind::Video), TargetFormat::Mp4);
+    }
+
+    #[test]
+    fn fx_field_labels_are_human_readable() {
+        assert_eq!(fx_field_label("fps_mode"), "FPS mode");
+        assert_eq!(fx_field_label("audio_speed_mode"), "Speed mode");
+        assert_eq!(fx_field_label("scale"), "Scale");
+        // Unknown machine fields stay visible instead of disappearing.
+        assert_eq!(fx_field_label("future_field"), "future_field");
+    }
+
+    #[test]
+    fn field_errors_display_only_the_human_message() {
+        let error = FieldError::new("fps", "FPS must be a positive number");
+        assert_eq!(error.to_string(), "FPS must be a positive number");
+        assert_eq!(error.field, "fps");
+    }
+
+    #[test]
+    fn job_facts_start_unknown_and_are_attached_explicitly() {
+        let entry = JobEntry::new(
+            1,
+            PathBuf::from("/tmp/clip.gif"),
+            PathBuf::from("/tmp/clip.webp"),
+            JobMediaKind::Video,
+            TargetFormat::AnimatedWebp,
+            BackendChoice::Auto,
+        );
+        assert_eq!(entry.facts, MediaFacts::default());
+        let facts = MediaFacts {
+            has_audio: false,
+            is_animated_image: true,
+        };
+        assert_eq!(entry.with_facts(facts).facts, facts);
     }
 }

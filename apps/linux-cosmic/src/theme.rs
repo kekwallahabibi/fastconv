@@ -3,7 +3,9 @@
 //! Monochrome charcoal/gray/white plus a single light cyan-blue accent.
 //! No gradients, no oversized radii, no neon.
 
-use iced::widget::{button, container, pick_list, progress_bar, rule, scrollable, svg, text_input};
+use iced::widget::{
+    button, container, overlay, pick_list, progress_bar, rule, scrollable, svg, text_input,
+};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 /// Outer window/panel radius (within the 8..=12 COSMIC band).
@@ -35,15 +37,26 @@ pub const DIVIDER: Color = Color::from_rgba8(0x36, 0x36, 0x3c, 1.0);
 pub const ROW_LINE: Color = Color::from_rgba8(0x2d, 0x2d, 0x30, 1.0);
 /// Hovered table row.
 pub const ROW_HOVER: Color = Color::from_rgba8(0x2e, 0x2e, 0x33, 1.0);
+/// Subtle accent-tinted fill for a selected table row.
+///
+/// A full neon-cyan fill overwhelms a dark COSMIC surface; selection is a dark
+/// desaturated accent wash plus a crisp accent edge instead.
+pub const ROW_SELECTED: Color = Color::from_rgba8(0x24, 0x38, 0x3e, 1.0);
+/// Text on a selected row: the fill stays dark, so the text stays light.
+pub const ROW_SELECTED_TEXT: Color = Color::from_rgba8(0xee, 0xee, 0xf2, 1.0);
+/// Crisp accent edge of a selected row and the focus cue of a focused row.
+pub const ROW_FOCUS: Color = Color::from_rgba8(0x6e, 0xd6, 0xe4, 1.0);
+/// Muted tint for a disabled danger icon: unmistakably off, not bright red.
+pub const DISABLED_DANGER: Color = Color::from_rgba8(0x6f, 0x6f, 0x78, 1.0);
 /// Elevated active navigation pill.
 pub const NAV_ACTIVE: Color = Color::from_rgba8(0x32, 0x32, 0x37, 1.0);
 /// Neutral control fill.
 pub const CONTROL_BG: Color = Color::from_rgba8(0x28, 0x28, 0x2d, 1.0);
 /// Light cyan-blue accent for active icons and action labels.
 pub const ACCENT: Color = Color::from_rgba8(0x6e, 0xd6, 0xe4, 1.0);
-/// Cyan-blue selected row fill.
+/// Cyan-blue accent fill for badges and the primary button.
 pub const SELECTED: Color = Color::from_rgba8(0x62, 0xc9, 0xd8, 1.0);
-/// High-contrast dark text on the selected row.
+/// High-contrast dark text on an accent-filled control.
 pub const SELECTED_TEXT: Color = Color::from_rgba8(0x11, 0x13, 0x15, 1.0);
 /// Primary text.
 pub const TEXT: Color = Color::from_rgba8(0xee, 0xee, 0xf2, 1.0);
@@ -148,14 +161,22 @@ pub fn row_hovered(_theme: &Theme) -> container::Style {
     container_style(Some(ROW_HOVER), TEXT, border(ROW_LINE, 1.0, ROW_RADIUS))
 }
 
-/// Selected job row: cyan fill with dark high-contrast text.
+/// Selected job row: a subtle accent wash with a crisp accent edge. The fill
+/// stays dark, so the row keeps the light text color instead of inverting.
 #[must_use]
 pub fn row_selected(_theme: &Theme) -> container::Style {
     container_style(
-        Some(SELECTED),
-        SELECTED_TEXT,
-        border(FRAME, 1.0, ROW_RADIUS),
+        Some(ROW_SELECTED),
+        ROW_SELECTED_TEXT,
+        border(ROW_FOCUS, 1.0, ROW_RADIUS),
     )
+}
+
+/// Focused-but-deselected job row: no fill, one crisp accent edge so keyboard
+/// and click focus is visible without looking selected.
+#[must_use]
+pub fn row_focused(_theme: &Theme) -> container::Style {
+    container_style(None, TEXT, border(ROW_FOCUS, 1.0, ROW_RADIUS))
 }
 
 /// Blue accent badge: hardware NVENC is genuinely usable.
@@ -251,6 +272,30 @@ pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Cancel control for a running job: accent-outlined and accent-labelled, so
+/// it stands apart from both the neutral `tool_button` and the red destructive
+/// `Remove` / `Clear` actions. Cancelling stops the run but keeps finished
+/// files, so it is a stop, not a delete.
+#[must_use]
+pub fn cancel_run_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Hovered => {
+            button_style_with(Some(ROW_HOVER), ACCENT, border(ACCENT, 1.0, CONTROL_RADIUS))
+        }
+        button::Status::Pressed => button_style_with(
+            Some(NAV_ACTIVE),
+            ACCENT,
+            border(ACCENT, 1.0, CONTROL_RADIUS),
+        ),
+        button::Status::Disabled => {
+            button_style(CONTROL_BG, MUTED, border(DIVIDER, 1.0, CONTROL_RADIUS))
+        }
+        button::Status::Active => {
+            button_style_with(None, ACCENT, border(ACCENT, 1.0, CONTROL_RADIUS))
+        }
+    }
+}
+
 /// Neutral toolbar button: light neutral label and icon on a subtle charcoal
 /// control surface. The accent never tints ordinary toolbar actions.
 #[must_use]
@@ -262,6 +307,26 @@ pub fn tool_button(_theme: &Theme, status: button::Status) -> button::Style {
         button::Status::Active => (CONTROL_BG, TEXT),
     };
     button_style(fill, text, border(DIVIDER, 1.0, CONTROL_RADIUS))
+}
+
+/// Drawer toggle button: the open drawer gets an elevated accent-tinted state
+/// so `Encoding` / `FX` visibly show which drawer is expanded.
+pub fn drawer_toggle_style(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        if open {
+            match status {
+                button::Status::Hovered => {
+                    button_style(ROW_HOVER, ACCENT, border(ACCENT, 1.0, CONTROL_RADIUS))
+                }
+                button::Status::Pressed | button::Status::Active => {
+                    button_style(NAV_ACTIVE, ACCENT, border(ACCENT, 1.0, CONTROL_RADIUS))
+                }
+                button::Status::Disabled => tool_button(theme, status),
+            }
+        } else {
+            tool_button(theme, status)
+        }
+    }
 }
 
 /// Monochrome SVG tint helper (iced recolors `currentColor` SVGs).
@@ -282,6 +347,24 @@ pub fn pick_list_style(_theme: &Theme, status: pick_list::Status) -> pick_list::
     }
 }
 
+/// Dropdown menu style for every pick list: a COSMIC dark elevated surface
+/// with the same accent selection language as the tables.
+#[must_use]
+pub fn pick_list_menu_style(_theme: &Theme) -> overlay::menu::Style {
+    overlay::menu::Style {
+        background: background(SURFACE_BG),
+        border: border(DIVIDER, 1.0, CONTROL_RADIUS),
+        text_color: TEXT,
+        selected_text_color: ACCENT,
+        selected_background: background(NAV_ACTIVE),
+        shadow: Shadow {
+            color: Color::from_rgba8(0x00, 0x00, 0x00, 0.45),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+        },
+    }
+}
+
 /// Text input style for FX draft fields.
 #[must_use]
 pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
@@ -291,6 +374,22 @@ pub fn text_input_style(_theme: &Theme, status: text_input::Status) -> text_inpu
         border: border(if focused { FRAME } else { DIVIDER }, 1.0, CONTROL_RADIUS),
         icon: MUTED,
         placeholder: MUTED,
+        value: TEXT,
+        selection: SELECTION_FILL,
+    }
+}
+
+/// Text input style for a field that currently fails validation: the error
+/// border stays visible in every state, so the offending input is identifiable
+/// without reading the pill text.
+#[must_use]
+pub fn text_input_error_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: background(SURFACE_BG),
+        border: border(ERROR, if focused { 1.5 } else { 1.0 }, CONTROL_RADIUS),
+        icon: ERROR,
+        placeholder: ERROR,
         value: TEXT,
         selection: SELECTION_FILL,
     }
@@ -337,8 +436,106 @@ pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollabl
             }
         }
     };
+    let (horizontal_disabled, vertical_disabled) = match status {
+        scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        }
+        | scrollable::Status::Hovered {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+            ..
+        }
+        | scrollable::Status::Dragged {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+            ..
+        } => (
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        ),
+    };
+    scrollable::Style {
+        container: container_style(None, TEXT, border(Color::TRANSPARENT, 0.0, SURFACE_RADIUS)),
+        vertical_rail: scroll_rail(thumb, vertical_disabled),
+        horizontal_rail: scroll_rail(thumb, horizontal_disabled),
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: background(CONTROL_BG),
+            border: border(DIVIDER, 1.0, CONTROL_RADIUS),
+            shadow: Shadow::default(),
+            icon: ACCENT,
+        },
+    }
+}
+
+/// Unobtrusive scrollbar for the drawers: no rail chrome, and a thumb that
+/// only gains full contrast while hovered or dragged. Keeps a tall drawer from
+/// carrying a heavy permanent track next to its content.
+#[must_use]
+pub fn drawer_scrollbar_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    // The scrollbar is still laid out when the content fits; honoring the
+    // disabled flag keeps an idle drawer completely free of track chrome.
+    let (horizontal_disabled, vertical_disabled) = match status {
+        scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        }
+        | scrollable::Status::Hovered {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+            ..
+        }
+        | scrollable::Status::Dragged {
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+            ..
+        } => (
+            is_horizontal_scrollbar_disabled,
+            is_vertical_scrollbar_disabled,
+        ),
+    };
+    let fits = horizontal_disabled && vertical_disabled;
+    let thumb = if fits {
+        Color::TRANSPARENT
+    } else {
+        match status {
+            scrollable::Status::Active { .. } => Color {
+                a: 0.42,
+                ..SCROLL_THUMB
+            },
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+                ..
+            } => {
+                if is_horizontal_scrollbar_hovered || is_vertical_scrollbar_hovered {
+                    SCROLL_THUMB_HOVER
+                } else {
+                    Color {
+                        a: 0.42,
+                        ..SCROLL_THUMB
+                    }
+                }
+            }
+            scrollable::Status::Dragged {
+                is_horizontal_scrollbar_dragged,
+                is_vertical_scrollbar_dragged,
+                ..
+            } => {
+                if is_horizontal_scrollbar_dragged || is_vertical_scrollbar_dragged {
+                    SCROLL_THUMB_DRAG
+                } else {
+                    Color {
+                        a: 0.42,
+                        ..SCROLL_THUMB
+                    }
+                }
+            }
+        }
+    };
     let rail = scrollable::Rail {
-        background: Some(background(SCROLL_TRACK)),
+        background: None,
         border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
         scroller: scrollable::Scroller {
             background: background(thumb),
@@ -359,6 +556,29 @@ pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollabl
     }
 }
 
+/// One scrollbar rail: a themed pill track, or nothing at all when the content
+/// fits and the scrollbar is disabled.
+fn scroll_rail(thumb: Color, disabled: bool) -> scrollable::Rail {
+    if disabled {
+        return scrollable::Rail {
+            background: None,
+            border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
+            scroller: scrollable::Scroller {
+                background: background(Color::TRANSPARENT),
+                border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
+            },
+        };
+    }
+    scrollable::Rail {
+        background: Some(background(SCROLL_TRACK)),
+        border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
+        scroller: scrollable::Scroller {
+            background: background(thumb),
+            border: border(Color::TRANSPARENT, 0.0, SCROLL_PILL_RADIUS),
+        },
+    }
+}
+
 /// Thin monochrome divider rule.
 #[must_use]
 pub fn rule_style(_theme: &Theme) -> rule::Style {
@@ -368,6 +588,18 @@ pub fn rule_style(_theme: &Theme) -> rule::Style {
         fill_mode: rule::FillMode::Full,
         snap: false,
     }
+}
+
+/// One-pixel vertical divider inside a column-resize hit target, tinted for
+/// its rest / hover / drag state.
+pub fn column_divider(tint: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container_style(Some(tint), MUTED, border(Color::TRANSPARENT, 0.0, 0.0))
+}
+
+/// Rest-state column divider.
+#[must_use]
+pub fn column_divider_style(theme: &Theme) -> container::Style {
+    column_divider(ROW_LINE)(theme)
 }
 
 /// Application background style override.
@@ -492,8 +724,9 @@ mod tests {
         assert_eq!(drop_hover.border.width, 1.5);
         assert_ne!(drop_hover.background, active_pill(&theme).background);
         let selected = row_selected(&theme);
-        assert_eq!(selected.background, Some(background(SELECTED)));
-        assert_eq!(selected.text_color, Some(SELECTED_TEXT));
+        assert_eq!(selected.background, Some(background(ROW_SELECTED)));
+        assert_eq!(selected.text_color, Some(ROW_SELECTED_TEXT));
+        assert_eq!(selected.border.color, ROW_FOCUS);
         let primary = primary_button(&theme, button::Status::Active);
         assert_eq!(primary.text_color, SELECTED_TEXT);
         let progress = progress_bar_style(&theme);
@@ -578,6 +811,147 @@ mod tests {
     }
 
     #[test]
+    fn selected_row_is_a_subtle_accent_wash_not_a_neon_fill() {
+        let theme = Theme::Dark;
+        let selected = row_selected(&theme);
+        let fill = match selected.background {
+            Some(Background::Color(color)) => color,
+            _ => Color::TRANSPARENT,
+        };
+        // Dark, low-chroma fill: nothing like the bright badge/primary accent.
+        assert!(luminance(fill) < 0.25, "selected fill must stay dark");
+        assert!(luminance(fill) < luminance(SELECTED) - 0.2);
+        assert_ne!(fill, SELECTED);
+        assert_eq!(selected.text_color, Some(ROW_SELECTED_TEXT));
+        assert_eq!(ROW_SELECTED_TEXT, TEXT, "selected rows keep light text");
+        assert!(luminance(ROW_SELECTED_TEXT) - luminance(fill) > 0.4);
+
+        let focused = row_focused(&theme);
+        assert_eq!(focused.background, None, "focus is an edge, not a fill");
+        assert_eq!(focused.border.color, ROW_FOCUS);
+        assert_eq!(focused.border.width, 1.0);
+
+        let hovered = row_hovered(&theme);
+        assert_eq!(hovered.background, Some(background(ROW_HOVER)));
+        assert_ne!(hovered.background, selected.background);
+        assert_eq!(
+            row_style(false, true)(&theme).background,
+            hovered.background
+        );
+        assert_eq!(
+            row_style(true, true)(&theme).background,
+            selected.background
+        );
+    }
+
+    #[test]
+    fn drawer_toggle_shows_an_active_open_state() {
+        let theme = Theme::Dark;
+        let closed = drawer_toggle_style(false)(&theme, button::Status::Active);
+        assert_eq!(closed, tool_button(&theme, button::Status::Active));
+        let open = drawer_toggle_style(true)(&theme, button::Status::Active);
+        assert_eq!(open.text_color, ACCENT);
+        assert_eq!(open.border.color, ACCENT);
+        assert_ne!(open.background, closed.background);
+        // The open state stays readable in every status.
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+        ] {
+            assert_eq!(drawer_toggle_style(true)(&theme, status).text_color, ACCENT);
+        }
+    }
+
+    #[test]
+    fn cancel_is_neutral_and_distinct_from_destructive_actions() {
+        let theme = Theme::Dark;
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+        ] {
+            let cancel = cancel_run_button_style(&theme, status);
+            assert_ne!(
+                cancel.text_color, ERROR,
+                "Cancel must not read as destructive"
+            );
+            assert_ne!(cancel, danger_button(&theme, status));
+            assert_ne!(cancel, primary_button(&theme, status));
+            assert_ne!(
+                cancel,
+                tool_button(&theme, status),
+                "Cancel must not be mistaken for a neutral toolbar action"
+            );
+            assert_eq!(cancel.text_color, ACCENT);
+            assert_eq!(cancel.border.color, ACCENT);
+        }
+        let disabled = cancel_run_button_style(&theme, button::Status::Disabled);
+        assert_eq!(disabled.text_color, MUTED);
+        assert_ne!(DISABLED_DANGER, ERROR, "a disabled trash icon is not red");
+        assert!(luminance(DISABLED_DANGER) < luminance(ERROR));
+    }
+
+    #[test]
+    fn pick_list_menu_matches_the_cosmic_dark_palette() {
+        let menu = pick_list_menu_style(&Theme::Dark);
+        assert_eq!(menu.background, background(SURFACE_BG));
+        assert_eq!(menu.border.color, DIVIDER);
+        assert_eq!(menu.text_color, TEXT);
+        assert_eq!(menu.selected_background, background(NAV_ACTIVE));
+        assert_eq!(menu.selected_text_color, ACCENT);
+        assert!(menu.shadow.blur_radius > 0.0);
+    }
+
+    #[test]
+    fn drawer_scrollbar_is_unobtrusive_until_interacted_with() {
+        let theme = Theme::Dark;
+        let idle = drawer_scrollbar_style(
+            &theme,
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        assert_eq!(idle.vertical_rail.background, None, "no rail chrome");
+        let idle_thumb = scroller_fill(idle.vertical_rail.scroller.background);
+        assert!(idle_thumb.a < 0.6, "idle thumb stays subtle");
+
+        let hovered = drawer_scrollbar_style(
+            &theme,
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered: false,
+                is_vertical_scrollbar_hovered: true,
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: false,
+            },
+        );
+        let hovered_thumb = scroller_fill(hovered.vertical_rail.scroller.background);
+        assert!(hovered_thumb.a > idle_thumb.a, "hover restores contrast");
+        assert_eq!(hovered_thumb, SCROLL_THUMB_HOVER);
+
+        // Content that fits gets no track or thumb at all.
+        let fits = drawer_scrollbar_style(
+            &theme,
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: true,
+                is_vertical_scrollbar_disabled: true,
+            },
+        );
+        assert_eq!(
+            scroller_fill(fits.vertical_rail.scroller.background),
+            Color::TRANSPARENT
+        );
+    }
+
+    #[test]
+    fn column_divider_is_a_hairline_with_no_round_chrome() {
+        let divider = column_divider_style(&Theme::Dark);
+        assert_eq!(divider.background, Some(background(ROW_LINE)));
+        assert_eq!(divider.border.width, 0.0);
+    }
+
+    #[test]
     fn primary_button_states_keep_high_contrast_without_a_bright_rim() {
         let theme = Theme::Dark;
         for status in [
@@ -620,6 +994,13 @@ mod tests {
         match background {
             Some(Background::Color(color)) => color,
             _ => Color::TRANSPARENT,
+        }
+    }
+
+    fn scroller_fill(background: Background) -> Color {
+        match background {
+            Background::Color(color) => color,
+            Background::Gradient(_) => Color::TRANSPARENT,
         }
     }
 
@@ -722,6 +1103,30 @@ mod tests {
     }
 
     #[test]
+    fn disabled_scrollbar_rails_are_suppressed_per_axis() {
+        let theme = Theme::Dark;
+        // Content fits vertically: the vertical rail must vanish entirely while
+        // the overflowing horizontal rail keeps its track and thumb.
+        let style = scrollable_style(
+            &theme,
+            scrollable::Status::Active {
+                is_horizontal_scrollbar_disabled: false,
+                is_vertical_scrollbar_disabled: true,
+            },
+        );
+        assert_eq!(style.vertical_rail.background, None);
+        assert_eq!(
+            style.vertical_rail.scroller.background,
+            background(Color::TRANSPARENT)
+        );
+        assert_eq!(rail_fill(style.horizontal_rail.background), SCROLL_TRACK);
+        assert_eq!(
+            style.horizontal_rail.scroller.background,
+            background(SCROLL_THUMB)
+        );
+    }
+
+    #[test]
     fn hardware_badges_use_accent_muted_and_danger() {
         let theme = Theme::Dark;
         let ready = badge_ready(&theme);
@@ -734,6 +1139,28 @@ mod tests {
         assert_eq!(danger.text_color, Some(ERROR));
         assert_ne!(danger.background, muted.background);
         assert!(tooltip_box(&theme).background.is_some());
+    }
+
+    #[test]
+    fn invalid_input_style_uses_the_error_border_in_every_state() {
+        let theme = Theme::Dark;
+        for status in [
+            text_input::Status::Active,
+            text_input::Status::Hovered,
+            text_input::Status::Focused { is_hovered: false },
+            text_input::Status::Disabled,
+        ] {
+            let style = text_input_error_style(&theme, status);
+            assert_eq!(style.border.color, ERROR, "{status:?}");
+            assert!(
+                style.border.width >= 1.0,
+                "the error edge must stay visible: {status:?}"
+            );
+            assert_eq!(style.placeholder, ERROR);
+            // Valid inputs keep their neutral edge: the error style is a
+            // distinct state, not a repaint of every input.
+            assert_ne!(text_input_style(&theme, status).border.color, ERROR);
+        }
     }
 
     #[test]

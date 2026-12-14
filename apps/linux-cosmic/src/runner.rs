@@ -32,7 +32,7 @@ use crate::options::{
 pub fn budget_readout() -> String {
     let budget = ResourceBudget::desktop_default();
     format!(
-        "Desktop budget · {} heavy image workers · {} video workers · {} MiB scratch",
+        "Image workers {} · Video workers {} · Scratch {} MiB",
         budget.max_heavy_image_workers().get(),
         budget.max_cpu_video_file_workers().get(),
         budget.max_scratch_bytes().get() / 1_048_576,
@@ -599,7 +599,7 @@ pub fn execute_job(
         request.options.shared.threads,
         &request.options.shared.threads_value,
     )
-    .map_err(|err| decode_error(&request.source, err))?;
+    .map_err(|err| decode_error(&request.source, err.to_string()))?;
 
     let video_options = if request.kind == JobMediaKind::Video
         && request.format.audio().is_none()
@@ -607,7 +607,7 @@ pub fn execute_job(
     {
         Some(
             parse_video(container, &request.options.video)
-                .map_err(|err| decode_error(&request.source, err))?,
+                .map_err(|err| decode_error(&request.source, err.to_string()))?,
         )
     } else {
         None
@@ -698,7 +698,7 @@ fn has_transcode_flags(
 fn execution_summary(request: &JobRequest, backend: HardwareBackend) -> ExecutionSummary {
     ExecutionSummary {
         output: request.target.clone(),
-        backend: backend.to_string(),
+        backend: crate::model::backend_display(backend),
     }
 }
 
@@ -714,7 +714,7 @@ fn execute_image_job(
         .image()
         .ok_or_else(|| decode_error(&request.source, "not an image format"))?;
     let prepared = parse_image(format, &request.options.image)
-        .map_err(|err| decode_error(&request.source, err))?;
+        .map_err(|err| decode_error(&request.source, err.to_string()))?;
     let plan = fastconv_probe::prepare_image_batch_with_options(
         &request.source,
         &request.target,
@@ -750,7 +750,7 @@ fn execute_audio_job(
         to.ok_or_else(|| decode_error(&request.source, "not an audio format"))?,
         &request.options.audio,
     )
-    .map_err(|err| decode_error(&request.source, err))?;
+    .map_err(|err| decode_error(&request.source, err.to_string()))?;
     let plan = fastconv_probe::prepare_audio_batch(
         &request.source,
         &request.target,
@@ -2053,12 +2053,12 @@ mod tests {
         let source = dir.path().join("input.png");
         crate::test_support::write_tiny_png(&source, 16, 16)?;
         let source_kind = crate::probe_bridge::probe_media_file(&source)?;
-        assert_eq!(source_kind, JobMediaKind::Image);
+        assert_eq!(source_kind.kind, JobMediaKind::Image);
         let target = crate::probe_bridge::choose_output_path(&source, Some(dir.path()), "webp")?;
         let request = JobRequest {
             source,
             target: target.clone(),
-            kind: source_kind,
+            kind: source_kind.kind,
             backend: BackendChoice::Cpu,
             format: TargetFormat::Webp,
             fx: FxDraft {
@@ -2135,5 +2135,40 @@ mod tests {
             AudioSpeedMode::Resample
         );
         Ok(())
+    }
+
+    #[test]
+    fn completion_backend_uses_gui_casing() {
+        let request = JobRequest::default();
+        assert_eq!(
+            execution_summary(&request, HardwareBackend::Cpu).backend,
+            "CPU"
+        );
+        assert_eq!(
+            execution_summary(&request, HardwareBackend::Gpu(GpuBackend::Nvenc)).backend,
+            "NVENC"
+        );
+        assert_eq!(
+            execution_summary(&request, HardwareBackend::Gpu(GpuBackend::Vaapi)).backend,
+            "VA-API"
+        );
+        // The domain's lowercase debug form never reaches the user.
+        for backend in [
+            HardwareBackend::Cpu,
+            HardwareBackend::Gpu(GpuBackend::Nvenc),
+        ] {
+            let label = execution_summary(&request, backend).backend;
+            assert!(!label.contains("gpu:"));
+            assert_ne!(label, label.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn budget_readout_uses_plain_worker_wording() {
+        let readout = budget_readout();
+        assert!(readout.contains("Image workers"));
+        assert!(readout.contains("Video workers"));
+        assert!(readout.contains("MiB"));
+        assert!(!readout.contains("heavy image workers"));
     }
 }

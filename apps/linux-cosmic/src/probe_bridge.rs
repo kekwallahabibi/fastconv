@@ -5,6 +5,7 @@
 //! validated here. The rest of the app only sees narrow domain types.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -18,7 +19,7 @@ use fastconv_domain::{
 };
 use fastconv_probe::ProbeError;
 
-use crate::model::{HardwareBadgeState, HardwareProbeReport, JobMediaKind};
+use crate::model::{HardwareBadgeState, HardwareProbeReport, JobMediaKind, MediaFacts};
 
 /// Hard cap on queued jobs. Going over is an explicit error, never a silent
 /// truncation (a dropped file would produce a silently wrong batch).
@@ -57,7 +58,9 @@ pub enum InputError {
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Probe(err) => write!(f, "{err}"),
+            // The smart-convert router is a CLI concept; its hint must never
+            // reach a GUI user who has no subcommands to choose from.
+            Self::Probe(err) => f.write_str(&gui_probe_message(err)),
             Self::Symlink(path) => {
                 write!(f, "symbolic links are not accepted: {}", path.display())
             }
@@ -80,6 +83,27 @@ impl fmt::Display for InputError {
                 path.display()
             ),
         }
+    }
+}
+
+/// Human-readable GUI text for a probe error.
+///
+/// `ProbeError`'s `Display` is written for the CLI: the smart-convert variants
+/// append "use an explicit subcommand: …", which is meaningless in the GUI.
+/// Everything else is already a plain diagnostic and passes through.
+fn gui_probe_message(err: &ProbeError) -> String {
+    match err {
+        ProbeError::SmartConvertUnsupported { path, reason }
+        | ProbeError::SmartConvertScanBudgetExhausted { path, reason } => {
+            format!(
+                "Unsupported or unrecognized media file: {} ({reason})",
+                path.display()
+            )
+        }
+        ProbeError::SmartConvertAmbiguous { .. } => {
+            "Unsupported or ambiguous media file".to_owned()
+        }
+        other => crate::model::gui_error_text(&other.to_string()),
     }
 }
 
@@ -533,7 +557,7 @@ fn classify_probed_video(
     probed: &fastconv_probe::ProbedVideo,
     path: &Path,
     extension: Option<&str>,
-) -> Result<JobMediaKind, InputError> {
+) -> Result<(JobMediaKind, MediaFacts), InputError> {
     let has_video = probed
         .streams
         .iter()
@@ -542,18 +566,77 @@ fn classify_probed_video(
         .streams
         .iter()
         .any(|stream| stream.kind() == VideoStreamKind::Audio);
+    let animated = is_animated_image(path, probed, extension)?;
+    let facts = MediaFacts {
+        has_audio,
+        is_animated_image: animated,
+    };
     if !has_video && has_audio {
-        return Ok(JobMediaKind::Audio);
+        return Ok((JobMediaKind::Audio, facts));
     }
-    if is_animated_image(path, probed, extension)? {
-        return Ok(JobMediaKind::Video);
+    if animated {
+        return Ok((JobMediaKind::Video, facts));
     }
     if probed.format.is_animation() {
         // A still GIF/WebP/AVIF/JXL/HEIC is also a valid image input. It becomes
         // a video job only when the format-specific animation probe finds frames.
-        return Ok(JobMediaKind::Image);
+        return Ok((JobMediaKind::Image, facts));
     }
-    Ok(JobMediaKind::Video)
+    Ok((JobMediaKind::Video, facts))
+}
+
+/// One probed source: its path, its media kind and the capability facts that
+/// the selected output target must respect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbedSource {
+    pub path: PathBuf,
+    pub kind: JobMediaKind,
+    pub facts: MediaFacts,
+}
+
+/// One intake expansion: the accepted sources plus how many directory entries
+/// were skipped instead of aborting the whole import.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntakeReport {
+    pub accepted: Vec<ProbedSource>,
+    /// Non-media, unrecognized, non-file, symlink or hidden entries.
+    pub skipped_unsupported: usize,
+    /// Entries already accepted earlier in this intake.
+    pub skipped_duplicates: usize,
+    /// Entries found inside a folder after the queue reached
+    /// [`MAX_QUEUED_JOBS`]: the folder import keeps the accepted files and
+    /// stops adding instead of aborting.
+    pub skipped_queue_full: usize,
+}
+
+impl IntakeReport {
+    /// Total skipped entries.
+    #[must_use]
+    pub const fn skipped(&self) -> usize {
+        self.skipped_unsupported + self.skipped_duplicates + self.skipped_queue_full
+    }
+
+    /// Short GUI note, e.g. `skipped 3 unsupported/duplicate`.
+    #[must_use]
+    pub fn skip_summary(&self) -> Option<String> {
+        let skipped = self.skipped();
+        (skipped > 0).then(|| {
+            if self.skipped_queue_full > 0 {
+                format!("skipped {skipped} (queue full)")
+            } else {
+                format!("skipped {skipped} unsupported/duplicate")
+            }
+        })
+    }
+
+    /// Path-only view for callers that do not need the media kind.
+    #[must_use]
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.accepted
+            .iter()
+            .map(|source| source.path.clone())
+            .collect()
+    }
 }
 
 /// Validate a single source file and classify it by probing real media bytes.
@@ -564,7 +647,7 @@ fn classify_probed_video(
 ///
 /// Returns an error for symlinks, filesystem failures, invalid media headers,
 /// or files whose type cannot be recognized.
-pub fn probe_media_file(path: &Path) -> Result<JobMediaKind, InputError> {
+pub fn probe_media_file(path: &Path) -> Result<ProbedSource, InputError> {
     let meta = fs::symlink_metadata(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
         source,
@@ -578,19 +661,37 @@ pub fn probe_media_file(path: &Path) -> Result<JobMediaKind, InputError> {
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase);
+    let accepted = |kind, facts| ProbedSource {
+        path: path.to_path_buf(),
+        kind,
+        facts,
+    };
     if let Some(kind) = kind_from_extension(&validated) {
         return match kind {
             JobMediaKind::Image => {
                 fastconv_probe::probe_image_with_alpha(&validated)?;
-                Ok(JobMediaKind::Image)
+                Ok(accepted(
+                    JobMediaKind::Image,
+                    MediaFacts {
+                        has_audio: false,
+                        is_animated_image: false,
+                    },
+                ))
             }
             JobMediaKind::Video => {
                 let probed = fastconv_probe::probe_video(&validated)?;
                 classify_probed_video(&probed, &validated, extension.as_deref())
+                    .map(|(kind, facts)| accepted(kind, facts))
             }
             JobMediaKind::Audio => {
                 fastconv_probe::probe_audio(&validated)?;
-                Ok(JobMediaKind::Audio)
+                Ok(accepted(
+                    JobMediaKind::Audio,
+                    MediaFacts {
+                        has_audio: true,
+                        is_animated_image: false,
+                    },
+                ))
             }
         };
     }
@@ -600,21 +701,39 @@ pub fn probe_media_file(path: &Path) -> Result<JobMediaKind, InputError> {
     // from animated image targets; audio-only video containers enter Audio.
     let path = validated.as_path();
     if let Ok(probed) = fastconv_probe::probe_video(path) {
-        let kind = classify_probed_video(&probed, path, extension.as_deref())?;
+        let (kind, facts) = classify_probed_video(&probed, path, extension.as_deref())?;
         if kind != JobMediaKind::Image {
-            return Ok(kind);
+            return Ok(accepted(kind, facts));
         }
     }
     if is_image_extension(extension.as_deref().unwrap_or_default())
         && fastconv_probe::probe_image_with_alpha(path).is_ok()
     {
-        return Ok(JobMediaKind::Image);
+        return Ok(accepted(
+            JobMediaKind::Image,
+            MediaFacts {
+                has_audio: false,
+                is_animated_image: false,
+            },
+        ));
     }
     if fastconv_probe::probe_audio(path).is_ok() {
-        return Ok(JobMediaKind::Audio);
+        return Ok(accepted(
+            JobMediaKind::Audio,
+            MediaFacts {
+                has_audio: true,
+                is_animated_image: false,
+            },
+        ));
     }
     if fastconv_probe::probe_image_with_alpha(path).is_ok() {
-        return Ok(JobMediaKind::Image);
+        return Ok(accepted(
+            JobMediaKind::Image,
+            MediaFacts {
+                has_audio: false,
+                is_animated_image: false,
+            },
+        ));
     }
     Err(InputError::Probe(ProbeError::SmartConvertUnsupported {
         path: path.to_path_buf(),
@@ -648,26 +767,33 @@ pub(crate) fn identity(path: &Path) -> PathBuf {
     result
 }
 
-/// Expand dropped files and directories into a bounded, de-duplicated list of
-/// already-probed sources. Each file is classified exactly once here, so callers
-/// never need to probe the same path a second time.
+/// Expand dropped files and directories into a bounded, de-duplicated intake
+/// report. Each file is classified exactly once here, so callers never need to
+/// probe the same path a second time.
+///
+/// Directory entries that are hidden, symlinks, non-files, non-media or
+/// duplicates are counted and skipped: one stray file in a folder must not
+/// abort the whole import. Paths the user dropped explicitly keep the strict
+/// behaviour (a symlink or invalid media file is an error, never silently
+/// ignored).
 ///
 /// Directory recursion is capped at [`MAX_EXPANSION_DEPTH`] and entries are
-/// capped at [`MAX_DIR_ENTRIES`] before sorting/recursing.
+/// capped at [`MAX_DIR_ENTRIES`] before sorting/recursing. Children are visited
+/// in natural order (`clip_2` before `clip_10`), matching the Frames/Stack
+/// folder scans.
 ///
 /// # Errors
 ///
-/// Returns an error on filesystem failures, symlinks, recursion past
-/// [`MAX_EXPANSION_DEPTH`], invalid media, duplicate sources, or a full queue.
-pub fn expand_and_probe_paths(
-    paths: &[PathBuf],
-) -> Result<Vec<(PathBuf, JobMediaKind)>, InputError> {
+/// Returns an error on filesystem failures, explicit symlinks, recursion past
+/// [`MAX_EXPANSION_DEPTH`], invalid explicitly dropped media, explicit
+/// duplicate sources, or a full queue.
+pub fn expand_and_probe_paths(paths: &[PathBuf]) -> Result<IntakeReport, InputError> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut accepted: Vec<(PathBuf, JobMediaKind)> = Vec::new();
+    let mut report = IntakeReport::default();
     for path in paths {
-        expand_one(path, 0, &mut seen, &mut accepted)?;
+        expand_one(path, 0, &mut seen, &mut report)?;
     }
-    Ok(accepted)
+    Ok(report)
 }
 
 /// Path-only view of [`expand_and_probe_paths`] for callers that do not need
@@ -677,17 +803,14 @@ pub fn expand_and_probe_paths(
 ///
 /// Returns the same errors as [`expand_and_probe_paths`].
 pub fn expand_input_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, InputError> {
-    Ok(expand_and_probe_paths(paths)?
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect())
+    Ok(expand_and_probe_paths(paths)?.paths())
 }
 
 fn expand_one(
     path: &Path,
     depth: u8,
     seen: &mut HashSet<PathBuf>,
-    accepted: &mut Vec<(PathBuf, JobMediaKind)>,
+    report: &mut IntakeReport,
 ) -> Result<(), InputError> {
     if depth > MAX_EXPANSION_DEPTH {
         return Err(InputError::TooDeep {
@@ -695,12 +818,19 @@ fn expand_one(
             depth,
         });
     }
+    // Only explicitly dropped roots keep strict rejection; everything found
+    // inside a folder is best-effort intake.
+    let explicit = depth == 0;
     let meta = fs::symlink_metadata(path).map_err(|source| ProbeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     if meta.file_type().is_symlink() {
-        return Err(InputError::Symlink(path.to_path_buf()));
+        if explicit {
+            return Err(InputError::Symlink(path.to_path_buf()));
+        }
+        report.skipped_unsupported += 1;
+        return Ok(());
     }
     if meta.is_dir() {
         let entries = fs::read_dir(path).map_err(|source| ProbeError::Io {
@@ -716,27 +846,64 @@ fn expand_one(
                 path: path.to_path_buf(),
                 source,
             })?;
+            // Hidden entries are editor/OS noise, never media the user meant
+            // to import from a folder.
+            if entry.file_name().as_encoded_bytes().first() == Some(&b'.') {
+                continue;
+            }
             children.push(entry.path());
         }
-        children.sort();
+        children.sort_by(|left, right| {
+            let left_name = left
+                .file_name()
+                .map_or(<&[u8]>::default(), OsStr::as_encoded_bytes);
+            let right_name = right
+                .file_name()
+                .map_or(<&[u8]>::default(), OsStr::as_encoded_bytes);
+            fastconv_probe::natural_cmp_bytes(left_name, right_name).then_with(|| left.cmp(right))
+        });
         for child in children {
-            expand_one(&child, depth.saturating_add(1), seen, accepted)?;
+            expand_one(&child, depth.saturating_add(1), seen, report)?;
         }
         return Ok(());
     }
     if !meta.is_file() {
-        return Err(InputError::Probe(ProbeError::NotAFile(path.to_path_buf())));
+        if explicit {
+            return Err(InputError::Probe(ProbeError::NotAFile(path.to_path_buf())));
+        }
+        report.skipped_unsupported += 1;
+        return Ok(());
     }
 
+    // A full folder scan stops retaining paths: once the queue is full every
+    // later file would only bloat `seen` for an entry that is never queued.
+    if !explicit && report.accepted.len() >= MAX_QUEUED_JOBS {
+        report.skipped_queue_full += 1;
+        return Ok(());
+    }
     let key = identity(path);
     if !seen.insert(key) {
-        return Err(InputError::Duplicate(path.to_path_buf()));
+        if explicit {
+            return Err(InputError::Duplicate(path.to_path_buf()));
+        }
+        report.skipped_duplicates += 1;
+        return Ok(());
     }
-    if accepted.len() >= MAX_QUEUED_JOBS {
-        return Err(InputError::QueueFull);
+    if report.accepted.len() >= MAX_QUEUED_JOBS {
+        // An explicitly dropped file still reports the hard limit, but a
+        // folder keeps everything it accepted so far and counts the rest as
+        // skipped instead of losing the whole import.
+        if explicit {
+            return Err(InputError::QueueFull);
+        }
+        report.skipped_queue_full += 1;
+        return Ok(());
     }
-    let kind = probe_media_file(path)?;
-    accepted.push((path.to_path_buf(), kind));
+    match probe_media_file(path) {
+        Ok(source) => report.accepted.push(source),
+        Err(_) if !explicit => report.skipped_unsupported += 1,
+        Err(err) => return Err(err),
+    }
     Ok(())
 }
 
@@ -1073,12 +1240,144 @@ mod tests {
         let dir = TempDir::new()?;
         let still_png = dir.path().join("still.png");
         crate::test_support::write_tiny_png(&still_png, 2, 2)?;
-        assert_eq!(probe_media_file(&still_png)?, JobMediaKind::Image);
+        assert_eq!(probe_media_file(&still_png)?.kind, JobMediaKind::Image);
 
         let animated_gif = dir.path().join("animated.gif");
         crate::test_support::write_tiny_animated_gif(&animated_gif)?;
-        assert_eq!(probe_media_file(&animated_gif)?, JobMediaKind::Video);
+        assert_eq!(probe_media_file(&animated_gif)?.kind, JobMediaKind::Video);
         Ok(())
+    }
+
+    #[test]
+    fn folder_intake_skips_junk_hidden_symlinks_and_duplicates() -> TestResult {
+        let dir = TempDir::new()?;
+        let folder = dir.path().join("batch");
+        fs::create_dir_all(folder.join("nested"))?;
+        let first = folder.join("clip_2.png");
+        let second = folder.join("clip_10.png");
+        crate::test_support::write_tiny_png(&first, 2, 2)?;
+        crate::test_support::write_tiny_png(&second, 2, 2)?;
+        // Junk that must be skipped, never abort the import.
+        fs::write(folder.join("notes.txt"), b"not media")?;
+        fs::write(folder.join("broken.png"), b"not a png")?;
+        fs::write(folder.join(".hidden.png"), b"hidden")?;
+        fs::create_dir_all(folder.join("subdir"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&first, folder.join("alias.png"))?;
+        }
+        // The same media reachable twice through the nested folder.
+        crate::test_support::write_tiny_png(&folder.join("nested").join("copy.png"), 2, 2)?;
+
+        let report = expand_and_probe_paths(&[folder])?;
+        let names: Vec<String> = report
+            .accepted
+            .iter()
+            .map(|source| {
+                source
+                    .path
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+            })
+            .collect();
+        // Natural order: clip_2 before clip_10, nested folder after top files.
+        assert_eq!(
+            names,
+            vec!["clip_2.png", "clip_10.png", "copy.png"],
+            "junk must be skipped while real media keeps natural order"
+        );
+        assert!(report.skipped_unsupported >= 3, "{report:?}");
+        assert_eq!(report.skipped_duplicates, 0);
+        assert!(report.skip_summary().is_some());
+
+        let overlapping = expand_and_probe_paths(&[
+            dir.path().join("batch"),
+            dir.path().join("batch").join("nested"),
+        ])?;
+        assert_eq!(
+            overlapping.skipped_duplicates, 1,
+            "a file reachable through two dropped folders is skipped once"
+        );
+        assert_eq!(overlapping.accepted.len(), names.len());
+
+        let duplicate = expand_and_probe_paths(&[
+            report.accepted[0].path.clone(),
+            report.accepted[0].path.clone(),
+        ]);
+        assert!(
+            matches!(duplicate, Err(InputError::Duplicate(_))),
+            "an explicitly dropped duplicate is still an error"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn folder_with_no_media_is_an_empty_intake_not_an_error() -> TestResult {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("readme.txt"), b"no media here")?;
+        fs::write(dir.path().join(".hidden.png"), b"hidden")?;
+        let report = expand_and_probe_paths(&[dir.path().to_path_buf()])?;
+        assert_eq!(report.accepted.len(), 0);
+        assert_eq!(
+            report.skipped_unsupported, 1,
+            "hidden entries are not counted"
+        );
+        assert_eq!(report.skipped_duplicates, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn folder_expansion_tolerates_a_full_queue() -> TestResult {
+        let dir = TempDir::new()?;
+        let folder = dir.path().join("batch");
+        fs::create_dir_all(&folder)?;
+        let first = folder.join("a.png");
+        crate::test_support::write_tiny_png(&first, 2, 2)?;
+        crate::test_support::write_tiny_png(&folder.join("b.png"), 2, 2)?;
+        fs::write(folder.join("notes.txt"), b"not media")?;
+
+        // Seed a report that is already at the hard cap.
+        let mut report = IntakeReport::default();
+        let seed = probe_media_file(&first)?;
+        report.accepted = vec![seed; MAX_QUEUED_JOBS];
+
+        // A folder scan keeps the accepted files and counts the rest as
+        // skipped instead of aborting the whole import.
+        let mut visited = HashSet::new();
+        expand_one(&folder, 1, &mut visited, &mut report)?;
+        assert_eq!(report.accepted.len(), MAX_QUEUED_JOBS);
+        assert_eq!(
+            report.skipped_queue_full, 3,
+            "every entry past the cap is counted, not dropped silently"
+        );
+        assert!(
+            report
+                .skip_summary()
+                .is_some_and(|note| note.contains("queue full"))
+        );
+
+        // An explicitly dropped file still reports the hard limit.
+        let mut explicit_visited = HashSet::new();
+        let rejected = expand_one(&first, 0, &mut explicit_visited, &mut report);
+        assert!(matches!(rejected, Err(InputError::QueueFull)));
+        Ok(())
+    }
+
+    #[test]
+    fn probe_errors_never_leak_cli_subcommand_text() {
+        let err = InputError::Probe(ProbeError::SmartConvertUnsupported {
+            path: PathBuf::from("input.bin"),
+            reason: "file is not a recognized image, audio, or video".to_owned(),
+        });
+        let text = err.to_string();
+        assert!(!text.contains("explicit subcommand"), "{text}");
+        assert!(!text.contains("--"), "{text}");
+        assert!(
+            text.contains("Unsupported or unrecognized media file"),
+            "{text}"
+        );
+        assert!(text.contains("input.bin"), "{text}");
     }
 
     #[test]

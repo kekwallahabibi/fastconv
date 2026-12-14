@@ -17,7 +17,7 @@ use fastconv_domain::{
     u64_to_f64,
 };
 
-use crate::model::WorkspaceRunError;
+use crate::model::{FieldError, WorkspaceRunError, gui_error_text};
 use crate::options::{ThreadChoice, parse_threads};
 
 /// Upper bound on frames held by one Stack draft.
@@ -47,6 +47,19 @@ impl BackendChoice {
             Self::Auto => "Auto",
             Self::Cpu => "CPU",
             Self::Nvenc => "NVENC",
+        }
+    }
+
+    /// Whether this backend can actually be offered by the picker: NVENC needs
+    /// the compile-time feature *and* an encode-capable NVIDIA GPU on the host.
+    #[must_use]
+    pub fn available(self, nvenc_compiled: bool, host: Option<&HostHardware>) -> bool {
+        match self {
+            Self::Auto | Self::Cpu => true,
+            Self::Nvenc => {
+                nvenc_compiled
+                    && host.is_some_and(|host| host.supports_video_encode(GpuBackend::Nvenc))
+            }
         }
     }
 
@@ -159,14 +172,13 @@ pub fn validate_backend(
     }
     if !nvenc_compiled {
         return Err(
-            "NVENC stack encoding requires building with --features nvenc (no silent CPU fallback)"
-                .to_owned(),
+            "NVENC is not enabled in this build (there is no silent CPU fallback)".to_owned(),
         );
     }
     if container.is_animation() || !matches!(codec, TargetVideoCodec::H264 | TargetVideoCodec::Hevc)
     {
         return Err(format!(
-            "NVENC has no encoder for {codec} in {} (no silent CPU fallback)",
+            "NVENC has no encoder for {codec} in {} (there is no silent CPU fallback)",
             container.label()
         ));
     }
@@ -174,11 +186,23 @@ pub fn validate_backend(
         && !host.supports_video_encode(GpuBackend::Nvenc)
     {
         return Err(
-            "NVENC stack encoding requires an encode-capable NVIDIA GPU detected on this host (no silent CPU fallback)"
+            "NVENC stack encoding requires an encode-capable NVIDIA GPU detected on this host (there is no silent CPU fallback)"
                 .to_owned(),
         );
     }
     Ok(())
+}
+
+/// One editable Stack field that can carry a validation error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackField {
+    Target,
+    Fps,
+    Quality,
+    Bitrate,
+    LoopTimes,
+    Threads,
+    Backend,
 }
 
 /// Bounded result of one folder scan: the images kept in natural numeric order
@@ -488,7 +512,7 @@ impl StackDraft {
         }
         let trimmed = self.target.trim();
         if trimmed.is_empty() {
-            return Err("choose an output file or folder".to_owned());
+            return Err("Choose an output file or folder".to_owned());
         }
         let mut path = PathBuf::from(trimmed);
         if path.extension().and_then(OsStr::to_str) != Some(self.container.extension()) {
@@ -507,8 +531,8 @@ impl StackDraft {
         let raw = self.fps.trim();
         let fps = raw
             .parse::<f64>()
-            .map_err(|_| format!("invalid FPS '{raw}' (expected a number)"))?;
-        StackFps::new(fps).map_err(|error| error.to_string())
+            .map_err(|_| "FPS must be a positive number".to_owned())?;
+        StackFps::new(fps).map_err(|error| gui_error_text(&error.to_string()))
     }
 
     /// Resolve quality or a parsed bitrate, rejecting illegal combinations.
@@ -521,10 +545,14 @@ impl StackDraft {
         match self.rate {
             RateMode::Quality => {
                 let raw = self.quality.trim();
+                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err("Quality must be a whole number from 0 to 100".to_owned());
+                }
                 let value = raw
                     .parse::<u8>()
-                    .map_err(|error| format!("invalid quality '{raw}': {error}"))?;
-                let quality = VideoQuality::new(value).map_err(|error| error.to_string())?;
+                    .map_err(|_| "Quality must be a whole number from 0 to 100".to_owned())?;
+                let quality = VideoQuality::new(value)
+                    .map_err(|_| "Quality must be a whole number from 0 to 100".to_owned())?;
                 Ok(VideoRateControl::Quality(quality))
             }
             RateMode::Bitrate => {
@@ -536,7 +564,8 @@ impl StackDraft {
                     ));
                 }
                 let raw = self.bitrate.trim();
-                let bitrate = VideoBitrate::parse(raw).map_err(|error| error.to_string())?;
+                let bitrate =
+                    VideoBitrate::parse(raw).map_err(|error| gui_error_text(&error.to_string()))?;
                 Ok(VideoRateControl::Bitrate(bitrate))
             }
         }
@@ -557,19 +586,62 @@ impl StackDraft {
                 let raw = self.loop_times.trim();
                 let times = raw
                     .parse::<NonZeroU16>()
-                    .map_err(|_| format!("invalid loop count '{raw}' (expected 1..=65535)"))?;
+                    .map_err(|_| "Loop count must be a whole number from 1 to 65535".to_owned())?;
                 Ok(Some(AnimationLoop::Times(times)))
             }
         }
     }
 
-    /// Resolve the worker count using the shared CLI-equivalent parser.
+    /// Resolve the worker count using the shared GUI-equivalent parser.
     ///
     /// # Errors
     ///
     /// Returns a diagnostic for a fixed choice with empty or invalid input.
     pub fn resolve_threads(&self) -> Result<Option<NonZeroUsize>, String> {
-        parse_threads(self.threads, &self.threads_value)
+        parse_threads(self.threads, &self.threads_value).map_err(|error| error.message)
+    }
+
+    /// Live field-aware validation of the drawer controls, including backend
+    /// availability against the real host hardware.
+    #[must_use]
+    pub fn field_errors(&self, host: Option<&HostHardware>) -> Vec<FieldError<StackField>> {
+        let mut errors = Vec::new();
+        if let Err(message) = self.resolve_target() {
+            errors.push(FieldError::new(StackField::Target, message));
+        }
+        if let Err(message) = self.resolve_fps() {
+            errors.push(FieldError::new(StackField::Fps, message));
+        }
+        if let Err(message) = self.resolve_rate_control() {
+            let field = match self.rate {
+                RateMode::Quality => StackField::Quality,
+                RateMode::Bitrate => StackField::Bitrate,
+            };
+            errors.push(FieldError::new(field, message));
+        }
+        if let Err(message) = self.resolve_loop() {
+            errors.push(FieldError::new(StackField::LoopTimes, message));
+        }
+        if let Err(message) = self.resolve_threads() {
+            errors.push(FieldError::new(StackField::Threads, message));
+        }
+        if let Err(message) = validate_backend(
+            self.backend,
+            self.vcodec,
+            self.container,
+            fastconv_pipeline::nvenc_compiled_in(),
+            host,
+        ) {
+            errors.push(FieldError::new(StackField::Backend, message));
+        } else if self.backend == BackendChoice::Nvenc && host.is_none() {
+            // The picker hides NVENC without a confirmed host; a draft that
+            // still holds it must not be marked Valid either.
+            errors.push(FieldError::new(
+                StackField::Backend,
+                "NVENC availability could not be confirmed (hardware probe unavailable)",
+            ));
+        }
+        errors
     }
 
     /// Validate the whole draft into a plan-ready snapshot.
@@ -578,15 +650,15 @@ impl StackDraft {
     ///
     /// Returns the first diagnostic for an empty frame list/output, an invalid
     /// option, an unavailable backend, or a target that aliases a source.
-    pub fn validate(&self) -> Result<PreparedStack, String> {
+    pub fn validate(&self, host: Option<&HostHardware>) -> Result<PreparedStack, String> {
         if self.sources.is_empty() {
-            return Err("add at least one image frame".to_owned());
+            return Err("Add at least one image frame".to_owned());
         }
         let target = self.resolve_target()?;
         for source in &self.sources {
             if crate::probe_bridge::identity(source) == crate::probe_bridge::identity(&target) {
                 return Err(format!(
-                    "output '{}' aliases source '{}'",
+                    "Output '{}' aliases source '{}'",
                     target.display(),
                     source.display()
                 ));
@@ -597,7 +669,7 @@ impl StackDraft {
             self.vcodec,
             self.container,
             fastconv_pipeline::nvenc_compiled_in(),
-            None,
+            host,
         )?;
         Ok(PreparedStack {
             sources: self.sources.clone(),
@@ -623,7 +695,7 @@ impl StackDraft {
         &self,
         observer: &crate::runner::GuiExecutionObserver,
     ) -> Result<StackCompletion, WorkspaceRunError> {
-        let prepared = self.validate().map_err(WorkspaceRunError::Failed)?;
+        let prepared = self.validate(None).map_err(WorkspaceRunError::Failed)?;
         // The GUI commits an explicit image list. A path that turned into a
         // directory after intake must never reach the probe's singleton-
         // directory expansion, which has no GUI entry or frame cap. Recheck at
@@ -647,17 +719,19 @@ impl StackDraft {
             prepared.backend,
             fastconv_pipeline::nvenc_compiled_in(),
         )
-        .map_err(|error| WorkspaceRunError::Failed(error.to_string()))?;
+        .map_err(|error| WorkspaceRunError::Failed(gui_error_text(&error.to_string())))?;
         let report = fastconv_pipeline::execute_frame_sequence_with_observer(&plan, observer)
             .map_err(|error| match error {
                 fastconv_pipeline::PipelineError::Cancelled => WorkspaceRunError::Cancelled,
-                other => WorkspaceRunError::Failed(other.to_string()),
+                other => WorkspaceRunError::Failed(gui_error_text(&other.to_string())),
             })?;
         let elapsed = started.elapsed();
         let backend = match (report.backend(), report.hardware_device()) {
-            (HardwareBackend::Cpu, _) => "cpu".to_owned(),
-            (backend, Some(device)) => format!("{backend} on {device}"),
-            (backend, None) => backend.to_string(),
+            (HardwareBackend::Cpu, _) => crate::model::backend_display(HardwareBackend::Cpu),
+            (backend, Some(device)) => {
+                format!("{} on {device}", crate::model::backend_display(backend))
+            }
+            (backend, None) => crate::model::backend_display(backend),
         };
         Ok(StackCompletion {
             frames_encoded: report.frames_encoded().get(),
@@ -724,7 +798,7 @@ impl StackCompletion {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "Encoded {} frame(s) [{}x{} | .{} | {} | {} fps | {}] into {}: {:.2} MB in {} ms ({:.2} fps)",
+            "Encoded {} frame(s) [{}x{} | .{} | {} | {} FPS | {}] into {}: {:.2} MiB in {} ms ({:.2} FPS)",
             self.frames_encoded,
             self.width,
             self.height,
@@ -733,7 +807,7 @@ impl StackCompletion {
             self.fps,
             self.backend,
             self.target.display(),
-            u64_to_f64(self.bytes) / 1_000_000.0,
+            u64_to_f64(self.bytes) / 1_048_576.0,
             self.elapsed_ms,
             self.speed
         )
@@ -1065,7 +1139,7 @@ mod tests {
             target: alias.to_string_lossy().into_owned(),
             ..StackDraft::default()
         };
-        let error = draft.validate().err().ok_or("alias must be rejected")?;
+        let error = draft.validate(None).err().ok_or("alias must be rejected")?;
         assert!(error.contains("aliases source"), "{error}");
 
         for choice in [BackendChoice::Auto, BackendChoice::Cpu] {
@@ -1178,7 +1252,7 @@ mod tests {
             target: dir.path().join("plan.gif").to_string_lossy().into_owned(),
             ..StackDraft::default()
         };
-        let prepared = draft.validate()?;
+        let prepared = draft.validate(None)?;
         let plan: FrameSequencePlan = fastconv_probe::prepare_frame_sequence(
             &prepared.sources,
             &prepared.target,
@@ -1269,5 +1343,83 @@ mod tests {
             .ok_or("a directory source must be rejected before probing")?;
         assert!(error.contains("is a directory"), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn live_field_errors_cover_target_rate_backend_and_threads() {
+        // Empty target is a live error: the pill must never say Valid before a
+        // destination exists.
+        let empty = StackDraft::default();
+        assert!(
+            empty
+                .field_errors(None)
+                .iter()
+                .any(|error| error.field == StackField::Target)
+        );
+
+        let bad_quality = StackDraft {
+            target: "out.gif".to_owned(),
+            quality: "101".to_owned(),
+            ..StackDraft::default()
+        };
+        assert!(
+            bad_quality
+                .field_errors(None)
+                .iter()
+                .any(|error| error.field == StackField::Quality)
+        );
+
+        // NVENC can never be marked valid for an animation container, and the
+        // picker hides it entirely without a confirmed host.
+        let nvenc = StackDraft {
+            target: "out.gif".to_owned(),
+            backend: BackendChoice::Nvenc,
+            ..StackDraft::default()
+        };
+        assert!(
+            nvenc
+                .field_errors(None)
+                .iter()
+                .any(|error| error.field == StackField::Backend)
+        );
+        assert!(!BackendChoice::Nvenc.available(true, None));
+        assert!(BackendChoice::Auto.available(false, None));
+        assert!(BackendChoice::Cpu.available(false, None));
+
+        let bad_threads = StackDraft {
+            target: "out.gif".to_owned(),
+            threads: ThreadChoice::Explicit,
+            threads_value: "0".to_owned(),
+            ..StackDraft::default()
+        };
+        assert!(
+            bad_threads
+                .field_errors(None)
+                .iter()
+                .any(|error| error.field == StackField::Threads)
+        );
+    }
+
+    #[test]
+    fn completion_summary_uses_fps_and_mib() {
+        let completion = StackCompletion {
+            frames_encoded: 10,
+            width: 320,
+            height: 240,
+            container: VideoContainerFormat::Gif,
+            codec: TargetVideoCodec::Gif,
+            fps: "15".to_owned(),
+            backend: "CPU".to_owned(),
+            target: PathBuf::from("/tmp/stack.gif"),
+            bytes: 2 * 1_048_576,
+            elapsed_ms: 1000,
+            speed: 10.0,
+        };
+        let summary = completion.summary();
+        assert!(summary.contains("FPS"));
+        assert!(summary.contains("MiB"));
+        assert!(summary.contains("CPU"));
+        assert!(!summary.contains(" fps"));
+        assert!(!summary.contains(" MB"));
     }
 }

@@ -18,7 +18,7 @@ use fastconv_domain::{
 };
 use fastconv_pipeline::{ExecutionObserver, PipelineError};
 
-use crate::model::WorkspaceRunError;
+use crate::model::{FieldError, WorkspaceRunError, gui_error_text};
 use crate::options::{ThreadChoice, parse_threads};
 
 /// Upper bound on sources held by one Frames draft. Keeps the plan and its
@@ -43,6 +43,50 @@ pub const OUTPUT_FORMATS: [ImageOutputFormat; 12] = [
     ImageOutputFormat::Pnm,
     ImageOutputFormat::Heic,
 ];
+
+/// Display wrapper for a Frames output format: `PNG`, `JPEG`, `WebP`, matching
+/// the Convert and Stack labels instead of the domain's lowercase extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatChoice(pub ImageOutputFormat);
+
+impl FormatChoice {
+    /// Every choice in display order.
+    #[must_use]
+    pub fn all() -> Vec<Self> {
+        OUTPUT_FORMATS.iter().copied().map(Self).collect()
+    }
+
+    /// The underlying domain format.
+    #[must_use]
+    pub const fn format(self) -> ImageOutputFormat {
+        self.0
+    }
+}
+
+impl std::fmt::Display for FormatChoice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(format_label(self.0))
+    }
+}
+
+/// Stable, properly cased label of one still-image output format.
+#[must_use]
+pub const fn format_label(format: ImageOutputFormat) -> &'static str {
+    match format {
+        ImageOutputFormat::Png => "PNG",
+        ImageOutputFormat::Jpeg => "JPEG",
+        ImageOutputFormat::Webp => "WebP",
+        ImageOutputFormat::Qoi => "QOI",
+        ImageOutputFormat::Bmp => "BMP",
+        ImageOutputFormat::Tiff => "TIFF",
+        ImageOutputFormat::Jxl => "JXL",
+        ImageOutputFormat::Avif => "AVIF",
+        ImageOutputFormat::Gif => "GIF",
+        ImageOutputFormat::Ico => "ICO",
+        ImageOutputFormat::Pnm => "PNM",
+        ImageOutputFormat::Heic => "HEIC",
+    }
+}
 
 /// How frames are picked from a source. Mirrors `--fps` / `--every`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,9 +194,21 @@ pub fn validate_backend(backend: HardwareBackend) -> Result<(), String> {
     match backend {
         HardwareBackend::Cpu => Ok(()),
         HardwareBackend::Gpu(gpu) => Err(format!(
-            "frame extraction does not support backend 'gpu:{gpu}'; use CPU (no silent CPU fallback)"
+            "Frame extraction cannot use {gpu} acceleration; choose CPU (there is no silent CPU fallback)"
         )),
     }
+}
+
+/// One editable Frames field that can carry a validation error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramesField {
+    OutputDir,
+    Quality,
+    Fps,
+    Every,
+    Start,
+    End,
+    Threads,
 }
 
 /// Whether `format` accepts a lossy quality factor.
@@ -541,7 +597,7 @@ impl FramesDraft {
                 if !supports_lossless(self.format) {
                     return Err(format!(
                         "{} does not accept lossless output; choose a lossless-capable format",
-                        self.format
+                        format_label(self.format)
                     ));
                 }
                 if !self.quality.trim().is_empty() {
@@ -553,14 +609,18 @@ impl FramesDraft {
                 if !supports_lossy(self.format) {
                     return Err(format!(
                         "{} is lossless-only and does not accept a quality factor",
-                        self.format
+                        format_label(self.format)
                     ));
                 }
                 let raw = self.quality.trim();
+                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err("Quality must be a whole number from 0 to 100".to_owned());
+                }
                 let value = raw
                     .parse::<u8>()
-                    .map_err(|error| format!("invalid quality '{raw}': {error}"))?;
-                let quality = ImageQuality::new(value).map_err(|error| error.to_string())?;
+                    .map_err(|_| "Quality must be a whole number from 0 to 100".to_owned())?;
+                let quality = ImageQuality::new(value)
+                    .map_err(|_| "Quality must be a whole number from 0 to 100".to_owned())?;
                 Ok(Some(ImageCompression::Lossy { quality }))
             }
         }
@@ -577,16 +637,16 @@ impl FramesDraft {
             SelectionChoice::All => Ok(FrameSelection::All),
             SelectionChoice::TargetFps => {
                 let raw = self.fps.trim();
-                let fps = raw.parse::<f64>().map_err(|_| {
-                    format!("invalid target FPS '{raw}' (expected a positive number)")
-                })?;
-                FrameSelection::target_fps(fps).map_err(|error| error.to_string())
+                let fps = raw
+                    .parse::<f64>()
+                    .map_err(|_| "Target FPS must be a positive number".to_owned())?;
+                FrameSelection::target_fps(fps).map_err(|error| gui_error_text(&error.to_string()))
             }
             SelectionChoice::Every => {
                 let raw = self.every.trim();
-                let every = raw.parse::<NonZeroU32>().map_err(|_| {
-                    format!("invalid frame interval '{raw}' (expected a positive whole number)")
-                })?;
+                let every = raw
+                    .parse::<NonZeroU32>()
+                    .map_err(|_| "Frame interval must be a positive whole number".to_owned())?;
                 Ok(FrameSelection::Every(every))
             }
         }
@@ -604,7 +664,7 @@ impl FramesDraft {
         } else {
             start_raw
                 .parse::<u64>()
-                .map_err(|error| format!("invalid start frame '{start_raw}': {error}"))?
+                .map_err(|_| "Start frame must be a whole number (0 or greater)".to_owned())?
         };
         let end_raw = self.end.trim();
         let end = if end_raw.is_empty() {
@@ -613,19 +673,52 @@ impl FramesDraft {
             Some(
                 end_raw
                     .parse::<u64>()
-                    .map_err(|error| format!("invalid end frame '{end_raw}': {error}"))?,
+                    .map_err(|_| "End frame must be a whole number (0 or greater)".to_owned())?,
             )
         };
-        FrameRange::new(start, end).map_err(|error| error.to_string())
+        FrameRange::new(start, end).map_err(|error| gui_error_text(&error.to_string()))
     }
 
-    /// Resolve the worker count using the shared CLI-equivalent parser.
+    /// Resolve the worker count using the shared GUI-equivalent parser.
     ///
     /// # Errors
     ///
     /// Returns a diagnostic for a fixed choice with empty or invalid input.
     pub fn resolve_threads(&self) -> Result<Option<NonZeroUsize>, String> {
-        parse_threads(self.threads, &self.threads_value)
+        parse_threads(self.threads, &self.threads_value).map_err(|error| error.message)
+    }
+
+    /// Live field-aware validation of the drawer controls: every error names
+    /// the input that must render with the error border.
+    #[must_use]
+    pub fn field_errors(&self) -> Vec<FieldError<FramesField>> {
+        let mut errors = Vec::new();
+        if !self.has_output_dir() {
+            errors.push(FieldError::new(
+                FramesField::OutputDir,
+                "Choose an output directory",
+            ));
+        }
+        if let Err(message) = self.resolve_compression() {
+            errors.push(FieldError::new(FramesField::Quality, message));
+        }
+        if let Err(message) = self.resolve_selection() {
+            let field = match self.selection {
+                SelectionChoice::TargetFps | SelectionChoice::All => FramesField::Fps,
+                SelectionChoice::Every => FramesField::Every,
+            };
+            errors.push(FieldError::new(field, message));
+        }
+        if let Err(message) = self.resolve_range() {
+            // The range resolver checks both bounds together; mark both so the
+            // user sees which pair is inconsistent.
+            errors.push(FieldError::new(FramesField::Start, message.clone()));
+            errors.push(FieldError::new(FramesField::End, message));
+        }
+        if let Err(message) = self.resolve_threads() {
+            errors.push(FieldError::new(FramesField::Threads, message));
+        }
+        errors
     }
 
     /// Native output root: a picked path wins over the editable text.
@@ -633,6 +726,12 @@ impl FramesDraft {
         self.picked_output_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(self.output_dir.trim()))
+    }
+
+    /// Whether a non-empty output destination is configured.
+    #[must_use]
+    pub fn has_output_dir(&self) -> bool {
+        !self.native_output_dir().as_os_str().is_empty()
     }
 
     /// One output directory per source, in source order.
@@ -676,7 +775,7 @@ impl FramesDraft {
             return Err("add at least one video or animated source".to_owned());
         }
         if self.native_output_dir().as_os_str().is_empty() {
-            return Err("choose an output directory".to_owned());
+            return Err("Choose an output directory".to_owned());
         }
         let output_dirs = self.output_dirs();
 
@@ -788,14 +887,22 @@ impl FramesDraft {
                 prepared.threads,
                 prepared.backend,
             )
-            .map_err(|error| WorkspaceRunError::Failed(format!("{}: {error}", source.display())))?;
+            .map_err(|error| {
+                WorkspaceRunError::Failed(format!(
+                    "{}: {}",
+                    source.display(),
+                    gui_error_text(&error.to_string())
+                ))
+            })?;
             let report: FrameExtractionReport =
                 fastconv_pipeline::execute_frame_extraction_with_observer(&plan, &source_observer)
                     .map_err(|error| match error {
                         PipelineError::Cancelled => WorkspaceRunError::Cancelled,
-                        other => {
-                            WorkspaceRunError::Failed(format!("{}: {other}", source.display()))
-                        }
+                        other => WorkspaceRunError::Failed(format!(
+                            "{}: {}",
+                            source.display(),
+                            gui_error_text(&other.to_string())
+                        )),
                     })?;
             frames_base = frames_base.saturating_add(source_observer.max_completed());
             frames = frames.saturating_add(report.frames_extracted().get());
@@ -880,13 +987,13 @@ impl FramesCompletion {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "Extracted {} frame(s) [{}x{} | .{}] into {}: {:.2} MB in {} ms ({:.2} fps)",
+            "Extracted {} frame(s) [{}x{} | {}] into {}: {:.2} MiB in {} ms ({:.2} FPS)",
             self.frames_extracted,
             self.width,
             self.height,
-            self.format,
+            format_label(self.format),
             self.output_dir.display(),
-            u64_to_f64(self.bytes) / 1_000_000.0,
+            u64_to_f64(self.bytes) / 1_048_576.0,
             self.elapsed_ms,
             self.fps
         )
@@ -1525,5 +1632,100 @@ mod tests {
         draft.add_sources([PathBuf::from("a/clip.mp4")]);
         assert_eq!(draft.output_dirs(), vec![picked]);
         assert!(draft.output_dir.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn field_errors_name_each_invalid_control() {
+        // An empty destination is a live error, so Start cannot be enabled and
+        // the options pill never claims Valid while output is missing.
+        let empty = FramesDraft::default();
+        assert!(
+            empty
+                .field_errors()
+                .iter()
+                .any(|error| error.field == FramesField::OutputDir)
+        );
+
+        let mut draft = FramesDraft {
+            output_dir: "/tmp/out".to_owned(),
+            ..FramesDraft::default()
+        };
+        assert!(
+            draft.field_errors().is_empty(),
+            "{:?}",
+            draft.field_errors()
+        );
+
+        draft.selection = SelectionChoice::TargetFps;
+        draft.fps = "nan".to_owned();
+        assert!(
+            draft
+                .field_errors()
+                .iter()
+                .any(|error| error.field == FramesField::Fps)
+        );
+        draft.fps = "30".to_owned();
+
+        draft.selection = SelectionChoice::Every;
+        draft.every = "0".to_owned();
+        assert!(
+            draft
+                .field_errors()
+                .iter()
+                .any(|error| error.field == FramesField::Every)
+        );
+        draft.every = "2".to_owned();
+
+        draft.start = "9".to_owned();
+        draft.end = "3".to_owned();
+        let range_fields: Vec<FramesField> = draft
+            .field_errors()
+            .iter()
+            .map(|error| error.field)
+            .collect();
+        assert!(range_fields.contains(&FramesField::Start));
+        assert!(range_fields.contains(&FramesField::End));
+
+        draft.threads = ThreadChoice::Explicit;
+        draft.threads_value = "0".to_owned();
+        assert!(
+            draft
+                .field_errors()
+                .iter()
+                .any(|error| error.field == FramesField::Threads)
+        );
+    }
+
+    #[test]
+    fn format_labels_are_capitalized_and_summary_uses_mib_and_fps() {
+        assert_eq!(format_label(ImageOutputFormat::Png), "PNG");
+        assert_eq!(format_label(ImageOutputFormat::Jpeg), "JPEG");
+        assert_eq!(format_label(ImageOutputFormat::Webp), "WebP");
+        assert_eq!(format_label(ImageOutputFormat::Gif), "GIF");
+        let choices = FormatChoice::all();
+        assert_eq!(choices.len(), OUTPUT_FORMATS.len());
+        assert_eq!(choices[0].to_string(), "PNG");
+        assert_eq!(choices[2].to_string(), "WebP");
+        // No lowercase extension leaks into a picker label.
+        for choice in choices {
+            assert_ne!(choice.to_string(), choice.format().extension());
+        }
+
+        let completion = FramesCompletion {
+            frames_extracted: 4,
+            width: 64,
+            height: 32,
+            format: ImageOutputFormat::Png,
+            output_dir: PathBuf::from("/tmp/frames"),
+            bytes: 1_048_576,
+            elapsed_ms: 500,
+            fps: 8.0,
+        };
+        let summary = completion.summary();
+        assert!(summary.contains("PNG"));
+        assert!(summary.contains("MiB"));
+        assert!(summary.contains("FPS"));
+        assert!(!summary.contains(" MB"));
+        assert!(!summary.contains(" fps"));
     }
 }
