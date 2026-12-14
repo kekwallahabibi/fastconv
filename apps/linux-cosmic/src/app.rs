@@ -357,6 +357,10 @@ pub struct Gui {
     /// (incompatible options) and stayed queued. Counted separately from
     /// `batch_failed` so the bar and label never claim 100% for a partial run.
     batch_skipped: usize,
+    /// Output folder of the first completed job in the current batch, used
+    /// when no explicit output directory was set. Scoped to this batch so a
+    /// later batch never opens a folder from an earlier one.
+    batch_output_dir: Option<PathBuf>,
     /// Immutable Convert configuration captured at Start: queued jobs read
     /// this snapshot, never the live (locked) drafts.
     batch_snapshot: Option<BatchRunSnapshot>,
@@ -544,6 +548,9 @@ enum NoticeSource {
 #[derive(Debug)]
 struct StatusNotice {
     source: NoticeSource,
+    /// Workspace whose run raised a `Locked` notice: workspaces lock their
+    /// drafts independently, so one finishing must not clear another's warning.
+    owner: Option<WorkspaceTab>,
     message: String,
 }
 
@@ -551,17 +558,26 @@ impl StatusNotice {
     fn new(source: NoticeSource, message: impl Into<String>) -> Self {
         Self {
             source,
+            owner: None,
+            message: message.into(),
+        }
+    }
+
+    fn locked(owner: WorkspaceTab, message: impl Into<String>) -> Self {
+        Self {
+            source: NoticeSource::Locked,
+            owner: Some(owner),
             message: message.into(),
         }
     }
 }
 
-/// Drop the lock refusal once the run that caused it has ended.
-fn clear_locked_notice(state: &mut Gui) {
+/// Drop the lock refusal once the workspace run that caused it has ended.
+fn clear_locked_notice(state: &mut Gui, owner: WorkspaceTab) {
     if state
         .status_notice
         .as_ref()
-        .is_some_and(|notice| notice.source == NoticeSource::Locked)
+        .is_some_and(|notice| notice.source == NoticeSource::Locked && notice.owner == Some(owner))
     {
         state.status_notice = None;
     }
@@ -1164,6 +1180,7 @@ impl Gui {
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
+            batch_output_dir: None,
             batch_total: 0,
             batch_completed: 0,
             batch_failed: 0,
@@ -1624,6 +1641,7 @@ impl Gui {
         self.batch_completed = 0;
         self.batch_failed = 0;
         self.batch_skipped = skipped;
+        self.batch_output_dir = None;
         self.progress = 0.0;
         // The whole batch reads one immutable snapshot: later edits (even
         // programmatic ones) cannot change a job that already passed Start.
@@ -1867,12 +1885,17 @@ impl Gui {
                 crate::model::fx_field_label(field)
             ));
         }
-        if let Some(error) = &self.options_state {
-            return Some(format!("Encoding options: {error}"));
-        }
         let candidates = self.launch_candidates();
         if candidates.is_empty() {
             return Some("Add or select a job to start".to_owned());
+        }
+        // One launchable row is enough: a toolbar or sibling-row error must
+        // not explain a Start button that `can_start()` already enables.
+        if !self.launchable_candidates().is_empty() {
+            return None;
+        }
+        if let Some(error) = &self.options_state {
+            return Some(format!("Encoding options: {error}"));
         }
         if let Some(errors) = self.launch_validation_error(&candidates) {
             return Some(errors);
@@ -3181,6 +3204,11 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
                 job.progress = 100;
                 job.status = JobStatus::Completed;
             }
+            // Remember this batch's own output folder: the summary fallback
+            // must never resolve to a directory from an earlier batch.
+            if state.batch_output_dir.is_none() {
+                state.batch_output_dir = summary.output.parent().map(Path::to_path_buf);
+            }
             // A finished job counts toward the batch so the bar never moves
             // backwards between queued jobs. The fraction slot now belongs to
             // the next job (0.0 until its pipeline reports progress).
@@ -3199,13 +3227,10 @@ fn finish_job(state: &mut Gui, job_id: u64, outcome: JobOutcome) -> Task<Message
             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == job_id) {
                 job.status = JobStatus::Cancelled;
             }
-            let output_dir = state.output_dir.clone().or_else(|| {
-                state
-                    .jobs
-                    .iter()
-                    .find(|job| job.status == JobStatus::Completed)
-                    .and_then(|job| job.target.parent().map(Path::to_path_buf))
-            });
+            let output_dir = state
+                .output_dir
+                .clone()
+                .or_else(|| state.batch_output_dir.clone());
             state.last_output_dir.clone_from(&output_dir);
             let summary = BatchSummary {
                 completed: state.batch_completed.saturating_sub(state.batch_failed),
@@ -3288,7 +3313,7 @@ fn advance_batch(state: &mut Gui) -> Task<Message> {
 fn stop_batch(state: &mut Gui) {
     state.running = false;
     state.active_job_id = None;
-    clear_locked_notice(state);
+    clear_locked_notice(state, WorkspaceTab::Convert);
     state.progress = state.progress.max(batch_display_fraction(
         state.batch_completed,
         state.batch_total,
@@ -3302,13 +3327,7 @@ fn stop_batch(state: &mut Gui) {
         .as_ref()
         .and_then(|snapshot| snapshot.output_dir.clone())
         .or_else(|| state.output_dir.clone())
-        .or_else(|| {
-            state
-                .jobs
-                .iter()
-                .find(|job| job.status == JobStatus::Completed)
-                .and_then(|job| job.target.parent().map(Path::to_path_buf))
-        });
+        .or_else(|| state.batch_output_dir.clone());
     state.last_output_dir.clone_from(&output_dir);
     state.batch_summary = Some(BatchSummary {
         completed: state.batch_completed.saturating_sub(state.batch_failed),
@@ -3318,6 +3337,7 @@ fn stop_batch(state: &mut Gui) {
         cancelled: false,
     });
     state.batch_snapshot = None;
+    state.batch_output_dir = None;
 }
 
 /// Drop every batch counter after a cancellation or a cleared queue.
@@ -3331,8 +3351,9 @@ fn reset_batch(state: &mut Gui) {
     state.batch_skipped = 0;
     state.pending_batch.clear();
     state.batch_snapshot = None;
+    state.batch_output_dir = None;
     state.batch_summary = None;
-    clear_locked_notice(state);
+    clear_locked_notice(state, WorkspaceTab::Convert);
 }
 
 /// Add probed paths to the queue, deduplicating against existing sources and
@@ -3479,8 +3500,8 @@ fn workspace_locked(state: &Gui, tab: WorkspaceTab) -> bool {
 /// Why a message is refused while a workspace runs: kept on the notice line so
 /// the progress text never swallows it.
 fn refuse_locked(state: &mut Gui, tab: WorkspaceTab) {
-    state.status_notice = Some(StatusNotice::new(
-        NoticeSource::Locked,
+    state.status_notice = Some(StatusNotice::locked(
+        tab,
         format!(
             "{} is running: editing is locked until it finishes",
             tab.label()
@@ -4447,7 +4468,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.frames_running = false;
             // The run is over: its interim cancel flag must not outlive it.
             state.frames_cancelled = false;
-            clear_locked_notice(state);
+            clear_locked_notice(state, WorkspaceTab::Frames);
             match result {
                 Ok(report) => {
                     state.frames_run.outcome = Some(WorkspaceRunOutcome::Completed);
@@ -4780,7 +4801,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             state.stack_running = false;
             // The run is over: its interim cancel flag must not outlive it.
             state.stack_cancelled = false;
-            clear_locked_notice(state);
+            clear_locked_notice(state, WorkspaceTab::Stack);
             match result {
                 Ok(report) => {
                     state.stack_run.outcome = Some(WorkspaceRunOutcome::Completed);
@@ -5372,8 +5393,8 @@ fn active_output_chip(state: &Gui) -> (String, String) {
                 (folder_short_name(dir), dir.display().to_string())
             } else if state.frames.output_dir.trim().is_empty() {
                 (
-                    "Default output".to_owned(),
-                    "Frames are written next to each source".to_owned(),
+                    "No output set".to_owned(),
+                    "Choose an output directory for extracted frames".to_owned(),
                 )
             } else {
                 (
@@ -7304,8 +7325,9 @@ fn queued_media_kinds(state: &Gui) -> Vec<JobMediaKind> {
 }
 
 /// Which FX sections apply to the queue: still images only need Spatial,
-/// audio-only queues only Audio, video adds Temporal and (unless every video is
-/// an animated image) Audio. An empty queue keeps every section editable.
+/// audio-only queues keep Temporal (trim and speed apply to audio) and Audio,
+/// video adds Temporal and (unless every video is an animated image) Audio. An
+/// empty queue keeps every section editable.
 fn fx_sections(state: &Gui, kinds: &[JobMediaKind]) -> FxSections {
     if kinds.is_empty() {
         return FxSections::ALL;
@@ -7319,7 +7341,7 @@ fn fx_sections(state: &Gui, kinds: &[JobMediaKind]) -> FxSections {
         .any(|job| job.kind == JobMediaKind::Video && !job.facts.is_animated_image);
     FxSections {
         spatial: has_image || has_video,
-        temporal: has_video,
+        temporal: has_video || has_audio,
         audio: has_audio || (has_video && video_may_carry_audio),
     }
 }
@@ -7538,34 +7560,35 @@ fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
         ));
     }
     if !locked && sections.temporal {
-        // Temporal group: trimming, frame rate and playback speed.
-        body = body.push(drawer_section(
-            "Temporal",
-            grid_fields(
-                vec![
-                    fx_input(
-                        "Trim (start..end)",
-                        FxField::Trim,
-                        &state.fx.trim,
-                        invalid(FxField::Trim),
-                    ),
-                    fx_input("FPS", FxField::Fps, &state.fx.fps, invalid(FxField::Fps)),
-                    fx_pick(
-                        "FPS mode",
-                        FxField::FpsMode,
-                        &FX_FPS_MODE_CHOICES,
-                        &state.fx.fps_mode,
-                    ),
-                    fx_input(
-                        "Speed",
-                        FxField::Speed,
-                        &state.fx.speed,
-                        invalid(FxField::Speed),
-                    ),
-                ],
-                4,
-            ),
+        // Temporal group: trimming and playback speed apply to audio too;
+        // the frame-rate controls only exist when the queue has video.
+        let mut temporal = vec![fx_input(
+            "Trim (start..end)",
+            FxField::Trim,
+            &state.fx.trim,
+            invalid(FxField::Trim),
+        )];
+        if kinds.contains(&JobMediaKind::Video) {
+            temporal.push(fx_input(
+                "FPS",
+                FxField::Fps,
+                &state.fx.fps,
+                invalid(FxField::Fps),
+            ));
+            temporal.push(fx_pick(
+                "FPS mode",
+                FxField::FpsMode,
+                &FX_FPS_MODE_CHOICES,
+                &state.fx.fps_mode,
+            ));
+        }
+        temporal.push(fx_input(
+            "Speed",
+            FxField::Speed,
+            &state.fx.speed,
+            invalid(FxField::Speed),
         ));
+        body = body.push(drawer_section("Temporal", grid_fields(temporal, 4)));
     }
     if !locked && sections.audio {
         // Audio group: PCM retiming and gain.
@@ -8867,6 +8890,7 @@ mod tests {
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
+            batch_output_dir: None,
             batch_total: 0,
             batch_completed: 0,
             batch_failed: 0,
@@ -13782,11 +13806,12 @@ mod tests {
             JobMediaKind::Audio,
             "flac",
         );
+        // Audio keeps Temporal: trim and speed apply to audio-only jobs.
         assert_eq!(
             fx_sections(&audio, &queued_media_kinds(&audio)),
             FxSections {
                 spatial: false,
-                temporal: false,
+                temporal: true,
                 audio: true,
             }
         );
@@ -13810,7 +13835,7 @@ mod tests {
             fx_sections(&mixed, &queued_media_kinds(&mixed)),
             FxSections {
                 spatial: true,
-                temporal: false,
+                temporal: true,
                 audio: true,
             }
         );
