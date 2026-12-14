@@ -20,7 +20,7 @@ class TargetFormatResolverTest {
         uri = "content://doc/$id",
         displayName = "clip.mp4",
         kind = kind,
-        probe = ProbeState.Ready,
+        probe = ProbeState.Ready(),
         targetFormat = target,
     )
 
@@ -71,14 +71,67 @@ class TargetFormatResolverTest {
     }
 
     @Test
-    fun `default keeps a supported source format`() {
+    fun `default avoids a no-op same-format target`() {
         assertEquals(
-            "jpeg",
+            "png",
             TargetFormatResolver.defaultTargetFor(MediaKind.IMAGE, "jpeg", "photo.jpg", capabilities),
         )
         assertEquals(
-            "mp4",
+            "jpeg",
+            TargetFormatResolver.defaultTargetFor(MediaKind.IMAGE, "png", "photo.png", capabilities),
+        )
+        assertEquals(
+            "mov",
             TargetFormatResolver.defaultTargetFor(MediaKind.VIDEO, "mp4", "movie.mp4", capabilities),
+        )
+        assertEquals(
+            "flac",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.AUDIO,
+                "wav",
+                "song.wav",
+                capabilities,
+                sourceAudioCodec = "pcm",
+            ),
+        )
+    }
+
+    @Test
+    fun `video default respects the probed source codec`() {
+        // MP4 inputs prefer MOV over MKV so ISO BMFF edit lists (AAC preroll)
+        // stay representable and slim builds can re-encode with MJPEG.
+        assertEquals(
+            "mov",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.VIDEO,
+                "mp4",
+                "movie.mp4",
+                capabilities,
+                sourceVideoCodec = "h264",
+            ),
+        )
+        assertEquals(
+            "mov",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.VIDEO,
+                "mp4",
+                "movie.mp4",
+                capabilities,
+                sourceVideoCodec = "mjpeg",
+            ),
+        )
+        // The FFI reports "H.264", not "h264": it must normalize before the
+        // container compatibility check or every alternative is rejected.
+        assertEquals(
+            "mov",
+            TargetFormatResolver.defaultTargetFor(
+                MediaKind.VIDEO,
+                "mp4",
+                "movie.mp4",
+                capabilities,
+                sourceVideoCodec = "H.264",
+                sourceAudioCodec = "AAC",
+            ),
         )
     }
 

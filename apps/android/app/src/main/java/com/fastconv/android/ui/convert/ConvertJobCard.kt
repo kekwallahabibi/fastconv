@@ -5,20 +5,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,7 +38,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
+import com.fastconv.android.formatDisplayName
 import com.fastconv.android.mimeTypeFor
+import com.fastconv.android.ui.common.OutputActionButtons
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar
 import com.fastconv.android.ui.common.openOutput
 import com.fastconv.android.ui.common.shareOutputs
@@ -64,6 +63,7 @@ fun ExpressiveJobCard(
     onRemove: () -> Unit,
     onRetry: () -> Unit,
     onTargetClick: () -> Unit,
+    controlsEnabled: Boolean = true,
 ) {
     val shapes = LocalExpressiveShapes.current
     // rememberSwipeToDismissBoxState captures its lambda once; the latest
@@ -95,7 +95,7 @@ fun ExpressiveJobCard(
                 },
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Delete,
+                    imageVector = FastconvIcons.Delete,
                     contentDescription = stringResource(R.string.convert_remove),
                     tint = MaterialTheme.colorScheme.error,
                 )
@@ -118,22 +118,22 @@ fun ExpressiveJobCard(
                     capabilities = capabilities,
                     onRemove = onRemove,
                     onTargetClick = onTargetClick,
+                    controlsEnabled = controlsEnabled,
                 )
                 JobProgress(job)
-                if (job.status == JobStatus.FAILED && job.failureReason != null) {
+                if (job.displayStatus == JobStatus.FAILED && job.failureReason != null) {
                     Text(
                         text = job.failureReason,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                // A terminal job can be put back in the queue with one tap
-                // instead of forcing the user to re-add the document; completed
-                // jobs need this after changing encoder or FX settings.
+                // Retry belongs to jobs that did not produce output: a Done
+                // card only offers the balanced Open/Share pair. A failed
+                // probe can be retried too, without re-adding the document.
                 if (
                     job.status == JobStatus.FAILED ||
                     job.status == JobStatus.CANCELLED ||
-                    job.status == JobStatus.COMPLETED ||
                     job.probe is ProbeState.Failed
                 ) {
                     OutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
@@ -154,6 +154,7 @@ private fun JobHeader(
     capabilities: FfiCompiledCapabilities,
     onRemove: () -> Unit,
     onTargetClick: () -> Unit,
+    controlsEnabled: Boolean,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -182,11 +183,13 @@ private fun JobHeader(
                 job = job,
                 capabilities = capabilities,
                 onClick = onTargetClick,
+                controlsEnabled = controlsEnabled,
             )
         }
         IconButton(onClick = onRemove, enabled = job.canRemove) {
             Icon(
-                imageVector = Icons.Filled.Delete,
+                // Same trash glyph as Stack and History: one remove icon app-wide.
+                imageVector = FastconvIcons.Delete,
                 contentDescription = stringResource(R.string.convert_remove),
             )
         }
@@ -201,6 +204,12 @@ private fun MediaKindPill(kind: MediaKind?) {
         MediaKind.AUDIO -> FastconvIcons.MusicNote
         null -> Icons.Filled.Info
     }
+    val description = when (kind) {
+        MediaKind.VIDEO -> stringResource(R.string.convert_family_video)
+        MediaKind.IMAGE -> stringResource(R.string.convert_family_image)
+        MediaKind.AUDIO -> stringResource(R.string.convert_family_audio)
+        null -> null
+    }
     Surface(
         modifier = Modifier.size(40.dp),
         shape = CircleShape,
@@ -210,7 +219,7 @@ private fun MediaKindPill(kind: MediaKind?) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
-                contentDescription = kind?.label,
+                contentDescription = description,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -222,11 +231,20 @@ private fun TargetFormatChip(
     job: ConvertJob,
     capabilities: FfiCompiledCapabilities,
     onClick: () -> Unit,
+    controlsEnabled: Boolean,
 ) {
     val shapes = LocalExpressiveShapes.current
     val format = job.targetFormat
     val extraction = TargetFormatResolver.isAudioExtraction(job.kind, format, capabilities)
     val scheme = MaterialTheme.colorScheme
+    // A failed probe or a running batch locks the target: the chip must look
+    // disabled, not just ignore taps.
+    val canEdit = job.canChangeTarget && controlsEnabled
+    val baseContent = if (extraction) {
+        LocalSemanticColors.current.onWarningContainer
+    } else {
+        scheme.onSecondaryContainer
+    }
     Surface(
         shape = shapes.pill,
         color = if (extraction) {
@@ -234,16 +252,17 @@ private fun TargetFormatChip(
         } else {
             scheme.secondaryContainer
         },
-        contentColor = if (extraction) {
-            LocalSemanticColors.current.onWarningContainer
-        } else {
-            scheme.onSecondaryContainer
-        },
-        modifier = Modifier.clickable(
-            enabled = job.canChangeTarget,
-            role = Role.Button,
-            onClick = onClick,
-        ),
+        contentColor = if (canEdit) baseContent else baseContent.copy(alpha = 0.5f),
+        modifier = Modifier
+            // The chip sits directly under the metadata line: the extra top
+            // padding keeps its 48dp touch target from crowding that text.
+            .padding(top = 4.dp)
+            .minimumInteractiveComponentSize()
+            .clickable(
+                enabled = canEdit,
+                role = Role.Button,
+                onClick = onClick,
+            ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -262,6 +281,14 @@ private fun TargetFormatChip(
                     ?: stringResource(R.string.convert_target_none),
                 style = MaterialTheme.typography.labelMedium,
             )
+            if (canEdit) {
+                // Affordance that the chip opens the target sheet.
+                Icon(
+                    imageVector = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }
@@ -269,7 +296,11 @@ private fun TargetFormatChip(
 @Composable
 private fun JobProgress(job: ConvertJob) {
     val typography = LocalExpressiveTypography.current
-    val statusColor = job.status.statusColor()
+    val status = job.displayStatus
+    val statusColor = status.statusColor()
+    // Only actual encoding animates: staging, committing, queued and settled
+    // jobs keep a static wave.
+    val animateWave = status == JobStatus.RUNNING
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -277,36 +308,47 @@ private fun JobProgress(job: ConvertJob) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             when {
-                job.status == JobStatus.QUEUED -> ExpressiveWavyProgressBar(
+                status == JobStatus.QUEUED -> ExpressiveWavyProgressBar(
                     progress = { 0f },
                     modifier = Modifier.weight(1f),
                     color = statusColor,
+                    animate = false,
                 )
                 job.isIndeterminate ||
-                    job.status == JobStatus.STAGING ||
-                    job.status == JobStatus.COMMITTING -> ExpressiveWavyProgressBar(
+                    status == JobStatus.STAGING ||
+                    status == JobStatus.COMMITTING -> ExpressiveWavyProgressBar(
                     modifier = Modifier.weight(1f),
                     color = statusColor,
+                    animate = animateWave,
                 )
                 else -> ExpressiveWavyProgressBar(
                     progress = {
-                        // A completed job is always 100%, even when it never
-                        // emitted an intermediate progress update.
-                        if (job.status == JobStatus.COMPLETED) 1f else job.progress.fraction ?: 0f
+                        // Completed is always 100%; failed/cancelled are
+                        // always exactly 0f, never their last fraction.
+                        job.displayProgressFraction()
                     },
                     modifier = Modifier.weight(1f),
                     color = statusColor,
+                    animate = animateWave,
+                )
+            }
+            if (status == JobStatus.FAILED) {
+                Icon(
+                    imageVector = FastconvIcons.ErrorOutline,
+                    contentDescription = null,
+                    tint = statusColor,
+                    modifier = Modifier.size(16.dp),
                 )
             }
             Text(
-                text = job.statusLabel(),
+                text = jobStatusLabel(job),
                 style = typography.tabular.percentage,
                 color = statusColor,
                 maxLines = 1,
             )
         }
         val total = job.progress.total
-        if (job.status == JobStatus.RUNNING && total != null) {
+        if (status == JobStatus.RUNNING && total != null) {
             Text(
                 text = "${job.progress.completed} / $total",
                 style = typography.tabular.byteSize,
@@ -316,32 +358,39 @@ private fun JobProgress(job: ConvertJob) {
     }
 }
 
+/**
+ * Localized status line for the card. The pure [ConvertJob.statusLabel] stays
+ * the tested source of the state machine; this is its Compose rendering.
+ */
+@Composable
+private fun jobStatusLabel(job: ConvertJob): String = when (val status = job.displayStatus) {
+    JobStatus.QUEUED -> stringResource(R.string.job_status_queued)
+    JobStatus.STAGING -> stringResource(R.string.job_status_preparing)
+    JobStatus.RUNNING -> {
+        val percent = job.progressPercent()
+        when {
+            percent != null -> stringResource(R.string.job_status_running_percent, percent.toInt())
+            job.progress.total == null && job.progress.completed > 0uL ->
+                stringResource(R.string.job_status_processing, job.progress.completed.toString())
+            else -> stringResource(R.string.job_status_running)
+        }
+    }
+    JobStatus.COMMITTING -> stringResource(R.string.job_status_saving)
+    JobStatus.COMPLETED -> stringResource(R.string.job_status_done)
+    JobStatus.FAILED -> stringResource(R.string.job_status_failed)
+    JobStatus.CANCELLED -> stringResource(R.string.job_status_cancelled)
+}
+
 @Composable
 private fun CompletedActions(job: ConvertJob) {
     val context = LocalContext.current
     val mimeType = mimeTypeFor(job.targetFormat, job.displayName)
     val outputs = job.outputUris
     val output = outputs.first()
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilledTonalButton(onClick = { openOutput(context, output, mimeType) }) {
-            Icon(
-                imageVector = FastconvIcons.OpenInNew,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.convert_open))
-        }
-        OutlinedButton(onClick = { shareOutputs(context, outputs, mimeType) }) {
-            Icon(
-                imageVector = Icons.Filled.Share,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.convert_share))
-        }
-    }
+    OutputActionButtons(
+        onOpen = { openOutput(context, output, mimeType) },
+        onShare = { shareOutputs(context, outputs, mimeType) },
+    )
 }
 
 @Composable

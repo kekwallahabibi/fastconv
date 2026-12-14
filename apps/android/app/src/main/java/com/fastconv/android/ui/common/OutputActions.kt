@@ -9,8 +9,22 @@ import android.os.FileUriExposedException
 import android.os.TransactionTooLargeException
 import android.provider.DocumentsContract
 import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.fastconv.android.R
+import com.fastconv.android.ui.icons.FastconvIcons
 import java.io.File
 
 /**
@@ -81,6 +95,49 @@ internal fun shareOutputs(context: Context, uris: List<String>, mimeType: String
         context.startActivity(
             Intent.createChooser(send, context.getString(R.string.convert_share_chooser)),
         )
+    }
+}
+
+/**
+ * The one Open/Share pair used by Convert, Frames, Stack and History.
+ *
+ * Open is the filled tonal primary action (with icon), Share the outlined
+ * counterpart, so a completed conversion always looks the same no matter
+ * which workspace produced it. Null callbacks hide the respective button
+ * (for example Share when no output URIs survived).
+ */
+@Composable
+fun OutputActionButtons(
+    onOpen: (() -> Unit)?,
+    onShare: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (onOpen != null) {
+            FilledTonalButton(onClick = onOpen) {
+                Icon(
+                    imageVector = FastconvIcons.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.convert_open))
+            }
+        }
+        if (onShare != null) {
+            OutlinedButton(onClick = onShare) {
+                Icon(
+                    imageVector = FastconvIcons.Share,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.convert_share))
+            }
+        }
     }
 }
 

@@ -49,10 +49,13 @@ object ConversionRequestFactory {
                 TargetFormatResolver.isAudioExtraction(kind, format, capabilities)
             ) {
                 audioRequest(source, targetRef, format, options)
-            } else if (
-                options.wantsVideoTranscode &&
-                (capabilities.videoEncodeCodecs.isNotEmpty() || capabilities.mediacodecCompiled)
-            ) {
+            } else if (options.wantsVideoTranscode) {
+                // Pick the first container-compatible compiled codec (mjpeg
+                // for mov/mkv/avi on the slim build) instead of assuming
+                // h264. No compatible encoder means a clean user-facing
+                // preflight error, never an uncompiled-feature failure.
+                val pickedCodec = pickedVideoCodec(format, options, capabilities)
+                    ?: return null
                 val temporal = options.fx.toTemporalFilter()
                 val audio = options.fx.toAudioFilter()
                 // The video clock drives audio timing: an independent audio
@@ -70,7 +73,7 @@ object ConversionRequestFactory {
                     source = source,
                     target = targetRef,
                     format = format,
-                    vcodec = options.videoCodec,
+                    vcodec = pickedCodec,
                     acodec = options.videoAudioCodec,
                     // The sheet edits kbps; the FFI takes bits per second. The
                     // native encoder rejects quality and bitrate together, so
@@ -86,9 +89,8 @@ object ConversionRequestFactory {
                     audioFilter = audio,
                 )
             } else {
-                // No video override, or no encoder compiled for this build:
-                // stream-copy the tracks instead of asking for a transcode the
-                // native pipeline would reject.
+                // No video override: stream-copy the tracks instead of asking
+                // for a transcode the native pipeline would reject.
                 ConversionRequest.RemuxVideo(
                     source = source,
                     target = targetRef,
@@ -96,6 +98,84 @@ object ConversionRequestFactory {
                 )
             }
         }
+    }
+
+    /**
+     * Video codec for a transcode into [format]: the user's pick when it is
+     * both compiled and container-compatible, otherwise the first such
+     * compiled codec. Null when this build has no encoder for the container
+     * (and MediaCodec cannot serve it either).
+     */
+    fun pickedVideoCodec(
+        format: String,
+        options: ConvertOptions,
+        capabilities: FfiCompiledCapabilities,
+    ): String? {
+        val compatible = OptionsDraft.compiledVideoCodecsFor(format, capabilities)
+        val userCodec = options.videoCodec
+        if (userCodec != null) {
+            val carried = userCodec.lowercase() in
+                OptionsDraft.videoCodecsFor(setOf(format))
+            val compiled = compatible.any { it.equals(userCodec, true) }
+            return when {
+                compiled && carried -> compatible.first { it.equals(userCodec, true) }
+                // A container-incompatible pick is a preflight error even
+                // when another compiled codec could be substituted.
+                !carried -> null
+                else -> mediaCodecCodec(userCodec, capabilities)
+            }
+        }
+        // MJPEG is quality-only, so a bitrate request must use another encoder
+        // when one is compiled. Prefer the container default (h264 for MP4,
+        // MOV, MKV) over whatever happens to be first in the capability list.
+        val default = defaultCodecName(format)
+        val autoCapable = if (options.videoBitrateKbps == null) {
+            compatible
+        } else {
+            compatible.filterNot { it.equals("mjpeg", ignoreCase = true) }
+        }
+        val auto = autoCapable.firstOrNull { it.equals(default, ignoreCase = true) }
+            ?: autoCapable.firstOrNull()
+            // Last resort: MJPEG still handles quality-only requests on slim
+            // builds; a bitrate request then fails natively with a clear reason.
+            ?: compatible.firstOrNull()
+        if (auto != null) return auto
+        return mediaCodecCodec(default, capabilities)
+    }
+
+    /** MediaCodec-servable codec, or null when this build cannot encode it. */
+    private fun mediaCodecCodec(
+        codec: String?,
+        capabilities: FfiCompiledCapabilities,
+    ): String? {
+        if (codec == null) return null
+        val serves = OptionsDraft.MEDIACODEC_VIDEO_OUTPUT_SUPPORTED &&
+            capabilities.mediacodecCompiled &&
+            codec.lowercase() in MEDIACODEC_VIDEO_CODECS
+        return codec.takeIf { serves }
+    }
+
+    private fun defaultCodecName(format: String): String =
+        if (TargetFormatResolver.canonicalFormat(format) == "webm") "vp9" else "h264"
+
+    /**
+     * Clean, user-facing reason [create] would refuse this job, or null when
+     * the job can run. Today that is the video-FX preflight: the user asked
+     * for a re-encode (quality/FX/backend) into a container this build has
+     * no compatible encoder for.
+     */
+    fun userFacingError(
+        job: ConvertJob,
+        capabilities: FfiCompiledCapabilities,
+        options: ConvertOptions = ConvertOptions(),
+    ): String? {
+        val format = job.targetFormat ?: return null
+        if (job.kind != MediaKind.VIDEO || !options.wantsVideoTranscode) return null
+        if (TargetFormatResolver.isAudioExtraction(job.kind, format, capabilities)) return null
+        if (pickedVideoCodec(format, options, capabilities) != null) return null
+        val label = TargetFormatResolver.canonicalFormat(format).uppercase()
+        return "No video encoder in this build can encode $label. " +
+            "Pick MOV or MKV (MJPEG on this build) or an animated format."
     }
 
     /**
@@ -196,15 +276,14 @@ object ConversionRequestFactory {
         capabilities: FfiCompiledCapabilities,
     ): String {
         if (options.videoBackend != "auto") return options.videoBackend
-        val canonical = TargetFormatResolver.canonicalFormat(format)
         // Animation encoders are CPU-only; never hand them to MediaCodec.
         val isAnimation = capabilities.animatedOutputs.any { it.equals(format, true) } &&
             capabilities.videoContainers.none { it.equals(format, true) }
         if (isAnimation) return "cpu"
-        // The effective codec includes the container default (WebM is VP9),
-        // which MediaCodec cannot encode.
-        val effectiveCodec = options.videoCodec?.lowercase()
-            ?: if (canonical == "webm") "vp9" else "h264"
+        // The effective codec is the first container-compatible compiled
+        // codec (never a hardcoded h264 a slim build does not compile).
+        val effectiveCodec = pickedVideoCodec(format, options, capabilities)?.lowercase()
+            ?: defaultCodecName(format).lowercase()
         // Prefer a CPU encoder when one is compiled: MediaCodec video output
         // has no container muxer yet, so Auto must not route there needlessly.
         if (capabilities.videoEncodeCodecs.any { it.equals(effectiveCodec, true) }) {

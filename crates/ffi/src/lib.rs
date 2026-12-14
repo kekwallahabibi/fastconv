@@ -93,6 +93,131 @@ impl std::fmt::Display for FfiError {
 
 impl std::error::Error for FfiError {}
 
+/// Marker that starts Cargo's "rebuild with the '...' feature" hint.
+const FEATURE_HINT: &str = "; rebuild with the '";
+/// Marker that ends the Cargo feature name inside [`FEATURE_HINT`].
+const FEATURE_HINT_END: char = '\'';
+/// Suffix Cargo appends after the quoted feature name.
+const FEATURE_HINT_SUFFIX: &str = " feature";
+
+/// Rewrites build- and storage-internal details out of a reason string before
+/// it reaches a mobile caller.
+///
+/// Two transformations are applied in one linear pass each (no regex):
+/// Cargo's `rebuild with the '<feature>' feature` hint becomes a plain "cannot
+/// process" sentence, and staging/cache paths collapse to the file name the
+/// user actually chose. The structured `FfiError::FeatureDisabled::feature`
+/// field is populated from the source enum and stays intact.
+fn sanitize_reason(reason: &str) -> String {
+    collapse_internal_paths(&strip_feature_hint(reason))
+}
+
+/// Removes Cargo's rebuild hint while keeping the human-readable prefix and
+/// the file the operation was trying to process.
+fn strip_feature_hint(reason: &str) -> String {
+    let Some(hint_start) = reason.find(FEATURE_HINT) else {
+        return reason.to_owned();
+    };
+    let after_hint = hint_start.saturating_add(FEATURE_HINT.len());
+    let Some(hint_body) = reason.get(after_hint..) else {
+        return reason.to_owned();
+    };
+    let Some(name_end) = hint_body.find(FEATURE_HINT_END) else {
+        return reason.to_owned();
+    };
+    let mut remainder = hint_body.get(name_end.saturating_add(1)..).unwrap_or("");
+    if let Some(stripped) = remainder.strip_prefix(FEATURE_HINT_SUFFIX) {
+        remainder = stripped;
+    }
+    let remainder = remainder.trim_start();
+    let mut out = String::with_capacity(reason.len());
+    out.push_str(reason.get(..hint_start).unwrap_or(""));
+    if let Some(target) = remainder.strip_prefix("to process ") {
+        out.push_str("; cannot process ");
+        out.push_str(target);
+    } else if !remainder.is_empty() {
+        out.push_str("; ");
+        out.push_str(remainder);
+    }
+    out
+}
+
+/// Character set that ends a path token inside a human-readable reason.
+const PATH_DELIMITERS: [char; 10] = ['\'', '"', ' ', '\t', '\n', '\r', ',', ';', '(', ')'];
+
+/// Replaces internal staging/cache paths with their final path component.
+fn collapse_internal_paths(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let mut token_start: Option<usize> = None;
+    for (index, ch) in reason.char_indices() {
+        if PATH_DELIMITERS.contains(&ch) {
+            if let Some(start) = token_start.take() {
+                push_sanitized_token(&mut out, reason.get(start..index).unwrap_or(""));
+            }
+            out.push(ch);
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        push_sanitized_token(&mut out, reason.get(start..).unwrap_or(""));
+    }
+    out
+}
+
+fn push_sanitized_token(out: &mut String, token: &str) {
+    match internal_path_name(token) {
+        Some(name) => out.push_str(name),
+        None => out.push_str(token),
+    }
+}
+
+/// Returns the user-visible name when `token` is an internal staging or
+/// Android-private path, and `None` for ordinary words.
+///
+/// Only paths the app itself created are redacted: the staging directory and
+/// Android's private `/data/user/` or `/data/data/` app storage. A user-chosen
+/// path that merely contains a `cache` component stays fully visible.
+fn internal_path_name(token: &str) -> Option<&str> {
+    if let Some(tail) = staging_tail(token) {
+        let name = tail
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or(tail);
+        // Staging files are named `input-<user name>` / `output-<user name>`;
+        // show the name the user actually chose.
+        let display = name
+            .strip_prefix("input-")
+            .or_else(|| name.strip_prefix("output-"))
+            .unwrap_or(name);
+        return (!display.is_empty()).then_some(display);
+    }
+    if token.starts_with("/data/user/") || token.starts_with("/data/data/") {
+        return last_path_segment(token);
+    }
+    None
+}
+
+/// Returns the path after a complete `fastconv-staging` directory component.
+///
+/// A filename such as `my-fastconv-staging-notes.png` merely contains the
+/// text, so it must not be treated as an internal staging path.
+fn staging_tail(token: &str) -> Option<&str> {
+    const COMPONENT: &str = "fastconv-staging";
+    token.match_indices(COMPONENT).find_map(|(index, _)| {
+        let starts_component = index == 0 || token.get(..index)?.ends_with('/');
+        let end = index.checked_add(COMPONENT.len())?;
+        let tail = token.get(end..)?;
+        let ends_component = tail.is_empty() || tail.starts_with('/');
+        (starts_component && ends_component).then_some(tail)
+    })
+}
+
+fn last_path_segment(token: &str) -> Option<&str> {
+    let segment = token.trim_end_matches('/').rsplit('/').next()?;
+    (!segment.is_empty()).then_some(segment)
+}
+
 impl From<DomainError> for FfiError {
     fn from(err: DomainError) -> Self {
         match &err {
@@ -103,10 +228,10 @@ impl From<DomainError> for FfiError {
             | DomainError::UnsupportedImagePipeline { .. }
             | DomainError::UnsupportedAudioPipeline { .. }
             | DomainError::UnsupportedStackBackend { .. } => Self::Unsupported {
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
             _ => Self::InvalidArgument {
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
         }
     }
@@ -115,7 +240,7 @@ impl From<DomainError> for FfiError {
 impl From<fastconv_domain::FilterError> for FfiError {
     fn from(err: fastconv_domain::FilterError) -> Self {
         Self::InvalidArgument {
-            reason: err.to_string(),
+            reason: sanitize_reason(&err.to_string()),
         }
     }
 }
@@ -123,7 +248,7 @@ impl From<fastconv_domain::FilterError> for FfiError {
 impl From<fastconv_filters::FilterValidationError> for FfiError {
     fn from(err: fastconv_filters::FilterValidationError) -> Self {
         Self::InvalidArgument {
-            reason: err.to_string(),
+            reason: sanitize_reason(&err.to_string()),
         }
     }
 }
@@ -133,13 +258,13 @@ impl From<fastconv_probe::ProbeError> for FfiError {
         match &err {
             fastconv_probe::ProbeError::FeatureDisabled { feature, .. } => Self::FeatureDisabled {
                 feature: (*feature).to_owned(),
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
             // Keep the domain classification: an unsupported pipeline is not a
             // malformed argument just because probe wrapped it.
             fastconv_probe::ProbeError::InvalidDomain(domain) => Self::from(domain.clone()),
             _ => Self::Probe {
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
         }
     }
@@ -151,13 +276,13 @@ impl From<PipelineError> for FfiError {
             PipelineError::Cancelled => Self::Cancelled,
             PipelineError::FeatureDisabled { feature, .. } => Self::FeatureDisabled {
                 feature: (*feature).to_owned(),
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
             PipelineError::BackendNotImplemented(_) => Self::Unsupported {
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
             _ => Self::Pipeline {
-                reason: err.to_string(),
+                reason: sanitize_reason(&err.to_string()),
             },
         }
     }
@@ -166,7 +291,7 @@ impl From<PipelineError> for FfiError {
 impl From<std::io::Error> for FfiError {
     fn from(err: std::io::Error) -> Self {
         Self::Io {
-            reason: err.to_string(),
+            reason: sanitize_reason(&err.to_string()),
         }
     }
 }
@@ -636,6 +761,10 @@ pub struct FfiMediaInfo {
     pub streams: u32,
     pub width: u32,
     pub height: u32,
+    /// First video stream's codec label, when the container has one.
+    pub video_codec: Option<String>,
+    /// Audio format/codec label, when the file carries audio.
+    pub audio_codec: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,6 +772,60 @@ enum MediaFamily {
     Image,
     Audio,
     Video,
+}
+
+/// Geometry and codec labels of the first video and audio streams.
+fn stream_summary(
+    streams: &[fastconv_domain::VideoStreamInfo],
+) -> (u32, u32, Option<String>, Option<String>) {
+    let mut width = 0;
+    let mut height = 0;
+    let mut video_codec = None;
+    let mut audio_codec = None;
+    for stream in streams {
+        match stream.kind() {
+            fastconv_domain::VideoStreamKind::Video => {
+                video_codec.get_or_insert_with(|| stream.codec().to_string());
+                if width == 0
+                    && height == 0
+                    && let (Some(w), Some(h)) = (stream.width(), stream.height())
+                {
+                    width = w.get();
+                    height = h.get();
+                }
+            }
+            fastconv_domain::VideoStreamKind::Audio => {
+                audio_codec.get_or_insert_with(|| stream.codec().to_string());
+            }
+            _ => {}
+        }
+    }
+    (width, height, video_codec, audio_codec)
+}
+
+/// Codec label for a probed audio track. PCM containers describe the exact
+/// sample layout; compressed formats use their container/codec label.
+fn audio_codec_label(
+    format: fastconv_domain::AudioInputFormat,
+    stream: fastconv_domain::AudioStreamInfo,
+) -> String {
+    let bits = stream.bits_per_sample().map_or(16, NonZeroU16::get);
+    match format {
+        fastconv_domain::AudioInputFormat::Wav => match stream.sample_format() {
+            fastconv_domain::AudioSampleFormat::Float => format!("pcm_f{bits}le"),
+            // WAV stores 8-bit PCM unsigned; wider integer PCM is signed.
+            fastconv_domain::AudioSampleFormat::Int if bits == 8 => "pcm_u8".to_owned(),
+            fastconv_domain::AudioSampleFormat::Int => format!("pcm_s{bits}le"),
+        },
+        // AIFF is big-endian by default but AIFF-C can signal little-endian
+        // PCM, and the stream metadata carries no byte order: use a
+        // non-specific label instead of claiming one.
+        fastconv_domain::AudioInputFormat::Aiff => match stream.sample_format() {
+            fastconv_domain::AudioSampleFormat::Float => format!("pcm_f{bits}"),
+            fastconv_domain::AudioSampleFormat::Int => format!("pcm_s{bits}"),
+        },
+        other => other.to_string(),
+    }
 }
 
 fn media_family(label: &str) -> MediaFamily {
@@ -684,6 +867,8 @@ pub fn probe_media(endpoint: FfiMediaEndpoint) -> Result<FfiMediaInfo, FfiError>
                     streams: 1,
                     width: probed.dimensions.width().get(),
                     height: probed.dimensions.height().get(),
+                    video_codec: None,
+                    audio_codec: None,
                 })
             }
             MediaFamily::Audio => {
@@ -694,16 +879,21 @@ pub fn probe_media(endpoint: FfiMediaEndpoint) -> Result<FfiMediaInfo, FfiError>
                     streams: 1,
                     width: 0,
                     height: 0,
+                    video_codec: None,
+                    audio_codec: Some(audio_codec_label(probed.format, probed.stream)),
                 })
             }
             MediaFamily::Video => {
                 let probed = fastconv_probe::probe_video_fd(&mut input)?;
+                let (width, height, video_codec, audio_codec) = stream_summary(&probed.streams);
                 Ok(FfiMediaInfo {
                     kind: "video".to_owned(),
                     format: probed.format.to_string(),
                     streams: u32::try_from(probed.streams.len()).unwrap_or(u32::MAX),
-                    width: 0,
-                    height: 0,
+                    width,
+                    height,
+                    video_codec,
+                    audio_codec,
                 })
             }
         };
@@ -718,6 +908,8 @@ pub fn probe_media(endpoint: FfiMediaEndpoint) -> Result<FfiMediaInfo, FfiError>
                 streams: 1,
                 width: probed.dimensions.width().get(),
                 height: probed.dimensions.height().get(),
+                video_codec: None,
+                audio_codec: None,
             })
         }
         MediaFamily::Audio => {
@@ -728,16 +920,21 @@ pub fn probe_media(endpoint: FfiMediaEndpoint) -> Result<FfiMediaInfo, FfiError>
                 streams: 1,
                 width: 0,
                 height: 0,
+                video_codec: None,
+                audio_codec: Some(audio_codec_label(probed.format, probed.stream)),
             })
         }
         MediaFamily::Video => {
             let probed = fastconv_probe::probe_video(Path::new(&label))?;
+            let (width, height, video_codec, audio_codec) = stream_summary(&probed.streams);
             Ok(FfiMediaInfo {
                 kind: "video".to_owned(),
                 format: probed.format.to_string(),
                 streams: u32::try_from(probed.streams.len()).unwrap_or(u32::MAX),
-                width: 0,
-                height: 0,
+                width,
+                height,
+                video_codec,
+                audio_codec,
             })
         }
     }
@@ -1510,6 +1707,20 @@ mod tests {
     }
 
     #[test]
+    fn staging_redaction_matches_a_complete_directory_component() {
+        use super::{collapse_internal_paths, internal_path_name};
+        assert_eq!(
+            internal_path_name("/cache/fastconv-staging/input-holiday.mp4"),
+            Some("holiday.mp4")
+        );
+        assert_eq!(internal_path_name("my-fastconv-staging-notes.png"), None);
+        assert_eq!(
+            collapse_internal_paths("open '/tmp/fastconv-staging/output-clip.mkv' failed"),
+            "open 'clip.mkv' failed"
+        );
+    }
+
+    #[test]
     fn codec_geometry_matches_storage_limits() {
         use fastconv_domain::VideoCodec;
         assert_eq!(super::codec_geometry(VideoCodec::H264), (2, 65_535));
@@ -1681,5 +1892,73 @@ mod tests {
         fn is_cancelled(&self) -> bool {
             self.0.is_cancelled()
         }
+    }
+
+    #[test]
+    fn reasons_drop_cargo_feature_hints_but_keep_the_target_path() {
+        let reason = super::sanitize_reason(
+            "H.264 support is not compiled into this build of fastconv; \
+             rebuild with the 'video-cpu-h264-dec' feature to process '/tmp/clip.mp4'",
+        );
+        assert_eq!(
+            reason,
+            "H.264 support is not compiled into this build of fastconv; \
+             cannot process '/tmp/clip.mp4'"
+        );
+        assert!(!reason.contains("video-cpu-h264-dec"));
+        // Unrelated reasons pass through byte-for-byte.
+        assert_eq!(super::sanitize_reason("plain reason"), "plain reason");
+    }
+
+    #[test]
+    fn reasons_collapse_staging_and_cache_paths_to_the_file_name() {
+        assert_eq!(
+            super::sanitize_reason(
+                "failed to open '/data/user/0/com.fastconv/cache/fastconv-staging/job-42/input-clip.mp4'"
+            ),
+            "failed to open 'clip.mp4'"
+        );
+        assert_eq!(
+            super::sanitize_reason("io error: /data/user/0/com.fastconv/cache/out.png missing"),
+            "io error: out.png missing"
+        );
+        assert_eq!(
+            super::sanitize_reason("io error: /data/data/com.fastconv/files/out.png missing"),
+            "io error: out.png missing"
+        );
+        // An ordinary absolute path is user-chosen and must stay visible, even
+        // when it happens to contain a `cache` directory.
+        assert_eq!(
+            super::sanitize_reason("cannot read /home/user/movie.mp4"),
+            "cannot read /home/user/movie.mp4"
+        );
+        assert_eq!(
+            super::sanitize_reason("cannot read /home/user/cache/movie.mp4"),
+            "cannot read /home/user/cache/movie.mp4"
+        );
+    }
+
+    #[test]
+    fn feature_disabled_errors_keep_the_machine_readable_feature() -> Result<(), FfiError> {
+        let err = FfiError::from(fastconv_pipeline::PipelineError::FeatureDisabled {
+            path: Path::new("/tmp/clip.mp4").to_path_buf(),
+            component: "H.264 decoding",
+            feature: "video-cpu-h264-dec",
+        });
+        let (feature, reason) = match err {
+            FfiError::FeatureDisabled { feature, reason } => (feature, reason),
+            other => {
+                return Err(FfiError::InvalidArgument {
+                    reason: format!("expected FeatureDisabled, got {other:?}"),
+                });
+            }
+        };
+        assert_eq!(feature, "video-cpu-h264-dec");
+        assert!(!reason.contains("video-cpu-h264-dec"));
+        assert!(
+            reason.contains("cannot process '/tmp/clip.mp4'"),
+            "{reason}"
+        );
+        Ok(())
     }
 }

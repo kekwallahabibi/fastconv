@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 27+: light navigation-bar icons attribute for the light surface. -->
+    <style name="Theme.Fastconv" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/fastconv_window_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

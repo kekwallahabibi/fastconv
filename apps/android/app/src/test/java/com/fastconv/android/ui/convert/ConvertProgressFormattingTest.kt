@@ -19,7 +19,7 @@ class ConvertProgressFormattingTest {
         uri = "content://doc/job",
         displayName = "clip.mp4",
         kind = kind,
-        probe = ProbeState.Ready,
+        probe = ProbeState.Ready(),
         targetFormat = "mp4",
         status = status,
         progress = ConversionProgress(completed, total),
@@ -70,6 +70,16 @@ class ConvertProgressFormattingTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun `failed and cancelled jobs always render zero progress`() {
+        val failed = job(JobStatus.FAILED, completed = 3uL, total = 5uL)
+        assertEquals(0f, failed.displayProgressFraction(), 0.0f)
+        val cancelled = job(JobStatus.CANCELLED, completed = 3uL, total = 5uL)
+        assertEquals(0f, cancelled.displayProgressFraction(), 0.0f)
+        assertEquals(1f, job(JobStatus.COMPLETED, completed = 3uL, total = 5uL).displayProgressFraction(), 0.0f)
+        assertEquals(0.6f, job(JobStatus.RUNNING, completed = 3uL, total = 5uL).displayProgressFraction(), 0.001f)
     }
 
     @Test

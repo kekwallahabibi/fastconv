@@ -2082,16 +2082,11 @@ mod streaming {
     /// signature `FnMut(&mut [u8], usize)`. It supplies the destination buffer and
     /// pitch; the closure writes one NV12 frame directly into it. Returning `Err`
     /// from the callback aborts decoding immediately.
-    // One branch per codec keeps decode-order and timestamp handling explicit.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one explicit decode branch per supported codec"
-    )]
     pub(crate) fn decode_video_track_streaming<F>(
         path: &Path,
         track: &ContainerTrack,
         packets: &[ContainerPacket],
-        mut on_frame: F,
+        on_frame: F,
     ) -> Result<(), PipelineError>
     where
         F: FnMut(
@@ -2099,6 +2094,34 @@ mod streaming {
             &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
         ) -> Result<(), PipelineError>,
     {
+        decode_video_track_streaming_with_cancel(path, track, packets, on_frame, &|| false)
+    }
+
+    /// [`decode_video_track_streaming`] with a cancellation predicate. Backends
+    /// that can wait for output without delivering a frame (the Android
+    /// `MediaCodec` drain) check it between polls; other decoders only observe
+    /// it through the frame callback.
+    // One branch per codec keeps decode-order and timestamp handling explicit.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one explicit decode branch per supported codec"
+    )]
+    pub(crate) fn decode_video_track_streaming_with_cancel<F>(
+        path: &Path,
+        track: &ContainerTrack,
+        packets: &[ContainerPacket],
+        mut on_frame: F,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), PipelineError>
+    where
+        F: FnMut(
+            DecodedFrameInfo,
+            &mut dyn FnMut(&mut [u8], usize) -> Result<(), PipelineError>,
+        ) -> Result<(), PipelineError>,
+    {
+        if cancel() {
+            return Err(PipelineError::Cancelled);
+        }
         let ordered = decode_order(packets);
         // Derive the source colour description once per track. Frames whose
         // decoder signals its own colour (AV1) keep that; everything else gets
@@ -2115,12 +2138,64 @@ mod streaming {
         match track.codec {
             #[cfg(feature = "video-cpu-h264-dec")]
             VideoCodec::H264 => stream_h264(path, track, &ordered, &mut deliver),
+            #[cfg(all(
+                not(feature = "video-cpu-h264-dec"),
+                target_os = "android",
+                feature = "mediacodec"
+            ))]
+            VideoCodec::H264 => crate::gpu::mediacodec::decode_video_track_mediacodec_streaming(
+                path,
+                track,
+                &ordered,
+                packets,
+                &mut deliver,
+                cancel,
+            ),
             #[cfg(feature = "video-cpu-h265-dec")]
             VideoCodec::Hevc => stream_hevc(path, track, &ordered, packets, &mut deliver),
+            #[cfg(all(
+                not(feature = "video-cpu-h265-dec"),
+                target_os = "android",
+                feature = "mediacodec"
+            ))]
+            VideoCodec::Hevc => crate::gpu::mediacodec::decode_video_track_mediacodec_streaming(
+                path,
+                track,
+                &ordered,
+                packets,
+                &mut deliver,
+                cancel,
+            ),
             #[cfg(feature = "video-cpu-av1-dec")]
             VideoCodec::Av1 => stream_av1(path, &ordered, packets, &mut deliver),
+            #[cfg(all(
+                not(feature = "video-cpu-av1-dec"),
+                target_os = "android",
+                feature = "mediacodec"
+            ))]
+            VideoCodec::Av1 => crate::gpu::mediacodec::decode_video_track_mediacodec_streaming(
+                path,
+                track,
+                &ordered,
+                packets,
+                &mut deliver,
+                cancel,
+            ),
             #[cfg(feature = "video-cpu-vp9-dec")]
             VideoCodec::Vp9 => stream_vp9(path, &ordered, packets, &mut deliver),
+            #[cfg(all(
+                not(feature = "video-cpu-vp9-dec"),
+                target_os = "android",
+                feature = "mediacodec"
+            ))]
+            VideoCodec::Vp9 => crate::gpu::mediacodec::decode_video_track_mediacodec_streaming(
+                path,
+                track,
+                &ordered,
+                packets,
+                &mut deliver,
+                cancel,
+            ),
             VideoCodec::Mjpeg => stream_mjpeg(path, &ordered, &mut deliver),
             VideoCodec::Gif => {
                 crate::video_anim::decode_gif_frames_streaming_nv12(path, |info, pack| {
@@ -2209,13 +2284,25 @@ mod streaming {
                     )
                 })
             }
-            #[cfg(not(feature = "video-cpu-h264-dec"))]
+            #[cfg(all(
+                not(feature = "video-cpu-h264-dec"),
+                not(all(target_os = "android", feature = "mediacodec"))
+            ))]
             VideoCodec::H264 => Err(disabled_video_codec(path, VideoCodec::H264)),
-            #[cfg(not(feature = "video-cpu-h265-dec"))]
+            #[cfg(all(
+                not(feature = "video-cpu-h265-dec"),
+                not(all(target_os = "android", feature = "mediacodec"))
+            ))]
             VideoCodec::Hevc => Err(disabled_video_codec(path, VideoCodec::Hevc)),
-            #[cfg(not(feature = "video-cpu-av1-dec"))]
+            #[cfg(all(
+                not(feature = "video-cpu-av1-dec"),
+                not(all(target_os = "android", feature = "mediacodec"))
+            ))]
             VideoCodec::Av1 => Err(disabled_video_codec(path, VideoCodec::Av1)),
-            #[cfg(not(feature = "video-cpu-vp9-dec"))]
+            #[cfg(all(
+                not(feature = "video-cpu-vp9-dec"),
+                not(all(target_os = "android", feature = "mediacodec"))
+            ))]
             VideoCodec::Vp9 => Err(disabled_video_codec(path, VideoCodec::Vp9)),
             #[cfg(not(feature = "img-jxl"))]
             VideoCodec::Jxl => Err(disabled_video_codec(path, VideoCodec::Jxl)),
@@ -2236,6 +2323,7 @@ mod streaming {
         track: &ContainerTrack,
         packets: &[ContainerPacket],
         mut on_frame: F,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<()>, PipelineError>
     where
         F: FnMut(
@@ -2254,7 +2342,7 @@ mod streaming {
                     }
                 }
             };
-        match decode_video_track_streaming(path, track, packets, wrapped) {
+        match decode_video_track_streaming_with_cancel(path, track, packets, wrapped, cancel) {
             Ok(()) => Ok(ControlFlow::Continue(())),
             Err(PipelineError::DecodeFailed { reason, .. })
                 if stopped && reason == crate::video_anim::FRAMES_EARLY_STOP =>
@@ -2321,7 +2409,8 @@ fn source_color(track: &ContainerTrack, packets: &[&ContainerPacket]) -> YuvColo
 )]
 pub(crate) use streaming::estimate_video_fps_from_packets;
 pub(crate) use streaming::{
-    decode_video_track_streaming, decode_video_track_streaming_ctrl, nv12_buffer_len,
+    decode_video_track_streaming, decode_video_track_streaming_ctrl,
+    decode_video_track_streaming_with_cancel, nv12_buffer_len,
 };
 
 /// Keeps the reusable scratch planes exactly sized to the current frame. A

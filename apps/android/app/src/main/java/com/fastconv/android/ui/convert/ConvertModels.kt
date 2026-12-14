@@ -35,7 +35,15 @@ sealed interface ProbeState {
 
     data object Probing : ProbeState
 
-    data object Ready : ProbeState
+    /**
+     * Probe succeeded; carries the source stream codecs from `FfiMediaInfo`
+     * so defaults and preflight never have to guess from the container name.
+     * Both labels are null when the container exposes no stream codec.
+     */
+    data class Ready(
+        val videoCodec: String? = null,
+        val audioCodec: String? = null,
+    ) : ProbeState
 
     data class Failed(val reason: String) : ProbeState
 }
@@ -66,6 +74,10 @@ data class ConvertJob(
     val displayName: String,
     val kind: MediaKind? = null,
     val sourceFormat: String? = null,
+    /** First video stream codec from the probe, when the container has one. */
+    val videoCodec: String? = null,
+    /** Audio format/codec from the probe, when the file carries audio. */
+    val audioCodec: String? = null,
     val width: UInt = 0u,
     val height: UInt = 0u,
     val streams: UInt = 0u,
@@ -93,14 +105,30 @@ data class ConvertJob(
 
     val isProbeReady: Boolean get() = probe is ProbeState.Ready
 
+    /**
+     * Status the card must show. A failed probe is a failure even though the
+     * batch never touched the job: it must never read "Queued", its target is
+     * locked and it counts toward the failed files.
+     */
+    val displayStatus: JobStatus
+        get() = if (probe is ProbeState.Failed && !status.isActive) JobStatus.FAILED else status
+
     /** One-line probe summary: kind, format, resolution and stream count. */
     fun metadataLabel(): String = when (probe) {
         ProbeState.Pending -> "Waiting to read media"
         ProbeState.Probing -> "Reading media…"
         is ProbeState.Failed -> probe.reason
-        ProbeState.Ready -> listOfNotNull(
+        is ProbeState.Ready -> listOfNotNull(
             kind?.label,
             sourceFormat?.uppercase()?.takeIf { it.isNotBlank() },
+            videoCodec?.uppercase()?.takeIf {
+                it.isNotBlank() && !it.equals(sourceFormat, true)
+            },
+            audioCodec?.uppercase()?.takeIf {
+                it.isNotBlank() &&
+                    !it.equals(sourceFormat, true) &&
+                    !it.equals(videoCodec, true)
+            },
             if (hasResolution) "$width × $height" else null,
             if (streams > 0u) "$streams stream${if (streams == 1u) "" else "s"}" else null,
         ).joinToString(" · ")
@@ -114,7 +142,7 @@ data class ConvertJob(
      * percentage is only produced when at least one unit of work completed and
      * the total is known, and it is clamped to `1..100`.
      */
-    fun statusLabel(): String = when (status) {
+    fun statusLabel(): String = when (displayStatus) {
         JobStatus.QUEUED -> "Queued"
         JobStatus.STAGING -> "Preparing…"
         JobStatus.RUNNING -> {
@@ -240,7 +268,9 @@ data class ConvertScreenState(
             visibleFiles = visibleJobs.size,
             activeFiles = activeJobs.size,
             runningPercent = runningPercent,
-            failedFiles = jobs.count { it.status == JobStatus.FAILED },
+            // Probe failures count as failed files too: they are visible
+            // failures, not queued work.
+            failedFiles = jobs.count { it.displayStatus == JobStatus.FAILED },
             completedFiles = jobs.count { it.status == JobStatus.COMPLETED },
         )
 
@@ -250,6 +280,9 @@ data class ConvertScreenState(
             jobs.any { it.status == JobStatus.QUEUED && it.isProbeReady }
 
     val canCancel: Boolean get() = batch != ConvertBatchState.IDLE || activeJobs.isNotEmpty()
+
+    /** Dock pills and job targets lock while a batch snapshot is running. */
+    val controlsEnabled: Boolean get() = !canCancel
 
     /** Primary dock segment text. */
     val primaryActionLabel: String
@@ -289,11 +322,26 @@ fun ConvertJob.withProbe(info: FfiMediaInfo, targetFormat: String?): ConvertJob 
         copy(
             kind = kind,
             sourceFormat = info.format,
+            videoCodec = info.videoCodec?.trim()?.takeIf { it.isNotEmpty() },
+            audioCodec = info.audioCodec?.trim()?.takeIf { it.isNotEmpty() },
             width = info.width,
             height = info.height,
             streams = info.streams,
-            probe = ProbeState.Ready,
+            probe = ProbeState.Ready(
+                videoCodec = info.videoCodec?.trim()?.takeIf { it.isNotEmpty() },
+                audioCodec = info.audioCodec?.trim()?.takeIf { it.isNotEmpty() },
+            ),
             targetFormat = targetFormat,
         )
     }
+}
+
+/**
+ * Progress a job card may render: failed/cancelled jobs show exactly `0f`
+ * (never their last ~60% as a red wavy bar), completed jobs show `1f`.
+ */
+fun ConvertJob.displayProgressFraction(): Float = when (status) {
+    JobStatus.COMPLETED -> 1f
+    JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.QUEUED -> 0f
+    JobStatus.STAGING, JobStatus.RUNNING, JobStatus.COMMITTING -> progress.fraction ?: 0f
 }

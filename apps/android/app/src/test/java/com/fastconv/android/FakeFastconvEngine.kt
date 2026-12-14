@@ -49,6 +49,8 @@ class FakeFastconvEngine(
         streams = 1u,
         width = 16u,
         height = 16u,
+        videoCodec = null,
+        audioCodec = null,
     ),
     var failure: FastconvFailure? = null,
     /** Failure thrown by the hardware/capability probes (settings card tests). */

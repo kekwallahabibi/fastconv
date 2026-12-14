@@ -15,11 +15,15 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemeSettings
 import com.fastconv.android.ui.theme.DarkSemanticColors
@@ -86,13 +90,47 @@ private fun FastconvThemeBody(
     val baseSemanticColors = if (resolved.effectiveDark) DarkSemanticColors else LightSemanticColors
     // Dynamic schemes own the error roles, so keep the semantic error tokens in
     // sync with whatever color scheme is actually active.
-    val semanticColors = remember(baseSemanticColors, colorScheme) {
-        baseSemanticColors.copy(
+    val semanticColors = remember(baseSemanticColors, colorScheme, themeSettings.mode) {
+        val synced = baseSemanticColors.copy(
             error = colorScheme.error,
             onError = colorScheme.onError,
             errorContainer = colorScheme.errorContainer,
             onErrorContainer = colorScheme.onErrorContainer,
         )
+        if (themeSettings.mode == ThemeMode.DYNAMIC) {
+            // The fixed brand success/warning hues can clash with an arbitrary
+            // Material You palette; blend them toward the dynamic roles so
+            // badges, banners and progress colors read as one scheme while
+            // still keeping their green/amber intent.
+            synced.copy(
+                success = lerp(synced.success, colorScheme.primary, DYNAMIC_SEMANTIC_BLEND),
+                onSuccess = lerp(synced.onSuccess, colorScheme.onPrimary, DYNAMIC_SEMANTIC_BLEND),
+                successContainer = lerp(
+                    synced.successContainer,
+                    colorScheme.primaryContainer,
+                    DYNAMIC_SEMANTIC_BLEND,
+                ),
+                onSuccessContainer = lerp(
+                    synced.onSuccessContainer,
+                    colorScheme.onPrimaryContainer,
+                    DYNAMIC_SEMANTIC_BLEND,
+                ),
+                warning = lerp(synced.warning, colorScheme.tertiary, DYNAMIC_SEMANTIC_BLEND),
+                onWarning = lerp(synced.onWarning, colorScheme.onTertiary, DYNAMIC_SEMANTIC_BLEND),
+                warningContainer = lerp(
+                    synced.warningContainer,
+                    colorScheme.tertiaryContainer,
+                    DYNAMIC_SEMANTIC_BLEND,
+                ),
+                onWarningContainer = lerp(
+                    synced.onWarningContainer,
+                    colorScheme.onTertiaryContainer,
+                    DYNAMIC_SEMANTIC_BLEND,
+                ),
+            )
+        } else {
+            synced
+        }
     }
     val shapes = remember { ExpressiveShapes.Default }
     val typography = remember { ExpressiveTypography.Default }
@@ -104,11 +142,26 @@ private fun FastconvThemeBody(
     // light<->dark transition the target's icon style would sit on the old
     // background for a frame (white icons on white, or the reverse).
     val displayedDark = colorScheme.background.luminance() < 0.5f
+    val view = LocalView.current
+    val window = activity?.window
     SideEffect {
         activity?.enableEdgeToEdge(
             statusBarStyle = systemBarStyle(displayedDark),
             navigationBarStyle = systemBarStyle(displayedDark),
         )
+    }
+    // enableEdgeToEdge() alone does not survive every configuration change
+    // (font scale, rotation recreating the Activity): re-assert the icon
+    // appearance explicitly whenever the displayed scheme or the view changes,
+    // so status/navigation icons can never end up white-on-white.
+    DisposableEffect(displayedDark, view, window) {
+        if (window != null) {
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !displayedDark
+                isAppearanceLightNavigationBars = !displayedDark
+            }
+        }
+        onDispose { }
     }
 
     CompositionLocalProvider(
@@ -163,3 +216,6 @@ private tailrec fun Context.findComponentActivity(): ComponentActivity? = when (
     is ContextWrapper -> baseContext.findComponentActivity()
     else -> null
 }
+
+/** How far Dynamic mode pulls the fixed semantic hues toward the You palette. */
+private const val DYNAMIC_SEMANTIC_BLEND = 0.35f

@@ -60,9 +60,15 @@ sealed interface StackValidationIssue {
     data class FxInvalid(val issue: FxValidationIssue) : StackValidationIssue
 }
 
-/** The codec the native planner resolves when none is chosen. */
-private fun defaultVideoCodec(format: String?): String =
-    if (format != null && format.contains("webm", ignoreCase = true)) "vp9" else "h264"
+/**
+ * The codec the native planner resolves when none is chosen: the first
+ * compiled codec the container can carry. The `h264`/`vp9` literals survive
+ * only as the name reported for a container with no compatible encoder at
+ * all, so the dead end is reported instead of silently assumed away.
+ */
+private fun defaultVideoCodec(format: String?, capabilities: FfiCompiledCapabilities): String =
+    OptionsDraft.firstCompatibleVideoCodec(format, capabilities)
+        ?: if (format != null && format.contains("webm", ignoreCase = true)) "vp9" else "h264"
 
 /** One-line explanation rendered next to the Start button. */
 val StackValidationIssue.message: String
@@ -112,6 +118,13 @@ data class StackOptions(
     fun effectiveLoopCount(capabilities: FfiCompiledCapabilities): UShort? =
         if (isAnimation(capabilities)) loop.loopCount else null
 
+    /**
+     * The codec a request actually sends: null for animation targets, the
+     * explicit choice otherwise, or the same planner default validation checks.
+     */
+    fun effectiveVideoCodec(capabilities: FfiCompiledCapabilities): String? =
+        if (isAnimation(capabilities)) null else vcodec ?: defaultVideoCodec(format, capabilities)
+
     fun validationIssues(
         capabilities: FfiCompiledCapabilities,
         hasSources: Boolean,
@@ -130,17 +143,21 @@ data class StackOptions(
         // Animation targets are CPU-encoded and ignore the codec entirely; a
         // stale hidden codec must not block Start with no way to clear it.
         if (!isAnimation(capabilities)) {
-            // A null codec is resolved by the native planner to the
-            // container's default, so validate that codec too.
-            val effective = vcodec ?: defaultVideoCodec(current)
-            if (capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }) {
-                add(StackValidationIssue.CodecUnsupported(effective))
-            } else if (
-                current != null &&
-                effective.lowercase() !in OptionsDraft.videoCodecsFor(setOf(current))
-            ) {
-                // e.g. MP4 cannot carry MJPEG even though the CPU encoder exists.
-                add(StackValidationIssue.CodecUnsupportedForContainer(effective, current))
+            // A null codec resolves to the first compiled codec the container
+            // can carry, so validate the same effective codec the request sends
+            // (never a hardcoded h264 that a slim build may not compile).
+            effectiveVideoCodec(capabilities)?.let { effective ->
+                if (
+                    capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }
+                ) {
+                    add(StackValidationIssue.CodecUnsupported(effective))
+                } else if (
+                    current != null &&
+                    effective.lowercase() !in OptionsDraft.videoCodecsFor(setOf(current))
+                ) {
+                    // e.g. MP4 cannot carry MJPEG even though the CPU encoder exists.
+                    add(StackValidationIssue.CodecUnsupportedForContainer(effective, current))
+                }
             }
         }
         when {
@@ -174,6 +191,9 @@ data class StackScreenState(
         get() = items.isNotEmpty() && target != null && issues.isEmpty() && !run.isRunning
 
     val canCancel: Boolean get() = run.isRunning
+
+    /** Form controls lock while a run owns the workspace. */
+    val controlsEnabled: Boolean get() = !run.isRunning
 
     val progressFraction: Float?
         get() = (run as? WorkspaceRunState.Running)?.progress?.fraction

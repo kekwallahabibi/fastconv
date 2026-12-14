@@ -94,17 +94,27 @@ class ConvertQueueStoreTest {
         assertTrue(
             store.markProbed(
                 "a",
-                testMediaInfo(kind = "video", format = "mp4", streams = 3u, width = 1920u, height = 1080u),
+                testMediaInfo(
+                    kind = "video",
+                    format = "mp4",
+                    streams = 3u,
+                    width = 1920u,
+                    height = 1080u,
+                    videoCodec = "h264",
+                    audioCodec = "aac",
+                ),
                 targetFormat = "mkv",
             ),
         )
         val probed = store.current.job("a")
         assertEquals(MediaKind.VIDEO, probed?.kind)
         assertEquals("mp4", probed?.sourceFormat)
+        assertEquals("h264", probed?.videoCodec)
+        assertEquals("aac", probed?.audioCodec)
+        assertEquals(ProbeState.Ready("h264", "aac"), probed?.probe)
         assertEquals(1920u, probed?.width)
         assertEquals(1080u, probed?.height)
         assertEquals(3u, probed?.streams)
-        assertEquals(ProbeState.Ready, probed?.probe)
         assertEquals("mkv", probed?.targetFormat)
         assertTrue(probed?.hasResolution == true)
     }

@@ -1709,6 +1709,10 @@ fn decode_animation<O: ExecutionObserver>(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear demux-decode-emit flow keeps the shared emitter borrows in one scope"
+)]
 fn decode_video<O: ExecutionObserver>(
     source: &Path,
     container: VideoContainerFormat,
@@ -1761,70 +1765,80 @@ fn decode_video<O: ExecutionObserver>(
     let is_mjpeg = track.codec == VideoCodec::Mjpeg;
     let pool = emitter.pool;
     let mut mjpeg_rgb_hold: Option<ExternalHold<'_>> = None;
-    decode_video_track_streaming_ctrl(source, &track, &packets, |info, pack| {
-        let index = frame_index;
-        frame_index = frame_index.saturating_add(1);
-        let at_end = emitter.range.end() == Some(index);
-        if emitter.range.is_past_end(index) {
-            return Ok(ControlFlow::Break(()));
-        }
-        if emitter.range.contains(index) {
-            if is_mjpeg {
-                // Padded dimensions are an upper bound on the decoder's RGB
-                // buffer length, so the hold can never under-charge it.
-                let rgb_len = frame_byte_len(info.width, info.height, 3)
-                    .map_err(|err| attach_path(err, source))?;
-                ensure_canvas_hold(pool, source, &mut mjpeg_rgb_hold, rgb_len)?;
+    // Copy the shared observer reference out so the cancellation predicate and
+    // the frame callback can borrow independently.
+    let observer = emitter.observer;
+    decode_video_track_streaming_ctrl(
+        source,
+        &track,
+        &packets,
+        |info, pack| {
+            let index = frame_index;
+            frame_index = frame_index.saturating_add(1);
+            let at_end = emitter.range.end() == Some(index);
+            if emitter.range.is_past_end(index) {
+                return Ok(ControlFlow::Break(()));
             }
-            // MJPEG rounds odd dimensions up to even for NV12. Reserve BOTH
-            // the NV12 scratch and the padded RGB output atomically from the
-            // same pool, convert, compact cropped rows in place, and release
-            // NV12 immediately: no raw-pixel allocation escapes the budget.
-            let padded_rgb = frame_byte_len(info.width, info.height, 3)
-                .map_err(|err| attach_path(err, source))?;
-            let pitch = usize::try_from(info.width).map_err(|_| PipelineError::DecodeFailed {
-                path: source.to_path_buf(),
-                reason: "NV12 pitch overflows usize".to_owned(),
-            })?;
-            let nv12_len = nv12_buffer_len(info.width, info.height, pitch)?;
-            emitter.emit_with_scratch(
-                source,
-                index,
-                info.pts_us,
-                info.width,
-                info.height,
-                DecodedPixelFormat::Rgb8,
-                3,
-                padded_rgb,
-                nv12_len,
-                &mut |dst, nv12, out_width, out_height| {
-                    pack(&mut nv12[..nv12_len], pitch)?;
-                    nv12_to_rgb8_into(
-                        &nv12[..nv12_len],
-                        &mut dst.as_mut_slice()[..padded_rgb],
-                        pitch,
-                        info.width,
-                        info.height,
-                        info.color,
-                    )?;
-                    if (info.width, info.height) != (out_width, out_height) {
-                        let cropped = compact_cropped_rgb(
-                            dst.as_mut_slice(),
+            if emitter.range.contains(index) {
+                if is_mjpeg {
+                    // Padded dimensions are an upper bound on the decoder's RGB
+                    // buffer length, so the hold can never under-charge it.
+                    let rgb_len = frame_byte_len(info.width, info.height, 3)
+                        .map_err(|err| attach_path(err, source))?;
+                    ensure_canvas_hold(pool, source, &mut mjpeg_rgb_hold, rgb_len)?;
+                }
+                // MJPEG rounds odd dimensions up to even for NV12. Reserve BOTH
+                // the NV12 scratch and the padded RGB output atomically from the
+                // same pool, convert, compact cropped rows in place, and release
+                // NV12 immediately: no raw-pixel allocation escapes the budget.
+                let padded_rgb = frame_byte_len(info.width, info.height, 3)
+                    .map_err(|err| attach_path(err, source))?;
+                let pitch =
+                    usize::try_from(info.width).map_err(|_| PipelineError::DecodeFailed {
+                        path: source.to_path_buf(),
+                        reason: "NV12 pitch overflows usize".to_owned(),
+                    })?;
+                let nv12_len = nv12_buffer_len(info.width, info.height, pitch)?;
+                emitter.emit_with_scratch(
+                    source,
+                    index,
+                    info.pts_us,
+                    info.width,
+                    info.height,
+                    DecodedPixelFormat::Rgb8,
+                    3,
+                    padded_rgb,
+                    nv12_len,
+                    &mut |dst, nv12, out_width, out_height| {
+                        pack(&mut nv12[..nv12_len], pitch)?;
+                        nv12_to_rgb8_into(
+                            &nv12[..nv12_len],
+                            &mut dst.as_mut_slice()[..padded_rgb],
+                            pitch,
                             info.width,
-                            out_width,
-                            out_height,
+                            info.height,
+                            info.color,
                         )?;
-                        dst.truncate(cropped);
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-        if at_end {
-            return Ok(ControlFlow::Break(()));
-        }
-        Ok(ControlFlow::Continue(()))
-    })
+                        if (info.width, info.height) != (out_width, out_height) {
+                            let cropped = compact_cropped_rgb(
+                                dst.as_mut_slice(),
+                                info.width,
+                                out_width,
+                                out_height,
+                            )?;
+                            dst.truncate(cropped);
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            if at_end {
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+        &|| observer.is_cancelled(),
+    )
 }
 
 fn run_decode<O: ExecutionObserver>(
@@ -4259,6 +4273,7 @@ mod tests {
                 seen = seen.saturating_add(1);
                 Ok(ControlFlow::Break(()))
             },
+            &|| false,
         )?;
         assert_eq!(seen, 1, "decode must stop at the callback break");
         assert!(matches!(flow, ControlFlow::Break(())));

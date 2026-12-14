@@ -7,18 +7,19 @@
     <string name="conversion_notification_preparing">Preparing…</string>
     <string name="conversion_notification_committing">Saving result…</string>
     <string name="cancel">Cancel</string>
-    <string name="main_title">fastconv</string>
-    <string name="main_subtitle">Rust media conversion engine</string>
-    <string name="main_capabilities">Compiled capabilities</string>
-    <string name="main_hardware">Detected hardware</string>
-    <string name="main_budget">Resource budget</string>
     <string name="main_profile">Profile: %1$s</string>
     <string name="main_cpu">CPU: %1$s (%2$s)</string>
     <string name="main_no_backends">No GPU backends detected</string>
-    <string name="main_worker_budget">Heavy image workers: %1$d</string>
-    <string name="main_scratch_budget">Scratch cap: %1$d MiB</string>
-    <string name="main_loading">Loading native capabilities…</string>
     <string name="main_native_error">Native engine unavailable: %1$s</string>
+    <string name="main_native_retry">Retry</string>
+    <string name="notifications_rationale_title">Allow conversion notifications?</string>
+    <string name="notifications_rationale_body">fastconv shows a progress notification with a Cancel action while a conversion runs in the background. Without permission, conversions still run but no progress is shown.</string>
+    <string name="notifications_rationale_allow">Allow</string>
+    <string name="notifications_rationale_not_now">Not now</string>
+    <string name="notification_permission_denied">Notifications are off. Background conversions still run, but progress and the Cancel action will not be shown.</string>
+    <string name="workspace_start_blocked_busy">Another conversion is already running. Cancel or wait for it to finish first.</string>
+    <string name="workspace_start_failed">The conversion service could not be started. Try again.</string>
+    <string name="options_mediacodec_decode_only">MediaCodec is decode-only in this build</string>
     <string name="expressive_more_options">More options</string>
     <string name="expressive_warning_title">Heads up</string>
     <string name="expressive_dismiss">Dismiss</string>
@@ -30,7 +31,7 @@
     <string name="nav_settings">Settings</string>
 
     <!-- Placeholder workspaces -->
-    <string name="frames_subtitle">Extract still frames or build animations from any video.</string>
+    <string name="frames_subtitle">Extract still frames from a video.</string>
     <string name="stack_subtitle">Layer image sequences into one animation or video.</string>
 
     <!-- Settings workspace -->
@@ -77,7 +78,14 @@
     <!-- Hardware & codecs -->
     <string name="settings_hardware">Hardware &amp; codecs</string>
     <string name="settings_hardware_subtitle">SoC, MediaCodec and the compiled codec matrix</string>
-    <string name="settings_hardware_toggle">Hardware &amp; Codecs</string>
+    <string name="settings_hardware_toggle">Hardware &amp; codecs</string>
+    <string name="settings_hardware_images_in">Images in</string>
+    <string name="settings_hardware_images_out">Images out</string>
+    <string name="settings_hardware_audio_in">Audio in</string>
+    <string name="settings_hardware_audio_out">Audio out</string>
+    <string name="settings_hardware_video_containers">Video containers</string>
+    <string name="settings_hardware_animated_out">Animated out</string>
+    <string name="settings_write_failed">Could not save the setting. Try again.</string>
     <string name="settings_hardware_expand">Expand hardware details</string>
     <string name="settings_hardware_collapse">Collapse hardware details</string>
     <string name="settings_hardware_probing">Probing hardware…</string>
@@ -90,24 +98,27 @@
     <string name="settings_hardware_media_codec_not_detected">MediaCodec is compiled in but no backend was detected on this device.</string>
     <string name="settings_hardware_matrix">Compiled codec matrix</string>
     <string name="settings_hardware_none">None</string>
-    <string name="settings_hardware_codecs">%1$s %2$s</string>
-    <string name="settings_hardware_codecs_empty">%1$s none</string>
+    <string name="settings_hardware_codecs">%1$s: %2$s</string>
+    <string name="settings_hardware_codecs_empty">%1$s: none</string>
 
     <!-- Recent conversions -->
     <string name="settings_history">Recent conversions</string>
-    <string name="settings_history_detail">%1$d entries kept on this device</string>
     <string name="settings_history_open">Open history</string>
     <string name="history_title">Recent conversions</string>
     <string name="history_subtitle">Completed outputs from this device</string>
     <string name="history_empty">Nothing converted yet. Finished conversions appear here.</string>
     <string name="history_clear">Clear all</string>
+    <string name="history_clear_confirm_title">Clear recent conversions?</string>
+    <string name="history_clear_confirm_body">Every history entry is removed from this device. The converted files themselves are not deleted.</string>
+    <string name="history_clear_confirm">Clear</string>
     <string name="history_delete">Delete entry</string>
     <string name="history_saved">Saved %1$d%%</string>
     <string name="history_grew">Grew %1$d%%</string>
+    <string name="history_update_failed">Could not update the history. Try again.</string>
+    <string name="history_outputs_truncated">Showing %1$d of %2$d outputs</string>
 
     <!-- Convert workspace -->
     <string name="convert_status_empty">No media</string>
-    <string name="convert_status_files">%1$d files</string>
     <string name="convert_status_shown">%1$d shown</string>
     <string name="convert_status_percent">%1$d%%</string>
     <string name="convert_status_active">%1$d active</string>
@@ -123,13 +134,14 @@
     <string name="convert_empty_subtitle">Pick files or share them into fastconv; everything stays on this device.</string>
     <string name="convert_add_media">Add media</string>
     <string name="convert_empty_formats">Formats in this build</string>
-    <string name="convert_empty_source_note">Targets are resolved from the compiled engine capabilities, never hard-coded.</string>
+    <string name="convert_empty_source_note">Each file gets a sensible target automatically; tap a file to pick another.</string>
     <string name="convert_no_targets">This build exposes no output formats.</string>
     <string name="convert_filter_empty_title">Nothing here yet</string>
     <string name="convert_filter_empty_subtitle">No %1$s files in the queue.</string>
     <string name="convert_filter_empty_hint">Add media or switch the filter to see the rest of the queue.</string>
     <string name="convert_remove">Remove from queue</string>
     <string name="convert_target_none">Target</string>
+    <string name="convert_start_count">Convert (%1$d)</string>
     <string name="convert_open">Open</string>
     <string name="convert_share">Share</string>
     <string name="convert_share_chooser">Share converted media</string>
@@ -140,6 +152,7 @@
     <string name="convert_output_missing">Choose an output folder to start converting.</string>
     <string name="convert_target_format">Target format</string>
     <string name="convert_target_apply">Apply</string>
+    <string name="convert_choose_target_format">Choose target format</string>
     <string name="convert_target_audio_only">audio only, video is dropped</string>
     <string name="convert_audio_extraction_warning">This target keeps only the audio track. The video stream will be discarded.</string>
     <string name="convert_audio_extraction_screen_warning">Audio will be extracted: the video stream of the selected video files will be dropped.</string>
@@ -160,7 +173,7 @@
     <string name="fx_height">Height</string>
     <string name="fx_crop">Crop</string>
     <string name="fx_pad">Pad</string>
-    <string name="fx_pad_color_hex">Pad colour (hex)</string>
+    <string name="fx_pad_color_hex">Pad color (hex)</string>
     <string name="fx_rotate">Rotate</string>
     <string name="fx_flip_h">Flip H</string>
     <string name="fx_flip_v">Flip V</string>
@@ -194,10 +207,17 @@
     <string name="options_backend_mediacodec">MediaCodec</string>
     <string name="options_mediacodec_unavailable">MediaCodec cannot encode %1$s on this build. Pick CPU or another codec; the selection is never silently switched.</string>
     <string name="options_audio_bitrate">Audio bitrate</string>
+    <string name="options_rate_control">Rate control</string>
     <string name="options_rate_quality">Quality</string>
     <string name="options_rate_bitrate">Bitrate</string>
     <string name="options_rate_auto_hint">No rate control: the native encoder keeps its default (stream copy for video).</string>
+    <string name="options_rate_audio_auto_hint">No rate control: the native audio encoder keeps its default; the track is copied when no re-encode is needed.</string>
+    <string name="options_pcm_uncompressed">PCM is uncompressed; quality and bitrate do not apply.</string>
+    <string name="options_image_lossless_note">%1$s is lossless; quality and lossless controls do not apply.</string>
+    <string name="options_set_bitrate">Set bitrate</string>
+    <string name="options_use_auto">Use Auto</string>
     <string name="options_track_index_invalid">Track index must be a whole number</string>
+    <string name="progress_content_description">Conversion progress</string>
     <string name="workspace_share_too_many">Too many files to share at once</string>
     <string name="workspace_share_denied">The selected files can no longer be shared</string>
     <string name="options_bitrate">Bitrate</string>
@@ -223,7 +243,8 @@
     <string name="frames_target_fps">Frames per second</string>
     <string name="frames_trim_title">Frame range</string>
     <string name="frames_trim_start">Start frame</string>
-    <string name="frames_trim_end">End frame (optional)</string>
+    <string name="frames_trim_end">End frame</string>
+    <string name="frames_trim_end_placeholder">Optional</string>
     <string name="frames_trim_invalid">End frame must be greater than start frame.</string>
     <string name="frames_start">Extract frames</string>
 
@@ -232,6 +253,8 @@
     <string name="stack_sources_empty">No images added yet.</string>
     <string name="stack_move_up">Move earlier</string>
     <string name="stack_move_down">Move later</string>
+    <string name="stack_move_up_named">Move %1$s earlier</string>
+    <string name="stack_move_down_named">Move %1$s later</string>
     <string name="stack_remove">Remove image</string>
     <string name="stack_add_images">Add images</string>
     <string name="stack_sort_asc">Sort A→Z</string>
@@ -248,15 +271,39 @@
     <string name="stack_loop_custom">Custom</string>
     <string name="stack_loop_count">Loop count</string>
     <string name="stack_start">Stack images</string>
+    <string name="stack_validation_title">Fix these before stacking</string>
 
     <!-- Workspace run feedback -->
     <string name="workspace_extracting">Extracting frames…</string>
     <string name="workspace_encoding">Encoding…</string>
     <string name="workspace_frame_count">%1$s / %2$s</string>
     <string name="workspace_completed">Completed</string>
-    <string name="workspace_outputs">%1$d output(s) written</string>
     <string name="workspace_dismiss">Dismiss</string>
     <string name="workspace_failed">Failed</string>
     <string name="workspace_cancelled">Cancelled</string>
     <string name="workspace_no_folder_app">No app can open this folder.</string>
+
+    <!-- Job status labels -->
+    <string name="job_status_queued">Queued</string>
+    <string name="job_status_preparing">Preparing…</string>
+    <string name="job_status_running">Running…</string>
+    <string name="job_status_running_percent">Running %1$d%%</string>
+    <string name="job_status_processing">Processing (%1$s)</string>
+    <string name="job_status_saving">Saving…</string>
+    <string name="job_status_done">Done</string>
+    <string name="job_status_failed">Failed</string>
+    <string name="job_status_cancelled">Cancelled</string>
+
+    <plurals name="convert_status_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <plurals name="workspace_outputs">
+        <item quantity="one">%1$d output written</item>
+        <item quantity="other">%1$d outputs written</item>
+    </plurals>
+    <plurals name="settings_history_detail">
+        <item quantity="one">%1$d entry kept on this device</item>
+        <item quantity="other">%1$d entries kept on this device</item>
+    </plurals>
 </resources>

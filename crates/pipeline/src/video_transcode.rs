@@ -63,6 +63,8 @@ use crate::video_bitstream::{
     vorbis_ident_info, wrap_adts,
 };
 #[cfg(test)]
+use crate::video_codecs::decode_video_track_streaming;
+#[cfg(test)]
 #[allow(
     unused_imports,
     reason = "CPU encoder is used only by feature-gated tests"
@@ -70,7 +72,7 @@ use crate::video_bitstream::{
 use crate::video_codecs::encode_video_cpu;
 use crate::video_codecs::{
     CpuVideoStreamEncoder, DecodedFrameInfo, STREAMING_VIDEO_MEMORY_CAP_BYTES, Yuv420FrameRef,
-    decode_video_track_streaming, decode_video_track_yuv420_streaming, nv12_buffer_len,
+    decode_video_track_streaming_with_cancel, decode_video_track_yuv420_streaming, nv12_buffer_len,
 };
 #[cfg(test)]
 #[allow(
@@ -4477,51 +4479,64 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
                 "HEIC transcode",
                 "img-heic-dec",
             )),
-            _ => decode_video_track_streaming(source, track, decode_packets, |info, pack| {
-                // The edit only gates visibility and clips duration; the clock
-                // must see the raw source PTS minus the file origin (see
-                // `temporal_clock_pts`), never the edit-relative timestamp.
-                let source_pts_us = info.pts_us;
-                let Some(info) = apply_frame_presentation_edit(track.presentation_edit, info)
-                else {
-                    return Ok(());
-                };
-                // Decide before converting NV12 to RGB: a dropped frame never
-                // pays for the pixel round trip or the spatial filter.
-                let emission = next_emission(source_pts_us, info.duration_us)?;
-                if emission.is_some_and(TemporalEmission::is_dropped) {
-                    return Ok(());
-                }
-                let pitch = usize::try_from(info.width)
-                    .map_err(|_| decode_error(source, "video frame width overflows usize"))?;
-                let length = nv12_buffer_len(info.width, info.height, pitch)?;
-                // Both the NV12 staging buffer and the RGB conversion output
-                // are live at once; admit them before either allocation.
-                let rgb_len = u64::from(info.width)
-                    .saturating_mul(u64::from(info.height))
-                    .saturating_mul(3);
-                enforce_decoded_budget(
-                    source,
-                    u64::try_from(length)
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(rgb_len),
-                )?;
-                let mut nv12 = vec![0_u8; length];
-                pack(&mut nv12, pitch)?;
-                let rgb =
-                    video_anim::nv12_to_rgb8(&nv12, pitch, info.width, info.height, info.color)?;
-                sink(
-                    AnimFrameInfo {
-                        width: info.width,
-                        height: info.height,
-                        pts_us: info.pts_us,
-                        duration_us: info.duration_us,
-                        channels: 3,
-                    },
-                    &rgb,
-                    emission,
-                )
-            }),
+            _ => decode_video_track_streaming_with_cancel(
+                source,
+                track,
+                decode_packets,
+                |info, pack| {
+                    // The edit only gates visibility and clips duration; the clock
+                    // must see the raw source PTS minus the file origin (see
+                    // `temporal_clock_pts`), never the edit-relative timestamp.
+                    let source_pts_us = info.pts_us;
+                    let Some(info) = apply_frame_presentation_edit(track.presentation_edit, info)
+                    else {
+                        return Ok(());
+                    };
+                    // Decide before converting NV12 to RGB: a dropped frame never
+                    // pays for the pixel round trip or the spatial filter.
+                    let emission = next_emission(source_pts_us, info.duration_us)?;
+                    if emission.is_some_and(TemporalEmission::is_dropped) {
+                        return Ok(());
+                    }
+                    let pitch = usize::try_from(info.width)
+                        .map_err(|_| decode_error(source, "video frame width overflows usize"))?;
+                    let length = nv12_buffer_len(info.width, info.height, pitch)?;
+                    // Both the NV12 staging buffer and the RGB conversion output
+                    // are live at once; admit them before either allocation.
+                    let rgb_len = u64::from(info.width)
+                        .saturating_mul(u64::from(info.height))
+                        .saturating_mul(3);
+                    enforce_decoded_budget(
+                        source,
+                        u64::try_from(length)
+                            .unwrap_or(u64::MAX)
+                            .saturating_add(rgb_len),
+                    )?;
+                    let mut nv12 = vec![0_u8; length];
+                    pack(&mut nv12, pitch)?;
+                    let rgb = video_anim::nv12_to_rgb8(
+                        &nv12,
+                        pitch,
+                        info.width,
+                        info.height,
+                        info.color,
+                    )?;
+                    sink(
+                        AnimFrameInfo {
+                            width: info.width,
+                            height: info.height,
+                            pts_us: info.pts_us,
+                            duration_us: info.duration_us,
+                            channels: 3,
+                        },
+                        &rgb,
+                        emission,
+                    )
+                },
+                // The observer already gates frame delivery; also let the
+                // decoder honour cancellation while it polls for output.
+                &|| observer.is_cancelled(),
+            ),
         },
     )?;
     if emitted_frames.get() == 0

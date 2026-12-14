@@ -1,7 +1,9 @@
 package com.fastconv.android.ui.navigation
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -17,11 +20,15 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -70,7 +77,8 @@ private enum class FastconvDestination(
     val icon: ImageVector,
 ) {
     CONVERT("convert", R.string.nav_convert, FastconvIcons.Convert),
-    FRAMES("frames", R.string.nav_frames, FastconvIcons.Image),
+    // Film strip, not the single-image icon shared with the media pills.
+    FRAMES("frames", R.string.nav_frames, FastconvIcons.Frames),
     STACK("stack", R.string.nav_stack, FastconvIcons.Layers),
     SETTINGS("settings", R.string.nav_settings, Icons.Filled.Settings),
 }
@@ -95,9 +103,11 @@ fun AdaptiveNavigationShell(
     // Loading the native library can fail on an unsupported device: resolve
     // capabilities with the previous home screen's error fallback instead of
     // letting the failure escape composition.
+    var capabilitiesRetry by remember { mutableIntStateOf(0) }
     val capabilitiesState by produceState<Result<FfiCompiledCapabilities>?>(
         initialValue = null,
         engine,
+        capabilitiesRetry,
     ) {
         value = withContext(Dispatchers.IO) {
             try {
@@ -119,11 +129,22 @@ fun AdaptiveNavigationShell(
     val failure = capabilities.exceptionOrNull()
     if (failure != null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                text = stringResource(R.string.main_native_error, failure.message ?: failure.toString()),
+            Column(
                 modifier = Modifier.padding(24.dp),
-                color = MaterialTheme.colorScheme.error,
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        R.string.main_native_error,
+                        com.fastconv.android.FastconvFailure.userMessageOf(failure),
+                    ),
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Button(onClick = { capabilitiesRetry += 1 }) {
+                    Text(stringResource(R.string.main_native_retry))
+                }
+            }
         }
         return
     }
@@ -142,7 +163,29 @@ fun AdaptiveNavigationShell(
         initialValue = emptyList(),
     )
     val historyScope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    // The history sheet is a separate modal window: a snackbar on the shell
+    // host would render underneath it, so while it is open failures go to a
+    // host rendered inside the sheet instead.
+    val historySnackbarHostState = remember { SnackbarHostState() }
     var showHistory by rememberSaveable { mutableStateOf(false) }
+    // A failure bound to the sheet's host, kept until the sheet shows it: the
+    // host disappears when the sheet closes and would otherwise leave the
+    // collector suspended on a snackbar that can never time out.
+    var historyFailure by remember { mutableStateOf<String?>(null) }
+    val historyWriteFailed = stringResource(R.string.history_update_failed)
+    // Best-effort history writes report failures here instead of vanishing.
+    LaunchedEffect(historyWriteFailed) {
+        // Process-wide channel: the foreground service records history with
+        // its own repository instance, so collect the companion flow.
+        HistoryRepository.failures.collect {
+            if (showHistory) {
+                historyFailure = historyWriteFailed
+            } else {
+                snackbarHostState.showSnackbar(historyWriteFailed)
+            }
+        }
+    }
 
     // Every converter reads the current preset at run time, so switching it in
     // Settings applies to the next conversion without recreating anything.
@@ -228,6 +271,7 @@ fun AdaptiveNavigationShell(
             }
         }
         Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (!widthClass.usesNavigationRail) {
                     NavigationBar {
@@ -268,6 +312,9 @@ fun AdaptiveNavigationShell(
                             )
                         }
                     }
+                    // Separates the rail from the content on wide layouts
+                    // instead of letting it float against the page.
+                    VerticalDivider(modifier = Modifier.fillMaxHeight())
                 }
                 NavHost(
                     navController = navController,
@@ -293,6 +340,7 @@ fun AdaptiveNavigationShell(
                         SettingsScreen(
                             state = settings,
                             historyCount = history.size,
+                            messages = settingsViewModel.messages,
                             onThemeModeSelected = settingsViewModel::setThemeMode,
                             onDarkPreferenceSelected = settingsViewModel::setDarkPreference,
                             onSaveLocationSelected = settingsViewModel::setSaveLocationMode,
@@ -321,7 +369,14 @@ fun AdaptiveNavigationShell(
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: IOException) {
-                        // Best-effort history maintenance must not crash the app.
+                        // Best-effort maintenance must not crash the app, but
+                        // silently keeping the entry would look like a no-op.
+                        val message = context.getString(R.string.history_update_failed)
+                        if (showHistory) {
+                            historyFailure = message
+                        } else {
+                            snackbarHostState.showSnackbar(message)
+                        }
                     }
                 }
             },
@@ -332,10 +387,18 @@ fun AdaptiveNavigationShell(
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: IOException) {
-                        // Best-effort history maintenance must not crash the app.
+                        val message = context.getString(R.string.history_update_failed)
+                        if (showHistory) {
+                            historyFailure = message
+                        } else {
+                            snackbarHostState.showSnackbar(message)
+                        }
                     }
                 }
             },
+            snackbarHostState = historySnackbarHostState,
+            pendingMessage = historyFailure,
+            onMessageShown = { historyFailure = null },
         )
     }
 }

@@ -1,11 +1,11 @@
 package com.fastconv.android.ui.sheets
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -65,24 +65,31 @@ internal fun SliderRow(
     }
 }
 
-/** Horizontally scrolling single-choice chip row; a null selection means auto. */
+/**
+ * Single-choice chip group; a null selection means auto.
+ *
+ * Wraps instead of scrolling horizontally: at 2.0x font scale a scrolling row
+ * hides most chips off-screen with no affordance that they exist.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun <T> ChipRow(
     values: List<T>,
     selected: T?,
     label: @Composable (T) -> String,
     onSelect: (T) -> Unit,
+    enabled: (T) -> Boolean = { true },
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         values.forEach { value ->
             FilterChip(
                 selected = value == selected,
                 onClick = { onSelect(value) },
+                enabled = enabled(value),
                 label = { Text(label(value)) },
             )
         }

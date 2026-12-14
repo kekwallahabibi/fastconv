@@ -27,6 +27,11 @@ interface FastconvEngine {
     /** Budget derived from the device's physical memory. */
     fun deviceResourceBudget(): FfiResourceBudget
 
+    /**
+     * Probes one document. The result carries the first video stream codec
+     * and the audio codec label (`FfiMediaInfo.videoCodec`/`audioCodec`),
+     * which callers wire into the job model for defaults and preflight.
+     */
     suspend fun probeMedia(endpoint: FfiMediaEndpoint): FfiMediaInfo
 
     suspend fun convertImage(

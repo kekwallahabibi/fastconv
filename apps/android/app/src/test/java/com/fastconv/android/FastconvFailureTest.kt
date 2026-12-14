@@ -1,6 +1,8 @@
 package com.fastconv.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.fastconv_ffi.FfiException
 
@@ -27,6 +29,25 @@ class FastconvFailureTest {
             FastconvFailure.FeatureDisabled("mediacodec", "compiled out"),
             FastconvFailure.from(FfiException.FeatureDisabled("mediacodec", "compiled out")),
         )
+    }
+
+    @Test
+    fun `user messages strip cargo hints and staging paths`() {
+        val dirty = FastconvFailure.Pipeline(
+            "encoder failed --features img-avif in /data/user/0/com.fastconv/cache/stage/input.png: enable the img-avif feature",
+        )
+        val shown = dirty.userMessage
+        assertFalse(shown.contains("--features"))
+        assertFalse(shown.contains("/data/user"))
+        assertFalse(shown.contains("enable the"))
+        assertFalse(shown.contains("img-avif"))
+        assertTrue(shown.contains("input.png"))
+
+        val disabled = FastconvFailure.FeatureDisabled("mediacodec", "rebuild with --features mediacodec")
+        assertFalse(disabled.userMessage.contains("--features"))
+        assertFalse(disabled.userMessage.contains("mediacodec"))
+        // The lossless mapping above still keeps the raw payload.
+        assertEquals("rebuild with --features mediacodec", disabled.reason)
     }
 
     @Test

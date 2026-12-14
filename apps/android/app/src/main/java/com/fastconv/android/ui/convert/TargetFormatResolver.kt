@@ -32,38 +32,6 @@ data class FormatHighlight(
  */
 object TargetFormatResolver {
 
-    private val formatLabels = mapOf(
-        "png" to "PNG",
-        "jpeg" to "JPEG",
-        "jpg" to "JPEG",
-        "webp" to "WebP",
-        "gif" to "GIF",
-        "bmp" to "BMP",
-        "qoi" to "QOI",
-        "tiff" to "TIFF",
-        "jxl" to "JXL",
-        "avif" to "AVIF",
-        "heic" to "HEIC",
-        "ico" to "ICO",
-        "pnm" to "PNM",
-        "wav" to "WAV",
-        "wave" to "WAV",
-        "flac" to "FLAC",
-        "opus" to "OPUS",
-        "ogg" to "OGG",
-        "mp3" to "MP3",
-        "aac" to "AAC",
-        "m4a" to "M4A",
-        "aiff" to "AIFF",
-        "alac" to "ALAC",
-        "mp4" to "MP4",
-        "mkv" to "MKV",
-        "webm" to "WebM",
-        "mov" to "MOV",
-        "avi" to "AVI",
-        "ts" to "TS",
-    )
-
     /** Normalizes aliases (`jpg`/`jpeg`, `wave`/`wav`) and casing. */
     fun canonicalFormat(format: String): String = format
         .trim()
@@ -77,11 +45,19 @@ object TargetFormatResolver {
             }
         }
 
-    /** Short label used on chips and sheets. */
-    fun conciseLabel(format: String): String {
-        val canonical = canonicalFormat(format)
-        return formatLabels[canonical] ?: canonical.uppercase()
+    /**
+     * Codec label from the probe/FFI (`"H.264"`, `"HEVC"`) as a container-table
+     * id (`"h264"`, `"hevc"`): lowercasing alone leaves `"h.264"`.
+     */
+    fun canonicalCodecName(codec: String): String = when (val name = codec.trim().lowercase()) {
+        "h.264", "h264", "avc" -> "h264"
+        "h.265", "h265", "hevc" -> "hevc"
+        else -> name
     }
+
+    /** Short label used on chips and sheets, with the shared brand casing. */
+    fun conciseLabel(format: String): String =
+        com.fastconv.android.formatDisplayName(canonicalFormat(format))
 
     fun optionsFor(
         kind: MediaKind?,
@@ -111,15 +87,21 @@ object TargetFormatResolver {
     }
 
     /**
-     * Smart default: keep the source format when the build supports it,
-     * otherwise the first format of the source's own family. Video never
-     * defaults to audio extraction.
+     * Smart default that avoids a no-op same-format target: when the build
+     * offers another format of the source's family the default is the first
+     * such format (`png` -> `jpeg`, `wav` -> `flac`/`mp3`/`opus`, `mp4` ->
+     * `mov`/`mkv`). A video source codec narrows containers to ones that can
+     * carry it (`h264` never defaults to `webm`). Video never defaults to
+     * audio extraction, and a lone same-format option is still returned so
+     * FX-only conversions remain possible.
      */
     fun defaultTargetFor(
         kind: MediaKind?,
         sourceFormat: String?,
         displayName: String,
         capabilities: FfiCompiledCapabilities,
+        sourceVideoCodec: String? = null,
+        sourceAudioCodec: String? = null,
     ): String? {
         val options = optionsFor(kind, capabilities).filterNot { it.extractsAudioFromVideo }
         if (options.isEmpty()) return null
@@ -130,6 +112,43 @@ object TargetFormatResolver {
             val extension = displayName.substringAfterLast('.', "")
             if (extension.isNotBlank()) add(extension)
         }.map(::canonicalFormat)
+        // The source's own format/codec labels, canonicalized, that a target
+        // must differ from to be a real conversion.
+        val sourceAliases = candidates.toSet() + listOfNotNull(
+            sourceVideoCodec?.let(::canonicalFormat),
+            sourceAudioCodec?.let(::canonicalFormat),
+        )
+        val different = options.filter { canonicalFormat(it.id) !in sourceAliases }
+        val pool = when {
+            kind == MediaKind.VIDEO && (sourceVideoCodec != null || sourceAudioCodec != null) -> {
+                val video = sourceVideoCodec?.let(::canonicalCodecName)
+                val audio = sourceAudioCodec?.lowercase()
+                val compatible = different.filter { option ->
+                    val carriesVideo = video == null ||
+                        video in com.fastconv.android.ui.sheets.OptionsDraft
+                            .videoCodecsFor(setOf(option.id))
+                    val carriesAudio = audio == null ||
+                        com.fastconv.android.ui.sheets.OptionsDraft
+                            .containerCarriesAudioCodec(option.id, audio)
+                    carriesVideo && carriesAudio
+                }
+                // No other container carries both tracks: keep the source
+                // container instead of silently dropping one of them.
+                compatible.ifEmpty {
+                    options.filter { canonicalFormat(it.id) in sourceAliases }
+                }.ifEmpty { different }
+            }
+            else -> different
+        }
+        if (pool.isNotEmpty()) {
+            // MP4 inputs frequently carry ISO BMFF edit-list preroll (e.g. AAC)
+            // that Matroska cannot represent; prefer MOV over MKV when available.
+            if (kind == MediaKind.VIDEO && "mp4" in sourceAliases) {
+                pool.firstOrNull { canonicalFormat(it.id) == "mov" }?.let { return it.id }
+            }
+            return pool.first().id
+        }
+        // Only same-format options exist: keep the historic match behaviour.
         val match = candidates.firstNotNullOfOrNull { candidate ->
             options.firstOrNull { canonicalFormat(it.id) == candidate }
         }

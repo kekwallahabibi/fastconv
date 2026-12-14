@@ -16,20 +16,20 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +39,8 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -47,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -54,8 +57,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
 import com.fastconv.android.data.CollisionStrategy
@@ -65,6 +71,7 @@ import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.data.SaveLocationMode
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.ui.common.friendlyUriLabel
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ThemePreviewCard
 import com.fastconv.android.ui.icons.FastconvIcons
@@ -89,6 +96,8 @@ import uniffi.fastconv_ffi.FfiResourceBudget
 fun SettingsScreen(
     state: SettingsUiState,
     historyCount: Int,
+    messages: kotlinx.coroutines.flow.Flow<SettingsMessage> =
+        kotlinx.coroutines.flow.emptyFlow(),
     onThemeModeSelected: (ThemeMode) -> Unit,
     onDarkPreferenceSelected: (DarkThemePreference) -> Unit,
     onSaveLocationSelected: (SaveLocationMode) -> Unit,
@@ -102,6 +111,19 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val writeFailed = stringResource(R.string.settings_write_failed)
+    // A preference write that failed on disk stays at its old value; say so
+    // instead of silently pretending the toggle took effect.
+    LaunchedEffect(messages, writeFailed) {
+        messages.collect { message ->
+            snackbarHostState.showSnackbar(
+                when (message) {
+                    SettingsMessage.WriteFailed -> writeFailed
+                },
+            )
+        }
+    }
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
@@ -135,8 +157,10 @@ fun SettingsScreen(
         ) {
             Text(
                 text = stringResource(R.string.nav_settings),
-                style = LocalExpressiveTypography.current.emphasized.headlineLarge,
+                // Same display size as Convert/Frames/Stack top bars.
+                style = LocalExpressiveTypography.current.emphasized.headlineMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.semantics { heading() },
             )
             Text(
                 text = stringResource(R.string.settings_subtitle),
@@ -167,9 +191,14 @@ fun SettingsScreen(
             )
             HistoryEntry(count = historyCount, onOpenHistory = onOpenHistory)
         }
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppearanceSection(
     themeSettings: ThemeSettings,
@@ -180,8 +209,14 @@ private fun AppearanceSection(
         title = stringResource(R.string.settings_appearance),
         subtitle = stringResource(R.string.settings_appearance_subtitle),
     ) {
+        // All three cards share one row of equal height: IntrinsicSize.Max
+        // measures the tallest card (2.0x font scale wraps labels), weight
+        // splits the width evenly and fillMaxHeight keeps the borders aligned.
+        // No horizontal scroll, so no card is clipped at the right edge.
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Max),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ThemeMode.entries.forEach { mode ->
@@ -190,7 +225,10 @@ private fun AppearanceSection(
                     mode = mode,
                     selected = themeSettings.mode == mode,
                     onClick = { onThemeModeSelected(mode) },
-                    modifier = Modifier.width(160.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    darkPreference = themeSettings.darkPreference,
                 )
             }
         }
@@ -199,7 +237,10 @@ private fun AppearanceSection(
                 text = stringResource(R.string.settings_dark_mode),
                 style = MaterialTheme.typography.titleSmall,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 DarkThemePreference.entries.forEach { preference ->
                     FilterChip(
                         selected = themeSettings.darkPreference == preference,
@@ -212,6 +253,7 @@ private fun AppearanceSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OutputStorageSection(
     settings: OutputSettings,
@@ -229,7 +271,10 @@ private fun OutputStorageSection(
             text = stringResource(R.string.settings_save_location),
             style = MaterialTheme.typography.titleSmall,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             SaveLocationMode.entries.forEach { mode ->
                 FilterChip(
                     selected = settings.saveLocation == mode,
@@ -256,19 +301,26 @@ private fun OutputStorageSection(
                     stringResource(R.string.settings_save_media_store_detail)
                 SaveLocationMode.CUSTOM_FOLDER ->
                     settings.customFolderName
-                        ?: settings.customFolderUri
+                        ?: settings.customFolderUri?.let(::friendlyUriLabel)
                         ?: stringResource(R.string.settings_save_custom_none)
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onPickFolder) {
-                Text(stringResource(R.string.settings_pick_folder))
-            }
-            if (settings.customFolderUri != null) {
-                TextButton(onClick = onResetCustomFolder) {
-                    Text(stringResource(R.string.settings_reset_folder))
+        // MediaStore needs no folder picker: the system collection is the
+        // target, so offering "Choose folder" there only invites a no-op.
+        if (settings.saveLocation == SaveLocationMode.CUSTOM_FOLDER) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(onClick = onPickFolder) {
+                    Text(stringResource(R.string.settings_pick_folder))
+                }
+                if (settings.customFolderUri != null) {
+                    TextButton(onClick = onResetCustomFolder) {
+                        Text(stringResource(R.string.settings_reset_folder))
+                    }
                 }
             }
         }
@@ -276,7 +328,10 @@ private fun OutputStorageSection(
             text = stringResource(R.string.settings_collision),
             style = MaterialTheme.typography.titleSmall,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             CollisionStrategy.entries.forEach { strategy ->
                 FilterChip(
                     selected = settings.collisionStrategy == strategy,
@@ -309,6 +364,7 @@ private fun OutputStorageSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PerformanceSection(
     settings: OutputSettings,
@@ -319,9 +375,9 @@ private fun PerformanceSection(
         title = stringResource(R.string.settings_performance),
         subtitle = stringResource(R.string.settings_performance_subtitle),
     ) {
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             MemoryPreset.entries.forEach { preset ->
                 FilterChip(
@@ -387,7 +443,9 @@ private fun HardwareSection(
                 Text(
                     text = stringResource(R.string.settings_hardware_toggle),
                     style = LocalExpressiveTypography.current.emphasized.titleLarge,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
                 )
                 Icon(
                     imageVector = FastconvIcons.ChevronSolidDown,
@@ -492,9 +550,12 @@ private fun ReadyHardware(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     } else if (otherBackends.isNotEmpty()) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             otherBackends.forEach { backend ->
-                CapabilityChip("${backend.name} · ${backend.capability}")
+                CapabilityChip("${backend.name}: ${backend.capability}")
             }
         }
     }
@@ -510,9 +571,12 @@ private fun ReadyHardware(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 mediaCodecBackends.forEach { backend ->
-                    CapabilityChip("${backend.name} · ${backend.capability}")
+                    CapabilityChip("${backend.name}: ${backend.capability}")
                 }
             }
         }
@@ -543,8 +607,13 @@ private fun ReadyHardware(
                     style = MaterialTheme.typography.bodySmall,
                 )
             } else {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    values.forEach { value -> CapabilityChip(value.uppercase()) }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    values.forEach { value ->
+                        CapabilityChip(com.fastconv.android.formatDisplayName(value))
+                    }
                 }
             }
         }
@@ -563,12 +632,22 @@ private fun CodecLine(label: String, codecs: List<String>) {
     )
 }
 
+/**
+ * Read-only capability badge.
+ *
+ * Deliberately flatter than a [FilterChip] (no selected container, no
+ * interaction): a static fact must not look tappable.
+ */
 @Composable
 private fun CapabilityChip(label: String) {
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant,
+        ),
     ) {
         Text(
             text = label,
@@ -582,7 +661,7 @@ private fun CapabilityChip(label: String) {
 private fun HistoryEntry(count: Int, onOpenHistory: () -> Unit) {
     ExpressiveSectionCard(
         title = stringResource(R.string.settings_history),
-        subtitle = stringResource(R.string.settings_history_detail, count),
+        subtitle = pluralStringResource(R.plurals.settings_history_detail, count, count),
     ) {
         OutlinedButton(onClick = onOpenHistory, modifier = Modifier.fillMaxWidth()) {
             Icon(imageVector = FastconvIcons.History, contentDescription = null)
@@ -594,19 +673,21 @@ private fun HistoryEntry(count: Int, onOpenHistory: () -> Unit) {
     }
 }
 
-/** Flattens the compiled capability snapshot into labeled chip groups. */
+/**
+ * Flattens the compiled capability snapshot into labeled chip groups.
+ *
+ * Video decoders/encoders are omitted here: [CodecLine] already prints them
+ * once above. NVENC does not exist on Android and is never advertised.
+ */
+@Composable
 private fun HardwareInspectorState.Ready.capabilityChips(): List<Pair<String, List<String>>> =
     listOf(
-        "MediaCodec build" to listOf(if (capabilities.mediacodecCompiled) "compiled" else "not compiled"),
-        "NVENC build" to listOf(if (capabilities.nvencCompiled) "compiled" else "not compiled"),
-        "Images in" to capabilities.imageInputs,
-        "Images out" to capabilities.imageOutputs,
-        "Audio in" to capabilities.audioInputs,
-        "Audio out" to capabilities.audioOutputs,
-        "Video containers" to capabilities.videoContainers,
-        "Video decoders" to capabilities.videoDecodeCodecs,
-        "Video encoders" to capabilities.videoEncodeCodecs,
-        "Animated out" to capabilities.animatedOutputs,
+        stringResource(R.string.settings_hardware_images_in) to capabilities.imageInputs,
+        stringResource(R.string.settings_hardware_images_out) to capabilities.imageOutputs,
+        stringResource(R.string.settings_hardware_audio_in) to capabilities.audioInputs,
+        stringResource(R.string.settings_hardware_audio_out) to capabilities.audioOutputs,
+        stringResource(R.string.settings_hardware_video_containers) to capabilities.videoContainers,
+        stringResource(R.string.settings_hardware_animated_out) to capabilities.animatedOutputs,
     )
 
 @Composable
@@ -665,19 +746,14 @@ private fun persistTreeAccess(context: Context, uri: Uri): Boolean = try {
  */
 private fun queryDisplayName(context: Context, uri: Uri): String? {
     if (android.provider.DocumentsContract.isTreeUri(uri)) {
-        return androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+        return com.fastconv.android.SafDisplayNameResolver.querySafely {
+            androidx.documentfile.provider.DocumentFile.fromTreeUri(context, uri)?.name
+        }
     }
-    return try {
-        context.contentResolver
-            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-    } catch (_: SecurityException) {
-        null
-    } catch (_: IllegalArgumentException) {
-        null
-    } catch (_: UnsupportedOperationException) {
-        null
-    }
+    return com.fastconv.android.SafDisplayNameResolver.queryDisplayName(
+        context.contentResolver,
+        uri,
+    )
 }
 
 private val MIB: ULong = 1024uL * 1024uL

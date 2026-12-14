@@ -16,7 +16,7 @@ class ConversionRequestFactoryTest {
     private fun job(
         kind: MediaKind?,
         format: String?,
-        probe: ProbeState = ProbeState.Ready,
+        probe: ProbeState = ProbeState.Ready(),
         displayName: String = "clip.mp4",
     ) = ConvertJob(
         id = "job",
@@ -69,7 +69,8 @@ class ConversionRequestFactoryTest {
         val audio = request as ConversionRequest.ConvertAudio
         assertNull(audio.quality)
         assertNull(audio.options?.bitrateKbps)
-        assertEquals(48_000u, audio.options?.sampleRate)
+        // Default sample rate is Auto (null): the encoder keeps the source rate.
+        assertNull(audio.options?.sampleRate)
     }
 
     @Test
@@ -104,15 +105,60 @@ class ConversionRequestFactoryTest {
     }
 
     @Test
-    fun `video overrides stay a remux without a compiled encoder`() {
+    fun `video overrides without a compiled encoder are a clean preflight error`() {
         val noEncoder = testCapabilities().copy(videoEncodeCodecs = emptyList())
+        val videoJob = job(MediaKind.VIDEO, "mp4")
+        val options = ConvertOptions(videoQuality = 70.toUByte(), videoBackend = "nvenc")
+        val request = ConversionRequestFactory.create(
+            job = videoJob,
+            target = target,
+            capabilities = noEncoder,
+            options = options,
+        )
+        assertNull(request)
+        val error = ConversionRequestFactory.userFacingError(videoJob, noEncoder, options)
+        assertTrue(error != null && error.contains("MP4"))
+        assertTrue(error!!.contains("MOV"))
+    }
+
+    @Test
+    fun `slim build picks mjpeg for mov and refuses mp4 with video fx`() {
+        val slim = com.fastconv.android.slimCapabilities()
+        val fx = ConvertOptions(videoQuality = 70.toUByte())
+
+        val movJob = job(MediaKind.VIDEO, "mov")
+        val movRequest = ConversionRequestFactory.create(movJob, target, slim, fx)
+        assertTrue(movRequest is ConversionRequest.TranscodeVideo)
+        assertEquals("mjpeg", (movRequest as ConversionRequest.TranscodeVideo).vcodec)
+        assertNull(ConversionRequestFactory.userFacingError(movJob, slim, fx))
+
+        val mp4Job = job(MediaKind.VIDEO, "mp4")
+        assertNull(ConversionRequestFactory.create(mp4Job, target, slim, fx))
+        assertTrue(
+            ConversionRequestFactory.userFacingError(mp4Job, slim, fx)?.contains("MOV") == true,
+        )
+    }
+
+    @Test
+    fun `a container incompatible user codec is refused at preflight`() {
+        val slim = com.fastconv.android.slimCapabilities()
+        val mp4Job = job(MediaKind.VIDEO, "mp4")
+        val options = ConvertOptions(videoQuality = 70.toUByte(), videoCodec = "mjpeg")
+        assertNull(ConversionRequestFactory.create(mp4Job, target, slim, options))
+        assertTrue(
+            ConversionRequestFactory.userFacingError(mp4Job, slim, options) != null,
+        )
+    }
+
+    @Test
+    fun `full build picks h264 as the mp4 default codec`() {
         val request = ConversionRequestFactory.create(
             job = job(MediaKind.VIDEO, "mp4"),
             target = target,
-            capabilities = noEncoder,
-            options = ConvertOptions(videoQuality = 70.toUByte(), videoBackend = "nvenc"),
+            capabilities = capabilities,
+            options = ConvertOptions(videoQuality = 70.toUByte()),
         )
-        assertTrue(request is ConversionRequest.RemuxVideo)
+        assertEquals("h264", (request as ConversionRequest.TranscodeVideo).vcodec)
     }
 
     @Test

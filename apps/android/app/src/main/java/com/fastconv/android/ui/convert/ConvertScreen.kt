@@ -42,7 +42,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastconv.android.R
@@ -290,11 +293,14 @@ private fun ConvertContent(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         ConvertTopBar(state.statusSummary, onAddMedia, onOpenHistory, historyCount)
-        FilterChipRow(
-            counts = state.counts,
-            selected = state.filter,
-            onSelected = onFilter,
-        )
+        // "All 0 / Video 0 / Images 0 / Audio 0" is noise on an empty queue.
+        if (state.jobs.isNotEmpty()) {
+            FilterChipRow(
+                counts = state.counts,
+                selected = state.filter,
+                onSelected = onFilter,
+            )
+        }
         // Surface the destructive target choice outside the sheet too: the
         // user must see that the video stream will be dropped before starting.
         if (state.hasAudioExtractionWarning) {
@@ -328,6 +334,7 @@ private fun ConvertContent(
                         onRemove = { onRemove(job.id) },
                         onRetry = { onRetry(job.id) },
                         onTargetClick = { onTarget(job) },
+                        controlsEnabled = state.controlsEnabled,
                     )
                 }
                 if (state.visibleJobs.isEmpty()) {
@@ -366,6 +373,7 @@ private fun ConvertTopBar(
             text = stringResource(R.string.app_name),
             style = typography.emphasized.headlineMedium,
             color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.semantics { heading() },
         )
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -410,7 +418,7 @@ private fun ConvertTopBar(
 private fun statusPillLabel(summary: QueueStatusSummary): String {
     if (summary.totalFiles == 0) return stringResource(R.string.convert_status_empty)
     val parts = mutableListOf(
-        stringResource(R.string.convert_status_files, summary.totalFiles),
+        pluralStringResource(R.plurals.convert_status_files, summary.totalFiles, summary.totalFiles),
     )
     if (summary.visibleFiles != summary.totalFiles) {
         parts += stringResource(R.string.convert_status_shown, summary.visibleFiles)
@@ -478,6 +486,13 @@ private fun EmptyStateCard(capabilities: FfiCompiledCapabilities, onAddMedia: ()
             Text(stringResource(R.string.convert_no_targets))
         }
         highlights.forEach { highlight ->
+            // Audio codecs are never truncated: the list is short and the
+            // user picks an exact codec (MP3, AAC, M4A all stay visible).
+            val formats = if (highlight.family == FormatFamily.AUDIO) {
+                capabilities.audioOutputs.map(TargetFormatResolver::conciseLabel)
+            } else {
+                highlight.formats
+            }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -489,7 +504,7 @@ private fun EmptyStateCard(capabilities: FfiCompiledCapabilities, onAddMedia: ()
                     tint = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "${highlight.family.label()}: ${highlight.formats.joinToString(", ")}",
+                    text = "${highlight.family.label()}: ${formats.joinToString(", ")}",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
@@ -556,26 +571,8 @@ private fun Context.toIntakeMedia(uri: Uri): IntakeMedia {
     )
 }
 
-private fun Context.querySize(uri: Uri): Long? = try {
-    contentResolver
-        .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-        ?.use { cursor ->
-            if (cursor.moveToFirst() && !cursor.isNull(0)) {
-                // Providers may report -1 for an unknown size; a negative size
-                // would poison the history entry and make the codec drop it.
-                cursor.getLong(0).takeIf { it >= 0L }
-            } else {
-                null
-            }
-        }
-} catch (_: SecurityException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
-} catch (_: UnsupportedOperationException) {
-    // Some providers refuse SIZE queries on tree/collection URIs.
-    null
-}
+private fun Context.querySize(uri: Uri): Long? =
+    com.fastconv.android.SafDisplayNameResolver.querySize(contentResolver, uri)
 
 private fun Context.persistTreePermission(uri: Uri) {
     try {
@@ -588,18 +585,8 @@ private fun Context.persistTreePermission(uri: Uri) {
     }
 }
 
-private fun Context.queryDisplayName(uri: Uri): String? = try {
-    contentResolver
-        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-} catch (_: SecurityException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
-} catch (_: UnsupportedOperationException) {
-    // Some providers refuse DISPLAY_NAME queries on tree/collection URIs.
-    null
-}
+private fun Context.queryDisplayName(uri: Uri): String? =
+    com.fastconv.android.SafDisplayNameResolver.queryDisplayName(contentResolver, uri)
 
 /** Keeps cards readable on tablets instead of stretching edge to edge. */
 private val TabletContentWidth = 840.dp

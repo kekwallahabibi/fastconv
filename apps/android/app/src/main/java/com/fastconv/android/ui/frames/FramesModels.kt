@@ -80,6 +80,9 @@ data class FramesScreenState(
 
     val canCancel: Boolean get() = run.isRunning
 
+    /** Form controls lock while an extraction owns the workspace. */
+    val controlsEnabled: Boolean get() = !run.isRunning
+
     val progressFraction: Float?
         get() = (run as? WorkspaceRunState.Running)?.progress?.fraction
 

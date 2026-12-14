@@ -20,15 +20,33 @@ data class HistoryEntry(
     val targetFormat: String? = null,
     val sourceSizeBytes: Long? = null,
     val outputSizeBytes: Long? = null,
+    /**
+     * Outputs the conversion actually produced. [outputUris] is capped per
+     * entry, so a frame extraction with thousands of files would otherwise
+     * silently look like it wrote twenty.
+     */
+    val totalOutputCount: Int = outputUris.size,
+    /** True when the outputs live in one picked folder instead of files. */
+    val isFolderOutput: Boolean = false,
+    /** The folder behind [isFolderOutput], kept so Open still works. */
+    val folderUri: String? = null,
 ) {
-    /** First written document, for one-tap Open/Share. */
-    val primaryUri: String? get() = outputUris.firstOrNull()
+    /** First written document (or the folder), for one-tap Open/Share. */
+    val primaryUri: String?
+        get() = if (isFolderOutput) {
+            folderUri ?: outputUris.firstOrNull()
+        } else {
+            outputUris.firstOrNull()
+        }
 
     /** Positive means the output is smaller; null when a size is unknown. */
     val savingsPercent: Int? get() = savingsPercent(sourceSizeBytes, outputSizeBytes)
 
     /** True when the entry has a document that can still be opened. */
     val isOpenable: Boolean get() = primaryUri != null
+
+    /** True when some outputs were dropped by the per-entry URI cap. */
+    val outputsTruncated: Boolean get() = totalOutputCount > outputUris.size
 }
 
 /**
@@ -68,12 +86,20 @@ fun formatBytes(bytes: Long): String {
  * never discards the rest of the history. Null fields encode as an empty
  * string; an empty real value is indistinguishable from null, which is fine
  * for formats, names and MIME types (never legitimately empty).
+ *
+ * `v2` appends the total output count, the folder flag and the folder URI.
+ * `v1` records (already on users' devices) still decode with those fields
+ * derived from the stored URIs, so upgrading never drops the history.
  */
 object HistoryCodec {
-    private const val VERSION = "v1"
+    private const val VERSION_V1 = "v1"
+    private const val VERSION = "v2"
     private const val FIELD_SEPARATOR = "|"
     private const val URI_SEPARATOR = " "
-    private const val FIELD_COUNT = 10
+    private const val FIELD_COUNT_V1 = 10
+    private const val FIELD_COUNT = 13
+    private const val FLAG_TRUE = "1"
+    private const val FLAG_FALSE = ""
 
     fun encode(entries: List<HistoryEntry>): String = entries
         .mapNotNull(::encodeEntry)
@@ -103,6 +129,9 @@ object HistoryCodec {
             escape(entry.mimeType),
             escape(entry.displayName),
             uris,
+            entry.totalOutputCount.coerceAtLeast(entry.outputUris.size).toString(),
+            if (entry.isFolderOutput) FLAG_TRUE else FLAG_FALSE,
+            escape(entry.folderUri),
         ).joinToString(FIELD_SEPARATOR)
     }
 
@@ -116,8 +145,11 @@ object HistoryCodec {
 
     private fun decodeEntryFields(line: String): HistoryEntry? {
         val fields = line.split(FIELD_SEPARATOR)
-        if (fields.size != FIELD_COUNT) return null
-        if (fields[0] != VERSION) return null
+        val legacy = when {
+            fields[0] == VERSION && fields.size == FIELD_COUNT -> false
+            fields[0] == VERSION_V1 && fields.size == FIELD_COUNT_V1 -> true
+            else -> return null
+        }
         val id = unescape(fields[1])?.takeIf { it.isNotBlank() } ?: return null
         val timestamp = fields[2].toLongOrNull() ?: return null
         if (!isValidSize(fields[3]) || !isValidSize(fields[4])) return null
@@ -129,6 +161,11 @@ object HistoryCodec {
             .mapNotNull(::unescape)
             .filter { uri -> uri.isNotBlank() }
         if (uris.isEmpty()) return null
+        val totalCount = if (legacy) {
+            uris.size
+        } else {
+            fields[10].toIntOrNull()?.coerceAtLeast(uris.size) ?: uris.size
+        }
         return HistoryEntry(
             id = id,
             timestampMillis = timestamp,
@@ -139,6 +176,9 @@ object HistoryCodec {
             targetFormat = unescape(fields[6]),
             sourceSizeBytes = sourceSize,
             outputSizeBytes = outputSize,
+            totalOutputCount = totalCount,
+            isFolderOutput = !legacy && fields[11] == FLAG_TRUE,
+            folderUri = if (legacy) null else unescape(fields[12]),
         )
     }
 

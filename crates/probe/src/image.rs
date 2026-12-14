@@ -97,7 +97,29 @@ const KNOWN_IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "qoi", "tif", "tiff", "jxl", "avif", "heic", "heif",
     "gif", "ico", "pnm", "pbm", "pgm", "ppm", "pam",
 ];
-const UNRECOGNIZED_MAGIC_REASON: &str = "unrecognized image magic bytes (expected PNG, JPEG, WebP, BMP, QOI, TIFF, JPEG XL, AVIF, HEIC, GIF, ICO, or PNM)";
+/// Lists only the image formats this build can actually decode. A slim mobile
+/// profile must never advertise a codec that was compiled out.
+fn unrecognized_magic_reason() -> String {
+    let mut formats = vec!["PNG", "JPEG", "WebP", "GIF"];
+    for (enabled, name) in [
+        (cfg!(feature = "img-bmp"), "BMP"),
+        (cfg!(feature = "img-qoi"), "QOI"),
+        (cfg!(feature = "img-tiff"), "TIFF"),
+        (cfg!(feature = "img-jxl"), "JPEG XL"),
+        (cfg!(feature = "img-avif"), "AVIF"),
+        (cfg!(feature = "img-heic"), "HEIC"),
+        (cfg!(feature = "img-ico"), "ICO"),
+        (cfg!(feature = "img-pnm"), "PNM"),
+    ] {
+        if enabled {
+            formats.push(name);
+        }
+    }
+    format!(
+        "unrecognized image magic bytes (expected {})",
+        formats.join(", ")
+    )
+}
 
 /// Detects a JPEG XL signature without linking the decoder. Kept in the probe
 /// so a compiled-out JXL input is reported as [`ProbeError::FeatureDisabled`]
@@ -3076,7 +3098,7 @@ pub(crate) fn probe_image_opened(mut file: File, path: &Path) -> Result<ProbedIm
     let (prefix, len) = read_magic_prefix(&mut file, path)?;
     let header_slice = prefix.get(..len).unwrap_or(&prefix);
     let sniffed = sniff_magic_format(header_slice, false)
-        .ok_or_else(|| invalid_image(path, UNRECOGNIZED_MAGIC_REASON))?;
+        .ok_or_else(|| invalid_image(path, unrecognized_magic_reason()))?;
     let format = resolve_sniffed_input(&mut file, path, sniffed)?.format;
 
     probe_opened_image(file, path, format)
@@ -3111,7 +3133,7 @@ pub(crate) fn probe_image_with_alpha_opened(
     let (prefix, len) = read_magic_prefix(&mut file, path)?;
     let header_slice = prefix.get(..len).unwrap_or(&prefix);
     let sniffed = sniff_magic_format(header_slice, false)
-        .ok_or_else(|| invalid_image(path, UNRECOGNIZED_MAGIC_REASON))?;
+        .ok_or_else(|| invalid_image(path, unrecognized_magic_reason()))?;
     let format = resolve_sniffed_input(&mut file, path, sniffed)?.format;
     probe_opened_image_with_alpha(file, path, format, reject_animated_png)
 }
@@ -3468,7 +3490,7 @@ fn probe_directory_entry_with_alpha_inner(
     }
 
     if has_any_extension(path, KNOWN_IMAGE_EXTENSIONS) {
-        return Err(invalid_image(path, UNRECOGNIZED_MAGIC_REASON));
+        return Err(invalid_image(path, unrecognized_magic_reason()));
     }
 
     Ok(None)
@@ -6413,5 +6435,31 @@ mod tests {
 
         fs::remove_dir_all(&root).map_err(|source| ProbeError::Io { path: root, source })?;
         Ok(())
+    }
+
+    /// A slim profile must list only the image formats it can actually decode;
+    /// the always-present four lead the reason and gated names follow exactly
+    /// their feature.
+    #[test]
+    fn unrecognized_magic_reason_lists_only_compiled_formats() {
+        let reason = super::unrecognized_magic_reason();
+        assert!(
+            reason.starts_with("unrecognized image magic bytes (expected PNG, JPEG, WebP, GIF")
+        );
+        for (enabled, name) in [
+            (cfg!(feature = "img-bmp"), "BMP"),
+            (cfg!(feature = "img-qoi"), "QOI"),
+            (cfg!(feature = "img-tiff"), "TIFF"),
+            (cfg!(feature = "img-jxl"), "JPEG XL"),
+            (cfg!(feature = "img-avif"), "AVIF"),
+            (cfg!(feature = "img-heic"), "HEIC"),
+            (cfg!(feature = "img-ico"), "ICO"),
+            (cfg!(feature = "img-pnm"), "PNM"),
+        ] {
+            let listed = reason
+                .split(", ")
+                .any(|entry| entry.trim_end_matches(')') == name);
+            assert_eq!(listed, enabled, "'{name}' must follow its feature gate");
+        }
     }
 }

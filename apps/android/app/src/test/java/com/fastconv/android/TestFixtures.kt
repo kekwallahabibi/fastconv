@@ -40,12 +40,26 @@ internal fun testMediaInfo(
     streams: UInt = 1u,
     width: UInt = 16u,
     height: UInt = 16u,
+    videoCodec: String? = null,
+    audioCodec: String? = null,
 ): FfiMediaInfo = FfiMediaInfo(
     kind = kind,
     format = format,
     streams = streams,
     width = width,
     height = height,
+    videoCodec = videoCodec,
+    audioCodec = audioCodec,
+)
+
+/** Slim-build capabilities: MJPEG is the only compiled video encoder. */
+internal fun slimCapabilities(
+    videoContainers: List<String> = listOf("mp4", "mkv", "webm", "mov", "avi"),
+): FfiCompiledCapabilities = testCapabilities(
+    videoContainers = videoContainers,
+).copy(
+    videoEncodeCodecs = listOf("mjpeg"),
+    animatedOutputs = listOf("gif", "webp", "apng"),
 )
 
 /**

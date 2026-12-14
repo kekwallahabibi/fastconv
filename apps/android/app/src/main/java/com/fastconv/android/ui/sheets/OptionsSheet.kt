@@ -2,15 +2,19 @@ package com.fastconv.android.ui.sheets
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -27,10 +31,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.AudioBitDepth
 import com.fastconv.android.R
+import com.fastconv.android.formatDisplayName
 import com.fastconv.android.message
 import com.fastconv.android.ui.components.ExpressiveWarningBanner
 import com.fastconv.android.ui.components.StatusTone
@@ -82,10 +90,12 @@ fun OptionsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 24.dp),
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Sticky header: title/reset stay put while the tab body scrolls.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -93,6 +103,7 @@ fun OptionsSheet(
                 Text(
                     text = stringResource(R.string.options_sheet_title),
                     style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.semantics { heading() },
                 )
                 TextButton(
                     onClick = {
@@ -104,7 +115,10 @@ fun OptionsSheet(
                 }
             }
             if (sections.size > 1) {
-                PrimaryTabRow(selectedTabIndex = activeTab) {
+                PrimaryTabRow(
+                    selectedTabIndex = activeTab,
+                    containerColor = Color.Transparent,
+                ) {
                     sections.forEachIndexed { index, section ->
                         Tab(
                             selected = activeTab == index,
@@ -116,14 +130,14 @@ fun OptionsSheet(
             }
             Column(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .fillMaxWidth()
-                    .heightIn(max = 440.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 when (sections[activeTab]) {
-                    OptionsTarget.IMAGE -> ImageSection(draft, capabilities) { draft = it }
+                    OptionsTarget.IMAGE -> ImageSection(draft, capabilities, formats) { draft = it }
                     OptionsTarget.AUDIO -> AudioSection(
                         draft = draft,
                         capabilities = capabilities,
@@ -165,7 +179,11 @@ fun OptionsSheet(
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.cancel))
                 }
@@ -188,25 +206,44 @@ fun OptionsSheet(
 private fun ImageSection(
     draft: OptionsDraft,
     capabilities: FfiCompiledCapabilities,
+    formats: TargetFormats,
     onChange: (OptionsDraft) -> Unit,
 ) {
-    SectionTitle(stringResource(R.string.options_image_title))
-    SliderRow(
-        label = stringResource(R.string.options_quality),
-        display = draft.imageQuality.toString(),
-        value = draft.imageQuality.toFloat(),
-        range = 1f..100f,
-        onValueChange = { onChange(draft.copy(imageQuality = it.roundToInt().toUByte())) },
-    )
-    ToggleRow(
-        label = stringResource(R.string.options_lossless),
-        checked = draft.lossless,
-        onCheckedChange = { onChange(draft.copy(lossless = it)) },
-    )
+    // No "Image" heading here: the tab is already labeled Image.
+    val losslessOnly = formats.image.isNotEmpty() &&
+        formats.image.all { it.lowercase() in LOSSLESS_ONLY_IMAGE_FORMATS }
+    if (losslessOnly) {
+        // A PNG target has no quality knob and never a lossy mode: showing
+        // Quality plus "Lossless: OFF" would be a contradiction.
+        Text(
+            text = stringResource(
+                R.string.options_image_lossless_note,
+                formatDisplayName(formats.image.first()),
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else {
+        SliderRow(
+            label = stringResource(R.string.options_quality),
+            display = draft.imageQuality.toString(),
+            value = draft.imageQuality.toFloat(),
+            range = 1f..100f,
+            onValueChange = { onChange(draft.copy(imageQuality = it.roundToInt().toUByte())) },
+        )
+        ToggleRow(
+            label = stringResource(R.string.options_lossless),
+            checked = draft.lossless,
+            onCheckedChange = { onChange(draft.copy(lossless = it)) },
+        )
+    }
     if (capabilities.imageOutputs.isEmpty()) {
         Text(stringResource(R.string.options_no_image_outputs))
     }
 }
+
+/** Image targets that only ever encode losslessly (PNG, BMP, TIFF). */
+private val LOSSLESS_ONLY_IMAGE_FORMATS = setOf("png", "bmp", "tiff", "tif", "qoi")
 
 @Composable
 private fun AudioSection(
@@ -222,13 +259,16 @@ private fun AudioSection(
     ChipRow(
         values = listOf<String?>(null) + OptionsDraft.audioCodecsFor(formats.audio, capabilities),
         selected = draft.audioCodec,
-        label = { it ?: stringResource(R.string.options_auto) },
+        label = { it?.let(::formatDisplayName) ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(audioCodec = it)) },
     )
+    SectionTitle(stringResource(R.string.options_rate_control))
     RateControlPicker(
         target = OptionsTarget.AUDIO,
         mode = draft.audioRateControl,
         onMode = { onChange(draft.copy(audioRateControl = it)) },
+        // PCM in WAV/AIFF is uncompressed: quality/bitrate would be ignored.
+        uncompressed = draft.audioCodec?.equals("pcm", ignoreCase = true) == true,
     )
     SectionTitle(stringResource(R.string.options_sample_rate))
     ChipRow(
@@ -271,7 +311,7 @@ private fun VideoSection(
     ChipRow(
         values = listOf<String?>(null) + OptionsDraft.selectableVideoCodecs(capabilities),
         selected = draft.videoCodec,
-        label = { it ?: stringResource(R.string.options_auto) },
+        label = { it?.let(::formatDisplayName) ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(videoCodec = it)) },
     )
     RateControlPicker(
@@ -291,7 +331,22 @@ private fun VideoSection(
             }
         },
         onSelect = { onChange(draft.copy(videoBackend = it)) },
+        // Unavailable MediaCodec is disabled instead of a tappable dead end;
+        // an already-selected unavailable backend stays tappable so the user
+        // can move away from it. The inline hint below says why.
+        enabled = { backend ->
+            backend != EncodeBackend.MediaCodec ||
+                draft.videoBackend == EncodeBackend.MediaCodec ||
+                draft.mediaCodecAvailable(capabilities)
+        },
     )
+    if (!draft.mediaCodecAvailable(capabilities)) {
+        Text(
+            text = stringResource(R.string.options_mediacodec_decode_only),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
     if (draft.videoBackend == EncodeBackend.MediaCodec && !draft.mediaCodecAvailable(capabilities)) {
         ExpressiveWarningBanner(
             message = stringResource(
@@ -306,7 +361,7 @@ private fun VideoSection(
             OptionsDraft.videoAudioCodecsFor(formats.video, capabilities) +
             OptionsDraft.VIDEO_AUDIO_PASSTHROUGH,
         selected = draft.videoAudioCodec,
-        label = { it ?: stringResource(R.string.options_auto) },
+        label = { it?.let(::formatDisplayName) ?: stringResource(R.string.options_auto) },
         onSelect = { codec ->
             onChange(
                 if (codec in OptionsDraft.VIDEO_AUDIO_PASSTHROUGH) {
@@ -322,21 +377,34 @@ private fun VideoSection(
             )
         },
     )
-    SliderRow(
-        label = stringResource(R.string.options_audio_bitrate),
-        display = draft.videoAudioBitrateKbps?.let { "$it kbps" }
-            ?: stringResource(R.string.options_auto),
-        value = (draft.videoAudioBitrateKbps ?: OptionsDraft.BITRATE_RANGE.first).toFloat(),
-        // A zero bitrate is never a valid audio setting: the slider starts at
-        // the smallest encoder-supported rate.
-        range = OptionsDraft.BITRATE_RANGE.first.toFloat()..
-            OptionsDraft.BITRATE_RANGE.last.toFloat(),
-        onValueChange = {
-            onChange(draft.copy(videoAudioBitrateKbps = it.roundToInt().toUInt()))
-        },
-    )
-    TextButton(onClick = { onChange(draft.copy(videoAudioBitrateKbps = null)) }) {
-        Text(stringResource(R.string.options_auto))
+    // Never render a slider at its minimum while the label claims "Auto":
+    // Auto means no explicit bitrate, so the slider only exists once a value
+    // was actually chosen.
+    val audioBitrate = draft.videoAudioBitrateKbps
+    if (audioBitrate == null) {
+        TextButton(
+            onClick = {
+                onChange(draft.copy(videoAudioBitrateKbps = DEFAULT_VIDEO_AUDIO_BITRATE_KBPS))
+            },
+        ) {
+            Text(stringResource(R.string.options_set_bitrate))
+        }
+    } else {
+        SliderRow(
+            label = stringResource(R.string.options_audio_bitrate),
+            display = "$audioBitrate kbps",
+            value = audioBitrate.toFloat(),
+            // A zero bitrate is never a valid audio setting: the slider starts
+            // at the smallest encoder-supported rate.
+            range = OptionsDraft.BITRATE_RANGE.first.toFloat()..
+                OptionsDraft.BITRATE_RANGE.last.toFloat(),
+            onValueChange = {
+                onChange(draft.copy(videoAudioBitrateKbps = it.roundToInt().toUInt()))
+            },
+        )
+        TextButton(onClick = { onChange(draft.copy(videoAudioBitrateKbps = null)) }) {
+            Text(stringResource(R.string.options_use_auto))
+        }
     }
     SectionTitle(stringResource(R.string.options_sample_rate))
     ChipRow(
@@ -355,13 +423,28 @@ private fun VideoSection(
 }
 
 /** Quality/bitrate segmented control; the sealed mode keeps them exclusive. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RateControlPicker(
     target: OptionsTarget,
     mode: RateControlMode?,
     onMode: (RateControlMode?) -> Unit,
+    /** PCM is uncompressed: neither quality nor bitrate has any effect. */
+    uncompressed: Boolean = false,
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    if (uncompressed) {
+        Text(
+            text = stringResource(R.string.options_pcm_uncompressed),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         // Auto clears the mode again, so a video job can return to stream copy
         // without resetting every tab.
         FilterChip(
@@ -391,7 +474,15 @@ private fun RateControlPicker(
     }
     when (mode) {
         null -> Text(
-            text = stringResource(R.string.options_rate_auto_hint),
+            // Audio has no video stream to copy; the audio hint must not talk
+            // about stream-copying video.
+            text = stringResource(
+                if (target == OptionsTarget.AUDIO) {
+                    R.string.options_rate_audio_auto_hint
+                } else {
+                    R.string.options_rate_auto_hint
+                },
+            ),
             style = MaterialTheme.typography.bodySmall,
         )
         is RateControlMode.Quality -> SliderRow(
@@ -423,3 +514,6 @@ private fun OptionsTarget.label(): String = when (this) {
     OptionsTarget.AUDIO -> stringResource(R.string.options_target_audio)
     OptionsTarget.VIDEO -> stringResource(R.string.options_target_video)
 }
+
+/** First explicit video-audio bitrate the "Set bitrate" action offers. */
+private const val DEFAULT_VIDEO_AUDIO_BITRATE_KBPS: UInt = 192u

@@ -24,11 +24,20 @@ import androidx.compose.ui.graphics.luminance
  */
 @Composable
 fun rememberAnimatedColorScheme(target: ColorScheme, animate: Boolean): ColorScheme {
-    if (!animate) return target
+    // Every remember/LaunchedEffect runs unconditionally: an early `return
+    // target` before them would change the hook order between compositions
+    // and crash the composer when reduced motion toggles at runtime.
     var from by remember { mutableStateOf(target) }
     var to by remember { mutableStateOf(target) }
     val progress = remember { Animatable(1f) }
-    LaunchedEffect(target) {
+    LaunchedEffect(target, animate) {
+        if (!animate) {
+            // Jump straight to the target; the value below returns it anyway.
+            from = target
+            to = target
+            progress.snapTo(1f)
+            return@LaunchedEffect
+        }
         if (target == to) return@LaunchedEffect
         // Freeze what is on screen right now as the new starting point.
         from = lerpColorScheme(from, to, progress.value)
@@ -42,6 +51,7 @@ fun rememberAnimatedColorScheme(target: ColorScheme, animate: Boolean): ColorSch
             ),
         )
     }
+    if (!animate) return target
     // ColorScheme has no equals(): returning a freshly lerped instance on every
     // idle recomposition would invalidate LocalColorScheme for the whole tree.
     val fraction = progress.value

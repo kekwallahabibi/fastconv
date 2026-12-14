@@ -105,7 +105,9 @@ data class OptionsDraft(
     // Null means "no explicit rate control": the native encoder keeps its
     // default (a stream copy for video). The sheet never fabricates a mode.
     val audioRateControl: RateControlMode? = null,
-    val audioSampleRate: UInt? = 48_000u,
+    // Auto: the native encoder keeps the source sample rate unless the user
+    // explicitly resamples.
+    val audioSampleRate: UInt? = null,
     val audioChannels: UShort? = null,
     val audioBitDepth: AudioBitDepth? = null,
     val audioTrackIndex: UInt? = null,
@@ -387,6 +389,15 @@ data class OptionsDraft(
             return (allowed intersect supported).sorted()
         }
 
+        /**
+         * True when [container] can carry [audioCodec] at all (independent of
+         * which encoders this build compiles): a source audio track can be
+         * copied even when its encoder is absent.
+         */
+        fun containerCarriesAudioCodec(container: String, audioCodec: String): Boolean =
+            VIDEO_CONTAINER_AUDIO_CODECS[container.lowercase()]
+                ?.contains(audioCodec.lowercase()) ?: true
+
         /** Codecs the CPU encoder path supports. */
         fun cpuVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> =
             capabilities.videoEncodeCodecs
@@ -409,6 +420,75 @@ data class OptionsDraft(
                 .mapNotNull { VIDEO_CONTAINER_CODECS[it.lowercase()] }
                 .reduceOrNull { a, b -> a intersect b }
                 ?: VIDEO_CONTAINER_CODECS.values.flatten().toSet()
+
+        /**
+         * Compiled-in CPU video codecs that [format] can actually carry.
+         * The intersection is strict in both directions: `mjpeg` is compiled
+         * on the slim build but `mp4` cannot carry it, while `h264` is a
+         * valid MP4 codec in the abstract but is not compiled there. A null
+         * or unknown [format] falls back to every compiled codec.
+         */
+        fun compiledVideoCodecsFor(
+            format: String?,
+            capabilities: FfiCompiledCapabilities,
+        ): List<String> {
+            val allowed = format?.let { VIDEO_CONTAINER_CODECS[it.lowercase()] }
+                ?: return capabilities.videoEncodeCodecs
+            return capabilities.videoEncodeCodecs.filter { it.lowercase() in allowed }
+        }
+
+        /** First compiled codec [format] can carry, or null for a dead end. */
+        fun firstCompatibleVideoCodec(
+            format: String?,
+            capabilities: FfiCompiledCapabilities,
+        ): String? = compiledVideoCodecsFor(format, capabilities).firstOrNull()
+
+        /** True when [format] is an animated image container, not a video. */
+        fun isAnimationContainer(
+            format: String?,
+            capabilities: FfiCompiledCapabilities,
+        ): Boolean {
+            val current = format ?: return false
+            return capabilities.animatedOutputs.any { it.equals(current, true) } &&
+                capabilities.videoContainers.none { it.equals(current, true) }
+        }
+
+        /**
+         * Stack-selectable outputs: video containers with at least one
+         * compatible compiled encoder (a container with zero would be a
+         * dead-end trap), followed by every compiled animation output.
+         */
+        fun stackSelectableContainers(capabilities: FfiCompiledCapabilities): List<String> {
+            val video = capabilities.videoContainers.filter {
+                compiledVideoCodecsFor(it, capabilities).isNotEmpty()
+            }
+            return (video + capabilities.animatedOutputs).distinct()
+        }
+
+        /**
+         * First Stack output that can start with zero codec/format findings:
+         * `mp4`+`h264` when compiled, then the other video containers in a
+         * fixed preference order (`mov`+`mjpeg` on the slim build), then the
+         * animation outputs, preferring `gif`.
+         */
+        fun stackDefaultFormat(capabilities: FfiCompiledCapabilities): String? {
+            val selectable = stackSelectableContainers(capabilities)
+            if (selectable.isEmpty()) return null
+            val preference = listOf("mp4", "mov", "mkv", "avi", "m4v", "ts", "webm", "gif")
+            return preference.firstOrNull { wanted ->
+                selectable.any { it.equals(wanted, true) }
+            } ?: selectable.first()
+        }
+
+        /** Codec paired with [stackDefaultFormat]; null for animation. */
+        fun stackDefaultCodec(
+            format: String?,
+            capabilities: FfiCompiledCapabilities,
+        ): String? {
+            if (format == null || isAnimationContainer(format, capabilities)) return null
+            val compiled = compiledVideoCodecsFor(format, capabilities)
+            return compiled.firstOrNull { it.equals("h264", true) } ?: compiled.firstOrNull()
+        }
 
         /** Native standalone audio container -> carried codecs. */
         private val AUDIO_CONTAINER_CODECS: Map<String, Set<String>> = mapOf(

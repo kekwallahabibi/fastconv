@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -77,14 +79,22 @@ class HardwareInspector(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: FastconvFailure) {
-            HardwareInspectorState.Failed(failure.message ?: failure.toString())
+            HardwareInspectorState.Failed(failure.userMessage)
         } catch (error: Exception) {
             // A provider/driver bug must not take the settings screen down:
             // surface it as a retryable error state instead.
-            HardwareInspectorState.Failed(error.message ?: error.toString())
+            HardwareInspectorState.Failed(FastconvFailure.userMessageOf(error))
         }
     }
 }
+
+/**
+ * One-shot user-facing events of the Settings screen, rendered as snackbars.
+ *
+ * The ViewModel emits intents, not localized text: the Compose layer owns the
+ * string resources.
+ */
+enum class SettingsMessage { WriteFailed }
 
 /** Everything the Settings screen renders from one snapshot. */
 data class SettingsUiState(
@@ -117,6 +127,12 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val hardwareRefreshes = MutableStateFlow<Int?>(null)
+    // A channel buffers an undelivered failure until the screen collects it
+    // again, while still delivering each message exactly once (no replay).
+    private val _messages = Channel<SettingsMessage>(capacity = Channel.BUFFERED)
+
+    /** One-shot snackbar events; consumed once, never replayed. */
+    val messages: Flow<SettingsMessage> = _messages.receiveAsFlow()
 
     /**
      * Hardware is probed lazily: collapsing the card never pays for it, and a
@@ -201,7 +217,9 @@ class SettingsViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: IOException) {
-                // Best effort: settings stay at their last persisted value.
+                // The write failed: the setting stays at its last persisted
+                // value, and the user is told instead of being misled.
+                _messages.trySend(SettingsMessage.WriteFailed)
             }
         }
     }

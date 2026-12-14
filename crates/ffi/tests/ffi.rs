@@ -273,14 +273,100 @@ fn probe_media_accepts_path_and_fd_endpoints() -> Result<(), FfiError> {
     let by_path = probe_media(path_endpoint(&image))?;
     assert_eq!(by_path.kind, "image");
     assert_eq!((by_path.width, by_path.height), (16, 16));
+    assert_eq!(by_path.video_codec, None);
+    assert_eq!(by_path.audio_codec, None);
 
     let input = File::open(&image)?;
     let by_fd = probe_media(fd_endpoint(input.as_raw_fd(), &image.to_string_lossy()))?;
     assert_eq!(by_fd.kind, "image");
     assert_eq!((by_fd.width, by_fd.height), (16, 16));
+    assert_eq!(by_fd.video_codec, None);
+    assert_eq!(by_fd.audio_codec, None);
 
     let audio = probe_media(path_endpoint(&wav))?;
     assert_eq!(audio.kind, "audio");
+    assert_eq!(audio.video_codec, None);
+    // The 16-bit integer mono WAV written above is described exactly.
+    assert_eq!(audio.audio_codec.as_deref(), Some("pcm_s16le"));
+    assert_eq!((audio.width, audio.height), (0, 0));
+
+    let video = make_video(&root)?;
+    let video_info = probe_media(path_endpoint(&video))?;
+    assert_eq!(video_info.kind, "video");
+    assert_eq!(video_info.video_codec.as_deref(), Some("H.264"));
+    assert_eq!(video_info.audio_codec, None);
+    assert_eq!((video_info.width, video_info.height), (64, 48));
+
+    let video_file = File::open(&video)?;
+    let video_fd = probe_media(fd_endpoint(
+        video_file.as_raw_fd(),
+        &video.to_string_lossy(),
+    ))?;
+    assert_eq!(video_fd.kind, "video");
+    assert_eq!(video_fd.video_codec.as_deref(), Some("H.264"));
+    assert_eq!((video_fd.width, video_fd.height), (64, 48));
+    Ok(())
+}
+
+#[test]
+fn ffi_errors_hide_staging_paths_and_cargo_instructions() -> Result<(), FfiError> {
+    use fastconv_pipeline::PipelineError;
+
+    let staging_input = "/data/user/0/com.fastconv/cache/fastconv-staging/job-42/input-clip.mp4";
+    let staging_output =
+        "/data/user/0/com.fastconv/cache/fastconv-staging/job-42/output-rendered.mp4";
+    for (raw, expected) in [
+        (staging_input, "clip.mp4"),
+        (staging_output, "rendered.mp4"),
+        ("/data/user/0/com.fastconv/cache/tmp/blob.bin", "blob.bin"),
+        ("/data/data/com.fastconv/files/blob.bin", "blob.bin"),
+    ] {
+        let error = FfiError::from(PipelineError::Io {
+            path: PathBuf::from(raw),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        });
+        let FfiError::Pipeline { reason } = error else {
+            return Err(FfiError::InvalidArgument {
+                reason: format!("unexpected error variant for {raw}"),
+            });
+        };
+        assert!(reason.contains(expected), "{reason} must name {expected}");
+        for leaked in ["/data/user/", "/data/data/", "fastconv-staging", "job-42"] {
+            assert!(
+                !reason.contains(leaked),
+                "{reason} leaks the internal path fragment {leaked}"
+            );
+        }
+    }
+
+    // A user-chosen path stays fully visible, even with a `cache` component.
+    let user = FfiError::from(PipelineError::Io {
+        path: PathBuf::from("/home/user/cache/movie.mp4"),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+    });
+    let FfiError::Pipeline { reason } = user else {
+        return Err(FfiError::InvalidArgument {
+            reason: "user IO errors must keep the Pipeline variant".to_owned(),
+        });
+    };
+    assert!(reason.contains("/home/user/cache/movie.mp4"), "{reason}");
+
+    let disabled = FfiError::from(PipelineError::FeatureDisabled {
+        path: PathBuf::from(staging_input),
+        component: "H.264 decoding",
+        feature: "video-cpu-h264-dec",
+    });
+    let FfiError::FeatureDisabled { feature, reason } = disabled else {
+        return Err(FfiError::InvalidArgument {
+            reason: "feature-disabled pipelines must keep their FFI variant".to_owned(),
+        });
+    };
+    assert_eq!(feature, "video-cpu-h264-dec");
+    assert!(reason.contains("not compiled into this build"), "{reason}");
+    assert!(reason.contains("clip.mp4"), "{reason}");
+    assert!(!reason.contains("rebuild"), "{reason}");
+    assert!(!reason.contains("/data/user/"), "{reason}");
+    assert!(!reason.contains("fastconv-staging"), "{reason}");
     Ok(())
 }
 
