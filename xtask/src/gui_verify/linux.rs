@@ -55,28 +55,14 @@ fn find_app_window(payload: &WindowsPayload, pid: u32) -> Option<&WindowInfo> {
     })
 }
 
-/// The GUI binary path, honoring `CARGO_TARGET_DIR`.
-fn binary_path(root: &Path) -> PathBuf {
-    match env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => {
-            let dir = PathBuf::from(dir);
-            let base = if dir.is_absolute() {
-                dir
-            } else {
-                root.join(dir)
-            };
-            base.join("debug").join("fastconv-cosmic")
-        }
-        None => root
-            .join("apps")
-            .join("linux-cosmic")
-            .join("target")
-            .join("debug")
-            .join("fastconv-cosmic"),
-    }
-}
-
-fn build_steps(root: &Path, recorder: &mut TargetRecorder) -> Result<(), String> {
+/// Executable path reported by Cargo for the `fastconv-cosmic` binary artifact.
+///
+/// Reconstructing `target/debug/fastconv-cosmic` is wrong whenever Cargo is
+/// redirected (`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, config files):
+/// the build succeeds somewhere else and the gate would reject it or launch an
+/// older binary left at the default path. Cargo's JSON messages name the real
+/// artifact.
+fn build_steps(root: &Path, recorder: &mut TargetRecorder) -> Result<PathBuf, String> {
     let manifest = root.join("apps").join("linux-cosmic").join("Cargo.toml");
     let cargo = crate::cargo_bin();
     recorder.run_command(
@@ -111,10 +97,11 @@ fn build_steps(root: &Path, recorder: &mut TargetRecorder) -> Result<(), String>
             .arg("--manifest-path")
             .arg(&manifest)
             .arg("--locked")
+            .process_group()
             .cwd(root)
             .deadline(Duration::from_mins(15)),
     )?;
-    recorder.run_command(
+    let build = recorder.run_command(
         "linux: cargo build --bin fastconv-cosmic",
         &CommandSpec::new(cargo)
             .arg("build")
@@ -123,10 +110,25 @@ fn build_steps(root: &Path, recorder: &mut TargetRecorder) -> Result<(), String>
             .arg("--locked")
             .arg("--bin")
             .arg("fastconv-cosmic")
+            .arg("--message-format=json-render-diagnostics")
+            .process_group()
+            .capture_cap(8 * 1024 * 1024)
             .cwd(root)
             .deadline(Duration::from_mins(15)),
     )?;
-    Ok(())
+    let stdout = String::from_utf8_lossy(&build.stdout);
+    crate::nvenc_bench::parse_cargo_executable_from_messages(&stdout, "fastconv-cosmic").ok_or_else(
+        || {
+            let hint = if build.stdout_state.is_truncated() {
+                " (the captured build output was truncated)"
+            } else {
+                ""
+            };
+            format!(
+                "cargo build did not report an executable for the fastconv-cosmic artifact{hint}; run the build by hand to inspect its output"
+            )
+        },
+    )
 }
 
 fn require_display_session() -> Result<(), String> {
@@ -440,8 +442,7 @@ pub(super) fn verify(
     artifacts: &Path,
     recorder: &mut TargetRecorder,
 ) -> Result<(), String> {
-    build_steps(root, recorder)?;
-    let binary = binary_path(root);
+    let binary = build_steps(root, recorder)?;
     if !binary.is_file() {
         return Err(format!(
             "expected GUI binary at '{}' after a successful build; check CARGO_TARGET_DIR",
@@ -466,9 +467,7 @@ pub(super) fn verify(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WindowBounds, WindowInfo, WindowsPayload, binary_path, find_app_window, screenshot_error,
-    };
+    use super::{WindowBounds, WindowInfo, WindowsPayload, find_app_window, screenshot_error};
     use std::path::Path;
 
     #[test]
@@ -541,8 +540,15 @@ mod tests {
     }
 
     #[test]
-    fn binary_path_defaults_to_the_apps_target_directory() {
-        let default = binary_path(Path::new("/repo"));
-        assert!(default.ends_with("apps/linux-cosmic/target/debug/fastconv-cosmic"));
+    fn cargo_artifact_json_yields_the_executable_path() -> Result<(), String> {
+        let line = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"fastconv-cosmic"},"executable":"/tmp/fastconv-target/debug/fastconv-cosmic"}"#;
+        let path =
+            crate::nvenc_bench::parse_cargo_executable_from_messages(line, "fastconv-cosmic")
+                .ok_or_else(|| "artifact line must be found".to_owned())?;
+        assert_eq!(
+            path,
+            Path::new("/tmp/fastconv-target/debug/fastconv-cosmic")
+        );
+        Ok(())
     }
 }

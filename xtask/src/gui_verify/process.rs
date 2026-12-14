@@ -9,9 +9,14 @@
 //! - stdout/stderr are drained by background reader threads into a fixed-size
 //!   head+tail ring buffer, so a full pipe never deadlocks the child and the
 //!   supervisor keeps the first and last bytes for diagnostics.
-//! - the supervisor polls `try_wait` and kills the child at the deadline.
+//! - the supervisor polls `try_wait` and kills the child at the deadline;
+//!   commands marked [`CommandSpec::process_group`] are killed as a whole
+//!   process group so build tool descendants (Gradle under a wrapper script)
+//!   cannot outlive a timed-out gate.
 //! - reader threads are detached after a bounded grace period: a leaked
-//!   grandchild holding the pipe open must not keep the gate waiting.
+//!   grandchild holding the pipe open must not keep the gate waiting. The
+//!   outcome records whether the capture was complete, separately from the
+//!   byte-cap truncation, so callers that parse stdout as data can reject it.
 //! - the MCP client reads newline-delimited JSON-RPC frames through a bounded
 //!   channel with a per-response deadline and skips notifications/unrelated ids.
 
@@ -129,6 +134,7 @@ pub(crate) struct CommandSpec {
     env: Vec<(OsString, OsString)>,
     deadline: Duration,
     capture_cap: usize,
+    process_group: bool,
 }
 
 impl CommandSpec {
@@ -140,6 +146,7 @@ impl CommandSpec {
             env: Vec::new(),
             deadline: Duration::from_secs(300),
             capture_cap: DEFAULT_CAPTURE_CAP,
+            process_group: false,
         }
     }
 
@@ -183,6 +190,14 @@ impl CommandSpec {
         self
     }
 
+    /// Put the child in its own process group so a timeout can stop every
+    /// descendant (a wrapper script's build tool), not just the wrapper.
+    #[must_use]
+    pub(crate) fn process_group(mut self) -> Self {
+        self.process_group = true;
+        self
+    }
+
     pub(crate) fn args_slice(&self) -> &[OsString] {
         &self.args
     }
@@ -198,14 +213,46 @@ impl CommandSpec {
     }
 }
 
+/// Whether a captured stream is usable as complete data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureState {
+    /// Reader reached EOF and the byte cap kept everything.
+    Complete,
+    /// Reader reached EOF but the byte cap dropped the middle.
+    Truncated,
+    /// A descendant kept the pipe open past the grace period, so bytes may be
+    /// missing even though the direct child exited.
+    Incomplete,
+}
+
+impl CaptureState {
+    fn of(readers_finished: bool, truncated: bool) -> Self {
+        if truncated {
+            Self::Truncated
+        } else if readers_finished {
+            Self::Complete
+        } else {
+            Self::Incomplete
+        }
+    }
+
+    pub(crate) fn is_complete(self) -> bool {
+        self == Self::Complete
+    }
+
+    pub(crate) fn is_truncated(self) -> bool {
+        self == Self::Truncated
+    }
+}
+
 /// Result of a deadline-bounded command.
 #[derive(Debug)]
 pub(crate) struct CommandOutcome {
     pub(crate) status: Option<ExitStatus>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr_truncated: bool,
+    pub(crate) stdout_state: CaptureState,
+    pub(crate) stderr_state: CaptureState,
     pub(crate) stdout_total: usize,
     pub(crate) stderr_total: usize,
     pub(crate) timed_out: bool,
@@ -244,13 +291,15 @@ impl CommandOutcome {
             summary.push_str(": ");
             summary.push_str(&tail_chars(stderr, 1500));
         }
-        if self.stderr_truncated {
+        if self.stderr_state.is_truncated() {
             append_metric(
                 &mut summary,
                 " [stderr truncated: ",
                 self.stderr.len(),
                 self.stderr_total,
             );
+        } else if self.stderr_state == CaptureState::Incomplete {
+            summary.push_str(" [stderr capture incomplete]");
         }
         if self.timed_out {
             let stdout = self.stdout_lossy();
@@ -259,7 +308,7 @@ impl CommandOutcome {
                 summary.push_str(" | stdout: ");
                 summary.push_str(&tail_chars(stdout, 600));
             }
-            if self.stdout_truncated {
+            if self.stdout_state.is_truncated() {
                 append_metric(
                     &mut summary,
                     " [stdout truncated: ",
@@ -329,6 +378,11 @@ fn spawn_child(spec: &CommandSpec) -> Result<Child, String> {
     for (key, value) in &spec.env {
         command.env(key, value);
     }
+    #[cfg(unix)]
+    if spec.process_group {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -349,17 +403,38 @@ fn collect(buffer: &Arc<Mutex<BoundedBuffer>>) -> (Vec<u8>, bool, usize) {
     }
 }
 
-fn wait_readers(finished: &AtomicUsize, expected: usize) {
+fn wait_readers(finished: &AtomicUsize, expected: usize) -> bool {
     let start = Instant::now();
     while finished.load(Ordering::SeqCst) < expected {
         if start.elapsed() >= READER_GRACE {
-            break;
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
     }
+    true
 }
 
-fn wait_with_deadline(child: &mut Child, deadline: Duration) -> Result<(ExitStatus, bool), String> {
+/// Stop the child's whole process group.
+///
+/// `Child::kill` only signals the direct child, so a wrapper script's build
+/// tool (Gradle under `build-apk.sh`) would keep running after the gate
+/// reports a timeout. The child is spawned as a group leader
+/// (`process_group(0)`), so the group id equals its pid.
+#[cfg(unix)]
+fn kill_process_group(child: &Child) {
+    let group = format!("-{}", child.id());
+    match Command::new("kill").args(["-KILL", "--", &group]).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("warning: killing process group {group} exited with {status}"),
+        Err(err) => eprintln!("warning: failed to kill process group {group}: {err}"),
+    }
+}
+
+fn wait_with_deadline(
+    child: &mut Child,
+    deadline: Duration,
+    process_group: bool,
+) -> Result<(ExitStatus, bool), String> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -372,6 +447,10 @@ fn wait_with_deadline(child: &mut Child, deadline: Duration) -> Result<(ExitStat
             }
         }
         if start.elapsed() >= deadline {
+            #[cfg(unix)]
+            if process_group {
+                kill_process_group(child);
+            }
             if let Err(err) = child.kill() {
                 // A child that exited between the poll and the kill fails here;
                 // the wait below still reaps it and reports the real status.
@@ -413,8 +492,8 @@ pub(crate) fn run_command(spec: &CommandSpec) -> Result<CommandOutcome, String> 
         readers += 1;
     }
 
-    let waited = wait_with_deadline(&mut child, spec.deadline);
-    wait_readers(&finished, readers);
+    let waited = wait_with_deadline(&mut child, spec.deadline, spec.process_group);
+    let readers_finished = wait_readers(&finished, readers);
     let (stdout, stdout_truncated, stdout_total) = collect(&stdout_buffer);
     let (stderr, stderr_truncated, stderr_total) = collect(&stderr_buffer);
     let duration = started.elapsed();
@@ -423,8 +502,8 @@ pub(crate) fn run_command(spec: &CommandSpec) -> Result<CommandOutcome, String> 
         status: Some(status),
         stdout,
         stderr,
-        stdout_truncated,
-        stderr_truncated,
+        stdout_state: CaptureState::of(readers_finished, stdout_truncated),
+        stderr_state: CaptureState::of(readers_finished, stderr_truncated),
         stdout_total,
         stderr_total,
         timed_out,
@@ -844,7 +923,7 @@ mod tests {
             .deadline(Duration::from_secs(20));
         let outcome = run_command(&spec)?;
         assert!(outcome.success());
-        assert!(outcome.stdout_truncated);
+        assert!(outcome.stdout_state.is_truncated());
         assert!(outcome.stdout.len() <= 1024);
         Ok(())
     }
@@ -858,6 +937,58 @@ mod tests {
         if let Some(error) = error {
             assert!(error.contains("failed to launch"), "{error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_reports_incomplete_capture_when_a_descendant_holds_the_pipe() -> Result<(), String> {
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("printf before; (sleep 3; printf after) & exit 0")
+            .deadline(Duration::from_secs(10));
+        let outcome = run_command(&spec)?;
+        assert!(outcome.success());
+        assert_eq!(outcome.stdout_lossy(), "before");
+        assert!(!outcome.stdout_state.is_complete());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_out_process_group_also_stops_descendants() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "fastconv-xtask-process-group-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let pid_file = dir.join("sleep.pid");
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 30 & echo $! > '{}'; wait",
+                pid_file.display()
+            ))
+            .process_group()
+            .deadline(Duration::from_millis(500));
+        let outcome = run_command(&spec)?;
+        assert!(outcome.timed_out);
+        let pid = std::fs::read_to_string(&pid_file)
+            .map_err(|err| format!("sleep pid file missing: {err}"))?;
+        let pid = pid.trim();
+        let proc_path = format!("/proc/{pid}");
+        let started = Instant::now();
+        while std::path::Path::new(&proc_path).exists()
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let survived = std::path::Path::new(&proc_path).exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            !survived,
+            "descendant {pid} survived the process-group kill"
+        );
+        Ok(())
     }
 
     #[test]

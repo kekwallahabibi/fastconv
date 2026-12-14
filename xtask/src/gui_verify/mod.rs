@@ -18,6 +18,7 @@ mod zip_listing;
 
 use std::env;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -107,6 +108,16 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 let value = args
                     .get(index)
                     .ok_or_else(|| "--artifacts-dir needs a value".to_owned())?;
+                // The space form must consume a path, never the next switch:
+                // `--artifacts-dir --build-only` would otherwise create a
+                // directory literally named "--build-only" and silently run
+                // the full gate. The equals form stays available for paths
+                // that begin with '-'.
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(format!(
+                        "--artifacts-dir needs a path, got '{value}' (use --artifacts-dir=<PATH> for paths beginning with '-')"
+                    ));
+                }
                 artifacts_dir = Some(PathBuf::from(value));
             }
             _ => {
@@ -220,7 +231,17 @@ fn execute(root: &Path, options: &Options) -> Result<(), String> {
     let report_path = artifacts.join("gui-verify-report.json");
     let json = serde_json::to_vec_pretty(&report)
         .map_err(|err| format!("failed to serialize the GUI verification report: {err}"))?;
-    atomic_write(&report_path, &json)?;
+    if let Err(write_err) = atomic_write(&report_path, &json) {
+        // A failed target must stay visible even when the report itself cannot
+        // be published: keep the nonzero exit and surface both errors.
+        if failures.is_empty() {
+            return Err(write_err);
+        }
+        return Err(format!(
+            "{}; additionally failed to publish the verification report: {write_err}",
+            failures.join("; ")
+        ));
+    }
     println!("==> gui-verify report: {}", report_path.display());
 
     if failures.is_empty() {
@@ -274,10 +295,40 @@ fn resolve_artifacts_dir(root: &Path, options: &Options) -> Result<PathBuf, Stri
             .map_err(|err| format!("failed to resolve the current directory: {err}"))?;
         return Ok(cwd.join(dir));
     }
-    Ok(root
-        .join("target")
-        .join("gui-verify")
-        .join(unix_timestamp()?.to_string()))
+    reserve_run_dir(&root.join("target").join("gui-verify"), unix_timestamp()?)
+}
+
+/// Reserve a unique directory for one default run.
+///
+/// Two runs in the same second would otherwise share
+/// `target/gui-verify/<timestamp>/` and the later report would replace the
+/// earlier one. `create_dir` is the reservation: it fails atomically when the
+/// name is taken, so concurrent runs get distinct suffixes.
+fn reserve_run_dir(base: &Path, timestamp: u64) -> Result<PathBuf, String> {
+    fs::create_dir_all(base)
+        .map_err(|err| format!("failed to create '{}': {err}", base.display()))?;
+    for attempt in 0_u32..1000 {
+        let name = if attempt == 0 {
+            timestamp.to_string()
+        } else {
+            format!("{timestamp}-{attempt}")
+        };
+        let candidate = base.join(name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to create artifacts directory '{}': {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "could not reserve a unique artifacts directory under '{}'",
+        base.display()
+    ))
 }
 
 fn unix_timestamp() -> Result<u64, String> {
@@ -353,23 +404,55 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
         return Err(err);
     }
-    fs::rename(&temp_path, path).map_err(|err| {
-        format!(
-            "failed to move '{}' into place at '{}': {err}",
+    if let Err(rename_err) = fs::rename(&temp_path, path) {
+        let mut message = format!(
+            "failed to move '{}' into place at '{}': {rename_err}",
             temp_path.display(),
             path.display()
-        )
-    })
+        );
+        // A failed rename (e.g. the destination is a directory) must not leave
+        // the private staging file behind.
+        if let Err(remove_err) = fs::remove_file(&temp_path)
+            && let Err(write_err) = write!(
+                message,
+                "; also failed to remove the staging file '{}': {remove_err}",
+                temp_path.display()
+            )
+        {
+            eprintln!("warning: could not compose the rename failure message: {write_err}");
+        }
+        return Err(message);
+    }
+    Ok(())
 }
 
 /// `verify-gui` must never enable the NVENC feature: this machine class has no
 /// NVIDIA GPU, so an NVENC-enabled step would fail for the wrong reason.
+///
+/// Only feature selections are inspected. Manifest and artifact paths may
+/// legitimately contain the word (for example a checkout under
+/// `/tmp/nvenc-work/`), so matching raw argument text would reject valid runs.
 pub(crate) fn guard_no_nvenc(spec: &CommandSpec) -> Result<(), String> {
-    if spec
-        .args_slice()
+    let args = spec.args_slice();
+    let mut features: Vec<String> = Vec::new();
+    let mut index = 0_usize;
+    while index < args.len() {
+        let text = args[index].to_string_lossy();
+        if text == "--features" || text == "-F" {
+            index += 1;
+            if let Some(value) = args.get(index) {
+                features.push(value.to_string_lossy().into_owned());
+            }
+        } else if let Some(value) = text.strip_prefix("--features=") {
+            features.push(value.to_owned());
+        }
+        index += 1;
+    }
+    let enables_nvenc = features
         .iter()
-        .any(|arg| arg.to_string_lossy().to_ascii_lowercase().contains("nvenc"))
-    {
+        .flat_map(|selection| selection.split([',', ' ']))
+        .any(|feature| feature == "nvenc" || feature.ends_with("/nvenc"));
+    if enables_nvenc {
         return Err(format!(
             "refusing to run '{}': verify-gui must never enable NVENC",
             spec.display()
@@ -692,17 +775,47 @@ mod tests {
     }
 
     #[test]
+    fn artifacts_dir_space_form_rejects_a_following_switch() -> Result<(), String> {
+        assert!(parse_args(&args(&["--artifacts-dir", "--build-only"])).is_err());
+        assert!(parse_args(&args(&["--artifacts-dir", ""])).is_err());
+        // The equals form stays available for paths that begin with '-'.
+        let options = options(&["--artifacts-dir=--odd-path"])?;
+        assert_eq!(
+            options.artifacts_dir.as_deref(),
+            Some(std::path::Path::new("--odd-path"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn nvenc_commands_are_rejected() {
         let forbidden = CommandSpec::new("cargo")
             .arg("build")
             .arg("--features")
             .arg("nvenc");
         assert!(guard_no_nvenc(&forbidden).is_err());
+        let mixed = CommandSpec::new("cargo")
+            .arg("build")
+            .arg("--features=foo,nvenc")
+            .arg("--manifest-path")
+            .arg("apps/linux-cosmic/Cargo.toml");
+        assert!(guard_no_nvenc(&mixed).is_err());
         let allowed = CommandSpec::new("cargo")
             .arg("build")
             .arg("--manifest-path")
             .arg("apps/linux-cosmic/Cargo.toml");
         assert!(guard_no_nvenc(&allowed).is_ok());
+    }
+
+    #[test]
+    fn nvenc_in_a_path_is_not_a_feature_selection() {
+        let spec = CommandSpec::new("cargo")
+            .arg("build")
+            .arg("--manifest-path")
+            .arg("/tmp/nvenc-work/fastconv/apps/linux-cosmic/Cargo.toml")
+            .arg("--features")
+            .arg("gui");
+        assert!(guard_no_nvenc(&spec).is_ok());
     }
 
     #[test]
@@ -756,6 +869,50 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("report.json")]);
         std::fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_rename_failure_removes_the_staging_file() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "fastconv-xtask-atomic-rename-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+        }
+        // The destination is a directory, so the final rename cannot succeed.
+        let path = dir.join("report.json");
+        std::fs::create_dir_all(&path).map_err(|err| err.to_string())?;
+        let error = super::atomic_write(&path, b"data").err();
+        assert!(error.is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|err| err.to_string())?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "report.json")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn default_run_directories_are_unique_per_second() -> Result<(), String> {
+        let base =
+            std::env::temp_dir().join(format!("fastconv-xtask-run-dirs-{}", std::process::id()));
+        if base.exists() {
+            std::fs::remove_dir_all(&base).map_err(|err| err.to_string())?;
+        }
+        let first = super::reserve_run_dir(&base, 42)?;
+        let second = super::reserve_run_dir(&base, 42)?;
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("42"));
+        assert_eq!(second.file_name().and_then(|n| n.to_str()), Some("42-1"));
+        std::fs::remove_dir_all(&base).map_err(|err| err.to_string())?;
         Ok(())
     }
 }

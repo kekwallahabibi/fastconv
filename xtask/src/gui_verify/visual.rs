@@ -31,6 +31,9 @@ pub(crate) struct PixelStats {
     pub(crate) luma_range: f64,
     /// Fraction of pixels with a non-zero alpha channel.
     pub(crate) non_transparent_ratio: f64,
+    /// Fraction of pixels that are actually visible (alpha at least 128).
+    /// Coverage uses this; `non_transparent_ratio` is kept for reporting.
+    pub(crate) visible_ratio: f64,
 }
 
 struct DecodedImage {
@@ -195,6 +198,7 @@ pub(crate) fn analyze_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Pixel
         luma_stddev,
         luma_range,
         non_transparent_ratio: f64::from(opaque) / count,
+        visible_ratio: f64::from(visible) / count,
     })
 }
 
@@ -228,10 +232,13 @@ pub(crate) fn check_plausible(
             stats.luma_range
         ));
     }
-    if stats.non_transparent_ratio < 0.5 {
+    // Count only pixels that are actually visible: a nearly transparent
+    // background (alpha 1) must not satisfy coverage just because it is
+    // non-zero, while the color and contrast checks already ignore it.
+    if stats.visible_ratio < 0.5 {
         return Err(format!(
-            "image is mostly transparent: {:.3} opaque pixels",
-            stats.non_transparent_ratio
+            "image is mostly transparent: only {:.3} of pixels are visible (alpha >= 128)",
+            stats.visible_ratio
         ));
     }
     Ok(())
@@ -361,6 +368,31 @@ mod tests {
         assert_eq!(stats.distinct_color_buckets, 1);
         assert_eq!(stats.luma_stddev, 0.0);
         assert!(stats.non_transparent_ratio > 0.5);
+        assert!(check_plausible(&stats, 600, 400).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn nearly_transparent_background_does_not_count_as_coverage() -> Result<(), String> {
+        let (width, height) = (800_u32, 600_u32);
+        let pixels = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or_else(|| "dimensions overflow".to_owned())?;
+        // Alpha 1 everywhere: non-zero, but not visible.
+        let mut data = vec![0_u8; pixels * 4];
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel[3] = 1;
+        }
+        // Eight opaque, high-contrast pixels satisfy the color and contrast
+        // checks on their own.
+        for (index, level) in [0_u8, 32, 64, 96, 128, 160, 192, 224].iter().enumerate() {
+            let start = index * 4;
+            data[start..start + 4].copy_from_slice(&[*level, *level, *level, 255]);
+        }
+        let stats = analyze_rgba(width, height, &data)?;
+        assert!(stats.non_transparent_ratio > 0.99);
+        assert!(stats.visible_ratio < 0.01);
         assert!(check_plausible(&stats, 600, 400).is_err());
         Ok(())
     }

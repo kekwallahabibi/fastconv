@@ -68,9 +68,28 @@ pub(crate) fn entry_names(bytes: &[u8]) -> Result<Vec<String>, String> {
     }
 
     let mut names = Vec::with_capacity(usize::from(entries));
-    let mut cursor = usize::try_from(directory_offset)
+    let directory_start = usize::try_from(directory_offset)
         .map_err(|err| format!("central directory offset does not fit: {err}"))?;
+    let directory_size = usize::try_from(directory_size)
+        .map_err(|err| format!("central directory size does not fit: {err}"))?;
+    let directory_end = directory_start
+        .checked_add(directory_size)
+        .ok_or_else(|| "central directory range overflows".to_owned())?;
+    if directory_end > eocd {
+        return Err(format!(
+            "central directory ends at byte {directory_end}, past the end record at byte {eocd}"
+        ));
+    }
+    let mut cursor = directory_start;
     for _ in 0..entries {
+        if cursor
+            .checked_add(CENTRAL_HEADER_MIN_LEN)
+            .is_none_or(|end| end > directory_end)
+        {
+            return Err(format!(
+                "central directory entry at byte {cursor} extends past the declared directory end"
+            ));
+        }
         if bytes.get(cursor..cursor + 4) != Some(CENTRAL_DIR_SIGNATURE.as_slice()) {
             return Err(format!(
                 "central directory entry at byte {cursor} has no valid signature"
@@ -83,14 +102,20 @@ pub(crate) fn entry_names(bytes: &[u8]) -> Result<Vec<String>, String> {
         let name_end = name_start
             .checked_add(name_len)
             .ok_or_else(|| "ZIP entry name offset overflows".to_owned())?;
+        let record_end = name_end
+            .checked_add(extra_len)
+            .and_then(|value| value.checked_add(comment_len))
+            .ok_or_else(|| "ZIP central directory offset overflows".to_owned())?;
+        if record_end > directory_end {
+            return Err(format!(
+                "central directory entry at byte {cursor} ends at byte {record_end}, past the declared directory end {directory_end}"
+            ));
+        }
         let name_bytes = bytes
             .get(name_start..name_end)
             .ok_or_else(|| format!("ZIP entry name at byte {name_start} is truncated"))?;
         names.push(String::from_utf8_lossy(name_bytes).into_owned());
-        cursor = name_end
-            .checked_add(extra_len)
-            .and_then(|value| value.checked_add(comment_len))
-            .ok_or_else(|| "ZIP central directory offset overflows".to_owned())?;
+        cursor = record_end;
     }
     Ok(names)
 }
@@ -199,6 +224,16 @@ mod tests {
         zip.extend_from_slice(comment);
         let names = entry_names(&zip)?;
         assert_eq!(names, vec!["lib/x86_64/libfastconv_ffi.so".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
+    fn entry_outside_the_declared_central_directory_is_rejected() -> Result<(), String> {
+        let mut zip = synthetic_zip(&["lib/x86_64/libfastconv_ffi.so"])?;
+        let eocd = zip.len() - 22;
+        // Shrink the declared directory size so the entry no longer fits.
+        zip[eocd + 12..eocd + 16].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(entry_names(&zip).is_err());
         Ok(())
     }
 

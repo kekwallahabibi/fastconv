@@ -317,6 +317,7 @@ fn build_steps(root: &Path, env: &BuildEnv, recorder: &mut TargetRecorder) -> Re
         .arg("--abi")
         .arg("x86_64")
         .arg("--debug")
+        .process_group()
         .cwd(root)
         .deadline(Duration::from_mins(30))
         .env("ANDROID_HOME", &env.sdk)
@@ -333,6 +334,7 @@ fn build_steps(root: &Path, env: &BuildEnv, recorder: &mut TargetRecorder) -> Re
             .arg("lintDebug")
             .arg("--no-daemon")
             .arg("--stacktrace")
+            .process_group()
             .cwd(root.join("apps").join("android"))
             .env("JAVA_HOME", &env.java_home)
             .env("ANDROID_HOME", &env.sdk)
@@ -433,6 +435,22 @@ impl EmulatorGuard {
     fn arm(&mut self) {
         self.armed = true;
     }
+
+    /// Explicit shutdown after the session so a failure is a gate failure.
+    ///
+    /// `Drop` can only warn, so a successful session and device teardown would
+    /// otherwise still report `Ok` when `emulator-down` fails. `Drop` stays as
+    /// the fallback for early returns, and `--keep-emulator` / an emulator that
+    /// was already running are still left alone.
+    fn shutdown(&mut self, recorder: &mut TargetRecorder) -> Result<(), String> {
+        if !self.armed || self.keep {
+            return Ok(());
+        }
+        self.armed = false;
+        let spec = self.down.clone().deadline(Duration::from_secs(120));
+        recorder.run_command("android: emulator-down", &spec)?;
+        Ok(())
+    }
 }
 
 impl Drop for EmulatorGuard {
@@ -511,17 +529,46 @@ fn ensure_emulator(
 }
 
 fn dump_ui(env: &LiveEnv) -> Result<String, String> {
+    // A previous run (or an interrupted poll) can leave the hierarchy file on
+    // the device. Android 15 `uiautomator dump` can exit 0 after a null-root
+    // error or idle timeout without rewriting it, so remove it first: whatever
+    // `cat` returns afterwards was produced by this dump.
+    let removed = process::run_command(
+        &adb_shell(env, &["rm", "-f", DEVICE_UI_XML]).deadline(Duration::from_secs(30)),
+    )?;
+    if !removed.success() {
+        return Err(format!(
+            "failed to remove the stale UI hierarchy {DEVICE_UI_XML}: {}",
+            removed.failure_summary("adb rm")
+        ));
+    }
     let dump = process::run_command(
         &adb_shell(env, &["uiautomator", "dump", DEVICE_UI_XML]).deadline(Duration::from_secs(60)),
     )?;
     if !dump.success() {
         return Err(dump.failure_summary("uiautomator dump"));
     }
+    let dump_text = format!("{}{}", dump.stdout_lossy(), dump.stderr_lossy());
+    for diagnostic in ["ERROR", "null root", "could not get idle state"] {
+        if dump_text.contains(diagnostic) {
+            return Err(format!(
+                "uiautomator dump reported an error even though it exited successfully: {}",
+                dump_text.trim()
+            ));
+        }
+    }
     let cat = process::run_command(
         &adb_shell(env, &["cat", DEVICE_UI_XML]).deadline(Duration::from_secs(60)),
     )?;
     if !cat.success() {
         return Err(cat.failure_summary("cat UI hierarchy"));
+    }
+    if !cat.stdout_state.is_complete() {
+        return Err(format!(
+            "cat UI hierarchy output was not captured completely ({} of {} bytes kept)",
+            cat.stdout.len(),
+            cat.stdout_total
+        ));
     }
     let xml = cat.stdout_lossy();
     if !xml.contains("<hierarchy") {
@@ -639,7 +686,7 @@ fn capture_screenshot(
             .capture_cap(32 * 1024 * 1024)
             .deadline(Duration::from_secs(60)),
     )?;
-    if outcome.stdout_truncated {
+    if outcome.stdout_state.is_truncated() {
         return Err(format!(
             "screenshot for {kind} exceeded the 32 MiB capture cap"
         ));
@@ -801,6 +848,37 @@ fn tap_tab(
     Ok(nodes)
 }
 
+/// How far around a crash marker to look for its owning process.
+const CRASH_CONTEXT_LINES: usize = 12;
+
+/// Lines that identify the process a crash block belongs to.
+fn process_identity(line: &str) -> bool {
+    line.contains("Process: ") || line.contains(">>> ") || line.contains("ANR in ")
+}
+
+/// Nearest process-identity line to the marker, scanning outwards.
+///
+/// Nearby `Start proc ... fastconv` lines are not evidence: another app's
+/// crash can be interleaved right after them.
+fn owning_process_line<'a>(lines: &[&'a str], index: usize) -> Option<&'a str> {
+    for distance in 0..=CRASH_CONTEXT_LINES {
+        if let Some(line) = index
+            .checked_sub(distance)
+            .and_then(|offset| lines.get(offset))
+            && process_identity(line)
+        {
+            return Some(line);
+        }
+        if distance > 0
+            && let Some(line) = lines.get(index + distance)
+            && process_identity(line)
+        {
+            return Some(line);
+        }
+    }
+    None
+}
+
 /// Markers that indicate a crash, linked Java error, or ANR.
 fn logcat_hits(logcat: &str, package: &str) -> Vec<String> {
     let lines: Vec<&str> = logcat.lines().collect();
@@ -814,12 +892,8 @@ fn logcat_hits(logcat: &str, package: &str) -> Vec<String> {
         if !(is_anr || is_marker) {
             continue;
         }
-        let start = index.saturating_sub(8);
-        let end = (index + 9).min(lines.len());
         let associated = is_anr
-            || lines[start..end].iter().any(|context| {
-                context.contains(package) || context.to_ascii_lowercase().contains("fastconv")
-            });
+            || owning_process_line(&lines, index).is_some_and(|owner| owner.contains(package));
         if associated {
             hits.push((*line).trim().to_owned());
         }
@@ -834,14 +908,28 @@ fn crash_gate(
 ) -> Result<(), String> {
     let crash = recorder.run_command(
         "android: crash buffer",
-        &adb(env, &["logcat", "-d", "-b", "crash"]).deadline(Duration::from_secs(60)),
+        &adb(env, &["logcat", "-d", "-b", "crash"])
+            .capture_cap(4 * 1024 * 1024)
+            .deadline(Duration::from_secs(60)),
     )?;
     let full = recorder.run_command(
         "android: logcat",
         &adb(env, &["logcat", "-d"])
-            .capture_cap(4 * 1024 * 1024)
+            .capture_cap(8 * 1024 * 1024)
             .deadline(Duration::from_secs(60)),
     )?;
+    // Truncated output omits the middle of the stream, and an ANR marker can
+    // hide there (an ANR does not necessarily terminate the process, so the
+    // PID check cannot catch it). Never certify stability from partial logs.
+    for (label, outcome) in [("crash buffer", &crash), ("logcat", &full)] {
+        if !outcome.stdout_state.is_complete() {
+            return Err(format!(
+                "{label} output was not captured completely ({} of {} bytes kept); cannot certify stability from truncated logs",
+                outcome.stdout.len(),
+                outcome.stdout_total
+            ));
+        }
+    }
     let mut hits = logcat_hits(&crash.stdout_lossy(), APP_PACKAGE);
     hits.extend(logcat_hits(&full.stdout_lossy(), APP_PACKAGE));
     if !hits.is_empty() {
@@ -879,6 +967,12 @@ fn teardown_device(env: &LiveEnv, recorder: &mut TargetRecorder) -> Result<(), S
     Ok(())
 }
 
+/// `POST_NOTIFICATIONS` was introduced in API 33; older platforms reject a
+/// grant for a permission they do not know.
+fn notification_grant_required(sdk: u32) -> bool {
+    sdk >= 33
+}
+
 fn live_session(
     root: &Path,
     env: &LiveEnv,
@@ -899,20 +993,38 @@ fn live_session(
         &adb(env, &["install", "-r", "-t", &apk_arg]).deadline(Duration::from_mins(3)),
     )?;
     // The app declares POST_NOTIFICATIONS; without this grant the launch shows
-    // the system permission dialog instead of the Convert workspace.
-    recorder.run_command(
-        "android: grant notification permission",
-        &adb_shell(
-            env,
-            &[
-                "pm",
-                "grant",
-                APP_PACKAGE,
-                "android.permission.POST_NOTIFICATIONS",
-            ],
-        )
-        .deadline(Duration::from_secs(30)),
+    // the system permission dialog instead of the Convert workspace. The
+    // permission only exists from API 33, and older platforms reject an
+    // unknown permission, so below 33 the grant must be skipped.
+    let sdk_outcome = recorder.run_command(
+        "android: read API level",
+        &adb_shell(env, &["getprop", "ro.build.version.sdk"]).deadline(Duration::from_secs(30)),
     )?;
+    let sdk_text = sdk_outcome.stdout_lossy();
+    let sdk_text = sdk_text.trim();
+    let sdk: u32 = sdk_text.parse().map_err(|err| {
+        format!("could not parse ro.build.version.sdk ('{sdk_text}') as an API level: {err}")
+    })?;
+    if notification_grant_required(sdk) {
+        recorder.run_command(
+            "android: grant notification permission",
+            &adb_shell(
+                env,
+                &[
+                    "pm",
+                    "grant",
+                    APP_PACKAGE,
+                    "android.permission.POST_NOTIFICATIONS",
+                ],
+            )
+            .deadline(Duration::from_secs(30)),
+        )?;
+    } else {
+        recorder.record_skip(
+            "android: grant notification permission",
+            format!("POST_NOTIFICATIONS exists from API 33; device is API {sdk}"),
+        );
+    }
     recorder.run_command(
         "android: force-stop before launch",
         &adb_shell(env, &["am", "force-stop", APP_PACKAGE]).deadline(Duration::from_secs(30)),
@@ -956,7 +1068,8 @@ fn live_check(
     let mut guard = EmulatorGuard::new(emulator_spec(env, &env.emulator_down, root), keep_emulator);
     let session = live_session(root, env, recorder, artifacts, &mut guard);
     let teardown = teardown_device(env, recorder);
-    session.and(teardown)
+    let shutdown = guard.shutdown(recorder);
+    session.and(teardown).and(shutdown)
 }
 
 pub(super) fn verify(
@@ -982,7 +1095,9 @@ pub(super) fn verify(
 
 #[cfg(test)]
 mod tests {
-    use super::{TAB_CHECKS, logcat_hits, ndk_version_key, pids_still_present};
+    use super::{
+        TAB_CHECKS, logcat_hits, ndk_version_key, notification_grant_required, pids_still_present,
+    };
     use crate::gui_verify::ui_xml::UiNode;
 
     const PACKAGE: &str = "com.fastconv.Fastconv";
@@ -1048,6 +1163,26 @@ E/AndroidRuntime( 1111): FATAL EXCEPTION: main
 E/AndroidRuntime( 1111): Process: com.example.Other, PID: 1111
 ";
         assert_eq!(logcat_hits(logcat, PACKAGE).len(), 0);
+    }
+
+    #[test]
+    fn ignores_an_interleaved_other_app_crash_after_a_fastconv_start_line() {
+        let logcat = "\
+I/ActivityManager( 900): Start proc 4242:com.fastconv.Fastconv/u0a123 for activity
+E/AndroidRuntime( 1111): FATAL EXCEPTION: main
+E/AndroidRuntime( 1111): Process: com.example.Other, PID: 1111
+E/AndroidRuntime( 1111): java.lang.IllegalStateException: boom
+";
+        assert_eq!(logcat_hits(logcat, PACKAGE).len(), 0);
+    }
+
+    #[test]
+    fn notification_grant_only_from_api_33() {
+        assert!(!notification_grant_required(26));
+        assert!(!notification_grant_required(31));
+        assert!(!notification_grant_required(32));
+        assert!(notification_grant_required(33));
+        assert!(notification_grant_required(35));
     }
 
     #[test]

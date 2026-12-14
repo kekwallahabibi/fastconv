@@ -316,7 +316,10 @@ struct CargoTarget {
     name: String,
 }
 
-fn parse_cargo_executable_from_messages(stdout: &str, binary_name: &str) -> Option<PathBuf> {
+pub(crate) fn parse_cargo_executable_from_messages(
+    stdout: &str,
+    binary_name: &str,
+) -> Option<PathBuf> {
     let mut executable = None;
     for line in stdout.lines() {
         let Ok(message) = serde_json::from_str::<CargoBuildMessage>(line) else {
