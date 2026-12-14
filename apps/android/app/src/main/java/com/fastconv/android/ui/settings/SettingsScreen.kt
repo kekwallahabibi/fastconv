@@ -228,6 +228,7 @@ private fun AppearanceSection(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight(),
+                    darkPreference = themeSettings.darkPreference,
                 )
             }
         }

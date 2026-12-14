@@ -25,6 +25,10 @@ class ForegroundServiceDriver(
         // forever for a terminal state it can never receive: refuse up front.
         val current = ConversionForegroundService.state.value
         if (current.isActive) return false
+        // The service state only turns active after onStartCommand runs, so two
+        // rapid taps could both pass the check above. Reserve the slot first and
+        // let the service release it once the intent is processed.
+        if (!ConversionForegroundService.tryAdmitStart()) return false
         return try {
             ConversionForegroundService.start(context, request, settingsProvider())
             true
@@ -32,6 +36,7 @@ class ForegroundServiceDriver(
             // Background-start restrictions (e.g. Android 12+ start
             // restrictions) or a lost foreground slot: the batch records the
             // job as failed instead of crashing the coordinator.
+            ConversionForegroundService.releaseStartAdmission()
             false
         }
     }

@@ -24,11 +24,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -37,6 +35,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -128,10 +127,12 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val hardwareRefreshes = MutableStateFlow<Int?>(null)
-    private val _messages = MutableSharedFlow<SettingsMessage>(extraBufferCapacity = 1)
+    // A channel buffers an undelivered failure until the screen collects it
+    // again, while still delivering each message exactly once (no replay).
+    private val _messages = Channel<SettingsMessage>(capacity = Channel.BUFFERED)
 
-    /** One-shot snackbar events; never replayed to a new collector. */
-    val messages: SharedFlow<SettingsMessage> = _messages.asSharedFlow()
+    /** One-shot snackbar events; consumed once, never replayed. */
+    val messages: Flow<SettingsMessage> = _messages.receiveAsFlow()
 
     /**
      * Hardware is probed lazily: collapsing the card never pays for it, and a
@@ -218,7 +219,7 @@ class SettingsViewModel(
             } catch (_: IOException) {
                 // The write failed: the setting stays at its last persisted
                 // value, and the user is told instead of being misled.
-                _messages.tryEmit(SettingsMessage.WriteFailed)
+                _messages.trySend(SettingsMessage.WriteFailed)
             }
         }
     }

@@ -334,6 +334,7 @@ private fun ConvertContent(
                         onRemove = { onRemove(job.id) },
                         onRetry = { onRetry(job.id) },
                         onTargetClick = { onTarget(job) },
+                        controlsEnabled = state.controlsEnabled,
                     )
                 }
                 if (state.visibleJobs.isEmpty()) {

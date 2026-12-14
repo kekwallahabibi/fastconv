@@ -118,6 +118,13 @@ data class StackOptions(
     fun effectiveLoopCount(capabilities: FfiCompiledCapabilities): UShort? =
         if (isAnimation(capabilities)) loop.loopCount else null
 
+    /**
+     * The codec a request actually sends: null for animation targets, the
+     * explicit choice otherwise, or the same planner default validation checks.
+     */
+    fun effectiveVideoCodec(capabilities: FfiCompiledCapabilities): String? =
+        if (isAnimation(capabilities)) null else vcodec ?: defaultVideoCodec(format, capabilities)
+
     fun validationIssues(
         capabilities: FfiCompiledCapabilities,
         hasSources: Boolean,
@@ -137,17 +144,20 @@ data class StackOptions(
         // stale hidden codec must not block Start with no way to clear it.
         if (!isAnimation(capabilities)) {
             // A null codec resolves to the first compiled codec the container
-            // can carry, so validate that effective codec (never a hardcoded
-            // h264 that a slim build may not compile).
-            val effective = vcodec ?: defaultVideoCodec(current, capabilities)
-            if (capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }) {
-                add(StackValidationIssue.CodecUnsupported(effective))
-            } else if (
-                current != null &&
-                effective.lowercase() !in OptionsDraft.videoCodecsFor(setOf(current))
-            ) {
-                // e.g. MP4 cannot carry MJPEG even though the CPU encoder exists.
-                add(StackValidationIssue.CodecUnsupportedForContainer(effective, current))
+            // can carry, so validate the same effective codec the request sends
+            // (never a hardcoded h264 that a slim build may not compile).
+            effectiveVideoCodec(capabilities)?.let { effective ->
+                if (
+                    capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }
+                ) {
+                    add(StackValidationIssue.CodecUnsupported(effective))
+                } else if (
+                    current != null &&
+                    effective.lowercase() !in OptionsDraft.videoCodecsFor(setOf(current))
+                ) {
+                    // e.g. MP4 cannot carry MJPEG even though the CPU encoder exists.
+                    add(StackValidationIssue.CodecUnsupportedForContainer(effective, current))
+                }
             }
         }
         when {

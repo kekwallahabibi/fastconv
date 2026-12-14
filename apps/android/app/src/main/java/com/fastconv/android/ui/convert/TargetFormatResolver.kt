@@ -110,13 +110,23 @@ object TargetFormatResolver {
         )
         val different = options.filter { canonicalFormat(it.id) !in sourceAliases }
         val pool = when {
-            kind == MediaKind.VIDEO && sourceVideoCodec != null -> {
-                val codec = sourceVideoCodec.lowercase()
+            kind == MediaKind.VIDEO && (sourceVideoCodec != null || sourceAudioCodec != null) -> {
+                val video = sourceVideoCodec?.lowercase()
+                val audio = sourceAudioCodec?.lowercase()
                 val compatible = different.filter { option ->
-                    codec in com.fastconv.android.ui.sheets.OptionsDraft
-                        .videoCodecsFor(setOf(option.id))
+                    val carriesVideo = video == null ||
+                        video in com.fastconv.android.ui.sheets.OptionsDraft
+                            .videoCodecsFor(setOf(option.id))
+                    val carriesAudio = audio == null ||
+                        com.fastconv.android.ui.sheets.OptionsDraft
+                            .containerCarriesAudioCodec(option.id, audio)
+                    carriesVideo && carriesAudio
                 }
-                compatible.ifEmpty { different }
+                // No other container carries both tracks: keep the source
+                // container instead of silently dropping one of them.
+                compatible.ifEmpty {
+                    options.filter { canonicalFormat(it.id) in sourceAliases }
+                }.ifEmpty { different }
             }
             else -> different
         }

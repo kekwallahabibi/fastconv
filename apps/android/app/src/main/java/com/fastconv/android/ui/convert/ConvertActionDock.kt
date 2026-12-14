@@ -136,8 +136,10 @@ fun ConvertActionDock(
                     enabled = state.canCancel || state.canStart,
                     // Choosing a target is independent of starting: keep the
                     // chevron usable while anything is queued even when the
-                    // batch cannot start yet (e.g. no output folder).
-                    trailingEnabled = state.jobs.any { it.status == JobStatus.QUEUED },
+                    // batch cannot start yet (e.g. no output folder). A
+                    // running batch locks it: the apply would be a no-op.
+                    trailingEnabled = state.controlsEnabled &&
+                        state.jobs.any { it.status == JobStatus.QUEUED },
                     menuContentDescription = stringResource(R.string.convert_choose_target_format),
                 )
                 if (

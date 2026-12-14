@@ -47,9 +47,16 @@ private fun mediaStoreLabel(segments: List<String>): String {
 
 private fun documentLabel(segments: List<String>): String {
     // content://<provider>/tree/<id>, .../document/<id> or .../downloads/<id>
-    val documentId = segments.drop(1).firstOrNull { it.contains(':') || it.startsWith("/") }
-        ?: segments.getOrNull(1)
-        ?: return segments.lastOrNull().orEmpty()
+    // A URI can carry both a tree id and a document id; the document id names
+    // the actual file, so prefer it and use the tree id only for tree-only URIs.
+    val documentIndex = segments.indexOfFirst { it.equals("document", ignoreCase = true) }
+    val documentId = if (documentIndex >= 0) {
+        segments.getOrNull(documentIndex + 1) ?: return segments.lastOrNull().orEmpty()
+    } else {
+        segments.drop(1).firstOrNull { it.contains(':') || it.startsWith("/") }
+            ?: segments.getOrNull(1)
+            ?: return segments.lastOrNull().orEmpty()
+    }
     val path = documentId
         .substringAfter(':', documentId)
         .removePrefix("raw:")

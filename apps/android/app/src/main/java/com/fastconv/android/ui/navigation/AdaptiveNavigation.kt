@@ -166,8 +166,10 @@ fun AdaptiveNavigationShell(
     val snackbarHostState = remember { SnackbarHostState() }
     val historyWriteFailed = stringResource(R.string.history_update_failed)
     // Best-effort history writes report failures here instead of vanishing.
-    LaunchedEffect(historyRepository, historyWriteFailed) {
-        historyRepository.failures.collect {
+    LaunchedEffect(historyWriteFailed) {
+        // Process-wide channel: the foreground service records history with
+        // its own repository instance, so collect the companion flow.
+        HistoryRepository.failures.collect {
             snackbarHostState.showSnackbar(historyWriteFailed)
         }
     }

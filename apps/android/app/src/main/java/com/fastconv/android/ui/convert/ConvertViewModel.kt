@@ -14,6 +14,7 @@ import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.data.WorkspaceDraftStore
 import com.fastconv.android.data.workspaceDraftDataStore
 import com.fastconv.android.ui.common.OutputTargets
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,8 +100,10 @@ class ConvertViewModel(
             scope.launch {
                 try {
                     restoreDraft(draftStore)
-                } finally {
                     restoredGate.complete(Unit)
+                } catch (failure: IOException) {
+                    // The stored draft could not be read: keep automatic saving
+                    // disabled instead of overwriting it with initial state.
                 }
             }
             scope.launch {
@@ -109,8 +112,15 @@ class ConvertViewModel(
                 state.collect { snapshot ->
                     val draft = snapshot.toDraft()
                     if (draft != last) {
-                        last = draft
-                        draftStore.saveConvertDraft(draft)
+                        try {
+                            draftStore.saveConvertDraft(draft)
+                            // Advance only after a successful write so a failed
+                            // draft is retried on the next state change.
+                            last = draft
+                        } catch (failure: IOException) {
+                            // Draft persistence is best-effort; the run itself
+                            // is unaffected and cancellation still propagates.
+                        }
                     }
                 }
             }

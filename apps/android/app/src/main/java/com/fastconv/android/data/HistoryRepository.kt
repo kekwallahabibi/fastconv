@@ -32,18 +32,13 @@ class HistoryRepository(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
 
-    private val _failures = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-
-    /** Emits once per failed background write so the UI can show a snackbar. */
-    val failures: SharedFlow<Unit> = _failures.asSharedFlow()
-
     init {
         require(maxEntries > 0) { "maxEntries must be positive" }
     }
 
     /** Called by [HistoryRecorder] when a best-effort write failed. */
     internal fun reportWriteFailure() {
-        _failures.tryEmit(Unit)
+        _writeFailures.tryEmit(Unit)
     }
 
     val entries: Flow<List<HistoryEntry>> = dataStore.data
@@ -117,6 +112,14 @@ class HistoryRepository(
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 50
+
+        // One channel for the whole process: the foreground service records
+        // history with its own repository instance while the visible shell
+        // collects the failure, so the event cannot live on one instance.
+        private val _writeFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+        /** Emits once per failed background write so the UI can show a snackbar. */
+        val failures: SharedFlow<Unit> = _writeFailures.asSharedFlow()
 
         /** Hard per-entry URI cap keeping one frame-extraction entry small. */
         const val MAX_OUTPUT_URIS_PER_ENTRY = 20

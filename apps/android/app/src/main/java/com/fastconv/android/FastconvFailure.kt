@@ -34,7 +34,7 @@ sealed class FastconvFailure(message: String, cause: Throwable? = null) : Except
     val userMessage: String
         get() = when (this) {
             is FeatureDisabled ->
-                "That encoder is not included in this build. Pick another format or codec."
+                "That format or codec is not included in this build. Pick another one."
             is Cancelled -> "conversion cancelled"
             else -> sanitizeUserMessage(message ?: toString())
         }

@@ -47,6 +47,7 @@ class WorkspaceDraftStoreTest {
             startFrame = 7uL,
             endFrame = 9uL,
             fx = "fx-value",
+            outputPicked = true,
         )
         assertEquals(frames, WorkspaceDraftStore.decodeFrames(WorkspaceDraftStore.encodeFrames(frames)))
 
@@ -61,8 +62,22 @@ class WorkspaceDraftStoreTest {
             backendName = "cpu",
             fx = "fx",
             dismissed = true,
+            targetPicked = true,
         )
         assertEquals(stack, WorkspaceDraftStore.decodeStack(WorkspaceDraftStore.encodeStack(stack)))
+    }
+
+    @Test
+    fun `malformed lengths and item counts decode to no fields`() {
+        assertEquals(emptyList<String?>(), DraftFieldCodec.decode("V-1:x;"))
+        assertEquals(emptyList<String?>(), DraftFieldCodec.decode("V2147483647:x;"))
+        // A field without its terminator is malformed, not a valid tail.
+        assertEquals(emptyList<String?>(), DraftFieldCodec.decode("V3:ab"))
+        // Counts that would overflow the required-field arithmetic are rejected.
+        assertNull(WorkspaceDraftStore.decodeConvert("V9:429496729;"))
+        assertNull(WorkspaceDraftStore.decodeStack("V10:1073741824;"))
+        // Zero-length fields and nulls still round-trip.
+        assertEquals(listOf("", null), DraftFieldCodec.decode("V0:;N;"))
     }
 
     @Test

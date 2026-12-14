@@ -9,9 +9,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.fastconv.android.ui.sheets.FxDraft
-import java.io.IOException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
 /**
@@ -51,9 +49,13 @@ object DraftFieldCodec {
                     val colon = raw.indexOf(':', index)
                     if (colon < 0) return fields
                     val length = raw.substring(index + 1, colon).toIntOrNull() ?: return fields
+                    if (length < 0) return fields
                     val start = colon + 1
+                    // Compare against the remaining input before computing the
+                    // end: `start + length` could overflow for a huge prefix.
+                    if (length > raw.length - start) return fields
                     val end = start + length
-                    if (end > raw.length) return fields
+                    if (end >= raw.length || raw[end] != ';') return fields
                     fields += raw.substring(start, end)
                     index = end + 1
                 }
@@ -162,6 +164,8 @@ data class FramesDraft(
     val startFrame: ULong = 0uL,
     val endFrame: ULong? = null,
     val fx: String? = null,
+    /** True when [outputUri] was picked by the user, not resolved automatically. */
+    val outputPicked: Boolean = false,
 )
 
 /** One ordered Stack source image in a draft. */
@@ -183,6 +187,8 @@ data class StackDraft(
     val backendName: String = "cpu",
     val fx: String? = null,
     val dismissed: Boolean = false,
+    /** True when [targetUri] was picked by the user, not resolved automatically. */
+    val targetPicked: Boolean = false,
 )
 
 /**
@@ -193,22 +199,16 @@ data class StackDraft(
  */
 class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
 
+    // Read failures propagate to the caller on purpose: a collector must be
+    // able to tell "no draft" from "could not read the draft", or it would
+    // overwrite the stored draft with initial state after a failed restore.
     val convertDraft: Flow<ConvertDraft?> = dataStore.data
-        .catch { failure ->
-            if (failure is IOException) emit(emptyPreferences()) else throw failure
-        }
         .map { preferences -> decodeConvert(preferences[CONVERT_KEY]) }
 
     val framesDraft: Flow<FramesDraft?> = dataStore.data
-        .catch { failure ->
-            if (failure is IOException) emit(emptyPreferences()) else throw failure
-        }
         .map { preferences -> decodeFrames(preferences[FRAMES_KEY]) }
 
     val stackDraft: Flow<StackDraft?> = dataStore.data
-        .catch { failure ->
-            if (failure is IOException) emit(emptyPreferences()) else throw failure
-        }
         .map { preferences -> decodeStack(preferences[STACK_KEY]) }
 
     suspend fun saveConvertDraft(draft: ConvertDraft) {
@@ -247,7 +247,8 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
         fun decodeConvert(raw: String?): ConvertDraft? {
             val fields = DraftFieldCodec.decode(raw)
             val count = fields.firstOrNull()?.toIntOrNull() ?: return null
-            if (count < 0 || fields.size < 1 + count * 5 + 3) return null
+            // Long arithmetic: a huge count must not wrap the required size.
+            if (count < 0 || fields.size.toLong() < 1L + count.toLong() * 5L + 3L) return null
             val jobs = (0 until count).map { index ->
                 val base = 1 + index * 5
                 ConvertJobDraft(
@@ -279,6 +280,7 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
                 draft.startFrame.toString(),
                 draft.endFrame?.toString(),
                 draft.fx,
+                draft.outputPicked.toString(),
             ),
         )
 
@@ -296,6 +298,9 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
                 startFrame = fields[7]?.toULongOrNull() ?: 0uL,
                 endFrame = fields[8]?.toULongOrNull(),
                 fx = fields[9],
+                // Older drafts have no origin field: an explicit folder was the
+                // only way they stored an output URI, so restore it as picked.
+                outputPicked = fields.getOrNull(10)?.toBoolean() ?: true,
             )
         }
 
@@ -316,13 +321,15 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
                 add(draft.backendName)
                 add(draft.fx)
                 add(draft.dismissed.toString())
+                add(draft.targetPicked.toString())
             },
         )
 
         fun decodeStack(raw: String?): StackDraft? {
             val fields = DraftFieldCodec.decode(raw)
             val count = fields.firstOrNull()?.toIntOrNull() ?: return null
-            if (count < 0 || fields.size < 1 + count * 2 + 10) return null
+            // Long arithmetic: a huge count must not wrap the required size.
+            if (count < 0 || fields.size.toLong() < 1L + count.toLong() * 2L + 10L) return null
             val items = (0 until count).map { index ->
                 StackItemDraft(
                     uri = fields[1 + index * 2].orEmpty(),
@@ -342,6 +349,9 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
                 backendName = fields[tail + 7] ?: "cpu",
                 fx = fields[tail + 8],
                 dismissed = fields[tail + 9]?.toBoolean() ?: false,
+                // Older drafts have no origin field: treat their target as
+                // picked so a user-chosen folder is not silently replaced.
+                targetPicked = fields.getOrNull(tail + 10)?.toBoolean() ?: true,
             )
         }
     }

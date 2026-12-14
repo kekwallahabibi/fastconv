@@ -21,6 +21,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -102,35 +103,42 @@ class ConversionForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            releaseStartAdmission()
             rejectStart(startId)
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_START -> {
-                val request = ConversionRequestIntentCodec.read(intent)
-                if (request == null) {
-                    rejectStart(startId)
-                    return START_NOT_STICKY
-                }
-                // Settings are part of the start contract: a replayed intent
-                // without them must not silently run with a guessed budget or
-                // naming rule.
-                val settings = ConversionSettingsIntentCodec.read(intent)
-                if (settings == null) {
-                    // The request decoded, so a batch waiting on it must still
-                    // see a terminal state.
-                    rejectStart(
-                        startId,
-                        ConversionState.Failed(
-                            request,
-                            FastconvFailure.Pipeline(
-                                "Conversion service rejected request: missing settings",
+                try {
+                    val request = ConversionRequestIntentCodec.read(intent)
+                    if (request == null) {
+                        rejectStart(startId)
+                        return START_NOT_STICKY
+                    }
+                    // Settings are part of the start contract: a replayed intent
+                    // without them must not silently run with a guessed budget or
+                    // naming rule.
+                    val settings = ConversionSettingsIntentCodec.read(intent)
+                    if (settings == null) {
+                        // The request decoded, so a batch waiting on it must still
+                        // see a terminal state.
+                        rejectStart(
+                            startId,
+                            ConversionState.Failed(
+                                request,
+                                FastconvFailure.Pipeline(
+                                    "Conversion service rejected request: missing settings",
+                                ),
                             ),
-                        ),
-                    )
-                    return START_NOT_STICKY
+                        )
+                        return START_NOT_STICKY
+                    }
+                    handleStart(request, settings, startId)
+                } finally {
+                    // The intent has been processed (accepted or rejected):
+                    // from now on the runtime state decides admission.
+                    releaseStartAdmission()
                 }
-                handleStart(request, settings, startId)
             }
             ACTION_CANCEL -> {
                 // The cancel owns the latest start id: once the active job
@@ -314,8 +322,24 @@ class ConversionForegroundService : Service() {
 
         private val runtimeState = MutableStateFlow<ConversionState>(ConversionState.Idle)
 
+        /**
+         * Reserves the execution slot for an in-flight start intent. The UI
+         * driver admits a request here before [start] returns true, and
+         * [onStartCommand] releases it once the intent has been processed, so
+         * two rapid Start taps cannot both be reported as accepted.
+         */
+        private val startAdmission = AtomicBoolean(false)
+
         /** Shared with the UI; one flow for the whole process. */
         val state: StateFlow<ConversionState> = runtimeState.asStateFlow()
+
+        /** Reserves the slot for a start intent; false while one is pending. */
+        fun tryAdmitStart(): Boolean = startAdmission.compareAndSet(false, true)
+
+        /** Releases the slot when the start intent was not (or no longer) queued. */
+        fun releaseStartAdmission() {
+            startAdmission.set(false)
+        }
 
         /** Starts a conversion in the foreground service. */
         fun start(context: Context, request: ConversionRequest, settings: ConversionExecutionSettings) {

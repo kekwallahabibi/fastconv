@@ -389,6 +389,15 @@ data class OptionsDraft(
             return (allowed intersect supported).sorted()
         }
 
+        /**
+         * True when [container] can carry [audioCodec] at all (independent of
+         * which encoders this build compiles): a source audio track can be
+         * copied even when its encoder is absent.
+         */
+        fun containerCarriesAudioCodec(container: String, audioCodec: String): Boolean =
+            VIDEO_CONTAINER_AUDIO_CODECS[container.lowercase()]
+                ?.contains(audioCodec.lowercase()) ?: true
+
         /** Codecs the CPU encoder path supports. */
         fun cpuVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> =
             capabilities.videoEncodeCodecs

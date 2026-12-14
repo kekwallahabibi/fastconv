@@ -2,6 +2,7 @@ package com.fastconv.android.data
 
 import com.fastconv.android.ConversionOutcome
 import com.fastconv.android.ConversionRequest
+import com.fastconv.android.SafRoutingPolicy
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.requestedFormat
 import java.net.URLDecoder
@@ -76,7 +77,9 @@ class HistoryRecorder(
         // folder so History can open it even after the URI cap drops the rest.
         val outputFolderUri = request.target.uri.takeIf { target ->
             outputUris.size > HistoryRepository.MAX_OUTPUT_URIS_PER_ENTRY ||
-                target.contains("/tree/", ignoreCase = true)
+                // Same tree-root classification as the writer: a document
+                // inside a tree also contains "/tree/" but is a file.
+                SafRoutingPolicy.isTreeUri(target)
         }
         return repository.newEntry(
             displayName = primaryName,

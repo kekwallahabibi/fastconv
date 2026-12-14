@@ -27,6 +27,7 @@ import com.fastconv.android.ui.convert.request
 import com.fastconv.android.ui.sheets.EncodeBackend
 import com.fastconv.android.ui.sheets.FxDraft
 import com.fastconv.android.ui.sheets.OptionsDraft
+import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -145,8 +146,10 @@ class StackViewModel(
             scope.launch {
                 try {
                     restoreDraft(draftStore)
-                } finally {
                     restoredGate.complete(Unit)
+                } catch (failure: IOException) {
+                    // The stored draft could not be read: keep automatic saving
+                    // disabled instead of overwriting it with initial state.
                 }
             }
             scope.launch {
@@ -155,8 +158,15 @@ class StackViewModel(
                 state.collect { snapshot ->
                     val draft = snapshot.toDraft(runDismissed.value)
                     if (draft != last) {
-                        last = draft
-                        draftStore.saveStackDraft(draft)
+                        try {
+                            draftStore.saveStackDraft(draft)
+                            // Advance only after a successful write so a failed
+                            // draft is retried on the next state change.
+                            last = draft
+                        } catch (failure: IOException) {
+                            // Draft persistence is best-effort; the run itself
+                            // is unaffected and cancellation still propagates.
+                        }
                     }
                 }
             }
@@ -226,6 +236,7 @@ class StackViewModel(
             backendName = options.backend.backendName,
             fx = options.fx.encodeFxDraft(),
             dismissed = dismissed,
+            targetPicked = userPickedTarget,
         )
     }
 
@@ -235,8 +246,12 @@ class StackViewModel(
             items.value = draft.items.map { StackItem(it.uri, it.displayName) }
         }
         if (draft.targetUri != null && !userPickedTarget) {
-            userPickedTarget = true
-            target.value = MediaRef(draft.targetUri, draft.targetName)
+            // Only an explicitly picked target becomes a manual override; an
+            // automatically resolved one follows Settings and the format again.
+            userPickedTarget = draft.targetPicked
+            if (draft.targetPicked) {
+                target.value = MediaRef(draft.targetUri, draft.targetName)
+            }
         }
         val format = draft.format
             ?.takeIf { saved -> outputFormats.any { it.equals(saved, true) } }
@@ -454,12 +469,9 @@ class StackViewModel(
             fps = snapshot.options.fps,
             format = format,
             // Animation containers are image encoders: a stray video codec
-            // would be rejected by the native planner.
-            vcodec = if (snapshot.options.isAnimation(capabilities)) {
-                null
-            } else {
-                snapshot.options.vcodec
-            },
+            // would be rejected by the native planner. Video targets send the
+            // same effective codec validation checked.
+            vcodec = snapshot.options.effectiveVideoCodec(capabilities),
             quality = snapshot.options.quality,
             loopCount = snapshot.options.effectiveLoopCount(capabilities),
             backendName = snapshot.options.backend.backendName,

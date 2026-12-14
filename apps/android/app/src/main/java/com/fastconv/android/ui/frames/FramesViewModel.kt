@@ -23,6 +23,7 @@ import com.fastconv.android.ui.common.toWorkspaceRunState
 import com.fastconv.android.ui.convert.ConversionExecutionDriver
 import com.fastconv.android.ui.convert.isActive
 import com.fastconv.android.ui.convert.request
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -128,8 +129,10 @@ class FramesViewModel(
             scope.launch {
                 try {
                     restoreDraft(draftStore)
-                } finally {
                     restoredGate.complete(Unit)
+                } catch (failure: IOException) {
+                    // The stored draft could not be read: keep automatic saving
+                    // disabled instead of overwriting it with initial state.
                 }
             }
             scope.launch {
@@ -138,8 +141,15 @@ class FramesViewModel(
                 state.collect { snapshot ->
                     val draft = snapshot.toDraft()
                     if (draft != last) {
-                        last = draft
-                        draftStore.saveFramesDraft(draft)
+                        try {
+                            draftStore.saveFramesDraft(draft)
+                            // Advance only after a successful write so a failed
+                            // draft is retried on the next state change.
+                            last = draft
+                        } catch (failure: IOException) {
+                            // Draft persistence is best-effort; the run itself
+                            // is unaffected and cancellation still propagates.
+                        }
                     }
                 }
             }
@@ -193,6 +203,7 @@ class FramesViewModel(
         startFrame = options.startFrame,
         endFrame = options.endFrame,
         fx = options.fx.encodeFxDraft(),
+        outputPicked = userPickedDirectory,
     )
 
     private suspend fun restoreDraft(store: WorkspaceDraftStore) {
@@ -201,8 +212,12 @@ class FramesViewModel(
             source.value = MediaRef(draft.sourceUri, draft.sourceName)
         }
         if (draft.outputUri != null && !userPickedDirectory) {
-            userPickedDirectory = true
-            outputDirectory.value = MediaRef(draft.outputUri, draft.outputName)
+            // Only an explicitly picked folder becomes a manual override;
+            // an automatically resolved one is recomputed from Settings.
+            userPickedDirectory = draft.outputPicked
+            if (draft.outputPicked) {
+                outputDirectory.value = MediaRef(draft.outputUri, draft.outputName)
+            }
         }
         val cadence = when {
             draft.cadence.startsWith("every:") ->

@@ -42,6 +42,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
+import com.fastconv.android.data.DarkThemePreference
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.ui.icons.FastconvIcons
 import com.fastconv.android.ui.theme.ExpressiveTealDarkColorScheme
@@ -208,10 +209,11 @@ fun ThemePreviewCard(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    darkPreference: DarkThemePreference = DarkThemePreference.SYSTEM,
 ) {
     val shapes = LocalExpressiveShapes.current
     val scheme = MaterialTheme.colorScheme
-    val (canvas, accent) = mode.previewColors()
+    val (canvas, accent) = mode.previewColors(darkPreference)
     Surface(
         // `selectable` with the RadioButton role makes TalkBack announce the
         // swatch's selection state instead of reading it as a plain button.
@@ -272,12 +274,20 @@ fun ThemePreviewCard(
  * previews fall back to the expressive teal baseline the resolver uses.
  */
 @Composable
-private fun ThemeMode.previewColors(): Pair<Color, Color> {
+private fun ThemeMode.previewColors(
+    darkPreference: DarkThemePreference,
+): Pair<Color, Color> {
     val context = LocalContext.current
     val inspection = LocalInspectionMode.current
     return when (this) {
         ThemeMode.DYNAMIC -> {
-            val dark = isSystemInDarkTheme()
+            // Preview what will actually be applied: the stored preference
+            // wins over the system theme, not the currently applied scheme.
+            val dark = when (darkPreference) {
+                DarkThemePreference.SYSTEM -> isSystemInDarkTheme()
+                DarkThemePreference.LIGHT -> false
+                DarkThemePreference.DARK -> true
+            }
             val scheme = when {
                 inspection -> if (dark) {
                     ExpressiveTealDarkColorScheme

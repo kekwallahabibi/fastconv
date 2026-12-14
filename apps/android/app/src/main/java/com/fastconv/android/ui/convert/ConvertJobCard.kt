@@ -63,6 +63,7 @@ fun ExpressiveJobCard(
     onRemove: () -> Unit,
     onRetry: () -> Unit,
     onTargetClick: () -> Unit,
+    controlsEnabled: Boolean = true,
 ) {
     val shapes = LocalExpressiveShapes.current
     // rememberSwipeToDismissBoxState captures its lambda once; the latest
@@ -117,6 +118,7 @@ fun ExpressiveJobCard(
                     capabilities = capabilities,
                     onRemove = onRemove,
                     onTargetClick = onTargetClick,
+                    controlsEnabled = controlsEnabled,
                 )
                 JobProgress(job)
                 if (job.displayStatus == JobStatus.FAILED && job.failureReason != null) {
@@ -152,6 +154,7 @@ private fun JobHeader(
     capabilities: FfiCompiledCapabilities,
     onRemove: () -> Unit,
     onTargetClick: () -> Unit,
+    controlsEnabled: Boolean,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -180,6 +183,7 @@ private fun JobHeader(
                 job = job,
                 capabilities = capabilities,
                 onClick = onTargetClick,
+                controlsEnabled = controlsEnabled,
             )
         }
         IconButton(onClick = onRemove, enabled = job.canRemove) {
@@ -227,14 +231,15 @@ private fun TargetFormatChip(
     job: ConvertJob,
     capabilities: FfiCompiledCapabilities,
     onClick: () -> Unit,
+    controlsEnabled: Boolean,
 ) {
     val shapes = LocalExpressiveShapes.current
     val format = job.targetFormat
     val extraction = TargetFormatResolver.isAudioExtraction(job.kind, format, capabilities)
     val scheme = MaterialTheme.colorScheme
-    // A failed probe locks the target: the chip must look disabled, not just
-    // ignore taps.
-    val canEdit = job.canChangeTarget
+    // A failed probe or a running batch locks the target: the chip must look
+    // disabled, not just ignore taps.
+    val canEdit = job.canChangeTarget && controlsEnabled
     val baseContent = if (extraction) {
         LocalSemanticColors.current.onWarningContainer
     } else {

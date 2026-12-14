@@ -125,8 +125,22 @@ object ConversionRequestFactory {
                 else -> mediaCodecCodec(userCodec, capabilities)
             }
         }
-        compatible.firstOrNull()?.let { return it }
-        return mediaCodecCodec(defaultCodecName(format), capabilities)
+        // MJPEG is quality-only, so a bitrate request must use another encoder
+        // when one is compiled. Prefer the container default (h264 for MP4,
+        // MOV, MKV) over whatever happens to be first in the capability list.
+        val default = defaultCodecName(format)
+        val autoCapable = if (options.videoBitrateKbps == null) {
+            compatible
+        } else {
+            compatible.filterNot { it.equals("mjpeg", ignoreCase = true) }
+        }
+        val auto = autoCapable.firstOrNull { it.equals(default, ignoreCase = true) }
+            ?: autoCapable.firstOrNull()
+            // Last resort: MJPEG still handles quality-only requests on slim
+            // builds; a bitrate request then fails natively with a clear reason.
+            ?: compatible.firstOrNull()
+        if (auto != null) return auto
+        return mediaCodecCodec(default, capabilities)
     }
 
     /** MediaCodec-servable codec, or null when this build cannot encode it. */

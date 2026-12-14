@@ -191,16 +191,14 @@ class ConvertBatchCoordinator(
         try {
             while (true) {
                 if (isCancellationRequested()) break
+                // Only jobs captured in the batch snapshot run: a job that
+                // finishes probing mid-batch is not in `batchTargets` and must
+                // neither run with an uncaptured target nor stop the captured
+                // jobs behind it.
                 val next = store.current.jobs.firstOrNull { job ->
-                    job.status == JobStatus.QUEUED && job.isProbeReady
+                    job.status == JobStatus.QUEUED && batchTargets.containsKey(job.id)
                 } ?: break
-                val target = batchTargets[next.id]
-                if (target == null) {
-                    // Nothing can be written without a target: stop the batch
-                    // and leave the jobs queued so they run once one is picked,
-                    // instead of failing every one of them in a row.
-                    break
-                }
+                val target = batchTargets[next.id] ?: break
                 val capabilities = capabilities()
                 val request = ConversionRequestFactory.create(
                     job = next,

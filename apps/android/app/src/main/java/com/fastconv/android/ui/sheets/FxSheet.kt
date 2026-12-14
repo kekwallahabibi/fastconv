@@ -368,7 +368,7 @@ private fun TemporalTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         // never produce a value the text field would reject.
         range = MIN_SPEED.toFloat()..MAX_SPEED.toFloat(),
         onValueChange = { value ->
-            onChange(draft.copy(temporalSpeed = formatNumber(round2(value.toDouble()))))
+            onChange(draft.copy(temporalSpeed = formatNumber(roundSpeed(value.toDouble()))))
         },
     )
     NumberField(
@@ -404,7 +404,7 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
             ?.coerceIn(MIN_SPEED, MAX_SPEED)?.toFloat() ?: 1f,
         range = MIN_SPEED.toFloat()..MAX_SPEED.toFloat(),
         onValueChange = { value ->
-            onChange(draft.copy(audioSpeed = formatNumber(round2(value.toDouble()))))
+            onChange(draft.copy(audioSpeed = formatNumber(roundSpeed(value.toDouble()))))
         },
     )
     NumberField(
@@ -444,6 +444,12 @@ internal fun formatNumber(value: Double): String =
 
 /** Keeps slider-produced drafts readable (two decimals) instead of long floats. */
 internal fun round2(value: Double): Double = kotlin.math.round(value * 100.0) / 100.0
+
+/**
+ * Rounds slider-produced speed values without leaving the validated range:
+ * the minimum `0.0625` would otherwise round to the rejected `0.06`.
+ */
+internal fun roundSpeed(value: Double): Double = round2(value).coerceIn(MIN_SPEED, MAX_SPEED)
 
 @Composable
 private fun FxTab.label(): String = stringResource(
