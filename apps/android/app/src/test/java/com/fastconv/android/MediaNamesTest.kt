@@ -54,6 +54,18 @@ class MediaNamesTest {
     }
 
     @Test
+    fun `format display names cover common aliases`() {
+        assertEquals("TIFF", formatDisplayName("tif"))
+        assertEquals("TIFF", formatDisplayName("tiff"))
+        assertEquals("HEIF", formatDisplayName("heif"))
+        assertEquals("ICO", formatDisplayName("ico"))
+        assertEquals("AIFF", formatDisplayName("aif"))
+        assertEquals("VP8", formatDisplayName("vp8"))
+        assertEquals("APNG", formatDisplayName("apng"))
+        assertEquals("XYZ", formatDisplayName("xyz"))
+    }
+
+    @Test
     fun `mime types resolve from format or extension`() {
         assertEquals("image/png", mimeTypeFor("png", "whatever"))
         assertEquals("image/jpeg", mimeTypeFor("jpeg", "whatever"))

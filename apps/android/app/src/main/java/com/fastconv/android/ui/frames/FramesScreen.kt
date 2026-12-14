@@ -5,13 +5,17 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -35,13 +39,19 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastconv.android.R
+import com.fastconv.android.formatDisplayName
 import com.fastconv.android.mimeTypeFor
+import com.fastconv.android.ui.common.OutputActionButtons
 import com.fastconv.android.ui.common.WorkspaceRunState
+import com.fastconv.android.ui.common.friendlyUriLabel
 import com.fastconv.android.ui.common.openFolder
 import com.fastconv.android.requestedFormat
 import com.fastconv.android.ui.common.shareOutputs
@@ -117,6 +127,7 @@ fun FramesRoute(viewModel: FramesViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FramesContent(
     state: FramesScreenState,
@@ -202,16 +213,21 @@ private fun FramesContent(
     val startTextValid = startText.toULongOrNull() != null
     val endTextValid = endText.isBlank() || endText.toULongOrNull() != null
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                // Same readable measure as Convert and Settings on tablets
+                // and in landscape.
+                .widthIn(max = 840.dp)
+                .verticalScroll(scrollState)
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
         Text(
             text = stringResource(R.string.nav_frames),
-            style = LocalExpressiveTypography.current.emphasized.headlineLarge,
+            style = LocalExpressiveTypography.current.emphasized.headlineMedium,
+            modifier = Modifier.semantics { heading() },
         )
         Text(
             text = stringResource(R.string.frames_subtitle),
@@ -222,7 +238,7 @@ private fun FramesContent(
         ExpressiveSectionCard(title = stringResource(R.string.frames_source_title)) {
             Text(
                 text = state.source?.displayName
-                    ?: state.source?.uri
+                    ?: state.source?.uri?.let(::friendlyUriLabel)
                     ?: stringResource(R.string.frames_source_none),
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -237,7 +253,8 @@ private fun FramesContent(
 
         ExpressiveSectionCard(title = stringResource(R.string.frames_output_title)) {
             Text(
-                text = state.outputDirectory?.uri ?: stringResource(R.string.frames_output_none),
+                text = state.outputDirectory?.uri?.let(::friendlyUriLabel)
+                    ?: stringResource(R.string.frames_output_none),
                 style = MaterialTheme.typography.bodyMedium,
             )
             OutlinedButton(
@@ -250,18 +267,17 @@ private fun FramesContent(
         }
 
         ExpressiveSectionCard(title = stringResource(R.string.frames_format_title)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 capabilities.imageOutputs.forEach { format ->
                     FilterChip(
                         selected = state.options.format?.equals(format, true) == true,
                         onClick = { onFormat(format) },
                         enabled = controlsEnabled,
-                        label = { Text(format.uppercase()) },
+                        label = { Text(formatDisplayName(format)) },
                     )
                 }
             }
@@ -289,7 +305,10 @@ private fun FramesContent(
         }
 
         ExpressiveSectionCard(title = stringResource(R.string.frames_cadence_title)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 FilterChip(
                     selected = cadenceMode == 0,
                     onClick = {
@@ -357,7 +376,12 @@ private fun FramesContent(
         }
 
         ExpressiveSectionCard(title = stringResource(R.string.frames_trim_title)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Both fields share one row with matching labels/placeholders so
+            // their heights stay aligned at 1.0x and 2.0x font scale.
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
                 FrameNumberField(
                     label = stringResource(R.string.frames_trim_start),
                     text = startText,
@@ -429,6 +453,7 @@ private fun FramesContent(
 
         // The primary button above is the single Cancel while running.
         RunCard(state = state, onReset = onReset)
+        }
     }
 }
 
@@ -463,6 +488,7 @@ private fun FrameEndField(
         value = text,
         onValueChange = onText,
         label = { Text(stringResource(R.string.frames_trim_end)) },
+        placeholder = { Text(stringResource(R.string.frames_trim_end_placeholder)) },
         singleLine = true,
         enabled = enabled,
         isError = text.isNotEmpty() && text.toULongOrNull() == null,
@@ -501,33 +527,28 @@ private fun RunCard(
         is WorkspaceRunState.Completed -> ExpressiveSectionCard(
             title = stringResource(R.string.workspace_completed),
         ) {
+            val count = run.outcome.outputUris.size
             TonalStatusPill(
-                label = stringResource(R.string.workspace_outputs, run.outcome.outputUris.size),
+                label = pluralStringResource(R.plurals.workspace_outputs, count, count),
                 tone = StatusTone.SUCCESS,
             )
             // The completed run's own target, not whatever was picked since.
             val output = run.request.target
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { openFolder(context, output.uri) }) {
-                    Text(stringResource(R.string.convert_output))
-                }
-                if (run.outcome.outputUris.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = {
-                            shareOutputs(
-                                context,
-                                run.outcome.outputUris,
-                                mimeTypeFor(
-                                    run.request.requestedFormat,
-                                    output.displayName ?: "frame.png",
-                                ),
-                            )
-                        },
-                    ) {
-                        Text(stringResource(R.string.convert_share))
+            OutputActionButtons(
+                onOpen = { openFolder(context, output.uri) },
+                onShare = run.outcome.outputUris.takeIf { it.isNotEmpty() }?.let { uris ->
+                    {
+                        shareOutputs(
+                            context,
+                            uris,
+                            mimeTypeFor(
+                                run.request.requestedFormat,
+                                output.displayName ?: "frame.png",
+                            ),
+                        )
                     }
-                }
-            }
+                },
+            )
             TextButton(onClick = onReset) {
                 Text(stringResource(R.string.workspace_dismiss))
             }

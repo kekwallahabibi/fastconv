@@ -1,7 +1,9 @@
 package com.fastconv.android.ui.components
 
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,21 +23,29 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
 import com.fastconv.android.data.ThemeMode
+import com.fastconv.android.ui.icons.FastconvIcons
+import com.fastconv.android.ui.theme.ExpressiveTealDarkColorScheme
+import com.fastconv.android.ui.theme.ExpressiveTealLightColorScheme
 import com.fastconv.android.ui.theme.LocalExpressiveShapes
 import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import com.fastconv.android.ui.theme.LocalSemanticColors
@@ -119,11 +129,18 @@ fun TonalStatusPill(
         StatusTone.SUCCESS -> Icons.Filled.Check
         StatusTone.INFO -> Icons.Filled.Info
         StatusTone.WARNING -> Icons.Filled.Warning
-        StatusTone.ERROR, StatusTone.NEUTRAL -> null
+        StatusTone.ERROR -> FastconvIcons.ErrorOutline
+        StatusTone.NEUTRAL -> null
     }
     Surface(
         modifier = modifier,
-        shape = shapes.pill,
+        // A pill clips a wrapping multi-line error horizontally; status
+        // banners use a soft rounded rectangle instead.
+        shape = if (tone == StatusTone.ERROR) {
+            RoundedCornerShape(12.dp)
+        } else {
+            shapes.pill
+        },
         color = containerColor,
         contentColor = contentColor,
     ) {
@@ -168,6 +185,7 @@ fun ExpressiveSectionCard(
                     text = title,
                     style = typography.emphasized.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.semantics { heading() },
                 )
                 if (subtitle != null) {
                     Text(
@@ -193,7 +211,7 @@ fun ThemePreviewCard(
 ) {
     val shapes = LocalExpressiveShapes.current
     val scheme = MaterialTheme.colorScheme
-    val (canvas, accent) = mode.previewColors(scheme)
+    val (canvas, accent) = mode.previewColors()
     Surface(
         // `selectable` with the RadioButton role makes TalkBack announce the
         // swatch's selection state instead of reading it as a plain button.
@@ -245,8 +263,38 @@ fun ThemePreviewCard(
     }
 }
 
-private fun ThemeMode.previewColors(current: ColorScheme): Pair<Color, Color> = when (this) {
-    ThemeMode.DYNAMIC -> current.surface to current.primary
-    ThemeMode.SLEEK_WHITE -> SleekWhitePalette.canvas to SleekWhitePalette.primary
-    ThemeMode.SLEEK_DARK -> SleekDarkPalette.canvas to SleekDarkPalette.primary
+/**
+ * Canvas/accent of one theme swatch.
+ *
+ * `Dynamic` must preview the *actual* Material You palette, not the scheme
+ * currently applied (which may be Sleek White while the user looks at the
+ * Dynamic card). On API 31+ that is the platform palette; older devices and
+ * previews fall back to the expressive teal baseline the resolver uses.
+ */
+@Composable
+private fun ThemeMode.previewColors(): Pair<Color, Color> {
+    val context = LocalContext.current
+    val inspection = LocalInspectionMode.current
+    return when (this) {
+        ThemeMode.DYNAMIC -> {
+            val dark = isSystemInDarkTheme()
+            val scheme = when {
+                inspection -> if (dark) {
+                    ExpressiveTealDarkColorScheme
+                } else {
+                    ExpressiveTealLightColorScheme
+                }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> if (dark) {
+                    dynamicDarkColorScheme(context)
+                } else {
+                    dynamicLightColorScheme(context)
+                }
+                dark -> ExpressiveTealDarkColorScheme
+                else -> ExpressiveTealLightColorScheme
+            }
+            scheme.surface to scheme.primary
+        }
+        ThemeMode.SLEEK_WHITE -> SleekWhitePalette.canvas to SleekWhitePalette.primary
+        ThemeMode.SLEEK_DARK -> SleekDarkPalette.canvas to SleekDarkPalette.primary
+    }
 }

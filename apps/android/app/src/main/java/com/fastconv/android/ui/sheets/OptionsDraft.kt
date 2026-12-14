@@ -105,7 +105,9 @@ data class OptionsDraft(
     // Null means "no explicit rate control": the native encoder keeps its
     // default (a stream copy for video). The sheet never fabricates a mode.
     val audioRateControl: RateControlMode? = null,
-    val audioSampleRate: UInt? = 48_000u,
+    // Auto: the native encoder keeps the source sample rate unless the user
+    // explicitly resamples.
+    val audioSampleRate: UInt? = null,
     val audioChannels: UShort? = null,
     val audioBitDepth: AudioBitDepth? = null,
     val audioTrackIndex: UInt? = null,

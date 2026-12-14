@@ -1,17 +1,20 @@
 package com.fastconv.android.ui.sheets
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -30,9 +33,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.fastconv.android.MAX_SPEED
+import com.fastconv.android.MIN_SPEED
 import com.fastconv.android.R
 import com.fastconv.android.ScaleFit
 import com.fastconv.android.message
@@ -78,10 +86,14 @@ fun FxSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 24.dp),
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Sticky header: the title and reset never scroll away with the
+            // tab content, and the tab strip stays transparent so it does not
+            // flash a pure-white band over the sheet surface.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -90,13 +102,17 @@ fun FxSheet(
                 Text(
                     text = stringResource(R.string.fx_sheet_title),
                     style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.semantics { heading() },
                 )
                 TextButton(onClick = { draft = FxDraft() }) {
                     Text(stringResource(R.string.fx_reset))
                 }
             }
             if (tabs.size > 1) {
-                PrimaryTabRow(selectedTabIndex = activeTab) {
+                PrimaryTabRow(
+                    selectedTabIndex = activeTab,
+                    containerColor = Color.Transparent,
+                ) {
                     tabs.forEachIndexed { index, fxTab ->
                         Tab(
                             selected = activeTab == index,
@@ -108,8 +124,8 @@ fun FxSheet(
             }
             Column(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .fillMaxWidth()
-                    .heightIn(max = 440.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -134,7 +150,11 @@ fun FxSheet(
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.cancel))
                 }
@@ -153,14 +173,14 @@ fun FxSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SpatialTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
     SectionTitle(stringResource(R.string.fx_scale))
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         SCALE_PRESETS.forEach { (width, height) ->
             FilterChip(
@@ -175,7 +195,7 @@ private fun SpatialTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
                         ),
                     )
                 },
-                label = { Text("$width × $height") },
+                label = { Text(scalePresetLabel(width, height)) },
             )
         }
     }
@@ -294,7 +314,11 @@ private fun SpatialTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         label = { "$it°" },
         onSelect = { onChange(draft.copy(rotateDegrees = it)) },
     )
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         FilterChip(
             selected = draft.flipH,
             onClick = { onChange(draft.copy(flipH = !draft.flipH)) },
@@ -333,12 +357,16 @@ private fun TemporalTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         keyboardType = KeyboardType.Decimal,
     )
-    SectionTitle(stringResource(R.string.fx_speed))
+    // The slider itself is labeled Speed; a section title on top of it would
+    // duplicate the label.
     SliderRow(
         label = stringResource(R.string.fx_speed),
         display = draft.temporalSpeed.ifBlank { "1.0" },
-        value = draft.temporalSpeed.toDoubleOrNull()?.takeIf(Double::isFinite)?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
-        range = 0.25f..4f,
+        value = draft.temporalSpeed.toDoubleOrNull()?.takeIf(Double::isFinite)
+            ?.coerceIn(MIN_SPEED, MAX_SPEED)?.toFloat() ?: 1f,
+        // Same domain bounds the field validates against, so the slider can
+        // never produce a value the text field would reject.
+        range = MIN_SPEED.toFloat()..MAX_SPEED.toFloat(),
         onValueChange = { value ->
             onChange(draft.copy(temporalSpeed = formatNumber(round2(value.toDouble()))))
         },
@@ -369,12 +397,12 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
             modifier = Modifier.weight(1f),
         )
     }
-    SectionTitle(stringResource(R.string.fx_speed))
     SliderRow(
         label = stringResource(R.string.fx_speed),
         display = draft.audioSpeed.ifBlank { "1.0" },
-        value = draft.audioSpeed.toDoubleOrNull()?.takeIf(Double::isFinite)?.coerceIn(0.25, 4.0)?.toFloat() ?: 1f,
-        range = 0.25f..4f,
+        value = draft.audioSpeed.toDoubleOrNull()?.takeIf(Double::isFinite)
+            ?.coerceIn(MIN_SPEED, MAX_SPEED)?.toFloat() ?: 1f,
+        range = MIN_SPEED.toFloat()..MAX_SPEED.toFloat(),
         onValueChange = { value ->
             onChange(draft.copy(audioSpeed = formatNumber(round2(value.toDouble()))))
         },
@@ -386,12 +414,16 @@ private fun AudioTab(draft: FxDraft, onChange: (FxDraft) -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         keyboardType = KeyboardType.Decimal,
     )
-    SectionTitle(stringResource(R.string.fx_volume))
     SliderRow(
         label = stringResource(R.string.fx_volume),
         display = "${draft.audioVolumeDb.ifBlank { "0" }} dB",
-        value = draft.audioVolumeDb.toDoubleOrNull()?.takeIf(Double::isFinite)?.coerceIn(-120.0, 40.0)?.toFloat() ?: 0f,
-        range = -120f..40f,
+        value = draft.audioVolumeDb.toDoubleOrNull()?.takeIf(Double::isFinite)
+            ?.coerceIn(
+                com.fastconv.android.AudioFilter.MIN_VOLUME_DB,
+                com.fastconv.android.AudioFilter.MAX_VOLUME_DB,
+            )?.toFloat() ?: 0f,
+        range = com.fastconv.android.AudioFilter.MIN_VOLUME_DB.toFloat()..
+            com.fastconv.android.AudioFilter.MAX_VOLUME_DB.toFloat(),
         onValueChange = { value ->
             onChange(draft.copy(audioVolumeDb = formatNumber(round2(value.toDouble()))))
         },
@@ -422,4 +454,13 @@ private fun FxTab.label(): String = stringResource(
     },
 )
 
-private val SCALE_PRESETS = listOf(1920u to 1080u, 1280u to 720u, 3840u to 2160u)
+// Ascending resolution presets: 720p, 1080p, 4K.
+private val SCALE_PRESETS = listOf(1280u to 720u, 1920u to 1080u, 3840u to 2160u)
+
+/** Concise chip label; a non-preset resolution keeps its exact dimensions. */
+private fun scalePresetLabel(width: UInt, height: UInt): String = when (height) {
+    720u -> "720p"
+    1080u -> "1080p"
+    2160u -> "4K"
+    else -> "$width × $height"
+}

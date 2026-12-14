@@ -10,23 +10,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -34,6 +29,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
@@ -41,64 +37,15 @@ import com.fastconv.android.ui.theme.ExpressiveMotion
 import com.fastconv.android.ui.theme.LocalExpressiveShapes
 import com.fastconv.android.ui.theme.LocalReducedMotion
 
-/** One entry of the split button's trailing menu. */
-data class ExpressiveSplitMenuItem(
-    val label: String,
-    val onClick: () -> Unit,
-    val enabled: Boolean = true,
-)
-
 /**
- * M3 Expressive split button: a bold primary segment plus a trailing menu
- * trigger. The shared container morphs its corners while the menu is open and
- * the chevron rotates; both fall back to an immediate state change when motion
- * is reduced.
- */
-@Composable
-fun ExpressiveSplitButton(
-    label: String,
-    onClick: () -> Unit,
-    menuItems: List<ExpressiveSplitMenuItem>,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    menuContentDescription: String? = null,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    // A caller can disable the button while the menu is open; the menu must not
-    // stay actionable behind a disabled trigger.
-    LaunchedEffect(enabled) {
-        if (!enabled) expanded = false
-    }
-    Box(modifier) {
-        SplitButtonChrome(
-            label = label,
-            enabled = enabled,
-            expanded = expanded,
-            onPrimaryClick = onClick,
-            onTrailingClick = { expanded = true },
-            menuContentDescription = menuContentDescription,
-        )
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            menuItems.forEach { item ->
-                DropdownMenuItem(
-                    text = { Text(item.label) },
-                    onClick = {
-                        expanded = false
-                        item.onClick()
-                    },
-                    enabled = enabled && item.enabled,
-                )
-            }
-        }
-    }
-}
-
-/**
- * Split button whose trailing segment is a pure trigger (for example opening a
- * modal sheet) instead of a dropdown menu.
+ * M3 Expressive split button: a bold primary segment plus a trailing trigger
+ * (for example opening a target-format sheet). The shared container morphs its
+ * corners while the sheet is open and the chevron rotates; both fall back to an
+ * immediate state change when motion is reduced.
+ *
+ * [enabled] gates the primary action only. [trailingEnabled] is separate so
+ * choosing a target stays possible while the primary action is blocked (for
+ * example when the batch has no output folder yet).
  */
 @Composable
 fun ExpressiveSplitButton(
@@ -108,28 +55,8 @@ fun ExpressiveSplitButton(
     onTrailingClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    trailingEnabled: Boolean = enabled,
     menuContentDescription: String? = null,
-) {
-    SplitButtonChrome(
-        label = label,
-        enabled = enabled,
-        expanded = expanded,
-        onPrimaryClick = onClick,
-        onTrailingClick = onTrailingClick,
-        menuContentDescription = menuContentDescription,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun SplitButtonChrome(
-    label: String,
-    enabled: Boolean,
-    expanded: Boolean,
-    onPrimaryClick: () -> Unit,
-    onTrailingClick: () -> Unit,
-    menuContentDescription: String?,
-    modifier: Modifier = Modifier,
 ) {
     val shapes = LocalExpressiveShapes.current
     val reducedMotion = LocalReducedMotion.current
@@ -147,14 +74,35 @@ private fun SplitButtonChrome(
         ?: stringResource(R.string.expressive_more_options)
     val shape = RoundedCornerShape(corner)
     val scheme = MaterialTheme.colorScheme
-    val containerColor = if (enabled) scheme.primary else scheme.onSurface.copy(alpha = DisabledContainerAlpha)
-    val contentColor = if (enabled) scheme.onPrimary else scheme.onSurface.copy(alpha = DisabledContentAlpha)
+    val containerColor = if (enabled) {
+        scheme.primary
+    } else {
+        scheme.onSurface.copy(alpha = DisabledContainerAlpha)
+    }
+    val contentColor = if (enabled) {
+        scheme.onPrimary
+    } else {
+        scheme.onSurface.copy(alpha = DisabledContentAlpha)
+    }
+    // The trailing segment keeps its own contrast when only it is enabled.
+    val trailingContainer = if (trailingEnabled) {
+        scheme.primary
+    } else {
+        scheme.onSurface.copy(alpha = DisabledContainerAlpha)
+    }
+    val trailingContent = if (trailingEnabled) {
+        scheme.onPrimary
+    } else {
+        scheme.onSurface.copy(alpha = DisabledContentAlpha)
+    }
 
     Surface(
         shape = shape,
         color = containerColor,
         contentColor = contentColor,
-        modifier = modifier.height(52.dp),
+        // heightIn, not a fixed height: at 2.0x font scale the label grows and
+        // must not be clipped by a hard 52dp box.
+        modifier = modifier.heightIn(min = 52.dp),
     ) {
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             Row(
@@ -164,7 +112,7 @@ private fun SplitButtonChrome(
                     .clickable(
                         enabled = enabled,
                         role = Role.Button,
-                        onClick = onPrimaryClick,
+                        onClick = onClick,
                     )
                     .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -174,6 +122,8 @@ private fun SplitButtonChrome(
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f),
                 )
             }
             Box(
@@ -186,8 +136,11 @@ private fun SplitButtonChrome(
                 modifier = Modifier
                     .width(52.dp)
                     .fillMaxHeight()
+                    // The outer Surface may be disabled while the chevron is
+                    // not: paint the trailing segment's own container.
+                    .background(trailingContainer)
                     .clickable(
-                        enabled = enabled,
+                        enabled = trailingEnabled,
                         role = Role.Button,
                         onClick = onTrailingClick,
                     )
@@ -197,6 +150,7 @@ private fun SplitButtonChrome(
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
                     contentDescription = null,
+                    tint = trailingContent,
                     modifier = Modifier.rotate(chevronRotation),
                 )
             }

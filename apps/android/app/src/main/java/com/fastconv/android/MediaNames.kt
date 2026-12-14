@@ -69,6 +69,63 @@ private val MIME_BY_EXTENSION = mapOf(
     "aiff" to "audio/aiff",
 )
 
+/**
+ * Brand casing for format, container and codec ids: `WebP`, `WebM`, `MP4`,
+ * `Opus`. Unknown ids keep their uppercase spelling so a newly compiled codec
+ * still reads consistently (`XYZ`) instead of leaking a lowercase id.
+ */
+fun formatDisplayName(raw: String?): String {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+    return FORMAT_DISPLAY_NAMES[trimmed.lowercase()] ?: trimmed.uppercase()
+}
+
+private val FORMAT_DISPLAY_NAMES = mapOf(
+    "png" to "PNG",
+    "jpeg" to "JPEG",
+    "jpg" to "JPEG",
+    "webp" to "WebP",
+    "webm" to "WebM",
+    "gif" to "GIF",
+    "bmp" to "BMP",
+    "tif" to "TIFF",
+    "tiff" to "TIFF",
+    "jxl" to "JXL",
+    "avif" to "AVIF",
+    "heic" to "HEIC",
+    "heif" to "HEIF",
+    "ico" to "ICO",
+    "apng" to "APNG",
+    "qoi" to "QOI",
+    "pnm" to "PNM",
+    "mp4" to "MP4",
+    "m4v" to "M4V",
+    "mov" to "MOV",
+    "mkv" to "MKV",
+    "avi" to "AVI",
+    "ts" to "TS",
+    "mjpeg" to "MJPEG",
+    "h264" to "H.264",
+    "hevc" to "H.265",
+    "av1" to "AV1",
+    "vp8" to "VP8",
+    "vp9" to "VP9",
+    "wav" to "WAV",
+    "wave" to "WAV",
+    "flac" to "FLAC",
+    "mp3" to "MP3",
+    "aac" to "AAC",
+    "m4a" to "M4A",
+    "opus" to "Opus",
+    "ogg" to "OGG",
+    "vorbis" to "Vorbis",
+    "pcm" to "PCM",
+    "aif" to "AIFF",
+    "aiff" to "AIFF",
+    "alac" to "ALAC",
+    "copy" to "Copy",
+    "none" to "None",
+)
+
 /** Best-effort MIME type from an explicit format or the document extension. */
 internal fun mimeTypeFor(format: String?, displayName: String): String {
     val key = (format ?: displayName.substringAfterLast('.', ""))

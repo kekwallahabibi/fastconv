@@ -105,6 +105,14 @@ data class ConvertJob(
 
     val isProbeReady: Boolean get() = probe is ProbeState.Ready
 
+    /**
+     * Status the card must show. A failed probe is a failure even though the
+     * batch never touched the job: it must never read "Queued", its target is
+     * locked and it counts toward the failed files.
+     */
+    val displayStatus: JobStatus
+        get() = if (probe is ProbeState.Failed && !status.isActive) JobStatus.FAILED else status
+
     /** One-line probe summary: kind, format, resolution and stream count. */
     fun metadataLabel(): String = when (probe) {
         ProbeState.Pending -> "Waiting to read media"
@@ -134,7 +142,7 @@ data class ConvertJob(
      * percentage is only produced when at least one unit of work completed and
      * the total is known, and it is clamped to `1..100`.
      */
-    fun statusLabel(): String = when (status) {
+    fun statusLabel(): String = when (displayStatus) {
         JobStatus.QUEUED -> "Queued"
         JobStatus.STAGING -> "Preparing…"
         JobStatus.RUNNING -> {
@@ -260,7 +268,9 @@ data class ConvertScreenState(
             visibleFiles = visibleJobs.size,
             activeFiles = activeJobs.size,
             runningPercent = runningPercent,
-            failedFiles = jobs.count { it.status == JobStatus.FAILED },
+            // Probe failures count as failed files too: they are visible
+            // failures, not queued work.
+            failedFiles = jobs.count { it.displayStatus == JobStatus.FAILED },
             completedFiles = jobs.count { it.status == JobStatus.COMPLETED },
         )
 

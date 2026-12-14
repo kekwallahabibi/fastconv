@@ -20,7 +20,10 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -74,7 +77,8 @@ private enum class FastconvDestination(
     val icon: ImageVector,
 ) {
     CONVERT("convert", R.string.nav_convert, FastconvIcons.Convert),
-    FRAMES("frames", R.string.nav_frames, FastconvIcons.Image),
+    // Film strip, not the single-image icon shared with the media pills.
+    FRAMES("frames", R.string.nav_frames, FastconvIcons.Frames),
     STACK("stack", R.string.nav_stack, FastconvIcons.Layers),
     SETTINGS("settings", R.string.nav_settings, Icons.Filled.Settings),
 }
@@ -159,6 +163,14 @@ fun AdaptiveNavigationShell(
         initialValue = emptyList(),
     )
     val historyScope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val historyWriteFailed = stringResource(R.string.history_update_failed)
+    // Best-effort history writes report failures here instead of vanishing.
+    LaunchedEffect(historyRepository, historyWriteFailed) {
+        historyRepository.failures.collect {
+            snackbarHostState.showSnackbar(historyWriteFailed)
+        }
+    }
     var showHistory by rememberSaveable { mutableStateOf(false) }
 
     // Every converter reads the current preset at run time, so switching it in
@@ -245,6 +257,7 @@ fun AdaptiveNavigationShell(
             }
         }
         Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (!widthClass.usesNavigationRail) {
                     NavigationBar {
@@ -285,6 +298,9 @@ fun AdaptiveNavigationShell(
                             )
                         }
                     }
+                    // Separates the rail from the content on wide layouts
+                    // instead of letting it float against the page.
+                    VerticalDivider(modifier = Modifier.fillMaxHeight())
                 }
                 NavHost(
                     navController = navController,
@@ -310,6 +326,7 @@ fun AdaptiveNavigationShell(
                         SettingsScreen(
                             state = settings,
                             historyCount = history.size,
+                            messages = settingsViewModel.messages,
                             onThemeModeSelected = settingsViewModel::setThemeMode,
                             onDarkPreferenceSelected = settingsViewModel::setDarkPreference,
                             onSaveLocationSelected = settingsViewModel::setSaveLocationMode,
@@ -338,7 +355,11 @@ fun AdaptiveNavigationShell(
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: IOException) {
-                        // Best-effort history maintenance must not crash the app.
+                        // Best-effort maintenance must not crash the app, but
+                        // silently keeping the entry would look like a no-op.
+                        snackbarHostState.showSnackbar(
+                            context.getString(R.string.history_update_failed),
+                        )
                     }
                 }
             },
@@ -349,7 +370,9 @@ fun AdaptiveNavigationShell(
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: IOException) {
-                        // Best-effort history maintenance must not crash the app.
+                        snackbarHostState.showSnackbar(
+                            context.getString(R.string.history_update_failed),
+                        )
                     }
                 }
             },

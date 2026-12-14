@@ -27,7 +27,8 @@ data class ConvertOptions(
     // Quality and bitrate are mutually exclusive at the native boundary: the
     // UI sets at most one, and quality is the default mode.
     val audioBitrateKbps: UInt? = null,
-    val audioSampleRate: UInt? = 48_000u,
+    // Null = Auto (keep the source rate), matching OptionsDraft's default.
+    val audioSampleRate: UInt? = null,
     val audioCodec: String? = null,
     val audioChannels: UShort? = null,
     val audioBitDepth: AudioBitDepth? = null,

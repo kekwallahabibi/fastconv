@@ -25,7 +25,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -86,6 +89,14 @@ class HardwareInspector(
     }
 }
 
+/**
+ * One-shot user-facing events of the Settings screen, rendered as snackbars.
+ *
+ * The ViewModel emits intents, not localized text: the Compose layer owns the
+ * string resources.
+ */
+enum class SettingsMessage { WriteFailed }
+
 /** Everything the Settings screen renders from one snapshot. */
 data class SettingsUiState(
     /** False until the first persisted snapshot arrived. */
@@ -117,6 +128,10 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val hardwareRefreshes = MutableStateFlow<Int?>(null)
+    private val _messages = MutableSharedFlow<SettingsMessage>(extraBufferCapacity = 1)
+
+    /** One-shot snackbar events; never replayed to a new collector. */
+    val messages: SharedFlow<SettingsMessage> = _messages.asSharedFlow()
 
     /**
      * Hardware is probed lazily: collapsing the card never pays for it, and a
@@ -201,7 +216,9 @@ class SettingsViewModel(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: IOException) {
-                // Best effort: settings stay at their last persisted value.
+                // The write failed: the setting stays at its last persisted
+                // value, and the user is told instead of being misled.
+                _messages.tryEmit(SettingsMessage.WriteFailed)
             }
         }
     }

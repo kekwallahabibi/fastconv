@@ -62,6 +62,72 @@ object FastconvIcons {
         }
     }
 
+    /**
+     * Film strip for the Frames workspace: deliberately distinct from
+     * [Image], which marks a single still picture elsewhere.
+     */
+    val Frames: ImageVector by lazy {
+        icon("Frames") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
+                moveTo(3f, 5f)
+                lineTo(21f, 5f)
+                lineTo(21f, 19f)
+                lineTo(3f, 19f)
+                close()
+                moveTo(7f, 5f)
+                lineTo(7f, 19f)
+                moveTo(17f, 5f)
+                lineTo(17f, 19f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                listOf(8f, 12f, 16f).forEach { y ->
+                    moveTo(4f, y - 1f)
+                    lineTo(6f, y - 1f)
+                    lineTo(6f, y + 1f)
+                    lineTo(4f, y + 1f)
+                    close()
+                    moveTo(18f, y - 1f)
+                    lineTo(20f, y - 1f)
+                    lineTo(20f, y + 1f)
+                    lineTo(18f, y + 1f)
+                    close()
+                }
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(10f, 9f)
+                lineTo(15f, 12f)
+                lineTo(10f, 15f)
+                close()
+            }
+        }
+    }
+
+    /** Circled exclamation, the error counterpart of [Icons.Filled.Warning]. */
+    val ErrorOutline: ImageVector by lazy {
+        icon("ErrorOutline") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
+                moveTo(12f, 3f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 21f, y1 = 12f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 12f, y1 = 21f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 3f, y1 = 12f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, x1 = 12f, y1 = 3f)
+                close()
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(11f, 7f)
+                lineTo(13f, 7f)
+                lineTo(13f, 13f)
+                lineTo(11f, 13f)
+                close()
+                moveTo(11f, 15f)
+                lineTo(13f, 15f)
+                lineTo(13f, 17f)
+                lineTo(11f, 17f)
+                close()
+            }
+        }
+    }
+
     val MusicNote: ImageVector by lazy {
         icon("MusicNote") {
             path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {

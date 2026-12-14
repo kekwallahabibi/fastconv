@@ -32,38 +32,6 @@ data class FormatHighlight(
  */
 object TargetFormatResolver {
 
-    private val formatLabels = mapOf(
-        "png" to "PNG",
-        "jpeg" to "JPEG",
-        "jpg" to "JPEG",
-        "webp" to "WebP",
-        "gif" to "GIF",
-        "bmp" to "BMP",
-        "qoi" to "QOI",
-        "tiff" to "TIFF",
-        "jxl" to "JXL",
-        "avif" to "AVIF",
-        "heic" to "HEIC",
-        "ico" to "ICO",
-        "pnm" to "PNM",
-        "wav" to "WAV",
-        "wave" to "WAV",
-        "flac" to "FLAC",
-        "opus" to "OPUS",
-        "ogg" to "OGG",
-        "mp3" to "MP3",
-        "aac" to "AAC",
-        "m4a" to "M4A",
-        "aiff" to "AIFF",
-        "alac" to "ALAC",
-        "mp4" to "MP4",
-        "mkv" to "MKV",
-        "webm" to "WebM",
-        "mov" to "MOV",
-        "avi" to "AVI",
-        "ts" to "TS",
-    )
-
     /** Normalizes aliases (`jpg`/`jpeg`, `wave`/`wav`) and casing. */
     fun canonicalFormat(format: String): String = format
         .trim()
@@ -77,11 +45,9 @@ object TargetFormatResolver {
             }
         }
 
-    /** Short label used on chips and sheets. */
-    fun conciseLabel(format: String): String {
-        val canonical = canonicalFormat(format)
-        return formatLabels[canonical] ?: canonical.uppercase()
-    }
+    /** Short label used on chips and sheets, with the shared brand casing. */
+    fun conciseLabel(format: String): String =
+        com.fastconv.android.formatDisplayName(canonicalFormat(format))
 
     fun optionsFor(
         kind: MediaKind?,

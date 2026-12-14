@@ -1,13 +1,10 @@
 package com.fastconv.android.ui.convert
 
 import android.content.Context
-import android.os.Build
-import android.provider.MediaStore
 import com.fastconv.android.ConversionForegroundService
 import com.fastconv.android.ConversionExecutionSettings
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.ConversionState
-import com.fastconv.android.MediaRef
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -50,15 +47,4 @@ class ForegroundServiceDriver(
             false
         }
     }
-}
-
-/**
- * Default output for API 29+: the public Downloads collection, written
- * through MediaStore with an atomic pending row. Older releases have no
- * scoped MediaStore write, so the user must pick a SAF tree first.
- */
-fun defaultOutputTarget(): MediaRef? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-    MediaRef(MediaStore.Downloads.EXTERNAL_CONTENT_URI.toString())
-} else {
-    null
 }

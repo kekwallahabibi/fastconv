@@ -69,7 +69,8 @@ class ConversionRequestFactoryTest {
         val audio = request as ConversionRequest.ConvertAudio
         assertNull(audio.quality)
         assertNull(audio.options?.bitrateKbps)
-        assertEquals(48_000u, audio.options?.sampleRate)
+        // Default sample rate is Auto (null): the encoder keeps the source rate.
+        assertNull(audio.options?.sampleRate)
     }
 
     @Test

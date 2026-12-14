@@ -11,12 +11,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -30,14 +28,11 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import com.fastconv.android.R
 import com.fastconv.android.ui.theme.ExpressiveMotion
 import com.fastconv.android.ui.theme.LocalReducedMotion
 import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.roundToInt
-import kotlin.math.sin
-
-private val DEG_TO_RAD: Float = (PI / 180.0).toFloat()
 
 /** Determinate wavy linear progress. */
 @Composable
@@ -48,6 +43,9 @@ fun ExpressiveWavyProgressBar(
     trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
     strokeWidth: Dp = 4.dp,
     reducedMotion: Boolean? = null,
+    // Settled states (queued, done, failed, cancelled) must not keep marching:
+    // only live work animates its phase.
+    animate: Boolean = true,
     contentDescription: String? = null,
 ) {
     WavyProgressBar(
@@ -56,6 +54,7 @@ fun ExpressiveWavyProgressBar(
         trackColor = trackColor,
         strokeWidth = strokeWidth,
         reducedMotion = reducedMotion,
+        animate = animate,
         progress = progress,
         contentDescription = contentDescription,
     )
@@ -69,6 +68,7 @@ fun ExpressiveWavyProgressBar(
     trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
     strokeWidth: Dp = 4.dp,
     reducedMotion: Boolean? = null,
+    animate: Boolean = true,
     contentDescription: String? = null,
 ) {
     WavyProgressBar(
@@ -77,6 +77,7 @@ fun ExpressiveWavyProgressBar(
         trackColor = trackColor,
         strokeWidth = strokeWidth,
         reducedMotion = reducedMotion,
+        animate = animate,
         progress = null,
         contentDescription = contentDescription,
     )
@@ -89,11 +90,12 @@ private fun WavyProgressBar(
     trackColor: Color,
     strokeWidth: Dp,
     reducedMotion: Boolean?,
+    animate: Boolean,
     progress: (() -> Float)?,
     contentDescription: String?,
 ) {
     val reduced = reducedMotion ?: LocalReducedMotion.current
-    val phase = rememberWavePhase(reduced)
+    val phase = rememberWavePhase(reduced || !animate)
     val fraction = progress?.invoke()?.coerceIn(0f, 1f)
     val animatedFraction by animateFloatAsState(
         targetValue = fraction ?: 1f,
@@ -118,13 +120,16 @@ private fun WavyProgressBar(
         WaveGeometry.MAX_STROKE_WIDTH.dp,
     )
     val barHeight = maxOf(16.dp, effectiveStrokeWidth + 10.dp)
+    val description = contentDescription ?: stringResource(R.string.progress_content_description)
     Canvas(
         modifier = modifier
             .fillMaxWidth()
             .height(barHeight)
             .semantics {
+                // Range info exposes determinate/indeterminate to TalkBack; the
+                // description names what the bar belongs to.
                 progressBarRangeInfo = rangeInfo
-                if (contentDescription != null) this.contentDescription = contentDescription
+                this.contentDescription = description
             },
     ) {
         // The stroke is already bounded in dp above; re-clamping it in pixels
@@ -146,126 +151,7 @@ private fun WavyProgressBar(
     }
 }
 
-/** Determinate wavy circular progress. */
-@Composable
-fun ExpressiveWavyCircularProgress(
-    progress: () -> Float,
-    modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.primary,
-    trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
-    strokeWidth: Dp = 4.dp,
-    reducedMotion: Boolean? = null,
-    contentDescription: String? = null,
-) {
-    WavyCircularProgress(
-        modifier = modifier,
-        color = color,
-        trackColor = trackColor,
-        strokeWidth = strokeWidth,
-        reducedMotion = reducedMotion,
-        progress = progress,
-        contentDescription = contentDescription,
-    )
-}
-
-/** Indeterminate wavy circular progress. */
-@Composable
-fun ExpressiveWavyCircularProgress(
-    modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.primary,
-    trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
-    strokeWidth: Dp = 4.dp,
-    reducedMotion: Boolean? = null,
-    contentDescription: String? = null,
-) {
-    WavyCircularProgress(
-        modifier = modifier,
-        color = color,
-        trackColor = trackColor,
-        strokeWidth = strokeWidth,
-        reducedMotion = reducedMotion,
-        progress = null,
-        contentDescription = contentDescription,
-    )
-}
-
-@Composable
-private fun WavyCircularProgress(
-    modifier: Modifier,
-    color: Color,
-    trackColor: Color,
-    strokeWidth: Dp,
-    reducedMotion: Boolean?,
-    progress: (() -> Float)?,
-    contentDescription: String?,
-) {
-    val reduced = reducedMotion ?: LocalReducedMotion.current
-    val phase = rememberWavePhase(reduced)
-    val fraction = progress?.invoke()?.coerceIn(0f, 1f)
-    val animatedFraction by animateFloatAsState(
-        targetValue = fraction ?: 1f,
-        animationSpec = if (reduced) snap() else ExpressiveMotion.spatialDefault.animationSpec(),
-        label = "WavyCircularFraction",
-    )
-    val amplitude by animateFloatAsState(
-        targetValue = if (fraction == null) 2f else 1f,
-        animationSpec = if (reduced) snap() else ExpressiveMotion.effectsFast.animationSpec(),
-        label = "WavyCircularAmplitude",
-    )
-    val rangeInfo = if (fraction == null) {
-        ProgressBarRangeInfo.Indeterminate
-    } else {
-        ProgressBarRangeInfo(fraction, 0f..1f)
-    }
-    val effectiveStrokeWidth = strokeWidth.coerceIn(
-        WaveGeometry.MIN_STROKE_WIDTH.dp,
-        WaveGeometry.MAX_STROKE_WIDTH.dp,
-    )
-    Canvas(
-        modifier = modifier
-            .size(48.dp)
-            .semantics {
-                progressBarRangeInfo = rangeInfo
-                if (contentDescription != null) this.contentDescription = contentDescription
-            },
-    ) {
-        val stroke = effectiveStrokeWidth.toPx()
-        // Same as the linear indicator: keep the dp-bounded stroke instead of
-        // letting the pixel clamp make it density-dependent.
-        val geometry = WaveGeometry(
-            amplitude = amplitude.dp.toPx(),
-            wavelength = 20.dp.toPx(),
-            strokeWidth = stroke,
-        ).clamped().copy(strokeWidth = stroke)
-        val maxRadius = size.minDimension / 2f - geometry.strokeWidth / 2f
-        val radius = (maxRadius - geometry.amplitude).coerceAtLeast(1f)
-        val circleCenter = center
-        // Integer wave cycles per revolution: the offset at 0 and 2π is then
-        // identical, so neither the indeterminate phase restart nor the end of
-        // a full determinate ring causes a seam.
-        val circumference = 2f * PI.toFloat() * radius
-        val cycles = (circumference / geometry.wavelength).roundToInt().coerceAtLeast(1)
-        val circularGeometry = geometry.copy(wavelength = circumference / cycles)
-        drawCircle(
-            color = trackColor,
-            radius = radius,
-            center = circleCenter,
-            style = Stroke(width = circularGeometry.strokeWidth),
-        )
-        val sweepDegrees = if (fraction == null) 270f else 360f * animatedFraction.coerceIn(0f, 1f)
-        val startDegrees = if (fraction == null) phase / DEG_TO_RAD else -90f
-        drawWavyArc(
-            center = circleCenter,
-            radius = radius,
-            geometry = circularGeometry,
-            color = color,
-            startDegrees = startDegrees,
-            sweepDegrees = sweepDegrees,
-        )
-    }
-}
-
-/** Marching phase shared by both indicators; frozen when motion is reduced. */
+/** Marching phase of the wave; frozen when motion is reduced or settled. */
 @Composable
 private fun rememberWavePhase(reducedMotion: Boolean): Float {
     if (reducedMotion) return 0f
@@ -310,36 +196,4 @@ private fun DrawScope.drawWaveLine(
             ),
         )
     }
-}
-
-private fun DrawScope.drawWavyArc(
-    center: Offset,
-    radius: Float,
-    geometry: WaveGeometry,
-    color: Color,
-    startDegrees: Float,
-    sweepDegrees: Float,
-) {
-    if (sweepDegrees <= 0f) return
-    val steps = (sweepDegrees / 2f).toInt().coerceIn(8, 360)
-    val path = Path()
-    for (index in 0..steps) {
-        val fraction = index.toFloat() / steps
-        val angleDegrees = startDegrees + sweepDegrees * fraction
-        val angleRadians = angleDegrees * DEG_TO_RAD
-        val arcLength = radius * angleRadians
-        val currentRadius = radius + geometry.radialOffsetAt(arcLength)
-        val x = center.x + currentRadius * cos(angleRadians)
-        val y = center.y + currentRadius * sin(angleRadians)
-        if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-    }
-    drawPath(
-        path = path,
-        color = color,
-        style = Stroke(
-            width = geometry.strokeWidth,
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round,
-        ),
-    )
 }

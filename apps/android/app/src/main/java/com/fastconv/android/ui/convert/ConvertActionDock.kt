@@ -1,5 +1,6 @@
 package com.fastconv.android.ui.convert
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -7,7 +8,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,12 +22,15 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,6 +44,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.R
 import com.fastconv.android.ui.components.ExpressiveSplitButton
@@ -63,9 +70,11 @@ fun ConvertActionDock(
 ) {
     val shapes = LocalExpressiveShapes.current
     Box(
+        // Bottom padding leaves room for the dock's drop shadow so it is not
+        // clipped by the NavigationBar right below it.
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Surface(
@@ -109,12 +118,27 @@ fun ConvertActionDock(
                     )
                 }
                 ExpressiveSplitButton(
-                    label = state.primaryActionLabel,
+                    // Localized rendering of the model's primaryActionLabel.
+                    label = if (state.canCancel) {
+                        stringResource(R.string.cancel)
+                    } else {
+                        stringResource(
+                            R.string.convert_start_count,
+                            state.jobs.count {
+                                it.status == JobStatus.QUEUED && it.isProbeReady
+                            },
+                        )
+                    },
                     onClick = onPrimary,
                     expanded = targetSheetOpen,
                     onTrailingClick = onTrailing,
                     modifier = Modifier.fillMaxWidth(),
                     enabled = state.canCancel || state.canStart,
+                    // Choosing a target is independent of starting: keep the
+                    // chevron usable while anything is queued even when the
+                    // batch cannot start yet (e.g. no output folder).
+                    trailingEnabled = state.jobs.any { it.status == JobStatus.QUEUED },
+                    menuContentDescription = stringResource(R.string.convert_choose_target_format),
                 )
                 if (
                     !state.canCancel &&
@@ -144,13 +168,18 @@ private fun DockPill(
     val shapes = LocalExpressiveShapes.current
     Surface(
         shape = shapes.pill,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        // One tone below the dock's surfaceContainerHigh so the pills read as
+        // controls on the dock instead of melting into it.
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.clickable(
-            enabled = enabled,
-            role = Role.Button,
-            onClick = onClick,
-        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -160,7 +189,14 @@ private fun DockPill(
             Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(16.dp))
             Text(text = label, style = MaterialTheme.typography.labelLarge)
             if (badgeCount > 0) {
-                Badge { Text(badgeCount.toString()) }
+                // A count is information, not an error: never the default
+                // error-red badge.
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
+                    Text(badgeCount.toString())
+                }
             }
         }
     }
@@ -202,13 +238,15 @@ fun TargetFormatSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 24.dp),
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = stringResource(R.string.convert_target_format),
                 style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier.semantics { heading() },
             )
             if (warn) {
                 ExpressiveWarningBanner(
@@ -219,7 +257,7 @@ fun TargetFormatSheet(
                 Text(stringResource(R.string.convert_no_targets))
             } else {
                 LazyColumn(
-                    modifier = Modifier.heightIn(max = 360.dp),
+                    modifier = Modifier.weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(options, key = { "${it.family}-${it.id}" }) { option ->
@@ -261,13 +299,22 @@ fun TargetFormatSheet(
                         }
                     }
                 }
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.padding(vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.cancel))
+                }
                 Button(
                     onClick = {
                         pending?.let(onApply)
                         onDismiss()
                     },
                     enabled = pending != null,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.weight(1f),
                 ) {
                     Text(stringResource(R.string.convert_target_apply))
                 }

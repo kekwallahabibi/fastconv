@@ -261,8 +261,8 @@ val FxValidationIssue.message: String
         FxValidationIssue.CropZeroDimension -> "Crop width and height must be greater than zero."
         FxValidationIssue.PadZeroDimension -> "Pad width and height must be greater than zero."
         FxValidationIssue.PadLoneOffset -> "Pad x and y offsets must be given together."
-        FxValidationIssue.PadColorConflict -> "Use either a hex colour or RGB, not both."
-        is FxValidationIssue.PadInvalidColor -> "Invalid pad colour: $raw"
+        FxValidationIssue.PadColorConflict -> "Use either a hex color or RGB, not both."
+        is FxValidationIssue.PadInvalidColor -> "Invalid pad color: $raw"
         is FxValidationIssue.RotateUnsupported ->
             "Rotation must be 0, 90, 180 or 270 degrees, got $degrees."
         FxValidationIssue.TrimIncomplete -> "Trim needs both start and end."
