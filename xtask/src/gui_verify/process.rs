@@ -25,7 +25,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -341,7 +341,7 @@ fn append_metric(summary: &mut String, prefix: &str, kept: usize, total: usize) 
 fn spawn_capture<R>(
     mut reader: R,
     buffer: Arc<Mutex<BoundedBuffer>>,
-    finished: Option<Arc<AtomicUsize>>,
+    finished: Option<Arc<AtomicBool>>,
 ) where
     R: Read + Send + 'static,
 {
@@ -360,7 +360,7 @@ fn spawn_capture<R>(
             }
         }
         if let Some(finished) = finished {
-            finished.fetch_add(1, Ordering::SeqCst);
+            finished.store(true, Ordering::SeqCst);
         }
     });
     // Detach on purpose: the thread owns the pipe and exits on EOF, but a
@@ -381,6 +381,14 @@ fn spawn_child(spec: &CommandSpec) -> Result<Child, String> {
     #[cfg(unix)]
     if spec.process_group {
         use std::os::unix::process::CommandExt;
+        // A grouped build that cannot be signalled at its deadline would
+        // leave the real build tool running: refuse to start it at all.
+        if kill_executable().is_none() {
+            return Err(format!(
+                "refusing to start '{}' in its own process group: no executable `kill` on PATH to stop the group at the deadline",
+                spec.program.to_string_lossy()
+            ));
+        }
         command.process_group(0);
     }
     command
@@ -403,15 +411,36 @@ fn collect(buffer: &Arc<Mutex<BoundedBuffer>>) -> (Vec<u8>, bool, usize) {
     }
 }
 
-fn wait_readers(finished: &AtomicUsize, expected: usize) -> bool {
+/// Wait for each stream's reader to reach EOF, with one shared grace deadline.
+///
+/// The streams are tracked separately: a descendant can hold only stderr
+/// open, and stdout that already reached EOF must still count as complete.
+fn wait_readers(stdout: &AtomicBool, stderr: &AtomicBool) -> (bool, bool) {
     let start = Instant::now();
-    while finished.load(Ordering::SeqCst) < expected {
+    loop {
+        let stdout_done = stdout.load(Ordering::SeqCst);
+        let stderr_done = stderr.load(Ordering::SeqCst);
+        if stdout_done && stderr_done {
+            return (true, true);
+        }
         if start.elapsed() >= READER_GRACE {
-            return false;
+            return (stdout_done, stderr_done);
         }
         thread::sleep(Duration::from_millis(10));
     }
-    true
+}
+
+/// First executable `kill` on PATH.
+///
+/// `std` has no safe process-group signal API and this workspace forbids
+/// `unsafe`, so the supervisor shells out. A shell builtin is not enough:
+/// `Command::new("kill")` needs an executable file.
+#[cfg(unix)]
+fn kill_executable() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("kill"))
+        .find(|candidate| super::is_executable(candidate))
 }
 
 /// Stop the child's whole process group.
@@ -421,12 +450,16 @@ fn wait_readers(finished: &AtomicUsize, expected: usize) -> bool {
 /// reports a timeout. The child is spawned as a group leader
 /// (`process_group(0)`), so the group id equals its pid.
 #[cfg(unix)]
-fn kill_process_group(child: &Child) {
+fn kill_process_group(child: &Child) -> Result<(), String> {
     let group = format!("-{}", child.id());
     match Command::new("kill").args(["-KILL", "--", &group]).status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("warning: killing process group {group} exited with {status}"),
-        Err(err) => eprintln!("warning: failed to kill process group {group}: {err}"),
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "kill for process group {group} exited with {status}"
+        )),
+        Err(err) => Err(format!(
+            "failed to launch kill for process group {group}: {err}"
+        )),
     }
 }
 
@@ -448,15 +481,35 @@ fn wait_with_deadline(
         }
         if start.elapsed() >= deadline {
             #[cfg(unix)]
-            if process_group {
-                kill_process_group(child);
-            }
+            let group_cleanup = if process_group {
+                kill_process_group(child).err()
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let group_cleanup: Option<String> = {
+                let _ = process_group;
+                None
+            };
             if let Err(err) = child.kill() {
                 // A child that exited between the poll and the kill fails here;
                 // the wait below still reaps it and reports the real status.
                 eprintln!("warning: failed to kill timed-out child: {err}");
             }
-            return match child.wait() {
+            let reaped = child.wait();
+            if let Some(group_error) = group_cleanup {
+                // Never report this as an ordinary timeout: the build tool may
+                // still be running even though the wrapper is gone.
+                return Err(match reaped {
+                    Ok(status) => format!(
+                        "child exceeded its {deadline:?} deadline ({status}) and its process group could not be stopped: {group_error}"
+                    ),
+                    Err(wait_err) => format!(
+                        "child exceeded its {deadline:?} deadline, its process group could not be stopped ({group_error}), and the child could not be reaped: {wait_err}"
+                    ),
+                });
+            }
+            return match reaped {
                 Ok(status) => Ok((status, true)),
                 Err(err) => Err(format!(
                     "child exceeded its {deadline:?} deadline and could not be reaped: {err}"
@@ -473,27 +526,25 @@ pub(crate) fn run_command(spec: &CommandSpec) -> Result<CommandOutcome, String> 
     let mut child = spawn_child(spec)?;
     let stdout_buffer = Arc::new(Mutex::new(BoundedBuffer::new(spec.capture_cap)));
     let stderr_buffer = Arc::new(Mutex::new(BoundedBuffer::new(spec.capture_cap)));
-    let finished = Arc::new(AtomicUsize::new(0));
-    let mut readers = 0_usize;
+    let stdout_finished = Arc::new(AtomicBool::new(false));
+    let stderr_finished = Arc::new(AtomicBool::new(false));
     if let Some(stdout) = child.stdout.take() {
         spawn_capture(
             stdout,
             Arc::clone(&stdout_buffer),
-            Some(Arc::clone(&finished)),
+            Some(Arc::clone(&stdout_finished)),
         );
-        readers += 1;
     }
     if let Some(stderr) = child.stderr.take() {
         spawn_capture(
             stderr,
             Arc::clone(&stderr_buffer),
-            Some(Arc::clone(&finished)),
+            Some(Arc::clone(&stderr_finished)),
         );
-        readers += 1;
     }
 
     let waited = wait_with_deadline(&mut child, spec.deadline, spec.process_group);
-    let readers_finished = wait_readers(&finished, readers);
+    let (stdout_eof, stderr_eof) = wait_readers(&stdout_finished, &stderr_finished);
     let (stdout, stdout_truncated, stdout_total) = collect(&stdout_buffer);
     let (stderr, stderr_truncated, stderr_total) = collect(&stderr_buffer);
     let duration = started.elapsed();
@@ -502,8 +553,8 @@ pub(crate) fn run_command(spec: &CommandSpec) -> Result<CommandOutcome, String> 
         status: Some(status),
         stdout,
         stderr,
-        stdout_state: CaptureState::of(readers_finished, stdout_truncated),
-        stderr_state: CaptureState::of(readers_finished, stderr_truncated),
+        stdout_state: CaptureState::of(stdout_eof, stdout_truncated),
+        stderr_state: CaptureState::of(stderr_eof, stderr_truncated),
         stdout_total,
         stderr_total,
         timed_out,
@@ -953,6 +1004,33 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn complete_stdout_stays_complete_when_only_stderr_is_held_open() -> Result<(), String> {
+        // The descendant inherits stderr but its stdout goes to /dev/null, so
+        // the stdout reader reaches EOF immediately.
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("printf payload; (sleep 3; printf late >&2) >/dev/null & exit 0")
+            .deadline(Duration::from_secs(10));
+        let outcome = run_command(&spec)?;
+        assert!(outcome.success());
+        assert_eq!(outcome.stdout_lossy(), "payload");
+        assert!(outcome.stdout_state.is_complete());
+        assert!(!outcome.stderr_state.is_complete());
+        Ok(())
+    }
+
+    /// Process state from `/proc/<pid>/stat`, or `None` when the entry is gone.
+    #[cfg(target_os = "linux")]
+    fn proc_state(pid: &str) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The command name is parenthesized and may itself contain spaces or
+        // parentheses, so split at the last ')'.
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.trim_start().chars().next()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_out_process_group_also_stops_descendants() -> Result<(), String> {
@@ -975,18 +1053,19 @@ mod tests {
         let pid = std::fs::read_to_string(&pid_file)
             .map_err(|err| format!("sleep pid file missing: {err}"))?;
         let pid = pid.trim();
-        let proc_path = format!("/proc/{pid}");
         let started = Instant::now();
-        while std::path::Path::new(&proc_path).exists()
+        // A container can leave the killed descendant as an unreaped zombie;
+        // that still proves it was terminated.
+        while !matches!(proc_state(pid), None | Some('Z'))
             && started.elapsed() < Duration::from_secs(5)
         {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let survived = std::path::Path::new(&proc_path).exists();
+        let state = proc_state(pid);
         std::fs::remove_dir_all(&dir).ok();
         assert!(
-            !survived,
-            "descendant {pid} survived the process-group kill"
+            matches!(state, None | Some('Z')),
+            "descendant {pid} was not terminated by the process-group kill (state {state:?})"
         );
         Ok(())
     }

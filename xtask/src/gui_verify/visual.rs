@@ -70,6 +70,12 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
     let frame = reader
         .next_frame(&mut buffer)
         .map_err(|err| format!("failed to decode PNG pixels: {err}"))?;
+    // `next_frame` stops at the image data: a PNG truncated after it (for
+    // example missing the IEND chunk) still decodes to identical pixels, so
+    // consume the rest of the stream to prove the file is complete.
+    reader.finish().map_err(|err| {
+        format!("PNG stream is incomplete or corrupt after the image data: {err}")
+    })?;
     let color = frame.color_type;
     let channels = match color {
         png::ColorType::Grayscale => 1,
@@ -436,6 +442,16 @@ mod tests {
         let encoded = encode_png(640, 480, &data)?;
         let truncated = &encoded[..encoded.len() / 2];
         assert!(check_png_bytes(truncated, 600, 400).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn png_missing_only_the_iend_crc_is_rejected() -> Result<(), String> {
+        let data = gradient(640, 480)?;
+        let encoded = encode_png(640, 480, &data)?;
+        // The pixels still decode; only the final IEND CRC is gone.
+        let shortened = &encoded[..encoded.len() - 4];
+        assert!(check_png_bytes(shortened, 600, 400).is_err());
         Ok(())
     }
 
