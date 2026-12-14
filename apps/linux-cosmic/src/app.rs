@@ -4924,7 +4924,7 @@ impl FormatPickerEntry {
 impl std::fmt::Display for FormatPickerEntry {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Group(group) => formatter.write_str(group),
+            Self::Group(group) => write!(formatter, "— {group} —"),
             Self::Format { format, scope } => formatter.write_str(&format.label_for(*scope)),
         }
     }
@@ -5383,7 +5383,17 @@ fn active_output_chip(state: &Gui) -> (String, String) {
             }
         }
         WorkspaceTab::Stack => state.stack.resolve_target().map_or_else(
-            |_| (state.stack.target.clone(), state.stack.target.clone()),
+            |_| {
+                let raw = state.stack.target.trim();
+                if raw.is_empty() {
+                    (
+                        "No output set".to_owned(),
+                        "Choose an output file or folder for the stacked video".to_owned(),
+                    )
+                } else {
+                    (raw.to_owned(), raw.to_owned())
+                }
+            },
             |target| (folder_short_name(&target), target.display().to_string()),
         ),
     }
@@ -5691,7 +5701,7 @@ fn workspace_start_button(
 /// While the options drawer is closed the pill that normally carries the
 /// error is not visible, so a disabled Start would give no reason at all.
 fn start_hint(error: &str) -> Element<'static, Message> {
-    let shown = truncate_end(error, 48);
+    let shown = truncate_end(error, 96);
     let truncated = cell_needs_tooltip(error, &shown);
     let label = text(shown)
         .size(11)
@@ -5873,7 +5883,7 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
     let options_error = frames_options_error(draft);
     let can_start =
         state.frames_pending_scans == 0 && !draft.sources.is_empty() && options_error.is_none();
-    let mut actions = row![
+    let actions = row![
         workspace_start_button(
             state.frames_running,
             can_start,
@@ -5895,13 +5905,10 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(12)
     .align_y(iced::alignment::Vertical::Center);
-    if !state.frames_running
-        && !state.options_open
-        && let Some(error) = &options_error
-    {
-        actions = actions.push(start_hint(error));
-    }
-    let body: Element<'_, Message> = if toolbar_wraps(state.window_width) {
+    let hint = (!state.frames_running && !state.options_open)
+        .then(|| options_error.as_deref().map(start_hint))
+        .flatten();
+    let main_row: Element<'_, Message> = if toolbar_wraps(state.window_width) {
         column![
             selectors,
             row![space().width(Length::Fill), actions].align_y(iced::alignment::Vertical::Center),
@@ -5914,6 +5921,14 @@ fn frames_toolbar(state: &Gui) -> Element<'_, Message> {
             .spacing(12)
             .align_y(iced::alignment::Vertical::Center)
             .into()
+    };
+    let body: Element<'_, Message> = if let Some(hint) = hint {
+        column![main_row, hint]
+            .spacing(6)
+            .width(Length::Fill)
+            .into()
+    } else {
+        main_row
     };
     container(body)
         .width(Length::Fill)
@@ -5963,7 +5978,7 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(8)
     .align_y(iced::alignment::Vertical::Center);
-    let mut actions = row![
+    let actions = row![
         workspace_start_button(
             state.stack_running,
             can_start,
@@ -5985,13 +6000,10 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
     ]
     .spacing(12)
     .align_y(iced::alignment::Vertical::Center);
-    if !state.stack_running
-        && !state.options_open
-        && let Some(error) = &options_error
-    {
-        actions = actions.push(start_hint(error));
-    }
-    let body: Element<'_, Message> = if toolbar_wraps(state.window_width) {
+    let hint = (!state.stack_running && !state.options_open)
+        .then(|| options_error.as_deref().map(start_hint))
+        .flatten();
+    let main_row: Element<'_, Message> = if toolbar_wraps(state.window_width) {
         column![
             selectors,
             row![space().width(Length::Fill), actions].align_y(iced::alignment::Vertical::Center),
@@ -6004,6 +6016,14 @@ fn stack_toolbar(state: &Gui) -> Element<'_, Message> {
             .spacing(12)
             .align_y(iced::alignment::Vertical::Center)
             .into()
+    };
+    let body: Element<'_, Message> = if let Some(hint) = hint {
+        column![main_row, hint]
+            .spacing(6)
+            .width(Length::Fill)
+            .into()
+    } else {
+        main_row
     };
     container(body)
         .width(Length::Fill)
@@ -7056,7 +7076,7 @@ fn validation_pill(label: String, error: bool) -> Element<'static, Message> {
     } else {
         theme::badge_muted
     };
-    let shown = truncate_end(&label, 36);
+    let shown = truncate_end(&label, 56);
     let truncated = shown != label;
     let pill = container(
         text(shown)
@@ -7065,7 +7085,7 @@ fn validation_pill(label: String, error: bool) -> Element<'static, Message> {
             .wrapping(text::Wrapping::None),
     )
     .padding([2, 7])
-    .max_width(240.0)
+    .max_width(340.0)
     .clip(true)
     .style(style);
     // One clipped line: a long error (or several joined with " · ") stays
@@ -7574,14 +7594,16 @@ fn fx_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
         column![
             header,
             scrollable(body.push(space().height(Length::Fixed(6.0))))
-                .height(Length::Fill)
+                .height(Length::Shrink)
                 .direction(vertical_scrollbar())
                 .style(theme::drawer_scrollbar_style),
         ]
-        .spacing(8),
+        .spacing(8)
+        .height(Length::Shrink),
     )
     .padding(12)
     .width(Length::Fill)
+    .height(Length::Shrink)
     .max_height(max_height)
     .style(theme::card_surface)
     .into()
@@ -7753,13 +7775,15 @@ fn options_drawer(state: &Gui, max_height: f32) -> Element<'_, Message> {
         column![
             header,
             scrollable(column![body, space().height(Length::Fixed(6.0))])
-                .height(Length::Fill)
+                .height(Length::Shrink)
                 .direction(vertical_scrollbar())
                 .style(theme::drawer_scrollbar_style),
         ]
-        .spacing(8),
+        .spacing(8)
+        .height(Length::Shrink),
     )
     .padding(12)
+    .height(Length::Shrink)
     .max_height(max_height)
     .width(Length::Fill)
     .style(theme::card_surface)
@@ -8726,13 +8750,15 @@ fn hardware_inspector(state: &Gui, max_height: f32) -> Element<'_, Message> {
             header,
             rule::horizontal(1).style(theme::rule_style),
             scrollable(column![columns, space().height(Length::Fixed(6.0))])
-                .height(Length::Fill)
+                .height(Length::Shrink)
                 .direction(vertical_scrollbar())
                 .style(theme::drawer_scrollbar_style),
         ]
-        .spacing(8),
+        .spacing(8)
+        .height(Length::Shrink),
     )
     .padding(12)
+    .height(Length::Shrink)
     .max_height(max_height)
     .width(Length::Fill)
     .style(theme::card_surface)
@@ -14255,6 +14281,7 @@ mod tests {
         gui.frames.output_dir = "/tmp/frames".to_owned();
         assert_eq!(active_output_chip(&gui).0, "/tmp/frames");
         gui.workspace_tab = WorkspaceTab::Stack;
+        assert_eq!(active_output_chip(&gui).0, "No output set");
         gui.stack.target = "/tmp/clip/stack.gif".to_owned();
         let (label, full) = active_output_chip(&gui);
         assert_eq!(label, "stack.gif");

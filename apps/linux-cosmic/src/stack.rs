@@ -512,7 +512,7 @@ impl StackDraft {
         }
         let trimmed = self.target.trim();
         if trimmed.is_empty() {
-            return Err("choose an output file or folder".to_owned());
+            return Err("Choose an output file or folder".to_owned());
         }
         let mut path = PathBuf::from(trimmed);
         if path.extension().and_then(OsStr::to_str) != Some(self.container.extension()) {
