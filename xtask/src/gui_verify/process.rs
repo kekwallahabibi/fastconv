@@ -1,0 +1,924 @@
+//! Deadline-bounded process supervision with capped output capture.
+//!
+//! Every external command the GUI verification layer runs (cargo, adb,
+//! emulator scripts, computer-use-linux, the GUI binaries themselves) goes
+//! through this module so a hung child can never block the gate forever and a
+//! chatty child can never grow memory without bound.
+//!
+//! Design:
+//! - stdout/stderr are drained by background reader threads into a fixed-size
+//!   head+tail ring buffer, so a full pipe never deadlocks the child and the
+//!   supervisor keeps the first and last bytes for diagnostics.
+//! - the supervisor polls `try_wait` and kills the child at the deadline.
+//! - reader threads are detached after a bounded grace period: a leaked
+//!   grandchild holding the pipe open must not keep the gate waiting.
+//! - the MCP client reads newline-delimited JSON-RPC frames through a bounded
+//!   channel with a per-response deadline and skips notifications/unrelated ids.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// Poll interval while waiting for a child to exit.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long the supervisor waits for reader threads after the child exited.
+const READER_GRACE: Duration = Duration::from_millis(500);
+/// Default capture budget per stream (head + tail).
+pub(crate) const DEFAULT_CAPTURE_CAP: usize = 64 * 1024;
+/// Bounded queue of MCP frames between the reader thread and the client.
+const MCP_LINE_QUEUE: usize = 1024;
+/// Size of each pipe read.
+const READ_CHUNK: usize = 8 * 1024;
+
+/// A fixed-capacity capture buffer that keeps the head and the tail of a
+/// stream. It never grows past `cap`, no matter how much data arrives.
+#[derive(Debug)]
+pub(crate) struct BoundedBuffer {
+    cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+}
+
+impl BoundedBuffer {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.max(2);
+        Self {
+            cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+        }
+    }
+
+    fn head_cap(&self) -> usize {
+        self.cap / 2
+    }
+
+    fn tail_cap(&self) -> usize {
+        self.cap - self.head_cap()
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.total = self.total.saturating_add(chunk.len());
+        let head_cap = self.head_cap();
+        let mut rest = chunk;
+        if self.head.len() < head_cap {
+            let take = (head_cap - self.head.len()).min(rest.len());
+            self.head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+        }
+        let tail_cap = self.tail_cap();
+        if tail_cap == 0 {
+            return;
+        }
+        for &byte in rest {
+            if self.tail.len() == tail_cap {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(byte);
+        }
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.total > self.cap
+    }
+
+    /// Captured bytes in order. When truncated, the middle is missing.
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.head.len() + self.tail.len());
+        out.extend_from_slice(&self.head);
+        out.extend(self.tail.iter().copied());
+        out
+    }
+
+    pub(crate) fn lossy_string(&self) -> String {
+        let head = String::from_utf8_lossy(&self.head);
+        let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
+        let tail = String::from_utf8_lossy(&tail_bytes);
+        if self.truncated() {
+            format!(
+                "{head}\n... [{} bytes truncated] ...\n{tail}",
+                self.total().saturating_sub(self.cap)
+            )
+        } else {
+            format!("{head}{tail}")
+        }
+    }
+}
+
+/// A command invocation with its own hard deadline and capture budget.
+#[derive(Debug, Clone)]
+pub(crate) struct CommandSpec {
+    program: OsString,
+    args: Vec<OsString>,
+    cwd: Option<PathBuf>,
+    env: Vec<(OsString, OsString)>,
+    deadline: Duration,
+    capture_cap: usize,
+}
+
+impl CommandSpec {
+    pub(crate) fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            deadline: Duration::from_secs(300),
+            capture_cap: DEFAULT_CAPTURE_CAP,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn capture_cap(mut self, cap: usize) -> Self {
+        self.capture_cap = cap;
+        self
+    }
+
+    pub(crate) fn args_slice(&self) -> &[OsString] {
+        &self.args
+    }
+
+    pub(crate) fn display(&self) -> String {
+        let mut parts = vec![self.program.to_string_lossy().into_owned()];
+        parts.extend(
+            self.args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+        parts.join(" ")
+    }
+}
+
+/// Result of a deadline-bounded command.
+#[derive(Debug)]
+pub(crate) struct CommandOutcome {
+    pub(crate) status: Option<ExitStatus>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+    pub(crate) stdout_total: usize,
+    pub(crate) stderr_total: usize,
+    pub(crate) timed_out: bool,
+    pub(crate) duration: Duration,
+}
+
+impl CommandOutcome {
+    pub(crate) fn success(&self) -> bool {
+        !self.timed_out && self.status.is_some_and(|status| status.success())
+    }
+
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        self.status.and_then(|status| status.code())
+    }
+
+    pub(crate) fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub(crate) fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    pub(crate) fn failure_summary(&self, label: &str) -> String {
+        let mut summary = if self.timed_out {
+            format!("{label} timed out after {} ms", self.duration.as_millis())
+        } else {
+            match self.exit_code() {
+                Some(code) => format!("{label} failed with exit code {code}"),
+                None => format!("{label} was terminated by a signal"),
+            }
+        };
+        let stderr = self.stderr_lossy();
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            summary.push_str(": ");
+            summary.push_str(&tail_chars(stderr, 1500));
+        }
+        if self.stderr_truncated {
+            append_metric(
+                &mut summary,
+                " [stderr truncated: ",
+                self.stderr.len(),
+                self.stderr_total,
+            );
+        }
+        if self.timed_out {
+            let stdout = self.stdout_lossy();
+            let stdout = stdout.trim();
+            if !stdout.is_empty() {
+                summary.push_str(" | stdout: ");
+                summary.push_str(&tail_chars(stdout, 600));
+            }
+            if self.stdout_truncated {
+                append_metric(
+                    &mut summary,
+                    " [stdout truncated: ",
+                    self.stdout.len(),
+                    self.stdout_total,
+                );
+            }
+        }
+        summary
+    }
+}
+
+/// Keep at most `limit` characters from the end of `text`.
+pub(crate) fn tail_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_owned();
+    }
+    text.chars().skip(count - limit).collect()
+}
+
+fn append_metric(summary: &mut String, prefix: &str, kept: usize, total: usize) {
+    summary.push_str(prefix);
+    summary.push_str(&kept.to_string());
+    summary.push_str(" of ");
+    summary.push_str(&total.to_string());
+    summary.push_str(" bytes kept]");
+}
+
+fn spawn_capture<R>(
+    mut reader: R,
+    buffer: Arc<Mutex<BoundedBuffer>>,
+    finished: Option<Arc<AtomicUsize>>,
+) where
+    R: Read + Send + 'static,
+{
+    let handle = thread::spawn(move || {
+        let mut chunk = [0_u8; READ_CHUNK];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if let Ok(mut buffer) = buffer.lock() {
+                        buffer.push(&chunk[..read]);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if let Some(finished) = finished {
+            finished.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    // Detach on purpose: the thread owns the pipe and exits on EOF, but a
+    // grandchild could keep the pipe open after we killed the child. Joining
+    // would then hang the supervisor, so the deadline wins.
+    drop(handle);
+}
+
+fn spawn_child(spec: &CommandSpec) -> Result<Child, String> {
+    let mut command = Command::new(&spec.program);
+    command.args(&spec.args);
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            format!(
+                "failed to launch '{}': {err}",
+                spec.program.to_string_lossy()
+            )
+        })
+}
+
+fn collect(buffer: &Arc<Mutex<BoundedBuffer>>) -> (Vec<u8>, bool, usize) {
+    match buffer.lock() {
+        Ok(buffer) => (buffer.bytes(), buffer.truncated(), buffer.total()),
+        Err(_) => (Vec::new(), false, 0),
+    }
+}
+
+fn wait_readers(finished: &AtomicUsize, expected: usize) {
+    let start = Instant::now();
+    while finished.load(Ordering::SeqCst) < expected {
+        if start.elapsed() >= READER_GRACE {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_with_deadline(child: &mut Child, deadline: Duration) -> Result<(ExitStatus, bool), String> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, false)),
+            Ok(None) => {}
+            Err(err) => {
+                let message = format!("failed to poll child process: {err}");
+                terminate_child(child);
+                return Err(message);
+            }
+        }
+        if start.elapsed() >= deadline {
+            if let Err(err) = child.kill() {
+                // A child that exited between the poll and the kill fails here;
+                // the wait below still reaps it and reports the real status.
+                eprintln!("warning: failed to kill timed-out child: {err}");
+            }
+            return match child.wait() {
+                Ok(status) => Ok((status, true)),
+                Err(err) => Err(format!(
+                    "child exceeded its {deadline:?} deadline and could not be reaped: {err}"
+                )),
+            };
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Run `spec`, capturing bounded output and enforcing its deadline.
+pub(crate) fn run_command(spec: &CommandSpec) -> Result<CommandOutcome, String> {
+    let started = Instant::now();
+    let mut child = spawn_child(spec)?;
+    let stdout_buffer = Arc::new(Mutex::new(BoundedBuffer::new(spec.capture_cap)));
+    let stderr_buffer = Arc::new(Mutex::new(BoundedBuffer::new(spec.capture_cap)));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let mut readers = 0_usize;
+    if let Some(stdout) = child.stdout.take() {
+        spawn_capture(
+            stdout,
+            Arc::clone(&stdout_buffer),
+            Some(Arc::clone(&finished)),
+        );
+        readers += 1;
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_capture(
+            stderr,
+            Arc::clone(&stderr_buffer),
+            Some(Arc::clone(&finished)),
+        );
+        readers += 1;
+    }
+
+    let waited = wait_with_deadline(&mut child, spec.deadline);
+    wait_readers(&finished, readers);
+    let (stdout, stdout_truncated, stdout_total) = collect(&stdout_buffer);
+    let (stderr, stderr_truncated, stderr_total) = collect(&stderr_buffer);
+    let duration = started.elapsed();
+    let (status, timed_out) = waited?;
+    Ok(CommandOutcome {
+        status: Some(status),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        stdout_total,
+        stderr_total,
+        timed_out,
+        duration,
+    })
+}
+
+/// Terminate and reap a child, reporting (never swallowing) failures.
+fn terminate_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(err) => eprintln!("warning: failed to poll supervised child: {err}"),
+    }
+    if let Err(err) = child.kill() {
+        eprintln!("warning: failed to kill supervised child: {err}");
+    }
+    if let Err(err) = child.wait() {
+        eprintln!("warning: failed to reap supervised child: {err}");
+    }
+}
+
+/// Owns a long-running child (the GUI) and unconditionally tears it down.
+pub(crate) struct ChildGuard {
+    child: Option<Child>,
+    label: String,
+    stdout: Arc<Mutex<BoundedBuffer>>,
+    stderr: Arc<Mutex<BoundedBuffer>>,
+}
+
+impl ChildGuard {
+    /// Spawn a long-running child with bounded stdout/stderr capture.
+    pub(crate) fn spawn(spec: &CommandSpec, label: &str) -> Result<Self, String> {
+        let mut child = spawn_child(spec)?;
+        let stdout = Arc::new(Mutex::new(BoundedBuffer::new(spec.capture_cap)));
+        let stderr = Arc::new(Mutex::new(BoundedBuffer::new(spec.capture_cap)));
+        if let Some(pipe) = child.stdout.take() {
+            spawn_capture(pipe, Arc::clone(&stdout), None);
+        }
+        if let Some(pipe) = child.stderr.take() {
+            spawn_capture(pipe, Arc::clone(&stderr), None);
+        }
+        Ok(Self {
+            child: Some(child),
+            label: label.to_owned(),
+            stdout,
+            stderr,
+        })
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// `Ok(None)` while the child still runs, `Ok(Some(_))` once it exited.
+    pub(crate) fn try_wait(&mut self) -> Result<Option<ExitStatus>, String> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| format!("{} was already reaped", self.label))?;
+        child
+            .try_wait()
+            .map_err(|err| format!("failed to poll {}: {err}", self.label))
+    }
+
+    pub(crate) fn stdout_tail(&self) -> String {
+        match self.stdout.lock() {
+            Ok(buffer) => buffer.lossy_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    pub(crate) fn stderr_tail(&self) -> String {
+        match self.stderr.lock() {
+            Ok(buffer) => buffer.lossy_string(),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate_child(&mut child);
+        }
+    }
+}
+
+/// Newline-delimited JSON-RPC client over a child's stdio.
+pub(crate) struct McpClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    stderr: Arc<Mutex<BoundedBuffer>>,
+    next_id: u64,
+    response_deadline: Duration,
+}
+
+impl McpClient {
+    pub(crate) fn spawn(spec: &CommandSpec) -> Result<Self, String> {
+        let mut command = Command::new(&spec.program);
+        command.args(&spec.args);
+        if let Some(cwd) = &spec.cwd {
+            command.current_dir(cwd);
+        }
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                format!(
+                    "failed to launch MCP server '{}': {err}",
+                    spec.program.to_string_lossy()
+                )
+            })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "MCP server stdin is unavailable".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "MCP server stdout is unavailable".to_owned())?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| "MCP server stderr is unavailable".to_owned())?;
+        let stderr = Arc::new(Mutex::new(BoundedBuffer::new(DEFAULT_CAPTURE_CAP)));
+        spawn_capture(stderr_pipe, Arc::clone(&stderr), None);
+
+        let (sender, lines) = mpsc::sync_channel(MCP_LINE_QUEUE);
+        let handle = thread::spawn(move || read_lines(stdout, &sender));
+        drop(handle);
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            lines,
+            stderr,
+            next_id: 1,
+            response_deadline: spec.deadline,
+        })
+    }
+
+    pub(crate) fn initialize(&mut self) -> Result<(), String> {
+        self.request(
+            "initialize",
+            Some(serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "fastconv-xtask",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            })),
+        )?;
+        self.notify("notifications/initialized")
+    }
+
+    pub(crate) fn call_tool(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
+        let result = self.request(
+            "tools/call",
+            Some(serde_json::json!({
+                "name": name,
+                "arguments": arguments,
+            })),
+        )?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(format!(
+                "MCP tool '{name}' reported an error: {}",
+                mcp_error_text(&result)
+            ));
+        }
+        Ok(result)
+    }
+
+    fn notify(&mut self, method: &str) -> Result<(), String> {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        self.write_frame(&frame)
+    }
+
+    fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let mut frame = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+        });
+        if let Some(params) = params
+            && let Some(object) = frame.as_object_mut()
+        {
+            object.insert("params".to_owned(), params);
+        }
+        self.write_frame(&frame)?;
+        wait_for_response(&self.lines, id, self.response_deadline)
+    }
+
+    fn write_frame(&mut self, frame: &Value) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "MCP server stdin is closed".to_owned())?;
+        let mut line = serde_json::to_string(frame)
+            .map_err(|err| format!("failed to encode MCP frame: {err}"))?;
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|err| format!("failed to write MCP frame: {err}"))
+    }
+
+    pub(crate) fn stderr_tail(&self) -> String {
+        match self.stderr.lock() {
+            Ok(buffer) => buffer.lossy_string(),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            terminate_child(&mut child);
+        }
+    }
+}
+
+fn read_lines(stdout: impl Read, sender: &SyncSender<String>) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+                if sender.send(text).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn mcp_error_text(result: &Value) -> String {
+    let mut texts: Vec<String> = match result.get("content").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect(),
+        None => Vec::new(),
+    };
+    if texts.is_empty() {
+        texts.push(result.to_string());
+    }
+    texts.join(" | ")
+}
+
+/// One incoming MCP frame, classified against the id we are waiting for.
+#[derive(Debug)]
+enum Incoming {
+    Response(Value),
+    Skip,
+}
+
+fn classify_incoming(target_id: u64, line: &str) -> Incoming {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return Incoming::Skip;
+    };
+    let is_response = value.get("method").is_none();
+    if is_response && value.get("id").and_then(Value::as_u64) == Some(target_id) {
+        Incoming::Response(value)
+    } else {
+        Incoming::Skip
+    }
+}
+
+/// Wait for the response with `target_id`, skipping notifications, server
+/// requests and responses to other ids. Fails at the deadline.
+fn wait_for_response(
+    lines: &Receiver<String>,
+    target_id: u64,
+    deadline: Duration,
+) -> Result<Value, String> {
+    let start = Instant::now();
+    loop {
+        let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
+            return Err(format!(
+                "timed out after {} ms waiting for MCP response id {target_id}",
+                deadline.as_millis()
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(format!(
+                "timed out after {} ms waiting for MCP response id {target_id}",
+                deadline.as_millis()
+            ));
+        }
+        match lines.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Incoming::Response(value) = classify_incoming(target_id, &line) {
+                    if let Some(error) = value.get("error") {
+                        return Err(format!("MCP error response for id {target_id}: {error}"));
+                    }
+                    return value
+                        .get("result")
+                        .cloned()
+                        .ok_or_else(|| format!("MCP response id {target_id} carries no result"));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "timed out after {} ms waiting for MCP response id {target_id}",
+                    deadline.as_millis()
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "MCP server closed its stdout while waiting for response id {target_id}"
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundedBuffer, CommandSpec, classify_incoming, run_command, wait_for_response};
+    use serde_json::Value;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bounded_buffer_keeps_small_output_intact() {
+        let mut buffer = BoundedBuffer::new(64);
+        buffer.push(b"hello ");
+        buffer.push(b"world");
+        assert!(!buffer.truncated());
+        assert_eq!(buffer.bytes(), b"hello world");
+        assert_eq!(buffer.lossy_string(), "hello world");
+    }
+
+    #[test]
+    fn bounded_buffer_keeps_head_and_tail_within_cap() {
+        let mut buffer = BoundedBuffer::new(16);
+        let chunk: Vec<u8> = (0_u8..=255).collect();
+        buffer.push(&chunk);
+        assert!(buffer.truncated());
+        assert_eq!(buffer.total(), 256);
+        let bytes = buffer.bytes();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(&bytes[..8], &chunk[..8]);
+        assert_eq!(&bytes[8..], &chunk[248..]);
+        let text = buffer.lossy_string();
+        assert!(text.contains("bytes truncated"), "{text}");
+    }
+
+    #[test]
+    fn bounded_buffer_never_exceeds_cap_for_many_small_chunks() {
+        let mut buffer = BoundedBuffer::new(32);
+        for idx in 0..10_000_u32 {
+            buffer.push(&idx.to_le_bytes());
+        }
+        assert!(buffer.bytes().len() <= 32);
+        assert!(buffer.truncated());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_captures_output_and_exit_code() -> Result<(), String> {
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("printf hello; printf oops >&2; exit 3")
+            .deadline(Duration::from_secs(10));
+        let outcome = run_command(&spec)?;
+        assert!(!outcome.success());
+        assert_eq!(outcome.exit_code(), Some(3));
+        assert_eq!(outcome.stdout_lossy(), "hello");
+        assert_eq!(outcome.stderr_lossy(), "oops");
+        assert!(!outcome.timed_out);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_is_killed_at_its_deadline() -> Result<(), String> {
+        let started = Instant::now();
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .deadline(Duration::from_millis(300));
+        let outcome = run_command(&spec)?;
+        assert!(outcome.timed_out, "deadline must trip");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_capture_is_bounded_for_noisy_children() -> Result<(), String> {
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("i=0; while [ $i -lt 5000 ]; do echo 0123456789; i=$((i+1)); done")
+            .capture_cap(1024)
+            .deadline(Duration::from_secs(20));
+        let outcome = run_command(&spec)?;
+        assert!(outcome.success());
+        assert!(outcome.stdout_truncated);
+        assert!(outcome.stdout.len() <= 1024);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_reports_spawn_failures() {
+        let spec = CommandSpec::new("fastconv-definitely-not-a-real-binary");
+        let error = run_command(&spec).err();
+        assert!(error.is_some());
+        if let Some(error) = error {
+            assert!(error.contains("failed to launch"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mcp_matching_skips_notifications_and_foreign_ids() -> Result<(), String> {
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{}}"#;
+        assert!(matches!(
+            classify_incoming(7, notification),
+            super::Incoming::Skip
+        ));
+        let foreign = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+        assert!(matches!(
+            classify_incoming(7, foreign),
+            super::Incoming::Skip
+        ));
+        let noise = "not json at all";
+        assert!(matches!(classify_incoming(7, noise), super::Incoming::Skip));
+        let matching = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+        match classify_incoming(7, matching) {
+            super::Incoming::Response(value) => {
+                assert_eq!(value.get("result"), Some(&serde_json::json!({"ok": true})));
+            }
+            super::Incoming::Skip => return Err("matching response must be selected".to_owned()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_wait_skips_noise_then_returns_matching_response() -> Result<(), String> {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#.to_owned())
+            .map_err(|err| err.to_string())?;
+        sender
+            .send(r#"{"jsonrpc":"2.0","id":1,"result":{"other":true}}"#.to_owned())
+            .map_err(|err| err.to_string())?;
+        sender
+            .send(r#"{"jsonrpc":"2.0","id":2,"result":{"wanted":true}}"#.to_owned())
+            .map_err(|err| err.to_string())?;
+        let value: Value = wait_for_response(&receiver, 2, Duration::from_secs(5))?;
+        assert_eq!(value, serde_json::json!({"wanted": true}));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_wait_fails_at_the_deadline_without_a_response() {
+        let (sender, receiver) = mpsc::channel::<String>();
+        let started = Instant::now();
+        let error = wait_for_response(&receiver, 5, Duration::from_millis(150)).err();
+        assert!(error.is_some());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(sender);
+    }
+
+    #[test]
+    fn mcp_wait_reports_a_closed_server() {
+        let (sender, receiver) = mpsc::channel::<String>();
+        drop(sender);
+        let error = wait_for_response(&receiver, 5, Duration::from_secs(5)).err();
+        assert!(error.is_some());
+        if let Some(error) = error {
+            assert!(error.contains("closed"), "{error}");
+        }
+    }
+}
