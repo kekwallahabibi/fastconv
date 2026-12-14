@@ -45,5 +45,6 @@ script chooses a unique suffix instead.
 - A missing NVIDIA GPU does not prevent compiling the NVENC-enabled binary,
   but report that runtime GPU/NVENC validation was not possible. Never claim
   hardware acceleration without runtime evidence.
+- **Host pinning:** run only on botop1-HP (display + NVMe + Ethernet; GUI slices are botop1-only per AGENTS.md topology rules). Never run concurrently with a `$benchmark` thread on SCHWARZBAER2 — different hosts, but the queue serialises GUI-release builds after merge (`$queue-features` runs it last).
 - Do not commit or push generated release binaries unless the user explicitly
   asks for that.
