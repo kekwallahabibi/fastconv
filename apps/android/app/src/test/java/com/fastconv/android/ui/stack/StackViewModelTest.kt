@@ -340,6 +340,38 @@ class StackViewModelTest {
     }
 
     @Test
+    fun `picking the target settings already resolved persists as a manual override`() = runTest {
+        val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+        val automatic = com.fastconv.android.MediaRef("content://tree/auto")
+        val first = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            defaultTarget = { _, _ -> automatic },
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        runCurrent()
+        assertEquals("content://tree/auto", first.state.value.target?.uri)
+        // Same URI as the automatic one: only the origin changed.
+        first.setTarget("content://tree/auto")
+        runCurrent()
+
+        val restored = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            defaultTarget = { _, _ -> com.fastconv.android.MediaRef("content://tree/other") },
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        runCurrent()
+        runCurrent()
+
+        assertEquals("content://tree/auto", restored.state.value.target?.uri)
+    }
+
+    @Test
     fun `options edited before the draft arrives are not overwritten`() = runTest {
         val backing = com.fastconv.android.InMemoryPreferencesDataStore()
         com.fastconv.android.data.WorkspaceDraftStore(backing).saveStackDraft(

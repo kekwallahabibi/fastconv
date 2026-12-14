@@ -81,8 +81,13 @@ class FramesViewModel(
     private val startBlocked = MutableStateFlow(false)
     val startBlockedState: StateFlow<Boolean> = startBlocked
 
-    /** A user-picked folder always wins over the automatic default. */
-    private var userPickedDirectory = false
+    /**
+     * A user-picked folder always wins over the automatic default. A flow, not
+     * a plain flag: picking the folder Settings already resolved leaves
+     * [outputDirectory] equal, and only this emission lets the draft persist
+     * the new manual origin.
+     */
+    private val pickedDirectory = MutableStateFlow(false)
 
     /**
      * Any options edit made before the persisted draft arrives. The restore
@@ -120,7 +125,7 @@ class FramesViewModel(
         // freeze the first value and hide the persisted folder arriving later.
         scope.launch {
             outputSettings.collect { settings ->
-                if (!userPickedDirectory) {
+                if (!pickedDirectory.value) {
                     outputDirectory.value = defaultOutputDirectory(settings)
                 }
             }
@@ -138,20 +143,24 @@ class FramesViewModel(
             scope.launch {
                 restoredGate.await()
                 var last: FramesDraft? = null
-                state.collect { snapshot ->
-                    val draft = snapshot.toDraft()
-                    if (draft != last) {
-                        try {
-                            draftStore.saveFramesDraft(draft)
-                            // Advance only after a successful write so a failed
-                            // draft is retried on the next state change.
-                            last = draft
-                        } catch (failure: IOException) {
-                            // Draft persistence is best-effort; the run itself
-                            // is unaffected and cancellation still propagates.
+                // The origin is not part of the rendered state, so combine it
+                // separately: picking the folder Settings already resolved
+                // changes no screen state but must still persist.
+                combine(state, pickedDirectory) { snapshot, picked -> snapshot.toDraft(picked) }
+                    .collect { draft ->
+                        if (draft != last) {
+                            try {
+                                draftStore.saveFramesDraft(draft)
+                                // Advance only after a successful write so a
+                                // failed draft is retried on the next change.
+                                last = draft
+                            } catch (failure: IOException) {
+                                // Draft persistence is best-effort; the run
+                                // itself is unaffected and cancellation still
+                                // propagates.
+                            }
                         }
                     }
-                }
             }
         } else {
             restoredGate.complete(Unit)
@@ -188,7 +197,7 @@ class FramesViewModel(
         }
     }
 
-    private fun FramesScreenState.toDraft(): FramesDraft = FramesDraft(
+    private fun FramesScreenState.toDraft(picked: Boolean): FramesDraft = FramesDraft(
         sourceUri = source?.uri,
         sourceName = source?.displayName,
         outputUri = outputDirectory?.uri,
@@ -203,7 +212,7 @@ class FramesViewModel(
         startFrame = options.startFrame,
         endFrame = options.endFrame,
         fx = options.fx.encodeFxDraft(),
-        outputPicked = userPickedDirectory,
+        outputPicked = picked,
     )
 
     private suspend fun restoreDraft(store: WorkspaceDraftStore) {
@@ -211,10 +220,10 @@ class FramesViewModel(
         if (draft.sourceUri != null && source.value == null) {
             source.value = MediaRef(draft.sourceUri, draft.sourceName)
         }
-        if (draft.outputUri != null && !userPickedDirectory) {
+        if (draft.outputUri != null && !pickedDirectory.value) {
             // Only an explicitly picked folder becomes a manual override;
             // an automatically resolved one is recomputed from Settings.
-            userPickedDirectory = draft.outputPicked
+            pickedDirectory.value = draft.outputPicked
             if (draft.outputPicked) {
                 outputDirectory.value = MediaRef(draft.outputUri, draft.outputName)
             }
@@ -254,7 +263,7 @@ class FramesViewModel(
 
     fun setOutputDirectory(uri: String) {
         if (state.value.run.isRunning) return
-        userPickedDirectory = true
+        pickedDirectory.value = true
         outputDirectory.value = MediaRef(uri)
     }
 

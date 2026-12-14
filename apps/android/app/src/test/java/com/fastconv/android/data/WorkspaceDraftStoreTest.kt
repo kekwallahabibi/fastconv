@@ -5,6 +5,7 @@ import com.fastconv.android.ui.sheets.FxDraft
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -78,6 +79,34 @@ class WorkspaceDraftStoreTest {
         assertNull(WorkspaceDraftStore.decodeStack("V10:1073741824;"))
         // Zero-length fields and nulls still round-trip.
         assertEquals(listOf("", null), DraftFieldCodec.decode("V0:;N;"))
+    }
+
+    @Test
+    fun `legacy drafts without an origin field restore as automatic`() {
+        // Payload shape written before the origin field existed: the URI may be
+        // an automatic Settings folder, so the migration policy treats it as
+        // automatic instead of blocking later Settings changes.
+        val legacyFrames = DraftFieldCodec.encode(
+            listOf(null, null, "content://tree/out", null, "png", "90", "all", "0", null, null),
+        )
+        assertFalse(WorkspaceDraftStore.decodeFrames(legacyFrames)?.outputPicked ?: true)
+
+        val legacyStack = DraftFieldCodec.encode(
+            listOf(
+                "0",
+                "content://tree/out",
+                null,
+                "mov",
+                "mjpeg",
+                "30.0",
+                "infinite",
+                "80",
+                "cpu",
+                null,
+                "false",
+            ),
+        )
+        assertFalse(WorkspaceDraftStore.decodeStack(legacyStack)?.targetPicked ?: true)
     }
 
     @Test

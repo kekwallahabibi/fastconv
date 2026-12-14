@@ -7,6 +7,7 @@ import com.fastconv.android.testCapabilities
 import com.fastconv.android.ui.common.WorkspaceRunState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -211,6 +212,43 @@ class FramesViewModelTest {
         assertEquals(FrameCadence.EveryN(3u), restored.state.value.options.cadence)
         assertEquals(7uL, restored.state.value.options.startFrame)
         assertEquals(9uL, restored.state.value.options.endFrame)
+    }
+
+    @Test
+    fun `picking the folder settings already resolved persists as a manual override`() = runTest {
+        val backing = com.fastconv.android.InMemoryPreferencesDataStore()
+        val automatic = com.fastconv.android.MediaRef("content://tree/auto")
+        val first = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            defaultOutputDirectory = { automatic },
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        runCurrent()
+        assertEquals("content://tree/auto", first.state.value.outputDirectory?.uri)
+        // Same URI as the automatic one: only the origin changed.
+        first.setOutputDirectory("content://tree/auto")
+        runCurrent()
+        runCurrent()
+        assertTrue(
+            com.fastconv.android.data.WorkspaceDraftStore(backing)
+                .framesDraft.first()!!.outputPicked,
+        )
+
+        val restored = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(),
+            backgroundScope,
+            defaultOutputDirectory = { com.fastconv.android.MediaRef("content://tree/other") },
+            draftStore = com.fastconv.android.data.WorkspaceDraftStore(backing),
+        )
+        runCurrent()
+        runCurrent()
+
+        assertEquals("content://tree/auto", restored.state.value.outputDirectory?.uri)
     }
 
     @Test

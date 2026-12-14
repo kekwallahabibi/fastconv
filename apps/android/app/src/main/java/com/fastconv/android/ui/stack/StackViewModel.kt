@@ -96,7 +96,7 @@ class StackViewModel(
      * `if (target.value == null)` froze on the first StateFlow seed emission
      * and silently ignored the persisted folder that arrived later.
      */
-    private var userPickedTarget = false
+    private val pickedTarget = MutableStateFlow(false)
 
     /**
      * Any options edit made before the persisted draft arrives. The restore
@@ -137,7 +137,7 @@ class StackViewModel(
         scope.launch {
             combine(outputSettings, options) { settings, opts -> settings to opts.format }
                 .collect { (settings, format) ->
-                    if (!userPickedTarget) {
+                    if (!pickedTarget.value) {
                         target.value = defaultTarget(settings, format)
                     }
                 }
@@ -155,8 +155,12 @@ class StackViewModel(
             scope.launch {
                 restoredGate.await()
                 var last: StackDraft? = null
-                state.collect { snapshot ->
-                    val draft = snapshot.toDraft(runDismissed.value)
+                // The target origin is not part of the rendered state, so
+                // combine it separately: picking the target Settings already
+                // resolved changes no screen state but must still persist.
+                combine(state, pickedTarget) { snapshot, picked ->
+                    snapshot.toDraft(runDismissed.value, picked)
+                }.collect { draft ->
                     if (draft != last) {
                         try {
                             draftStore.saveStackDraft(draft)
@@ -218,7 +222,7 @@ class StackViewModel(
         }
     }
 
-    private fun StackScreenState.toDraft(dismissed: Boolean): StackDraft {
+    private fun StackScreenState.toDraft(dismissed: Boolean, picked: Boolean): StackDraft {
         val loop = options.loop
         return StackDraft(
             items = items.map { StackItemDraft(it.uri, it.displayName) },
@@ -236,7 +240,7 @@ class StackViewModel(
             backendName = options.backend.backendName,
             fx = options.fx.encodeFxDraft(),
             dismissed = dismissed,
-            targetPicked = userPickedTarget,
+            targetPicked = picked,
         )
     }
 
@@ -245,10 +249,10 @@ class StackViewModel(
         if (draft.items.isNotEmpty() && items.value.isEmpty()) {
             items.value = draft.items.map { StackItem(it.uri, it.displayName) }
         }
-        if (draft.targetUri != null && !userPickedTarget) {
+        if (draft.targetUri != null && !pickedTarget.value) {
             // Only an explicitly picked target becomes a manual override; an
             // automatically resolved one follows Settings and the format again.
-            userPickedTarget = draft.targetPicked
+            pickedTarget.value = draft.targetPicked
             if (draft.targetPicked) {
                 target.value = MediaRef(draft.targetUri, draft.targetName)
             }
@@ -355,7 +359,7 @@ class StackViewModel(
 
     fun setTarget(uri: String) {
         if (state.value.run.isRunning) return
-        userPickedTarget = true
+        pickedTarget.value = true
         target.value = MediaRef(uri)
     }
 

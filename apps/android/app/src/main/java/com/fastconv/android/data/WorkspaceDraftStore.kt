@@ -298,9 +298,11 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
                 startFrame = fields[7]?.toULongOrNull() ?: 0uL,
                 endFrame = fields[8]?.toULongOrNull(),
                 fx = fields[9],
-                // Older drafts have no origin field: an explicit folder was the
-                // only way they stored an output URI, so restore it as picked.
-                outputPicked = fields.getOrNull(10)?.toBoolean() ?: true,
+                // Legacy drafts have no origin field and their URI may have been
+                // an automatic Settings folder. The origin cannot be recovered,
+                // so treat it as automatic: Settings keeps resolving the right
+                // folder and the user can re-pick if they had chosen another.
+                outputPicked = fields.getOrNull(10)?.toBoolean() ?: false,
             )
         }
 
@@ -349,9 +351,11 @@ class WorkspaceDraftStore(private val dataStore: DataStore<Preferences>) {
                 backendName = fields[tail + 7] ?: "cpu",
                 fx = fields[tail + 8],
                 dismissed = fields[tail + 9]?.toBoolean() ?: false,
-                // Older drafts have no origin field: treat their target as
-                // picked so a user-chosen folder is not silently replaced.
-                targetPicked = fields.getOrNull(tail + 10)?.toBoolean() ?: true,
+                // Legacy drafts have no origin field and their URI may have been
+                // an automatic target. The origin cannot be recovered, so treat
+                // it as automatic: Settings and the format keep resolving the
+                // right collection and the user can re-pick if needed.
+                targetPicked = fields.getOrNull(tail + 10)?.toBoolean() ?: false,
             )
         }
     }
