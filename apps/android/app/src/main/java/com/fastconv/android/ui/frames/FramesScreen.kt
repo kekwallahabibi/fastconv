@@ -189,10 +189,14 @@ private fun FramesContent(
             }
         }
     }
-    LaunchedEffect(state.options.startFrame, state.options.endFrame) {
+    // One effect per bound: a restored or clamped Start must not overwrite an
+    // unrelated (possibly invalid) edit the user is still typing in End.
+    LaunchedEffect(state.options.startFrame) {
         if (startText.toULongOrNull() != state.options.startFrame) {
             startText = state.options.startFrame.toString()
         }
+    }
+    LaunchedEffect(state.options.endFrame) {
         val restoredEnd = state.options.endFrame?.toString().orEmpty()
         if (endText.toULongOrNull() != state.options.endFrame &&
             !(endText.isBlank() && restoredEnd.isEmpty())

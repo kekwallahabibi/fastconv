@@ -169,14 +169,21 @@ fun AdaptiveNavigationShell(
     // host rendered inside the sheet instead.
     val historySnackbarHostState = remember { SnackbarHostState() }
     var showHistory by rememberSaveable { mutableStateOf(false) }
+    // A failure bound to the sheet's host, kept until the sheet shows it: the
+    // host disappears when the sheet closes and would otherwise leave the
+    // collector suspended on a snackbar that can never time out.
+    var historyFailure by remember { mutableStateOf<String?>(null) }
     val historyWriteFailed = stringResource(R.string.history_update_failed)
     // Best-effort history writes report failures here instead of vanishing.
     LaunchedEffect(historyWriteFailed) {
         // Process-wide channel: the foreground service records history with
         // its own repository instance, so collect the companion flow.
         HistoryRepository.failures.collect {
-            val host = if (showHistory) historySnackbarHostState else snackbarHostState
-            host.showSnackbar(historyWriteFailed)
+            if (showHistory) {
+                historyFailure = historyWriteFailed
+            } else {
+                snackbarHostState.showSnackbar(historyWriteFailed)
+            }
         }
     }
 
@@ -364,8 +371,12 @@ fun AdaptiveNavigationShell(
                     } catch (_: IOException) {
                         // Best-effort maintenance must not crash the app, but
                         // silently keeping the entry would look like a no-op.
-                        (if (showHistory) historySnackbarHostState else snackbarHostState)
-                            .showSnackbar(context.getString(R.string.history_update_failed))
+                        val message = context.getString(R.string.history_update_failed)
+                        if (showHistory) {
+                            historyFailure = message
+                        } else {
+                            snackbarHostState.showSnackbar(message)
+                        }
                     }
                 }
             },
@@ -376,12 +387,18 @@ fun AdaptiveNavigationShell(
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: IOException) {
-                        (if (showHistory) historySnackbarHostState else snackbarHostState)
-                            .showSnackbar(context.getString(R.string.history_update_failed))
+                        val message = context.getString(R.string.history_update_failed)
+                        if (showHistory) {
+                            historyFailure = message
+                        } else {
+                            snackbarHostState.showSnackbar(message)
+                        }
                     }
                 }
             },
             snackbarHostState = historySnackbarHostState,
+            pendingMessage = historyFailure,
+            onMessageShown = { historyFailure = null },
         )
     }
 }

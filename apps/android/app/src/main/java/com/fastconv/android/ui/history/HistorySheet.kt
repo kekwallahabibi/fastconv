@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,7 +71,19 @@ fun HistorySheet(
     onDelete: (String) -> Unit,
     onClear: () -> Unit,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    /** Failure waiting to be shown inside the sheet; survives closing it. */
+    pendingMessage: String? = null,
+    onMessageShown: () -> Unit = {},
 ) {
+    // The host only exists while the sheet is open, so its timeout is cancelled
+    // with the sheet; clearing the pending message afterwards keeps the shell
+    // collector from staying suspended on a host that no longer renders.
+    LaunchedEffect(snackbarHostState, pendingMessage) {
+        if (pendingMessage != null) {
+            snackbarHostState.showSnackbar(pendingMessage)
+            onMessageShown()
+        }
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var confirmClear by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
