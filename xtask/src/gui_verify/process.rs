@@ -41,6 +41,11 @@ const READER_GRACE: Duration = Duration::from_millis(500);
 pub(crate) const DEFAULT_CAPTURE_CAP: usize = 64 * 1024;
 /// Bounded queue of MCP frames between the reader thread and the client.
 const MCP_LINE_QUEUE: usize = 1024;
+/// Hard cap for one MCP frame. The server's stdout is untrusted: without a
+/// cap a frame that never ends would grow the reader's buffer without bound.
+const MAX_MCP_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Prefix for a synthetic line that carries a reader failure to the client.
+const FRAME_ERROR_PREFIX: &str = "mcp-read-error: ";
 /// Size of each pipe read.
 const READ_CHUNK: usize = 8 * 1024;
 
@@ -111,17 +116,18 @@ impl BoundedBuffer {
     }
 
     pub(crate) fn lossy_string(&self) -> String {
+        if !self.truncated() {
+            // head and tail are contiguous here: decode once so a multi-byte
+            // character split at the head/tail boundary survives intact.
+            return String::from_utf8_lossy(&self.bytes()).into_owned();
+        }
         let head = String::from_utf8_lossy(&self.head);
         let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
         let tail = String::from_utf8_lossy(&tail_bytes);
-        if self.truncated() {
-            format!(
-                "{head}\n... [{} bytes truncated] ...\n{tail}",
-                self.total().saturating_sub(self.cap)
-            )
-        } else {
-            format!("{head}{tail}")
-        }
+        format!(
+            "{head}\n... [{} bytes truncated] ...\n{tail}",
+            self.total().saturating_sub(self.cap)
+        )
     }
 }
 
@@ -791,12 +797,46 @@ impl Drop for McpClient {
     }
 }
 
+/// Read one newline-terminated frame, failing once it exceeds `limit` bytes.
+///
+/// `BufRead::read_until` would grow `line` without bound when the server keeps
+/// writing without a newline, so the cap is enforced while reading.
+fn read_frame(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    line.clear();
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
+            return Ok(line.len());
+        }
+        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(chunk.len(), |index| index + 1);
+        if line.len().saturating_add(take) > limit {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("MCP frame exceeds {limit} bytes"),
+            ));
+        }
+        line.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(line.len());
+        }
+    }
+}
+
 fn read_lines(stdout: impl Read, sender: &SyncSender<String>) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
+        match read_frame(&mut reader, &mut line, MAX_MCP_FRAME_BYTES) {
             Ok(0) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&line).trim_end().to_owned();
@@ -804,8 +844,14 @@ fn read_lines(stdout: impl Read, sender: &SyncSender<String>) {
                     break;
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(err) => {
+                // The client is waiting on a response; tell it why the stream
+                // is gone instead of just closing the channel.
+                if sender.send(format!("{FRAME_ERROR_PREFIX}{err}")).is_err() {
+                    eprintln!("warning: MCP client stopped before the read error was reported");
+                }
+                break;
+            }
         }
     }
 }
@@ -867,6 +913,9 @@ fn wait_for_response(
         }
         match lines.recv_timeout(remaining) {
             Ok(line) => {
+                if let Some(error) = line.strip_prefix(FRAME_ERROR_PREFIX) {
+                    return Err(format!("failed to read MCP output: {error}"));
+                }
                 if let Incoming::Response(value) = classify_incoming(target_id, &line) {
                     if let Some(error) = value.get("error") {
                         return Err(format!("MCP error response for id {target_id}: {error}"));
@@ -894,7 +943,10 @@ fn wait_for_response(
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundedBuffer, CommandSpec, classify_incoming, run_command, wait_for_response};
+    use super::{
+        BoundedBuffer, CommandSpec, FRAME_ERROR_PREFIX, classify_incoming, read_frame, run_command,
+        wait_for_response,
+    };
     use serde_json::Value;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -932,6 +984,47 @@ mod tests {
         }
         assert!(buffer.bytes().len() <= 32);
         assert!(buffer.truncated());
+    }
+
+    #[test]
+    fn lossy_string_preserves_a_utf8_char_split_across_head_and_tail() {
+        // Exactly four bytes: two land in head and two in tail, splitting the
+        // emoji, but the capture is not truncated so it must decode intact.
+        let mut buffer = BoundedBuffer::new(4);
+        buffer.push("😀".as_bytes());
+        assert!(!buffer.truncated());
+        assert_eq!(buffer.bytes(), "😀".as_bytes());
+        assert_eq!(buffer.lossy_string(), "😀");
+    }
+
+    #[test]
+    fn read_frame_returns_a_complete_line_and_rejects_an_endless_one() -> Result<(), String> {
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(b"abc\nrest".to_vec()));
+        let mut line = Vec::new();
+        assert_eq!(
+            read_frame(&mut reader, &mut line, 16).map_err(|e| e.to_string())?,
+            4
+        );
+        assert_eq!(line, b"abc\n");
+
+        let mut endless = std::io::BufReader::new(std::io::Cursor::new(vec![b'x'; 64]));
+        let error = read_frame(&mut endless, &mut line, 16).err();
+        assert!(error.is_some(), "an endless frame must be rejected");
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_wait_reports_a_frame_read_error() {
+        let (sender, receiver) = mpsc::channel();
+        let message = format!("{FRAME_ERROR_PREFIX}MCP frame exceeds 16 bytes");
+        sender.send(message).ok();
+        let error = wait_for_response(&receiver, 1, Duration::from_secs(1)).err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.contains("exceeds 16 bytes")),
+            "{error:?}"
+        );
     }
 
     #[cfg(unix)]
