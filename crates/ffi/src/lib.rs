@@ -813,6 +813,8 @@ fn audio_codec_label(
     match format {
         fastconv_domain::AudioInputFormat::Wav => match stream.sample_format() {
             fastconv_domain::AudioSampleFormat::Float => format!("pcm_f{bits}le"),
+            // WAV stores 8-bit PCM unsigned; wider integer PCM is signed.
+            fastconv_domain::AudioSampleFormat::Int if bits == 8 => "pcm_u8".to_owned(),
             fastconv_domain::AudioSampleFormat::Int => format!("pcm_s{bits}le"),
         },
         // AIFF is big-endian by default but AIFF-C can signal little-endian

@@ -2106,7 +2106,7 @@ mod streaming {
         clippy::too_many_lines,
         reason = "one explicit decode branch per supported codec"
     )]
-    fn decode_video_track_streaming_with_cancel<F>(
+    pub(crate) fn decode_video_track_streaming_with_cancel<F>(
         path: &Path,
         track: &ContainerTrack,
         packets: &[ContainerPacket],
@@ -2409,7 +2409,8 @@ fn source_color(track: &ContainerTrack, packets: &[&ContainerPacket]) -> YuvColo
 )]
 pub(crate) use streaming::estimate_video_fps_from_packets;
 pub(crate) use streaming::{
-    decode_video_track_streaming, decode_video_track_streaming_ctrl, nv12_buffer_len,
+    decode_video_track_streaming, decode_video_track_streaming_ctrl,
+    decode_video_track_streaming_with_cancel, nv12_buffer_len,
 };
 
 /// Keeps the reusable scratch planes exactly sized to the current frame. A

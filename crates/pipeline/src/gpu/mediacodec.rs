@@ -208,13 +208,11 @@ fn checked_offset(row: usize, stride: usize, column: usize) -> Option<usize> {
 /// bytes for the cropped height `h`; padding past the visible width is never
 /// touched.
 ///
-/// Layouts (all 8-bit 4:2:0, luma first):
-/// - 21 `Yuv420SemiPlanar`: interleaved UV starting after the luma slice.
-/// - 39 `Yuv420PackedSemiPlanar`: interleaved UV packed directly after the
-///   coded luma rows (no slice padding).
-/// - 19 `Yuv420Planar`: U then V planes, each starting after the luma slice.
-/// - 20 `Yuv420PackedPlanar`: U then V planes packed directly after the coded
-///   luma rows.
+/// Layouts (all 8-bit 4:2:0, luma first). Every layout, packed variants
+/// included, places chroma after the full luma slice (`slice_height` rows), as
+/// Android's `DescribeDefaultColorFormat` does:
+/// - 21 `Yuv420SemiPlanar` / 39 `Yuv420PackedSemiPlanar`: interleaved UV.
+/// - 19 `Yuv420Planar` / 20 `Yuv420PackedPlanar`: U then V half-width planes.
 ///
 /// # Errors
 ///
@@ -329,8 +327,7 @@ pub fn pack_yuv_buffer_to_nv12(
 
     // Chroma planes: packed layouts leave no slice padding between luma and
     // chroma; non-packed layouts start after the full luma slice.
-    let (u_base, v_base, semiplanar) =
-        chroma_plane_bases(color_format, src_stride, slice_height, frame_height)?;
+    let (u_base, v_base, semiplanar) = chroma_plane_bases(color_format, src_stride, slice_height)?;
     let uv_dst_base = height
         .checked_mul(dst_pitch)
         .ok_or_else(|| pack_error("NV12 chroma plane offset overflow"))?;
@@ -386,23 +383,20 @@ fn chroma_plane_bases(
     color_format: MediaCodecColorFormat,
     src_stride: usize,
     slice_height: usize,
-    frame_height: usize,
 ) -> Result<(usize, usize, bool), PipelineError> {
     let luma_slice_bytes = slice_height
         .checked_mul(src_stride)
         .ok_or_else(|| pack_error("MediaCodec luma plane size overflow"))?;
-    let packed_luma_bytes = frame_height
-        .checked_mul(src_stride)
-        .ok_or_else(|| pack_error("MediaCodec packed luma plane size overflow"))?;
     match color_format {
         // Semi-planar UV is interleaved, so a chroma row spans the full stride.
-        MediaCodecColorFormat::Yuv420SemiPlanar => Ok((luma_slice_bytes, luma_slice_bytes, true)),
-        MediaCodecColorFormat::Yuv420PackedSemiPlanar => {
-            Ok((packed_luma_bytes, packed_luma_bytes, true))
+        // The packed variant keeps the same chroma placement: only the plane
+        // ordering differs, the luma slice still precedes chroma.
+        MediaCodecColorFormat::Yuv420SemiPlanar | MediaCodecColorFormat::Yuv420PackedSemiPlanar => {
+            Ok((luma_slice_bytes, luma_slice_bytes, true))
         }
         // Planar I420 stores U and V as separate half-width planes: the V
         // plane starts after `slice_height / 2` chroma rows of `stride / 2`.
-        MediaCodecColorFormat::Yuv420Planar => {
+        MediaCodecColorFormat::Yuv420Planar | MediaCodecColorFormat::Yuv420PackedPlanar => {
             let chroma_stride = planar_chroma_stride(src_stride)?;
             let chroma_plane_bytes = (slice_height / 2)
                 .checked_mul(chroma_stride)
@@ -412,19 +406,6 @@ fn chroma_plane_bases(
                 luma_slice_bytes
                     .checked_add(chroma_plane_bytes)
                     .ok_or_else(|| pack_error("MediaCodec V plane offset overflow"))?,
-                false,
-            ))
-        }
-        MediaCodecColorFormat::Yuv420PackedPlanar => {
-            let chroma_stride = planar_chroma_stride(src_stride)?;
-            let packed_chroma_bytes = (frame_height / 2)
-                .checked_mul(chroma_stride)
-                .ok_or_else(|| pack_error("MediaCodec packed chroma plane size overflow"))?;
-            Ok((
-                packed_luma_bytes,
-                packed_luma_bytes
-                    .checked_add(packed_chroma_bytes)
-                    .ok_or_else(|| pack_error("MediaCodec packed V plane offset overflow"))?,
                 false,
             ))
         }
@@ -1002,16 +983,14 @@ mod tests {
         let plane_bytes = plane_rows * chroma_stride;
         let mut src = vec![0_u8; luma + 2 * plane_bytes];
         // Only the visible luma rows are meaningful; slice padding stays free
-        // for packed chroma that starts right after the coded rows.
+        // because every layout places chroma after the full luma slice.
         write_plane(&mut src, 0, stride, frame_h, frame_w, 1);
         let (u_base, v_base) = match format {
-            MediaCodecColorFormat::Yuv420SemiPlanar => (luma, luma),
-            MediaCodecColorFormat::Yuv420PackedSemiPlanar => (frame_h * stride, frame_h * stride),
-            MediaCodecColorFormat::Yuv420Planar => (luma, luma + plane_bytes),
-            MediaCodecColorFormat::Yuv420PackedPlanar => (
-                frame_h * stride,
-                frame_h * stride + (frame_h / 2) * chroma_stride,
-            ),
+            MediaCodecColorFormat::Yuv420SemiPlanar
+            | MediaCodecColorFormat::Yuv420PackedSemiPlanar => (luma, luma),
+            MediaCodecColorFormat::Yuv420Planar | MediaCodecColorFormat::Yuv420PackedPlanar => {
+                (luma, luma + plane_bytes)
+            }
             _ => (0, 0),
         };
         write_plane(
@@ -1158,11 +1137,9 @@ mod tests {
             let mut src = vec![0_u8; luma + 2 * plane_bytes];
             write_plane(&mut src, 0, stride, visible_h, visible_w, 1);
             let (u_base, v_base) = match format {
-                MediaCodecColorFormat::Yuv420Planar => (luma, luma + plane_bytes),
-                MediaCodecColorFormat::Yuv420PackedPlanar => (
-                    visible_h * stride,
-                    visible_h * stride + (visible_h / 2) * chroma_stride,
-                ),
+                MediaCodecColorFormat::Yuv420Planar | MediaCodecColorFormat::Yuv420PackedPlanar => {
+                    (luma, luma + plane_bytes)
+                }
                 _ => (0, 0),
             };
             write_plane(
@@ -2918,6 +2895,11 @@ mod ffi {
         let mut layout: Option<YuvOutputLayout> = None;
         let mut idle = 0usize;
         while !eos_seen {
+            // Checked between buffers, when no output slot is held: a cancel
+            // is honoured even while the decoder keeps returning frames.
+            if cancel() {
+                return Err(PipelineError::Cancelled);
+            }
             if !eos_queued {
                 if let Some(index) = codec.try_dequeue_input()? {
                     idle = 0;
@@ -3019,12 +3001,6 @@ mod ffi {
                     idle = 0;
                 }
                 OutputEvent::TryAgainLater => {
-                    // No output slot is held here, so a pending cancellation
-                    // can be honoured between polls instead of draining until
-                    // the idle limit reports a backend failure.
-                    if cancel() {
-                        return Err(PipelineError::Cancelled);
-                    }
                     idle = idle.saturating_add(1);
                     if idle > MAX_IDLE_ITERATIONS {
                         return Err(backend_error(
