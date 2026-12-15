@@ -62,6 +62,22 @@ pub(crate) fn animation_worker_limit(budget: &ResourceBudget) -> usize {
     MAX_ANIM_WORKERS.min(budget.max_animation_workers().get())
 }
 
+/// [`animation_worker_limit`] tightened for one frame: a mobile budget with a
+/// 4K-class frame is pinned to [`crate::cpu::MOBILE_4K_MAX_WORKERS`] (never 0,
+/// never "all cores"); desktop budgets keep the limit exactly.
+///
+/// Only the JPEG XL encoder re-clamps per frame, so codec-less builds omit it.
+#[cfg(any(feature = "img-jxl", test))]
+#[must_use]
+pub(crate) fn animation_worker_limit_for_frame(
+    budget: &ResourceBudget,
+    width: u32,
+    height: u32,
+) -> usize {
+    let pixels = u64::from(width) * u64::from(height);
+    crate::cpu::heavy_worker_cap(budget, pixels, animation_worker_limit(budget))
+}
+
 /// Animation decoder scratch ceiling derived from the caller's budget.
 #[must_use]
 pub(crate) fn animation_memory_limit(budget: &ResourceBudget) -> u64 {
@@ -3192,6 +3208,7 @@ fn encode_jxl_animation_stream<P, O: ExecutionObserver>(
     file: &File,
     max_inflight_bytes: u64,
     decoded_budget: u64,
+    resource_budget: &ResourceBudget,
     observer: &O,
     produce: P,
 ) -> Result<u64, PipelineError>
@@ -3293,8 +3310,13 @@ where
         })
         .collect();
     // `worker_threads` is already clamped to `animation_worker_limit` by the
-    // budget-aware caller; only guarding against zero remains here.
-    let threads = worker_threads.max(1);
+    // budget-aware caller. Re-clamp against the per-frame limit co-located
+    // here so a mobile 4K-class frame pins JXL threads to at most 2 while
+    // desktop budgets keep the caller cap exactly; never zero.
+    let threads = worker_threads.clamp(
+        1,
+        animation_worker_limit_for_frame(resource_budget, width, height),
+    );
     let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if quality.get() == 100 {
             JxlLosslessConfig::new()
@@ -3499,6 +3521,12 @@ where
         1,
         animation_decoded_budget(budget),
         animation_worker_limit(budget),
+        #[cfg(any(
+            feature = "img-jxl",
+            feature = "img-avif-enc",
+            feature = "img-heic-enc"
+        ))]
+        budget,
         observer,
         wrapped,
     )
@@ -3533,6 +3561,12 @@ where
         1,
         animation_decoded_budget(&desktop),
         animation_worker_limit(&desktop),
+        #[cfg(any(
+            feature = "img-jxl",
+            feature = "img-avif-enc",
+            feature = "img-heic-enc"
+        ))]
+        &desktop,
         &observer,
         produce,
     )
@@ -3633,6 +3667,13 @@ pub(crate) fn encode_animation_stream_bounded<P, O: ExecutionObserver>(
     bytes_per_frame: u64,
     #[cfg_attr(not(feature = "img-jxl"), allow(unused_variables))] decoded_budget: u64,
     worker_cap: usize,
+    // Only the cfg-gated encoder backends consume the budget.
+    #[cfg(any(
+        feature = "img-jxl",
+        feature = "img-avif-enc",
+        feature = "img-heic-enc"
+    ))]
+    budget: &ResourceBudget,
     observer: &O,
     produce: P,
 ) -> Result<u64, PipelineError>
@@ -3643,12 +3684,13 @@ where
 {
     #[cfg(feature = "img-avif-enc")]
     if format == VideoContainerFormat::Avif {
-        return crate::avif_anim::encode_avif_animation_stream(
+        return crate::avif_anim::encode_avif_animation_stream_with_budget(
             quality,
-            worker_threads,
+            worker_threads.clamp(1, worker_cap),
             loop_count,
             file,
             max_inflight_bytes,
+            budget,
             produce,
         );
     }
@@ -3662,12 +3704,13 @@ where
     }
     #[cfg(feature = "img-heic-enc")]
     if format == VideoContainerFormat::Heic {
-        return crate::heic_anim::encode_heic_animation_stream(
+        return crate::heic_anim::encode_heic_animation_stream_with_budget(
             quality,
-            worker_threads,
+            worker_threads.clamp(1, worker_cap),
             loop_count,
             file,
             max_inflight_bytes,
+            budget,
             produce,
         );
     }
@@ -3688,6 +3731,7 @@ where
             file,
             max_inflight_bytes,
             decoded_budget,
+            budget,
             observer,
             produce,
         );
@@ -4296,6 +4340,33 @@ mod tests {
             duration_us: 100_000,
             channels: 3,
         }
+    }
+
+    #[test]
+    fn mobile_4k_animation_cap_limits_only_mobile_4k_frames() {
+        use std::num::{NonZeroU64, NonZeroUsize};
+        // 8+ GiB mobile preset allows 4 animation workers in general.
+        let mobile = ResourceBudget::mobile_preset(
+            NonZeroU64::new(12 * 1024 * 1024 * 1024),
+            NonZeroUsize::new(8),
+        );
+        assert!(mobile.prefer_performance_cores());
+        assert_eq!(animation_worker_limit(&mobile), 4);
+        // 4K-class frames (3840x2160 = 8,294,400 px) pin the cap to <= 2.
+        assert_eq!(animation_worker_limit_for_frame(&mobile, 3840, 2160), 2);
+        assert_eq!(
+            animation_worker_limit_for_frame(&mobile, 4000, 2000),
+            2,
+            "exactly at the 8,000,000-pixel threshold is 4K-class"
+        );
+        // Smaller mobile frames keep the budget cap exactly.
+        assert_eq!(animation_worker_limit_for_frame(&mobile, 1920, 1080), 4);
+        assert_eq!(animation_worker_limit_for_frame(&mobile, 3999, 2000), 4);
+        // Desktop budgets are 100% unchanged at every size.
+        let desktop = ResourceBudget::desktop_default();
+        assert_eq!(animation_worker_limit_for_frame(&desktop, 3840, 2160), 8);
+        assert_eq!(animation_worker_limit_for_frame(&desktop, 1920, 1080), 8);
+        assert!(animation_worker_limit_for_frame(&mobile, 3840, 2160) >= 1);
     }
 
     #[test]
@@ -6031,6 +6102,12 @@ mod tests {
             1,
             animation_decoded_budget(&desktop),
             animation_worker_limit(&desktop),
+            #[cfg(any(
+                feature = "img-jxl",
+                feature = "img-avif-enc",
+                feature = "img-heic-enc"
+            ))]
+            &desktop,
             &observer,
             |sink| {
                 sink(

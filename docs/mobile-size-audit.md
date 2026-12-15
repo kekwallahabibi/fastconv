@@ -213,3 +213,43 @@ requested.
   encoding `+1,798,584 B`, AV1 `+1,713,256 B`, VP9 `+753,344 B`, H.265 `+557,128 B`
   on `mobile-99-hw`. Ship decode-only `mobile-99-hw` by default and add encoders
   only in a full-feature APK.
+
+## Android ABI and APK sizes (measured 2026-12-15, `botop2-MD`)
+
+Measured on the Android cross-compile path, not the host CLI: NDK
+`28.2.13676358`, API level 26, `release-mobile` profile, `rustc 1.100.1`,
+Gradle 8.11.1 and JDK 21. Builds ran **serially** (`CARGO_BUILD_JOBS=2`,
+`--no-daemon`, `-Dorg.gradle.workers.max=2`, `-Dorg.gradle.jvmargs="-Xmx1536m"`).
+Every `.so` was sized with `stat -c%s` and every `file` output ends in
+`stripped`. `1 MiB = 1048576 bytes`, MiB rounded to 2 decimals.
+
+Exact profile selection (`apps/android/scripts/build-native.sh`):
+
+```sh
+# Default (and --full alias): all-codecs,mediacodec
+bash apps/android/scripts/build-native.sh --abi all
+# Slim: mobile-99-hw,mediacodec
+bash apps/android/scripts/build-native.sh --abi all --slim
+```
+
+### Table ABI-1 — `libfastconv_ffi.so` per Android ABI
+
+| ABI | `--slim` bytes | MiB | Default bytes | MiB | Δ default − slim bytes | Δ MiB | `file` |
+| :-- | --: | --: | --: | --: | --: | --: | :-- |
+| `arm64-v8a` | 15,545,304 | 14.83 | 27,832,760 | 26.54 | +12,287,456 | +11.72 | `ELF 64-bit ... ARM aarch64 ... stripped` |
+| `x86_64` | 21,221,696 | 20.24 | 37,531,352 | 35.79 | +16,309,656 | +15.55 | `ELF 64-bit ... x86-64 ... stripped` |
+
+### Table ABI-2 — APK size (one ABI packaged per APK)
+
+| APK | `--slim` bytes | MiB | Default bytes | MiB | Δ default − slim bytes | Δ MiB |
+| :-- | --: | --: | --: | --: | --: | --: |
+| `arm64-v8a` release (unsigned) | 18,129,528 | 17.29 | 30,417,528 | 29.01 | +12,288,000 | +11.72 |
+| `x86_64` debug | 34,490,296 | 32.89 | 72,038,063 | 68.70 | +37,547,767 | +35.81 |
+
+The slim refers to `mobile-99-hw,mediacodec` (hardware decode/encode only where
+the device provides it, no CPU video encoders, no JXL/AVIF/HEIC encoders); the
+default is full desktop format parity (`all-codecs,mediacodec`). The release APK
+has no signing config and is written as `app-release-unsigned.apk`. The debug
+APK is unminified, which is why its absolute size is roughly twice the release
+APK; the debug artifacts above are `/tmp/fastconv-e2e-slim-x86_64.apk` and
+`/tmp/fastconv-e2e-full-x86_64.apk` for the emulator end-to-end runs.

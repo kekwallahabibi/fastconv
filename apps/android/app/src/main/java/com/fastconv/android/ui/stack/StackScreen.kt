@@ -534,9 +534,9 @@ private fun StackContent(
 
             item {
                 ExpressiveSectionCard(title = stringResource(R.string.fx_sheet_title)) {
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         TonalStatusPill(
                             label = stringResource(

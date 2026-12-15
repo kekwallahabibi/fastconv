@@ -1,6 +1,12 @@
 package com.fastconv.android.data
 
+import com.fastconv.android.ChromaSubsampling
+import com.fastconv.android.CompressionLevel
 import com.fastconv.android.InMemoryPreferencesDataStore
+import com.fastconv.android.TiffCompression
+import com.fastconv.android.ui.convert.ConvertOptions
+import com.fastconv.android.ui.convert.decodeConvertOptions
+import com.fastconv.android.ui.convert.encodeForDraft
 import com.fastconv.android.ui.sheets.FxDraft
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -66,6 +72,27 @@ class WorkspaceDraftStoreTest {
             targetPicked = true,
         )
         assertEquals(stack, WorkspaceDraftStore.decodeStack(WorkspaceDraftStore.encodeStack(stack)))
+    }
+
+    @Test
+    fun `convert image options survive the workspace draft store`() {
+        val options = ConvertOptions(
+            imageCompressionLevel = CompressionLevel.BEST,
+            tiffCompression = TiffCompression.DEFLATE,
+            imageChroma = ChromaSubsampling.YUV420,
+        )
+        val draft = ConvertDraft(
+            jobs = emptyList(),
+            outputTargetUri = null,
+            outputTargetName = null,
+            optionsEncoded = options.encodeForDraft(),
+        )
+        val restored = WorkspaceDraftStore.decodeConvert(WorkspaceDraftStore.encodeConvert(draft))
+        assertEquals(draft, restored)
+        assertEquals(
+            options,
+            decodeConvertOptions(restored?.optionsEncoded),
+        )
     }
 
     @Test

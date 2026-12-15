@@ -17,7 +17,9 @@ internal object ConversionRequestIntentCodec {
 
     fun read(intent: Intent): ConversionRequest? {
         val extras = intent.extras ?: return null
-        val values = extras.keySet().associateWith { key -> intent.getStringExtra(key) }
+        val values = extras.keySet()
+            .filterNot { it.startsWith(ConversionSettingsIntentCodec.PREFIX) }
+            .associateWith { key -> intent.getStringExtra(key) }
         return ConversionRequestCodec.decode(values)
     }
 }

@@ -16,7 +16,7 @@ use std::path::Path;
 #[cfg(feature = "img-avif-dec")]
 use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-avif-enc")]
-use fastconv_domain::{AnimationLoop, VideoQuality};
+use fastconv_domain::{AnimationLoop, ResourceBudget, VideoQuality};
 #[cfg(feature = "img-avif-dec")]
 use rav1d_safe::src::managed::{
     ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
@@ -62,6 +62,25 @@ fn decode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
         path: path.to_path_buf(),
         reason: reason.into(),
     }
+}
+
+/// rav1e thread count for one animation: the historical
+/// `clamp(1, MAX_ANIM_WORKERS)` for every desktop budget, tightened to at most
+/// `2` (never zero) only when a mobile budget encodes a 4K-class frame.
+#[cfg(feature = "img-avif-enc")]
+#[must_use]
+pub(crate) fn mobile_4k_animation_threads(
+    worker_threads: usize,
+    budget: &ResourceBudget,
+    width: u32,
+    height: u32,
+) -> usize {
+    let pixels = u64::from(width) * u64::from(height);
+    crate::cpu::heavy_worker_cap(
+        budget,
+        pixels,
+        worker_threads.clamp(1, crate::video_anim::MAX_ANIM_WORKERS),
+    )
 }
 
 #[cfg(feature = "img-avif-enc")]
@@ -1073,17 +1092,47 @@ pub(crate) fn decode_avif_frames_yuv420(
 /// Encodes an RGB/RGBA frame stream into an animated AVIF file.
 // Frame admission, two sequence encoders and packet/metadata assembly are one
 // pass so every buffered frame is charged before the encoders see it.
-#[allow(
-    clippy::too_many_lines,
-    reason = "frame admission, colour+alpha encoders and packet assembly share one pass"
-)]
-#[cfg(feature = "img-avif-enc")]
+/// Historical entry point: encodes under the desktop budget, so the mobile
+/// 4K cap in [`mobile_4k_animation_threads`] never engages. Production
+/// callers go through [`encode_avif_animation_stream_with_budget`].
+#[cfg(all(test, feature = "img-avif-enc"))]
 pub(crate) fn encode_avif_animation_stream<P>(
     quality: VideoQuality,
     worker_threads: usize,
     loop_count: AnimationLoop,
     file: &File,
     max_inflight_bytes: u64,
+    produce: P,
+) -> Result<u64, PipelineError>
+where
+    P: FnOnce(
+        &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError>,
+{
+    let desktop = ResourceBudget::desktop_default();
+    encode_avif_animation_stream_with_budget(
+        quality,
+        worker_threads,
+        loop_count,
+        file,
+        max_inflight_bytes,
+        &desktop,
+        produce,
+    )
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "frame admission, colour+alpha encoders and packet assembly share one pass"
+)]
+#[cfg(feature = "img-avif-enc")]
+pub(crate) fn encode_avif_animation_stream_with_budget<P>(
+    quality: VideoQuality,
+    worker_threads: usize,
+    loop_count: AnimationLoop,
+    file: &File,
+    max_inflight_bytes: u64,
+    resource_budget: &ResourceBudget,
     produce: P,
 ) -> Result<u64, PipelineError>
 where
@@ -1147,7 +1196,7 @@ where
         .map(|value| value & !15)
         .ok_or_else(|| encode_error(path, "AVIF height overflow"))?;
     let quantizer = crate::avif::quality_to_quantizer(quality.get());
-    let threads = worker_threads.clamp(1, crate::video_anim::MAX_ANIM_WORKERS);
+    let threads = mobile_4k_animation_threads(worker_threads, resource_budget, width, height);
     let has_alpha = channels == 4
         && frames.iter().any(|frame| {
             frame

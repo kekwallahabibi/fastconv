@@ -635,7 +635,7 @@ class ConvertBatchCoordinatorTest {
             val message = when (request) {
                 is ConversionRequest.ConvertImage -> engine.convertImage(
                     source, target, request.format, request.quality, request.lossless,
-                    request.spatialFilter?.toFfi(), budget, observer,
+                    request.imageOptions?.toFfi(), request.spatialFilter?.toFfi(), budget, observer,
                 )
                 is ConversionRequest.ConvertAudio -> engine.convertAudio(
                     source, target, request.format, request.codec, request.quality,

@@ -293,9 +293,15 @@ class StackViewModel(
                     else -> StackLoopMode.Infinite
                 },
                 quality = draft.quality.coerceIn(1u, 100u),
-                backend = EncodeBackend.all.firstOrNull {
-                    it.backendName.equals(draft.backendName, true)
-                } ?: EncodeBackend.Cpu,
+                // Animation encoders are CPU-only and their backend section is
+                // hidden: a restored MediaCodec choice could never be cleared.
+                backend = if (animation) {
+                    EncodeBackend.Cpu
+                } else {
+                    EncodeBackend.all.firstOrNull {
+                        it.backendName.equals(draft.backendName, true)
+                    } ?: EncodeBackend.Cpu
+                },
                 fx = draft.fx.decodeFxDraft(),
             )
         }
@@ -394,8 +400,10 @@ class StackViewModel(
             var next = current.copy(format = format)
             when {
                 // Animation targets ignore the codec (and are CPU-only): a
-                // stale hidden choice must not block Start.
-                next.isAnimation(capabilities) -> next = next.copy(vcodec = null)
+                // stale hidden choice must not block Start, and the backend
+                // section is hidden so it can never be cleared there either.
+                next.isAnimation(capabilities) ->
+                    next = next.copy(vcodec = null, backend = EncodeBackend.Cpu)
                 // A video container has no animation loop; keeping a stale
                 // custom loop would be silently dropped at request time.
                 format != null &&
@@ -506,7 +514,13 @@ class StackViewModel(
             vcodec = snapshot.options.effectiveVideoCodec(capabilities),
             quality = snapshot.options.quality,
             loopCount = snapshot.options.effectiveLoopCount(capabilities),
-            backendName = snapshot.options.backend.backendName,
+            // Animation encoders are CPU image encoders; video targets send
+            // the backend the user picked.
+            backendName = if (snapshot.options.isAnimation(capabilities)) {
+                EncodeBackend.Cpu.backendName
+            } else {
+                snapshot.options.backend.backendName
+            },
             spatialFilter = snapshot.options.fx.toSpatialFilter(),
         )
     }

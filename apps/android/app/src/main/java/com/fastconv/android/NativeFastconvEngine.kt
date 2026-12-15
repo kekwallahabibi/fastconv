@@ -19,6 +19,7 @@ import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import uniffi.fastconv_ffi.FfiException
 import uniffi.fastconv_ffi.FfiExecutionObserver
 import uniffi.fastconv_ffi.FfiHardwareInfo
+import uniffi.fastconv_ffi.FfiImageOptions
 import uniffi.fastconv_ffi.FfiMediaEndpoint
 import uniffi.fastconv_ffi.FfiMediaInfo
 import uniffi.fastconv_ffi.FfiResourceBudget
@@ -105,12 +106,23 @@ class NativeFastconvEngine(
         format: String?,
         quality: UByte?,
         lossless: Boolean,
+        imageOptions: FfiImageOptions?,
         spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,
     ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
-            ffiConvertImage(source, target, format, quality, lossless, spatialFilter, budget, observerFor(observer, token))
+            ffiConvertImage(
+                source,
+                target,
+                format,
+                quality,
+                lossless,
+                imageOptions,
+                spatialFilter,
+                budget,
+                observerFor(observer, token),
+            )
         }
     }
 

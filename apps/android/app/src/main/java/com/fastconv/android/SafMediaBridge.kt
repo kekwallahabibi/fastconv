@@ -387,6 +387,7 @@ class SafMediaBridge(
             format = request.format,
             quality = request.quality,
             lossless = request.lossless,
+            imageOptions = request.imageOptions?.toFfi(),
             spatialFilter = request.spatialFilter?.toFfi(),
             budget = budget,
             observer = observer,

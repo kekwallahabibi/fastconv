@@ -4,8 +4,43 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import uniffi.fastconv_ffi.FfiAudioBitDepth
+import uniffi.fastconv_ffi.FfiChromaSubsampling
+import uniffi.fastconv_ffi.FfiCompressionLevel
+import uniffi.fastconv_ffi.FfiTiffCompression
 
 class FfiMappingTest {
+
+    @Test
+    fun `image encode enums map one to one`() {
+        for (level in CompressionLevel.entries) {
+            assertEquals(FfiCompressionLevel.valueOf(level.name), level.toFfi())
+        }
+        for (compression in TiffCompression.entries) {
+            assertEquals(FfiTiffCompression.valueOf(compression.name), compression.toFfi())
+        }
+        for (chroma in ChromaSubsampling.entries) {
+            assertEquals(FfiChromaSubsampling.valueOf(chroma.name), chroma.toFfi())
+        }
+    }
+
+    @Test
+    fun `image encode options keep every field and collapse empty records`() {
+        val mapped = ImageEncodeOptions(
+            compressionLevel = CompressionLevel.BEST,
+            tiffCompression = TiffCompression.LZW,
+            chroma = ChromaSubsampling.YUV444,
+        ).toFfi()
+        assertEquals(FfiCompressionLevel.BEST, mapped?.compressionLevel)
+        assertEquals(FfiTiffCompression.LZW, mapped?.tiffCompression)
+        assertEquals(FfiChromaSubsampling.YUV444, mapped?.chroma)
+
+        val partial = ImageEncodeOptions(chroma = ChromaSubsampling.YUV420).toFfi()
+        assertNull(partial?.compressionLevel)
+        assertNull(partial?.tiffCompression)
+        assertEquals(FfiChromaSubsampling.YUV420, partial?.chroma)
+
+        assertNull(ImageEncodeOptions().toFfi())
+    }
 
     @Test
     fun `audio bit depths map one to one`() {

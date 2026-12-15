@@ -48,6 +48,45 @@ class FramesViewModelTest {
     }
 
     @Test
+    fun `format chips derive from compiled image outputs`() = runTest {
+        val fullOutputs = listOf(
+            "png", "jpeg", "webp", "gif", "tiff", "qoi",
+            "bmp", "ico", "pnm", "jxl", "avif", "heic",
+        )
+        val full = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(imageOutputs = fullOutputs),
+            backgroundScope,
+        )
+        assertEquals(fullOutputs, full.imageFormats)
+
+        val slimOutputs = listOf("png", "jpeg", "webp", "gif")
+        val slim = FramesViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities(imageOutputs = slimOutputs),
+            backgroundScope,
+        )
+        assertEquals(slimOutputs, slim.imageFormats)
+        assertFalse(slim.setFormat("tiff"))
+    }
+
+    @Test
+    fun `quality follows the shared image capability table`() {
+        assertTrue(FramesOptions(format = "webp").showsQuality)
+        assertTrue(FramesOptions(format = "jxl").showsQuality)
+        assertTrue(FramesOptions(format = "avif").showsQuality)
+        assertTrue(FramesOptions(format = "jpeg").showsQuality)
+        assertFalse(FramesOptions(format = "png").showsQuality)
+        assertFalse(FramesOptions(format = "tiff").showsQuality)
+        assertFalse(FramesOptions(format = "gif").showsQuality)
+        assertFalse(FramesOptions(format = "qoi").showsQuality)
+        assertFalse(FramesOptions().showsQuality)
+        assertEquals(null, FramesOptions(format = "tiff", quality = 42u).effectiveQuality)
+    }
+
+    @Test
     fun `lossless gif never receives a quality parameter`() = runTest {
         val executor = RecordingExecutor()
         val viewModel = FramesViewModel(executor, ::testBudget, testCapabilities(), backgroundScope)

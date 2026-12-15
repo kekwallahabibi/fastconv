@@ -28,19 +28,18 @@ use fastconv_domain::{
     AudioTargetCodec, DomainError, FrameRange, FrameSelection, GpuBackend, HardwareBackend,
     HardwareDecodeBackend, ImageBatchItem, ImageBatchPlan, ImageCompression, ImageExecutionMode,
     ImageFilterChain, ImageOutputFormat, ImageQuality, ResourceBudget, ScaleSpec,
-    StackBackendRequest, StackFps, TargetAudioCodec, TargetVideoCodec, VideoBitrate,
-    VideoContainerFormat, VideoFilterChain, VideoQuality, VideoRateControl, VideoTrackAction,
+    StackBackendRequest, StackFps, TargetVideoCodec, VideoBitrate, VideoContainerFormat,
+    VideoFilterChain, VideoQuality, VideoRateControl, VideoTrackAction,
 };
 use fastconv_pipeline::{ExecutionContext, ExecutionObserver, PipelineError};
-use fastconv_probe::{
-    RequestedAudioCodec, RequestedVideoCodec, ValidatedInputFd, ValidatedOutputFd, validate_fd_pair,
-};
+use fastconv_probe::{RequestedVideoCodec, ValidatedInputFd, ValidatedOutputFd, validate_fd_pair};
 
 mod fx;
 
 pub use fx::{
-    FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiCrop, FfiPad, FfiRgbColor, FfiScale,
-    FfiScaleFit, FfiSpatialFilter, FfiTemporalFilter, FfiVideoOptions,
+    FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiChromaSubsampling, FfiCompressionLevel,
+    FfiCrop, FfiImageOptions, FfiPad, FfiRgbColor, FfiScale, FfiScaleFit, FfiSpatialFilter,
+    FfiTemporalFilter, FfiTiffCompression, FfiVideoOptions,
 };
 
 use fx::{AudioFilterAdapter, AudioRequest, SpatialFilterAdapter, TemporalFilterAdapter};
@@ -700,15 +699,22 @@ fn compression(quality: Option<u8>, lossless: bool) -> Result<Option<ImageCompre
     }
 }
 
-fn audio_target(codec: TargetAudioCodec) -> AudioTargetCodec {
-    match codec {
-        TargetAudioCodec::Aac => AudioTargetCodec::Aac,
-        TargetAudioCodec::Opus => AudioTargetCodec::Opus,
-        TargetAudioCodec::Mp3 => AudioTargetCodec::Mp3,
-        TargetAudioCodec::Vorbis => AudioTargetCodec::Vorbis,
-        TargetAudioCodec::Flac => AudioTargetCodec::Flac,
-        TargetAudioCodec::Pcm => AudioTargetCodec::Pcm,
+/// Parses a standalone `convert_audio` codec name into an encoder codec.
+///
+/// `copy`/`none` are stream-selection words, not encoders, and are rejected
+/// with the historical exact reason (case-insensitive, trimmed). Every other
+/// value delegates to the single boundary parser
+/// [`fastconv_probe::parse_audio_codec`], so encoder-only codecs the
+/// video-oriented `parse_requested_audio_codec` rejects — notably `alac` —
+/// work here for AIFF/ALAC/M4A targets on both branches.
+fn parse_standalone_audio_codec(raw: &str) -> Result<AudioTargetCodec, FfiError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized == "copy" || normalized == "none" {
+        return Err(FfiError::InvalidArgument {
+            reason: "audio codec must name an encoder, not copy or none".to_owned(),
+        });
     }
+    Ok(fastconv_probe::parse_audio_codec(raw)?)
 }
 
 fn audio_quality(value: Option<u8>) -> Result<AudioRateControl, FfiError> {
@@ -949,6 +955,7 @@ pub fn convert_image(
     format: Option<String>,
     quality: Option<u8>,
     lossless: bool,
+    image_options: Option<FfiImageOptions>,
     spatial_filter: Option<FfiSpatialFilter>,
     budget: FfiResourceBudget,
     observer: Option<Box<dyn FfiExecutionObserver>>,
@@ -956,6 +963,10 @@ pub fn convert_image(
     let budget = budget.validate()?;
     let output = image_format(format.as_deref())?;
     let compression = compression(quality, lossless)?;
+    let encode_options = image_options.map_or_else(
+        fastconv_domain::ImageEncodeOptions::default,
+        FfiImageOptions::to_domain,
+    );
     let chain = spatial_filter
         .as_ref()
         .map(FfiSpatialFilter::validate)
@@ -974,7 +985,11 @@ pub fn convert_image(
             Some(format) => format,
             None => infer_fd_format(pair.output.label(), image_format)?,
         };
-        let mode = ImageExecutionMode::resolve_cpu(output_format, compression)?;
+        let mode = ImageExecutionMode::resolve_cpu_with_options(
+            output_format,
+            compression,
+            encode_options,
+        )?;
         let item = ImageBatchItem::new(
             pair.input.label().to_path_buf(),
             pair.output.label().to_path_buf(),
@@ -999,11 +1014,15 @@ pub fn convert_image(
 
     let source_path = endpoint_path(&source)?;
     let target_path = endpoint_path(&target)?;
-    let plan = fastconv_probe::prepare_image_batch(
+    let plan = fastconv_probe::prepare_image_batch_with_options(
         &source_path,
         &target_path,
         compression,
+        encode_options,
         output,
+        // Automatic plan sizing: the encoder-specific caps (including the
+        // mobile 4K heavy-worker cap) are applied downstream in the pipeline.
+        // Pre-capping here would also limit lightweight desktop formats.
         None,
         HardwareBackend::Cpu,
     )?;
@@ -1034,14 +1053,7 @@ pub fn convert_audio(
     let budget = budget.validate()?;
     let output = audio_format(format.as_deref())?;
     let target_codec = match codec.as_deref() {
-        Some(raw) => match fastconv_probe::parse_requested_audio_codec(raw)? {
-            RequestedAudioCodec::Encode(codec) => Some(audio_target(codec)),
-            RequestedAudioCodec::Copy | RequestedAudioCodec::Drop => {
-                return Err(FfiError::InvalidArgument {
-                    reason: "audio codec must name an encoder, not copy or none".to_owned(),
-                });
-            }
-        },
+        Some(raw) => Some(parse_standalone_audio_codec(raw)?),
         None => None,
     };
     let options = options
@@ -1960,5 +1972,130 @@ mod tests {
             "{reason}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn standalone_audio_codec_accepts_encoders_including_alac() {
+        use fastconv_domain::AudioTargetCodec;
+        for (raw, expected) in [
+            ("alac", AudioTargetCodec::Alac),
+            ("ALAC", AudioTargetCodec::Alac),
+            (" alac ", AudioTargetCodec::Alac),
+            ("vorbis", AudioTargetCodec::Vorbis),
+            ("opus", AudioTargetCodec::Opus),
+            ("flac", AudioTargetCodec::Flac),
+            ("aac", AudioTargetCodec::Aac),
+            ("pcm", AudioTargetCodec::Pcm),
+            ("mp3", AudioTargetCodec::Mp3),
+        ] {
+            assert_eq!(
+                super::parse_standalone_audio_codec(raw).ok(),
+                Some(expected),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_audio_codec_rejects_copy_and_none_with_exact_reason() {
+        for raw in ["copy", "Copy", " COPY ", "none", "None", " NONE "] {
+            let result = super::parse_standalone_audio_codec(raw);
+            assert!(
+                matches!(result, Err(FfiError::InvalidArgument { ref reason }) if reason == "audio codec must name an encoder, not copy or none"),
+                "{raw:?} -> {result:?}"
+            );
+        }
+        // Unknown names still fail through the boundary parser, not silently.
+        assert!(super::parse_standalone_audio_codec("bogus-codec").is_err());
+        assert!(super::parse_standalone_audio_codec("").is_err());
+    }
+
+    #[test]
+    fn convert_audio_rejects_copy_codec_before_touching_files() {
+        // Codec parsing precedes any file access in convert_audio, so the
+        // rejection is observable without fixtures on both endpoint kinds.
+        for codec in ["copy", "none", " Copy "] {
+            let result = super::convert_audio(
+                super::FfiMediaEndpoint::Path {
+                    path: "/nonexistent/in.wav".to_owned(),
+                },
+                super::FfiMediaEndpoint::Path {
+                    path: "/nonexistent/out.wav".to_owned(),
+                },
+                Some("wav".to_owned()),
+                Some(codec.to_owned()),
+                None,
+                None,
+                None,
+                default_resource_budget(),
+                None,
+            );
+            assert!(
+                matches!(result, Err(FfiError::InvalidArgument { ref reason }) if reason == "audio codec must name an encoder, not copy or none"),
+                "{codec:?} -> {result:?}"
+            );
+        }
+        // `alac` passes codec parsing and only fails later at the missing
+        // source file — never with the copy rejection.
+        let result = super::convert_audio(
+            super::FfiMediaEndpoint::Path {
+                path: "/nonexistent/in.wav".to_owned(),
+            },
+            super::FfiMediaEndpoint::Path {
+                path: "/nonexistent/out.alac".to_owned(),
+            },
+            Some("alac".to_owned()),
+            Some("alac".to_owned()),
+            None,
+            None,
+            None,
+            default_resource_budget(),
+            None,
+        );
+        assert!(
+            !matches!(result, Err(FfiError::InvalidArgument { .. })),
+            "alac must pass codec parsing, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn compiled_capabilities_match_all_codecs_when_enabled() {
+        let caps = super::compiled_capabilities();
+        assert_eq!(
+            caps.mediacodec_compiled,
+            cfg!(all(target_os = "android", feature = "mediacodec"))
+        );
+        assert_eq!(caps.nvenc_compiled, cfg!(feature = "nvenc"));
+        if cfg!(feature = "all-codecs") {
+            assert_eq!(caps.profile_name, "all-codecs");
+            assert_eq!(caps.image_outputs.len(), 12);
+            assert_eq!(caps.image_inputs.len(), 12);
+            assert_eq!(caps.animated_outputs.len(), 6);
+            assert_eq!(caps.audio_outputs.len(), 9);
+            assert_eq!(caps.audio_inputs.len(), 9);
+            assert_eq!(caps.video_containers.len(), 6);
+            for expected in ["aiff", "alac"] {
+                assert!(caps.audio_outputs.contains(&expected.to_owned()));
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_capabilities_mirror_the_pipeline_snapshot() {
+        let ffi = super::compiled_capabilities();
+        let pipeline = fastconv_pipeline::compiled_capabilities();
+        let owned =
+            |values: Vec<&'static str>| values.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(ffi.profile_name, pipeline.profile_name.to_owned());
+        assert_eq!(ffi.image_inputs, owned(pipeline.image_inputs));
+        assert_eq!(ffi.image_outputs, owned(pipeline.image_outputs));
+        assert_eq!(ffi.audio_inputs, owned(pipeline.audio_inputs));
+        assert_eq!(ffi.audio_outputs, owned(pipeline.audio_outputs));
+        assert_eq!(ffi.video_containers, owned(pipeline.video_containers));
+        assert_eq!(ffi.video_decode_codecs, owned(pipeline.video_decode_codecs));
+        assert_eq!(ffi.video_encode_codecs, owned(pipeline.video_encode_codecs));
+        assert_eq!(ffi.animated_outputs, owned(pipeline.animated_outputs));
+        assert_eq!(ffi.mediacodec_compiled, pipeline.mediacodec_compiled);
+        assert_eq!(ffi.nvenc_compiled, pipeline.nvenc_compiled);
     }
 }

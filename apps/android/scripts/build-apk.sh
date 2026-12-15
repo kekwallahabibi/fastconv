@@ -3,11 +3,13 @@
 # generates the Kotlin bindings and runs the Gradle assemble task.
 #
 # Usage:
-#   scripts/build-apk.sh [--abi arm64-v8a|x86_64|all] [--full]
+#   scripts/build-apk.sh [--abi arm64-v8a|x86_64|all] [--slim|--full]
 #                        [--release|--debug]
 #
-# Defaults: arm64-v8a, the slim mobile-99-hw profile and a debug APK.
-# --full switches the native build to all-codecs (much larger, slower to link).
+# Defaults: arm64-v8a, the all-codecs profile (full desktop format parity)
+# and a debug APK. --slim switches the native build to mobile-99-hw
+# (smaller, slower to link the full codec set); --full is an alias for the
+# default. --slim and --full together are mutually exclusive.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +18,7 @@ APK_OUTPUT_DIR="$ANDROID_ROOT/app/build/outputs/apk"
 
 ABI="arm64-v8a"
 FULL=false
+SLIM=false
 VARIANT="debug"
 
 usage() {
@@ -24,7 +27,8 @@ Build a fastconv Android APK.
 
 Options:
   --abi <arm64-v8a|x86_64|all>  Target ABI (default: arm64-v8a)
-  --full                       all-codecs profile instead of mobile-99-hw
+  --slim                       mobile-99-hw profile instead of the default
+  --full                       Alias for the default all-codecs profile
   --release                    assembleRelease instead of assembleDebug
   --debug                      assembleDebug (default)
   -h, --help                   Show this help
@@ -48,6 +52,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --full)
             FULL=true
+            shift
+            ;;
+        --slim)
+            SLIM=true
             shift
             ;;
         --release)
@@ -74,13 +82,21 @@ case "$ABI" in
     arm64-v8a|x86_64|all) ;;
     *) echo "error: unsupported ABI '$ABI' (expected arm64-v8a, x86_64 or all)" >&2; exit 2 ;;
 esac
+if "$SLIM" && "$FULL"; then
+    echo "error: --slim and --full are mutually exclusive" >&2
+    exit 2
+fi
 
 native_args=(--abi "$ABI")
-if "$FULL"; then
+PROFILE="all-codecs"
+if "$SLIM"; then
+    native_args+=(--slim)
+    PROFILE="mobile-99-hw"
+elif "$FULL"; then
     native_args+=(--full)
 fi
 
-echo "==> native library + bindings (ABI: $ABI, profile: $([ "$FULL" = true ] && echo all-codecs || echo mobile-99-hw))"
+echo "==> native library + bindings (ABI: $ABI, profile: $PROFILE)"
 "$SCRIPT_DIR/build-native.sh" "${native_args[@]}"
 
 # build.gradle.kts packages every ABI whose .so exists under jniLibs. After an

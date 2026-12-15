@@ -4,6 +4,7 @@ import com.fastconv.android.MediaRef
 import com.fastconv.android.ui.common.WorkspaceRunState
 import com.fastconv.android.ui.sheets.FxDraft
 import com.fastconv.android.ui.sheets.FxTab
+import com.fastconv.android.ui.sheets.ImageFormatCapabilities
 
 /**
  * Which frames an extraction keeps.
@@ -43,24 +44,15 @@ data class FramesOptions(
     val trimIsValid: Boolean get() = endFrame == null || endFrame >= startFrame
 
     /**
-     * Quality only applies to lossy image encoders. An explicit allowlist keeps
-     * it away from every lossless container (gif, png, bmp, ico, qoi, tga,
-     * tiff, pnm, ...): a denylist missed gif and would miss new lossless
-     * formats too. Formats outside the list keep the native default instead of
-     * exposing a slider that cannot change anything.
+     * Quality only applies to lossy image encoders. The shared
+     * [ImageFormatCapabilities] table decides, so Frames can never offer a
+     * slider for a format whose encoder would reject it.
      */
     val showsQuality: Boolean
-        get() {
-            val canonical = format?.trim()?.lowercase()?.removePrefix(".") ?: return false
-            return canonical in LOSSY_QUALITY_FORMATS
-        }
+        get() = format?.let { ImageFormatCapabilities.of(it).supportsQuality } ?: false
 
     /** Effective quality forwarded to the native encoder. */
     val effectiveQuality: UByte? get() = quality.takeIf { showsQuality }
-
-    private companion object {
-        val LOSSY_QUALITY_FORMATS = setOf("jpg", "jpeg", "webp", "avif", "heic", "heif", "jxl")
-    }
 }
 
 /** Everything the Frames workspace renders, derived from one snapshot. */

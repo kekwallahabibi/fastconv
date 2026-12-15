@@ -3,13 +3,17 @@ package com.fastconv.android
 import uniffi.fastconv_ffi.FfiAudioBitDepth
 import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
+import uniffi.fastconv_ffi.FfiChromaSubsampling
+import uniffi.fastconv_ffi.FfiCompressionLevel
 import uniffi.fastconv_ffi.FfiCrop
+import uniffi.fastconv_ffi.FfiImageOptions
 import uniffi.fastconv_ffi.FfiPad
 import uniffi.fastconv_ffi.FfiRgbColor
 import uniffi.fastconv_ffi.FfiScale
 import uniffi.fastconv_ffi.FfiScaleFit
 import uniffi.fastconv_ffi.FfiSpatialFilter
 import uniffi.fastconv_ffi.FfiTemporalFilter
+import uniffi.fastconv_ffi.FfiTiffCompression
 import uniffi.fastconv_ffi.FfiVideoOptions
 
 /**
@@ -24,6 +28,34 @@ internal fun AudioOptions.toFfi(): FfiAudioOptions = FfiAudioOptions(
     bitrateKbps = bitrateKbps,
     trackIndex = trackIndex,
 )
+
+internal fun CompressionLevel.toFfi(): FfiCompressionLevel = when (this) {
+    CompressionLevel.FAST -> FfiCompressionLevel.FAST
+    CompressionLevel.BALANCED -> FfiCompressionLevel.BALANCED
+    CompressionLevel.BEST -> FfiCompressionLevel.BEST
+}
+
+internal fun TiffCompression.toFfi(): FfiTiffCompression = when (this) {
+    TiffCompression.DEFLATE -> FfiTiffCompression.DEFLATE
+    TiffCompression.LZW -> FfiTiffCompression.LZW
+    TiffCompression.PACKBITS -> FfiTiffCompression.PACKBITS
+    TiffCompression.NONE -> FfiTiffCompression.NONE
+}
+
+internal fun ChromaSubsampling.toFfi(): FfiChromaSubsampling = when (this) {
+    ChromaSubsampling.YUV420 -> FfiChromaSubsampling.YUV420
+    ChromaSubsampling.YUV444 -> FfiChromaSubsampling.YUV444
+}
+
+/** Empty records collapse to null so the native side keeps its defaults. */
+internal fun ImageEncodeOptions.toFfi(): FfiImageOptions? {
+    if (isEmpty()) return null
+    return FfiImageOptions(
+        compressionLevel = compressionLevel?.toFfi(),
+        tiffCompression = tiffCompression?.toFfi(),
+        chroma = chroma?.toFfi(),
+    )
+}
 
 internal fun AudioBitDepth.toFfi(): FfiAudioBitDepth = when (this) {
     AudioBitDepth.INT8 -> FfiAudioBitDepth.INT8

@@ -25,7 +25,7 @@ data class ConversionExecutionSettings(
  * uses the same string-map approach.
  */
 internal object ConversionSettingsIntentCodec {
-    private const val PREFIX = "com.fastconv.android.SETTINGS_"
+    internal const val PREFIX = "com.fastconv.android.SETTINGS_"
     private const val HEAVY_WORKERS = "${PREFIX}HEAVY_WORKERS"
     private const val ANIMATION_WORKERS = "${PREFIX}ANIMATION_WORKERS"
     private const val CPU_VIDEO_WORKERS = "${PREFIX}CPU_VIDEO_WORKERS"

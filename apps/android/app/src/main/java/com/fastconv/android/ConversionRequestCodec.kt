@@ -23,6 +23,9 @@ internal object ConversionRequestCodec {
     private const val FORMAT = "com.fastconv.android.FORMAT"
     private const val QUALITY = "com.fastconv.android.QUALITY"
     private const val LOSSLESS = "com.fastconv.android.LOSSLESS"
+    private const val IMAGE_COMPRESSION_LEVEL = "com.fastconv.android.IMAGE_COMPRESSION_LEVEL"
+    private const val IMAGE_TIFF_COMPRESSION = "com.fastconv.android.IMAGE_TIFF_COMPRESSION"
+    private const val IMAGE_CHROMA = "com.fastconv.android.IMAGE_CHROMA"
     private const val CODEC = "com.fastconv.android.CODEC"
     private const val AUDIO_OPTIONS = "com.fastconv.android.AUDIO_OPTIONS"
     private const val SAMPLE_RATE = "com.fastconv.android.SAMPLE_RATE"
@@ -116,6 +119,13 @@ internal object ConversionRequestCodec {
                 values[FORMAT] = request.format
                 values[QUALITY] = request.quality?.toString()
                 values[LOSSLESS] = request.lossless.toString()
+                // An all-null record is indistinguishable from an absent one
+                // after decoding, so encode it as absent.
+                request.imageOptions?.takeUnless { it.isEmpty() }?.let { options ->
+                    values[IMAGE_COMPRESSION_LEVEL] = options.compressionLevel?.name
+                    values[IMAGE_TIFF_COMPRESSION] = options.tiffCompression?.name
+                    values[IMAGE_CHROMA] = options.chroma?.name
+                }
                 values += encodeSpatial(request.spatialFilter)
             }
             is ConversionRequest.ConvertAudio -> {
@@ -180,6 +190,27 @@ internal object ConversionRequestCodec {
         // running with a dropped or defaulted parameter.
         val quality = text(QUALITY)?.let { it.toUByteOrNull() ?: return null }
         val lossless = text(LOSSLESS)?.let { it.toBooleanStrictOrNull() ?: return null } ?: false
+        // Any present-but-unrecognized enum value fails the whole decode; the
+        // partial record is never applied.
+        val imageOptions = if (
+            text(IMAGE_COMPRESSION_LEVEL) != null ||
+            text(IMAGE_TIFF_COMPRESSION) != null ||
+            text(IMAGE_CHROMA) != null
+        ) {
+            ImageEncodeOptions(
+                compressionLevel = text(IMAGE_COMPRESSION_LEVEL)?.let { name ->
+                    CompressionLevel.entries.firstOrNull { it.name == name } ?: return null
+                },
+                tiffCompression = text(IMAGE_TIFF_COMPRESSION)?.let { name ->
+                    TiffCompression.entries.firstOrNull { it.name == name } ?: return null
+                },
+                chroma = text(IMAGE_CHROMA)?.let { name ->
+                    ChromaSubsampling.entries.firstOrNull { it.name == name } ?: return null
+                },
+            )
+        } else {
+            null
+        }
         val vbitrate = text(VBITRATE)?.let { it.toUIntOrNull() ?: return null }
         val every = text(EVERY)?.let { it.toUIntOrNull() ?: return null }
         val fps = text(FPS)?.let { it.toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null }
@@ -248,6 +279,7 @@ internal object ConversionRequestCodec {
                 format = text(FORMAT),
                 quality = quality,
                 lossless = lossless,
+                imageOptions = imageOptions,
                 spatialFilter = spatial,
             )
             OP_AUDIO -> ConversionRequest.ConvertAudio(

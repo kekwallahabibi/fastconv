@@ -4,6 +4,7 @@ import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import uniffi.fastconv_ffi.FfiHardwareInfo
+import uniffi.fastconv_ffi.FfiImageOptions
 import uniffi.fastconv_ffi.FfiMediaEndpoint
 import uniffi.fastconv_ffi.FfiMediaInfo
 import uniffi.fastconv_ffi.FfiResourceBudget
@@ -40,6 +41,7 @@ interface FastconvEngine {
         format: String?,
         quality: UByte?,
         lossless: Boolean,
+        imageOptions: FfiImageOptions?,
         spatialFilter: FfiSpatialFilter?,
         budget: FfiResourceBudget,
         observer: ConversionObserver?,

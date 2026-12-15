@@ -56,6 +56,10 @@ const MAX_IN_FLIGHT_BYTES: usize = 256 * 1024 * 1024;
 /// Memory-hungry 4K still encoders use at most this many image workers.
 const MAX_HEAVY_WORKERS: usize = 8;
 
+fn frame_pixels(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
 /// A decoded frame travelling from decoder to encoder worker. Dropping
 /// `pixels` automatically returns its buffer to the pool.
 struct FrameJob<'pool> {
@@ -2380,7 +2384,14 @@ pub fn execute_frame_extraction_with_context<F: SpatialFilter, O: ExecutionObser
         }
     }
     let allowed_workers = filter_budget(filter, source, pool_bytes)?;
-    let heavy_cap = MAX_HEAVY_WORKERS.min(ctx.budget.max_heavy_image_workers().get());
+    // Mobile 4K-class frames cap heavy workers/inner threads at 2 co-located
+    // here; desktop budgets keep `MAX_HEAVY_WORKERS.min(budget)` exactly.
+    let source_pixels = source.map_or(0, |(w, h)| frame_pixels(w, h));
+    let heavy_cap = crate::cpu::heavy_worker_cap(
+        &ctx.budget,
+        source_pixels,
+        MAX_HEAVY_WORKERS.min(ctx.budget.max_heavy_image_workers().get()),
+    );
     let (workers, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } | CpuImageEncoder::Heic { .. } => {
             let count = configured.clamp(1, heavy_cap);
@@ -2610,6 +2621,28 @@ mod tests {
     use std::time::{Duration, Instant};
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn mobile_4k_heavy_cap_limits_only_mobile_4k_frames() {
+        use fastconv_domain::ResourceBudget;
+        use std::num::NonZeroU64;
+        let mobile = ResourceBudget::mobile_preset(
+            NonZeroU64::new(12 * 1024 * 1024 * 1024),
+            NonZeroUsize::new(8),
+        );
+        let desktop = ResourceBudget::desktop_default();
+        assert_eq!(super::frame_pixels(3840, 2160), 8_294_400);
+        assert_eq!(
+            crate::cpu::heavy_worker_cap(&mobile, super::frame_pixels(3840, 2160), 8),
+            2
+        );
+        // Unknown (0-pixel) sources and every desktop budget keep the cap.
+        assert_eq!(crate::cpu::heavy_worker_cap(&mobile, 0, 4), 4);
+        assert_eq!(
+            crate::cpu::heavy_worker_cap(&desktop, super::frame_pixels(3840, 2160), 8),
+            8
+        );
+    }
 
     fn temp_root(label: &str) -> Result<PathBuf, Box<dyn Error>> {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);

@@ -308,3 +308,27 @@ private fun ThemeMode.previewColors(
         ThemeMode.SLEEK_DARK -> SleekDarkPalette.canvas to SleekDarkPalette.primary
     }
 }
+
+/**
+ * Read-only capability badge.
+ *
+ * Deliberately flatter than a FilterChip (no selected container, no
+ * interaction): a static fact must not look tappable. Chips wrap inside a
+ * FlowRow, so a long format list never clips at 2.0x font scale.
+ */
+@Composable
+fun CapabilityChip(label: String, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+}

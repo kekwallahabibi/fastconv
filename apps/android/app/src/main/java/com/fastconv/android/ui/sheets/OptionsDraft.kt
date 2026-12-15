@@ -1,6 +1,9 @@
 package com.fastconv.android.ui.sheets
 
 import com.fastconv.android.AudioBitDepth
+import com.fastconv.android.ChromaSubsampling
+import com.fastconv.android.CompressionLevel
+import com.fastconv.android.TiffCompression
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
 /**
@@ -49,6 +52,106 @@ data class TargetFormats(
     val audio: Set<String> = emptySet(),
     val video: Set<String> = emptySet(),
 )
+
+/**
+ * Everything the UI may offer for one still-image output format.
+ *
+ * This is the single source of truth for image controls: [OptionsSheet]
+ * renders a control only when this table says the format accepts it,
+ * [OptionsDraft] validates against it, and [ConversionRequestFactory] filters
+ * the FFI record through it, so a valid-for-one-format option can never leak
+ * into another format's encoder.
+ */
+data class ImageFormatCapabilities(
+    /** The encoder takes a lossy quality value. */
+    val supportsQuality: Boolean = false,
+    /** The encoder has an explicit lossless mode. */
+    val supportsLossless: Boolean = false,
+    /** The encoder takes a CPU effort level (fast/balanced/best). */
+    val supportsCompressionLevel: Boolean = false,
+    /** The encoder takes a chroma subsampling choice. */
+    val supportsChroma: Boolean = false,
+    /** The encoder takes a TIFF strip-compression choice. */
+    val supportsTiffCompression: Boolean = false,
+    /** The format always encodes losslessly; quality/lossless are meaningless. */
+    val losslessOnly: Boolean = false,
+    /** Indexed palette format (GIF): quality, lossless and effort do not apply. */
+    val indexed: Boolean = false,
+) {
+    /** True when the encoder rejects `lossless = true` (no mode to turn on). */
+    val rejectsLossless: Boolean get() = !supportsLossless && !losslessOnly
+
+    /**
+     * Effort is accepted; a TIFF target only with Deflate (or Auto, which the
+     * native encoder resolves to Deflate) because LZW/PackBits/None reject it.
+     */
+    fun acceptsCompressionLevel(tiffCompression: TiffCompression?): Boolean =
+        supportsCompressionLevel &&
+            (
+                !supportsTiffCompression ||
+                    tiffCompression == null ||
+                    tiffCompression == TiffCompression.DEFLATE
+                )
+
+    companion object {
+        /** Collapses aliases so jpg/tif/heif share the row of their encoder. */
+        fun canonical(format: String): String = format
+            .trim()
+            .lowercase()
+            .removePrefix(".")
+            .let {
+                when (it) {
+                    "jpg" -> "jpeg"
+                    "tif" -> "tiff"
+                    "heif" -> "heic"
+                    else -> it
+                }
+            }
+
+        private val DEFAULT = ImageFormatCapabilities()
+
+        private val BY_FORMAT: Map<String, ImageFormatCapabilities> = mapOf(
+            "png" to ImageFormatCapabilities(
+                supportsCompressionLevel = true,
+                losslessOnly = true,
+            ),
+            "webp" to ImageFormatCapabilities(
+                supportsQuality = true,
+                supportsLossless = true,
+                supportsCompressionLevel = true,
+            ),
+            "jxl" to ImageFormatCapabilities(
+                supportsQuality = true,
+                supportsLossless = true,
+                supportsCompressionLevel = true,
+            ),
+            "avif" to ImageFormatCapabilities(
+                supportsQuality = true,
+                supportsCompressionLevel = true,
+                supportsChroma = true,
+            ),
+            "heic" to ImageFormatCapabilities(supportsQuality = true),
+            "jpeg" to ImageFormatCapabilities(
+                supportsQuality = true,
+                supportsChroma = true,
+            ),
+            "tiff" to ImageFormatCapabilities(
+                supportsCompressionLevel = true,
+                supportsTiffCompression = true,
+                losslessOnly = true,
+            ),
+            "bmp" to ImageFormatCapabilities(losslessOnly = true),
+            "qoi" to ImageFormatCapabilities(losslessOnly = true),
+            "ico" to ImageFormatCapabilities(losslessOnly = true),
+            "pnm" to ImageFormatCapabilities(losslessOnly = true),
+            "gif" to ImageFormatCapabilities(indexed = true),
+        )
+
+        /** Row for [format]; unknown formats get the conservative no-options row. */
+        fun of(format: String): ImageFormatCapabilities =
+            BY_FORMAT[canonical(format)] ?: DEFAULT
+    }
+}
 
 /** One validation finding of an [OptionsDraft]. */
 sealed interface OptionsValidationIssue {
@@ -100,6 +203,9 @@ data class OptionsDraft(
     // Image
     val imageQuality: UByte = 82u,
     val lossless: Boolean = false,
+    val imageCompressionLevel: CompressionLevel? = null,
+    val tiffCompression: TiffCompression? = null,
+    val imageChroma: ChromaSubsampling? = null,
     // Audio
     val audioCodec: String? = null,
     // Null means "no explicit rate control": the native encoder keeps its
@@ -133,7 +239,7 @@ data class OptionsDraft(
             if (
                 lossless &&
                 formats.image.isNotEmpty() &&
-                formats.image.any { it in IMAGE_LOSSLESS_UNSUPPORTED }
+                formats.image.any { ImageFormatCapabilities.of(it).rejectsLossless }
             ) {
                 add(OptionsValidationIssue.LosslessUnsupportedForTarget)
             }
@@ -171,6 +277,12 @@ data class OptionsDraft(
             }
         }
         if (OptionsTarget.VIDEO in targets) {
+            // Animated image targets are CPU image encoders: the request
+            // discards the video/audio codec and backend, and their controls
+            // are hidden. Validating settings the animation request never
+            // consumes would leave Apply permanently disabled.
+            val animationOnly = formats.video.isNotEmpty() &&
+                formats.video.all { isAnimationContainer(it, capabilities) }
             when (val mode = videoRateControl) {
                 null -> Unit
                 is RateControlMode.Quality -> if (mode.value.toInt() !in QUALITY_RANGE) {
@@ -185,58 +297,72 @@ data class OptionsDraft(
                     add(OptionsValidationIssue.BitrateOutOfRange(OptionsTarget.VIDEO, mode.kbps))
                 }
             }
-            videoCodec?.let {
-                // An explicit CPU backend can only serve CPU-compiled codecs;
-                // MediaCodec-only codecs (e.g. HEVC) would fail natively.
-                val allowed = if (videoBackend == EncodeBackend.Cpu) {
-                    cpuVideoCodecs(capabilities)
-                } else {
-                    selectableVideoCodecs(capabilities)
+            if (!animationOnly) {
+                videoCodec?.let {
+                    // An explicit CPU backend can only serve CPU-compiled codecs;
+                    // MediaCodec-only codecs (e.g. HEVC) would fail natively.
+                    val allowed = if (videoBackend == EncodeBackend.Cpu) {
+                        cpuVideoCodecs(capabilities)
+                    } else {
+                        selectableVideoCodecs(capabilities)
+                    }
+                    if (it !in allowed) {
+                        add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
+                    } else if (
+                        formats.video.isNotEmpty() &&
+                        it !in videoCodecsFor(formats.video)
+                    ) {
+                        add(
+                            OptionsValidationIssue.CodecUnsupportedForTarget(
+                                OptionsTarget.VIDEO,
+                                it,
+                            ),
+                        )
+                    }
                 }
-                if (it !in allowed) {
-                    add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
-                } else if (
-                    formats.video.isNotEmpty() &&
-                    it !in videoCodecsFor(formats.video)
+                videoAudioCodec?.let {
+                    if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
+                        add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
+                    } else if (
+                        it !in VIDEO_AUDIO_PASSTHROUGH &&
+                        formats.video.isNotEmpty() &&
+                        it !in videoAudioCodecsFor(formats.video, capabilities)
+                    ) {
+                        add(
+                            OptionsValidationIssue.CodecUnsupportedForTarget(
+                                OptionsTarget.AUDIO,
+                                it,
+                            ),
+                        )
+                    }
+                }
+                if (
+                    videoAudioCodec in VIDEO_AUDIO_PASSTHROUGH &&
+                    (
+                        videoAudioBitrateKbps != null ||
+                            videoAudioSampleRate != null ||
+                            videoAudioChannels != null
+                        )
                 ) {
-                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.VIDEO, it))
+                    add(OptionsValidationIssue.AudioOverrideWithPassthrough(videoAudioCodec ?: ""))
                 }
-            }
-            videoAudioCodec?.let {
-                if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
-                    add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
-                } else if (
-                    it !in VIDEO_AUDIO_PASSTHROUGH &&
-                    formats.video.isNotEmpty() &&
-                    it !in videoAudioCodecsFor(formats.video, capabilities)
-                ) {
-                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.AUDIO, it))
+                videoAudioBitrateKbps?.let {
+                    // 0 kbps would mute the track; the slider never offers it either.
+                    if (it !in BITRATE_RANGE) {
+                        add(OptionsValidationIssue.BitrateOutOfRange(OptionsTarget.VIDEO, it))
+                    }
                 }
-            }
-            if (
-                videoAudioCodec in VIDEO_AUDIO_PASSTHROUGH &&
-                (
-                    videoAudioBitrateKbps != null ||
-                        videoAudioSampleRate != null ||
-                        videoAudioChannels != null
-                    )
-            ) {
-                add(OptionsValidationIssue.AudioOverrideWithPassthrough(videoAudioCodec ?: ""))
-            }
-            videoAudioBitrateKbps?.let {
-                // 0 kbps would mute the track; the slider never offers it either.
-                if (it !in BITRATE_RANGE) {
-                    add(OptionsValidationIssue.BitrateOutOfRange(OptionsTarget.VIDEO, it))
+                videoAudioSampleRate?.let {
+                    if (it == 0u) add(OptionsValidationIssue.SampleRateInvalid(it))
                 }
-            }
-            videoAudioSampleRate?.let {
-                if (it == 0u) add(OptionsValidationIssue.SampleRateInvalid(it))
-            }
-            videoAudioChannels?.let {
-                if (it.toInt() !in CHANNEL_RANGE) add(OptionsValidationIssue.ChannelsInvalid(it))
-            }
-            if (videoBackend == EncodeBackend.MediaCodec && !mediaCodecAvailable(capabilities)) {
-                add(OptionsValidationIssue.MediaCodecUnavailable(videoCodec))
+                videoAudioChannels?.let {
+                    if (it.toInt() !in CHANNEL_RANGE) {
+                        add(OptionsValidationIssue.ChannelsInvalid(it))
+                    }
+                }
+                if (videoBackend == EncodeBackend.MediaCodec && !mediaCodecAvailable(capabilities)) {
+                    add(OptionsValidationIssue.MediaCodecUnavailable(videoCodec))
+                }
             }
         }
     }
@@ -273,6 +399,9 @@ data class OptionsDraft(
                         draft.videoAudioSampleRate?.toLong(),
                         draft.videoAudioChannels?.toInt(),
                         draft.videoBackend.backendName,
+                        draft.imageCompressionLevel?.name,
+                        draft.tiffCompression?.name,
+                        draft.imageChroma?.name,
                     )
                 },
                 restore = { values ->
@@ -296,6 +425,17 @@ data class OptionsDraft(
                         videoBackend = EncodeBackend.all.firstOrNull {
                             it.backendName == values[14]
                         } ?: EncodeBackend.Auto,
+                        // New fields are read tolerantly: a saver payload from
+                        // before this change simply has no entries yet.
+                        imageCompressionLevel = (values.getOrNull(15) as String?)?.let { name ->
+                            CompressionLevel.entries.firstOrNull { it.name == name }
+                        },
+                        tiffCompression = (values.getOrNull(16) as String?)?.let { name ->
+                            TiffCompression.entries.firstOrNull { it.name == name }
+                        },
+                        imageChroma = (values.getOrNull(17) as String?)?.let { name ->
+                            ChromaSubsampling.entries.firstOrNull { it.name == name }
+                        },
                     )
                 },
             )
@@ -349,6 +489,118 @@ data class OptionsDraft(
             capabilities.audioOutputs
                 .mapNotNull { CONTAINER_AUDIO_CODEC[it.lowercase()] }
                 .distinct()
+
+        // ----------------------------------------------------------------
+        // Image capability queries: the sheet, validation and the request
+        // factory all read these instead of keeping their own format lists.
+        // ----------------------------------------------------------------
+
+        /** Quality slider applies when a target (or an empty set) takes it. */
+        fun imageShowsQuality(formats: Set<String>): Boolean =
+            formats.isEmpty() || formats.any { ImageFormatCapabilities.of(it).supportsQuality }
+
+        /** Lossless toggle: only formats with a real lossless mode. */
+        fun imageShowsLossless(formats: Set<String>): Boolean =
+            formats.isEmpty() || formats.any { ImageFormatCapabilities.of(it).supportsLossless }
+
+        /** Every pending target always encodes losslessly (PNG, TIFF, ...). */
+        fun imageAllLosslessOnly(formats: Set<String>): Boolean =
+            formats.isNotEmpty() && formats.all { ImageFormatCapabilities.of(it).losslessOnly }
+
+        /** Every pending target is an indexed palette format (GIF). */
+        fun imageAllIndexed(formats: Set<String>): Boolean =
+            formats.isNotEmpty() && formats.all { ImageFormatCapabilities.of(it).indexed }
+
+        /** Effort picker: at least one target accepts it for the chosen TIFF mode. */
+        fun imageShowsCompressionLevel(
+            formats: Set<String>,
+            tiffCompression: TiffCompression?,
+        ): Boolean = formats.any {
+            ImageFormatCapabilities.of(it).acceptsCompressionLevel(tiffCompression)
+        }
+
+        /** Chroma picker: at least one target encodes chroma subsampling. */
+        fun imageShowsChroma(formats: Set<String>): Boolean =
+            formats.any { ImageFormatCapabilities.of(it).supportsChroma }
+
+        /** TIFF compression picker: at least one TIFF target. */
+        fun imageShowsTiffCompression(formats: Set<String>): Boolean =
+            formats.any { ImageFormatCapabilities.of(it).supportsTiffCompression }
+
+        /** True when `lossless = true` would be rejected for [format]. */
+        fun imageRejectsLossless(format: String): Boolean =
+            ImageFormatCapabilities.of(format).rejectsLossless
+
+        // ----------------------------------------------------------------
+        // Audio codec queries
+        // ----------------------------------------------------------------
+
+        /** Audio codecs that reject quality and bitrate. */
+        val LOSSLESS_AUDIO_CODECS: Set<String> = setOf("flac", "pcm", "alac")
+
+        /** Codecs that accept an explicit PCM bit depth. */
+        private val BIT_DEPTH_AUDIO_CODECS: Set<String> = setOf("pcm", "flac", "alac")
+
+        /** Container's default audio codec when the user picks none. */
+        fun defaultAudioCodec(container: String): String? =
+            DEFAULT_AUDIO_CODEC[container.trim().lowercase().let {
+                when (it) {
+                    "wave" -> "wav"
+                    "aif" -> "aiff"
+                    else -> it
+                }
+            }]
+
+        /** True when the resolved audio codec is lossless (no rate control). */
+        fun audioIsLossless(codec: String?, containers: Set<String>): Boolean {
+            val resolved = codec?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (resolved != null) return resolved in LOSSLESS_AUDIO_CODECS
+            if (containers.isEmpty()) return false
+            return containers.all { defaultAudioCodec(it) in LOSSLESS_AUDIO_CODECS }
+        }
+
+        /** True when a bit depth selector applies to the resolved codec. */
+        fun audioSupportsBitDepth(codec: String?, containers: Set<String>): Boolean {
+            val resolved = codec?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (resolved != null) return resolved in BIT_DEPTH_AUDIO_CODECS
+            if (containers.isEmpty()) return true
+            return containers.any { defaultAudioCodec(it) in BIT_DEPTH_AUDIO_CODECS }
+        }
+
+        /**
+         * Depth choices the native encoder for the resolved codec accepts.
+         *
+         * Mirrors `validate_bit_depth` in `crates/domain/src/audio.rs`: ALAC is
+         * wired for 16-bit integer samples only, FLAC stores at most 24-bit
+         * integers, and PCM accepts every depth. An explicit codec wins over
+         * the container default, exactly like [audioSupportsBitDepth].
+         */
+        fun audioBitDepthChoices(
+            codec: String?,
+            containers: Set<String>,
+        ): List<AudioBitDepth?> {
+            val resolved = codec?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (resolved != null) return bitDepthChoicesFor(resolved)
+            // Auto over several containers: intersect so the choices do not
+            // depend on the queued target order (a WAV+ALAC batch shows only
+            // what both encoders accept).
+            val all = listOf<AudioBitDepth?>(null) + AudioBitDepth.entries
+            if (containers.isEmpty()) return all
+            return all.filter { depth ->
+                containers.all { depth in bitDepthChoicesFor(defaultAudioCodec(it)) }
+            }
+        }
+
+        private fun bitDepthChoicesFor(codec: String?): List<AudioBitDepth?> =
+            when (codec?.trim()?.lowercase()) {
+                // `alac-encoder` is wired for 16-bit integer samples only.
+                "alac" -> listOf(null, AudioBitDepth.INT16)
+                // flacenc stores at most 24-bit integers.
+                "flac" -> listOf(null, AudioBitDepth.INT8, AudioBitDepth.INT16, AudioBitDepth.INT24)
+                // Lossy encoders consume normalized f32 input: no depth.
+                "mp3", "aac", "opus", "vorbis" -> listOf(null)
+                else -> listOf(null) + AudioBitDepth.entries
+            }
 
         /**
          * Codecs a standalone audio target can carry, intersected across every
@@ -500,8 +752,8 @@ data class OptionsDraft(
             "ogg" to setOf("vorbis", "opus", "flac"),
             "mp3" to setOf("mp3"),
             "aac" to setOf("aac"),
-            "m4a" to setOf("aac"),
-            "alac" to emptySet(),
+            "m4a" to setOf("aac", "alac"),
+            "alac" to setOf("alac"),
         )
 
         /** Native video container -> carried audio codecs. */
@@ -533,10 +785,6 @@ data class OptionsDraft(
             "heif" to setOf("heic"),
         )
 
-        /** Image targets that reject `lossless = true`. */
-        val IMAGE_LOSSLESS_UNSUPPORTED: Set<String> =
-            setOf("jpg", "jpeg", "avif", "heic", "heif", "gif")
-
         /** Animation containers carry no audio track. */
         private val ANIMATION_CONTAINERS: Set<String> =
             setOf("gif", "webp", "apng", "jxl", "avif", "heic", "heif")
@@ -544,12 +792,28 @@ data class OptionsDraft(
         private val CONTAINER_AUDIO_CODEC: Map<String, String> = mapOf(
             "wav" to "pcm",
             "aiff" to "pcm",
+            "aif" to "pcm",
             "flac" to "flac",
             "opus" to "opus",
             "ogg" to "vorbis",
             "mp3" to "mp3",
             "aac" to "aac",
             "m4a" to "aac",
+            "alac" to "alac",
+        )
+
+        /** Container's default audio codec, used when the user picks none. */
+        private val DEFAULT_AUDIO_CODEC: Map<String, String> = mapOf(
+            "mp3" to "mp3",
+            "opus" to "opus",
+            "flac" to "flac",
+            "wav" to "pcm",
+            "aiff" to "pcm",
+            "aif" to "pcm",
+            "ogg" to "vorbis",
+            "aac" to "aac",
+            "m4a" to "aac",
+            "alac" to "alac",
         )
     }
 }

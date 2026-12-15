@@ -422,9 +422,9 @@ private fun FramesContent(
         }
 
         ExpressiveSectionCard(title = stringResource(R.string.fx_sheet_title)) {
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 TonalStatusPill(
                     label = stringResource(R.string.fx_active_count, state.options.fx.activeCount),

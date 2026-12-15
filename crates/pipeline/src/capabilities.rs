@@ -256,6 +256,73 @@ mod tests {
         assert_eq!(caps.nvenc_compiled, cfg!(feature = "nvenc"));
     }
 
+    /// Full-parity audit: under `all-codecs` the snapshot must report exactly
+    /// the desktop surface (12 image inputs/outputs, 6 animated outputs, 9
+    /// audio inputs/outputs, 6 video containers and the CPU video codecs) so
+    /// the Android default build advertises the same formats as desktop. Slim
+    /// profiles keep their narrower lists via the feature-gate test above.
+    #[test]
+    fn all_codecs_snapshot_has_full_format_parity() {
+        let caps = compiled_capabilities();
+        if cfg!(feature = "all-codecs") {
+            assert_eq!(caps.profile_name, "all-codecs");
+            assert_eq!(
+                caps.image_inputs,
+                vec![
+                    "png", "jpeg", "webp", "gif", "bmp", "qoi", "tiff", "jxl", "avif", "heic",
+                    "ico", "pnm"
+                ],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.image_outputs,
+                vec![
+                    "png", "jpeg", "webp", "gif", "bmp", "qoi", "tiff", "jxl", "avif", "heic",
+                    "ico", "pnm"
+                ],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.animated_outputs,
+                vec!["gif", "webp", "apng", "jxl", "avif", "heic"],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.audio_inputs,
+                vec![
+                    "wav", "flac", "mp3", "ogg", "opus", "aac", "m4a", "aiff", "alac"
+                ],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.audio_outputs,
+                vec![
+                    "wav", "flac", "opus", "ogg", "mp3", "aac", "m4a", "aiff", "alac"
+                ],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.video_containers,
+                vec!["mp4", "mkv", "webm", "mov", "avi", "ts"],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.video_decode_codecs,
+                vec!["mjpeg", "h264", "hevc", "av1", "vp9"],
+                "{caps:?}"
+            );
+            assert_eq!(
+                caps.video_encode_codecs,
+                vec!["mjpeg", "h264", "av1", "vp9"],
+                "{caps:?}"
+            );
+        }
+        assert_eq!(
+            caps.mediacodec_compiled,
+            crate::gpu::mediacodec::mediacodec_compiled_in()
+        );
+    }
+
     #[test]
     fn profile_name_uses_strict_precedence() {
         let name = compiled_capabilities().profile_name;

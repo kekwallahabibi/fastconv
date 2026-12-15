@@ -6,9 +6,10 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +50,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastconv.android.R
+import com.fastconv.android.ui.components.CapabilityChip
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWarningBanner
 import com.fastconv.android.ui.components.StatusTone
@@ -434,6 +436,7 @@ private fun statusPillLabel(summary: QueueStatusSummary): String {
     return parts.joinToString(" · ")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FilterChipRow(
     counts: Map<ConvertFilter, Int>,
@@ -441,12 +444,14 @@ private fun FilterChipRow(
     onSelected: (ConvertFilter) -> Unit,
 ) {
     val shapes = LocalExpressiveShapes.current
-    Row(
+    // Wraps instead of scrolling: at 2.0x font scale a horizontal row hides
+    // the trailing filters with no affordance that they exist.
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         ConvertFilter.entries.forEach { filter ->
             val isSelected = filter == selected
@@ -466,9 +471,18 @@ private fun FilterChipRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyStateCard(capabilities: FfiCompiledCapabilities, onAddMedia: () -> Unit) {
-    val highlights = remember(capabilities) { TargetFormatResolver.highlights(capabilities) }
+    // Every compiled format is listed (no per-family truncation): the empty
+    // state is the user's only overview before adding media.
+    val highlights = remember(capabilities) {
+        TargetFormatResolver.highlights(
+            capabilities,
+            limitPerFamily = null,
+            includeAnimation = true,
+        )
+    }
     ExpressiveSectionCard(
         title = stringResource(R.string.convert_empty_title),
         subtitle = stringResource(R.string.convert_empty_subtitle),
@@ -486,27 +500,29 @@ private fun EmptyStateCard(capabilities: FfiCompiledCapabilities, onAddMedia: ()
             Text(stringResource(R.string.convert_no_targets))
         }
         highlights.forEach { highlight ->
-            // Audio codecs are never truncated: the list is short and the
-            // user picks an exact codec (MP3, AAC, M4A all stay visible).
-            val formats = if (highlight.family == FormatFamily.AUDIO) {
-                capabilities.audioOutputs.map(TargetFormatResolver::conciseLabel)
-            } else {
-                highlight.formats
-            }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = familyIcon(highlight.family),
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "${highlight.family.label()}: ${formats.joinToString(", ")}",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = familyIcon(highlight.family),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = highlight.family.label(),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    highlight.formats.forEach { format -> CapabilityChip(format) }
+                }
             }
         }
         Text(
@@ -540,12 +556,14 @@ internal fun FormatFamily.label(): String = when (this) {
     FormatFamily.IMAGE -> stringResource(R.string.convert_family_image)
     FormatFamily.AUDIO -> stringResource(R.string.convert_family_audio)
     FormatFamily.VIDEO -> stringResource(R.string.convert_family_video)
+    FormatFamily.ANIMATION -> stringResource(R.string.convert_family_animation)
 }
 
 internal fun familyIcon(family: FormatFamily) = when (family) {
     FormatFamily.IMAGE -> FastconvIcons.Image
     FormatFamily.AUDIO -> FastconvIcons.MusicNote
     FormatFamily.VIDEO -> FastconvIcons.Movie
+    FormatFamily.ANIMATION -> FastconvIcons.Frames
 }
 
 private fun QueueStatusTone.toStatusTone(): StatusTone = when (this) {

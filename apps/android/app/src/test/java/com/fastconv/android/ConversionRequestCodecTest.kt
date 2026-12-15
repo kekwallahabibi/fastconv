@@ -270,4 +270,74 @@ class ConversionRequestCodecTest {
         ) as ConversionRequest.ConvertImage
         assertNull(decoded.spatialFilter)
     }
+
+    @Test
+    fun `convert image round-trips image encode options`() {
+        roundTrip(
+            ConversionRequest.ConvertImage(
+                source = source,
+                target = target,
+                format = "tiff",
+                imageOptions = ImageEncodeOptions(
+                    compressionLevel = CompressionLevel.FAST,
+                    tiffCompression = TiffCompression.LZW,
+                    chroma = ChromaSubsampling.YUV444,
+                ),
+            ),
+        )
+        roundTrip(
+            ConversionRequest.ConvertImage(
+                source = source,
+                target = target,
+                format = "jpeg",
+                imageOptions = ImageEncodeOptions(chroma = ChromaSubsampling.YUV420),
+            ),
+        )
+    }
+
+    @Test
+    fun `an empty image option record encodes as absent`() {
+        val decoded = ConversionRequestCodec.decode(
+            ConversionRequestCodec.encode(
+                ConversionRequest.ConvertImage(
+                    source = source,
+                    target = target,
+                    imageOptions = ImageEncodeOptions(),
+                ),
+            ),
+        ) as ConversionRequest.ConvertImage
+        assertNull(decoded.imageOptions)
+    }
+
+    @Test
+    fun `present but invalid image option enums fail the whole decode`() {
+        val keys = listOf(
+            "com.fastconv.android.IMAGE_COMPRESSION_LEVEL",
+            "com.fastconv.android.IMAGE_TIFF_COMPRESSION",
+            "com.fastconv.android.IMAGE_CHROMA",
+        )
+        for (key in keys) {
+            val encoded = ConversionRequestCodec
+                .encode(ConversionRequest.ConvertImage(source, target))
+                .toMutableMap()
+            encoded[key] = "BOGUS"
+            assertNull("$key should reject the whole decode", ConversionRequestCodec.decode(encoded))
+        }
+        // Enum names are matched exactly, never case-insensitively.
+        val lowercase = ConversionRequestCodec
+            .encode(ConversionRequest.ConvertImage(source, target))
+            .toMutableMap()
+        lowercase["com.fastconv.android.IMAGE_CHROMA"] = "yuv420"
+        assertNull(ConversionRequestCodec.decode(lowercase))
+    }
+
+    @Test
+    fun `absent image option extras keep the null default`() {
+        val decoded = ConversionRequestCodec.decode(
+            ConversionRequestCodec.encode(
+                ConversionRequest.ConvertImage(source, target, format = "png"),
+            ),
+        ) as ConversionRequest.ConvertImage
+        assertNull(decoded.imageOptions)
+    }
 }

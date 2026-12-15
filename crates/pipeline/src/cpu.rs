@@ -7,7 +7,8 @@ use std::thread;
 
 use fastconv_domain::{
     ChromaSubsampling, CompressionLevel, ExecutionPlan, HardwareBackend, ImageBatchItem,
-    ImageBatchPlan, ImageCompression, ImageConversionReport, ImageQuality, TiffCompression,
+    ImageBatchPlan, ImageCompression, ImageConversionReport, ImageQuality, ResourceBudget,
+    TiffCompression,
 };
 #[cfg(feature = "img-jxl")]
 use jixel::{
@@ -85,6 +86,40 @@ const PNG_IDAT_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_TIFF_BUFFERED_BYTES: usize = 128 * 1024 * 1024;
 #[cfg(feature = "img-tiff")]
 const TIFF_ENCODE_OVERHEAD_BOUND: usize = 1024 * 1024;
+
+/// Pixel count at or above which a mobile (performance-core) budget treats a
+/// frame as 4K-class (3840x2160 = 8,294,400 px). Desktop budgets never apply
+/// the mobile 4K cap.
+pub(crate) const MOBILE_4K_PIXEL_THRESHOLD: u64 = 8_000_000;
+/// Worker/inner-thread ceiling for mobile 4K-class heavy (AVIF/JXL/HEIC)
+/// encodes, regardless of how many workers an 8+ GiB phone budget allows.
+pub(crate) const MOBILE_4K_MAX_WORKERS: usize = 2;
+
+/// Single source of the mobile 4K worker cap shared by still-image encoding,
+/// frame extraction and animated AVIF/JXL/HEIC encoding.
+///
+/// A mobile (performance-core) budget working on 4K-class pixels is pinned to
+/// [`MOBILE_4K_MAX_WORKERS`]; every other case (including all desktop budgets)
+/// keeps `cap`. The result is never zero because some encoders read a zero
+/// thread count as "use all cores".
+pub(crate) fn heavy_worker_cap(budget: &ResourceBudget, pixels: u64, cap: usize) -> usize {
+    if budget.prefer_performance_cores() && pixels >= MOBILE_4K_PIXEL_THRESHOLD {
+        cap.clamp(1, MOBILE_4K_MAX_WORKERS)
+    } else {
+        cap.max(1)
+    }
+}
+
+fn dimensions_pixels(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
+fn batch_max_pixels(items: &[ImageBatchItem]) -> u64 {
+    items.iter().fold(0, |max, item| {
+        let dims = item.dimensions();
+        max.max(dimensions_pixels(dims.width().get(), dims.height().get()))
+    })
+}
 
 /// Concrete CPU execution backend entry point.
 ///
@@ -288,8 +323,12 @@ pub(crate) fn execute_cpu_image_batch_with_context<F: SpatialFilter, O: Executio
     // the historical 8-worker literal. The desktop default itself is 8.
     // Lightweight formats stay uncapped on desktop so throughput matches the
     // pre-budget path; only a performance-core budget caps their pool.
-    let heavy_cap = budget_cap;
-    let inner_cap = budget_cap;
+    // A mobile budget with any 4K-class item additionally pins heavy
+    // AVIF/JXL/HEIC workers and inner threads to at most 2; desktop budgets
+    // (`prefer_performance_cores() == false`) hit [`heavy_worker_cap`]'s
+    // identity branch and keep `budget_cap` exactly.
+    let heavy_cap = heavy_worker_cap(&ctx.budget, batch_max_pixels(items), budget_cap);
+    let inner_cap = heavy_cap;
     let (worker_count, inner_threads) = match encoder {
         CpuImageEncoder::Jxl { .. } => {
             let count = configured_workers.min(items.len()).clamp(1, heavy_cap);
@@ -1804,6 +1843,45 @@ mod tests {
         // An uncompressed 8K RGB frame must stream through the staging file
         // instead of pinning a full encoded copy in the worker buffer.
         assert!(!super::tiff_use_buffered_sink(8192 * 8192 * 3));
+    }
+
+    #[test]
+    fn heavy_worker_cap_limits_only_mobile_4k() {
+        use fastconv_domain::ResourceBudget;
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        let four_k = 3840_u64 * 2160;
+        assert_eq!(super::dimensions_pixels(3840, 2160), four_k);
+        assert!(four_k >= super::MOBILE_4K_PIXEL_THRESHOLD);
+        // Exactly at the threshold counts as 4K; one pixel below does not.
+        assert_eq!(super::MOBILE_4K_PIXEL_THRESHOLD, 8_000_000);
+
+        let desktop = ResourceBudget::desktop_default();
+        assert_eq!(super::heavy_worker_cap(&desktop, four_k, 8), 8);
+        assert_eq!(super::heavy_worker_cap(&desktop, four_k, 3), 3);
+        assert_eq!(super::heavy_worker_cap(&desktop, 640 * 480, 8), 8);
+
+        // An 8 GiB phone budget alone allows four heavy workers.
+        let mobile = ResourceBudget::mobile_preset(
+            NonZeroU64::new(8 * 1024 * 1024 * 1024),
+            NonZeroUsize::new(8),
+        );
+        assert_eq!(mobile.max_heavy_image_workers().get(), 4);
+        assert!(mobile.prefer_performance_cores());
+        assert_eq!(super::heavy_worker_cap(&mobile, four_k, 4), 2);
+        assert_eq!(super::heavy_worker_cap(&mobile, four_k, 8), 2);
+        assert_eq!(
+            super::heavy_worker_cap(&mobile, super::MOBILE_4K_PIXEL_THRESHOLD, 4),
+            2
+        );
+        assert_eq!(
+            super::heavy_worker_cap(&mobile, super::MOBILE_4K_PIXEL_THRESHOLD - 1, 4),
+            4
+        );
+        assert_eq!(super::heavy_worker_cap(&mobile, 1920 * 1080, 4), 4);
+        // Zero never survives: some encoders read it as "all cores".
+        assert_eq!(super::heavy_worker_cap(&mobile, four_k, 0), 1);
+        assert_eq!(super::heavy_worker_cap(&desktop, four_k, 0), 1);
     }
 
     struct FailOnceAfterIdatHeader {

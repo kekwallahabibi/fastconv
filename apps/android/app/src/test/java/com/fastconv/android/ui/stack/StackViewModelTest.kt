@@ -283,6 +283,30 @@ class StackViewModelTest {
     }
 
     @Test
+    fun `animated outputs follow capabilities and force the cpu backend`() = runTest {
+        val full = testCapabilities().copy(
+            animatedOutputs = listOf("gif", "webp", "apng", "jxl", "avif", "heic"),
+        )
+        val model = StackViewModel(RecordingExecutor(), ::testBudget, full, backgroundScope)
+        runCurrent()
+        assertTrue(model.outputFormats.containsAll(full.animatedOutputs))
+
+        // A MediaCodec choice made for a video container cannot survive the
+        // switch to an animation: its backend section is hidden entirely.
+        model.setFormat("mp4")
+        model.setBackend(EncodeBackend.MediaCodec)
+        assertTrue(model.setFormat("jxl"))
+        runCurrent()
+        assertEquals(EncodeBackend.Cpu, model.state.value.options.backend)
+
+        val slim = com.fastconv.android.slimCapabilities()
+        val slimModel = StackViewModel(RecordingExecutor(), ::testBudget, slim, backgroundScope)
+        runCurrent()
+        assertTrue(slimModel.outputFormats.containsAll(listOf("gif", "webp", "apng")))
+        assertFalse(slimModel.outputFormats.contains("jxl"))
+    }
+
+    @Test
     fun `invalid fps and unknown formats block start`() = runTest {
         val model = viewModel(backgroundScope)
         model.addNamed("a.png")
