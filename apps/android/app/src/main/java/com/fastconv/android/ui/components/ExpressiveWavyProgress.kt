@@ -137,9 +137,11 @@ private fun WavyProgressBar(
     // Keying on determinate/indeterminate restarts the fraction animation when
     // nullability flips, so a bar that becomes determinate starts at the
     // reported fraction instead of springing back from the indeterminate
-    // full-track value. Successive determinate values keep one animation and
-    // stay smooth.
-    val animatedFraction by key(fraction == null) {
+    // full-track value. Keying on `still` too restarts it when a bar settles,
+    // so completion snaps to its final value instead of riding out the
+    // remaining spring tail. Successive active determinate values keep one
+    // animation and stay smooth.
+    val animatedFraction by key(fraction == null, still) {
         animateFloatAsState(
             targetValue = WaveProgressPolicy.fractionTarget(fraction),
             animationSpec = if (still) snap() else ExpressiveMotion.spatialDefault.animationSpec(),
