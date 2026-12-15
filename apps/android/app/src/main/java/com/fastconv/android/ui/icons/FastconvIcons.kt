@@ -19,45 +19,37 @@ object FastconvIcons {
 
     val Movie: ImageVector by lazy {
         icon("Movie") {
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
-                moveTo(3f, 5f)
-                lineTo(21f, 5f)
-                lineTo(21f, 19f)
-                lineTo(3f, 19f)
-                close()
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                roundedRect(left = 3f, top = 5f, right = 21f, bottom = 19f, radius = 3f)
             }
             path(fill = SolidColor(Color.Black)) {
-                moveTo(10f, 9f)
-                lineTo(16f, 12f)
-                lineTo(10f, 15f)
-                close()
+                playHead(left = 10f, top = 9f, right = 16f, bottom = 15f)
             }
         }
     }
 
     val Image: ImageVector by lazy {
         icon("Image") {
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
-                moveTo(3f, 5f)
-                lineTo(21f, 5f)
-                lineTo(21f, 19f)
-                lineTo(3f, 19f)
-                close()
-            }
-            path(fill = SolidColor(Color.Black)) {
-                moveTo(8.5f, 8f)
-                quadTo(9.5f, 8f, 9.5f, 9f)
-                quadTo(9.5f, 10f, 8.5f, 10f)
-                quadTo(7.5f, 10f, 7.5f, 9f)
-                quadTo(7.5f, 8f, 8.5f, 8f)
-                close()
-            }
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                roundedRect(left = 3f, top = 5f, right = 21f, bottom = 19f, radius = 3f)
                 moveTo(5f, 17f)
                 lineTo(10f, 11f)
                 lineTo(13f, 14f)
                 lineTo(16f, 10f)
                 lineTo(19f, 17f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                dot(cx = 8.5f, cy = 9f, radius = 1.5f)
             }
         }
     }
@@ -68,36 +60,26 @@ object FastconvIcons {
      */
     val Frames: ImageVector by lazy {
         icon("Frames") {
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
-                moveTo(3f, 5f)
-                lineTo(21f, 5f)
-                lineTo(21f, 19f)
-                lineTo(3f, 19f)
-                close()
-                moveTo(7f, 5f)
-                lineTo(7f, 19f)
-                moveTo(17f, 5f)
-                lineTo(17f, 19f)
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                roundedRect(left = 3f, top = 5f, right = 21f, bottom = 19f, radius = 3f)
+                moveTo(7f, 5.5f)
+                lineTo(7f, 18.5f)
+                moveTo(17f, 5.5f)
+                lineTo(17f, 18.5f)
             }
             path(fill = SolidColor(Color.Black)) {
                 listOf(8f, 12f, 16f).forEach { y ->
-                    moveTo(4f, y - 1f)
-                    lineTo(6f, y - 1f)
-                    lineTo(6f, y + 1f)
-                    lineTo(4f, y + 1f)
-                    close()
-                    moveTo(18f, y - 1f)
-                    lineTo(20f, y - 1f)
-                    lineTo(20f, y + 1f)
-                    lineTo(18f, y + 1f)
-                    close()
+                    dot(cx = 5f, cy = y, radius = 0.8f)
+                    dot(cx = 19f, cy = y, radius = 0.8f)
                 }
             }
             path(fill = SolidColor(Color.Black)) {
-                moveTo(10f, 9f)
-                lineTo(15f, 12f)
-                lineTo(10f, 15f)
-                close()
+                playHead(left = 10.5f, top = 9f, right = 15.5f, bottom = 15f)
             }
         }
     }
@@ -130,15 +112,20 @@ object FastconvIcons {
 
     val MusicNote: ImageVector by lazy {
         icon("MusicNote") {
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f) {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
                 moveTo(9f, 18f)
                 verticalLineTo(6f)
                 lineTo(19f, 4f)
                 verticalLineTo(16f)
             }
             path(fill = SolidColor(Color.Black)) {
-                noteHead(cx = 7f, cy = 19f)
-                noteHead(cx = 17f, cy = 17f)
+                dot(cx = 7f, cy = 19f, radius = 2f)
+                dot(cx = 17f, cy = 17f, radius = 2f)
             }
         }
     }
@@ -177,16 +164,17 @@ object FastconvIcons {
             path(
                 stroke = SolidColor(Color.Black),
                 strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(12f, 3f)
-                lineTo(21f, 8f)
-                lineTo(12f, 13f)
-                lineTo(3f, 8f)
+                moveTo(12f, 5.5f)
+                lineTo(21f, 10f)
+                lineTo(12f, 14.5f)
+                lineTo(3f, 10f)
                 close()
-                moveTo(3f, 12f)
-                lineTo(12f, 17f)
-                lineTo(21f, 12f)
+                moveTo(3f, 14f)
+                lineTo(12f, 18.5f)
+                lineTo(21f, 14f)
             }
         }
     }
@@ -241,18 +229,23 @@ object FastconvIcons {
     /** Clock face with a counter-clockwise arrow: recent conversions. */
     val History: ImageVector by lazy {
         icon("History") {
-            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2f, strokeLineCap = StrokeCap.Round) {
-                moveTo(3f, 12f)
-                quadTo(3f, 5f, 12f, 5f)
-                quadTo(21f, 5f, 21f, 12f)
-                quadTo(21f, 19f, 12f, 19f)
-                quadTo(6f, 19f, 4f, 14f)
-                moveTo(12f, 8f)
-                lineTo(12f, 12f)
-                lineTo(15f, 14f)
-                moveTo(3f, 8f)
-                lineTo(3f, 12f)
-                lineTo(7f, 12f)
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // True circular dial (center 12,12 r 8.5) with a left gap; the
+                // arrowhead closes the gap from above, counter-clockwise.
+                moveTo(4.01f, 14.91f)
+                arcTo(8.5f, 8.5f, 0f, isMoreThanHalf = true, isPositiveArc = false, x1 = 4.01f, y1 = 9.09f)
+                moveTo(3.63f, 6.93f)
+                lineTo(4.01f, 9.09f)
+                lineTo(5.7f, 7.68f)
+                moveTo(12f, 12f)
+                lineTo(12f, 7.5f)
+                moveTo(12f, 12f)
+                lineTo(15.3f, 13.8f)
             }
         }
     }
@@ -368,10 +361,55 @@ object FastconvIcons {
             viewportHeight = 24f,
         ).apply(block).build()
 
-    private fun androidx.compose.ui.graphics.vector.PathBuilder.noteHead(cx: Float, cy: Float) {
-        moveTo(cx - 2f, cy)
-        quadTo(cx, cy - 1.5f, cx + 2f, cy)
-        quadTo(cx, cy + 1.5f, cx - 2f, cy)
+    /** Rounded-rect frame shared by the media glyphs (2dp stroke, r ~3). */
+    private fun androidx.compose.ui.graphics.vector.PathBuilder.roundedRect(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        radius: Float,
+    ) {
+        moveTo(left + radius, top)
+        lineTo(right - radius, top)
+        quadTo(right, top, right, top + radius)
+        lineTo(right, bottom - radius)
+        quadTo(right, bottom, right - radius, bottom)
+        lineTo(left + radius, bottom)
+        quadTo(left, bottom, left, bottom - radius)
+        lineTo(left, top + radius)
+        quadTo(left, top, left + radius, top)
+        close()
+    }
+
+    /** Filled play head with softened corners so it matches the rounded frames. */
+    private fun androidx.compose.ui.graphics.vector.PathBuilder.playHead(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+    ) {
+        val middle = (top + bottom) / 2f
+        val corner = 0.25f
+        val outX = left + (right - left) * corner
+        val outY = top + (middle - top) * corner
+        val inTopY = middle + (top - middle) * corner
+        val inBottomY = middle + (bottom - middle) * corner
+        val inBottomX = left + (right - left) * corner
+        moveTo(outX, outY)
+        lineTo(right + (left - right) * corner, inTopY)
+        quadTo(right, middle, right + (left - right) * corner, inBottomY)
+        lineTo(inBottomX, bottom + (middle - bottom) * corner)
+        quadTo(left, bottom, left, bottom + (top - bottom) * corner)
+        lineTo(left, top + (bottom - top) * corner)
+        quadTo(left, top, outX, outY)
+        close()
+    }
+
+    /** True filled circle (the old quad ellipse read as a flattened blob). */
+    private fun androidx.compose.ui.graphics.vector.PathBuilder.dot(cx: Float, cy: Float, radius: Float) {
+        moveTo(cx - radius, cy)
+        arcTo(radius, radius, 0f, isMoreThanHalf = false, isPositiveArc = true, cx + radius, cy)
+        arcTo(radius, radius, 0f, isMoreThanHalf = false, isPositiveArc = true, cx - radius, cy)
         close()
     }
 }
