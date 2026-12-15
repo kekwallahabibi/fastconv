@@ -390,14 +390,17 @@ impl SpatialProcessor {
         self.scratch.max
     }
 
-    /// Bytes currently retained by this worker's reusable scratch canvases.
+    /// Bytes currently retained by this worker: its reusable scratch canvases
+    /// plus the resizer's backend images, which stay allocated between calls.
     ///
     /// Callers sharing one memory cap between filter memory, frame buffers and
     /// retained packets charge this live figure instead of the static
     /// [`Self::workspace_bytes`] estimate, which assumes an empty worker.
     #[must_use]
-    pub const fn live_scratch_bytes(&self) -> usize {
-        self.scratch.live
+    pub fn live_scratch_bytes(&self) -> usize {
+        self.scratch
+            .live
+            .saturating_add(self.yuv_resizer.live_backend_bytes())
     }
 
     #[must_use]
@@ -2880,8 +2883,8 @@ mod tests {
             .sum::<usize>();
         assert_eq!(
             processor.live_scratch_bytes(),
-            accounted,
-            "the live counter must charge every retained scratch canvas"
+            accounted.saturating_add(processor.yuv_resizer.live_backend_bytes()),
+            "the live counter must charge every retained scratch canvas and resizer image"
         );
         let chroma_pair = processor.scratch.uv_out[0]
             .capacity()
@@ -2992,14 +2995,21 @@ mod tests {
 
     #[test]
     fn bounded_nv12_scale_respects_the_call_ceiling() -> Result<(), SpatialError> {
-        let chain = || {
-            ImageFilterChain::new(
+        // Scale plus pad: the pad's later growth must fit the budget that the
+        // retained resizer images already count against.
+        let chain = || -> Result<ImageFilterChain, SpatialError> {
+            Ok(ImageFilterChain::new(
                 Some(ScaleSpec::Exact {
                     width: nz(8),
                     height: nz(6),
                 }),
                 ResizeAlgorithm::Lanczos3,
             )
+            .with_pad(PadSpec::parse("12x10:2:2:black").map_err(|err| {
+                SpatialError::InvalidPad {
+                    reason: err.to_string(),
+                }
+            })?))
         };
         let (src_y, src_uv) = nv12_source(16, 16);
         // The resizer's convolution workspace is admitted against this call's
@@ -3007,22 +3017,57 @@ mod tests {
         let (mut low, mut high) = (0_usize, 1_usize << 20);
         while low < high {
             let mid = low.saturating_add(high) / 2;
-            let (result, _, _) = run_bounded_nv12(chain(), &src_y, &src_uv, 16, 16, mid);
+            let (result, _, _) = run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, mid);
             if result.is_ok() {
                 high = mid;
             } else {
                 low = mid.saturating_add(1);
             }
         }
-        let (admitted, _, _) = run_bounded_nv12(chain(), &src_y, &src_uv, 16, 16, low);
-        assert_eq!(admitted?, (8, 6));
+        let (admitted, _, _) = run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low);
+        admitted?;
         let (rejected, held, _) =
-            run_bounded_nv12(chain(), &src_y, &src_uv, 16, 16, low.saturating_sub(1));
+            run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low.saturating_sub(1));
         assert!(matches!(
             rejected,
             Err(SpatialError::MemoryCapExceeded { .. })
         ));
         assert!(held < low, "a rejected call retained {held} bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn live_scratch_bytes_includes_retained_resizer_images() -> Result<(), SpatialError> {
+        let chain = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(8),
+                height: nz(6),
+            }),
+            ResizeAlgorithm::Lanczos3,
+        );
+        let mut processor = SpatialProcessor::with_max_bytes(chain, 1 << 20);
+        let (src_y, src_uv) = nv12_source(16, 16);
+        let (mut dst_y, mut dst_uv) = (Vec::new(), Vec::new());
+        processor.filter_nv12(
+            &src_y,
+            &src_uv,
+            16,
+            16,
+            16,
+            16,
+            &mut dst_y,
+            &mut dst_uv,
+            1,
+            YuvColor::default(),
+        )?;
+        assert!(
+            processor.yuv_resizer.live_backend_bytes() > 0,
+            "a scaled call retains backend images"
+        );
+        assert!(
+            processor.live_scratch_bytes() >= processor.yuv_resizer.live_backend_bytes(),
+            "live accounting must include the retained resizer images"
+        );
         Ok(())
     }
 
