@@ -258,11 +258,17 @@ object ConversionRequestFactory {
         }
         // Opus only encodes 48 kHz, whatever container or codec chip picked it.
         val sampleRate = if (codec == "opus") 48_000u else options.audioSampleRate
+        // A depth retained from a previous target is dropped when the resolved
+        // codec cannot store it (e.g. INT24 for ALAC or MP3), instead of
+        // failing native validation for a control the sheet no longer shows.
+        val bitDepth = options.audioBitDepth?.takeIf {
+            it in OptionsDraft.audioBitDepthChoices(codec, setOf(canonical))
+        }
         val audioOptions = if (
             sampleRate == null &&
             effectiveBitrate == null &&
             options.audioChannels == null &&
-            options.audioBitDepth == null &&
+            bitDepth == null &&
             options.audioTrackIndex == null
         ) {
             null
@@ -270,7 +276,7 @@ object ConversionRequestFactory {
             AudioOptions(
                 sampleRate = sampleRate,
                 channels = options.audioChannels,
-                bitDepth = options.audioBitDepth,
+                bitDepth = bitDepth,
                 bitrateKbps = effectiveBitrate,
                 trackIndex = options.audioTrackIndex,
             )

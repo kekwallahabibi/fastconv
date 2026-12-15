@@ -11,6 +11,7 @@ import com.fastconv.android.ui.sheets.OptionsDraft
 import com.fastconv.android.ui.sheets.OptionsTarget
 import com.fastconv.android.ui.sheets.OptionsValidationIssue
 import com.fastconv.android.ui.sheets.RateControlMode
+import com.fastconv.android.ui.sheets.TargetFormats
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -307,6 +308,80 @@ class OptionsDraftTest {
         assertTrue(OptionsDraft.audioSupportsBitDepth(null, setOf("aiff")))
         assertTrue(OptionsDraft.audioSupportsBitDepth("flac", emptySet()))
         assertFalse(OptionsDraft.audioSupportsBitDepth("opus", emptySet()))
+    }
+
+    @Test
+    fun `bit depth choices follow the resolved codec`() {
+        // ALAC is wired for 16-bit integer samples only.
+        assertEquals(
+            listOf(null, AudioBitDepth.INT16),
+            OptionsDraft.audioBitDepthChoices("alac", emptySet()),
+        )
+        // FLAC stores at most 24-bit integers.
+        assertEquals(
+            listOf(null, AudioBitDepth.INT8, AudioBitDepth.INT16, AudioBitDepth.INT24),
+            OptionsDraft.audioBitDepthChoices("flac", emptySet()),
+        )
+        // PCM accepts every depth.
+        assertEquals(
+            listOf<AudioBitDepth?>(null) + AudioBitDepth.entries,
+            OptionsDraft.audioBitDepthChoices("pcm", emptySet()),
+        )
+        // Auto resolves the container default: m4a defaults to AAC (lossy),
+        // alac to ALAC (16-bit only).
+        assertEquals(
+            listOf(null, AudioBitDepth.INT16),
+            OptionsDraft.audioBitDepthChoices(null, setOf("alac")),
+        )
+    }
+
+    @Test
+    fun `animation targets ignore retained codec and backend settings`() {
+        val caps = testCapabilities()
+        val retained = OptionsDraft(videoCodec = "h264", videoAudioCodec = "aac")
+        // Those settings are hidden for an animated target and the request
+        // discards them, so they must not block Apply.
+        assertTrue(
+            retained
+                .validationIssues(
+                    caps,
+                    setOf(OptionsTarget.VIDEO),
+                    TargetFormats(video = setOf("gif")),
+                )
+                .isEmpty(),
+        )
+        // A real container still validates them normally.
+        assertTrue(
+            retained
+                .validationIssues(
+                    caps,
+                    setOf(OptionsTarget.VIDEO),
+                    TargetFormats(video = setOf("mp4")),
+                )
+                .isEmpty(),
+        )
+
+        // An unavailable retained backend is likewise ignored for animation
+        // but still reported for a real container.
+        val hardware = OptionsDraft(videoCodec = "h264", videoBackend = EncodeBackend.MediaCodec)
+        assertTrue(
+            hardware
+                .validationIssues(
+                    caps,
+                    setOf(OptionsTarget.VIDEO),
+                    TargetFormats(video = setOf("gif")),
+                )
+                .isEmpty(),
+        )
+        assertFalse(
+            hardware
+                .validationIssues(
+                    caps,
+                    setOf(OptionsTarget.VIDEO),
+                    TargetFormats(video = setOf("mp4")),
+                )
+                .isEmpty(),
+        )
     }
 
     @Test

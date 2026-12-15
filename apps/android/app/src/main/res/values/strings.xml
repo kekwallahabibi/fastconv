@@ -215,6 +215,7 @@
     <string name="options_rate_audio_auto_hint">No rate control: the native audio encoder keeps its default; the track is copied when no re-encode is needed.</string>
     <string name="options_audio_lossless_note">%1$s is lossless; quality and bitrate do not apply.</string>
     <string name="options_image_lossless_note">%1$s is lossless; quality and lossless controls do not apply.</string>
+    <string name="options_image_mixed_indexed_note">%1$s: lossless formats plus indexed GIF (256 colors); quality controls do not apply.</string>
     <string name="options_gif_indexed_note">GIF is an indexed 256-color format; quality and lossless controls do not apply.</string>
     <string name="options_image_compression">Compression / effort</string>
     <string name="options_compression_fast">Fast</string>

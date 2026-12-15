@@ -304,6 +304,26 @@ class ConversionRequestFactoryTest {
     }
 
     @Test
+    fun `retained bit depth is dropped when the resolved codec cannot store it`() {
+        val caps = testCapabilities(audioOutputs = listOf("wav", "flac", "alac", "aiff", "m4a"))
+        fun bitDepth(format: String, depth: AudioBitDepth): AudioBitDepth? {
+            val request = ConversionRequestFactory.create(
+                job = job(MediaKind.AUDIO, format, displayName = "song.wav"),
+                target = target,
+                capabilities = caps,
+                options = ConvertOptions(audioBitDepth = depth),
+            ) as ConversionRequest.ConvertAudio
+            return request.options?.bitDepth
+        }
+        // ALAC stores 16-bit integers only, FLAC at most 24-bit.
+        assertNull(bitDepth("alac", AudioBitDepth.INT24))
+        assertNull(bitDepth("flac", AudioBitDepth.INT32))
+        // Valid PCM-family depths still reach the encoder.
+        assertEquals(AudioBitDepth.INT24, bitDepth("aiff", AudioBitDepth.INT24))
+        assertEquals(AudioBitDepth.INT24, bitDepth("flac", AudioBitDepth.INT24))
+    }
+
+    @Test
     fun `video to an animated target is always a cpu transcode`() {
         val full = testCapabilities().copy(
             animatedOutputs = listOf("gif", "webp", "apng", "jxl", "avif", "heic"),

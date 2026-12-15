@@ -43,6 +43,12 @@ Requirements: Rust stable with the Android targets
 JDK 21), and Gradle 8.11.1 for the one-time wrapper bootstrap (the wrapper JAR
 is not committed; afterwards `./gradlew` works).
 
+On **x86_64 build hosts** the default `all-codecs` profile also needs
+**NASM 2.15.0 or newer** on `PATH` (the script prepends `$HOME/.local/bin`
+when present). Host binding generation compiles the x86_64 `rav1e` assembly
+even for `--abi arm64-v8a`, so this depends on the *build host* architecture,
+not on the Android ABI you target. `--slim` does not need NASM.
+
 Two native profiles are available through `scripts/build-native.sh` and
 `scripts/build-apk.sh`:
 

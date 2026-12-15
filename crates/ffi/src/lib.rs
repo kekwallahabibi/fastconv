@@ -1020,7 +1020,10 @@ pub fn convert_image(
         compression,
         encode_options,
         output,
-        Some(budget.max_heavy_image_workers()),
+        // Automatic plan sizing: the encoder-specific caps (including the
+        // mobile 4K heavy-worker cap) are applied downstream in the pipeline.
+        // Pre-capping here would also limit lightweight desktop formats.
+        None,
         HardwareBackend::Cpu,
     )?;
     fastconv_filters::validate_image_batch_plan(&plan, &chain)?;

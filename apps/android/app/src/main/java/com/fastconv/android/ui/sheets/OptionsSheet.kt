@@ -37,7 +37,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.fastconv.android.AudioBitDepth
 import com.fastconv.android.ChromaSubsampling
 import com.fastconv.android.CompressionLevel
 import com.fastconv.android.R
@@ -226,9 +225,21 @@ private fun ImageSection(
     val showsQuality = OptionsDraft.imageShowsQuality(targets)
     val showsLossless = OptionsDraft.imageShowsLossless(targets)
     when {
-        indexedOnly -> ImageNote(
-            text = stringResource(R.string.options_gif_indexed_note),
-        )
+        indexedOnly -> {
+            ImageNote(
+                text = stringResource(R.string.options_gif_indexed_note),
+            )
+            // A flag carried over from a previous lossy/lossless target must
+            // stay clearable here: validation rejects it for GIF and the
+            // toggle is otherwise hidden, leaving Apply disabled.
+            if (draft.lossless) {
+                ToggleRow(
+                    label = stringResource(R.string.options_lossless),
+                    checked = true,
+                    onCheckedChange = { onChange(draft.copy(lossless = it)) },
+                )
+            }
+        }
         losslessOnly -> ImageNote(
             text = stringResource(
                 R.string.options_image_lossless_note,
@@ -259,10 +270,18 @@ private fun ImageSection(
                 )
             }
             if (!showsQuality && !showsLossless) {
-                // Mixed set of formats without any lossy knob (e.g. PNG+GIF).
+                // Mixed set of formats without any lossy knob (e.g. PNG+GIF):
+                // only call the set lossless when no target is indexed.
+                val allLosslessOnly = targets.all {
+                    ImageFormatCapabilities.of(it).losslessOnly
+                }
                 ImageNote(
                     text = stringResource(
-                        R.string.options_image_lossless_note,
+                        if (allLosslessOnly) {
+                            R.string.options_image_lossless_note
+                        } else {
+                            R.string.options_image_mixed_indexed_note
+                        },
                         targets.joinToString(" + ") { formatDisplayName(it) },
                     ),
                 )
@@ -394,8 +413,11 @@ private fun AudioSection(
     // lossy codecs ignore it.
     if (OptionsDraft.audioSupportsBitDepth(draft.audioCodec, formats.audio)) {
         SectionTitle(stringResource(R.string.options_bit_depth))
+        // Choices follow the resolved codec: ALAC is 16-bit only, FLAC caps at
+        // 24-bit. Auto stays first so an incompatible retained value is
+        // always clearable.
         ChipRow(
-            values = listOf<AudioBitDepth?>(null) + AudioBitDepth.entries,
+            values = OptionsDraft.audioBitDepthChoices(draft.audioCodec, formats.audio),
             selected = draft.audioBitDepth,
             label = { it?.name ?: stringResource(R.string.options_auto) },
             onSelect = { onChange(draft.copy(audioBitDepth = it)) },

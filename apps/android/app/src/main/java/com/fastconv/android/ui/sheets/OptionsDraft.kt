@@ -277,6 +277,12 @@ data class OptionsDraft(
             }
         }
         if (OptionsTarget.VIDEO in targets) {
+            // Animated image targets are CPU image encoders: the request
+            // discards the video/audio codec and backend, and their controls
+            // are hidden. Validating settings the animation request never
+            // consumes would leave Apply permanently disabled.
+            val animationOnly = formats.video.isNotEmpty() &&
+                formats.video.all { isAnimationContainer(it, capabilities) }
             when (val mode = videoRateControl) {
                 null -> Unit
                 is RateControlMode.Quality -> if (mode.value.toInt() !in QUALITY_RANGE) {
@@ -291,58 +297,72 @@ data class OptionsDraft(
                     add(OptionsValidationIssue.BitrateOutOfRange(OptionsTarget.VIDEO, mode.kbps))
                 }
             }
-            videoCodec?.let {
-                // An explicit CPU backend can only serve CPU-compiled codecs;
-                // MediaCodec-only codecs (e.g. HEVC) would fail natively.
-                val allowed = if (videoBackend == EncodeBackend.Cpu) {
-                    cpuVideoCodecs(capabilities)
-                } else {
-                    selectableVideoCodecs(capabilities)
+            if (!animationOnly) {
+                videoCodec?.let {
+                    // An explicit CPU backend can only serve CPU-compiled codecs;
+                    // MediaCodec-only codecs (e.g. HEVC) would fail natively.
+                    val allowed = if (videoBackend == EncodeBackend.Cpu) {
+                        cpuVideoCodecs(capabilities)
+                    } else {
+                        selectableVideoCodecs(capabilities)
+                    }
+                    if (it !in allowed) {
+                        add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
+                    } else if (
+                        formats.video.isNotEmpty() &&
+                        it !in videoCodecsFor(formats.video)
+                    ) {
+                        add(
+                            OptionsValidationIssue.CodecUnsupportedForTarget(
+                                OptionsTarget.VIDEO,
+                                it,
+                            ),
+                        )
+                    }
                 }
-                if (it !in allowed) {
-                    add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.VIDEO, it))
-                } else if (
-                    formats.video.isNotEmpty() &&
-                    it !in videoCodecsFor(formats.video)
+                videoAudioCodec?.let {
+                    if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
+                        add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
+                    } else if (
+                        it !in VIDEO_AUDIO_PASSTHROUGH &&
+                        formats.video.isNotEmpty() &&
+                        it !in videoAudioCodecsFor(formats.video, capabilities)
+                    ) {
+                        add(
+                            OptionsValidationIssue.CodecUnsupportedForTarget(
+                                OptionsTarget.AUDIO,
+                                it,
+                            ),
+                        )
+                    }
+                }
+                if (
+                    videoAudioCodec in VIDEO_AUDIO_PASSTHROUGH &&
+                    (
+                        videoAudioBitrateKbps != null ||
+                            videoAudioSampleRate != null ||
+                            videoAudioChannels != null
+                        )
                 ) {
-                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.VIDEO, it))
+                    add(OptionsValidationIssue.AudioOverrideWithPassthrough(videoAudioCodec ?: ""))
                 }
-            }
-            videoAudioCodec?.let {
-                if (it !in supportedAudioCodecs(capabilities) && it !in VIDEO_AUDIO_PASSTHROUGH) {
-                    add(OptionsValidationIssue.CodecNotCompiled(OptionsTarget.AUDIO, it))
-                } else if (
-                    it !in VIDEO_AUDIO_PASSTHROUGH &&
-                    formats.video.isNotEmpty() &&
-                    it !in videoAudioCodecsFor(formats.video, capabilities)
-                ) {
-                    add(OptionsValidationIssue.CodecUnsupportedForTarget(OptionsTarget.AUDIO, it))
+                videoAudioBitrateKbps?.let {
+                    // 0 kbps would mute the track; the slider never offers it either.
+                    if (it !in BITRATE_RANGE) {
+                        add(OptionsValidationIssue.BitrateOutOfRange(OptionsTarget.VIDEO, it))
+                    }
                 }
-            }
-            if (
-                videoAudioCodec in VIDEO_AUDIO_PASSTHROUGH &&
-                (
-                    videoAudioBitrateKbps != null ||
-                        videoAudioSampleRate != null ||
-                        videoAudioChannels != null
-                    )
-            ) {
-                add(OptionsValidationIssue.AudioOverrideWithPassthrough(videoAudioCodec ?: ""))
-            }
-            videoAudioBitrateKbps?.let {
-                // 0 kbps would mute the track; the slider never offers it either.
-                if (it !in BITRATE_RANGE) {
-                    add(OptionsValidationIssue.BitrateOutOfRange(OptionsTarget.VIDEO, it))
+                videoAudioSampleRate?.let {
+                    if (it == 0u) add(OptionsValidationIssue.SampleRateInvalid(it))
                 }
-            }
-            videoAudioSampleRate?.let {
-                if (it == 0u) add(OptionsValidationIssue.SampleRateInvalid(it))
-            }
-            videoAudioChannels?.let {
-                if (it.toInt() !in CHANNEL_RANGE) add(OptionsValidationIssue.ChannelsInvalid(it))
-            }
-            if (videoBackend == EncodeBackend.MediaCodec && !mediaCodecAvailable(capabilities)) {
-                add(OptionsValidationIssue.MediaCodecUnavailable(videoCodec))
+                videoAudioChannels?.let {
+                    if (it.toInt() !in CHANNEL_RANGE) {
+                        add(OptionsValidationIssue.ChannelsInvalid(it))
+                    }
+                }
+                if (videoBackend == EncodeBackend.MediaCodec && !mediaCodecAvailable(capabilities)) {
+                    add(OptionsValidationIssue.MediaCodecUnavailable(videoCodec))
+                }
             }
         }
     }
@@ -545,6 +565,27 @@ data class OptionsDraft(
             if (resolved != null) return resolved in BIT_DEPTH_AUDIO_CODECS
             if (containers.isEmpty()) return true
             return containers.any { defaultAudioCodec(it) in BIT_DEPTH_AUDIO_CODECS }
+        }
+
+        /**
+         * Depth choices the native encoder for the resolved codec accepts.
+         *
+         * Mirrors `validate_bit_depth` in `crates/domain/src/audio.rs`: ALAC is
+         * wired for 16-bit integer samples only, FLAC stores at most 24-bit
+         * integers, and PCM accepts every depth. An explicit codec wins over
+         * the container default, exactly like [audioSupportsBitDepth].
+         */
+        fun audioBitDepthChoices(
+            codec: String?,
+            containers: Set<String>,
+        ): List<AudioBitDepth?> {
+            val resolved = codec?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: containers.firstNotNullOfOrNull(::defaultAudioCodec)
+            return when (resolved) {
+                "alac" -> listOf(null, AudioBitDepth.INT16)
+                "flac" -> listOf(null, AudioBitDepth.INT8, AudioBitDepth.INT16, AudioBitDepth.INT24)
+                else -> listOf(null) + AudioBitDepth.entries
+            }
         }
 
         /**
