@@ -2,6 +2,9 @@ package com.fastconv.android.ui.convert
 
 import com.fastconv.android.AudioBitDepth
 import com.fastconv.android.AudioOptions
+import com.fastconv.android.ChromaSubsampling
+import com.fastconv.android.CompressionLevel
+import com.fastconv.android.TiffCompression
 import com.fastconv.android.data.DraftFieldCodec
 import com.fastconv.android.data.decodeFxDraft
 import com.fastconv.android.data.encodeFxDraft
@@ -21,6 +24,10 @@ import com.fastconv.android.ui.sheets.RateControlMode
 data class ConvertOptions(
     val imageQuality: UByte? = 82.toUByte(),
     val lossless: Boolean = false,
+    // Per-format image encoder extras; null means "encoder default".
+    val imageCompressionLevel: CompressionLevel? = null,
+    val tiffCompression: TiffCompression? = null,
+    val imageChroma: ChromaSubsampling? = null,
     // Null means "let the encoder pick", matching OptionsDraft's null default
     // so a Reset+Apply never fabricates a non-default badge.
     val audioQuality: UByte? = null,
@@ -90,6 +97,9 @@ data class ConvertOptions(
             var count = 0
             if (imageQuality != defaults.imageQuality) count += 1
             if (lossless != defaults.lossless) count += 1
+            if (imageCompressionLevel != defaults.imageCompressionLevel) count += 1
+            if (tiffCompression != defaults.tiffCompression) count += 1
+            if (imageChroma != defaults.imageChroma) count += 1
             if (audioQuality != defaults.audioQuality) count += 1
             if (audioBitrateKbps != defaults.audioBitrateKbps) count += 1
             if (audioSampleRate != defaults.audioSampleRate) count += 1
@@ -134,6 +144,10 @@ fun ConvertOptions.encodeForDraft(): String = DraftFieldCodec.encode(
         videoAudioSampleRate?.toString(),
         videoAudioChannels?.toString(),
         fx.encodeFxDraft(),
+        // Appended after the FX field so older drafts keep their indices.
+        imageCompressionLevel?.name,
+        tiffCompression?.name,
+        imageChroma?.name,
     ),
 )
 
@@ -167,6 +181,16 @@ fun decodeConvertOptions(raw: String?): ConvertOptions {
         videoAudioSampleRate = uint(16),
         videoAudioChannels = ushort(17),
         fx = fields[18].decodeFxDraft(),
+        // Tolerant of drafts written before the image extras existed.
+        imageCompressionLevel = fields.getOrNull(19)?.let { name ->
+            CompressionLevel.entries.firstOrNull { it.name == name }
+        },
+        tiffCompression = fields.getOrNull(20)?.let { name ->
+            TiffCompression.entries.firstOrNull { it.name == name }
+        },
+        imageChroma = fields.getOrNull(21)?.let { name ->
+            ChromaSubsampling.entries.firstOrNull { it.name == name }
+        },
     )
 }
 
@@ -174,6 +198,9 @@ fun decodeConvertOptions(raw: String?): ConvertOptions {
 fun ConvertOptions.toOptionsDraft(): OptionsDraft = OptionsDraft(
     imageQuality = imageQuality ?: 82u,
     lossless = lossless,
+    imageCompressionLevel = imageCompressionLevel,
+    tiffCompression = tiffCompression,
+    imageChroma = imageChroma,
     audioCodec = audioCodec,
     // Null stays null: a no-op Apply must not invent rate control.
     audioRateControl = audioBitrateKbps
@@ -208,6 +235,9 @@ fun ConvertOptions.toOptionsDraft(): OptionsDraft = OptionsDraft(
 fun OptionsDraft.toConvertOptions(base: ConvertOptions): ConvertOptions = base.copy(
     imageQuality = imageQuality,
     lossless = lossless,
+    imageCompressionLevel = imageCompressionLevel,
+    tiffCompression = tiffCompression,
+    imageChroma = imageChroma,
     audioCodec = audioCodec,
     audioQuality = (audioRateControl as? RateControlMode.Quality)?.value,
     audioBitrateKbps = (audioRateControl as? RateControlMode.Bitrate)?.kbps,

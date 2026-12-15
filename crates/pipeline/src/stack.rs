@@ -872,6 +872,12 @@ fn execute_animation_sequence<F: SpatialFilter>(
             frame_bytes,
             crate::video_anim::animation_decoded_budget(&ctx.budget),
             anim_cap,
+            #[cfg(any(
+                feature = "img-jxl",
+                feature = "img-avif-enc",
+                feature = "img-heic-enc"
+            ))]
+            &ctx.budget,
             ctx.observer,
             |push| {
                 for (index, frame) in plan.frames().iter().enumerate() {

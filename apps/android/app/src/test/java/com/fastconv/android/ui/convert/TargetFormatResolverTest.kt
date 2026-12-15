@@ -39,14 +39,51 @@ class TargetFormatResolverTest {
     }
 
     @Test
-    fun `video targets are containers plus audio extraction`() {
+    fun `video targets are containers plus audio extraction and animations`() {
         val options = TargetFormatResolver.optionsFor(MediaKind.VIDEO, capabilities)
         assertEquals(
-            capabilities.videoContainers + capabilities.audioOutputs,
+            capabilities.videoContainers + capabilities.audioOutputs + capabilities.animatedOutputs,
             options.map { it.id },
         )
         assertTrue(options.filter { it.id in capabilities.videoContainers }.none { it.extractsAudioFromVideo })
         assertTrue(options.filter { it.id in capabilities.audioOutputs }.all { it.extractsAudioFromVideo })
+        assertTrue(options.filter { it.id in capabilities.animatedOutputs }.all { it.isAnimation })
+    }
+
+    @Test
+    fun `animated targets are an explicit family and follow capabilities`() {
+        val full = testCapabilities().copy(
+            animatedOutputs = listOf("gif", "webp", "apng", "jxl", "avif", "heic"),
+        )
+        val fullOptions = TargetFormatResolver.optionsFor(MediaKind.VIDEO, full)
+            .filter { it.isAnimation }
+        assertEquals(full.animatedOutputs, fullOptions.map { it.id })
+        assertTrue(fullOptions.all { it.family == FormatFamily.ANIMATION })
+        assertTrue(fullOptions.none { it.extractsAudioFromVideo })
+        assertTrue(fullOptions.all { it.family != FormatFamily.IMAGE })
+
+        val slim = com.fastconv.android.slimCapabilities()
+        val slimOptions = TargetFormatResolver.optionsFor(MediaKind.VIDEO, slim)
+            .filter { it.isAnimation }
+        assertEquals(listOf("gif", "webp", "apng"), slimOptions.map { it.id })
+        assertTrue(FormatFamily.ANIMATION in
+            TargetFormatResolver.globalOptions(slim).map { it.family })
+    }
+
+    @Test
+    fun `video default prefers containers over animations`() {
+        val caps = testCapabilities(
+            videoContainers = listOf("mp4", "mov"),
+            audioOutputs = listOf("mp3"),
+        ).copy(animatedOutputs = listOf("gif", "webp"))
+        val target = TargetFormatResolver.defaultTargetFor(
+            MediaKind.VIDEO,
+            "mp4",
+            "movie.mp4",
+            caps,
+        )
+        assertTrue(target == "mov" || target == "mp4")
+        assertTrue(target != "gif" && target != "webp")
     }
 
     @Test

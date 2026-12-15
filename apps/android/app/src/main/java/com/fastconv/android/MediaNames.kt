@@ -67,6 +67,10 @@ private val MIME_BY_EXTENSION = mapOf(
     "ogg" to "audio/ogg",
     "m4a" to "audio/mp4",
     "aiff" to "audio/aiff",
+    "aif" to "audio/aiff",
+    // ALAC is stored in MP4; Android's MediaProvider and Files app know
+    // audio/mp4, not a dedicated ALAC MIME type.
+    "alac" to "audio/mp4",
 )
 
 /**

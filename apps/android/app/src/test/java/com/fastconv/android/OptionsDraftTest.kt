@@ -1,9 +1,12 @@
 package com.fastconv.android
 
 import com.fastconv.android.ui.convert.ConvertOptions
+import com.fastconv.android.ui.convert.decodeConvertOptions
+import com.fastconv.android.ui.convert.encodeForDraft
 import com.fastconv.android.ui.convert.toConvertOptions
 import com.fastconv.android.ui.convert.toOptionsDraft
 import com.fastconv.android.ui.sheets.EncodeBackend
+import com.fastconv.android.ui.sheets.ImageFormatCapabilities
 import com.fastconv.android.ui.sheets.OptionsDraft
 import com.fastconv.android.ui.sheets.OptionsTarget
 import com.fastconv.android.ui.sheets.OptionsValidationIssue
@@ -172,6 +175,9 @@ class OptionsDraftTest {
         val options = ConvertOptions(
             imageQuality = 71u,
             lossless = true,
+            imageCompressionLevel = CompressionLevel.BEST,
+            tiffCompression = TiffCompression.PACKBITS,
+            imageChroma = ChromaSubsampling.YUV420,
             audioQuality = null,
             audioBitrateKbps = 320u,
             audioSampleRate = 44_100u,
@@ -187,6 +193,9 @@ class OptionsDraftTest {
         val projected = options.toOptionsDraft().toConvertOptions(options)
         assertEquals(options.imageQuality, projected.imageQuality)
         assertEquals(options.lossless, projected.lossless)
+        assertEquals(options.imageCompressionLevel, projected.imageCompressionLevel)
+        assertEquals(options.tiffCompression, projected.tiffCompression)
+        assertEquals(options.imageChroma, projected.imageChroma)
         assertEquals(options.audioBitrateKbps, projected.audioBitrateKbps)
         assertNull(projected.audioQuality)
         assertEquals(options.audioSampleRate, projected.audioSampleRate)
@@ -197,5 +206,147 @@ class OptionsDraftTest {
         assertNull(projected.videoQuality)
         assertEquals("mediacodec", projected.videoBackend)
         assertEquals(options.videoCodec, projected.videoCodec)
+    }
+
+    @Test
+    fun `image capability table gates every control`() {
+        // A single concrete target shows exactly its own controls.
+        assertFalse(OptionsDraft.imageShowsQuality(setOf("png")))
+        assertFalse(OptionsDraft.imageShowsLossless(setOf("png")))
+        assertTrue(OptionsDraft.imageAllLosslessOnly(setOf("png")))
+        assertTrue(OptionsDraft.imageShowsCompressionLevel(setOf("png"), null))
+        assertFalse(OptionsDraft.imageShowsChroma(setOf("png")))
+
+        assertTrue(OptionsDraft.imageShowsQuality(setOf("webp")))
+        assertTrue(OptionsDraft.imageShowsLossless(setOf("webp")))
+
+        assertTrue(OptionsDraft.imageShowsQuality(setOf("avif")))
+        assertFalse(OptionsDraft.imageShowsLossless(setOf("avif")))
+        assertTrue(OptionsDraft.imageShowsChroma(setOf("avif")))
+
+        assertTrue(OptionsDraft.imageShowsQuality(setOf("jpeg")))
+        assertFalse(OptionsDraft.imageShowsLossless(setOf("jpeg")))
+        assertTrue(OptionsDraft.imageShowsChroma(setOf("jpeg")))
+
+        assertTrue(OptionsDraft.imageShowsQuality(setOf("heic")))
+        assertFalse(OptionsDraft.imageShowsCompressionLevel(setOf("heic"), null))
+
+        assertTrue(OptionsDraft.imageShowsTiffCompression(setOf("tiff")))
+        assertFalse(OptionsDraft.imageShowsTiffCompression(setOf("png")))
+        assertTrue(OptionsDraft.imageAllIndexed(setOf("gif")))
+        assertFalse(OptionsDraft.imageShowsQuality(setOf("gif")))
+        assertFalse(OptionsDraft.imageShowsLossless(setOf("gif")))
+
+        // An empty target set keeps the standard quality/lossless controls.
+        assertTrue(OptionsDraft.imageShowsQuality(emptySet()))
+        assertTrue(OptionsDraft.imageShowsLossless(emptySet()))
+        assertFalse(OptionsDraft.imageShowsTiffCompression(emptySet()))
+    }
+
+    @Test
+    fun `tiff effort is only offered for deflate or auto`() {
+        assertTrue(OptionsDraft.imageShowsCompressionLevel(setOf("tiff"), null))
+        assertTrue(
+            OptionsDraft.imageShowsCompressionLevel(setOf("tiff"), TiffCompression.DEFLATE),
+        )
+        for (blocked in listOf(
+            TiffCompression.LZW,
+            TiffCompression.PACKBITS,
+            TiffCompression.NONE,
+        )) {
+            assertFalse(OptionsDraft.imageShowsCompressionLevel(setOf("tiff"), blocked))
+        }
+        // A PNG target still takes effort even when TIFF is LZW-compressed.
+        assertTrue(
+            OptionsDraft.imageShowsCompressionLevel(
+                setOf("tiff", "png"),
+                TiffCompression.LZW,
+            ),
+        )
+    }
+
+    @Test
+    fun `lossless validation comes from the capability table`() {
+        assertTrue(OptionsDraft.imageRejectsLossless("gif"))
+        assertTrue(OptionsDraft.imageRejectsLossless("jpeg"))
+        assertTrue(OptionsDraft.imageRejectsLossless("avif"))
+        assertTrue(OptionsDraft.imageRejectsLossless("heic"))
+        assertFalse(OptionsDraft.imageRejectsLossless("webp"))
+        assertFalse(OptionsDraft.imageRejectsLossless("png"))
+        assertEquals(
+            ImageFormatCapabilities.of("tiff"),
+            ImageFormatCapabilities.of("tif"),
+        )
+        assertEquals(
+            ImageFormatCapabilities.of("jpeg"),
+            ImageFormatCapabilities.of("jpg"),
+        )
+    }
+
+    @Test
+    fun `audio matrices follow compiled capabilities`() {
+        val full = testCapabilities(audioOutputs = listOf("wav", "flac", "alac", "aiff", "m4a"))
+        assertEquals(setOf("alac"), OptionsDraft.audioCodecsFor(setOf("alac"), full).toSet())
+        assertTrue("alac" in OptionsDraft.audioCodecsFor(setOf("m4a"), full))
+        assertEquals("alac", OptionsDraft.defaultAudioCodec("alac"))
+        assertEquals("pcm", OptionsDraft.defaultAudioCodec("aiff"))
+        assertEquals("aac", OptionsDraft.defaultAudioCodec("m4a"))
+
+        // Slim build: no ALAC output means no ALAC codec chip anywhere.
+        val slim = testCapabilities(audioOutputs = listOf("wav", "m4a"))
+        assertFalse("alac" in OptionsDraft.audioCodecsFor(setOf("m4a"), slim))
+
+        assertTrue(OptionsDraft.audioIsLossless(null, setOf("alac")))
+        assertTrue(OptionsDraft.audioIsLossless(null, setOf("aiff")))
+        assertTrue(OptionsDraft.audioIsLossless("flac", emptySet()))
+        assertTrue(OptionsDraft.audioIsLossless("alac", emptySet()))
+        assertFalse(OptionsDraft.audioIsLossless("mp3", emptySet()))
+        assertFalse(OptionsDraft.audioIsLossless(null, setOf("wav", "mp3")))
+
+        assertTrue(OptionsDraft.audioSupportsBitDepth("alac", emptySet()))
+        assertTrue(OptionsDraft.audioSupportsBitDepth(null, setOf("aiff")))
+        assertTrue(OptionsDraft.audioSupportsBitDepth("flac", emptySet()))
+        assertFalse(OptionsDraft.audioSupportsBitDepth("opus", emptySet()))
+    }
+
+    @Test
+    fun `options saver round-trips the image extras`() {
+        val draft = OptionsDraft(
+            imageCompressionLevel = CompressionLevel.BEST,
+            tiffCompression = TiffCompression.PACKBITS,
+            imageChroma = ChromaSubsampling.YUV444,
+        )
+        val scope = object : androidx.compose.runtime.saveable.SaverScope {
+            override fun canBeSaved(value: Any): Boolean = true
+        }
+        val saved = with(OptionsDraft.Saver) { scope.save(draft) }
+        assertEquals(draft, OptionsDraft.Saver.restore(requireNotNull(saved)))
+
+        // A saved list from before the image extras existed (15 legacy
+        // entries) restores Auto defaults while keeping the legacy fields.
+        val legacy = requireNotNull(saved as List<*>).take(15)
+        val restored = requireNotNull(OptionsDraft.Saver.restore(legacy))
+        assertNull(restored.imageCompressionLevel)
+        assertNull(restored.tiffCompression)
+        assertNull(restored.imageChroma)
+    }
+
+    @Test
+    fun `image extras survive the draft codec and legacy drafts stay readable`() {
+        val options = ConvertOptions(
+            imageCompressionLevel = CompressionLevel.BEST,
+            tiffCompression = TiffCompression.LZW,
+            imageChroma = ChromaSubsampling.YUV420,
+        )
+        assertEquals(options, decodeConvertOptions(options.encodeForDraft()))
+
+        // A 19-field payload written before the extras existed.
+        val legacy = com.fastconv.android.data.DraftFieldCodec.encode(
+            listOf(
+                "82", "false", null, null, null, null, null, null, null, null, null,
+                "auto", "auto", null, null, null, null, null, "",
+            ),
+        )
+        assertEquals(ConvertOptions(), decodeConvertOptions(legacy))
     }
 }

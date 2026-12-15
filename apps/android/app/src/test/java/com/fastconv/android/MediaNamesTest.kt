@@ -74,4 +74,20 @@ class MediaNamesTest {
         assertEquals("application/octet-stream", mimeTypeFor(null, "mystery"))
         assertEquals("application/octet-stream", mimeTypeFor(null, "no-extension"))
     }
+
+    @Test
+    fun `aiff and alac route to known audio mime types`() {
+        assertEquals("audio/aiff", mimeTypeFor(null, "song.aif"))
+        assertEquals("audio/aiff", mimeTypeFor("aiff", "song"))
+        assertEquals("audio/mp4", mimeTypeFor("alac", "song.alac"))
+        assertEquals("audio/mp4", mimeTypeFor(null, "song.m4a"))
+    }
+
+    @Test
+    fun `qoi and pnm stay octet-stream so MediaStore routes them to downloads`() {
+        // An unrecognized image/* MIME is rejected by Android's MediaProvider;
+        // octet-stream lands in Downloads instead of failing the write-back.
+        assertEquals("application/octet-stream", mimeTypeFor("qoi", "frame.qoi"))
+        assertEquals("application/octet-stream", mimeTypeFor("pnm", "frame.pnm"))
+    }
 }

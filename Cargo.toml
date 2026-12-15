@@ -150,6 +150,16 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.symphonia]
 opt-level = 3
+[profile.release-mobile.package.jxl]
+opt-level = 3
+[profile.release-mobile.package.jxl-encoder]
+opt-level = 3
+[profile.release-mobile.package.jixel]
+opt-level = 3
+[profile.release-mobile.package.tiff]
+opt-level = 3
+[profile.release-mobile.package.alac-encoder]
+opt-level = 3
 
 [profile.dev.package.alac-encoder]
 opt-level = 3

@@ -33,12 +33,14 @@ class ExpressiveMotionTest {
 
     @Test
     fun `tokens build spring specs`() {
-        assertTrue(
-            ExpressiveMotion.spatialDefault.animationSpec<Float>() is SpringSpec<*>,
-        )
-        assertTrue(
-            ExpressiveMotion.effectsFast.animationSpec<Float>() is SpringSpec<*>,
-        )
+        // animationSpec statically returns SpringSpec, so assert the specs
+        // carry the token values instead of an always-true type check.
+        val spatial = ExpressiveMotion.spatialDefault.animationSpec<Float>()
+        assertFloatEquals(ExpressiveMotion.spatialDefault.dampingRatio, spatial.dampingRatio, 0f)
+        assertFloatEquals(ExpressiveMotion.spatialDefault.stiffness, spatial.stiffness, 0f)
+        val effects: SpringSpec<Float> = ExpressiveMotion.effectsFast.animationSpec()
+        assertFloatEquals(ExpressiveMotion.effectsFast.dampingRatio, effects.dampingRatio, 0f)
+        assertFloatEquals(ExpressiveMotion.effectsFast.stiffness, effects.stiffness, 0f)
     }
 
     @Test

@@ -7,6 +7,8 @@ enum class FormatFamily {
     IMAGE,
     AUDIO,
     VIDEO,
+    /** Animated image target (GIF/WebP/APNG/JXL/AVIF/HEIC). */
+    ANIMATION,
 }
 
 /** One target format offered by the compiled build. */
@@ -16,6 +18,8 @@ data class TargetFormatOption(
     val family: FormatFamily,
     /** True when a video source is demuxed and only its audio track kept. */
     val extractsAudioFromVideo: Boolean = false,
+    /** True when a video source is decoded to frames for an animated image. */
+    val isAnimation: Boolean = false,
 )
 
 /** Grouped capability highlight for the empty state. */
@@ -71,9 +75,18 @@ object TargetFormatResolver {
             // ambiguous for the same id (and show the format twice).
             val videoOptions = capabilities.videoContainers.map { videoOption(it) }
             val videoFormats = videoOptions.map { it.id }.toSet()
-            videoOptions + capabilities.audioOutputs
+            val audioOptions = capabilities.audioOutputs
                 .map { audioOption(it, extractsAudioFromVideo = true) }
                 .filterNot { it.id in videoFormats }
+            val audioFormats = audioOptions.map { it.id }.toSet()
+            // Animated JXL/AVIF/HEIC/APNG/GIF/WebP are opt-in video outputs for
+            // turning a clip into an animation; a container of the same id
+            // already covers the format.
+            val animationOptions = capabilities.animatedOutputs
+                .map { animationOption(it) }
+                .filterNot { it.id in videoFormats || it.id in audioFormats }
+                .distinctBy { it.id }
+            videoOptions + audioOptions + animationOptions
         }
         null -> emptyList()
     }
@@ -82,7 +95,8 @@ object TargetFormatResolver {
     fun globalOptions(capabilities: FfiCompiledCapabilities): List<TargetFormatOption> {
         val all = capabilities.imageOutputs.map { imageOption(it) } +
             capabilities.videoContainers.map { videoOption(it) } +
-            capabilities.audioOutputs.map { audioOption(it) }
+            capabilities.audioOutputs.map { audioOption(it) } +
+            capabilities.animatedOutputs.map { animationOption(it) }
         return all.distinctBy { it.id }
     }
 
@@ -103,8 +117,21 @@ object TargetFormatResolver {
         sourceVideoCodec: String? = null,
         sourceAudioCodec: String? = null,
     ): String? {
-        val options = optionsFor(kind, capabilities).filterNot { it.extractsAudioFromVideo }
+        val options = optionsFor(kind, capabilities)
         if (options.isEmpty()) return null
+        // A video source defaults to a real video container: audio extraction
+        // and animation targets are opt-in. Only when neither a container nor
+        // an audio extraction exists may the first animation become default.
+        val defaults = if (kind == MediaKind.VIDEO) {
+            options.filter { it.family == FormatFamily.VIDEO }.ifEmpty {
+                options.filter { it.isAnimation }
+                    .takeIf { options.none { option -> option.extractsAudioFromVideo } }
+                    .orEmpty()
+            }
+        } else {
+            options
+        }
+        if (defaults.isEmpty()) return null
         // Probe formats are codec names ("Vorbis"), not container ids ("ogg"):
         // try the file extension as a second candidate before falling back.
         val candidates = buildList {
@@ -118,8 +145,8 @@ object TargetFormatResolver {
             sourceVideoCodec?.let(::canonicalFormat),
             sourceAudioCodec?.let(::canonicalFormat),
         )
-        val different = options.filter { canonicalFormat(it.id) !in sourceAliases }
-        val pool = when {
+        val different = defaults.filter { canonicalFormat(it.id) !in sourceAliases }
+        val preferred = when {
             kind == MediaKind.VIDEO && (sourceVideoCodec != null || sourceAudioCodec != null) -> {
                 val video = sourceVideoCodec?.let(::canonicalCodecName)
                 val audio = sourceAudioCodec?.lowercase()
@@ -135,24 +162,24 @@ object TargetFormatResolver {
                 // No other container carries both tracks: keep the source
                 // container instead of silently dropping one of them.
                 compatible.ifEmpty {
-                    options.filter { canonicalFormat(it.id) in sourceAliases }
+                    defaults.filter { canonicalFormat(it.id) in sourceAliases }
                 }.ifEmpty { different }
             }
             else -> different
         }
-        if (pool.isNotEmpty()) {
+        if (preferred.isNotEmpty()) {
             // MP4 inputs frequently carry ISO BMFF edit-list preroll (e.g. AAC)
             // that Matroska cannot represent; prefer MOV over MKV when available.
             if (kind == MediaKind.VIDEO && "mp4" in sourceAliases) {
-                pool.firstOrNull { canonicalFormat(it.id) == "mov" }?.let { return it.id }
+                preferred.firstOrNull { canonicalFormat(it.id) == "mov" }?.let { return it.id }
             }
-            return pool.first().id
+            return preferred.first().id
         }
         // Only same-format options exist: keep the historic match behaviour.
         val match = candidates.firstNotNullOfOrNull { candidate ->
-            options.firstOrNull { canonicalFormat(it.id) == candidate }
+            defaults.firstOrNull { canonicalFormat(it.id) == candidate }
         }
-        return (match ?: options.first()).id
+        return (match ?: defaults.first()).id
     }
 
     /** Family of an explicit format in this build, or null when unknown. */
@@ -162,6 +189,8 @@ object TargetFormatResolver {
             capabilities.imageOutputs.any { canonicalFormat(it) == canonical } -> FormatFamily.IMAGE
             capabilities.videoContainers.any { canonicalFormat(it) == canonical } -> FormatFamily.VIDEO
             capabilities.audioOutputs.any { canonicalFormat(it) == canonical } -> FormatFamily.AUDIO
+            capabilities.animatedOutputs.any { canonicalFormat(it) == canonical } ->
+                FormatFamily.ANIMATION
             else -> null
         }
     }
@@ -203,18 +232,28 @@ object TargetFormatResolver {
     /** Capability highlights for the empty state, grouped and bounded. */
     fun highlights(
         capabilities: FfiCompiledCapabilities,
-        limitPerFamily: Int = 4,
-    ): List<FormatHighlight> = listOfNotNull(
-        capabilities.imageOutputs.takeIf { it.isNotEmpty() }?.let {
-            FormatHighlight(FormatFamily.IMAGE, it.take(limitPerFamily).map(::conciseLabel))
-        },
-        capabilities.videoContainers.takeIf { it.isNotEmpty() }?.let {
-            FormatHighlight(FormatFamily.VIDEO, it.take(limitPerFamily).map(::conciseLabel))
-        },
-        capabilities.audioOutputs.takeIf { it.isNotEmpty() }?.let {
-            FormatHighlight(FormatFamily.AUDIO, it.take(limitPerFamily).map(::conciseLabel))
-        },
-    )
+        limitPerFamily: Int? = 4,
+        includeAnimation: Boolean = false,
+    ): List<FormatHighlight> {
+        fun bounded(formats: List<String>): List<String> =
+            formats.take(limitPerFamily ?: formats.size).map(::conciseLabel)
+        return buildList {
+            capabilities.imageOutputs.takeIf { it.isNotEmpty() }?.let {
+                add(FormatHighlight(FormatFamily.IMAGE, bounded(it)))
+            }
+            if (includeAnimation) {
+                capabilities.animatedOutputs.takeIf { it.isNotEmpty() }?.let {
+                    add(FormatHighlight(FormatFamily.ANIMATION, bounded(it)))
+                }
+            }
+            capabilities.videoContainers.takeIf { it.isNotEmpty() }?.let {
+                add(FormatHighlight(FormatFamily.VIDEO, bounded(it)))
+            }
+            capabilities.audioOutputs.takeIf { it.isNotEmpty() }?.let {
+                add(FormatHighlight(FormatFamily.AUDIO, bounded(it)))
+            }
+        }
+    }
 
     private fun imageOption(format: String) = TargetFormatOption(
         id = canonicalFormat(format),
@@ -226,6 +265,13 @@ object TargetFormatResolver {
         id = canonicalFormat(format),
         label = conciseLabel(format),
         family = FormatFamily.VIDEO,
+    )
+
+    private fun animationOption(format: String) = TargetFormatOption(
+        id = canonicalFormat(format),
+        label = conciseLabel(format),
+        family = FormatFamily.ANIMATION,
+        isAnimation = true,
     )
 
     private fun audioOption(

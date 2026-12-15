@@ -13,7 +13,7 @@ use std::path::Path;
 
 use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-heic-enc")]
-use fastconv_domain::{AnimationLoop, VideoQuality};
+use fastconv_domain::{AnimationLoop, ResourceBudget, VideoQuality};
 #[cfg(feature = "img-heic-enc")]
 use heifer::heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncoderConfig, Planes16, SequenceEncoder, SpeedPreset,
@@ -854,20 +854,51 @@ fn convert_planes(
 /// Encodes an RGB/RGBA frame stream into an animated HEIC file.
 // Frame admission, two sequence encoders and packet assembly are one pass so
 // every buffered frame is charged before the encoders see it.
+/// Historical entry point under the desktop budget (mobile 4K cap inert).
+/// Test-only since production goes through the budget-aware entry point.
+#[cfg(all(test, feature = "img-heic-enc"))]
+pub(crate) fn encode_heic_animation_stream<P>(
+    quality: VideoQuality,
+    // heifer's `SequenceEncoder` has no thread-configuration hook; each frame
+    // is encoded in order, so the caller's worker count is intentionally unused.
+    worker_threads: usize,
+    loop_count: AnimationLoop,
+    file: &File,
+    max_inflight_bytes: u64,
+    produce: P,
+) -> Result<u64, PipelineError>
+where
+    P: FnOnce(
+        &mut dyn FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError>,
+{
+    let desktop = ResourceBudget::desktop_default();
+    encode_heic_animation_stream_with_budget(
+        quality,
+        worker_threads,
+        loop_count,
+        file,
+        max_inflight_bytes,
+        &desktop,
+        produce,
+    )
+}
+
 #[allow(
     clippy::many_single_char_names,
     clippy::too_many_lines,
     reason = "frame admission, colour+alpha encoders and packet assembly share one pass"
 )]
 #[cfg(feature = "img-heic-enc")]
-pub(crate) fn encode_heic_animation_stream<P>(
+pub(crate) fn encode_heic_animation_stream_with_budget<P>(
     quality: VideoQuality,
-    // heifer's `SequenceEncoder` has no thread-configuration hook; each frame
-    // is encoded in order, so the caller's worker count is intentionally unused.
+    // heifer's `SequenceEncoder` is serial: it exposes no thread hook, so the
+    // caller's worker count and budget need no 4K cap here.
     _worker_threads: usize,
     loop_count: AnimationLoop,
     file: &File,
     max_inflight_bytes: u64,
+    _resource_budget: &ResourceBudget,
     produce: P,
 ) -> Result<u64, PipelineError>
 where

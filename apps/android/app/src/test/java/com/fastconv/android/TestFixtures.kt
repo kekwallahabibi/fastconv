@@ -52,6 +52,30 @@ internal fun testMediaInfo(
     audioCodec = audioCodec,
 )
 
+/**
+ * Full-build capabilities: all 12 still images, 6 animated outputs, 9 audio
+ * containers (incl. AIFF/ALAC) and 6 video containers.
+ */
+internal fun fullCapabilities(): FfiCompiledCapabilities = testCapabilities(
+    imageOutputs = listOf(
+        "png", "jpeg", "webp", "avif", "heic", "jxl",
+        "bmp", "tiff", "qoi", "ico", "pnm", "gif",
+    ),
+    audioOutputs = listOf(
+        "wav", "flac", "mp3", "aac", "opus", "ogg", "m4a", "aiff", "alac",
+    ),
+    videoContainers = listOf("mp4", "mov", "mkv", "webm", "avi", "ts"),
+).copy(
+    imageInputs = listOf(
+        "png", "jpeg", "webp", "avif", "heic", "jxl",
+        "bmp", "tiff", "qoi", "ico", "pnm", "gif",
+    ),
+    audioInputs = listOf(
+        "wav", "flac", "mp3", "aac", "opus", "ogg", "m4a", "aiff", "alac",
+    ),
+    animatedOutputs = listOf("gif", "webp", "apng", "jxl", "avif", "heic"),
+)
+
 /** Slim-build capabilities: MJPEG is the only compiled video encoder. */
 internal fun slimCapabilities(
     videoContainers: List<String> = listOf("mp4", "mkv", "webm", "mov", "avi"),

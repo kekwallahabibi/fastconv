@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -37,7 +38,10 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.fastconv.android.AudioBitDepth
+import com.fastconv.android.ChromaSubsampling
+import com.fastconv.android.CompressionLevel
 import com.fastconv.android.R
+import com.fastconv.android.TiffCompression
 import com.fastconv.android.formatDisplayName
 import com.fastconv.android.message
 import com.fastconv.android.ui.components.ExpressiveWarningBanner
@@ -98,12 +102,15 @@ fun OptionsSheet(
             // Sticky header: title/reset stay put while the tab body scrolls.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = stringResource(R.string.options_sheet_title),
                     style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.semantics { heading() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
                 )
                 TextButton(
                     onClick = {
@@ -111,7 +118,10 @@ fun OptionsSheet(
                         trackText = ""
                     },
                 ) {
-                    Text(stringResource(R.string.fx_reset))
+                    Text(
+                        text = stringResource(R.string.fx_reset),
+                        softWrap = false,
+                    )
                 }
             }
             if (sections.size > 1) {
@@ -210,31 +220,86 @@ private fun ImageSection(
     onChange: (OptionsDraft) -> Unit,
 ) {
     // No "Image" heading here: the tab is already labeled Image.
-    val losslessOnly = formats.image.isNotEmpty() &&
-        formats.image.all { it.lowercase() in LOSSLESS_ONLY_IMAGE_FORMATS }
-    if (losslessOnly) {
-        // A PNG target has no quality knob and never a lossy mode: showing
-        // Quality plus "Lossless: OFF" would be a contradiction.
-        Text(
+    val targets = formats.image
+    val losslessOnly = OptionsDraft.imageAllLosslessOnly(targets)
+    val indexedOnly = OptionsDraft.imageAllIndexed(targets)
+    val showsQuality = OptionsDraft.imageShowsQuality(targets)
+    val showsLossless = OptionsDraft.imageShowsLossless(targets)
+    when {
+        indexedOnly -> ImageNote(
+            text = stringResource(R.string.options_gif_indexed_note),
+        )
+        losslessOnly -> ImageNote(
             text = stringResource(
                 R.string.options_image_lossless_note,
-                formatDisplayName(formats.image.first()),
+                targets.joinToString(" + ") { formatDisplayName(it) },
             ),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    } else {
-        SliderRow(
-            label = stringResource(R.string.options_quality),
-            display = draft.imageQuality.toString(),
-            value = draft.imageQuality.toFloat(),
-            range = 1f..100f,
-            onValueChange = { onChange(draft.copy(imageQuality = it.roundToInt().toUByte())) },
+        else -> {
+            // Lossless hides quality only when every target has a lossless
+            // mode; a mixed set with a lossy target still needs the slider.
+            val qualityHiddenByLossless = draft.lossless && showsLossless &&
+                targets.all { ImageFormatCapabilities.of(it).supportsLossless }
+            if (showsQuality && !qualityHiddenByLossless) {
+                SliderRow(
+                    label = stringResource(R.string.options_quality),
+                    display = draft.imageQuality.toString(),
+                    value = draft.imageQuality.toFloat(),
+                    range = 1f..100f,
+                    onValueChange = {
+                        onChange(draft.copy(imageQuality = it.roundToInt().toUByte()))
+                    },
+                )
+            }
+            if (showsLossless || draft.lossless) {
+                ToggleRow(
+                    label = stringResource(R.string.options_lossless),
+                    checked = draft.lossless,
+                    onCheckedChange = { onChange(draft.copy(lossless = it)) },
+                )
+            }
+            if (!showsQuality && !showsLossless) {
+                // Mixed set of formats without any lossy knob (e.g. PNG+GIF).
+                ImageNote(
+                    text = stringResource(
+                        R.string.options_image_lossless_note,
+                        targets.joinToString(" + ") { formatDisplayName(it) },
+                    ),
+                )
+            }
+        }
+    }
+    if (OptionsDraft.imageShowsCompressionLevel(targets, draft.tiffCompression)) {
+        SectionTitle(stringResource(R.string.options_image_compression))
+        ChipRow(
+            values = listOf<CompressionLevel?>(null) + CompressionLevel.entries,
+            selected = draft.imageCompressionLevel,
+            label = { level ->
+                level?.label() ?: stringResource(R.string.options_auto)
+            },
+            onSelect = { onChange(draft.copy(imageCompressionLevel = it)) },
         )
-        ToggleRow(
-            label = stringResource(R.string.options_lossless),
-            checked = draft.lossless,
-            onCheckedChange = { onChange(draft.copy(lossless = it)) },
+    }
+    if (OptionsDraft.imageShowsTiffCompression(targets)) {
+        SectionTitle(stringResource(R.string.options_image_tiff_compression))
+        ChipRow(
+            values = listOf<TiffCompression?>(null) + TiffCompression.entries,
+            selected = draft.tiffCompression,
+            label = { compression ->
+                compression?.label() ?: stringResource(R.string.options_tiff_auto_deflate)
+            },
+            onSelect = { onChange(draft.copy(tiffCompression = it)) },
+        )
+    }
+    if (OptionsDraft.imageShowsChroma(targets)) {
+        SectionTitle(stringResource(R.string.options_image_chroma))
+        ChipRow(
+            values = listOf<ChromaSubsampling?>(null) + ChromaSubsampling.entries,
+            selected = draft.imageChroma,
+            label = { chroma ->
+                chroma?.label() ?: stringResource(R.string.options_auto)
+            },
+            onSelect = { onChange(draft.copy(imageChroma = it)) },
         )
     }
     if (capabilities.imageOutputs.isEmpty()) {
@@ -242,8 +307,35 @@ private fun ImageSection(
     }
 }
 
-/** Image targets that only ever encode losslessly (PNG, BMP, TIFF). */
-private val LOSSLESS_ONLY_IMAGE_FORMATS = setOf("png", "bmp", "tiff", "tif", "qoi")
+@Composable
+private fun ImageNote(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun CompressionLevel.label(): String = when (this) {
+    CompressionLevel.FAST -> stringResource(R.string.options_compression_fast)
+    CompressionLevel.BALANCED -> stringResource(R.string.options_compression_balanced)
+    CompressionLevel.BEST -> stringResource(R.string.options_compression_best)
+}
+
+@Composable
+private fun TiffCompression.label(): String = when (this) {
+    TiffCompression.DEFLATE -> stringResource(R.string.options_tiff_deflate)
+    TiffCompression.LZW -> stringResource(R.string.options_tiff_lzw)
+    TiffCompression.PACKBITS -> stringResource(R.string.options_tiff_packbits)
+    TiffCompression.NONE -> stringResource(R.string.options_tiff_none)
+}
+
+@Composable
+private fun ChromaSubsampling.label(): String = when (this) {
+    ChromaSubsampling.YUV420 -> stringResource(R.string.options_chroma_420)
+    ChromaSubsampling.YUV444 -> stringResource(R.string.options_chroma_444)
+}
 
 @Composable
 private fun AudioSection(
@@ -263,13 +355,27 @@ private fun AudioSection(
         onSelect = { onChange(draft.copy(audioCodec = it)) },
     )
     SectionTitle(stringResource(R.string.options_rate_control))
-    RateControlPicker(
-        target = OptionsTarget.AUDIO,
-        mode = draft.audioRateControl,
-        onMode = { onChange(draft.copy(audioRateControl = it)) },
-        // PCM in WAV/AIFF is uncompressed: quality/bitrate would be ignored.
-        uncompressed = draft.audioCodec?.equals("pcm", ignoreCase = true) == true,
-    )
+    val losslessAudio = OptionsDraft.audioIsLossless(draft.audioCodec, formats.audio)
+    if (losslessAudio) {
+        // PCM/FLAC/ALAC are lossless: quality and bitrate do not apply.
+        Text(
+            text = stringResource(
+                R.string.options_audio_lossless_note,
+                formatDisplayName(
+                    draft.audioCodec
+                        ?: formats.audio.firstOrNull().orEmpty(),
+                ),
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else {
+        RateControlPicker(
+            target = OptionsTarget.AUDIO,
+            mode = draft.audioRateControl,
+            onMode = { onChange(draft.copy(audioRateControl = it)) },
+        )
+    }
     SectionTitle(stringResource(R.string.options_sample_rate))
     ChipRow(
         values = listOf<UInt?>(null, 44_100u, 48_000u, 96_000u),
@@ -284,13 +390,17 @@ private fun AudioSection(
         label = { it?.let { count -> "$count ch" } ?: stringResource(R.string.options_auto) },
         onSelect = { onChange(draft.copy(audioChannels = it)) },
     )
-    SectionTitle(stringResource(R.string.options_bit_depth))
-    ChipRow(
-        values = listOf<AudioBitDepth?>(null) + AudioBitDepth.entries,
-        selected = draft.audioBitDepth,
-        label = { it?.name ?: stringResource(R.string.options_auto) },
-        onSelect = { onChange(draft.copy(audioBitDepth = it)) },
-    )
+    // Bit depth is a PCM-family setting: WAV/AIFF, FLAC and ALAC accept it,
+    // lossy codecs ignore it.
+    if (OptionsDraft.audioSupportsBitDepth(draft.audioCodec, formats.audio)) {
+        SectionTitle(stringResource(R.string.options_bit_depth))
+        ChipRow(
+            values = listOf<AudioBitDepth?>(null) + AudioBitDepth.entries,
+            selected = draft.audioBitDepth,
+            label = { it?.name ?: stringResource(R.string.options_auto) },
+            onSelect = { onChange(draft.copy(audioBitDepth = it)) },
+        )
+    }
     NumberField(
         label = stringResource(R.string.options_track_index),
         value = trackText,
@@ -307,6 +417,32 @@ private fun VideoSection(
     formats: TargetFormats,
     onChange: (OptionsDraft) -> Unit,
 ) {
+    val allAnimation = formats.video.isNotEmpty() &&
+        formats.video.all { OptionsDraft.isAnimationContainer(it, capabilities) }
+    if (allAnimation) {
+        // Animated image targets are CPU image encoders: no video codec, no
+        // encoder backend, no audio track. Quality is the only knob that maps.
+        val quality = (draft.videoRateControl as? RateControlMode.Quality)?.value ?: 80u
+        SliderRow(
+            label = stringResource(R.string.options_quality),
+            display = quality.toString(),
+            value = quality.toFloat(),
+            range = 1f..100f,
+            onValueChange = {
+                onChange(
+                    draft.copy(
+                        videoRateControl = RateControlMode.Quality(it.roundToInt().toUByte()),
+                    ),
+                )
+            },
+        )
+        Text(
+            text = stringResource(R.string.options_animation_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
     SectionTitle(stringResource(R.string.options_video_codec))
     ChipRow(
         values = listOf<String?>(null) + OptionsDraft.selectableVideoCodecs(capabilities),
@@ -429,17 +565,7 @@ private fun RateControlPicker(
     target: OptionsTarget,
     mode: RateControlMode?,
     onMode: (RateControlMode?) -> Unit,
-    /** PCM is uncompressed: neither quality nor bitrate has any effect. */
-    uncompressed: Boolean = false,
 ) {
-    if (uncompressed) {
-        Text(
-            text = stringResource(R.string.options_pcm_uncompressed),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        return
-    }
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),

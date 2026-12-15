@@ -312,6 +312,8 @@ fn build_steps(root: &Path, env: &BuildEnv, recorder: &mut TargetRecorder) -> Re
     }
     // Run through bash so a lost executable bit on the script cannot break
     // the gate.
+    // No profile flag: build-apk.sh defaults to all-codecs,mediacodec
+    // (full desktop format parity); --slim would select mobile-99-hw.
     let build = CommandSpec::new("bash")
         .arg(&script)
         .arg("--abi")

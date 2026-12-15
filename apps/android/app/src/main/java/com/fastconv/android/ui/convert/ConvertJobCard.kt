@@ -56,6 +56,7 @@ import uniffi.fastconv_ffi.FfiCompiledCapabilities
  * while the native pipeline owns the job.
  */
 @OptIn(ExperimentalMaterial3Api::class)
+@Suppress("DEPRECATION")
 @Composable
 fun ExpressiveJobCard(
     job: ConvertJob,
@@ -68,6 +69,10 @@ fun ExpressiveJobCard(
     val shapes = LocalExpressiveShapes.current
     // rememberSwipeToDismissBoxState captures its lambda once; the latest
     // canRemove keeps a job that became active from being dismissed.
+    // confirmValueChange is deprecated in favor of dynamic anchors; the veto
+    // must hold for a job that turns active mid-gesture, which the anchors
+    // migration would need on-device gesture verification to prove, so the
+    // suppression stays scoped to this card until then.
     val canRemoveLatest by rememberUpdatedState(job.canRemove)
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->

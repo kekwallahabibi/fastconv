@@ -21,6 +21,42 @@ enum class AudioBitDepth {
     FLOAT32,
 }
 
+/** CPU encoder effort for image formats that trade speed for size. */
+enum class CompressionLevel {
+    FAST,
+    BALANCED,
+    BEST,
+}
+
+/** TIFF strip compression; only Deflate accepts an effort level. */
+enum class TiffCompression {
+    DEFLATE,
+    LZW,
+    PACKBITS,
+    NONE,
+}
+
+/** Chroma subsampling for the lossy 4:2:0/4:4:4 image encoders. */
+enum class ChromaSubsampling {
+    YUV420,
+    YUV444,
+}
+
+/**
+ * Optional image encoder settings forwarded to the native pipeline. Every
+ * field is independently nullable: a format only receives the fields its
+ * encoder accepts (see `ImageFormatCapabilities`).
+ */
+data class ImageEncodeOptions(
+    val compressionLevel: CompressionLevel? = null,
+    val tiffCompression: TiffCompression? = null,
+    val chroma: ChromaSubsampling? = null,
+) {
+    /** True when no encoder option is set and the record can be dropped. */
+    fun isEmpty(): Boolean =
+        compressionLevel == null && tiffCompression == null && chroma == null
+}
+
 /** Optional audio encoder settings forwarded to the native pipeline. */
 data class AudioOptions(
     val sampleRate: UInt? = null,
@@ -48,6 +84,7 @@ sealed interface ConversionRequest {
         val format: String? = null,
         val quality: UByte? = null,
         val lossless: Boolean = false,
+        val imageOptions: ImageEncodeOptions? = null,
         val spatialFilter: SpatialFilter? = null,
     ) : ConversionRequest {
         override val sources: List<MediaRef> get() = listOf(source)

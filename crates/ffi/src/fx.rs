@@ -18,9 +18,9 @@ use std::num::{NonZeroU16, NonZeroU32};
 use fastconv_domain::filters::TargetFps;
 use fastconv_domain::{
     AnimationLoop, AudioBitDepth, AudioFilterChain, AudioOptionBitrate, AudioOptionChannels,
-    AudioOptionSampleRate, AudioSpeedMode, CropSpec, FpsMode, ImageFilterChain, PadSpec,
-    ResizeAlgorithm, RgbColor, RotateAngle, ScaleSpec, SpeedFactor, TemporalFilter, TrimRange,
-    VolumeGain,
+    AudioOptionSampleRate, AudioSpeedMode, ChromaSubsampling, CompressionLevel, CropSpec, FpsMode,
+    ImageEncodeOptions, ImageFilterChain, PadSpec, ResizeAlgorithm, RgbColor, RotateAngle,
+    ScaleSpec, SpeedFactor, TemporalFilter, TiffCompressionKind, TrimRange, VolumeGain,
 };
 use fastconv_filters::RationalFps as FilterRational;
 use fastconv_filters::{
@@ -504,6 +504,86 @@ impl FfiAudioFilter {
             chain = chain.with_volume(request.volume);
         }
         Ok(chain)
+    }
+}
+
+/// Effort/speed tradeoff for image encoders that expose a compression level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCompressionLevel {
+    Fast,
+    Balanced,
+    Best,
+}
+
+impl From<FfiCompressionLevel> for CompressionLevel {
+    fn from(level: FfiCompressionLevel) -> Self {
+        match level {
+            FfiCompressionLevel::Fast => Self::Fast,
+            FfiCompressionLevel::Balanced => Self::Balanced,
+            FfiCompressionLevel::Best => Self::Best,
+        }
+    }
+}
+
+/// TIFF compression family requested over the FFI. Effort for `Deflate` is
+/// carried separately by [`FfiImageOptions::compression_level`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTiffCompression {
+    Deflate,
+    Lzw,
+    Packbits,
+    None,
+}
+
+impl From<FfiTiffCompression> for TiffCompressionKind {
+    fn from(kind: FfiTiffCompression) -> Self {
+        match kind {
+            FfiTiffCompression::Deflate => Self::Deflate,
+            FfiTiffCompression::Lzw => Self::Lzw,
+            FfiTiffCompression::Packbits => Self::Packbits,
+            FfiTiffCompression::None => Self::None,
+        }
+    }
+}
+
+/// Chroma subsampling for JPEG/AVIF requested over the FFI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiChromaSubsampling {
+    Yuv420,
+    Yuv444,
+}
+
+impl From<FfiChromaSubsampling> for ChromaSubsampling {
+    fn from(chroma: FfiChromaSubsampling) -> Self {
+        match chroma {
+            FfiChromaSubsampling::Yuv420 => Self::Yuv420,
+            FfiChromaSubsampling::Yuv444 => Self::Yuv444,
+        }
+    }
+}
+
+/// Optional image-encoder controls. Every field is optional; an omitted
+/// field keeps the format's domain default. Invalid combinations for a
+/// concrete output format (e.g. chroma for PNG, a compression level with
+/// non-Deflate TIFF) are rejected by the domain validator
+/// (`validate_encode_options` via `resolve_cpu_with_options` /
+/// `prepare_image_batch_with_options`), never silently dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiImageOptions {
+    pub compression_level: Option<FfiCompressionLevel>,
+    pub tiff_compression: Option<FfiTiffCompression>,
+    pub chroma: Option<FfiChromaSubsampling>,
+}
+
+impl FfiImageOptions {
+    /// Maps every requested field into the domain [`ImageEncodeOptions`].
+    #[must_use]
+    pub fn to_domain(self) -> ImageEncodeOptions {
+        ImageEncodeOptions {
+            compression_level: self.compression_level.map(CompressionLevel::from),
+            tiff_compression: self.tiff_compression.map(TiffCompressionKind::from),
+            chroma: self.chroma.map(ChromaSubsampling::from),
+        }
     }
 }
 
@@ -1295,13 +1375,172 @@ impl AudioPcmFilter for AudioFilterAdapter {
 #[cfg(test)]
 mod tests {
     use super::{
-        FfiAudioFilter, FfiAudioOptions, FfiCrop, FfiPad, FfiRgbColor, FfiScale, FfiScaleFit,
-        FfiSpatialFilter, FfiTemporalFilter, FfiVideoOptions,
+        FfiAudioFilter, FfiAudioOptions, FfiChromaSubsampling, FfiCompressionLevel, FfiCrop,
+        FfiImageOptions, FfiPad, FfiRgbColor, FfiScale, FfiScaleFit, FfiSpatialFilter,
+        FfiTemporalFilter, FfiTiffCompression, FfiVideoOptions,
     };
     use fastconv_domain::{AnimationLoop, RotateAngle};
 
     fn scale(width: Option<u32>, height: Option<u32>, fit: FfiScaleFit) -> FfiScale {
         FfiScale { width, height, fit }
+    }
+
+    #[test]
+    fn image_options_map_every_variant_to_domain() {
+        use fastconv_domain::{
+            ChromaSubsampling, CompressionLevel, ImageEncodeOptions, TiffCompressionKind,
+        };
+        assert_eq!(
+            FfiImageOptions::default().to_domain(),
+            ImageEncodeOptions::default()
+        );
+        for (ffi, domain) in [
+            (FfiCompressionLevel::Fast, CompressionLevel::Fast),
+            (FfiCompressionLevel::Balanced, CompressionLevel::Balanced),
+            (FfiCompressionLevel::Best, CompressionLevel::Best),
+        ] {
+            let mapped = FfiImageOptions {
+                compression_level: Some(ffi),
+                ..FfiImageOptions::default()
+            }
+            .to_domain();
+            assert_eq!(mapped.compression_level, Some(domain));
+            assert_eq!(mapped.tiff_compression, None);
+            assert_eq!(mapped.chroma, None);
+        }
+        for (ffi, domain) in [
+            (FfiTiffCompression::Deflate, TiffCompressionKind::Deflate),
+            (FfiTiffCompression::Lzw, TiffCompressionKind::Lzw),
+            (FfiTiffCompression::Packbits, TiffCompressionKind::Packbits),
+            (FfiTiffCompression::None, TiffCompressionKind::None),
+        ] {
+            let mapped = FfiImageOptions {
+                tiff_compression: Some(ffi),
+                ..FfiImageOptions::default()
+            }
+            .to_domain();
+            assert_eq!(mapped.tiff_compression, Some(domain));
+        }
+        for (ffi, domain) in [
+            (FfiChromaSubsampling::Yuv420, ChromaSubsampling::Yuv420),
+            (FfiChromaSubsampling::Yuv444, ChromaSubsampling::Yuv444),
+        ] {
+            let mapped = FfiImageOptions {
+                chroma: Some(ffi),
+                ..FfiImageOptions::default()
+            }
+            .to_domain();
+            assert_eq!(mapped.chroma, Some(domain));
+        }
+        let full = FfiImageOptions {
+            compression_level: Some(FfiCompressionLevel::Best),
+            tiff_compression: Some(FfiTiffCompression::Deflate),
+            chroma: Some(FfiChromaSubsampling::Yuv444),
+        }
+        .to_domain();
+        assert_eq!(
+            full,
+            ImageEncodeOptions {
+                compression_level: Some(CompressionLevel::Best),
+                tiff_compression: Some(TiffCompressionKind::Deflate),
+                chroma: Some(ChromaSubsampling::Yuv444),
+            }
+        );
+    }
+
+    #[test]
+    fn image_options_invalid_combinations_are_rejected_by_domain() {
+        use fastconv_domain::{ImageExecutionMode, ImageOutputFormat};
+        let resolve = |format, options: FfiImageOptions| {
+            ImageExecutionMode::resolve_cpu_with_options(format, None, options.to_domain())
+        };
+        // Valid combinations resolve.
+        assert!(
+            resolve(
+                ImageOutputFormat::Png,
+                FfiImageOptions {
+                    compression_level: Some(FfiCompressionLevel::Fast),
+                    ..FfiImageOptions::default()
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve(
+                ImageOutputFormat::Tiff,
+                FfiImageOptions {
+                    compression_level: Some(FfiCompressionLevel::Best),
+                    tiff_compression: Some(FfiTiffCompression::Deflate),
+                    ..FfiImageOptions::default()
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve(
+                ImageOutputFormat::Jpeg,
+                FfiImageOptions {
+                    chroma: Some(FfiChromaSubsampling::Yuv444),
+                    ..FfiImageOptions::default()
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve(
+                ImageOutputFormat::Avif,
+                FfiImageOptions {
+                    compression_level: Some(FfiCompressionLevel::Balanced),
+                    chroma: Some(FfiChromaSubsampling::Yuv420),
+                    ..FfiImageOptions::default()
+                }
+            )
+            .is_ok()
+        );
+        // Invalid combinations are rejected, never silently dropped.
+        for (format, options) in [
+            (
+                ImageOutputFormat::Png,
+                FfiImageOptions {
+                    chroma: Some(FfiChromaSubsampling::Yuv420),
+                    ..FfiImageOptions::default()
+                },
+            ),
+            (
+                ImageOutputFormat::Png,
+                FfiImageOptions {
+                    tiff_compression: Some(FfiTiffCompression::Lzw),
+                    ..FfiImageOptions::default()
+                },
+            ),
+            (
+                ImageOutputFormat::Jpeg,
+                FfiImageOptions {
+                    compression_level: Some(FfiCompressionLevel::Fast),
+                    ..FfiImageOptions::default()
+                },
+            ),
+            (
+                ImageOutputFormat::Tiff,
+                FfiImageOptions {
+                    compression_level: Some(FfiCompressionLevel::Fast),
+                    tiff_compression: Some(FfiTiffCompression::Lzw),
+                    ..FfiImageOptions::default()
+                },
+            ),
+            (
+                ImageOutputFormat::Webp,
+                FfiImageOptions {
+                    chroma: Some(FfiChromaSubsampling::Yuv444),
+                    ..FfiImageOptions::default()
+                },
+            ),
+        ] {
+            assert!(
+                resolve(format, options).is_err(),
+                "{format:?} with {options:?} must be rejected"
+            );
+        }
     }
 
     #[test]

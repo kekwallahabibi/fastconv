@@ -3,14 +3,26 @@
 # Kotlin bindings consumed by the Gradle app.
 #
 # Usage:
-#   scripts/build-native.sh [--abi arm64-v8a|x86_64|all] [--full]
+#   scripts/build-native.sh [--abi arm64-v8a|x86_64|all] [--slim|--full]
 #                           [--api-level N] [--bindings-only] [--skip-bindings]
+#
+# The default profile is `all-codecs,mediacodec` (full desktop format
+# parity). `--slim` selects `mobile-99-hw,mediacodec`; `--full` is accepted
+# as an explicit alias for the default. `--slim` and `--full` together are
+# mutually exclusive.
 #
 # Environment:
 #   ANDROID_NDK_HOME / ANDROID_NDK_LATEST_HOME / ANDROID_NDK_ROOT / ANDROID_NDK
 #   select the NDK (first non-empty wins); otherwise the newest NDK under
 #   ANDROID_HOME/ANDROID_SDK_ROOT is used.
 set -euo pipefail
+
+# `nasm` (needed for x86_64 rav1e/rav1d assembly) often lives in
+# ~/.local/bin, which non-login shells may not have on PATH.
+if [[ -d "$HOME/.local/bin" && ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+    PATH="$HOME/.local/bin:$PATH"
+    export PATH
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ANDROID_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -21,6 +33,7 @@ JNI_LIBS_DIR="$ANDROID_ROOT/app/src/main/jniLibs"
 
 ABI="arm64-v8a"
 FULL=false
+SLIM=false
 API_LEVEL=26
 BINDINGS_ONLY=false
 SKIP_BINDINGS=false
@@ -31,7 +44,8 @@ Cross-compile fastconv for Android and generate the UniFFI Kotlin bindings.
 
 Options:
   --abi <arm64-v8a|x86_64|all>  Target ABI (default: arm64-v8a)
-  --full                       Build all-codecs instead of the mobile-99-hw profile
+  --slim                       Slim mobile-99-hw profile instead of the default
+  --full                       Alias for the default all-codecs profile
   --api-level <N>              Android API level for the NDK clang wrapper (default: 26)
   --bindings-only              Only build the host library and Kotlin bindings
   --skip-bindings              Only cross-compile the native library
@@ -52,6 +66,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --full)
             FULL=true
+            shift
+            ;;
+        --slim)
+            SLIM=true
             shift
             ;;
         --api-level)
@@ -92,11 +110,16 @@ if "$BINDINGS_ONLY" && "$SKIP_BINDINGS"; then
     echo "error: --bindings-only and --skip-bindings are mutually exclusive" >&2
     exit 2
 fi
+if "$SLIM" && "$FULL"; then
+    echo "error: --slim and --full are mutually exclusive" >&2
+    exit 2
+fi
 
-if "$FULL"; then
-    FEATURES="all-codecs,mediacodec"
-else
+if "$SLIM"; then
     FEATURES="mobile-99-hw,mediacodec"
+else
+    # Default (and the --full alias): full desktop format parity.
+    FEATURES="all-codecs,mediacodec"
 fi
 
 HOST_OS="$(uname -s)"

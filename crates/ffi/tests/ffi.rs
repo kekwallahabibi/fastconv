@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fastconv_ffi::{
-    FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiCrop, FfiError, FfiExecutionObserver,
-    FfiMediaEndpoint, FfiPad, FfiResourceBudget, FfiRgbColor, FfiScale, FfiScaleFit,
-    FfiSpatialFilter, FfiTemporalFilter, FfiVideoOptions, compiled_capabilities, convert_audio,
-    convert_image, default_resource_budget, extract_frames, probe_hardware, probe_media,
-    remux_video, stack_images, transcode_video,
+    FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiChromaSubsampling, FfiCompressionLevel,
+    FfiCrop, FfiError, FfiExecutionObserver, FfiImageOptions, FfiMediaEndpoint, FfiPad,
+    FfiResourceBudget, FfiRgbColor, FfiScale, FfiScaleFit, FfiSpatialFilter, FfiTemporalFilter,
+    FfiTiffCompression, FfiVideoOptions, compiled_capabilities, convert_audio, convert_image,
+    default_resource_budget, extract_frames, probe_hardware, probe_media, remux_video,
+    stack_images, transcode_video,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -385,6 +386,7 @@ fn convert_image_supports_path_and_fd_io() -> Result<(), FfiError> {
         Some(75),
         false,
         None,
+        None,
         default_resource_budget(),
         None,
     )?;
@@ -402,6 +404,7 @@ fn convert_image_supports_path_and_fd_io() -> Result<(), FfiError> {
         Some("webp".to_owned()),
         None,
         false,
+        None,
         None,
         default_resource_budget(),
         None,
@@ -463,6 +466,7 @@ fn filtered_dimensions(filter: FfiSpatialFilter) -> Result<(Dimensions, Dimensio
         Some("png".to_owned()),
         None,
         true,
+        None,
         Some(filter.clone()),
         default_resource_budget(),
         None,
@@ -482,6 +486,7 @@ fn filtered_dimensions(filter: FfiSpatialFilter) -> Result<(Dimensions, Dimensio
         Some("png".to_owned()),
         None,
         true,
+        None,
         Some(filter),
         default_resource_budget(),
         None,
@@ -554,6 +559,7 @@ fn convert_image_double_flip_matches_rotate_180() -> Result<(), FfiError> {
             Some("png".to_owned()),
             None,
             true,
+            None,
             Some(filter),
             default_resource_budget(),
             None,
@@ -709,6 +715,250 @@ fn convert_audio_rejects_conflicting_quality_and_bitrate() {
         None,
     );
     assert!(matches!(result, Err(FfiError::InvalidArgument { .. })));
+}
+
+#[test]
+fn convert_audio_aiff_and_alac_on_path_and_fd() -> Result<(), FfiError> {
+    let root = temp_dir("audio-aiff-alac")?;
+    let source = root.join("in.wav");
+    write_wav(&source)?;
+
+    // (format, codec, file name) — ALAC must be accepted as an encoder codec
+    // for both the `alac` container and an explicit `m4a` + `alac` pair.
+    for (format, codec, name) in [
+        ("aiff", None, "out.aiff"),
+        ("alac", None, "out.alac"),
+        ("alac", Some("alac"), "out2.alac"),
+        ("m4a", Some("alac"), "out.m4a"),
+        ("aiff", Some("pcm"), "out-pcm.aiff"),
+    ] {
+        let by_path = root.join(name);
+        convert_audio(
+            path_endpoint(&source),
+            path_endpoint(&by_path),
+            Some(format.to_owned()),
+            codec.map(str::to_owned),
+            None,
+            None,
+            None,
+            default_resource_budget(),
+            None,
+        )?;
+        assert!(
+            fs::metadata(&by_path)?.len() > 0,
+            "{format}/{codec:?} path output must be non-empty"
+        );
+        assert_eq!(probe_media(path_endpoint(&by_path))?.kind, "audio");
+
+        // FD branch: the codec parse must succeed here too (the historical
+        // bug rejected `alac` before the pipeline saw it). The pipeline FD
+        // audio encoder is WAV-only today (`fd.rs` rejects non-WAV modes
+        // explicitly before truncation), so a non-WAV FD request must fail
+        // with that explicit unavailability — never with a codec rejection
+        // and never silently.
+        let by_fd = root.join(format!("fd-{name}"));
+        let input = File::open(&source)?;
+        let output = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&by_fd)?;
+        let fd_result = convert_audio(
+            fd_endpoint(input.as_raw_fd(), "in.wav"),
+            fd_endpoint(output.as_raw_fd(), name),
+            Some(format.to_owned()),
+            codec.map(str::to_owned),
+            None,
+            None,
+            None,
+            default_resource_budget(),
+            None,
+        );
+        drop(output);
+        match fd_result {
+            Ok(_) => {
+                assert!(
+                    fs::metadata(&by_fd)?.len() > 0,
+                    "{format}/{codec:?} FD output must be non-empty"
+                );
+            }
+            Err(FfiError::Pipeline { reason }) => {
+                assert!(
+                    reason.contains("not available on the file-descriptor path"),
+                    "{format}/{codec:?} FD failure must be the explicit pipeline \
+                     limitation, got: {reason}"
+                );
+            }
+            Err(other) => {
+                return Err(FfiError::InvalidArgument {
+                    reason: format!("{format}/{codec:?} FD must not fail codec parsing: {other:?}"),
+                });
+            }
+        }
+    }
+
+    // Stream-selection words are not encoders: rejected with the exact
+    // historical reason before any file is touched, on both branches.
+    for codec in ["copy", "none", " Copy "] {
+        let result = convert_audio(
+            path_endpoint(&source),
+            path_endpoint(&root.join("never.wav")),
+            Some("alac".to_owned()),
+            Some(codec.to_owned()),
+            None,
+            None,
+            None,
+            default_resource_budget(),
+            None,
+        );
+        assert!(
+            matches!(result, Err(FfiError::InvalidArgument { ref reason }) if reason == "audio codec must name an encoder, not copy or none"),
+            "{codec:?} -> {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn convert_image_options_on_path_and_fd() -> Result<(), FfiError> {
+    let root = temp_dir("image-options")?;
+    let source = root.join("in.png");
+    write_png(&source, 32, 32)?;
+
+    // Valid: PNG compression level, TIFF deflate+level, JPEG chroma.
+    for (format, options, name) in [
+        (
+            "png",
+            FfiImageOptions {
+                compression_level: Some(FfiCompressionLevel::Fast),
+                ..FfiImageOptions::default()
+            },
+            "out.png",
+        ),
+        (
+            "tiff",
+            FfiImageOptions {
+                compression_level: Some(FfiCompressionLevel::Best),
+                tiff_compression: Some(FfiTiffCompression::Deflate),
+                ..FfiImageOptions::default()
+            },
+            "out.tiff",
+        ),
+        (
+            "jpeg",
+            FfiImageOptions {
+                chroma: Some(FfiChromaSubsampling::Yuv444),
+                ..FfiImageOptions::default()
+            },
+            "out.jpg",
+        ),
+    ] {
+        let by_path = root.join(name);
+        convert_image(
+            path_endpoint(&source),
+            path_endpoint(&by_path),
+            Some(format.to_owned()),
+            None,
+            format == "png" || format == "tiff",
+            Some(options),
+            None,
+            default_resource_budget(),
+            None,
+        )?;
+        assert!(fs::metadata(&by_path)?.len() > 0, "{format} path output");
+
+        let by_fd = root.join(format!("fd-{name}"));
+        let input = File::open(&source)?;
+        let output = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&by_fd)?;
+        convert_image(
+            fd_endpoint(input.as_raw_fd(), "in.png"),
+            fd_endpoint(output.as_raw_fd(), name),
+            Some(format.to_owned()),
+            None,
+            format == "png" || format == "tiff",
+            Some(options),
+            None,
+            default_resource_budget(),
+            None,
+        )?;
+        drop(output);
+        assert!(fs::metadata(&by_fd)?.len() > 0, "{format} FD output");
+    }
+    Ok(())
+}
+
+#[test]
+fn convert_image_rejects_invalid_options_with_unsupported() -> Result<(), FfiError> {
+    let root = temp_dir("image-options-invalid")?;
+    let source = root.join("in.png");
+    write_png(&source, 32, 32)?;
+    // Invalid combinations are rejected on the path branch (option
+    // validation happens during planning) with a typed Unsupported error.
+    for (format, lossless, options) in [
+        (
+            "png",
+            true,
+            FfiImageOptions {
+                tiff_compression: Some(FfiTiffCompression::Deflate),
+                ..FfiImageOptions::default()
+            },
+        ),
+        (
+            "tiff",
+            true,
+            FfiImageOptions {
+                compression_level: Some(FfiCompressionLevel::Fast),
+                tiff_compression: Some(FfiTiffCompression::Lzw),
+                ..FfiImageOptions::default()
+            },
+        ),
+        (
+            "jpeg",
+            false,
+            FfiImageOptions {
+                compression_level: Some(FfiCompressionLevel::Fast),
+                ..FfiImageOptions::default()
+            },
+        ),
+        (
+            "heic",
+            false,
+            FfiImageOptions {
+                compression_level: Some(FfiCompressionLevel::Fast),
+                ..FfiImageOptions::default()
+            },
+        ),
+        (
+            "png",
+            true,
+            FfiImageOptions {
+                chroma: Some(FfiChromaSubsampling::Yuv420),
+                ..FfiImageOptions::default()
+            },
+        ),
+    ] {
+        let extension = if format == "jpeg" { "jpg" } else { format };
+        let result = convert_image(
+            path_endpoint(&source),
+            path_endpoint(&root.join(format!("never.{extension}"))),
+            Some(format.to_owned()),
+            None,
+            lossless,
+            Some(options),
+            None,
+            default_resource_budget(),
+            None,
+        );
+        assert!(
+            matches!(result, Err(FfiError::Unsupported { .. })),
+            "{format} invalid options must be Unsupported: {result:?}"
+        );
+    }
+    Ok(())
 }
 
 fn make_video(root: &Path) -> Result<PathBuf, FfiError> {
@@ -1229,6 +1479,7 @@ fn convert_image_fd_failure_preserves_existing_output() -> Result<(), FfiError> 
         Some("png".to_owned()),
         None,
         false,
+        None,
         Some(spatial(
             None,
             Some(FfiCrop {
@@ -1272,6 +1523,7 @@ fn validation_errors_are_explicit() -> Result<(), FfiError> {
             Some("png".to_owned()),
             None,
             true,
+            None,
             Some(filter),
             default_resource_budget(),
             None,
@@ -1427,6 +1679,7 @@ fn observer_progress_and_cancellation_are_forwarded() -> Result<(), FfiError> {
         None,
         false,
         None,
+        None,
         default_resource_budget(),
         Some(Box::new(observer.clone())),
     )?;
@@ -1440,6 +1693,7 @@ fn observer_progress_and_cancellation_are_forwarded() -> Result<(), FfiError> {
         Some("webp".to_owned()),
         None,
         false,
+        None,
         None,
         default_resource_budget(),
         Some(Box::new(observer)),
@@ -1466,6 +1720,7 @@ fn invalid_and_alias_fd_endpoints_are_rejected() -> Result<(), FfiError> {
         Some("webp".to_owned()),
         None,
         false,
+        None,
         None,
         default_resource_budget(),
         None,

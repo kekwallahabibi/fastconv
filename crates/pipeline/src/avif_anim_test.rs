@@ -14,6 +14,41 @@ use std::path::PathBuf;
 use rav1d_safe::src::managed::{ColorRange as Rav1dRange, MatrixCoefficients as Rav1dMatrix};
 use yuv::{YuvRange as SimdRange, YuvStandardMatrix};
 
+#[test]
+fn mobile_4k_animation_threads_cap_only_mobile_4k_frames() {
+    use fastconv_domain::ResourceBudget;
+    use std::num::{NonZeroU64, NonZeroUsize};
+    let mobile = ResourceBudget::mobile_preset(
+        NonZeroU64::new(12 * 1024 * 1024 * 1024),
+        NonZeroUsize::new(8),
+    );
+    // 4K-class mobile frames: at most 2 rav1e threads, never zero.
+    assert_eq!(
+        super::mobile_4k_animation_threads(8, &mobile, 3840, 2160),
+        2
+    );
+    assert_eq!(
+        super::mobile_4k_animation_threads(8, &mobile, 4000, 2000),
+        2
+    );
+    assert_eq!(super::mobile_4k_animation_threads(8, &mobile, 0, 0), 8);
+    // Smaller mobile frames keep the historical MAX_ANIM_WORKERS clamp.
+    assert_eq!(
+        super::mobile_4k_animation_threads(8, &mobile, 1920, 1080),
+        8
+    );
+    // Desktop budgets are 100% unchanged.
+    let desktop = ResourceBudget::desktop_default();
+    assert_eq!(
+        super::mobile_4k_animation_threads(8, &desktop, 3840, 2160),
+        8
+    );
+    assert_eq!(
+        super::mobile_4k_animation_threads(64, &desktop, 3840, 2160),
+        crate::video_anim::MAX_ANIM_WORKERS
+    );
+}
+
 fn test_pts_us<T: TryInto<i64>>(index: T) -> i64 {
     index.try_into().unwrap_or(0).saturating_mul(100_000)
 }

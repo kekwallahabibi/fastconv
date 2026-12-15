@@ -14,6 +14,7 @@ import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.data.WorkspaceDraftStore
 import com.fastconv.android.data.workspaceDraftDataStore
 import com.fastconv.android.ui.common.OutputTargets
+import com.fastconv.android.ui.sheets.OptionsDraft
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -180,11 +181,29 @@ class ConvertViewModel(
     fun setTarget(id: String, format: String?) {
         if (state.value.canCancel) return
         coordinator.setTarget(id, format)
+        clearInapplicableImageLossless()
     }
 
     fun setTargetForAll(format: String) {
         if (state.value.canCancel) return
         coordinator.setTargetForAll(format)
+        clearInapplicableImageLossless()
+    }
+
+    /**
+     * Clears a persisted image `lossless` flag once every queued image target
+     * forbids lossless (e.g. switching from JXL to AVIF), preventing a hidden
+     * validation dead-end in the options sheet.
+     */
+    private fun clearInapplicableImageLossless() {
+        if (!options.value.lossless) return
+        val imageTargets = store.current.jobs
+            .filter { it.kind == MediaKind.IMAGE }
+            .mapNotNull { it.targetFormat }
+            .toSet()
+        if (imageTargets.isNotEmpty() && !OptionsDraft.imageShowsLossless(imageTargets)) {
+            options.update { it.copy(lossless = false) }
+        }
     }
 
     fun setOutputTarget(uri: String) {

@@ -72,6 +72,7 @@ import com.fastconv.android.data.SaveLocationMode
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemeSettings
 import com.fastconv.android.ui.common.friendlyUriLabel
+import com.fastconv.android.ui.components.CapabilityChip
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ThemePreviewCard
 import com.fastconv.android.ui.icons.FastconvIcons
@@ -551,7 +552,7 @@ private fun ReadyHardware(
         )
     } else if (otherBackends.isNotEmpty()) {
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             otherBackends.forEach { backend ->
@@ -572,7 +573,7 @@ private fun ReadyHardware(
             )
         } else {
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 mediaCodecBackends.forEach { backend ->
@@ -608,7 +609,7 @@ private fun ReadyHardware(
                 )
             } else {
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     values.forEach { value ->
@@ -632,30 +633,6 @@ private fun CodecLine(label: String, codecs: List<String>) {
     )
 }
 
-/**
- * Read-only capability badge.
- *
- * Deliberately flatter than a [FilterChip] (no selected container, no
- * interaction): a static fact must not look tappable.
- */
-@Composable
-private fun CapabilityChip(label: String) {
-    Surface(
-        shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        border = androidx.compose.foundation.BorderStroke(
-            1.dp,
-            MaterialTheme.colorScheme.outlineVariant,
-        ),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        )
-    }
-}
 
 @Composable
 private fun HistoryEntry(count: Int, onOpenHistory: () -> Unit) {

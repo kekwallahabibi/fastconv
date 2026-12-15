@@ -2,8 +2,10 @@ package com.fastconv.android.ui.convert
 
 import com.fastconv.android.AudioOptions
 import com.fastconv.android.ConversionRequest
+import com.fastconv.android.ImageEncodeOptions
 import com.fastconv.android.MediaRef
 import com.fastconv.android.VideoOptions
+import com.fastconv.android.ui.sheets.ImageFormatCapabilities
 import com.fastconv.android.ui.sheets.OptionsDraft
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 
@@ -31,16 +33,18 @@ object ConversionRequestFactory {
         return when (kind) {
             MediaKind.IMAGE -> {
                 val canonical = TargetFormatResolver.canonicalFormat(format)
+                val image = ImageFormatCapabilities.of(canonical)
                 // Never silently downgrade an explicit lossless request.
-                if (options.lossless && canonical in IMAGE_NO_LOSSLESS) return null
+                if (options.lossless && image.rejectsLossless) return null
                 ConversionRequest.ConvertImage(
                     source = source,
                     target = targetRef,
                     format = format,
                     // Only lossy-capable encoders take quality; GIF rejects
                     // both quality and lossless. Sending them fails the job.
-                    quality = options.imageQuality.takeIf { canonical in IMAGE_QUALITY_FORMATS },
-                    lossless = options.lossless && canonical !in IMAGE_NO_LOSSLESS,
+                    quality = options.imageQuality.takeIf { image.supportsQuality },
+                    lossless = options.lossless && !image.rejectsLossless,
+                    imageOptions = imageEncodeOptions(canonical, options),
                     spatialFilter = options.fx.toSpatialFilter(),
                 )
             }
@@ -49,6 +53,25 @@ object ConversionRequestFactory {
                 TargetFormatResolver.isAudioExtraction(kind, format, capabilities)
             ) {
                 audioRequest(source, targetRef, format, options)
+            } else if (OptionsDraft.isAnimationContainer(format, capabilities)) {
+                // Animated image targets are CPU image encoders fed by decoded
+                // video frames: always a transcode, never a remux, even when
+                // the user set no video override. They carry no audio track.
+                ConversionRequest.TranscodeVideo(
+                    source = source,
+                    target = targetRef,
+                    format = format,
+                    vcodec = null,
+                    acodec = null,
+                    quality = options.videoQuality,
+                    vbitrate = null,
+                    backendName = "cpu",
+                    hwdecode = resolvedHwDecode(options),
+                    videoOptions = null,
+                    spatialFilter = options.fx.toSpatialFilter(),
+                    temporalFilter = options.fx.toTemporalFilter(),
+                    audioFilter = null,
+                )
             } else if (options.wantsVideoTranscode) {
                 // Pick the first container-compatible compiled codec (mjpeg
                 // for mov/mkv/avi on the slim build) instead of assuming
@@ -159,6 +182,28 @@ object ConversionRequestFactory {
         if (TargetFormatResolver.canonicalFormat(format) == "webm") "vp9" else "h264"
 
     /**
+     * Strictly filters the sheet's image extras through the target format's
+     * descriptor: a TIFF compression only for TIFF, an effort only where the
+     * encoder accepts one (TIFF only with Deflate/Auto), a chroma only for
+     * JPEG/AVIF. An all-null result collapses to null so the native side keeps
+     * its defaults.
+     */
+    private fun imageEncodeOptions(
+        canonical: String,
+        options: ConvertOptions,
+    ): ImageEncodeOptions? {
+        val image = ImageFormatCapabilities.of(canonical)
+        val filtered = ImageEncodeOptions(
+            compressionLevel = options.imageCompressionLevel
+                .takeIf { image.acceptsCompressionLevel(options.tiffCompression) },
+            tiffCompression = options.tiffCompression
+                .takeIf { image.supportsTiffCompression },
+            chroma = options.imageChroma.takeIf { image.supportsChroma },
+        )
+        return filtered.takeUnless { it.isEmpty() }
+    }
+
+    /**
      * Clean, user-facing reason [create] would refuse this job, or null when
      * the job can run. Today that is the video-FX preflight: the user asked
      * for a re-encode (quality/FX/backend) into a container this build has
@@ -172,6 +217,8 @@ object ConversionRequestFactory {
         val format = job.targetFormat ?: return null
         if (job.kind != MediaKind.VIDEO || !options.wantsVideoTranscode) return null
         if (TargetFormatResolver.isAudioExtraction(job.kind, format, capabilities)) return null
+        // Animation targets are CPU image encoders and need no video codec.
+        if (OptionsDraft.isAnimationContainer(format, capabilities)) return null
         if (pickedVideoCodec(format, options, capabilities) != null) return null
         val label = TargetFormatResolver.canonicalFormat(format).uppercase()
         return "No video encoder in this build can encode $label. " +
@@ -192,8 +239,9 @@ object ConversionRequestFactory {
         val canonical = TargetFormatResolver.canonicalFormat(format)
         // The container is not the codec: an explicit codec (e.g. FLAC into
         // ogg) changes which rate control and sample rate the encoder accepts.
-        val codec = options.audioCodec?.lowercase() ?: DEFAULT_AUDIO_CODEC[canonical]
-        val lossless = codec in LOSSLESS_AUDIO_CODECS || canonical in LOSSLESS_AUDIO_FORMATS
+        val codec = options.audioCodec?.lowercase() ?: OptionsDraft.defaultAudioCodec(canonical)
+        val lossless = codec in OptionsDraft.LOSSLESS_AUDIO_CODECS ||
+            canonical in LOSSLESS_AUDIO_FORMATS
         val bitrateOnly = codec == "aac"
         val bitrate = if (lossless) null else options.audioBitrateKbps
         val quality = when {
@@ -261,7 +309,12 @@ object ConversionRequestFactory {
         val stem = job.displayName
             .substringBeforeLast('.', job.displayName)
             .ifBlank { "fastconv-output" }
-        return "$stem.${TargetFormatResolver.canonicalFormat(format)}"
+        val canonical = TargetFormatResolver.canonicalFormat(format)
+        // ALAC is carried inside MP4: fastconv-domain accepts both `.alac` and
+        // `.m4a`, and Android's MediaProvider/Files app only reliably handle
+        // `.m4a` with the audio/mp4 MIME type.
+        val extension = if (canonical == "alac") "m4a" else canonical
+        return "$stem.$extension"
     }
 
     /**
@@ -308,30 +361,6 @@ object ConversionRequestFactory {
 
     /** Targets that store PCM unchanged and reject any rate control. */
     private val LOSSLESS_AUDIO_FORMATS = setOf("wav", "flac", "alac", "aiff", "aif")
-
-    /** Audio codecs that reject quality and bitrate. */
-    private val LOSSLESS_AUDIO_CODECS = setOf("flac", "pcm")
-
-    /** Container's default audio codec, used when the user picks none. */
-    private val DEFAULT_AUDIO_CODEC = mapOf(
-        "mp3" to "mp3",
-        "opus" to "opus",
-        "flac" to "flac",
-        "wav" to "pcm",
-        "aiff" to "pcm",
-        "aif" to "pcm",
-        "ogg" to "vorbis",
-        "aac" to "aac",
-        "m4a" to "aac",
-    )
-
-    /** Image formats whose encoder accepts a quality value. */
-    private val IMAGE_QUALITY_FORMATS = setOf(
-        "jpg", "jpeg", "webp", "avif", "heic", "heif", "jxl",
-    )
-
-    /** Image formats whose encoder rejects `lossless = true`. */
-    private val IMAGE_NO_LOSSLESS = setOf("gif", "jpeg", "avif", "heic", "heif")
 
     /** Codecs the MediaCodec encoder can serve. */
     private val MEDIACODEC_VIDEO_CODECS = setOf("h264", "hevc", "av1")

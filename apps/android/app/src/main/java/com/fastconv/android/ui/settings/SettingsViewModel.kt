@@ -22,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -138,6 +139,7 @@ class SettingsViewModel(
      * Hardware is probed lazily: collapsing the card never pays for it, and a
      * retry increments [hardwareRefreshes] to run the probe again.
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     private val hardwareState: Flow<HardwareInspectorState> = hardwareRefreshes.flatMapLatest { generation ->
         if (generation == null) {
             flowOf<HardwareInspectorState>(HardwareInspectorState.Idle)

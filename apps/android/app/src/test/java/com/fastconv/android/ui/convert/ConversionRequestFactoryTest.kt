@@ -1,7 +1,11 @@
 package com.fastconv.android.ui.convert
 
+import com.fastconv.android.AudioBitDepth
+import com.fastconv.android.ChromaSubsampling
+import com.fastconv.android.CompressionLevel
 import com.fastconv.android.ConversionRequest
 import com.fastconv.android.MediaRef
+import com.fastconv.android.TiffCompression
 import com.fastconv.android.testCapabilities
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -203,5 +207,159 @@ class ConversionRequestFactoryTest {
             capabilities = capabilities,
         )
         assertEquals("chosen.png", request?.target?.displayName)
+    }
+
+    @Test
+    fun `image encode options are filtered strictly per target format`() {
+        val all = ConvertOptions(
+            tiffCompression = TiffCompression.DEFLATE,
+            imageCompressionLevel = CompressionLevel.BEST,
+            imageChroma = ChromaSubsampling.YUV444,
+        )
+        fun imageRequest(
+            format: String,
+            options: ConvertOptions = all,
+        ): ConversionRequest.ConvertImage = ConversionRequestFactory.create(
+            job = job(MediaKind.IMAGE, format, displayName = "in.png"),
+            target = target,
+            capabilities = capabilities,
+            options = options,
+        ) as ConversionRequest.ConvertImage
+
+        val tiff = imageRequest("tiff")
+        assertEquals(TiffCompression.DEFLATE, tiff.imageOptions?.tiffCompression)
+        assertEquals(CompressionLevel.BEST, tiff.imageOptions?.compressionLevel)
+        assertNull(tiff.imageOptions?.chroma)
+
+        // Deflate-only effort: LZW keeps the compression but drops the effort.
+        val tiffLzw = imageRequest("tiff", all.copy(tiffCompression = TiffCompression.LZW))
+        assertEquals(TiffCompression.LZW, tiffLzw.imageOptions?.tiffCompression)
+        assertNull(tiffLzw.imageOptions?.compressionLevel)
+
+        val png = imageRequest("png")
+        assertEquals(CompressionLevel.BEST, png.imageOptions?.compressionLevel)
+        assertNull(png.imageOptions?.tiffCompression)
+        assertNull(png.imageOptions?.chroma)
+
+        val avif = imageRequest("avif")
+        assertEquals(CompressionLevel.BEST, avif.imageOptions?.compressionLevel)
+        assertEquals(ChromaSubsampling.YUV444, avif.imageOptions?.chroma)
+        assertNull(avif.imageOptions?.tiffCompression)
+
+        val jpeg = imageRequest("jpeg")
+        assertNull(jpeg.imageOptions?.compressionLevel)
+        assertNull(jpeg.imageOptions?.tiffCompression)
+        assertEquals(ChromaSubsampling.YUV444, jpeg.imageOptions?.chroma)
+
+        // No field ever crosses into a format whose encoder rejects it.
+        for (format in listOf("heic", "gif", "bmp", "qoi", "ico", "pnm")) {
+            assertNull("$format must receive no image options", imageRequest(format).imageOptions)
+        }
+    }
+
+    @Test
+    fun `explicit lossless on a non-lossless format refuses the job`() {
+        assertNull(
+            ConversionRequestFactory.create(
+                job(MediaKind.IMAGE, "jpeg"),
+                target,
+                capabilities,
+                ConvertOptions(lossless = true),
+            ),
+        )
+        assertTrue(
+            ConversionRequestFactory.create(
+                job(MediaKind.IMAGE, "webp"),
+                target,
+                capabilities,
+                ConvertOptions(lossless = true),
+            ) is ConversionRequest.ConvertImage,
+        )
+    }
+
+    @Test
+    fun `alac and aiff audio targets carry no lossy rate control`() {
+        val caps = testCapabilities(audioOutputs = listOf("wav", "flac", "alac", "aiff", "m4a"))
+        val alac = ConversionRequestFactory.create(
+            job = job(MediaKind.AUDIO, "alac", displayName = "song.wav"),
+            target = target,
+            capabilities = caps,
+            options = ConvertOptions(audioQuality = 90.toUByte(), audioBitrateKbps = 320u),
+        ) as ConversionRequest.ConvertAudio
+        assertNull(alac.quality)
+        assertNull(alac.options?.bitrateKbps)
+
+        val aiff = ConversionRequestFactory.create(
+            job = job(MediaKind.AUDIO, "aiff", displayName = "song.wav"),
+            target = target,
+            capabilities = caps,
+            options = ConvertOptions(
+                audioBitDepth = AudioBitDepth.INT24,
+                audioBitrateKbps = 320u,
+            ),
+        ) as ConversionRequest.ConvertAudio
+        assertNull(aiff.quality)
+        assertNull(aiff.options?.bitrateKbps)
+        assertEquals(AudioBitDepth.INT24, aiff.options?.bitDepth)
+    }
+
+    @Test
+    fun `video to an animated target is always a cpu transcode`() {
+        val full = testCapabilities().copy(
+            animatedOutputs = listOf("gif", "webp", "apng", "jxl", "avif", "heic"),
+        )
+        for (format in full.animatedOutputs) {
+            val request = ConversionRequestFactory.create(
+                job = job(MediaKind.VIDEO, format),
+                target = target,
+                capabilities = full,
+                options = ConvertOptions(videoQuality = 70.toUByte()),
+            )
+            assertTrue("$format should transcode", request is ConversionRequest.TranscodeVideo)
+            val transcode = request as ConversionRequest.TranscodeVideo
+            assertNull(transcode.vcodec)
+            assertNull(transcode.acodec)
+            assertNull(transcode.vbitrate)
+            assertEquals(70.toUByte(), transcode.quality)
+            assertEquals("cpu", transcode.backendName)
+            assertNull(transcode.audioFilter)
+
+            // Animations never remux, even with no video override at all.
+            assertTrue(
+                ConversionRequestFactory.create(
+                    job = job(MediaKind.VIDEO, format),
+                    target = target,
+                    capabilities = full,
+                ) is ConversionRequest.TranscodeVideo,
+            )
+
+            // The slim preflight never rejects them for a missing video codec.
+            assertNull(
+                ConversionRequestFactory.userFacingError(
+                    job(MediaKind.VIDEO, format),
+                    com.fastconv.android.slimCapabilities()
+                        .copy(animatedOutputs = full.animatedOutputs),
+                    ConvertOptions(videoQuality = 70.toUByte()),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `alac output name keeps the mp4 extension Android understands`() {
+        assertEquals(
+            "song.m4a",
+            ConversionRequestFactory.outputName(
+                job(MediaKind.AUDIO, "alac", displayName = "song.wav"),
+                "alac",
+            ),
+        )
+        assertEquals(
+            "photo.png",
+            ConversionRequestFactory.outputName(
+                job(MediaKind.IMAGE, "png", displayName = "photo.jpg"),
+                "png",
+            ),
+        )
     }
 }

@@ -41,6 +41,32 @@ class HardwareInspectorTest {
     }
 
     @Test
+    fun `inspect surfaces the full compiled matrix and slim hides alac`() = runTest {
+        val full = com.fastconv.android.fullCapabilities()
+        val fullState = HardwareInspector(
+            FakeFastconvEngine(capabilities = full),
+            UnconfinedTestDispatcher(testScheduler),
+        ).inspect() as HardwareInspectorState.Ready
+        assertEquals(full.imageOutputs, fullState.capabilities.imageOutputs)
+        assertEquals(full.audioOutputs, fullState.capabilities.audioOutputs)
+        assertEquals(full.videoContainers, fullState.capabilities.videoContainers)
+        assertEquals(full.animatedOutputs, fullState.capabilities.animatedOutputs)
+        assertTrue(fullState.capabilities.audioOutputs.containsAll(listOf("aiff", "alac")))
+        assertTrue(fullState.capabilities.videoContainers.containsAll(listOf("avi", "ts")))
+
+        val slim = com.fastconv.android.slimCapabilities()
+        val slimState = HardwareInspector(
+            FakeFastconvEngine(capabilities = slim),
+            UnconfinedTestDispatcher(testScheduler),
+        ).inspect() as HardwareInspectorState.Ready
+        assertTrue(slimState.capabilities.audioOutputs.none { it == "alac" || it == "aiff" })
+        assertEquals(
+            listOf("gif", "webp", "apng"),
+            slimState.capabilities.animatedOutputs,
+        )
+    }
+
+    @Test
     fun `inspect maps a native failure to a retryable error state`() = runTest {
         val engine = FakeFastconvEngine(
             hardwareFailure = FastconvFailure.Unsupported("no mediandk"),

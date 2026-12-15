@@ -50,6 +50,8 @@ jobs:
         run: cargo test --manifest-path crates/ffi/Cargo.toml
 
       - name: Build native library and UniFFI bindings
+        # Default profile is all-codecs,mediacodec (full desktop format
+        # parity); pass --slim to build-native.sh for mobile-99-hw instead.
         # Uses the NDK preinstalled on the runner (ANDROID_NDK_HOME /
         # ANDROID_NDK_LATEST_HOME or the newest NDK under ANDROID_HOME).
         run: ./apps/android/scripts/build-native.sh --abi arm64-v8a
