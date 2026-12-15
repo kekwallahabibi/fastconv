@@ -327,12 +327,26 @@ class OptionsDraftTest {
             listOf<AudioBitDepth?>(null) + AudioBitDepth.entries,
             OptionsDraft.audioBitDepthChoices("pcm", emptySet()),
         )
-        // Auto resolves the container default: m4a defaults to AAC (lossy),
-        // alac to ALAC (16-bit only).
+        // Lossy encoders take no explicit depth.
+        assertEquals(
+            listOf<AudioBitDepth?>(null),
+            OptionsDraft.audioBitDepthChoices("mp3", emptySet()),
+        )
+        // Auto resolves the container default: alac to ALAC (16-bit only).
         assertEquals(
             listOf(null, AudioBitDepth.INT16),
             OptionsDraft.audioBitDepthChoices(null, setOf("alac")),
         )
+        // A mixed batch intersects the choices, independent of target order.
+        for (containers in listOf(
+            linkedSetOf("wav", "alac"),
+            linkedSetOf("alac", "wav"),
+        )) {
+            assertEquals(
+                listOf(null, AudioBitDepth.INT16),
+                OptionsDraft.audioBitDepthChoices(null, containers),
+            )
+        }
     }
 
     @Test

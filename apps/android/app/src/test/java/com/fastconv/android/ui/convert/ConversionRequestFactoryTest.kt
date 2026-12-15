@@ -315,9 +315,10 @@ class ConversionRequestFactoryTest {
             ) as ConversionRequest.ConvertAudio
             return request.options?.bitDepth
         }
-        // ALAC stores 16-bit integers only, FLAC at most 24-bit.
+        // ALAC stores 16-bit integers only, FLAC at most 24-bit, MP3 none.
         assertNull(bitDepth("alac", AudioBitDepth.INT24))
         assertNull(bitDepth("flac", AudioBitDepth.INT32))
+        assertNull(bitDepth("mp3", AudioBitDepth.INT24))
         // Valid PCM-family depths still reach the encoder.
         assertEquals(AudioBitDepth.INT24, bitDepth("aiff", AudioBitDepth.INT24))
         assertEquals(AudioBitDepth.INT24, bitDepth("flac", AudioBitDepth.INT24))

@@ -580,13 +580,27 @@ data class OptionsDraft(
             containers: Set<String>,
         ): List<AudioBitDepth?> {
             val resolved = codec?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-                ?: containers.firstNotNullOfOrNull(::defaultAudioCodec)
-            return when (resolved) {
-                "alac" -> listOf(null, AudioBitDepth.INT16)
-                "flac" -> listOf(null, AudioBitDepth.INT8, AudioBitDepth.INT16, AudioBitDepth.INT24)
-                else -> listOf(null) + AudioBitDepth.entries
+            if (resolved != null) return bitDepthChoicesFor(resolved)
+            // Auto over several containers: intersect so the choices do not
+            // depend on the queued target order (a WAV+ALAC batch shows only
+            // what both encoders accept).
+            val all = listOf<AudioBitDepth?>(null) + AudioBitDepth.entries
+            if (containers.isEmpty()) return all
+            return all.filter { depth ->
+                containers.all { depth in bitDepthChoicesFor(defaultAudioCodec(it)) }
             }
         }
+
+        private fun bitDepthChoicesFor(codec: String?): List<AudioBitDepth?> =
+            when (codec?.trim()?.lowercase()) {
+                // `alac-encoder` is wired for 16-bit integer samples only.
+                "alac" -> listOf(null, AudioBitDepth.INT16)
+                // flacenc stores at most 24-bit integers.
+                "flac" -> listOf(null, AudioBitDepth.INT8, AudioBitDepth.INT16, AudioBitDepth.INT24)
+                // Lossy encoders consume normalized f32 input: no depth.
+                "mp3", "aac", "opus", "vorbis" -> listOf(null)
+                else -> listOf(null) + AudioBitDepth.entries
+            }
 
         /**
          * Codecs a standalone audio target can carry, intersected across every
