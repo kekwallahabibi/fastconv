@@ -1092,6 +1092,13 @@ impl MediaCodecPacketAssembler {
         self.retained_bytes
     }
 
+    /// Narrows the packet budget when live frame buffers grow. Retained
+    /// packets are not dropped; the next pushed packet is rejected when it no
+    /// longer fits the combined live + packet cap.
+    pub(crate) fn set_stream_budget(&mut self, max_stream_bytes: usize) {
+        self.max_stream_bytes = max_stream_bytes;
+    }
+
     /// Records the emitted duration for a queued PTS, overriding the source
     /// packet lookup. CPU decode can resample the frame rate, so the encoder
     /// sees PTS values that no source packet carries.
@@ -2313,6 +2320,25 @@ mod tests {
         // A cap one byte below the sample size fails immediately.
         let mut over_cap = test_assembler(VideoCodec::H264, &source, exact - 1, 1 << 20, 100)?;
         assert!(over_cap.push_output(&h264_key_annex_b(), 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn assembler_rejects_packet_growth_after_live_budget_shrinks() -> Result<(), PipelineError> {
+        let source = vec![source_packet(0, 33_333), source_packet(33_333, 33_333)];
+        let mut assembler = test_assembler(VideoCodec::H264, &source, 1 << 20, 1 << 20, 100)?;
+        assembler.push_output(&h264_key_annex_b(), 0, 0)?;
+        let retained = assembler.retained_bytes();
+        assert!(retained > 0);
+        // A live frame buffer shrinks the packet budget: growth past it fails.
+        assembler.set_stream_budget(retained + 1);
+        assert!(
+            assembler
+                .push_output(&h264_p_annex_b(3), 33_333, 0)
+                .is_err()
+        );
+        // Packets already retained are not dropped by the shrink.
+        assert_eq!(assembler.retained_bytes(), retained);
         Ok(())
     }
 
@@ -4186,6 +4212,9 @@ mod ffi {
         let mut destination = Nv12Destination::default();
         let mut frames_encoded = 0_u64;
         let mut emitted_frames = 0_u64;
+        // Largest live frame allocation seen so far; the packet budget only
+        // shrinks while a frame buffer stays alive for the whole track.
+        let mut max_live = 0usize;
         let scratch_cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
         let frame_cap = frame_pool_cap.min(scratch_cap);
         decode_video_track_streaming_with_cancel(
@@ -4268,6 +4297,11 @@ mod ffi {
                         "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
                     )));
                 }
+                // Packets may still be drained while this frame stays live, so
+                // shrink the assembler budget to the remaining room. It never
+                // grows back: the frame buffer is reused for the whole track.
+                max_live = max_live.max(live);
+                assembler.set_stream_budget(packet_cap.min(stream_cap.saturating_sub(max_live)));
                 source_nv12.resize(length, 0_u8);
                 pack(&mut source_nv12, width_us)?;
                 if filter.is_active() {
