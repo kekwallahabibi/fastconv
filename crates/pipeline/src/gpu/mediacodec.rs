@@ -1087,6 +1087,11 @@ impl MediaCodecPacketAssembler {
         }
     }
 
+    /// Bytes retained by accepted packets so far.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
     /// Records the emitted duration for a queued PTS, overriding the source
     /// packet lookup. CPU decode can resample the frame rate, so the encoder
     /// sees PTS values that no source packet carries.
@@ -4218,7 +4223,7 @@ mod ffi {
                 let width_us = usize::try_from(info.width)
                     .map_err(|_| backend_error("MediaCodec frame width exceeds usize"))?;
                 let length = nv12_buffer_len(info.width, info.height, width_us)?;
-                let destination_len = if filter.is_active() {
+                let (destination_len, workspace_bytes) = if filter.is_active() {
                     let (dst_w, dst_h) = filter.target_dimensions(info.width, info.height)?;
                     let workspace = filter.workspace_bytes(info.width, info.height, dst_w, dst_h);
                     if workspace > scratch_cap {
@@ -4228,9 +4233,14 @@ mod ffi {
                     }
                     let dst_w_us = usize::try_from(dst_w)
                         .map_err(|_| backend_error("MediaCodec filter width exceeds usize"))?;
-                    nv12_buffer_len(dst_w, dst_h, dst_w_us)?
+                    (
+                        nv12_buffer_len(dst_w, dst_h, dst_w_us)?,
+                        usize::try_from(workspace).map_err(|_| {
+                            backend_error("MediaCodec filter workspace exceeds usize")
+                        })?,
+                    )
                 } else {
-                    0
+                    (0, 0)
                 };
                 // Charge every live frame buffer (source plus filter
                 // destination) against the selected cap before allocating.
@@ -4240,6 +4250,22 @@ mod ffi {
                 if u64::try_from(combined).unwrap_or(u64::MAX) > frame_cap {
                     return Err(backend_error(format!(
                         "MediaCodec frame needs {combined} bytes for source+destination, exceeding the {frame_cap} byte budget"
+                    )));
+                }
+                // The upfront reservation used the track geometry, but a decoder
+                // may legally emit a larger coded frame: re-check live buffers
+                // plus retained packets against the full cap with actual sizes
+                // before growing either side.
+                let live = combined
+                    .checked_add(workspace_bytes)
+                    .ok_or_else(|| backend_error("MediaCodec live buffer size overflow"))?;
+                let projected = assembler
+                    .retained_bytes()
+                    .checked_add(live)
+                    .ok_or_else(|| backend_error("MediaCodec retained plus live size overflow"))?;
+                if projected > stream_cap {
+                    return Err(backend_error(format!(
+                        "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
                     )));
                 }
                 source_nv12.resize(length, 0_u8);
