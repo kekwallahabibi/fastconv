@@ -940,9 +940,6 @@ impl SpatialProcessor {
             pad,
         } = resolved;
         require_even(out_width, out_height)?;
-        // The resizer owns workspace outside this budget, so its own ceiling
-        // must not exceed the cap this call is running under.
-        let max_bytes = budget.max;
         let plane_bytes = checked_bytes(src_width, src_height, 1)?;
         let chroma_bytes = checked_bytes(src_width / 2, src_height / 2, 1)?;
         if prepared {
@@ -1109,7 +1106,34 @@ impl SpatialProcessor {
             } else {
                 (second, first)
             };
-            self.yuv_resizer.set_max_buffer_bytes(max_bytes);
+            // The resizer admits its own buffers against the ceiling it is
+            // given, counting the planes it reads and writes - but those
+            // planes are already charged to this budget, and every other live
+            // scratch buffer is not visible to it. Hand it exactly the
+            // remaining room plus that overlap so the whole call, resizer
+            // workspace included, stays within `budget.max`.
+            let resizer_overlap = checked_bytes(width, height, 1)?
+                .saturating_add(checked_bytes(width / 2, height / 2, 1)?.saturating_mul(2))
+                .saturating_add(
+                    dst_y
+                        .capacity()
+                        .max(checked_bytes(scale_width, scale_height, 1)?),
+                )
+                .saturating_add(dst_u.capacity().max(checked_bytes(
+                    scale_width / 2,
+                    scale_height / 2,
+                    1,
+                )?))
+                .saturating_add(dst_v.capacity().max(checked_bytes(
+                    scale_width / 2,
+                    scale_height / 2,
+                    1,
+                )?));
+            let resizer_cap = budget
+                .max
+                .saturating_sub(budget.live())
+                .saturating_add(resizer_overlap);
+            self.yuv_resizer.set_max_buffer_bytes(resizer_cap);
             self.yuv_resizer.resize_yuv420_into(
                 &from[0],
                 &from[1],
@@ -2963,6 +2987,42 @@ mod tests {
             YuvColor::default(),
             retained.saturating_add(estimate).saturating_add(1024),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_nv12_scale_respects_the_call_ceiling() -> Result<(), SpatialError> {
+        let chain = || {
+            ImageFilterChain::new(
+                Some(ScaleSpec::Exact {
+                    width: nz(8),
+                    height: nz(6),
+                }),
+                ResizeAlgorithm::Lanczos3,
+            )
+        };
+        let (src_y, src_uv) = nv12_source(16, 16);
+        // The resizer's convolution workspace is admitted against this call's
+        // remaining room, so the smallest admitted ceiling is the real peak.
+        let (mut low, mut high) = (0_usize, 1_usize << 20);
+        while low < high {
+            let mid = low.saturating_add(high) / 2;
+            let (result, _, _) = run_bounded_nv12(chain(), &src_y, &src_uv, 16, 16, mid);
+            if result.is_ok() {
+                high = mid;
+            } else {
+                low = mid.saturating_add(1);
+            }
+        }
+        let (admitted, _, _) = run_bounded_nv12(chain(), &src_y, &src_uv, 16, 16, low);
+        assert_eq!(admitted?, (8, 6));
+        let (rejected, held, _) =
+            run_bounded_nv12(chain(), &src_y, &src_uv, 16, 16, low.saturating_sub(1));
+        assert!(matches!(
+            rejected,
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+        assert!(held < low, "a rejected call retained {held} bytes");
         Ok(())
     }
 
