@@ -457,8 +457,14 @@ impl SpatialProcessor {
         }
         // `filter_yuv420_inner` grows all six plane slots even when only one
         // stage is active: set 0 covers the source, set 1 the stage result.
+        // The NV12 entry additionally retains the two deinterleaved chroma
+        // output buffers (`uv_out`), charged at destination size.
+        let uv_out_pair = u64::from(dst_width.max(1) / 2)
+            .saturating_mul(u64::from(dst_height.max(1) / 2))
+            .saturating_mul(2);
         let planar = plane_set(src_width, src_height)
             .saturating_add(plane_set(width, height))
+            .saturating_add(uv_out_pair)
             .min(cap);
         let mut total = packed.max(planar);
 
@@ -2018,8 +2024,9 @@ mod tests {
             })?);
         let crop = SpatialProcessor::new(crop_only);
         // A single-stage crop still retains the planar source and stage plane
-        // sets even though the packed fast path writes straight to the dst.
-        assert_eq!(crop.workspace_bytes(4, 4, 2, 2), 30);
+        // sets even though the packed fast path writes straight to the dst,
+        // plus the NV12 chroma output pair (2 x 1 byte at 2x2).
+        assert_eq!(crop.workspace_bytes(4, 4, 2, 2), 32);
 
         let scale = ImageFilterChain::new(
             Some(ScaleSpec::Exact {
