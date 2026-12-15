@@ -498,9 +498,17 @@ private fun VideoSection(
                 draft.mediaCodecAvailable(capabilities)
         },
     )
-    if (!draft.mediaCodecAvailable(capabilities)) {
+    // Distinguish "this build/device cannot encode with MediaCodec" from
+    // "no MediaCodec-servable codec is picked yet" so the hint stays true.
+    if (!capabilities.mediacodecVideoOutputSupported || !capabilities.mediacodecCompiled) {
         Text(
-            text = stringResource(R.string.options_mediacodec_decode_only),
+            text = stringResource(R.string.options_mediacodec_encode_unavailable),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else if (!draft.mediaCodecAvailable(capabilities)) {
+        Text(
+            text = stringResource(R.string.options_mediacodec_pick_codec),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

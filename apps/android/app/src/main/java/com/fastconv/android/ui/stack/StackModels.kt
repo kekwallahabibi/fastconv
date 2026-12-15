@@ -52,9 +52,8 @@ sealed interface StackValidationIssue {
     data class FpsNotPositiveFinite(val value: Double) : StackValidationIssue
     data class FpsOutOfRange(val value: Double) : StackValidationIssue
     data class QualityOutOfRange(val value: Int) : StackValidationIssue
-    data class MediaCodecUnavailable(val codec: String?) : StackValidationIssue
     data object MediaCodecNotForAnimation : StackValidationIssue
-    data object MediaCodecUnsupported : StackValidationIssue
+    data object MediaCodecNotAvailableInStack : StackValidationIssue
 
     /** A shared FX draft finding; stacking must not start with an invalid FX. */
     data class FxInvalid(val issue: FxValidationIssue) : StackValidationIssue
@@ -85,12 +84,10 @@ val StackValidationIssue.message: String
         is StackValidationIssue.FpsOutOfRange ->
             "FPS must be within ${MIN_STACK_FPS}..${MAX_STACK_FPS}, got $value."
         is StackValidationIssue.QualityOutOfRange -> "Quality must be 1..100, got $value."
-        is StackValidationIssue.MediaCodecUnavailable ->
-            "MediaCodec is unavailable${codec?.let { " for $it" } ?: ""}; pick a codec or CPU."
         StackValidationIssue.MediaCodecNotForAnimation ->
             "MediaCodec cannot encode animation formats; pick CPU."
-        StackValidationIssue.MediaCodecUnsupported ->
-            "MediaCodec cannot encode Stack output yet; pick CPU."
+        StackValidationIssue.MediaCodecNotAvailableInStack ->
+            "MediaCodec hardware encoding is not available for Stack yet; pick CPU."
         is StackValidationIssue.FxInvalid -> issue.message
     }
 
@@ -147,7 +144,17 @@ data class StackOptions(
             // can carry, so validate the same effective codec the request sends
             // (never a hardcoded h264 that a slim build may not compile).
             effectiveVideoCodec(capabilities)?.let { effective ->
+                // Codec findings stay independent of backend availability: a
+                // codec the MediaCodec encoder contract serves is not a codec
+                // error even though the Stack MediaCodec backend is reported
+                // separately below. This keeps the codec check meaningful for
+                // the day the Stack planner gains a MediaCodec executor.
+                val servableByMediaCodec = backend == EncodeBackend.MediaCodec &&
+                    OptionsDraft.MEDIACODEC_VIDEO_CODECS.any {
+                        it.equals(effective, ignoreCase = true)
+                    }
                 if (
+                    !servableByMediaCodec &&
                     capabilities.videoEncodeCodecs.none { it.equals(effective, ignoreCase = true) }
                 ) {
                     add(StackValidationIssue.CodecUnsupported(effective))
@@ -168,11 +175,13 @@ data class StackOptions(
         }
         if (quality.toInt() !in 1..100) add(StackValidationIssue.QualityOutOfRange(quality.toInt()))
         if (backend == EncodeBackend.MediaCodec) {
-            // The Stack encoder has no MediaCodec implementation at all.
             if (isAnimation(capabilities)) {
                 add(StackValidationIssue.MediaCodecNotForAnimation)
             } else {
-                add(StackValidationIssue.MediaCodecUnsupported)
+                // The Stack image-sequence planner has no MediaCodec encode
+                // executor (Feature #4 added Convert video encode only), so the
+                // backend is unavailable regardless of device capabilities.
+                add(StackValidationIssue.MediaCodecNotAvailableInStack)
             }
         }
         fx.validationIssues(listOf(FxTab.SPATIAL)).forEach { add(StackValidationIssue.FxInvalid(it)) }

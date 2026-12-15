@@ -19,7 +19,8 @@
     <string name="notification_permission_denied">Notifications are off. Background conversions still run, but progress and the Cancel action will not be shown.</string>
     <string name="workspace_start_blocked_busy">Another conversion is already running. Cancel or wait for it to finish first.</string>
     <string name="workspace_start_failed">The conversion service could not be started. Try again.</string>
-    <string name="options_mediacodec_decode_only">MediaCodec is decode-only in this build</string>
+    <string name="options_mediacodec_encode_unavailable">MediaCodec hardware encoding is unavailable in this build or on this device.</string>
+    <string name="options_mediacodec_pick_codec">Pick H.264, HEVC or AV1 to encode with MediaCodec.</string>
     <string name="expressive_more_options">More options</string>
     <string name="expressive_warning_title">Heads up</string>
     <string name="expressive_dismiss">Dismiss</string>
@@ -96,6 +97,7 @@
     <string name="settings_folder_permission_denied">Folder access could not be kept; choose another folder</string>
     <string name="settings_hardware_no_media_codec">No MediaCodec backend compiled or detected on this device.</string>
     <string name="settings_hardware_media_codec_not_detected">MediaCodec is compiled in but no backend was detected on this device.</string>
+    <string name="settings_hardware_media_codec_no_encode">MediaCodec was detected, but this build cannot encode video with it.</string>
     <string name="settings_hardware_matrix">Compiled codec matrix</string>
     <string name="settings_hardware_none">None</string>
     <string name="settings_hardware_codecs">%1$s: %2$s</string>
@@ -282,6 +284,7 @@
     <string name="stack_format_title">Container / animated format</string>
     <string name="stack_codec_title">Video codec</string>
     <string name="stack_timing_title">Timing and quality</string>
+    <string name="stack_mediacodec_unavailable">MediaCodec hardware encoding is not available for Stack yet.</string>
     <string name="stack_loop_title">Loop</string>
     <string name="stack_loop_infinite">Infinite</string>
     <string name="stack_loop_once">Once</string>

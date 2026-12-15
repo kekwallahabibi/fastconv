@@ -509,11 +509,10 @@ private fun HardwareContent(
             profileName = hardware.capabilities.profileName,
             encoders = hardware.capabilities.videoEncodeCodecs,
             decoders = hardware.capabilities.videoDecodeCodecs,
-            // Detected on the device OR compiled into this build.
-            mediaCodecAvailable = hardware.capabilities.mediacodecCompiled ||
-                hardware.hardware.backends.any { backend ->
-                    backend.name.contains("mediacodec", ignoreCase = true)
-                },
+            // Hardware encode support is a build/device fact from the FFI;
+            // a probed decode-only backend must not claim an encoder.
+            mediaCodecAvailable = hardware.capabilities.mediacodecVideoOutputSupported &&
+                hardware.capabilities.mediacodecCompiled,
             capabilityChips = hardware.capabilityChips(),
         )
     }
@@ -560,27 +559,38 @@ private fun ReadyHardware(
             }
         }
     }
-    if (mediaCodecAvailable) {
+    if (mediaCodecBackends.isNotEmpty()) {
         Text(
             text = stringResource(R.string.settings_hardware_media_codec),
             style = MaterialTheme.typography.titleSmall,
         )
-        if (mediaCodecBackends.isEmpty()) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            mediaCodecBackends.forEach { backend ->
+                CapabilityChip("${backend.name}: ${backend.capability}")
+            }
+        }
+        // A probed backend is decode information: list it, but never let it
+        // imply this build can encode video through MediaCodec.
+        if (!mediaCodecAvailable) {
             Text(
-                text = stringResource(R.string.settings_hardware_media_codec_not_detected),
+                text = stringResource(R.string.settings_hardware_media_codec_no_encode),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        } else {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                mediaCodecBackends.forEach { backend ->
-                    CapabilityChip("${backend.name}: ${backend.capability}")
-                }
-            }
         }
+    } else if (mediaCodecAvailable) {
+        Text(
+            text = stringResource(R.string.settings_hardware_media_codec),
+            style = MaterialTheme.typography.titleSmall,
+        )
+        Text(
+            text = stringResource(R.string.settings_hardware_media_codec_not_detected),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     } else {
         Text(
             text = stringResource(R.string.settings_hardware_no_media_codec),

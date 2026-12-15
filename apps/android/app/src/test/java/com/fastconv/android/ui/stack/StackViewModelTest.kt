@@ -181,11 +181,12 @@ class StackViewModelTest {
         model.setBackend(EncodeBackend.MediaCodec)
         runCurrent()
 
-        // The compiled build has no MediaCodec backend.
+        // The default test build cannot produce MediaCodec video output.
         assertEquals(EncodeBackend.MediaCodec, model.state.value.options.backend)
         assertEquals("mediacodec", model.state.value.options.backend.backendName)
         assertTrue(
-            model.state.value.issues.any { it is StackValidationIssue.MediaCodecUnsupported },
+            model.state.value.issues
+                .contains(StackValidationIssue.MediaCodecNotAvailableInStack),
         )
         assertFalse(model.state.value.canStart)
         assertNull(model.buildRequest(model.state.value))
@@ -201,7 +202,10 @@ class StackViewModelTest {
         val model = StackViewModel(
             executor,
             ::testBudget,
-            testCapabilities().copy(mediacodecCompiled = true),
+            testCapabilities().copy(
+                mediacodecCompiled = true,
+                mediacodecVideoOutputSupported = true,
+            ),
             backgroundScope,
         )
         model.addNamed("a.png")
@@ -215,6 +219,73 @@ class StackViewModelTest {
             model.state.value.issues.contains(StackValidationIssue.MediaCodecNotForAnimation),
         )
         assertFalse(model.state.value.canStart)
+    }
+
+    @Test
+    fun `mediacodec backend is unavailable even with supported caps and h264`() = runTest {
+        val model = StackViewModel(
+            RecordingExecutor(),
+            ::testBudget,
+            testCapabilities().copy(
+                mediacodecCompiled = true,
+                mediacodecVideoOutputSupported = true,
+            ),
+            backgroundScope,
+        )
+        model.addNamed("a.png")
+        model.setTarget("content://tree/out")
+        model.setFormat("mp4")
+        model.setCodec("h264")
+        model.setBackend(EncodeBackend.MediaCodec)
+        runCurrent()
+
+        // Stack has no MediaCodec encode executor yet: even supported caps and
+        // a servable codec must not enable Start.
+        assertEquals(EncodeBackend.MediaCodec, model.state.value.options.backend)
+        assertTrue(
+            model.state.value.issues
+                .contains(StackValidationIssue.MediaCodecNotAvailableInStack),
+        )
+        assertFalse(
+            model.state.value.issues.any { it is StackValidationIssue.CodecUnsupported },
+        )
+        assertFalse(model.state.value.canStart)
+        assertNull(model.buildRequest(model.state.value))
+    }
+
+    @Test
+    fun `stack codec validation stays independent of the unavailable mediacodec backend`() {
+        // Slim build: MJPEG is the only CPU encoder, yet H.264 is served by the
+        // MediaCodec encoder contract. The backend is unavailable in Stack, but
+        // the codec itself must not also be reported as unsupported.
+        val slim = com.fastconv.android.slimCapabilities().copy(
+            mediacodecCompiled = true,
+            mediacodecVideoOutputSupported = true,
+        )
+        val options = StackOptions(
+            format = "mp4",
+            vcodec = "h264",
+            backend = EncodeBackend.MediaCodec,
+        )
+        val issues = options.validationIssues(slim, hasSources = true, hasTarget = true)
+        assertTrue(
+            issues.toString(),
+            issues.contains(StackValidationIssue.MediaCodecNotAvailableInStack),
+        )
+        assertFalse(
+            issues.toString(),
+            issues.any { it is StackValidationIssue.CodecUnsupported },
+        )
+
+        // Animation targets stay permanently invalid for MediaCodec.
+        val animated = StackOptions(
+            format = "gif",
+            backend = EncodeBackend.MediaCodec,
+        )
+        assertTrue(
+            animated.validationIssues(slim, hasSources = true, hasTarget = true)
+                .contains(StackValidationIssue.MediaCodecNotForAnimation),
+        )
     }
 
     @Test
