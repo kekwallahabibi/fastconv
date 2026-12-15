@@ -1262,6 +1262,54 @@ impl MediaCodecPacketAssembler {
     }
 }
 
+/// Enforces the shared cap for live frame buffers plus retained packets and
+/// narrows the assembler's packet budget to the remaining room.
+///
+/// `retained_scratch` is what the filter state actually holds, not the static
+/// admission estimate: a worker reused across frame sizes keeps the largest
+/// capacities it ever grew.
+#[cfg_attr(
+    not(all(target_os = "android", feature = "mediacodec")),
+    allow(
+        dead_code,
+        reason = "shared-cap arithmetic exercised by host tests; production caller is the Android FFI entry point"
+    )
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared-cap check needs every live buffer, both caps and the running maximum explicitly"
+)]
+fn charge_live_buffers(
+    assembler: &mut MediaCodecPacketAssembler,
+    source_capacity: usize,
+    destination_capacity: usize,
+    retained_scratch: usize,
+    stream_cap: usize,
+    packet_cap: usize,
+    max_live: &mut usize,
+) -> Result<(), PipelineError> {
+    let cap_error = |reason: String| PipelineError::GpuBackendFailed {
+        backend: GpuBackend::MediaCodec,
+        reason,
+    };
+    let live = source_capacity
+        .checked_add(destination_capacity)
+        .and_then(|bytes| bytes.checked_add(retained_scratch))
+        .ok_or_else(|| cap_error("MediaCodec live capacity overflow".to_owned()))?;
+    let projected = assembler
+        .retained_bytes()
+        .checked_add(live)
+        .ok_or_else(|| cap_error("MediaCodec retained plus live size overflow".to_owned()))?;
+    if projected > stream_cap {
+        return Err(cap_error(format!(
+            "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
+        )));
+    }
+    *max_live = (*max_live).max(live);
+    assembler.set_stream_budget(packet_cap.min(stream_cap.saturating_sub(*max_live)));
+    Ok(())
+}
+
 /// Converts one image batch to `.heic` on Android `MediaCodec`.
 ///
 /// # Errors
@@ -1486,7 +1534,7 @@ mod tests {
         BUFFER_FLAG_KEY_FRAME, MediaCodecBitrateConfig, MediaCodecBitrateMode,
         MediaCodecColorFormat, MediaCodecCropRect, MediaCodecHeicConfig, MediaCodecMime,
         MediaCodecPacketAssembler, MediaCodecProfileLevel, MediaCodecSessionEvent,
-        MediaCodecSessionState, MediaCodecTranscodePath, backend_error,
+        MediaCodecSessionState, MediaCodecTranscodePath, backend_error, charge_live_buffers,
         encode_video_mediacodec_cpu_decode_streaming, encode_video_mediacodec_surface_streaming,
         mediacodec_compiled_in, mediacodec_video_output_supported, pack_yuv_buffer_to_nv12,
         probe_hardware_encode_codecs,
@@ -2342,6 +2390,34 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn shared_cap_counts_retained_packets_and_live_buffers_together() -> Result<(), PipelineError> {
+        let source = vec![source_packet(0, 33_333)];
+        let mut assembler = test_assembler(VideoCodec::H264, &source, 1 << 20, 1 << 20, 100)?;
+        assembler.push_output(&h264_key_annex_b(), 0, 0)?;
+        let retained = assembler.retained_bytes();
+        assert!(retained > 0);
+        // Exactly the room left after the retained packet is admitted.
+        let cap = retained + 1_000;
+        let mut max_live = 0_usize;
+        charge_live_buffers(&mut assembler, 400, 300, 300, cap, 1 << 20, &mut max_live)?;
+        assert_eq!(max_live, 1_000);
+        // The packet budget was narrowed to the remainder, so growing a packet
+        // while the frame buffers stay live is rejected.
+        assert!(
+            assembler
+                .push_output(&h264_p_annex_b(3), 33_333, 0)
+                .is_err()
+        );
+        // One extra live byte is rejected before the budget changes.
+        assert!(
+            charge_live_buffers(&mut assembler, 400, 300, 301, cap, 1 << 20, &mut max_live)
+                .is_err()
+        );
+        assert_eq!(max_live, 1_000);
+        Ok(())
+    }
+
     fn encoded_sample(
         codec: VideoCodec,
     ) -> Result<crate::video_codecs::EncodedVideoStream, PipelineError> {
@@ -2496,7 +2572,8 @@ mod ffi {
     use super::{
         DEFAULT_MAX_FRAMES, DEFAULT_MAX_PACKET_BYTES, MediaCodecBitrateConfig,
         MediaCodecColorFormat, MediaCodecCropRect, MediaCodecMime, MediaCodecPacketAssembler,
-        MediaCodecProfileLevel, crop_rect_from_platform, pack_yuv_buffer_to_nv12,
+        MediaCodecProfileLevel, charge_live_buffers, crop_rect_from_platform,
+        pack_yuv_buffer_to_nv12,
     };
     use crate::PipelineError;
     use crate::filter_hook::{
@@ -3907,39 +3984,6 @@ mod ffi {
         }
     }
 
-    /// Enforces the shared cap for live frame buffers plus retained packets
-    /// and narrows the assembler's packet budget to the remaining room.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the shared-cap check needs every live buffer, both caps and the running maximum explicitly"
-    )]
-    fn charge_live_buffers(
-        assembler: &mut MediaCodecPacketAssembler,
-        source_capacity: usize,
-        destination_capacity: usize,
-        workspace_bytes: usize,
-        stream_cap: usize,
-        packet_cap: usize,
-        max_live: &mut usize,
-    ) -> Result<(), PipelineError> {
-        let live = source_capacity
-            .checked_add(destination_capacity)
-            .and_then(|bytes| bytes.checked_add(workspace_bytes))
-            .ok_or_else(|| backend_error("MediaCodec live capacity overflow"))?;
-        let projected = assembler
-            .retained_bytes()
-            .checked_add(live)
-            .ok_or_else(|| backend_error("MediaCodec retained plus live size overflow"))?;
-        if projected > stream_cap {
-            return Err(backend_error(format!(
-                "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
-            )));
-        }
-        *max_live = (*max_live).max(live);
-        assembler.set_stream_budget(packet_cap.min(stream_cap.saturating_sub(*max_live)));
-        Ok(())
-    }
-
     /// Surface zero-copy encode: the hardware decoder renders directly into
     /// the hardware encoder's input surface while the same bounded loop queues
     /// decoder input and drains encoder output, so neither pool can deadlock.
@@ -4285,24 +4329,13 @@ mod ffi {
                 let width_us = usize::try_from(info.width)
                     .map_err(|_| backend_error("MediaCodec frame width exceeds usize"))?;
                 let length = nv12_buffer_len(info.width, info.height, width_us)?;
-                let (destination_len, workspace_bytes) = if filter.is_active() {
+                let destination_len = if filter.is_active() {
                     let (dst_w, dst_h) = filter.target_dimensions(info.width, info.height)?;
-                    let workspace = filter.workspace_bytes(info.width, info.height, dst_w, dst_h);
-                    if workspace > scratch_cap {
-                        return Err(backend_error(format!(
-                            "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
-                        )));
-                    }
                     let dst_w_us = usize::try_from(dst_w)
                         .map_err(|_| backend_error("MediaCodec filter width exceeds usize"))?;
-                    (
-                        nv12_buffer_len(dst_w, dst_h, dst_w_us)?,
-                        usize::try_from(workspace).map_err(|_| {
-                            backend_error("MediaCodec filter workspace exceeds usize")
-                        })?,
-                    )
+                    nv12_buffer_len(dst_w, dst_h, dst_w_us)?
                 } else {
-                    (0, 0)
+                    0
                 };
                 // Charge every live frame buffer (source plus filter
                 // destination) against the selected cap before allocating.
@@ -4314,22 +4347,6 @@ mod ffi {
                         "MediaCodec frame needs {combined} bytes for source+destination, exceeding the {frame_cap} byte budget"
                     )));
                 }
-                // The upfront reservation used the track geometry, but a decoder
-                // may legally emit a larger coded frame: re-check live buffers
-                // plus retained packets against the full cap with actual sizes
-                // before growing either side.
-                let live = combined
-                    .checked_add(workspace_bytes)
-                    .ok_or_else(|| backend_error("MediaCodec live buffer size overflow"))?;
-                let projected = assembler
-                    .retained_bytes()
-                    .checked_add(live)
-                    .ok_or_else(|| backend_error("MediaCodec retained plus live size overflow"))?;
-                if projected > stream_cap {
-                    return Err(backend_error(format!(
-                        "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
-                    )));
-                }
                 // Bound growth before `resize`: reserve exactly the logical
                 // length instead of the amortized doubling `resize` can trigger.
                 if source_nv12.capacity() < length {
@@ -4337,10 +4354,10 @@ mod ffi {
                         .try_reserve_exact(length.saturating_sub(source_nv12.len()))
                         .map_err(|_| backend_error("MediaCodec source frame allocation failed"))?;
                 }
-                // A reservation may hand back more capacity than requested, and
-                // destination planes may still hold capacity from earlier
-                // frames: charge the real capacities before filtering grows
-                // anything.
+                // Charge the real capacities - the source reservation, the
+                // destination planes retained from earlier frames and the
+                // filter scratch the worker actually holds - against the shared
+                // cap before filtering grows anything.
                 let mut destination_capacity = destination
                     .y
                     .capacity()
@@ -4350,7 +4367,7 @@ mod ffi {
                     &mut assembler,
                     source_nv12.capacity(),
                     destination_capacity,
-                    workspace_bytes,
+                    filter.retained_scratch_bytes(&filter_state),
                     stream_cap,
                     packet_cap,
                     &mut max_live,
@@ -4358,13 +4375,28 @@ mod ffi {
                 source_nv12.resize(length, 0_u8);
                 pack(&mut source_nv12, width_us)?;
                 if filter.is_active() {
+                    // The filter may grow both its scratch and the destination
+                    // internally; give it exactly the room left after the source
+                    // frame and the retained packets so those growths are
+                    // checked against the shared cap before allocating.
+                    let remaining = stream_cap
+                        .checked_sub(assembler.retained_bytes())
+                        .and_then(|room| room.checked_sub(source_nv12.capacity()))
+                        .ok_or_else(|| {
+                            backend_error(format!(
+                                "MediaCodec live frame plus retained packets need {} bytes, exceeding the {stream_cap} byte budget",
+                                assembler
+                                    .retained_bytes()
+                                    .saturating_add(source_nv12.capacity())
+                            ))
+                        })?;
                     let height_us = usize::try_from(info.height)
                         .map_err(|_| backend_error("MediaCodec frame height exceeds usize"))?;
                     let luma_len = width_us
                         .checked_mul(height_us)
                         .ok_or_else(|| backend_error("MediaCodec frame luma size overflow"))?;
                     let (src_y, src_uv) = source_nv12.split_at(luma_len);
-                    filter.filter_nv12(
+                    filter.filter_nv12_within(
                         &mut filter_state,
                         &mut destination,
                         Nv12Source {
@@ -4376,6 +4408,7 @@ mod ffi {
                             uv_pitch: width_us,
                             color: info.color,
                         },
+                        remaining,
                     )?;
                     let emitted = destination
                         .y
@@ -4388,9 +4421,10 @@ mod ffi {
                         )));
                     }
                 }
-                // Filtering can grow the destination planes: charge their real
-                // retained capacities again before packets are queued. The
-                // budget never grows back while these buffers are reused.
+                // Filtering can grow the destination planes and the scratch:
+                // charge their real retained capacities again before packets
+                // are queued. The budget never grows back while these buffers
+                // are reused.
                 destination_capacity = destination
                     .y
                     .capacity()
@@ -4400,7 +4434,7 @@ mod ffi {
                     &mut assembler,
                     source_nv12.capacity(),
                     destination_capacity,
-                    workspace_bytes,
+                    filter.retained_scratch_bytes(&filter_state),
                     stream_cap,
                     packet_cap,
                     &mut max_live,

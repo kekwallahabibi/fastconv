@@ -160,6 +160,10 @@ pub trait SpatialFilter: Send + Sync {
     /// budget. Filters that keep all scratch in their destination, and inactive
     /// filters, keep the zero default. Implementations must saturate rather
     /// than overflow when the geometry is extreme.
+    ///
+    /// This is an admission estimate for an empty worker: a backend sharing
+    /// one cap with frame buffers and retained packets charges the actual
+    /// figure through [`Self::retained_scratch_bytes`] once the worker runs.
     fn workspace_bytes(
         &self,
         _src_width: u32,
@@ -167,6 +171,18 @@ pub trait SpatialFilter: Send + Sync {
         _dst_width: u32,
         _dst_height: u32,
     ) -> u64 {
+        0
+    }
+
+    /// Bytes this worker's filter state retains in scratch buffers right now,
+    /// outside the reusable destination passed to a filter call.
+    ///
+    /// Backends that share one memory cap between filter memory, frame
+    /// buffers and retained packets charge this live figure instead of the
+    /// static [`Self::workspace_bytes`] estimate, which assumes an empty
+    /// worker. Filters that keep no scratch outside the destination keep the
+    /// zero default.
+    fn retained_scratch_bytes(&self, _state: &Self::State) -> usize {
         0
     }
 
@@ -218,6 +234,32 @@ pub trait SpatialFilter: Send + Sync {
     ) -> Result<(), PipelineError> {
         Err(PipelineError::SpatialFilterFailed {
             reason: "this spatial filter does not support interleaved NV12".to_owned(),
+        })
+    }
+
+    /// Filters interleaved NV12 into `dst` under a hard ceiling on this
+    /// worker's retained scratch plus destination capacity.
+    ///
+    /// Backends that share one memory cap between filter memory, frame
+    /// buffers and retained packets call this instead of [`Self::filter_nv12`]
+    /// so the filter's internal growth is checked against the shared cap
+    /// before it allocates. The default rejects the call: a filter that cannot
+    /// enforce the ceiling must not silently overcommit it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PipelineError::SpatialFilterFailed`] when the input is not
+    /// representable, the filter cannot enforce the ceiling, or the call would
+    /// exceed `max_bytes`.
+    fn filter_nv12_within(
+        &self,
+        _state: &mut Self::State,
+        _dst: &mut Nv12Destination,
+        _src: Nv12Source<'_>,
+        _max_bytes: usize,
+    ) -> Result<(), PipelineError> {
+        Err(PipelineError::SpatialFilterFailed {
+            reason: "this spatial filter cannot enforce a caller memory cap".to_owned(),
         })
     }
 }
@@ -859,7 +901,7 @@ pub(crate) mod tests {
     use super::{
         AudioPcmFilter, NoopAudioPcmFilter, NoopSpatialFilter, Nv12Destination, Nv12Source,
         PackedFilterResult, PackedFormat, PackedSource, RationalFps, SpatialFilter,
-        TemporalEmission, TemporalFrameTiming, Yuv420Destination, Yuv420Source,
+        TemporalEmission, TemporalFrameTiming, Yuv420Destination, Yuv420Source, YuvColor,
         estimate_source_rational_fps, output_pts_us,
     };
     use crate::PipelineError;
@@ -1326,5 +1368,32 @@ pub(crate) mod tests {
         assert_eq!(speed_scaled_shift(3_000_000, 0, 0.5), 6_000_000);
         assert_eq!(speed_scaled_shift(4_000_000, 1_000_000, 1.5), 2_000_000);
         assert_eq!(speed_scaled_shift(0, 1_000_000, 2.0), -500_000);
+    }
+
+    #[test]
+    fn capped_nv12_call_is_rejected_when_the_filter_cannot_enforce_it() {
+        // A filter that only implements the unbounded hook must not silently
+        // ignore a shared-cap ceiling.
+        let filter = TargetFilter {
+            width: 2,
+            height: 2,
+        };
+        // `TargetFilter` keeps no state; the point is the default bounded hook.
+        filter.new_state();
+        let mut dst = Nv12Destination::default();
+        let src = Nv12Source {
+            y: &[0_u8; 4],
+            uv: &[0_u8; 2],
+            width: 2,
+            height: 2,
+            y_pitch: 2,
+            uv_pitch: 2,
+            color: YuvColor::default(),
+        };
+        assert!(matches!(
+            filter.filter_nv12_within(&mut (), &mut dst, src, 1024),
+            Err(crate::PipelineError::SpatialFilterFailed { .. })
+        ));
+        assert_eq!(filter.retained_scratch_bytes(&()), 0);
     }
 }

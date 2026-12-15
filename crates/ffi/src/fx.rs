@@ -804,6 +804,10 @@ impl SpatialFilter for SpatialFilterAdapter {
             .workspace_bytes(src_width, src_height, dst_width, dst_height)
     }
 
+    fn retained_scratch_bytes(&self, state: &Self::State) -> usize {
+        state.processor.live_scratch_bytes()
+    }
+
     fn filter_packed(
         &self,
         state: &mut Self::State,
@@ -868,9 +872,20 @@ impl SpatialFilter for SpatialFilterAdapter {
         dst: &mut Nv12Destination,
         src: Nv12Source<'_>,
     ) -> Result<(), PipelineError> {
+        let max_bytes = state.processor.max_bytes();
+        self.filter_nv12_within(state, dst, src, max_bytes)
+    }
+
+    fn filter_nv12_within(
+        &self,
+        state: &mut Self::State,
+        dst: &mut Nv12Destination,
+        src: Nv12Source<'_>,
+        max_bytes: usize,
+    ) -> Result<(), PipelineError> {
         let (width, height) = state
             .processor
-            .filter_nv12(
+            .filter_nv12_within(
                 src.y,
                 src.uv,
                 src.width,
@@ -881,6 +896,7 @@ impl SpatialFilter for SpatialFilterAdapter {
                 &mut dst.uv,
                 self.alignment,
                 src.color,
+                max_bytes,
             )
             .map_err(|err| Self::error(&err))?;
         dst.width = width;
