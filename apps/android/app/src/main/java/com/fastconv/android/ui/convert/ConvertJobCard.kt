@@ -303,40 +303,21 @@ private fun JobProgress(job: ConvertJob) {
     val typography = LocalExpressiveTypography.current
     val status = job.displayStatus
     val statusColor = status.statusColor()
-    // Only actual encoding animates: staging, committing, queued and settled
-    // jobs keep a static wave.
-    val animateWave = status == JobStatus.RUNNING
+    // One pure resolver owns the animate/determinate/still decision for every
+    // status: active phases animate determinate-first, queued and terminal
+    // jobs are still straight lines (completed at 1f, failed/cancelled at 0f).
+    val barState = job.progressBarState()
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            when {
-                status == JobStatus.QUEUED -> ExpressiveWavyProgressBar(
-                    progress = { 0f },
-                    modifier = Modifier.weight(1f),
-                    color = statusColor,
-                    animate = false,
-                )
-                job.isIndeterminate ||
-                    status == JobStatus.STAGING ||
-                    status == JobStatus.COMMITTING -> ExpressiveWavyProgressBar(
-                    modifier = Modifier.weight(1f),
-                    color = statusColor,
-                    animate = animateWave,
-                )
-                else -> ExpressiveWavyProgressBar(
-                    progress = {
-                        // Completed is always 100%; failed/cancelled are
-                        // always exactly 0f, never their last fraction.
-                        job.displayProgressFraction()
-                    },
-                    modifier = Modifier.weight(1f),
-                    color = statusColor,
-                    animate = animateWave,
-                )
-            }
+            ExpressiveWavyProgressBar(
+                state = barState,
+                modifier = Modifier.weight(1f),
+                color = statusColor,
+            )
             if (status == JobStatus.FAILED) {
                 Icon(
                     imageVector = FastconvIcons.ErrorOutline,

@@ -67,3 +67,41 @@ data class WaveGeometry(
         ).clamped()
     }
 }
+
+/**
+ * Amplitude band and fraction policy of the wavy progress bar, in dp.
+ *
+ * Named once so the wave band is documented and asserted by name instead of
+ * by scattered magic numbers.
+ */
+object WaveProgressPolicy {
+    /** Indeterminate sweep amplitude, in dp. */
+    const val INDETERMINATE_AMPLITUDE: Float = 2.5f
+
+    /** Amplitude of a determinate bar at 0%, in dp. */
+    const val DETERMINATE_MIN_AMPLITUDE: Float = 1.5f
+
+    /** Extra amplitude a determinate bar gains towards 100%, in dp. */
+    const val DETERMINATE_AMPLITUDE_RANGE: Float = 1.5f
+
+    /** Fraction the bar settles at; the indeterminate sweep spans the full track. */
+    fun fractionTarget(fraction: Float?): Float = fraction?.coerceIn(0f, 1f) ?: 1f
+}
+
+/**
+ * Wave amplitude in dp for a bar in the given motion state.
+ *
+ * A settled bar (`animate == false`) or reduced motion is a straight line:
+ * amplitude exactly `0`, never a frozen wave. Only live, full-motion work
+ * waves — taller as determinate progress advances, [WaveProgressPolicy.INDETERMINATE_AMPLITUDE]
+ * when indeterminate.
+ */
+fun waveAmplitudeDp(animate: Boolean, reducedMotion: Boolean, fraction: Float?): Float =
+    if (!animate || reducedMotion) {
+        0f
+    } else if (fraction == null) {
+        WaveProgressPolicy.INDETERMINATE_AMPLITUDE
+    } else {
+        WaveProgressPolicy.DETERMINATE_MIN_AMPLITUDE +
+            WaveProgressPolicy.DETERMINATE_AMPLITUDE_RANGE * fraction.coerceIn(0f, 1f)
+    }

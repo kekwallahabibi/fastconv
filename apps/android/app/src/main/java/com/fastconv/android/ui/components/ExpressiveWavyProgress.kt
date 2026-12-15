@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -30,6 +31,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.fastconv.android.R
+import com.fastconv.android.ui.common.ProgressBarState
 import com.fastconv.android.ui.theme.ExpressiveMotion
 import com.fastconv.android.ui.theme.LocalReducedMotion
 import kotlin.math.PI
@@ -83,6 +85,37 @@ fun ExpressiveWavyProgressBar(
     )
 }
 
+/**
+ * Bar driven by a pure [ProgressBarState] resolved from real job state:
+ * animate variants march, still variants render a straight line (amplitude 0,
+ * fraction snapped, phase frozen) even before reduced-motion is considered.
+ * The semantics range info follows the state exactly — determinate states
+ * report their fraction, only [ProgressBarState.AnimateIndeterminate] is
+ * indeterminate.
+ */
+@Composable
+fun ExpressiveWavyProgressBar(
+    state: ProgressBarState,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    strokeWidth: Dp = 4.dp,
+    reducedMotion: Boolean? = null,
+    contentDescription: String? = null,
+) {
+    val fraction = state.fraction
+    WavyProgressBar(
+        modifier = modifier,
+        color = color,
+        trackColor = trackColor,
+        strokeWidth = strokeWidth,
+        reducedMotion = reducedMotion,
+        animate = state.animate,
+        progress = fraction?.let { value -> { value } },
+        contentDescription = contentDescription,
+    )
+}
+
 @Composable
 private fun WavyProgressBar(
     modifier: Modifier,
@@ -95,16 +128,33 @@ private fun WavyProgressBar(
     contentDescription: String?,
 ) {
     val reduced = reducedMotion ?: LocalReducedMotion.current
-    val phase = rememberWavePhase(reduced || !animate)
+    // Settled or reduced-motion bars are still straight lines: frozen phase,
+    // zero amplitude and snapped values, so no spring tail moves a finished
+    // bar and no frozen wave survives a terminal transition.
+    val still = reduced || !animate
+    val phase = rememberWavePhase(still)
     val fraction = progress?.invoke()?.coerceIn(0f, 1f)
-    val animatedFraction by animateFloatAsState(
-        targetValue = fraction ?: 1f,
-        animationSpec = if (reduced) snap() else ExpressiveMotion.spatialDefault.animationSpec(),
-        label = "WavyProgressFraction",
-    )
+    // Keying on determinate/indeterminate restarts the fraction animation when
+    // nullability flips, so a bar that becomes determinate starts at the
+    // reported fraction instead of springing back from the indeterminate
+    // full-track value. Keying on `still` too restarts it when a bar settles,
+    // so completion snaps to its final value instead of riding out the
+    // remaining spring tail. Successive active determinate values keep one
+    // animation and stay smooth.
+    val animatedFraction by key(fraction == null, still) {
+        animateFloatAsState(
+            targetValue = WaveProgressPolicy.fractionTarget(fraction),
+            animationSpec = if (still) snap() else ExpressiveMotion.spatialDefault.animationSpec(),
+            label = "WavyProgressFraction",
+        )
+    }
     val amplitude by animateFloatAsState(
-        targetValue = if (fraction == null) 2.5f else 1.5f + 1.5f * animatedFraction,
-        animationSpec = if (reduced) snap() else ExpressiveMotion.effectsFast.animationSpec(),
+        targetValue = waveAmplitudeDp(
+            animate = animate,
+            reducedMotion = reduced,
+            fraction = if (fraction == null) null else animatedFraction,
+        ),
+        animationSpec = if (still) snap() else ExpressiveMotion.effectsFast.animationSpec(),
         label = "WavyProgressAmplitude",
     )
     val rangeInfo = if (fraction == null) {

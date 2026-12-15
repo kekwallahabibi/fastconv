@@ -60,6 +60,7 @@ import com.fastconv.android.formatDisplayName
 import com.fastconv.android.mimeTypeFor
 import com.fastconv.android.ui.common.OutputActionButtons
 import com.fastconv.android.ui.common.WorkspaceRunState
+import com.fastconv.android.ui.common.progressBarState
 import com.fastconv.android.ui.common.friendlyUriLabel
 import com.fastconv.android.ui.common.openOutput
 import com.fastconv.android.requestedFormat
@@ -661,13 +662,10 @@ private fun RunCard(
         is WorkspaceRunState.Running -> ExpressiveSectionCard(
             title = stringResource(R.string.workspace_encoding),
         ) {
-            val fraction = run.progress.fraction
-            if (fraction != null) {
-                val progress = fraction
-                ExpressiveWavyProgressBar(progress = { progress })
-            } else {
-                ExpressiveWavyProgressBar()
-            }
+            // Running branch only: the resolver animates determinate-first
+            // (fraction != null) and falls back to indeterminate solely when
+            // no total is known yet.
+            ExpressiveWavyProgressBar(state = run.progressBarState())
             Text(
                 text = stringResource(
                     R.string.workspace_frame_count,
