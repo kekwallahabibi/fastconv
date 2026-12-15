@@ -1082,7 +1082,7 @@ fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
     // Hardware-component verification needs AMediaCodec_getName (API >= 28),
     // so encode is never claimed on older releases even if XML lists a codec.
     let api_level = parse_android_api_level(&build_prop);
-    let encode_codecs = if api_level.is_none_or(|level| level >= 28) {
+    let encode_codecs = if api_level.is_some_and(|level| level >= 28) {
         hardware_encode_codecs_from_xml(&effective_xml)
     } else {
         Vec::new()
@@ -1133,7 +1133,7 @@ fn classify_android_gpu_backends(
         .as_ref()
         .map_or(String::new(), |codecs| format!(" + {}", codecs.display()));
     let has_hw_encode =
-        facts.api_level.is_none_or(|level| level >= 28) && !facts.encode_codecs.is_empty();
+        facts.api_level.is_some_and(|level| level >= 28) && !facts.encode_codecs.is_empty();
     let encode_note = if has_hw_encode {
         format!(
             " + hardware encoders listed: {}",
@@ -1158,7 +1158,7 @@ fn classify_android_gpu_backends(
     };
     Ok(vec![
         DetectedGpuBackend::new(GpuBackend::MediaCodec, capability, device_name, &evidence)?
-            .with_video_encode_codecs(
+            .with_video_encode_codecs(if has_hw_encode {
                 facts
                     .encode_codecs
                     .iter()
@@ -1168,8 +1168,10 @@ fn classify_android_gpu_backends(
                         "av1" => Some(fastconv_domain::VideoCodec::Av1),
                         _ => None,
                     })
-                    .collect(),
-            ),
+                    .collect()
+            } else {
+                Vec::new()
+            })?,
     ])
 }
 
@@ -1747,11 +1749,15 @@ ro.product.device=shusky
             mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
             api_level: None,
             device_name: "Unknown device".to_owned(),
+            // An unknown API can never verify a hardware encoder (getName is
+            // API 28+), so a listed codec must not claim encode support.
+            encode_codecs: vec!["h264", "hevc"],
             ..AndroidProbeFacts::default()
         };
         let backends = classify_android_gpu_backends(&unknown)?;
         assert_eq!(backends.len(), 1);
         assert!(backends[0].evidence().contains("API level unknown"));
+        assert_eq!(backends[0].capability(), GpuCapability::VideoDecodeOnly);
         Ok(())
     }
 

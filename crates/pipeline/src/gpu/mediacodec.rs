@@ -1122,12 +1122,6 @@ impl MediaCodecPacketAssembler {
                 self.max_packet_bytes
             )));
         }
-        if self.packets.len() >= self.max_frames {
-            return Err(pack_error(format!(
-                "MediaCodec encoded frame count exceeds the {} frame cap",
-                self.max_frames
-            )));
-        }
         let keyframe_hint = flags & BUFFER_FLAG_KEY_FRAME != 0;
         let (sample, bitstream_keyframe) = match self.codec {
             VideoCodec::H264 => annex_b_to_avcc_with_keyframe(data),
@@ -1140,6 +1134,14 @@ impl MediaCodecPacketAssembler {
         self.extract_config_from_sample(data);
         if sample.is_empty() || !sample_has_coded_picture(self.codec, &sample) {
             return Ok(false);
+        }
+        // A parameter-set-only buffer is not a frame, so the frame cap applies
+        // only to buffers that carry a coded picture.
+        if self.packets.len() >= self.max_frames {
+            return Err(pack_error(format!(
+                "MediaCodec encoded frame count exceeds the {} frame cap",
+                self.max_frames
+            )));
         }
         if sample.len() > self.max_packet_bytes {
             return Err(pack_error(format!(
@@ -1289,6 +1291,10 @@ pub fn execute_heic_batch_with_context<F: SpatialFilter, O: ExecutionObserver>(
 ///
 /// Returns [`PipelineError::BackendNotImplemented`] on non-Android hosts or
 /// builds without the `mediacodec` feature. Never silently falls back to CPU.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the NVENC streaming signature so the transcode dispatcher stays symmetric"
+)]
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 pub(crate) fn encode_video_mediacodec_surface_streaming<F>(
     path: &Path,
@@ -1298,6 +1304,7 @@ pub(crate) fn encode_video_mediacodec_surface_streaming<F>(
     track_index: usize,
     max_stream_bytes: usize,
     on_frame_encoded: F,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
     F: FnMut() -> Result<(), PipelineError>,
@@ -1310,6 +1317,7 @@ where
         track_index,
         max_stream_bytes,
         on_frame_encoded,
+        cancel,
     )
 }
 
@@ -1322,6 +1330,10 @@ where
 ///
 /// Returns [`PipelineError::BackendNotImplemented`] on non-Android hosts or
 /// builds without the `mediacodec` feature. Never silently falls back to CPU.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the NVENC streaming signature so the transcode dispatcher stays symmetric"
+)]
 #[cfg(not(all(target_os = "android", feature = "mediacodec")))]
 pub(crate) fn encode_video_mediacodec_surface_streaming<F>(
     _path: &Path,
@@ -1331,6 +1343,7 @@ pub(crate) fn encode_video_mediacodec_surface_streaming<F>(
     _track_index: usize,
     _max_stream_bytes: usize,
     _on_frame_encoded: F,
+    _cancel: &dyn Fn() -> bool,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
     F: FnMut() -> Result<(), PipelineError>,
@@ -1991,6 +2004,7 @@ mod tests {
                     0,
                     1 << 20,
                     || Ok(()),
+                    &|| false,
                 ),
                 Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
                     GpuBackend::MediaCodec
@@ -2242,6 +2256,13 @@ mod tests {
             capped.packets.is_empty(),
             "a config-only buffer must not retain a frame"
         );
+
+        // The frame cap rejects coded pictures only: at the limit, trailing
+        // parameter sets still extract config and add no frame.
+        let mut frames = test_assembler(VideoCodec::H264, &source, 1 << 20, 1 << 20, 1)?;
+        assert!(frames.push_output(&h264_key_annex_b(), 0, 0)?);
+        assert!(!frames.push_output(&parameter_sets, 33_333, 0)?);
+        assert!(frames.push_output(&h264_p_annex_b(1), 66_666, 0).is_err());
         Ok(())
     }
 
@@ -3286,9 +3307,13 @@ mod ffi {
             i32::try_from(bitrate.bitrate_bps).unwrap_or(i32::MAX),
         )?;
         format.set_i32(c"bitrate-mode", bitrate.mode.value())?;
+        // Android's KEY_I_FRAME_INTERVAL is in seconds, but the bitrate policy
+        // stores a frame count (fps * 2): convert here, rounding up so a
+        // two-second GOP at 30 fps stays two seconds.
+        let i_frame_seconds = bitrate.i_frame_interval.div_ceil(fps.max(1)).max(1);
         format.set_i32(
             c"i-frame-interval",
-            i32::try_from(bitrate.i_frame_interval).unwrap_or(30),
+            i32::try_from(i_frame_seconds).unwrap_or(2),
         )?;
         let profile = MediaCodecProfileLevel::select(mime, width, height, fps)
             .map_err(PipelineError::InvalidDomain)?;
@@ -3747,12 +3772,16 @@ mod ffi {
         frames_encoded: &mut u64,
         chunks: &[&[u8]],
         pts_us: i64,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
     {
         let mut idle = 0usize;
         loop {
+            if cancel() {
+                return Err(PipelineError::Cancelled);
+            }
             if let Some(index) = encoder.try_dequeue_input()? {
                 encoder.queue_input_chunks_at(index, chunks, pts_us.cast_unsigned(), 0)?;
                 return Ok(());
@@ -3783,12 +3812,16 @@ mod ffi {
         assembler: &mut MediaCodecPacketAssembler,
         on_frame_encoded: &mut F,
         frames_encoded: &mut u64,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
     {
         let mut idle = 0usize;
         loop {
+            if cancel() {
+                return Err(PipelineError::Cancelled);
+            }
             if let Some(index) = encoder.try_dequeue_input()? {
                 return encoder.queue_input(index, 0, 0, FLAG_END_OF_STREAM);
             }
@@ -3804,6 +3837,38 @@ mod ffi {
                     if idle > MAX_IDLE_ITERATIONS {
                         return Err(backend_error(
                             "MediaCodec encoder made no progress while queueing end of stream",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains encoder output until the end-of-stream output buffer arrives, so
+    /// no trailing frame is lost after EOS was queued.
+    fn drain_encoder_to_eos<F>(
+        encoder: &MediaCodecHandle<'_>,
+        assembler: &mut MediaCodecPacketAssembler,
+        on_frame_encoded: &mut F,
+        frames_encoded: &mut u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), PipelineError>
+    where
+        F: FnMut() -> Result<(), PipelineError>,
+    {
+        let mut idle = 0usize;
+        loop {
+            if cancel() {
+                return Err(PipelineError::Cancelled);
+            }
+            match drain_encoder_once(encoder, assembler, on_frame_encoded, frames_encoded)? {
+                DrainOutcome::Eos => return Ok(()),
+                DrainOutcome::Progress => idle = 0,
+                DrainOutcome::Idle => {
+                    idle = idle.saturating_add(1);
+                    if idle > MAX_IDLE_ITERATIONS {
+                        return Err(backend_error(
+                            "MediaCodec encoder did not signal end of stream while draining output",
                         ));
                     }
                 }
@@ -3827,6 +3892,7 @@ mod ffi {
         track_index: usize,
         max_stream_bytes: usize,
         mut on_frame_encoded: F,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
@@ -3892,8 +3958,12 @@ mod ffi {
         let mut encoder_eos_signalled = false;
         let mut encoder_eos_seen = false;
         let mut frames_encoded = 0_u64;
+        let mut decoder_pictures = 0_u64;
         let mut idle = 0usize;
         while !encoder_eos_seen {
+            if cancel() {
+                return Err(PipelineError::Cancelled);
+            }
             let mut progress = false;
             if !decoder_eos_queued && let Some(index) = decoder.try_dequeue_input()? {
                 progress = true;
@@ -3930,6 +4000,9 @@ mod ffi {
                     let end_of_stream = info.flags & FLAG_END_OF_STREAM != 0;
                     let render = info.size > 0 && (info.flags & BUFFER_FLAG_CODEC_CONFIG) == 0;
                     decoder.release_output(index, render)?;
+                    if render {
+                        decoder_pictures = decoder_pictures.saturating_add(1);
+                    }
                     if end_of_stream && !encoder_eos_signalled {
                         encoder.signal_end_of_input_stream()?;
                         encoder_eos_signalled = true;
@@ -3967,6 +4040,15 @@ mod ffi {
                     ));
                 }
             }
+        }
+        // A non-View Surface may silently drop frames the encoder cannot keep
+        // up with. Never write a truncated track: fail when the encoder
+        // produced fewer packets than the decoder rendered.
+        if frames_encoded != decoder_pictures {
+            return Err(backend_error(format!(
+                "MediaCodec Surface dropped {} decoded frames ({decoder_pictures} rendered, {frames_encoded} encoded); refusing to write a truncated track",
+                decoder_pictures.saturating_sub(frames_encoded)
+            )));
         }
         let device = format!(
             "MediaCodec ({})",
@@ -4054,7 +4136,34 @@ mod ffi {
         encoder.configure(&encoder_format, None)?;
         encoder.start()?;
 
+        // One memory cap covers live frame buffers and retained packets: the
+        // worst-case source + filter-destination + workspace bytes are reserved
+        // up front, so the assembler may only fill the remainder.
+        let src_width_us = usize::try_from(src_width)
+            .map_err(|_| backend_error("MediaCodec source width exceeds usize"))?;
+        let source_frame_bytes = nv12_buffer_len(src_width, src_height, src_width_us)?;
+        let (destination_frame_bytes, filter_workspace) = if filter.is_active() {
+            let (dst_w, dst_h) = filter.target_dimensions(src_width, src_height)?;
+            let dst_w_us = usize::try_from(dst_w)
+                .map_err(|_| backend_error("MediaCodec filter width exceeds usize"))?;
+            (
+                nv12_buffer_len(dst_w, dst_h, dst_w_us)?,
+                usize::try_from(filter.workspace_bytes(src_width, src_height, dst_w, dst_h))
+                    .map_err(|_| backend_error("MediaCodec filter workspace exceeds usize"))?,
+            )
+        } else {
+            (0, 0)
+        };
+        let live_reserve = source_frame_bytes
+            .checked_add(destination_frame_bytes)
+            .and_then(|bytes| bytes.checked_add(filter_workspace))
+            .ok_or_else(|| backend_error("MediaCodec live buffer size overflow"))?;
         let stream_cap = usize::try_from(frame_pool_cap).unwrap_or(usize::MAX);
+        let packet_cap = stream_cap.checked_sub(live_reserve).ok_or_else(|| {
+            backend_error(format!(
+                "MediaCodec live frame buffers need {live_reserve} bytes, exceeding the {stream_cap} byte budget"
+            ))
+        })?;
         let mut assembler = MediaCodecPacketAssembler::new(
             encoder_codec,
             track_index,
@@ -4062,8 +4171,8 @@ mod ffi {
             height,
             fps,
             track_packets,
-            stream_cap,
-            DEFAULT_MAX_PACKET_BYTES.min(stream_cap.max(1)),
+            packet_cap,
+            DEFAULT_MAX_PACKET_BYTES.min(packet_cap.max(1)),
             DEFAULT_MAX_FRAMES,
         )?;
         let mut filter_state = filter.new_state_with_max_bytes(max_scratch_bytes);
@@ -4176,6 +4285,7 @@ mod ffi {
                             &mut frames_encoded,
                             &[destination.y.as_slice(), destination.uv.as_slice()],
                             pts_us,
+                            cancel,
                         )?;
                     } else {
                         queue_encoder_frame(
@@ -4185,6 +4295,7 @@ mod ffi {
                             &mut frames_encoded,
                             &[source_nv12.as_slice()],
                             pts_us,
+                            cancel,
                         )?;
                     }
                 }
@@ -4204,6 +4315,14 @@ mod ffi {
             &mut assembler,
             &mut on_frame_encoded,
             &mut frames_encoded,
+            cancel,
+        )?;
+        drain_encoder_to_eos(
+            &encoder,
+            &mut assembler,
+            &mut on_frame_encoded,
+            &mut frames_encoded,
+            cancel,
         )?;
 
         let device = format!(

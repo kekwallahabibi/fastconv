@@ -5748,6 +5748,7 @@ fn transcode_file<
                                             &mut packets,
                                         )
                                     },
+                                    &|| observer.is_cancelled(),
                                 )
                             }
                             VideoDecodeMode::Cpu => {

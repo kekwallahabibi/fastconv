@@ -1315,7 +1315,7 @@ mod tests {
                     "Pixel 8",
                     "/system/lib64/libmediandk.so (API 34, hardware encoders listed: h264)",
                 )?
-                .with_video_encode_codecs(vec![crate::VideoCodec::H264]),
+                .with_video_encode_codecs(vec![crate::VideoCodec::H264])?,
             ],
         );
         assert!(h264_only.supports_video_encode(GpuBackend::MediaCodec));

@@ -335,12 +335,27 @@ impl DetectedGpuBackend {
         })
     }
 
-    /// Attaches the verified hardware encoder codecs for this backend. An
-    /// empty list leaves the coarse capability as the only encode signal.
-    #[must_use]
-    pub fn with_video_encode_codecs(mut self, codecs: Vec<crate::VideoCodec>) -> Self {
+    /// Attaches the verified hardware encoder codecs for this backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::UnsupportedBackend`] when the backend is not
+    /// encode-capable or the list holds a non-video codec: a codec list only
+    /// refines a coarse encode capability, it never contradicts it.
+    pub fn with_video_encode_codecs(
+        mut self,
+        codecs: Vec<crate::VideoCodec>,
+    ) -> Result<Self, DomainError> {
+        if (!codecs.is_empty() && !self.capability.supports_video_encode())
+            || codecs.iter().any(|codec| !codec.is_video())
+        {
+            return Err(DomainError::UnsupportedBackend {
+                media_kind: crate::MediaKind::Video,
+                backend: crate::HardwareBackend::Gpu(self.backend),
+            });
+        }
         self.video_encode_codecs = codecs;
-        self
+        Ok(self)
     }
 
     #[must_use]
@@ -456,6 +471,35 @@ mod tests {
     };
     use crate::{DomainError, GpuBackend};
     use std::num::{NonZeroU64, NonZeroUsize};
+
+    #[test]
+    fn video_encode_codecs_only_refine_an_encode_capability() -> Result<(), DomainError> {
+        let decode_only = DetectedGpuBackend::new(
+            GpuBackend::MediaCodec,
+            GpuCapability::VideoDecodeOnly,
+            "device",
+            "libmediandk",
+        )?;
+        assert!(
+            decode_only
+                .with_video_encode_codecs(vec![crate::VideoCodec::Hevc])
+                .is_err(),
+            "a codec list cannot contradict a decode-only capability"
+        );
+        let encode = DetectedGpuBackend::new(
+            GpuBackend::MediaCodec,
+            GpuCapability::VideoEncodeAndDecode,
+            "device",
+            "libmediandk",
+        )?;
+        assert!(
+            encode
+                .with_video_encode_codecs(vec![crate::VideoCodec::Aac])
+                .is_err(),
+            "an audio codec is never a video encoder"
+        );
+        Ok(())
+    }
 
     #[test]
     fn constructs_valid_host_hardware() -> Result<(), DomainError> {
