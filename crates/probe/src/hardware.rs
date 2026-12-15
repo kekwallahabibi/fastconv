@@ -897,9 +897,10 @@ struct AndroidProbeFacts {
     api_level: Option<u32>,
     device_name: String,
     media_codecs_xml: Option<PathBuf>,
-    /// Whether the platform codec registry actually lists an HEVC encoder.
-    /// Library presence alone never authorises a hardware encode plan.
-    hevc_encoder: bool,
+    /// Hardware encoder codecs (`h264`/`hevc`/`av1`) the platform codec
+    /// registry lists with a non-software component name. Library presence
+    /// alone never authorises a hardware encode plan.
+    encode_codecs: Vec<&'static str>,
 }
 
 /// Parses `ro.build.version.sdk` from an Android `build.prop` body.
@@ -953,30 +954,70 @@ fn strip_xml_comments(xml: &str) -> String {
     clean
 }
 
-/// True when the platform codec registry lists an HEVC encoder. Android's
-/// `media_codecs.xml` groups components under `<Encoders>`; decoding support is
-/// independent, so encode capability must not be inferred from the NDK library.
-/// Every `<Encoders>` section is scanned because included registries are
-/// concatenated into the same string.
+/// One `name="..."` / `name='...'` attribute value inside an XML tag.
 #[cfg(any(target_os = "android", test))]
-fn has_hevc_encoder_config(xml: &str) -> bool {
+fn xml_attribute(tag: &str, key: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pattern = format!("{key}={quote}");
+        if let Some(start) = tag.find(&pattern)
+            && let Some(end) = tag[start + pattern.len()..].find(quote)
+        {
+            return Some(tag[start + pattern.len()..start + pattern.len() + end].to_owned());
+        }
+    }
+    None
+}
+
+/// Hardware encoder codecs listed under `<Encoders>` in `media_codecs.xml`,
+/// skipping software components (`OMX.google.*`, `c2.android.*`, `android.*`,
+/// case-insensitive). Every `<Encoders>` section is scanned because included
+/// registries are concatenated into the same string.
+#[cfg(any(target_os = "android", test))]
+fn hardware_encode_codecs_from_xml(xml: &str) -> Vec<&'static str> {
     let clean = strip_xml_comments(xml);
+    let mut found: Vec<&'static str> = Vec::new();
     let mut rest = clean.as_str();
     while let Some(start) = rest.find("<Encoders") {
         let Some(tag_end) = rest[start..].find('>') else {
-            return false;
+            break;
         };
         let after_open = &rest[start + tag_end + 1..];
         let (section, tail) = match after_open.find("</Encoders>") {
             Some(end) => (&after_open[..end], &after_open[end + "</Encoders>".len()..]),
             None => (after_open, ""),
         };
-        if section.contains("type=\"video/hevc\"") || section.contains("type='video/hevc'") {
-            return true;
+        let mut section_rest = section;
+        while let Some(codec_start) = section_rest.find("<MediaCodec") {
+            let Some(codec_end) = section_rest[codec_start..].find('>') else {
+                break;
+            };
+            let tag = &section_rest[codec_start..=codec_start + codec_end];
+            let codec: Option<&'static str> = match xml_attribute(tag, "type").as_deref() {
+                Some("video/avc") => Some("h264"),
+                Some("video/hevc") => Some("hevc"),
+                Some("video/av01") => Some("av1"),
+                _ => None,
+            };
+            if let Some(codec) = codec
+                && let Some(name) = xml_attribute(tag, "name")
+            {
+                let lowered = name.to_ascii_lowercase();
+                let software = lowered.starts_with("omx.google.")
+                    || lowered.starts_with("c2.android.")
+                    || lowered.starts_with("android.");
+                if !software && !found.contains(&codec) {
+                    found.push(codec);
+                }
+            }
+            section_rest = &section_rest[codec_start + codec_end + 1..];
         }
         rest = tail;
     }
-    false
+    // Stable canonical order regardless of registry listing order.
+    ["h264", "hevc", "av1"]
+        .into_iter()
+        .filter(|codec| found.contains(codec))
+        .collect()
 }
 
 /// Names referenced by `<Include name="..."/>` in the root registry. Android
@@ -1041,8 +1082,11 @@ fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
     // Hardware-component verification needs AMediaCodec_getName (API >= 28),
     // so encode is never claimed on older releases even if XML lists a codec.
     let api_level = parse_android_api_level(&build_prop);
-    let hevc_encoder =
-        api_level.is_none_or(|level| level >= 28) && has_hevc_encoder_config(&effective_xml);
+    let encode_codecs = if api_level.is_some_and(|level| level >= 28) {
+        hardware_encode_codecs_from_xml(&effective_xml)
+    } else {
+        Vec::new()
+    };
 
     Ok(AndroidProbeFacts {
         mediandk_lib: find_first_file(&lib_dirs, &["libmediandk.so"]),
@@ -1050,7 +1094,7 @@ fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
         device_name: parse_android_device_name(&build_prop)
             .unwrap_or_else(|| "Android device".to_owned()),
         media_codecs_xml: media_codecs.is_file().then_some(media_codecs),
-        hevc_encoder,
+        encode_codecs,
     })
 }
 
@@ -1058,7 +1102,7 @@ fn gather_android_probe_facts() -> Result<AndroidProbeFacts, ProbeError> {
 /// is `None` or at least 21. Surface zero-copy (API >= 26) is annotated in the
 /// evidence; older devices get the buffer-only path. Hardware *encode* is only
 /// claimed on API >= 28 (needed to verify the component) when the effective
-/// platform codec registry actually lists an HEVC encoder;
+/// platform codec registry actually lists a hardware encoder;
 /// otherwise the backend is decode-only and the HEIC resolver rejects it
 /// explicitly instead of approving an unavailable encoder.
 ///
@@ -1088,10 +1132,15 @@ fn classify_android_gpu_backends(
         .media_codecs_xml
         .as_ref()
         .map_or(String::new(), |codecs| format!(" + {}", codecs.display()));
-    let encode_note = if facts.hevc_encoder {
-        " + HEVC encoder listed"
+    let has_hw_encode =
+        facts.api_level.is_some_and(|level| level >= 28) && !facts.encode_codecs.is_empty();
+    let encode_note = if has_hw_encode {
+        format!(
+            " + hardware encoders listed: {}",
+            facts.encode_codecs.join(", ")
+        )
     } else {
-        " + HEVC encoder not confirmed"
+        " + HEVC encoder not confirmed".to_owned()
     };
     let evidence = format!(
         "{} ({capability_note}){codecs_note}{encode_note}",
@@ -1102,17 +1151,28 @@ fn classify_android_gpu_backends(
     } else {
         &facts.device_name
     };
-    let capability = if facts.hevc_encoder {
+    let capability = if has_hw_encode {
         GpuCapability::VideoEncodeAndDecode
     } else {
         GpuCapability::VideoDecodeOnly
     };
-    Ok(vec![DetectedGpuBackend::new(
-        GpuBackend::MediaCodec,
-        capability,
-        device_name,
-        &evidence,
-    )?])
+    Ok(vec![
+        DetectedGpuBackend::new(GpuBackend::MediaCodec, capability, device_name, &evidence)?
+            .with_video_encode_codecs(if has_hw_encode {
+                facts
+                    .encode_codecs
+                    .iter()
+                    .filter_map(|name| match *name {
+                        "h264" => Some(fastconv_domain::VideoCodec::H264),
+                        "hevc" => Some(fastconv_domain::VideoCodec::Hevc),
+                        "av1" => Some(fastconv_domain::VideoCodec::Av1),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            })?,
+    ])
 }
 
 #[cfg(test)]
@@ -1568,7 +1628,7 @@ ro.product.device=shusky
             api_level: Some(34),
             device_name: "Pixel 8".to_owned(),
             media_codecs_xml: Some(PathBuf::from("/vendor/etc/media_codecs.xml")),
-            hevc_encoder: true,
+            encode_codecs: vec!["h264", "hevc", "av1"],
         };
         let backends = classify_android_gpu_backends(&facts)?;
         assert_eq!(backends.len(), 1);
@@ -1580,25 +1640,32 @@ ro.product.device=shusky
         assert_eq!(backends[0].device_name(), "Pixel 8");
         assert!(backends[0].evidence().contains("Surface zero-copy"));
         assert!(backends[0].evidence().contains("media_codecs.xml"));
-        assert!(backends[0].evidence().contains("HEVC encoder listed"));
+        assert!(
+            backends[0]
+                .evidence()
+                .contains("hardware encoders listed: h264, hevc, av1")
+        );
         Ok(())
     }
 
     #[test]
     fn android_hevc_encoder_is_only_claimed_when_registered() -> Result<(), DomainError> {
         use super::{
-            AndroidProbeFacts, classify_android_gpu_backends, has_hevc_encoder_config,
+            AndroidProbeFacts, classify_android_gpu_backends, hardware_encode_codecs_from_xml,
             included_codec_files,
         };
-        let xml = r#"<MediaCodecs><Decoders><MediaCodec name="c2.android.hevc.decoder" type="video/hevc"/></Decoders><Encoders><MediaCodec name="c2.qti.hevc.encoder" type="video/hevc"/></Encoders></MediaCodecs>"#;
-        assert!(has_hevc_encoder_config(xml));
+        let xml = r#"<MediaCodecs><Decoders><MediaCodec name="c2.qti.hevc.decoder" type="video/hevc"/></Decoders><Encoders><MediaCodec name="c2.qti.hevc.encoder" type="video/hevc"/></Encoders></MediaCodecs>"#;
+        assert!(hardware_encode_codecs_from_xml(xml).contains(&"hevc"));
         let decoder_only = r#"<MediaCodecs><Encoders><MediaCodec name="c2.android.avc.encoder" type="video/avc"/></Encoders></MediaCodecs>"#;
-        assert!(!has_hevc_encoder_config(decoder_only));
-        assert!(!has_hevc_encoder_config(""));
+        assert!(!hardware_encode_codecs_from_xml(decoder_only).contains(&"hevc"));
+        assert!(!hardware_encode_codecs_from_xml("").contains(&"hevc"));
         // A commented-out entry is not a registered encoder.
-        assert!(!has_hevc_encoder_config(
-            "<Encoders><!-- <MediaCodec name=\"c2.fake.hevc\" type=\"video/hevc\"/> --></Encoders>"
-        ));
+        assert!(
+            !hardware_encode_codecs_from_xml(
+                "<Encoders><!-- <MediaCodec name=\"c2.fake.hevc\" type=\"video/hevc\"/> --></Encoders>"
+            )
+            .contains(&"hevc")
+        );
         assert_eq!(
             included_codec_files(
                 "<MediaCodecs><Include name=\"media_codecs_c2.xml\"/><!-- <Include name=\"old.xml\"/> --></MediaCodecs>"
@@ -1609,7 +1676,7 @@ ro.product.device=shusky
         let facts = AndroidProbeFacts {
             mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
             api_level: Some(34),
-            hevc_encoder: false,
+            encode_codecs: Vec::new(),
             ..AndroidProbeFacts::default()
         };
         let backends = classify_android_gpu_backends(&facts)?;
@@ -1619,6 +1686,49 @@ ro.product.device=shusky
                 .evidence()
                 .contains("HEVC encoder not confirmed")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn android_hardware_encode_codecs_skip_software_components() -> Result<(), DomainError> {
+        use super::{
+            AndroidProbeFacts, classify_android_gpu_backends, hardware_encode_codecs_from_xml,
+        };
+
+        let xml = concat!(
+            "<MediaCodecs><Encoders>",
+            "<MediaCodec name=\"OMX.google.h264.encoder\" type=\"video/avc\"/>",
+            "<MediaCodec name=\"c2.qti.avc.encoder\" type=\"video/avc\"/>",
+            "<MediaCodec name=\"c2.android.hevc.encoder\" type=\"video/hevc\"/>",
+            "<MediaCodec name=\"OMX.qcom.hevc.encoder\" type=\"video/hevc\"/>",
+            "<MediaCodec name=\"c2.vendor.av1.encoder\" type=\"video/av01\"/>",
+            "<MediaCodec name=\"Android.sw.av1.encoder\" type=\"video/av01\"/>",
+            "</Encoders>",
+            "<Decoders><MediaCodec name=\"c2.qti.avc.decoder\" type=\"video/avc\"/></Decoders>",
+            "</MediaCodecs>"
+        );
+        assert_eq!(
+            hardware_encode_codecs_from_xml(xml),
+            vec!["h264", "hevc", "av1"]
+        );
+        // Software-only registries confirm nothing.
+        let software_only =
+            "<Encoders><MediaCodec name=\"c2.android.avc.encoder\" type=\"video/avc\"/></Encoders>";
+        assert_eq!(
+            hardware_encode_codecs_from_xml(software_only),
+            [] as [&'static str; 0]
+        );
+        assert_eq!(hardware_encode_codecs_from_xml(""), [] as [&'static str; 0]);
+
+        // Below API 28 a listed encoder is never claimed as hardware-verified.
+        let too_old = AndroidProbeFacts {
+            mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
+            api_level: Some(27),
+            encode_codecs: vec!["h264"],
+            ..AndroidProbeFacts::default()
+        };
+        let backends = classify_android_gpu_backends(&too_old)?;
+        assert_eq!(backends[0].capability(), GpuCapability::VideoDecodeOnly);
         Ok(())
     }
 
@@ -1639,11 +1749,15 @@ ro.product.device=shusky
             mediandk_lib: Some(PathBuf::from("/system/lib64/libmediandk.so")),
             api_level: None,
             device_name: "Unknown device".to_owned(),
+            // An unknown API can never verify a hardware encoder (getName is
+            // API 28+), so a listed codec must not claim encode support.
+            encode_codecs: vec!["h264", "hevc"],
             ..AndroidProbeFacts::default()
         };
         let backends = classify_android_gpu_backends(&unknown)?;
         assert_eq!(backends.len(), 1);
         assert!(backends[0].evidence().contains("API level unknown"));
+        assert_eq!(backends[0].capability(), GpuCapability::VideoDecodeOnly);
         Ok(())
     }
 

@@ -375,6 +375,7 @@ pub struct FfiCompiledCapabilities {
     pub video_encode_codecs: Vec<String>,
     pub animated_outputs: Vec<String>,
     pub mediacodec_compiled: bool,
+    pub mediacodec_video_output_supported: bool,
     pub nvenc_compiled: bool,
 }
 
@@ -395,6 +396,7 @@ pub fn compiled_capabilities() -> FfiCompiledCapabilities {
         video_encode_codecs: owned(capabilities.video_encode_codecs),
         animated_outputs: owned(capabilities.animated_outputs),
         mediacodec_compiled: capabilities.mediacodec_compiled,
+        mediacodec_video_output_supported: capabilities.mediacodec_video_output_supported,
         nvenc_compiled: capabilities.nvenc_compiled,
     }
 }
@@ -730,6 +732,9 @@ pub struct FfiHardwareInfo {
     pub cpu_model: String,
     pub architecture: String,
     pub backends: Vec<FfiDetectedBackend>,
+    /// Verified `MediaCodec` hardware encoder codecs (`h264`/`hevc`/`av1`);
+    /// empty on non-Android hosts and when no hardware encoder is present.
+    pub mediacodec_encode_codecs: Vec<String>,
 }
 
 #[derive(Debug, uniffi::Record)]
@@ -755,6 +760,10 @@ pub fn probe_hardware() -> Result<FfiHardwareInfo, FfiError> {
                 device_name: backend.device_name().to_owned(),
                 evidence: backend.evidence().to_owned(),
             })
+            .collect(),
+        mediacodec_encode_codecs: fastconv_pipeline::gpu::mediacodec::probe_hardware_encode_codecs()
+            .into_iter()
+            .map(str::to_owned)
             .collect(),
     })
 }
@@ -2065,6 +2074,10 @@ mod tests {
             caps.mediacodec_compiled,
             cfg!(all(target_os = "android", feature = "mediacodec"))
         );
+        assert_eq!(
+            caps.mediacodec_video_output_supported,
+            cfg!(all(target_os = "android", feature = "mediacodec"))
+        );
         assert_eq!(caps.nvenc_compiled, cfg!(feature = "nvenc"));
         if cfg!(feature = "all-codecs") {
             assert_eq!(caps.profile_name, "all-codecs");
@@ -2096,6 +2109,21 @@ mod tests {
         assert_eq!(ffi.video_encode_codecs, owned(pipeline.video_encode_codecs));
         assert_eq!(ffi.animated_outputs, owned(pipeline.animated_outputs));
         assert_eq!(ffi.mediacodec_compiled, pipeline.mediacodec_compiled);
+        assert_eq!(
+            ffi.mediacodec_video_output_supported,
+            pipeline.mediacodec_video_output_supported
+        );
         assert_eq!(ffi.nvenc_compiled, pipeline.nvenc_compiled);
+        let hardware_result = super::probe_hardware();
+        assert!(hardware_result.is_ok(), "hardware probe must succeed");
+        if let Ok(hardware) = hardware_result {
+            assert_eq!(
+                hardware.mediacodec_encode_codecs,
+                fastconv_pipeline::gpu::mediacodec::probe_hardware_encode_codecs()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

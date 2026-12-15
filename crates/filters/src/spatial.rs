@@ -157,6 +157,10 @@ struct Scratch {
 struct Budget {
     scratch: usize,
     dest: usize,
+    /// Memory retained outside [`Scratch`], such as the resizer's backend
+    /// images. Charged to this call's budget but never written back into
+    /// [`Scratch::live`], so a later call cannot double-count it.
+    external: usize,
     max: usize,
 }
 
@@ -165,12 +169,15 @@ impl Budget {
         Self {
             scratch,
             dest: 0,
+            external: 0,
             max,
         }
     }
 
     fn live(&self) -> usize {
-        self.scratch.saturating_add(self.dest)
+        self.scratch
+            .saturating_add(self.dest)
+            .saturating_add(self.external)
     }
 
     fn check(&self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
@@ -201,6 +208,36 @@ impl Budget {
 
     fn record_dest(&mut self, extra: usize) {
         self.dest = self.dest.saturating_add(extra);
+    }
+
+    /// Reserves memory retained outside [`Scratch`] (resizer images) so every
+    /// later growth in this call is checked against it too.
+    fn reserve_external(&mut self, bytes: usize, label: &'static str) -> Result<(), SpatialError> {
+        self.check(bytes, label)?;
+        self.external = self.external.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Reconciles the external reservation with what is actually retained
+    /// after a resize that was itself admitted against this budget.
+    fn set_external(&mut self, bytes: usize, label: &'static str) -> Result<(), SpatialError> {
+        self.external = bytes;
+        self.ensure_live(label)
+    }
+
+    /// Rejects a call whose retained capacity ended up above the cap.
+    /// `try_reserve_exact` may keep more than the checked minimum, so growth is
+    /// reconciled against the real capacity instead of silently overcommitting.
+    fn ensure_live(&self, label: &'static str) -> Result<(), SpatialError> {
+        if self.live() > self.max {
+            Err(SpatialError::MemoryCapExceeded {
+                label,
+                requested: self.live(),
+                max: self.max,
+            })
+        } else {
+            Ok(())
+        }
     }
 
     /// Charges a caller-owned destination's full retained capacity once. Later
@@ -250,6 +287,9 @@ fn grow_budgeted(
     } else {
         budget.record_dest(delta);
     }
+    // The allocator can hand back more than the checked minimum: refuse the
+    // frame rather than use a buffer that silently overcommits the cap.
+    budget.ensure_live(label)?;
     buffer.resize(needed, 0);
     Ok(())
 }
@@ -290,9 +330,11 @@ impl Scratch {
         label: &'static str,
         budget: &mut Budget,
     ) -> Result<(), SpatialError> {
-        grow_scratch_vec(&mut self.packed[slot], needed, label, budget)?;
+        let result = grow_scratch_vec(&mut self.packed[slot], needed, label, budget);
+        // Sync even on failure: a reservation that retained capacity before
+        // the cap check rejected it must stay charged for the next frame.
         self.live = budget.scratch;
-        Ok(())
+        result
     }
 
     fn grow_plane_in(
@@ -302,9 +344,9 @@ impl Scratch {
         label: &'static str,
         budget: &mut Budget,
     ) -> Result<(), SpatialError> {
-        grow_scratch_vec(&mut self.planes[slot], needed, label, budget)?;
+        let result = grow_scratch_vec(&mut self.planes[slot], needed, label, budget);
         self.live = budget.scratch;
-        Ok(())
+        result
     }
 
     fn grow_uv_in(
@@ -314,9 +356,9 @@ impl Scratch {
         label: &'static str,
         budget: &mut Budget,
     ) -> Result<(), SpatialError> {
-        grow_scratch_vec(&mut self.uv_out[slot], needed, label, budget)?;
+        let result = grow_scratch_vec(&mut self.uv_out[slot], needed, label, budget);
         self.live = budget.scratch;
-        Ok(())
+        result
     }
 
     /// Keeps the persistent counter in step with scratch-owned buffers that
@@ -368,6 +410,19 @@ impl SpatialProcessor {
     #[must_use]
     pub const fn max_bytes(&self) -> usize {
         self.scratch.max
+    }
+
+    /// Bytes currently retained by this worker: its reusable scratch canvases
+    /// plus the resizer's backend images, which stay allocated between calls.
+    ///
+    /// Callers sharing one memory cap between filter memory, frame buffers and
+    /// retained packets charge this live figure instead of the static
+    /// [`Self::workspace_bytes`] estimate, which assumes an empty worker.
+    #[must_use]
+    pub fn live_scratch_bytes(&self) -> usize {
+        self.scratch
+            .live
+            .saturating_add(self.yuv_resizer.live_backend_bytes())
     }
 
     #[must_use]
@@ -457,8 +512,14 @@ impl SpatialProcessor {
         }
         // `filter_yuv420_inner` grows all six plane slots even when only one
         // stage is active: set 0 covers the source, set 1 the stage result.
+        // The NV12 entry additionally retains the two deinterleaved chroma
+        // output buffers (`uv_out`), charged at destination size.
+        let uv_out_pair = u64::from(dst_width.max(1) / 2)
+            .saturating_mul(u64::from(dst_height.max(1) / 2))
+            .saturating_mul(2);
         let planar = plane_set(src_width, src_height)
             .saturating_add(plane_set(width, height))
+            .saturating_add(uv_out_pair)
             .min(cap);
         let mut total = packed.max(planar);
 
@@ -904,7 +965,6 @@ impl SpatialProcessor {
             pad,
         } = resolved;
         require_even(out_width, out_height)?;
-        let max_bytes = self.max_bytes();
         let plane_bytes = checked_bytes(src_width, src_height, 1)?;
         let chroma_bytes = checked_bytes(src_width / 2, src_height / 2, 1)?;
         if prepared {
@@ -1071,7 +1131,37 @@ impl SpatialProcessor {
             } else {
                 (second, first)
             };
-            self.yuv_resizer.set_max_buffer_bytes(max_bytes);
+            // The resizer admits its own buffers against the ceiling it is
+            // given, counting the planes it reads and writes - but those
+            // planes are already charged to this budget, and every other live
+            // scratch buffer is not visible to it. Hand it exactly the
+            // remaining room plus that overlap so the whole call, resizer
+            // workspace included, stays within `budget.max`.
+            let resizer_overlap = checked_bytes(width, height, 1)?
+                .saturating_add(checked_bytes(width / 2, height / 2, 1)?.saturating_mul(2))
+                .saturating_add(
+                    dst_y
+                        .capacity()
+                        .max(checked_bytes(scale_width, scale_height, 1)?),
+                )
+                .saturating_add(dst_u.capacity().max(checked_bytes(
+                    scale_width / 2,
+                    scale_height / 2,
+                    1,
+                )?))
+                .saturating_add(dst_v.capacity().max(checked_bytes(
+                    scale_width / 2,
+                    scale_height / 2,
+                    1,
+                )?));
+            let resizer_cap = budget
+                .max
+                .saturating_sub(budget.live())
+                .saturating_add(resizer_overlap)
+                // The plan's charge already includes the retained images, which
+                // `budget.live()` also counts: add them back exactly once.
+                .saturating_add(self.yuv_resizer.live_backend_bytes());
+            self.yuv_resizer.set_max_buffer_bytes(resizer_cap);
             self.yuv_resizer.resize_yuv420_into(
                 &from[0],
                 &from[1],
@@ -1085,6 +1175,7 @@ impl SpatialProcessor {
                 scale_height,
                 kernel_algorithm(self.chain.algorithm()),
             )?;
+            budget.set_external(self.yuv_resizer.live_backend_bytes(), "resizer images")?;
             if pad.is_some() {
                 // Only a following pad reads the scaled planes back from
                 // scratch; otherwise the resizer output in `dst` is final.
@@ -1196,8 +1287,7 @@ impl SpatialProcessor {
     /// Returns [`SpatialError`] for odd geometry, short planes, or bad pitches.
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "NV12 plane validation, gather, shared-budget planar chain and chroma interleave stay in one allocation-free method"
+        reason = "the NV12 entry mirrors the bounded variant's explicit geometry, planes, destination and colour"
     )]
     pub fn filter_nv12(
         &mut self,
@@ -1211,6 +1301,52 @@ impl SpatialProcessor {
         dst_uv: &mut Vec<u8>,
         alignment: u32,
         color: YuvColor,
+    ) -> Result<(u32, u32), SpatialError> {
+        self.filter_nv12_within(
+            src_y,
+            src_uv,
+            src_width,
+            src_height,
+            src_y_pitch,
+            src_uv_pitch,
+            dst_y,
+            dst_uv,
+            alignment,
+            color,
+            self.max_bytes(),
+        )
+    }
+
+    /// [`Self::filter_nv12`] with a hard ceiling on the retained scratch plus
+    /// destination capacity this call may hold.
+    ///
+    /// Backends that share one memory cap between filter memory, frame buffers
+    /// and retained packets pass the remaining room here, so every internal
+    /// growth is checked against the shared cap before it allocates. The
+    /// ceiling can only tighten the processor's own cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpatialError`] for odd geometry, short planes, bad pitches, or
+    /// a growth that would exceed the processor cap or `max_call_bytes`.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "NV12 plane validation, gather, shared-budget planar chain and chroma interleave stay in one allocation-free method"
+    )]
+    pub fn filter_nv12_within(
+        &mut self,
+        src_y: &[u8],
+        src_uv: &[u8],
+        src_width: u32,
+        src_height: u32,
+        src_y_pitch: usize,
+        src_uv_pitch: usize,
+        dst_y: &mut Vec<u8>,
+        dst_uv: &mut Vec<u8>,
+        alignment: u32,
+        color: YuvColor,
+        max_call_bytes: usize,
     ) -> Result<(u32, u32), SpatialError> {
         require_even(src_width, src_height)?;
         let resolved = self.resolve_in_order(
@@ -1250,7 +1386,10 @@ impl SpatialProcessor {
                 actual: src_y.len().saturating_add(src_uv.len()),
             });
         }
-        let mut budget = Budget::new(self.scratch.live, self.max_bytes());
+        let mut budget = Budget::new(self.scratch.live, self.max_bytes().min(max_call_bytes));
+        // The resizer's images stay allocated between calls: reserve them so
+        // padding and chroma output growth are checked against the same cap.
+        budget.reserve_external(self.yuv_resizer.live_backend_bytes(), "resizer images")?;
         budget.register(dst_y, "NV12 luma")?;
         budget.register(dst_uv, "NV12 chroma")?;
         let y_len = width_usize.saturating_mul(height_usize);
@@ -2018,8 +2157,9 @@ mod tests {
             })?);
         let crop = SpatialProcessor::new(crop_only);
         // A single-stage crop still retains the planar source and stage plane
-        // sets even though the packed fast path writes straight to the dst.
-        assert_eq!(crop.workspace_bytes(4, 4, 2, 2), 30);
+        // sets even though the packed fast path writes straight to the dst,
+        // plus the NV12 chroma output pair (2 x 1 byte at 2x2).
+        assert_eq!(crop.workspace_bytes(4, 4, 2, 2), 32);
 
         let scale = ImageFilterChain::new(
             Some(ScaleSpec::Exact {
@@ -2732,6 +2872,308 @@ mod tests {
             assert_eq!(processor.scratch.live, accounted);
             assert!(processor.scratch.live <= cap);
         }
+    }
+
+    /// Runs one bounded NV12 call on a fresh worker and returns the result,
+    /// the peak retained bytes (scratch plus destination) and the retained
+    /// chroma output pair.
+    fn run_bounded_nv12(
+        chain: ImageFilterChain,
+        src_y: &[u8],
+        src_uv: &[u8],
+        width: u32,
+        height: u32,
+        max_call: usize,
+    ) -> (Result<(u32, u32), SpatialError>, usize, usize) {
+        let mut processor = SpatialProcessor::with_max_bytes(chain, 1 << 20);
+        let pitch = usize::try_from(width).unwrap_or(usize::MAX);
+        let mut dst_y = Vec::new();
+        let mut dst_uv = Vec::new();
+        let result = processor.filter_nv12_within(
+            src_y,
+            src_uv,
+            width,
+            height,
+            pitch,
+            pitch,
+            &mut dst_y,
+            &mut dst_uv,
+            1,
+            YuvColor::default(),
+            max_call,
+        );
+        let accounted = processor
+            .scratch
+            .packed
+            .iter()
+            .chain(processor.scratch.planes.iter())
+            .chain(processor.scratch.uv_out.iter())
+            .map(std::vec::Vec::capacity)
+            .sum::<usize>();
+        assert_eq!(
+            processor.live_scratch_bytes(),
+            accounted.saturating_add(processor.yuv_resizer.live_backend_bytes()),
+            "the live counter must charge every retained scratch canvas and resizer image"
+        );
+        let chroma_pair = processor.scratch.uv_out[0]
+            .capacity()
+            .saturating_add(processor.scratch.uv_out[1].capacity());
+        let held = processor
+            .live_scratch_bytes()
+            .saturating_add(dst_y.capacity())
+            .saturating_add(dst_uv.capacity());
+        (result, held, chroma_pair)
+    }
+
+    #[test]
+    fn bounded_nv12_call_keeps_scratch_and_chroma_pair_under_the_shared_cap()
+    -> Result<(), SpatialError> {
+        let chain = ImageFilterChain::default()
+            .with_crop(
+                CropSpec::parse("8x8+0+0").map_err(|err| SpatialError::InvalidCrop {
+                    reason: err.to_string(),
+                })?,
+            )
+            .with_flip(FlipAxis::Horizontal);
+        let (src_y, src_uv) = nv12_source(16, 16);
+        // A generous ceiling measures the exact peak a real call retains.
+        let (admitted, peak, chroma_pair) =
+            run_bounded_nv12(chain, &src_y, &src_uv, 16, 16, 1 << 20);
+        assert_eq!(admitted?, (8, 8));
+        assert!(
+            chroma_pair > 0,
+            "the deinterleaved NV12 chroma output pair must be charged"
+        );
+        // The exact peak is admitted...
+        let (at_peak, held, _) = run_bounded_nv12(chain, &src_y, &src_uv, 16, 16, peak);
+        assert_eq!(at_peak?, (8, 8));
+        assert!(held <= peak, "retained {held} exceeded the peak {peak}");
+        // ...and one byte less is rejected instead of overcommitting.
+        let tight = peak.saturating_sub(1);
+        let (over, held_over, _) = run_bounded_nv12(chain, &src_y, &src_uv, 16, 16, tight);
+        assert!(matches!(over, Err(SpatialError::MemoryCapExceeded { .. })));
+        assert!(
+            held_over <= tight,
+            "a rejected call retained {held_over} bytes above the {tight}-byte cap"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_nv12_call_charges_scratch_retained_by_a_larger_frame() -> Result<(), SpatialError> {
+        let chain = ImageFilterChain::default().with_flip(FlipAxis::Horizontal);
+        let mut processor = SpatialProcessor::with_max_bytes(chain, 1 << 20);
+        let (big_y, big_uv) = nv12_source(64, 64);
+        let (mut big_dst_y, mut big_dst_uv) = (Vec::new(), Vec::new());
+        processor.filter_nv12(
+            &big_y,
+            &big_uv,
+            64,
+            64,
+            64,
+            64,
+            &mut big_dst_y,
+            &mut big_dst_uv,
+            1,
+            YuvColor::default(),
+        )?;
+        let retained = processor.live_scratch_bytes();
+        let (small_y, small_uv) = nv12_source(8, 8);
+        let estimate = usize::try_from(processor.workspace_bytes(8, 8, 8, 8)).unwrap_or(usize::MAX);
+        assert!(
+            retained > estimate,
+            "retained {retained} must exceed the empty-worker estimate {estimate}"
+        );
+        let mut dst_y = Vec::new();
+        let mut dst_uv = Vec::new();
+        // The static estimate fits easily, but the worker still holds the
+        // larger frame's scratch: the call is rejected, never overcommitted.
+        assert!(matches!(
+            processor.filter_nv12_within(
+                &small_y,
+                &small_uv,
+                8,
+                8,
+                8,
+                8,
+                &mut dst_y,
+                &mut dst_uv,
+                1,
+                YuvColor::default(),
+                retained.saturating_sub(1),
+            ),
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+        assert!(processor.live_scratch_bytes() <= retained);
+        // With room for the retained scratch the same frame succeeds.
+        processor.filter_nv12_within(
+            &small_y,
+            &small_uv,
+            8,
+            8,
+            8,
+            8,
+            &mut dst_y,
+            &mut dst_uv,
+            1,
+            YuvColor::default(),
+            retained.saturating_add(estimate).saturating_add(1024),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_nv12_scale_respects_the_call_ceiling() -> Result<(), SpatialError> {
+        // Scale plus pad: the pad's later growth must fit the budget that the
+        // retained resizer images already count against.
+        let chain = || -> Result<ImageFilterChain, SpatialError> {
+            Ok(ImageFilterChain::new(
+                Some(ScaleSpec::Exact {
+                    width: nz(8),
+                    height: nz(6),
+                }),
+                ResizeAlgorithm::Lanczos3,
+            )
+            .with_pad(PadSpec::parse("12x10:2:2:black").map_err(|err| {
+                SpatialError::InvalidPad {
+                    reason: err.to_string(),
+                }
+            })?))
+        };
+        let (src_y, src_uv) = nv12_source(16, 16);
+        // The resizer's convolution workspace is admitted against this call's
+        // remaining room, so the smallest admitted ceiling is the real peak.
+        let (mut low, mut high) = (0_usize, 1_usize << 20);
+        while low < high {
+            let mid = low.saturating_add(high) / 2;
+            let (result, _, _) = run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, mid);
+            if result.is_ok() {
+                high = mid;
+            } else {
+                low = mid.saturating_add(1);
+            }
+        }
+        let (admitted, held, _) = run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low);
+        admitted?;
+        assert!(
+            held <= low,
+            "a successful call retained {held} bytes above the {low}-byte ceiling"
+        );
+        let (rejected, held, _) =
+            run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low.saturating_sub(1));
+        assert!(matches!(
+            rejected,
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+        assert!(held < low, "a rejected call retained {held} bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn live_scratch_bytes_includes_retained_resizer_images() -> Result<(), SpatialError> {
+        let chain = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(8),
+                height: nz(6),
+            }),
+            ResizeAlgorithm::Lanczos3,
+        );
+        let mut processor = SpatialProcessor::with_max_bytes(chain, 1 << 20);
+        let (src_y, src_uv) = nv12_source(16, 16);
+        let (mut dst_y, mut dst_uv) = (Vec::new(), Vec::new());
+        processor.filter_nv12(
+            &src_y,
+            &src_uv,
+            16,
+            16,
+            16,
+            16,
+            &mut dst_y,
+            &mut dst_uv,
+            1,
+            YuvColor::default(),
+        )?;
+        assert!(
+            processor.yuv_resizer.live_backend_bytes() > 0,
+            "a scaled call retains backend images"
+        );
+        assert!(
+            processor.live_scratch_bytes() >= processor.yuv_resizer.live_backend_bytes(),
+            "live accounting must include the retained resizer images"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_nv12_reused_worker_charges_retained_resizer_images() -> Result<(), SpatialError> {
+        let chain = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(16),
+                height: nz(16),
+            }),
+            ResizeAlgorithm::Lanczos3,
+        );
+        let mut processor = SpatialProcessor::with_max_bytes(chain, 1 << 20);
+        let (big_y, big_uv) = nv12_source(32, 32);
+        let (mut dy, mut duv) = (Vec::new(), Vec::new());
+        processor.filter_nv12(
+            &big_y,
+            &big_uv,
+            32,
+            32,
+            32,
+            32,
+            &mut dy,
+            &mut duv,
+            1,
+            YuvColor::default(),
+        )?;
+        let retained = processor.live_scratch_bytes();
+        assert!(processor.yuv_resizer.live_backend_bytes() > 0);
+        // A reused worker starts the next call already holding those images:
+        // a ceiling one byte below them is rejected before any growth.
+        let (small_y, small_uv) = nv12_source(8, 8);
+        let (mut sy, mut suv) = (Vec::new(), Vec::new());
+        assert!(matches!(
+            processor.filter_nv12_within(
+                &small_y,
+                &small_uv,
+                8,
+                8,
+                8,
+                8,
+                &mut sy,
+                &mut suv,
+                1,
+                YuvColor::default(),
+                retained.saturating_sub(1),
+            ),
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+        // With room under the ceiling the same call succeeds and stays inside.
+        let ceiling = 1_usize << 20;
+        let (mut sy2, mut suv2) = (Vec::new(), Vec::new());
+        processor.filter_nv12_within(
+            &small_y,
+            &small_uv,
+            8,
+            8,
+            8,
+            8,
+            &mut sy2,
+            &mut suv2,
+            1,
+            YuvColor::default(),
+            ceiling,
+        )?;
+        assert!(
+            processor
+                .live_scratch_bytes()
+                .saturating_add(sy2.capacity())
+                .saturating_add(suv2.capacity())
+                <= ceiling
+        );
+        Ok(())
     }
 
     #[test]

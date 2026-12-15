@@ -28,6 +28,7 @@ class HardwareInspectorTest {
                         evidence = "libmediandk",
                     ),
                 ),
+                mediacodecEncodeCodecs = emptyList(),
             ),
         )
 

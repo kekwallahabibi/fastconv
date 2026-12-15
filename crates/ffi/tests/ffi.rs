@@ -182,6 +182,13 @@ impl FfiExecutionObserver for RecordingObserver {
 fn probe_hardware_returns_detected_backends() -> Result<(), FfiError> {
     let info = probe_hardware()?;
     assert_ne!(info.architecture, "");
+    assert_eq!(
+        info.mediacodec_encode_codecs,
+        fastconv_pipeline::gpu::mediacodec::probe_hardware_encode_codecs()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -258,6 +265,10 @@ fn compiled_capabilities_report_the_compiled_profile() {
     }
     assert_eq!(
         capabilities.mediacodec_compiled,
+        cfg!(all(target_os = "android", feature = "mediacodec"))
+    );
+    assert_eq!(
+        capabilities.mediacodec_video_output_supported,
         cfg!(all(target_os = "android", feature = "mediacodec"))
     );
     assert_eq!(capabilities.nvenc_compiled, cfg!(feature = "nvenc"));

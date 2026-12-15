@@ -28,12 +28,14 @@ class FakeFastconvEngine(
         videoEncodeCodecs = emptyList(),
         animatedOutputs = emptyList(),
         mediacodecCompiled = false,
+        mediacodecVideoOutputSupported = false,
         nvencCompiled = false,
     ),
     var hardware: FfiHardwareInfo = FfiHardwareInfo(
         cpuModel = "fake-cpu",
         architecture = "x86_64",
         backends = emptyList(),
+        mediacodecEncodeCodecs = emptyList(),
     ),
     var budget: FfiResourceBudget = FfiResourceBudget(
         maxHeavyImageWorkers = 1uL,

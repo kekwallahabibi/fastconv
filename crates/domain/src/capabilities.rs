@@ -31,6 +31,8 @@ pub struct CompiledCapabilities {
     pub animated_outputs: Vec<&'static str>,
     /// Whether the Android `MediaCodec` backend is compiled in.
     pub mediacodec_compiled: bool,
+    /// Whether `MediaCodec` hardware video *output* (encode) is compiled in.
+    pub mediacodec_video_output_supported: bool,
     /// Whether the NVIDIA `NVENC` backend is compiled in.
     pub nvenc_compiled: bool,
 }

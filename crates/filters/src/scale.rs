@@ -908,6 +908,14 @@ impl Default for Yuv420Resizer {
 }
 
 impl Yuv420Resizer {
+    /// Bytes retained by the backend image buffers after the last resize.
+    /// They stay allocated between calls, so a caller sharing one memory cap
+    /// must charge them alongside its scratch and destination buffers.
+    #[must_use]
+    pub fn live_backend_bytes(&self) -> usize {
+        self.backend.alpha.saturating_add(self.backend.conv)
+    }
+
     /// Creates a resizer with the default 512 MiB scratch cap.
     #[must_use]
     pub fn new() -> Self {
