@@ -157,6 +157,10 @@ struct Scratch {
 struct Budget {
     scratch: usize,
     dest: usize,
+    /// Memory retained outside [`Scratch`], such as the resizer's backend
+    /// images. Charged to this call's budget but never written back into
+    /// [`Scratch::live`], so a later call cannot double-count it.
+    external: usize,
     max: usize,
 }
 
@@ -165,12 +169,15 @@ impl Budget {
         Self {
             scratch,
             dest: 0,
+            external: 0,
             max,
         }
     }
 
     fn live(&self) -> usize {
-        self.scratch.saturating_add(self.dest)
+        self.scratch
+            .saturating_add(self.dest)
+            .saturating_add(self.external)
     }
 
     fn check(&self, extra: usize, label: &'static str) -> Result<(), SpatialError> {
@@ -201,6 +208,21 @@ impl Budget {
 
     fn record_dest(&mut self, extra: usize) {
         self.dest = self.dest.saturating_add(extra);
+    }
+
+    /// Reserves memory retained outside [`Scratch`] (resizer images) so every
+    /// later growth in this call is checked against it too.
+    fn reserve_external(&mut self, bytes: usize, label: &'static str) -> Result<(), SpatialError> {
+        self.check(bytes, label)?;
+        self.external = self.external.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Reconciles the external reservation with what is actually retained
+    /// after a resize that was itself admitted against this budget.
+    fn set_external(&mut self, bytes: usize, label: &'static str) -> Result<(), SpatialError> {
+        self.external = bytes;
+        self.ensure_live(label)
     }
 
     /// Rejects a call whose retained capacity ended up above the cap.
@@ -1135,7 +1157,10 @@ impl SpatialProcessor {
             let resizer_cap = budget
                 .max
                 .saturating_sub(budget.live())
-                .saturating_add(resizer_overlap);
+                .saturating_add(resizer_overlap)
+                // The plan's charge already includes the retained images, which
+                // `budget.live()` also counts: add them back exactly once.
+                .saturating_add(self.yuv_resizer.live_backend_bytes());
             self.yuv_resizer.set_max_buffer_bytes(resizer_cap);
             self.yuv_resizer.resize_yuv420_into(
                 &from[0],
@@ -1150,6 +1175,7 @@ impl SpatialProcessor {
                 scale_height,
                 kernel_algorithm(self.chain.algorithm()),
             )?;
+            budget.set_external(self.yuv_resizer.live_backend_bytes(), "resizer images")?;
             if pad.is_some() {
                 // Only a following pad reads the scaled planes back from
                 // scratch; otherwise the resizer output in `dst` is final.
@@ -1361,6 +1387,9 @@ impl SpatialProcessor {
             });
         }
         let mut budget = Budget::new(self.scratch.live, self.max_bytes().min(max_call_bytes));
+        // The resizer's images stay allocated between calls: reserve them so
+        // padding and chroma output growth are checked against the same cap.
+        budget.reserve_external(self.yuv_resizer.live_backend_bytes(), "resizer images")?;
         budget.register(dst_y, "NV12 luma")?;
         budget.register(dst_uv, "NV12 chroma")?;
         let y_len = width_usize.saturating_mul(height_usize);
@@ -3024,8 +3053,12 @@ mod tests {
                 low = mid.saturating_add(1);
             }
         }
-        let (admitted, _, _) = run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low);
+        let (admitted, held, _) = run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low);
         admitted?;
+        assert!(
+            held <= low,
+            "a successful call retained {held} bytes above the {low}-byte ceiling"
+        );
         let (rejected, held, _) =
             run_bounded_nv12(chain()?, &src_y, &src_uv, 16, 16, low.saturating_sub(1));
         assert!(matches!(
@@ -3067,6 +3100,78 @@ mod tests {
         assert!(
             processor.live_scratch_bytes() >= processor.yuv_resizer.live_backend_bytes(),
             "live accounting must include the retained resizer images"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_nv12_reused_worker_charges_retained_resizer_images() -> Result<(), SpatialError> {
+        let chain = ImageFilterChain::new(
+            Some(ScaleSpec::Exact {
+                width: nz(16),
+                height: nz(16),
+            }),
+            ResizeAlgorithm::Lanczos3,
+        );
+        let mut processor = SpatialProcessor::with_max_bytes(chain, 1 << 20);
+        let (big_y, big_uv) = nv12_source(32, 32);
+        let (mut dy, mut duv) = (Vec::new(), Vec::new());
+        processor.filter_nv12(
+            &big_y,
+            &big_uv,
+            32,
+            32,
+            32,
+            32,
+            &mut dy,
+            &mut duv,
+            1,
+            YuvColor::default(),
+        )?;
+        let retained = processor.live_scratch_bytes();
+        assert!(processor.yuv_resizer.live_backend_bytes() > 0);
+        // A reused worker starts the next call already holding those images:
+        // a ceiling one byte below them is rejected before any growth.
+        let (small_y, small_uv) = nv12_source(8, 8);
+        let (mut sy, mut suv) = (Vec::new(), Vec::new());
+        assert!(matches!(
+            processor.filter_nv12_within(
+                &small_y,
+                &small_uv,
+                8,
+                8,
+                8,
+                8,
+                &mut sy,
+                &mut suv,
+                1,
+                YuvColor::default(),
+                retained.saturating_sub(1),
+            ),
+            Err(SpatialError::MemoryCapExceeded { .. })
+        ));
+        // With room under the ceiling the same call succeeds and stays inside.
+        let ceiling = 1_usize << 20;
+        let (mut sy2, mut suv2) = (Vec::new(), Vec::new());
+        processor.filter_nv12_within(
+            &small_y,
+            &small_uv,
+            8,
+            8,
+            8,
+            8,
+            &mut sy2,
+            &mut suv2,
+            1,
+            YuvColor::default(),
+            ceiling,
+        )?;
+        assert!(
+            processor
+                .live_scratch_bytes()
+                .saturating_add(sy2.capacity())
+                .saturating_add(suv2.capacity())
+                <= ceiling
         );
         Ok(())
     }
