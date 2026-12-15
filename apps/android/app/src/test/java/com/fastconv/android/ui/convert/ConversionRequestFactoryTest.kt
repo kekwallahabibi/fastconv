@@ -7,6 +7,7 @@ import com.fastconv.android.ConversionRequest
 import com.fastconv.android.MediaRef
 import com.fastconv.android.TiffCompression
 import com.fastconv.android.testCapabilities
+import com.fastconv.android.ui.sheets.FxDraft
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -139,6 +140,23 @@ class ConversionRequestFactoryTest {
                 options = ConvertOptions(videoQuality = 70.toUByte()),
             ),
         )
+    }
+
+    @Test
+    fun `auto decode avoids mediacodec when a temporal filter is active`() {
+        val request = ConversionRequestFactory.create(
+            job = job(MediaKind.VIDEO, "mp4"),
+            target = target,
+            capabilities = capabilities,
+            options = ConvertOptions(
+                videoQuality = 70.toUByte(),
+                videoBackend = "mediacodec",
+                fx = FxDraft(temporalSpeed = "2.0"),
+            ),
+        )
+        assertTrue(request is ConversionRequest.TranscodeVideo)
+        // MediaCodec Surface zero-copy cannot carry a CPU temporal filter.
+        assertEquals("cpu", (request as ConversionRequest.TranscodeVideo).hwdecode)
     }
 
     @Test

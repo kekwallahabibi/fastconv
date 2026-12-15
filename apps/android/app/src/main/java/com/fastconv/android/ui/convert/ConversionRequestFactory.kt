@@ -376,7 +376,12 @@ object ConversionRequestFactory {
      */
     private fun resolvedHwDecode(options: ConvertOptions): String {
         if (options.videoHwDecode != "auto") return options.videoHwDecode
-        return if (options.fx.toSpatialFilter() != null) "cpu" else options.videoHwDecode
+        // A MediaCodec Surface cannot carry CPU spatial or temporal filters,
+        // and the pipeline rejects that pair outright: Auto decode must fall
+        // back to CPU whenever either filter is active.
+        val filtered = options.fx.toSpatialFilter() != null ||
+            options.fx.toTemporalFilter() != null
+        return if (filtered) "cpu" else options.videoHwDecode
     }
 
     /** Targets that store PCM unchanged and reject any rate control. */
