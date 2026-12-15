@@ -2,6 +2,8 @@ package com.fastconv.android.ui.convert
 
 import com.fastconv.android.ConversionProgress
 import com.fastconv.android.MediaRef
+import com.fastconv.android.ui.common.ProgressBarState
+import com.fastconv.android.ui.common.resolveProgressBarState
 import uniffi.fastconv_ffi.FfiMediaInfo
 
 /** Narrow media family derived from the probe's free-form kind string. */
@@ -160,9 +162,32 @@ data class ConvertJob(
         JobStatus.CANCELLED -> "Cancelled"
     }
 
-    /** True while the bar should animate without a fraction. */
+    /**
+     * True only while active work has no fraction to show. A known total with
+     * zero completed units is determinate `0f`, never indeterminate: the bar
+     * resolver is the single source of truth, so this flag can never diverge
+     * from what the card renders.
+     */
     val isIndeterminate: Boolean
-        get() = status == JobStatus.RUNNING && progressPercent() == null
+        get() = progressBarState() is ProgressBarState.AnimateIndeterminate
+
+    /**
+     * Progress bar model for this job, resolved from [displayStatus] so a
+     * failed probe reads as the failure it is. STAGING/RUNNING/COMMITTING are
+     * active phases — the pipeline is doing real disk/encode/commit work — so
+     * they animate, determinate whenever [ConversionProgress.fraction]
+     * exists (including `0f` at zero completed) and indeterminate only when
+     * no total is known. QUEUED is a still line at `0f`; COMPLETED a still
+     * line at `1f`; FAILED/CANCELLED still lines at `0f`, never animating.
+     */
+    fun progressBarState(): ProgressBarState {
+        val stillFraction = if (displayStatus == JobStatus.COMPLETED) 1f else 0f
+        return resolveProgressBarState(
+            isActive = displayStatus.isActive,
+            fraction = progress.fraction,
+            stillFraction = stillFraction,
+        )
+    }
 }
 
 /** Deterministic percentage shared by job cards and the top-bar pill. */

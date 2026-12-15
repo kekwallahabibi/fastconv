@@ -1,6 +1,7 @@
 package com.fastconv.android
 
 import com.fastconv.android.ui.components.WaveGeometry
+import com.fastconv.android.ui.components.WaveProgressPolicy
 import kotlin.math.PI
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -83,5 +84,13 @@ class WaveGeometryTest {
             WaveGeometry.MAX_SAMPLES,
             wave.sampleOffsets(width = 20f, sampleCount = Int.MAX_VALUE).size,
         )
+    }
+
+    @Test
+    fun `fraction target clamps and keeps the indeterminate sweep full`() {
+        assertFloatEquals(1f, WaveProgressPolicy.fractionTarget(null), 0f)
+        assertFloatEquals(0f, WaveProgressPolicy.fractionTarget(-1f), 0f)
+        assertFloatEquals(0.25f, WaveProgressPolicy.fractionTarget(0.25f), 0f)
+        assertFloatEquals(1f, WaveProgressPolicy.fractionTarget(3f), 0f)
     }
 }
