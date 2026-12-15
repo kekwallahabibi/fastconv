@@ -994,6 +994,45 @@ pub(crate) fn is_av1_keyframe(obu_data: &[u8]) -> bool {
     })
 }
 
+/// Iterates length-prefixed NAL units (AVCC/HVCC) without allocating.
+fn iter_length_prefixed_nalus(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        if rest.len() < 4 {
+            return None;
+        }
+        let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        rest = &rest[4..];
+        if len == 0 || len > rest.len() {
+            rest = &[];
+            return None;
+        }
+        let (nalu, tail) = rest.split_at(len);
+        rest = tail;
+        Some(nalu)
+    })
+}
+
+/// True when a converted sample carries at least one coded picture slice.
+///
+/// `MediaCodec` may emit parameter-set/SEI-only buffers without
+/// `BUFFER_FLAG_CODEC_CONFIG`; those must never be muxed as video frames.
+/// H.264 counts VCL NAL units 1..=5, HEVC VCL types 0..=31 (both after
+/// length-prefix conversion), and AV1 counts frame/frame-header/tile-group OBUs.
+pub(crate) fn sample_has_coded_picture(codec: fastconv_domain::VideoCodec, sample: &[u8]) -> bool {
+    use fastconv_domain::VideoCodec;
+    match codec {
+        VideoCodec::H264 => {
+            iter_length_prefixed_nalus(sample).any(|nalu| matches!(nalu_type(nalu), Some(1..=5)))
+        }
+        VideoCodec::Hevc => iter_length_prefixed_nalus(sample)
+            .any(|nalu| matches!(hevc_nalu_type(nalu), Some(0..=31))),
+        VideoCodec::Av1 => obus(sample).iter().any(|obu| matches!(obu.kind, 3 | 4 | 6)),
+        // The assembler only accepts H.264/HEVC/AV1; never drop another codec.
+        _ => true,
+    }
+}
+
 /// Color configuration derived from a VP9 keyframe header (VP9 §6.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Vp9KeyframeColor {

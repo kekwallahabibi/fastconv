@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = ["all-codecs"]
 nvenc = ["fastconv-pipeline/nvenc"]
+mediacodec = ["fastconv-pipeline/mediacodec"]
 
 # Forward every feature so the default `fastconv` binary is byte-for-byte the
 # same as before granular features, while stripped Stage-2 binaries can be

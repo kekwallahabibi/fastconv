@@ -24,8 +24,9 @@ use crate::observer::{ExecutionContext, ExecutionObserver};
 use crate::video_bitstream::{
     annex_b_to_avcc_with_keyframe, annex_b_to_hvcc_with_keyframe, extract_av1c_from_obu,
     extract_avcc_from_annex_b, extract_hvcc_from_annex_b, is_av1_keyframe,
+    sample_has_coded_picture,
 };
-use crate::video_codecs::{EncodedVideoStream, Yuv420Frame};
+use crate::video_codecs::EncodedVideoStream;
 use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
 
 /// MIME type accepted by `AMediaCodec_createCodecByName` / `AMediaFormat`.
@@ -1095,6 +1096,13 @@ impl MediaCodecPacketAssembler {
         }
     }
 
+    /// Records the emitted duration for a queued PTS, overriding the source
+    /// packet lookup. CPU decode can resample the frame rate, so the encoder
+    /// sees PTS values that no source packet carries.
+    pub(crate) fn record_duration(&mut self, pts_us: i64, duration_us: u64) {
+        self.duration_by_pts.insert(pts_us, duration_us.max(1));
+    }
+
     /// Feeds one encoder output buffer. Returns `true` when a frame was
     /// retained (the caller then runs its per-frame hook); codec-config and
     /// empty buffers return `false`.
@@ -1139,7 +1147,7 @@ impl MediaCodecPacketAssembler {
         // Parameter-set-only buffers can arrive without BUFFER_FLAG_CODEC_CONFIG;
         // extract the config before an empty converted sample is dropped.
         self.extract_config_from_sample(data);
-        if sample.is_empty() {
+        if sample.is_empty() || !sample_has_coded_picture(self.codec, &sample) {
             return Ok(false);
         }
         if sample.len() > self.max_packet_bytes {
@@ -1247,170 +1255,6 @@ impl MediaCodecPacketAssembler {
             packets: out_packets,
         })
     }
-}
-
-/// Packs a planar [`Yuv420Frame`] (packed `y`/`u`/`v` planes) into a
-/// `MediaCodec` encoder input buffer honoring the encoder `stride` and
-/// `slice_height`.
-///
-/// Supports `Yuv420SemiPlanar` (NV12) and `Yuv420Planar` (I420), including
-/// their packed variants, whose chroma follows the full luma slice.
-///
-/// # Errors
-///
-/// Returns [`PipelineError::GpuBackendFailed`] for an unsupported colour
-/// format, zero/odd dimensions, a stride or slice height too small, a source
-/// plane too small, or an output exceeding [`MAX_ENCODER_INPUT_BYTES`]. Every
-/// bound is checked before allocation.
-#[cfg_attr(
-    not(all(target_os = "android", feature = "mediacodec")),
-    allow(
-        dead_code,
-        reason = "pure MediaCodec encode helper exercised by host tests; production caller is the Android FFI entry point"
-    )
-)]
-#[allow(
-    clippy::too_many_lines,
-    reason = "bounds validation followed by the two plane copies stays one linear, auditable packing routine"
-)]
-pub(crate) fn pack_yuv420_to_mediacodec_input(
-    frame: &Yuv420Frame,
-    format: MediaCodecColorFormat,
-    stride: usize,
-    slice_height: usize,
-) -> Result<Vec<u8>, PipelineError> {
-    let semiplanar = match format {
-        MediaCodecColorFormat::Yuv420SemiPlanar | MediaCodecColorFormat::Yuv420PackedSemiPlanar => {
-            true
-        }
-        MediaCodecColorFormat::Yuv420Planar | MediaCodecColorFormat::Yuv420PackedPlanar => false,
-        _ => {
-            return Err(pack_error(format!(
-                "MediaCodec encoder input colour format {} is not a 4:2:0 byte layout",
-                format.value()
-            )));
-        }
-    };
-    let (width, height) = (frame.width, frame.height);
-    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(pack_error(format!(
-            "MediaCodec encoder input needs even non-zero dimensions, got {width}x{height}"
-        )));
-    }
-    let width = usize::try_from(width)
-        .map_err(|_| pack_error("MediaCodec encoder input width overflows usize"))?;
-    let height = usize::try_from(height)
-        .map_err(|_| pack_error("MediaCodec encoder input height overflows usize"))?;
-    if stride < width {
-        return Err(pack_error(format!(
-            "MediaCodec encoder stride {stride} is smaller than width {width}"
-        )));
-    }
-    if slice_height < height {
-        return Err(pack_error(format!(
-            "MediaCodec encoder slice height {slice_height} cannot hold {height} rows"
-        )));
-    }
-    let chroma_stride = if semiplanar { stride } else { stride / 2 };
-    if !semiplanar && !stride.is_multiple_of(2) {
-        return Err(pack_error(format!(
-            "MediaCodec planar encoder input needs an even stride, got {stride}"
-        )));
-    }
-    let (chroma_width, chroma_height) = (width / 2, height / 2);
-    let luma_bytes = width
-        .checked_mul(height)
-        .ok_or_else(|| pack_error("MediaCodec encoder input luma size overflow"))?;
-    let chroma_bytes = chroma_width
-        .checked_mul(chroma_height)
-        .ok_or_else(|| pack_error("MediaCodec encoder input chroma size overflow"))?;
-    if frame.y.len() < luma_bytes || frame.u.len() < chroma_bytes || frame.v.len() < chroma_bytes {
-        return Err(pack_error(format!(
-            "MediaCodec encoder input planes are too small for {width}x{height} (y={}, u={}, v={}, need {luma_bytes}/{chroma_bytes}/{chroma_bytes})",
-            frame.y.len(),
-            frame.u.len(),
-            frame.v.len()
-        )));
-    }
-    let luma_slice_bytes = stride
-        .checked_mul(slice_height)
-        .ok_or_else(|| pack_error("MediaCodec encoder input slice size overflow"))?;
-    let chroma_slice_bytes = chroma_stride
-        .checked_mul(slice_height / 2)
-        .ok_or_else(|| pack_error("MediaCodec encoder input chroma slice overflow"))?;
-    let chroma_total = if semiplanar {
-        chroma_slice_bytes
-    } else {
-        chroma_slice_bytes
-            .checked_mul(2)
-            .ok_or_else(|| pack_error("MediaCodec encoder input chroma size overflow"))?
-    };
-    let out_len = luma_slice_bytes
-        .checked_add(chroma_total)
-        .ok_or_else(|| pack_error("MediaCodec encoder input size overflow"))?;
-    if out_len > MAX_ENCODER_INPUT_BYTES {
-        return Err(pack_error(format!(
-            "MediaCodec encoder input of {out_len} bytes exceeds the {MAX_ENCODER_INPUT_BYTES}-byte cap"
-        )));
-    }
-    let mut out = vec![0_u8; out_len];
-    for row in 0..height {
-        let src = frame
-            .y
-            .get(row * width..row * width + width)
-            .ok_or_else(|| pack_error("MediaCodec encoder input luma row out of bounds"))?;
-        let dst_start = row * stride;
-        let dst = out
-            .get_mut(dst_start..dst_start + width)
-            .ok_or_else(|| pack_error("MediaCodec encoder input luma row out of bounds"))?;
-        dst.copy_from_slice(src);
-    }
-    if semiplanar {
-        for row in 0..chroma_height {
-            let u_row = frame
-                .u
-                .get(row * chroma_width..row * chroma_width + chroma_width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input U row out of bounds"))?;
-            let v_row = frame
-                .v
-                .get(row * chroma_width..row * chroma_width + chroma_width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input V row out of bounds"))?;
-            let dst_start = luma_slice_bytes + row * stride;
-            let dst = out
-                .get_mut(dst_start..dst_start + width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input UV row out of bounds"))?;
-            for (pair, (&u, &v)) in dst
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(u_row.iter().zip(v_row.iter()))
-            {
-                pair[0] = u;
-                pair[1] = v;
-            }
-        }
-    } else {
-        let v_base = luma_slice_bytes + chroma_slice_bytes;
-        for row in 0..chroma_height {
-            let u_row = frame
-                .u
-                .get(row * chroma_width..row * chroma_width + chroma_width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input U row out of bounds"))?;
-            let v_row = frame
-                .v
-                .get(row * chroma_width..row * chroma_width + chroma_width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input V row out of bounds"))?;
-            let u_start = luma_slice_bytes + row * chroma_stride;
-            out.get_mut(u_start..u_start + chroma_width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input U row out of bounds"))?
-                .copy_from_slice(u_row);
-            let v_start = v_base + row * chroma_stride;
-            out.get_mut(v_start..v_start + chroma_width)
-                .ok_or_else(|| pack_error("MediaCodec encoder input V row out of bounds"))?
-                .copy_from_slice(v_row);
-        }
-    }
-    Ok(out)
 }
 
 /// Converts one image batch to `.heic` on Android `MediaCodec`.
@@ -1530,6 +1374,7 @@ pub(crate) fn encode_video_mediacodec_cpu_decode_streaming<F, S, T>(
     max_scratch_bytes: usize,
     frame_pool_cap: u64,
     on_frame_encoded: F,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
     F: FnMut() -> Result<(), PipelineError>,
@@ -1548,6 +1393,7 @@ where
         max_scratch_bytes,
         frame_pool_cap,
         on_frame_encoded,
+        cancel,
     )
 }
 
@@ -1578,6 +1424,7 @@ pub(crate) fn encode_video_mediacodec_cpu_decode_streaming<F, S, T>(
     _max_scratch_bytes: usize,
     _frame_pool_cap: u64,
     _on_frame_encoded: F,
+    _cancel: &dyn Fn() -> bool,
 ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
 where
     F: FnMut() -> Result<(), PipelineError>,
@@ -1626,15 +1473,14 @@ mod tests {
         MediaCodecSessionState, MediaCodecTranscodePath, backend_error,
         encode_video_mediacodec_cpu_decode_streaming, encode_video_mediacodec_surface_streaming,
         mediacodec_compiled_in, mediacodec_video_output_supported, pack_yuv_buffer_to_nv12,
-        pack_yuv420_to_mediacodec_input, probe_hardware_encode_codecs,
+        probe_hardware_encode_codecs,
     };
     use crate::PipelineError;
     use crate::filter_hook::{NoopSpatialFilter, NoopTemporalFilter};
-    use crate::video_codecs::Yuv420Frame;
     use crate::video_container::{ContainerPacket, ContainerTrack, US_TIMESCALE};
     use fastconv_domain::{
         DomainError, GpuBackend, HardwareBackend, ImageQuality, VideoBitrate, VideoCodec,
-        VideoContainerFormat, VideoEncodeMode, VideoQuality, VideoRateControl, YuvColor,
+        VideoContainerFormat, VideoEncodeMode, VideoQuality, VideoRateControl,
     };
     use std::path::Path;
 
@@ -2172,6 +2018,7 @@ mod tests {
                     1 << 20,
                     1 << 20,
                     || Ok(()),
+                    &|| false,
                 ),
                 Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
                     GpuBackend::MediaCodec
@@ -2358,8 +2205,13 @@ mod tests {
         av1.push_output(&av1_key_obu(), 33_333, 0)?;
         let av1_stream = av1.finish()?;
         assert_eq!(av1_stream.track.config.first(), Some(&0x81));
+        assert_eq!(
+            av1_stream.packets.len(),
+            1,
+            "a sequence-header-only OBU is config, not a frame"
+        );
         assert!(
-            av1_stream.packets[1].keyframe,
+            av1_stream.packets[0].keyframe,
             "OBU KEY_FRAME must be detected"
         );
 
@@ -2387,13 +2239,17 @@ mod tests {
             "parameter-set-only buffer must populate avcC"
         );
 
-        // Extraction precedes the stream cap: the buffer is rejected but the
-        // configuration it carried is kept.
+        // A parameter-set-only buffer is not a video frame: it yields no
+        // packet, keeps the extracted avcC, and does not count toward the cap.
         let mut capped = test_assembler(VideoCodec::H264, &source, 1, 1 << 20, 100)?;
-        assert!(capped.push_output(&parameter_sets, 0, 0).is_err());
+        assert!(!capped.push_output(&parameter_sets, 0, 0)?);
         assert!(
             !capped.config.is_empty(),
-            "avcC must be extracted before the cap error"
+            "avcC must be extracted from a config-only buffer"
+        );
+        assert!(
+            capped.packets.is_empty(),
+            "a config-only buffer must not retain a frame"
         );
         Ok(())
     }
@@ -2564,99 +2420,6 @@ mod tests {
         }
         Ok(())
     }
-
-    fn tiny_planar_frame() -> Yuv420Frame {
-        Yuv420Frame {
-            width: 4,
-            height: 2,
-            y: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            u: vec![101, 102],
-            v: vec![201, 202],
-            pts_us: 0,
-            duration_us: 33_333,
-            color: YuvColor::default(),
-        }
-    }
-
-    #[test]
-    fn pack_yuv420_honors_stride_and_slice_height() -> Result<(), PipelineError> {
-        let frame = tiny_planar_frame();
-        // NV12 with tight geometry.
-        let tight =
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420SemiPlanar, 4, 2)?;
-        assert_eq!(tight, vec![1, 2, 3, 4, 5, 6, 7, 8, 101, 201, 102, 202]);
-        // NV12 with encoder stride/slice padding.
-        let padded =
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420SemiPlanar, 6, 4)?;
-        assert_eq!(padded.len(), 36);
-        assert_eq!(&padded[0..4], &[1, 2, 3, 4]);
-        assert_eq!(&padded[6..10], &[5, 6, 7, 8]);
-        assert_eq!(&padded[24..28], &[101, 201, 102, 202]);
-        assert!(padded[28..].iter().all(|&byte| byte == 0));
-        // I420 with tight geometry.
-        let planar =
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420Planar, 4, 2)?;
-        assert_eq!(planar, vec![1, 2, 3, 4, 5, 6, 7, 8, 101, 102, 201, 202]);
-        // I420 with encoder stride/slice padding.
-        let planar_padded =
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420Planar, 6, 4)?;
-        assert_eq!(planar_padded.len(), 36);
-        assert_eq!(&planar_padded[24..26], &[101, 102]);
-        assert_eq!(&planar_padded[30..32], &[201, 202]);
-        Ok(())
-    }
-
-    #[test]
-    fn pack_yuv420_rejects_invalid_geometry_before_allocating() {
-        let frame = tiny_planar_frame();
-        assert!(
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Surface, 4, 2,).is_err()
-        );
-        assert!(
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420Planar, 3, 2)
-                .is_err(),
-            "stride below width"
-        );
-        assert!(
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420Planar, 4, 1)
-                .is_err(),
-            "slice height below frame height"
-        );
-        assert!(
-            pack_yuv420_to_mediacodec_input(&frame, MediaCodecColorFormat::Yuv420Planar, 5, 2)
-                .is_err(),
-            "planar stride must be even"
-        );
-        let mut odd = tiny_planar_frame();
-        odd.width = 3;
-        assert!(
-            pack_yuv420_to_mediacodec_input(&odd, MediaCodecColorFormat::Yuv420SemiPlanar, 4, 2)
-                .is_err(),
-            "odd width"
-        );
-        let mut short_u = tiny_planar_frame();
-        short_u.u = vec![101];
-        assert!(
-            pack_yuv420_to_mediacodec_input(
-                &short_u,
-                MediaCodecColorFormat::Yuv420SemiPlanar,
-                4,
-                2
-            )
-            .is_err(),
-            "short chroma plane"
-        );
-        assert!(
-            pack_yuv420_to_mediacodec_input(
-                &frame,
-                MediaCodecColorFormat::Yuv420SemiPlanar,
-                usize::MAX / 2,
-                2,
-            )
-            .is_err(),
-            "overflow-sized stride"
-        );
-    }
 }
 
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
@@ -2691,7 +2454,6 @@ mod ffi {
         DEFAULT_MAX_FRAMES, DEFAULT_MAX_PACKET_BYTES, MediaCodecBitrateConfig,
         MediaCodecColorFormat, MediaCodecCropRect, MediaCodecMime, MediaCodecPacketAssembler,
         MediaCodecProfileLevel, crop_rect_from_platform, pack_yuv_buffer_to_nv12,
-        pack_yuv420_to_mediacodec_input,
     };
     use crate::PipelineError;
     use crate::filter_hook::{
@@ -3313,14 +3075,27 @@ mod ffi {
         }
 
         /// Copies one access unit into a dequeued input slot and submits it.
-        #[allow(
-            unsafe_code,
-            reason = "AMediaCodec_getInputBuffer exposes the writable byte buffer for one dequeued input index"
-        )]
         fn queue_input_at(
             &self,
             index: usize,
             data: &[u8],
+            pts_us: u64,
+            flags: u32,
+        ) -> Result<(), PipelineError> {
+            self.queue_input_chunks_at(index, &[data], pts_us, flags)
+        }
+
+        /// Copies one access unit given as consecutive plane chunks into a
+        /// dequeued input slot and submits it, so tight NV12 planes can be
+        /// queued without first allocating an interleaved copy.
+        #[allow(
+            unsafe_code,
+            reason = "AMediaCodec_getInputBuffer exposes the writable byte buffer for one dequeued input index"
+        )]
+        fn queue_input_chunks_at(
+            &self,
+            index: usize,
+            chunks: &[&[u8]],
             pts_us: u64,
             flags: u32,
         ) -> Result<(), PipelineError> {
@@ -3331,18 +3106,29 @@ mod ffi {
             if buffer.is_null() {
                 return Err(backend_error("AMediaCodec_getInputBuffer returned null"));
             }
-            if data.len() > capacity {
+            let total = chunks
+                .iter()
+                .try_fold(0usize, |acc, chunk| acc.checked_add(chunk.len()))
+                .ok_or_else(|| backend_error("input frame size overflow"))?;
+            if total > capacity {
                 return Err(backend_error(format!(
-                    "input frame of {} bytes exceeds codec buffer of {capacity} bytes",
-                    data.len()
+                    "input frame of {total} bytes exceeds codec buffer of {capacity} bytes"
                 )));
             }
-            if !data.is_empty() {
-                // SAFETY: `buffer` is valid for `capacity` bytes and `data` is a
-                // distinct Rust slice, so the ranges cannot overlap.
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer, data.len()) };
+            let mut offset = 0usize;
+            for chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                // SAFETY: `buffer` is valid for `capacity` bytes, `offset +
+                // chunk.len()` stays within `total <= capacity`, and each chunk
+                // is a distinct Rust slice, so the ranges cannot overlap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(chunk.as_ptr(), buffer.add(offset), chunk.len());
+                }
+                offset = offset.saturating_add(chunk.len());
             }
-            self.queue_input(index, data.len(), pts_us, flags)
+            self.queue_input(index, total, pts_us, flags)
         }
 
         #[allow(
@@ -3974,7 +3760,7 @@ mod ffi {
         assembler: &mut MediaCodecPacketAssembler,
         on_frame_encoded: &mut F,
         frames_encoded: &mut u64,
-        data: &[u8],
+        chunks: &[&[u8]],
         pts_us: i64,
     ) -> Result<(), PipelineError>
     where
@@ -3983,7 +3769,7 @@ mod ffi {
         let mut idle = 0usize;
         loop {
             if let Some(index) = encoder.try_dequeue_input()? {
-                encoder.queue_input_at(index, data, pts_us.cast_unsigned(), 0)?;
+                encoder.queue_input_chunks_at(index, chunks, pts_us.cast_unsigned(), 0)?;
                 return Ok(());
             }
             match drain_encoder_once(encoder, assembler, on_frame_encoded, frames_encoded)? {
@@ -3998,6 +3784,41 @@ mod ffi {
                     if idle > MAX_IDLE_ITERATIONS {
                         return Err(backend_error(
                             "MediaCodec encoder made no progress while accepting input",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Queues end-of-stream, draining already-submitted output while the
+    /// encoder has no free input slot (a full pool must not fail EOS).
+    fn queue_encoder_eos<F>(
+        encoder: &MediaCodecHandle<'_>,
+        assembler: &mut MediaCodecPacketAssembler,
+        on_frame_encoded: &mut F,
+        frames_encoded: &mut u64,
+    ) -> Result<(), PipelineError>
+    where
+        F: FnMut() -> Result<(), PipelineError>,
+    {
+        let mut idle = 0usize;
+        loop {
+            if let Some(index) = encoder.try_dequeue_input()? {
+                return encoder.queue_input(index, 0, 0, FLAG_END_OF_STREAM);
+            }
+            match drain_encoder_once(encoder, assembler, on_frame_encoded, frames_encoded)? {
+                DrainOutcome::Progress => idle = 0,
+                DrainOutcome::Eos => {
+                    return Err(backend_error(
+                        "MediaCodec encoder ended its stream before end of input",
+                    ));
+                }
+                DrainOutcome::Idle => {
+                    idle = idle.saturating_add(1);
+                    if idle > MAX_IDLE_ITERATIONS {
+                        return Err(backend_error(
+                            "MediaCodec encoder made no progress while queueing end of stream",
                         ));
                     }
                 }
@@ -4029,74 +3850,6 @@ mod ffi {
                 }
             }
         }
-    }
-
-    /// Splits packed NV12 planes into the planar form the pure packer expects.
-    #[allow(
-        clippy::similar_names,
-        reason = "U and V are the standard names of the two chroma planes"
-    )]
-    fn nv12_to_yuv420_frame(
-        y: &[u8],
-        uv: &[u8],
-        width: u32,
-        height: u32,
-        color: YuvColor,
-    ) -> Result<Yuv420Frame, PipelineError> {
-        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(backend_error(format!(
-                "MediaCodec encoder input needs even non-zero dimensions, got {width}x{height}"
-            )));
-        }
-        let width_us = usize::try_from(width)
-            .map_err(|_| backend_error("MediaCodec encoder input width overflows usize"))?;
-        let height_us = usize::try_from(height)
-            .map_err(|_| backend_error("MediaCodec encoder input height overflows usize"))?;
-        let (cw, ch) = (width_us / 2, height_us / 2);
-        let luma_len = width_us
-            .checked_mul(height_us)
-            .ok_or_else(|| backend_error("MediaCodec encoder input luma size overflow"))?;
-        let uv_len = width_us
-            .checked_mul(ch)
-            .ok_or_else(|| backend_error("MediaCodec encoder input chroma size overflow"))?;
-        let y_plane = y
-            .get(..luma_len)
-            .ok_or_else(|| backend_error("MediaCodec encoder input luma plane too small"))?;
-        let uv_plane = uv
-            .get(..uv_len)
-            .ok_or_else(|| backend_error("MediaCodec encoder input chroma plane too small"))?;
-        let mut u_plane = vec![0_u8; cw * ch];
-        let mut v_plane = vec![0_u8; cw * ch];
-        for row in 0..ch {
-            let uv_row = uv_plane
-                .get(row * width_us..row * width_us + width_us)
-                .ok_or_else(|| backend_error("MediaCodec encoder input UV row out of bounds"))?;
-            for col in 0..cw {
-                let u = uv_row
-                    .get(col * 2)
-                    .ok_or_else(|| backend_error("MediaCodec encoder input U out of bounds"))?;
-                let v = uv_row
-                    .get(col * 2 + 1)
-                    .ok_or_else(|| backend_error("MediaCodec encoder input V out of bounds"))?;
-                let out_index = row * cw + col;
-                if let Some(slot) = u_plane.get_mut(out_index) {
-                    *slot = *u;
-                }
-                if let Some(slot) = v_plane.get_mut(out_index) {
-                    *slot = *v;
-                }
-            }
-        }
-        Ok(Yuv420Frame {
-            width,
-            height,
-            y: y_plane.to_vec(),
-            u: u_plane,
-            v: v_plane,
-            pts_us: 0,
-            duration_us: 1,
-            color,
-        })
     }
 
     /// Surface zero-copy encode: the hardware decoder renders directly into
@@ -4285,6 +4038,7 @@ mod ffi {
         max_scratch_bytes: usize,
         frame_pool_cap: u64,
         mut on_frame_encoded: F,
+        cancel: &dyn Fn() -> bool,
     ) -> Result<(EncodedVideoStream, u64, String), PipelineError>
     where
         F: FnMut() -> Result<(), PipelineError>,
@@ -4361,97 +4115,124 @@ mod ffi {
         let mut emitted_frames = 0_u64;
         let scratch_cap = u64::try_from(max_scratch_bytes).unwrap_or(u64::MAX);
         let frame_cap = frame_pool_cap.min(scratch_cap);
-        decode_video_track_streaming(path, source_track, decode_packets, |info, pack| {
-            let emissions: Vec<(i64, u64)> = if temporal.is_active() {
-                let Some((_, duration_us)) = presentation_edit_frame_time(
-                    source_track.presentation_edit,
-                    info.pts_us,
-                    info.duration_us,
-                ) else {
-                    return Ok(());
-                };
-                let timeline_pts = temporal_clock_pts(info.pts_us, timeline_origin_us, true);
-                let emission =
-                    temporal.next_frame(&mut temporal_state, timeline_pts, duration_us)?;
-                if emission.is_dropped() {
-                    return Ok(());
+        decode_video_track_streaming_with_cancel(
+            path,
+            source_track,
+            decode_packets,
+            |info, pack| {
+                // Check cancellation before temporal drops so a cancelled run
+                // stops even when every remaining frame would be dropped.
+                if cancel() {
+                    return Err(PipelineError::Cancelled);
                 }
-                emitted_frames = emitted_frames.saturating_add(u64::from(emission.count()));
-                emission
-                    .iter()
-                    .map(|timing| (timing.pts_us, timing.duration_us))
-                    .collect()
-            } else {
-                vec![(info.pts_us, info.duration_us.max(1))]
-            };
-            let width_us = usize::try_from(info.width)
-                .map_err(|_| backend_error("MediaCodec frame width exceeds usize"))?;
-            let length = nv12_buffer_len(info.width, info.height, width_us)?;
-            if u64::try_from(length).unwrap_or(u64::MAX) > frame_cap {
-                return Err(backend_error(format!(
-                    "MediaCodec source frame needs {length} bytes, exceeding the {frame_cap} byte budget"
-                )));
-            }
-            if filter.is_active() {
-                let (dst_w, dst_h) = filter.target_dimensions(info.width, info.height)?;
-                let workspace = filter.workspace_bytes(info.width, info.height, dst_w, dst_h);
-                if workspace > scratch_cap {
+                let emissions: Vec<(i64, u64)> = if temporal.is_active() {
+                    let Some((_, duration_us)) = presentation_edit_frame_time(
+                        source_track.presentation_edit,
+                        info.pts_us,
+                        info.duration_us,
+                    ) else {
+                        return Ok(());
+                    };
+                    let timeline_pts = temporal_clock_pts(info.pts_us, timeline_origin_us, true);
+                    let emission =
+                        temporal.next_frame(&mut temporal_state, timeline_pts, duration_us)?;
+                    if emission.is_dropped() {
+                        return Ok(());
+                    }
+                    emitted_frames = emitted_frames.saturating_add(u64::from(emission.count()));
+                    emission
+                        .iter()
+                        .map(|timing| (timing.pts_us, timing.duration_us))
+                        .collect()
+                } else {
+                    vec![(info.pts_us, info.duration_us.max(1))]
+                };
+                let width_us = usize::try_from(info.width)
+                    .map_err(|_| backend_error("MediaCodec frame width exceeds usize"))?;
+                let length = nv12_buffer_len(info.width, info.height, width_us)?;
+                let destination_len = if filter.is_active() {
+                    let (dst_w, dst_h) = filter.target_dimensions(info.width, info.height)?;
+                    let workspace = filter.workspace_bytes(info.width, info.height, dst_w, dst_h);
+                    if workspace > scratch_cap {
+                        return Err(backend_error(format!(
+                            "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                        )));
+                    }
+                    let dst_w_us = usize::try_from(dst_w)
+                        .map_err(|_| backend_error("MediaCodec filter width exceeds usize"))?;
+                    nv12_buffer_len(dst_w, dst_h, dst_w_us)?
+                } else {
+                    0
+                };
+                // Charge every live frame buffer (source plus filter
+                // destination) against the selected cap before allocating.
+                let combined = length.checked_add(destination_len).ok_or_else(|| {
+                    backend_error("MediaCodec frame and destination size overflow")
+                })?;
+                if u64::try_from(combined).unwrap_or(u64::MAX) > frame_cap {
                     return Err(backend_error(format!(
-                        "spatial filter needs {workspace} scratch bytes, exceeding the {scratch_cap}-byte budget"
+                        "MediaCodec frame needs {combined} bytes for source+destination, exceeding the {frame_cap} byte budget"
                     )));
                 }
-            }
-            source_nv12.resize(length, 0_u8);
-            pack(&mut source_nv12, width_us)?;
-            let height_us = usize::try_from(info.height)
-                .map_err(|_| backend_error("MediaCodec frame height exceeds usize"))?;
-            let luma_len = width_us * height_us;
-            let frame = if filter.is_active() {
-                let (src_y, src_uv) = source_nv12.split_at(luma_len);
-                filter.filter_nv12(
-                    &mut filter_state,
-                    &mut destination,
-                    Nv12Source {
-                        y: src_y,
-                        uv: src_uv,
-                        width: info.width,
-                        height: info.height,
-                        y_pitch: width_us,
-                        uv_pitch: width_us,
-                        color: info.color,
-                    },
-                )?;
-                nv12_to_yuv420_frame(
-                    &destination.y,
-                    &destination.uv,
-                    destination.width,
-                    destination.height,
-                    info.color,
-                )?
-            } else {
-                let (src_y, src_uv) = source_nv12.split_at(luma_len);
-                nv12_to_yuv420_frame(src_y, src_uv, info.width, info.height, info.color)?
-            };
-            for (pts_us, _duration_us) in emissions {
-                let packed = pack_yuv420_to_mediacodec_input(
-                    &frame,
-                    MediaCodecColorFormat::Yuv420SemiPlanar,
-                    usize::try_from(frame.width)
-                        .map_err(|_| backend_error("MediaCodec packed width overflow"))?,
-                    usize::try_from(frame.height)
-                        .map_err(|_| backend_error("MediaCodec packed height overflow"))?,
-                )?;
-                queue_encoder_frame(
-                    &encoder,
-                    &mut assembler,
-                    &mut on_frame_encoded,
-                    &mut frames_encoded,
-                    &packed,
-                    pts_us,
-                )?;
-            }
-            Ok(())
-        })?;
+                source_nv12.resize(length, 0_u8);
+                pack(&mut source_nv12, width_us)?;
+                if filter.is_active() {
+                    let height_us = usize::try_from(info.height)
+                        .map_err(|_| backend_error("MediaCodec frame height exceeds usize"))?;
+                    let luma_len = width_us
+                        .checked_mul(height_us)
+                        .ok_or_else(|| backend_error("MediaCodec frame luma size overflow"))?;
+                    let (src_y, src_uv) = source_nv12.split_at(luma_len);
+                    filter.filter_nv12(
+                        &mut filter_state,
+                        &mut destination,
+                        Nv12Source {
+                            y: src_y,
+                            uv: src_uv,
+                            width: info.width,
+                            height: info.height,
+                            y_pitch: width_us,
+                            uv_pitch: width_us,
+                            color: info.color,
+                        },
+                    )?;
+                    let emitted = destination
+                        .y
+                        .len()
+                        .checked_add(destination.uv.len())
+                        .ok_or_else(|| backend_error("MediaCodec filter output size overflow"))?;
+                    if emitted != destination_len {
+                        return Err(backend_error(format!(
+                            "MediaCodec filter produced {emitted} bytes, expected {destination_len}"
+                        )));
+                    }
+                }
+                for (pts_us, duration_us) in emissions {
+                    assembler.record_duration(pts_us, duration_us);
+                    if filter.is_active() {
+                        queue_encoder_frame(
+                            &encoder,
+                            &mut assembler,
+                            &mut on_frame_encoded,
+                            &mut frames_encoded,
+                            &[destination.y.as_slice(), destination.uv.as_slice()],
+                            pts_us,
+                        )?;
+                    } else {
+                        queue_encoder_frame(
+                            &encoder,
+                            &mut assembler,
+                            &mut on_frame_encoded,
+                            &mut frames_encoded,
+                            &[source_nv12.as_slice()],
+                            pts_us,
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+            cancel,
+        )?;
         if emitted_frames == 0
             && let Some(trim) = temporal.trim()
         {
@@ -4459,14 +4240,13 @@ mod ffi {
                 reason: format!("trim {trim} selects no video frames from this track"),
             });
         }
-        let eos_index = encoder.dequeue_input()?;
-        encoder.queue_input(eos_index, 0, 0, FLAG_END_OF_STREAM)?;
-        drain_encoder_to_eos(
+        queue_encoder_eos(
             &encoder,
             &mut assembler,
             &mut on_frame_encoded,
             &mut frames_encoded,
         )?;
+
         let device = format!(
             "MediaCodec ({})",
             encoder

@@ -1156,12 +1156,21 @@ fn classify_android_gpu_backends(
     } else {
         GpuCapability::VideoDecodeOnly
     };
-    Ok(vec![DetectedGpuBackend::new(
-        GpuBackend::MediaCodec,
-        capability,
-        device_name,
-        &evidence,
-    )?])
+    Ok(vec![
+        DetectedGpuBackend::new(GpuBackend::MediaCodec, capability, device_name, &evidence)?
+            .with_video_encode_codecs(
+                facts
+                    .encode_codecs
+                    .iter()
+                    .filter_map(|name| match *name {
+                        "h264" => Some(fastconv_domain::VideoCodec::H264),
+                        "hevc" => Some(fastconv_domain::VideoCodec::Hevc),
+                        "av1" => Some(fastconv_domain::VideoCodec::Av1),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+    ])
 }
 
 #[cfg(test)]

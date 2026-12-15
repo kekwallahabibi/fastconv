@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "serde")]
 use serde::Serialize;
 
-use crate::{DomainError, GpuBackend, GpuCapability, HardwareBackend, HostHardware, PathRole};
+use crate::{
+    DomainError, GpuBackend, GpuCapability, HardwareBackend, HostHardware, PathRole, VideoCodec,
+};
 
 /// Non-zero pixel dimensions of a decoded or probed image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -608,7 +610,7 @@ impl ImageExecutionMode {
                 }
             }
             (ImageOutputFormat::Heic, HardwareBackend::Gpu(GpuBackend::MediaCodec)) => {
-                if !hardware.supports_video_encode(GpuBackend::MediaCodec) {
+                if !hardware.supports_video_encode_codec(GpuBackend::MediaCodec, VideoCodec::Hevc) {
                     return Err(DomainError::UnsupportedImagePipeline {
                         format,
                         backend,
@@ -1299,6 +1301,30 @@ mod tests {
                 None,
                 HardwareBackend::Gpu(GpuBackend::MediaCodec),
                 &absent
+            ),
+            Err(DomainError::UnsupportedImagePipeline { .. })
+        ));
+        // A verified H.264-only encoder still supports video, but HEIC needs HEVC.
+        let h264_only = HostHardware::new(
+            sample_cpu()?,
+            Vec::new(),
+            vec![
+                DetectedGpuBackend::new(
+                    GpuBackend::MediaCodec,
+                    GpuCapability::VideoEncodeAndDecode,
+                    "Pixel 8",
+                    "/system/lib64/libmediandk.so (API 34, hardware encoders listed: h264)",
+                )?
+                .with_video_encode_codecs(vec![crate::VideoCodec::H264]),
+            ],
+        );
+        assert!(h264_only.supports_video_encode(GpuBackend::MediaCodec));
+        assert!(matches!(
+            ImageExecutionMode::resolve(
+                ImageOutputFormat::Heic,
+                None,
+                HardwareBackend::Gpu(GpuBackend::MediaCodec),
+                &h264_only
             ),
             Err(DomainError::UnsupportedImagePipeline { .. })
         ));

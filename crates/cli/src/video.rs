@@ -257,7 +257,9 @@ Decode: --hwdecode auto uses NVDEC for H.264/HEVC/VP9 with --backend nvenc,
         --hwdecode cpu forces CPU decode; --hwdecode nvdec requires --backend
         nvenc and --hwdecode mediacodec requires --backend mediacodec.
         --hwdecode v4l2 and --hwdecode videotoolbox are not implemented and
-        fail explicitly.
+        fail explicitly. Temporal filters (--trim/--speed/--fps) need
+        --hwdecode cpu when auto selects MediaCodec Surface decode; the
+        encoder stays on hardware.
 Animation encoding (GIF/WebP/APNG/JXL/AVIF/HEIC) runs on CPU only and drops
 audio tracks by default.
 Container aliases: m4v -> mp4, qt -> mov, m2ts/mts -> ts, png -> apng,

@@ -306,6 +306,10 @@ pub struct DetectedGpuBackend {
     capability: GpuCapability,
     device_name: String,
     evidence: String,
+    /// Verified hardware encoder codecs for this backend, when the platform can
+    /// report them. Empty means only the coarse capability is known.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    video_encode_codecs: Vec<crate::VideoCodec>,
 }
 
 impl DetectedGpuBackend {
@@ -327,7 +331,16 @@ impl DetectedGpuBackend {
             capability,
             device_name,
             evidence,
+            video_encode_codecs: Vec::new(),
         })
+    }
+
+    /// Attaches the verified hardware encoder codecs for this backend. An
+    /// empty list leaves the coarse capability as the only encode signal.
+    #[must_use]
+    pub fn with_video_encode_codecs(mut self, codecs: Vec<crate::VideoCodec>) -> Self {
+        self.video_encode_codecs = codecs;
+        self
     }
 
     #[must_use]
@@ -399,6 +412,21 @@ impl HostHardware {
         self.gpu_backends
             .iter()
             .any(|entry| entry.backend() == backend && entry.capability().supports_video_encode())
+    }
+
+    /// True when `codec` can be hardware-encoded on `backend`. Backends that
+    /// report no per-codec list fall back to the coarse capability.
+    #[must_use]
+    pub fn supports_video_encode_codec(
+        &self,
+        backend: GpuBackend,
+        codec: crate::VideoCodec,
+    ) -> bool {
+        self.find_gpu_backend(backend).is_some_and(|entry| {
+            entry.capability().supports_video_encode()
+                && (entry.video_encode_codecs.is_empty()
+                    || entry.video_encode_codecs.contains(&codec))
+        })
     }
 
     /// Returns the best matching detected entry for `backend`, preferring encode-capable

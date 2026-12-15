@@ -5779,6 +5779,7 @@ fn transcode_file<
                                             &mut packets,
                                         )
                                     },
+                                    &|| observer.is_cancelled(),
                                 )
                             }
                             // An NVDEC decode cannot feed a MediaCodec encoder.
