@@ -71,8 +71,9 @@ use crate::video_codecs::decode_video_track_streaming;
 )]
 use crate::video_codecs::encode_video_cpu;
 use crate::video_codecs::{
-    CpuVideoStreamEncoder, DecodedFrameInfo, STREAMING_VIDEO_MEMORY_CAP_BYTES, Yuv420FrameRef,
-    decode_video_track_streaming_with_cancel, decode_video_track_yuv420_streaming, nv12_buffer_len,
+    CpuVideoStreamEncoder, DecodedFrameInfo, EncodedVideoStream, STREAMING_VIDEO_MEMORY_CAP_BYTES,
+    Yuv420FrameRef, decode_video_track_streaming_with_cancel, decode_video_track_yuv420_streaming,
+    nv12_buffer_len,
 };
 #[cfg(test)]
 #[allow(
@@ -3554,6 +3555,80 @@ fn rebase_encoded_packets(packets: &mut [ContainerPacket], track_origin: i64, or
     }
 }
 
+/// Shared post-encode finalizer for hardware video tracks (NVENC and
+/// `MediaCodec`): drops/keeps the source presentation edit, rebases packets
+/// onto the file timeline, remaps track indices and attaches the track.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "the finalizer is the single seam where both hardware backends hand a finished track to the muxer"
+)]
+fn finalize_hw_encoded_track(
+    mut stream: EncodedVideoStream,
+    frames: u64,
+    device: String,
+    job: &VideoEncodeJob,
+    temporal_active: bool,
+    trim_active: bool,
+    needs_rebase: bool,
+    speed_changed: bool,
+    origin: i64,
+    lead_in: i64,
+    scaled_lead_in: i64,
+    tracks: &mut [Option<ContainerTrack>],
+    packets: &mut Vec<ContainerPacket>,
+    frames_processed: &mut u64,
+    hardware_device: &mut Option<String>,
+) {
+    // The temporal decoder already trimmed and rebased frames to the visible
+    // edit interval; keeping the source edit would apply it twice and start late.
+    stream.track.presentation_edit = if temporal_active {
+        None
+    } else {
+        job.source_track.presentation_edit
+    };
+    if needs_rebase && !speed_changed {
+        // Copied/NVENC packets already carry source timestamps: move them onto
+        // the file-level origin. Temporal output starts at zero relative to the
+        // first kept frame, so rebase it from that frame's source position so a
+        // leading gap stays aligned with the other tracks.
+        if temporal_active {
+            // A trim clock already emits trim-relative PTS, so adding a second
+            // lead-in would shift the video away from trimmed audio. Without a
+            // trim the first visible frame's source position is the lead-in.
+            let (lead_in, base) = if trim_active {
+                (0, 0)
+            } else {
+                // The clock emits file-relative PTS, so subtract the shared
+                // origin exactly once.
+                (lead_in, origin)
+            };
+            rebase_encoded_packets(&mut stream.packets, lead_in, base);
+        } else {
+            rebase_source_packets(&mut stream.packets, origin);
+        }
+        stream.track.presentation_edit = stream
+            .track
+            .presentation_edit
+            .map(|edit| edit.shifted(origin.saturating_neg()));
+    } else if speed_changed {
+        // Scale the lead-in by the same factor the temporal clock applies to
+        // video frames so audio retimed by `effective_speed` stays in sync.
+        rebase_encoded_packets(&mut stream.packets, scaled_lead_in, 0);
+    }
+    for packet in &mut stream.packets {
+        packet.track = job.new_index;
+    }
+    if let Some(slot) = tracks.get_mut(job.new_index) {
+        *slot = Some(stream.track);
+    }
+    packets.extend(stream.packets);
+    *frames_processed = frames_processed.saturating_add(frames);
+    if hardware_device.is_none() {
+        *hardware_device = Some(device);
+    }
+}
+
 /// Scales a track's visible lead-in onto the sped-up timeline. The casts are
 /// bounded by the container's microsecond timestamp range and a speed factor
 /// validated at the domain boundary.
@@ -5525,7 +5600,7 @@ fn transcode_file<
                             });
                             break 'video;
                         }
-                        let (mut stream, frames, device) = match match job.decode_mode {
+                        let (stream, frames, device) = match match job.decode_mode {
                             VideoDecodeMode::Nvdec => {
                                 crate::gpu::nvenc::encode_video_nvdec_nvenc_streaming_with_filters(
                                     &job.source_track,
@@ -5611,69 +5686,29 @@ fn transcode_file<
                                 break 'video;
                             }
                         };
-                        // The temporal decoder already trimmed and rebased
-                        // frames to the visible edit interval; keeping the
-                        // source edit would apply it twice and start late.
-                        stream.track.presentation_edit = if temporal.is_active() {
-                            None
-                        } else {
-                            job.source_track.presentation_edit
-                        };
-                        if needs_rebase && !speed_changed {
-                            // Copied/NVENC packets already carry source
-                            // timestamps: move them onto the file-level
-                            // origin. Temporal output starts at zero relative
-                            // to the first kept frame, so rebase it from that
-                            // frame's source position so a leading gap stays
-                            // aligned with the other tracks.
-                            if temporal.is_active() {
-                                // A trim clock already emits trim-relative PTS,
-                                // so adding a second lead-in would shift the
-                                // video away from trimmed audio. Without a trim
-                                // the first visible frame's source position is
-                                // the lead-in that keeps a genuine gap.
-                                let (lead_in, base) = if trim.is_some() {
-                                    (0, 0)
-                                } else {
-                                    // The clock emits file-relative PTS, so
-                                    // subtract the shared origin exactly once.
-                                    (video_lead_in(job), origin)
-                                };
-                                rebase_encoded_packets(&mut stream.packets, lead_in, base);
-                            } else {
-                                rebase_source_packets(&mut stream.packets, origin);
-                            }
-                            stream.track.presentation_edit = stream
-                                .track
-                                .presentation_edit
-                                .map(|edit| edit.shifted(origin.saturating_neg()));
-                        } else if speed_changed {
-                            // Scale the lead-in by the same factor the temporal
-                            // clock applies to video frames so audio that is
-                            // retimed by `effective_speed` stays in sync.
-                            rebase_encoded_packets(
-                                &mut stream.packets,
-                                video_scaled_lead_in(job),
-                                0,
-                            );
-                        }
-                        for packet in &mut stream.packets {
-                            packet.track = job.new_index;
-                        }
-                        if let Some(slot) = tracks.get_mut(job.new_index) {
-                            *slot = Some(stream.track);
-                        }
-                        packets.extend(stream.packets);
-                        frames_processed = frames_processed.saturating_add(frames);
-                        if hardware_device.is_none() {
-                            hardware_device = Some(device);
-                        }
+                        finalize_hw_encoded_track(
+                            stream,
+                            frames,
+                            device,
+                            job,
+                            temporal.is_active(),
+                            trim.is_some(),
+                            needs_rebase,
+                            speed_changed,
+                            origin,
+                            video_lead_in(job),
+                            video_scaled_lead_in(job),
+                            &mut tracks,
+                            &mut packets,
+                            &mut frames_processed,
+                            &mut hardware_device,
+                        );
                     }
                     VideoEncodeMode::MediaCodecH264 { .. }
                     | VideoEncodeMode::MediaCodecHevc { .. }
                     | VideoEncodeMode::MediaCodecAv1 { .. } => {
-                        // MediaCodec Surface zero-copy cannot feed CPU pixel
-                        // filters: reject them at the execution boundary too.
+                        // MediaCodec Surface zero-copy cannot feed CPU filters:
+                        // reject them at the execution boundary too.
                         if filter.is_active() && job.decode_mode.is_mediacodec() {
                             video_error = Some(PipelineError::SpatialFilterFailed {
                                 reason: "pixel filters are incompatible with MediaCodec Surface zero-copy; use --hwdecode cpu"
@@ -5681,23 +5716,102 @@ fn transcode_file<
                             });
                             break 'video;
                         }
-                        // `is_active` is the inverse of "no-op": a real filter
-                        // forces the ImageReader path, not zero-copy Surface.
-                        video_error = Some(
-                            match crate::gpu::mediacodec::encode_video_mediacodec(
-                                source,
-                                job.mode,
-                                job.decode_mode,
-                                filter.is_active(),
-                            ) {
-                                Ok(()) => encode_error(
+                        if temporal.is_active() && job.decode_mode.is_mediacodec() {
+                            video_error = Some(PipelineError::TemporalFilterFailed {
+                                reason: "temporal filters are incompatible with MediaCodec Surface zero-copy; use --hwdecode cpu".to_owned(),
+                            });
+                            break 'video;
+                        }
+                        let (stream, frames, device) = match match job.decode_mode {
+                            VideoDecodeMode::MediaCodec => {
+                                crate::gpu::mediacodec::encode_video_mediacodec_surface_streaming(
                                     source,
-                                    "MediaCodec video stream was produced without container muxing support",
-                                ),
-                                Err(err) => err,
-                            },
+                                    &job.source_track,
+                                    &job.track_packets,
+                                    job.mode,
+                                    job.new_index,
+                                    usize::try_from(memory_cap).unwrap_or(usize::MAX),
+                                    || {
+                                        if observer.is_cancelled() {
+                                            return Err(PipelineError::Cancelled);
+                                        }
+                                        if let Some(progress) = intra_progress {
+                                            let done = work_done
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .saturating_add(1);
+                                            progress.update_before_commit(done);
+                                        }
+                                        drain_audio_nonblocking(
+                                            audio_rx.as_ref(),
+                                            &audio_failed,
+                                            &mut tracks,
+                                            &mut packets,
+                                        )
+                                    },
+                                )
+                            }
+                            VideoDecodeMode::Cpu => {
+                                crate::gpu::mediacodec::encode_video_mediacodec_cpu_decode_streaming(
+                                    source,
+                                    &job.source_track,
+                                    &job.track_packets,
+                                    job.mode,
+                                    job.new_index,
+                                    origin,
+                                    filter,
+                                    temporal,
+                                    budget.max_scratch_bytes_usize(),
+                                    memory_cap,
+                                    || {
+                                        if observer.is_cancelled() {
+                                            return Err(PipelineError::Cancelled);
+                                        }
+                                        if let Some(progress) = intra_progress {
+                                            let done = work_done
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                .saturating_add(1);
+                                            progress.update_before_commit(done);
+                                        }
+                                        drain_audio_nonblocking(
+                                            audio_rx.as_ref(),
+                                            &audio_failed,
+                                            &mut tracks,
+                                            &mut packets,
+                                        )
+                                    },
+                                )
+                            }
+                            // An NVDEC decode cannot feed a MediaCodec encoder.
+                            VideoDecodeMode::Nvdec => Err(PipelineError::BackendNotImplemented(
+                                HardwareBackend::Gpu(GpuBackend::Nvenc),
+                            )),
+                        } {
+                            Ok(result) => {
+                                decoded_video.push(job.decode_mode);
+                                result
+                            }
+                            Err(err) => {
+                                video_error = Some(err);
+                                break 'video;
+                            }
+                        };
+                        finalize_hw_encoded_track(
+                            stream,
+                            frames,
+                            device,
+                            job,
+                            temporal.is_active(),
+                            trim.is_some(),
+                            needs_rebase,
+                            speed_changed,
+                            origin,
+                            video_lead_in(job),
+                            video_scaled_lead_in(job),
+                            &mut tracks,
+                            &mut packets,
+                            &mut frames_processed,
+                            &mut hardware_device,
                         );
-                        break 'video;
                     }
                     VideoEncodeMode::CpuGif { .. }
                     | VideoEncodeMode::CpuWebp { .. }
@@ -6362,16 +6476,33 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
             }
         }
     }
-    // MediaCodec video output has no container muxer yet. Reject the whole
+    // A MediaCodec zero-copy Surface cannot carry a temporal filter either.
+    if temporal.is_active() {
+        for item in items {
+            if matches!(
+                item.video_action(),
+                VideoTrackAction::Encode(mode)
+                    if mode.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec)
+            ) && item.decode_mode().is_mediacodec()
+            {
+                return Err(PipelineError::TemporalFilterFailed {
+                    reason: "temporal filters are incompatible with MediaCodec Surface zero-copy; use --hwdecode cpu".to_owned(),
+                });
+            }
+        }
+    }
+    // Without the Android MediaCodec backend compiled in, reject the whole
     // batch here, before any per-file demux or track preparation, so no host
     // CPU/memory is spent on media that cannot produce the requested output.
-    if items.iter().any(|item| {
-        matches!(
-            item.video_action(),
-            VideoTrackAction::Encode(mode)
-                if mode.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec)
-        )
-    }) {
+    if !crate::gpu::mediacodec::mediacodec_compiled_in()
+        && items.iter().any(|item| {
+            matches!(
+                item.video_action(),
+                VideoTrackAction::Encode(mode)
+                    if mode.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec)
+            )
+        })
+    {
         return Err(PipelineError::BackendNotImplemented(HardwareBackend::Gpu(
             GpuBackend::MediaCodec,
         )));
@@ -12683,6 +12814,57 @@ mod tests {
             ))
         ));
         assert_eq!(filter.calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// An active temporal filter on `MediaCodec` Surface decode must fail at the
+    /// batch gate with an explicit temporal error, never a CPU re-decode.
+    #[test]
+    fn mediacodec_zero_copy_plan_rejects_active_temporal_filter() -> Result<(), PipelineError> {
+        let stream = VideoStreamInfo::new(
+            VideoCodec::H264,
+            VideoStreamKind::Video,
+            Some(1920),
+            Some(1080),
+            None,
+            None,
+            1,
+            US_TIMESCALE,
+            None,
+            None,
+        );
+        let item = VideoTranscodeItem::new(
+            PathBuf::from("source.mp4"),
+            PathBuf::from("target.mp4"),
+            VideoContainerFormat::Mp4,
+            VideoContainerFormat::Mp4,
+            vec![stream],
+            VideoTrackAction::Encode(VideoEncodeMode::MediaCodecH264 {
+                rate_control: VideoRateControl::DEFAULT,
+            }),
+            AudioTrackAction::Drop,
+            VideoDecodeMode::MediaCodec,
+        )
+        .map_err(PipelineError::InvalidDomain)?;
+        let plan = VideoTranscodePlan::new(vec![item], NonZeroUsize::MIN)
+            .map_err(PipelineError::InvalidDomain)?;
+        let temporal = CountingTemporalFilter {
+            keep_every: 1,
+            duplicates: 1,
+            fps: RationalFps::new(30, 1)?,
+        };
+        let ctx = ExecutionContext::desktop_default();
+        let result = execute_video_transcode_batch_with_all_filters_and_context(
+            &plan,
+            &NoopSpatialFilter,
+            &temporal,
+            &NoopAudioPcmFilter,
+            &ctx,
+        );
+        assert!(matches!(
+            result,
+            Err(PipelineError::TemporalFilterFailed { .. })
+        ));
         Ok(())
     }
 

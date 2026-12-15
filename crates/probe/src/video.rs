@@ -9,11 +9,12 @@ use containr::Track;
 use containr::TrackKind;
 use fastconv_domain::{
     AnimationLoop, AnimationMeta, AudioEncodeConfig, AudioEncodeOptions, AudioTrackAction,
-    DomainError, ExternalAudioMode, ExternalAudioTrack, HardwareBackend, HardwareDecodeBackend,
-    PathRole, TargetAudioCodec, TargetVideoCodec, VideoCodec, VideoContainerFormat,
-    VideoEncodeMode, VideoQuality, VideoRateControl, VideoRemuxItem, VideoRemuxPlan,
-    VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan,
-    resolve_audio_encode_options, resolve_video_rate_control, validate_audio_options_for_container,
+    DomainError, ExternalAudioMode, ExternalAudioTrack, GpuBackend, HardwareBackend,
+    HardwareDecodeBackend, PathRole, TargetAudioCodec, TargetVideoCodec, VideoCodec,
+    VideoContainerFormat, VideoEncodeMode, VideoQuality, VideoRateControl, VideoRemuxItem,
+    VideoRemuxPlan, VideoStreamInfo, VideoStreamKind, VideoTrackAction, VideoTranscodeItem,
+    VideoTranscodePlan, resolve_audio_encode_options, resolve_video_rate_control,
+    validate_audio_options_for_container,
 };
 
 use crate::{ProbeError, available_cpu_threads, canonical_or_parent, probe_audio};
@@ -3940,9 +3941,15 @@ pub fn prepare_video_transcode_batch_with_options(
         // One decode mode is stored per item, so `auto` may only pick NVDEC when
         // every video track is decodable; a single unsupported track forces CPU
         // decode for the whole item. Forced NVDEC must stay a hard error.
-        let resolved_backend = if decode_backend == HardwareDecodeBackend::Auto
-            && !video_streams.iter().all(|s| s.codec().nvdec_decodable())
-        {
+        let auto_decodable =
+            if video_action.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec) {
+                video_streams
+                    .iter()
+                    .all(|s| s.codec().mediacodec_decodable())
+            } else {
+                video_streams.iter().all(|s| s.codec().nvdec_decodable())
+            };
+        let resolved_backend = if decode_backend == HardwareDecodeBackend::Auto && !auto_decodable {
             HardwareDecodeBackend::Cpu
         } else {
             decode_backend
@@ -5606,6 +5613,38 @@ mod tests {
         assert_eq!(
             plan.items()[0].decode_mode(),
             fastconv_domain::VideoDecodeMode::Nvdec
+        );
+        fs::remove_file(&source)?;
+        Ok(())
+    }
+
+    /// AV1 is `MediaCodec`-decodable but not NVDEC-decodable, so `auto` with a
+    /// `MediaCodec` encoder must keep the `MediaCodec` decode path instead of
+    /// wrongly downgrading to CPU by the NVDEC check.
+    #[cfg(feature = "container-mpegts")]
+    #[test]
+    fn auto_decode_with_mediacodec_backend_keeps_av1_on_mediacodec_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = temp_file(
+            "auto-decode-mediacodec-av1",
+            &two_video_track_ts([true, true]),
+        )?;
+        let target = temp_path("auto-decode-mediacodec-av1-target").with_extension("mp4");
+        let mediacodec = HardwareBackend::Gpu(fastconv_domain::GpuBackend::MediaCodec);
+        let plan = prepare_video_transcode_batch_with_decode(
+            &source,
+            &target,
+            Some(VideoContainerFormat::Mp4),
+            None,
+            None,
+            VideoQuality::DEFAULT,
+            mediacodec,
+            HardwareDecodeBackend::Auto,
+            Some(plan_threads()),
+        )?;
+        assert_eq!(
+            plan.items()[0].decode_mode(),
+            fastconv_domain::VideoDecodeMode::MediaCodec
         );
         fs::remove_file(&source)?;
         Ok(())

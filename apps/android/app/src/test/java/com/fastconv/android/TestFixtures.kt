@@ -30,6 +30,7 @@ internal fun testCapabilities(
     videoEncodeCodecs = listOf("h264", "hevc", "av1", "vp9", "mjpeg"),
     animatedOutputs = listOf("gif", "webp"),
     mediacodecCompiled = false,
+    mediacodecVideoOutputSupported = false,
     nvencCompiled = false,
 )
 

@@ -21,6 +21,8 @@ pub fn compiled_capabilities() -> CompiledCapabilities {
         video_encode_codecs: video_encode_codecs(),
         animated_outputs: animated_outputs(),
         mediacodec_compiled: crate::gpu::mediacodec::mediacodec_compiled_in(),
+        mediacodec_video_output_supported:
+            crate::gpu::mediacodec::mediacodec_video_output_supported(),
         nvenc_compiled: cfg!(feature = "nvenc"),
     }
 }
@@ -253,6 +255,10 @@ mod tests {
             caps.mediacodec_compiled,
             crate::gpu::mediacodec::mediacodec_compiled_in()
         );
+        assert_eq!(
+            caps.mediacodec_video_output_supported,
+            crate::gpu::mediacodec::mediacodec_video_output_supported()
+        );
         assert_eq!(caps.nvenc_compiled, cfg!(feature = "nvenc"));
     }
 
@@ -320,6 +326,10 @@ mod tests {
         assert_eq!(
             caps.mediacodec_compiled,
             crate::gpu::mediacodec::mediacodec_compiled_in()
+        );
+        assert_eq!(
+            caps.mediacodec_video_output_supported,
+            crate::gpu::mediacodec::mediacodec_video_output_supported()
         );
     }
 
