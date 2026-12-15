@@ -852,15 +852,6 @@ pub(crate) const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
     )
 )]
 const MAX_CSD_BYTES: usize = 1024 * 1024;
-/// Cap on one packed encoder input frame, checked before allocation.
-#[cfg_attr(
-    not(all(target_os = "android", feature = "mediacodec")),
-    allow(
-        dead_code,
-        reason = "pure MediaCodec encode helper exercised by host tests; production caller is the Android FFI entry point"
-    )
-)]
-const MAX_ENCODER_INPUT_BYTES: usize = 512 * 1024 * 1024;
 /// Default per-packet cap for the streaming entry points.
 pub const DEFAULT_MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
 /// Default retained-frame cap for the streaming entry points.
@@ -2463,8 +2454,8 @@ mod ffi {
     use crate::observer::{ExecutionContext, ExecutionObserver};
     use crate::video_bitstream::{avcc_to_annex_b, hvcc_to_annex_b};
     use crate::video_codecs::{
-        CpuVideoStreamEncoder, DecodedFrameInfo, EncodedVideoStream, Yuv420Frame,
-        decode_video_track_streaming, nv12_buffer_len,
+        CpuVideoStreamEncoder, DecodedFrameInfo, EncodedVideoStream,
+        decode_video_track_streaming_with_cancel, nv12_buffer_len,
     };
     use crate::video_container::{ContainerPacket, ContainerTrack};
     use crate::video_transcode::{
@@ -3066,12 +3057,6 @@ mod ffi {
                 return Ok(None);
             }
             buffer_index(index, "AMediaCodec_dequeueInputBuffer").map(Some)
-        }
-
-        fn dequeue_input(&self) -> Result<usize, PipelineError> {
-            self.try_dequeue_input()?.ok_or_else(|| {
-                backend_error("AMediaCodec_dequeueInputBuffer returned no input buffer")
-            })
         }
 
         /// Copies one access unit into a dequeued input slot and submits it.
@@ -3819,32 +3804,6 @@ mod ffi {
                     if idle > MAX_IDLE_ITERATIONS {
                         return Err(backend_error(
                             "MediaCodec encoder made no progress while queueing end of stream",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    fn drain_encoder_to_eos<F>(
-        encoder: &MediaCodecHandle<'_>,
-        assembler: &mut MediaCodecPacketAssembler,
-        on_frame_encoded: &mut F,
-        frames_encoded: &mut u64,
-    ) -> Result<(), PipelineError>
-    where
-        F: FnMut() -> Result<(), PipelineError>,
-    {
-        let mut idle = 0usize;
-        loop {
-            match drain_encoder_once(encoder, assembler, on_frame_encoded, frames_encoded)? {
-                DrainOutcome::Eos => return Ok(()),
-                DrainOutcome::Progress => idle = 0,
-                DrainOutcome::Idle => {
-                    idle = idle.saturating_add(1);
-                    if idle > MAX_IDLE_ITERATIONS {
-                        return Err(backend_error(
-                            "MediaCodec encoder made no progress while draining to end of stream",
                         ));
                     }
                 }
