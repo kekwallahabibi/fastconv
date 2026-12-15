@@ -484,6 +484,10 @@ private fun StackContent(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             EncodeBackend.all.forEach { backend ->
+                                // The Stack planner has no MediaCodec encode
+                                // executor, so the backend is disabled instead
+                                // of a tappable dead end. While selected it
+                                // stays tappable so the user can switch away.
                                 val mediaCodecUnavailable = backend == EncodeBackend.MediaCodec &&
                                     state.options.backend != EncodeBackend.MediaCodec
                                 FilterChip(
@@ -508,7 +512,7 @@ private fun StackContent(
                             }
                         }
                         Text(
-                            text = stringResource(R.string.options_mediacodec_decode_only),
+                            text = stringResource(R.string.stack_mediacodec_unavailable),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

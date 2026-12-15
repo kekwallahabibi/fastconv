@@ -79,6 +79,16 @@ object ConversionRequestFactory {
                 // preflight error, never an uncompiled-feature failure.
                 val pickedCodec = pickedVideoCodec(format, options, capabilities)
                     ?: return null
+                val backend = resolvedVideoBackend(format, options, capabilities)
+                // A codec only MediaCodec can serve must never be dispatched
+                // to CPU: the native CPU encoder for it is not compiled (e.g.
+                // slim build + H.264), so the job would fail after starting.
+                if (
+                    backend == "cpu" &&
+                    capabilities.videoEncodeCodecs.none { it.equals(pickedCodec, true) }
+                ) {
+                    return null
+                }
                 val temporal = options.fx.toTemporalFilter()
                 val audio = options.fx.toAudioFilter()
                 // The video clock drives audio timing: an independent audio
@@ -104,7 +114,7 @@ object ConversionRequestFactory {
                     quality = options.videoQuality
                         .takeIf { options.videoBitrateKbps == null },
                     vbitrate = options.videoBitrateKbps?.times(1_000u),
-                    backendName = resolvedVideoBackend(format, options, capabilities),
+                    backendName = backend,
                     hwdecode = resolvedHwDecode(options),
                     videoOptions = videoOptions(options),
                     spatialFilter = options.fx.toSpatialFilter(),
@@ -163,7 +173,11 @@ object ConversionRequestFactory {
             // builds; a bitrate request then fails natively with a clear reason.
             ?: compatible.firstOrNull()
         if (auto != null) return auto
-        return mediaCodecCodec(default, capabilities)
+        // MediaCodec fallback: the container default first, then every other
+        // codec the container carries that MediaCodec can serve (WebM carries
+        // AV1 even though its default is VP9).
+        return (listOf(default) + OptionsDraft.videoCodecsFor(setOf(format)))
+            .firstNotNullOfOrNull { mediaCodecCodec(it, capabilities) }
     }
 
     /** MediaCodec-servable codec, or null when this build cannot encode it. */
@@ -172,9 +186,9 @@ object ConversionRequestFactory {
         capabilities: FfiCompiledCapabilities,
     ): String? {
         if (codec == null) return null
-        val serves = OptionsDraft.MEDIACODEC_VIDEO_OUTPUT_SUPPORTED &&
+        val serves = capabilities.mediacodecVideoOutputSupported &&
             capabilities.mediacodecCompiled &&
-            codec.lowercase() in MEDIACODEC_VIDEO_CODECS
+            codec.lowercase() in OptionsDraft.MEDIACODEC_VIDEO_CODECS
         return codec.takeIf { serves }
     }
 
@@ -343,16 +357,16 @@ object ConversionRequestFactory {
         // codec (never a hardcoded h264 a slim build does not compile).
         val effectiveCodec = pickedVideoCodec(format, options, capabilities)?.lowercase()
             ?: defaultCodecName(format).lowercase()
-        // Prefer a CPU encoder when one is compiled: MediaCodec video output
-        // has no container muxer yet, so Auto must not route there needlessly.
+        // Prefer a CPU encoder when one is compiled: it is the native default
+        // and needs no hardware encoder.
         if (capabilities.videoEncodeCodecs.any { it.equals(effectiveCodec, true) }) {
             return "cpu"
         }
-        // MediaCodec video output has no container muxer yet, so Auto must
-        // never route there until that is implemented.
-        val mediaCodecServes = OptionsDraft.MEDIACODEC_VIDEO_OUTPUT_SUPPORTED &&
+        // No CPU encoder serves this codec: route to MediaCodec when this
+        // build can produce video through it (container muxing landed in #87).
+        val mediaCodecServes = capabilities.mediacodecVideoOutputSupported &&
             capabilities.mediacodecCompiled &&
-            effectiveCodec in MEDIACODEC_VIDEO_CODECS
+            effectiveCodec in OptionsDraft.MEDIACODEC_VIDEO_CODECS
         return if (mediaCodecServes) "mediacodec" else "cpu"
     }
 
@@ -367,9 +381,6 @@ object ConversionRequestFactory {
 
     /** Targets that store PCM unchanged and reject any rate control. */
     private val LOSSLESS_AUDIO_FORMATS = setOf("wav", "flac", "alac", "aiff", "aif")
-
-    /** Codecs the MediaCodec encoder can serve. */
-    private val MEDIACODEC_VIDEO_CODECS = setOf("h264", "hevc", "av1")
 
     /** Video-audio actions that carry no encoder options. */
     private val VIDEO_AUDIO_PASSTHROUGH = setOf("copy", "none")

@@ -96,17 +96,46 @@ class OptionsDraftTest {
         )
         assertFalse(draft.mediaCodecAvailable(capabilities))
 
-        val compiled = capabilities.copy(mediacodecCompiled = true)
-        // MediaCodec needs an explicit codec it can serve, and video output
-        // muxing is not implemented yet, so it stays explained-but-blocked.
-        val servable = draft.copy(videoCodec = "h264")
+        val supported = capabilities.copy(
+            mediacodecCompiled = true,
+            mediacodecVideoOutputSupported = true,
+        )
+        // MediaCodec needs an explicit codec it can serve.
+        assertFalse(draft.mediaCodecAvailable(supported))
         assertTrue(
-            servable.validationIssues(compiled, setOf(OptionsTarget.VIDEO))
+            draft.validationIssues(supported, setOf(OptionsTarget.VIDEO))
                 .any { it is OptionsValidationIssue.MediaCodecUnavailable },
         )
-        assertFalse(servable.mediaCodecAvailable(compiled))
-        // The explicit hardware choice survives a capable build unchanged.
+
+        // With a servable codec the hardware choice is valid ...
+        val servable = draft.copy(videoCodec = "h264")
+        assertTrue(servable.mediaCodecAvailable(supported))
+        assertFalse(
+            servable.validationIssues(supported, setOf(OptionsTarget.VIDEO))
+                .any { it is OptionsValidationIssue.MediaCodecUnavailable },
+        )
+        // ... and survives a capable build unchanged.
         assertEquals("mediacodec", servable.videoBackend.backendName)
+    }
+
+    @Test
+    fun `mediacodec codecs are selectable only when video output is supported`() {
+        val slim = com.fastconv.android.slimCapabilities()
+        assertEquals(listOf("mjpeg"), OptionsDraft.selectableVideoCodecs(slim))
+
+        val supported = slim.copy(
+            mediacodecCompiled = true,
+            mediacodecVideoOutputSupported = true,
+        )
+        val selectable = OptionsDraft.selectableVideoCodecs(supported)
+        assertTrue(selectable.containsAll(listOf("mjpeg", "h264", "hevc", "av1")))
+
+        // A compiled backend alone never offers hardware-only codecs.
+        val compiledOnly = slim.copy(mediacodecCompiled = true)
+        assertEquals(listOf("mjpeg"), OptionsDraft.selectableVideoCodecs(compiledOnly))
+        // Nor does a reported video-output capability without the backend.
+        val supportedOnly = slim.copy(mediacodecVideoOutputSupported = true)
+        assertEquals(listOf("mjpeg"), OptionsDraft.selectableVideoCodecs(supportedOnly))
     }
 
     @Test
@@ -150,7 +179,10 @@ class OptionsDraftTest {
         assertTrue(
             OptionsDraft(videoCodec = "not-a-codec", videoBackend = EncodeBackend.MediaCodec)
                 .validationIssues(
-                    capabilities.copy(mediacodecCompiled = true),
+                    capabilities.copy(
+                        mediacodecCompiled = true,
+                        mediacodecVideoOutputSupported = true,
+                    ),
                     setOf(OptionsTarget.VIDEO),
                 )
                 .any { it is OptionsValidationIssue.MediaCodecUnavailable },

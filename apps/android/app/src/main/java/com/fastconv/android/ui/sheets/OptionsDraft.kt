@@ -373,7 +373,7 @@ data class OptionsDraft(
      * blocks the start; it is never rewritten to CPU.
      */
     fun mediaCodecAvailable(capabilities: FfiCompiledCapabilities): Boolean =
-        MEDIACODEC_VIDEO_OUTPUT_SUPPORTED &&
+        capabilities.mediacodecVideoOutputSupported &&
             capabilities.mediacodecCompiled &&
             videoCodec != null &&
             MEDIACODEC_VIDEO_CODECS.any { it.equals(videoCodec, true) }
@@ -469,13 +469,6 @@ data class OptionsDraft(
          * just `mjpeg`).
          */
         val MEDIACODEC_VIDEO_CODECS: Set<String> = setOf("h264", "hevc", "av1")
-
-        /**
-         * fastconv-pipeline has no MediaCodec video container muxer yet, so the
-         * backend cannot produce a video output. Flip this when that lands;
-         * until then the choice is kept but explained, never rewritten to CPU.
-         */
-        const val MEDIACODEC_VIDEO_OUTPUT_SUPPORTED: Boolean = false
 
         /** `copy`/`none` are valid video-audio actions, not encoders. */
         val VIDEO_AUDIO_PASSTHROUGH: Set<String> = setOf("copy", "none")
@@ -656,8 +649,11 @@ data class OptionsDraft(
 
         /** Every codec the user may pick, whichever backend ends up serving it. */
         fun selectableVideoCodecs(capabilities: FfiCompiledCapabilities): List<String> {
+            // Both flags, like every other MediaCodec gate: a compiled backend
+            // that cannot produce video output must not offer its codecs.
             val hardware = if (
-                capabilities.mediacodecCompiled && MEDIACODEC_VIDEO_OUTPUT_SUPPORTED
+                capabilities.mediacodecVideoOutputSupported &&
+                capabilities.mediacodecCompiled
             ) {
                 MEDIACODEC_VIDEO_CODECS
             } else {

@@ -109,6 +109,78 @@ class ConversionRequestFactoryTest {
     }
 
     @Test
+    fun `auto routes to mediacodec only when dynamically supported and servable`() {
+        // Slim build: MJPEG cannot be carried by MP4 and no CPU encoder
+        // serves H.264, so Auto falls to MediaCodec iff the build supports
+        // its video output; otherwise it is a clean preflight refusal.
+        val supported = com.fastconv.android.slimCapabilities().copy(
+            mediacodecCompiled = true,
+            mediacodecVideoOutputSupported = true,
+        )
+        val request = ConversionRequestFactory.create(
+            job = job(MediaKind.VIDEO, "mp4"),
+            target = target,
+            capabilities = supported,
+            options = ConvertOptions(videoQuality = 70.toUByte()),
+        )
+        assertTrue(request is ConversionRequest.TranscodeVideo)
+        val transcode = request as ConversionRequest.TranscodeVideo
+        assertEquals("h264", transcode.vcodec)
+        assertEquals("mediacodec", transcode.backendName)
+
+        val unsupported = com.fastconv.android.slimCapabilities().copy(
+            mediacodecCompiled = true,
+        )
+        assertNull(
+            ConversionRequestFactory.create(
+                job = job(MediaKind.VIDEO, "mp4"),
+                target = target,
+                capabilities = unsupported,
+                options = ConvertOptions(videoQuality = 70.toUByte()),
+            ),
+        )
+    }
+
+    @Test
+    fun `explicit cpu backend never dispatches a mediacodec-only codec`() {
+        val supported = com.fastconv.android.slimCapabilities().copy(
+            mediacodecCompiled = true,
+            mediacodecVideoOutputSupported = true,
+        )
+        // Slim CPU encodes only MJPEG, which MP4 cannot carry: an explicit
+        // CPU backend with Auto codec must refuse in preflight instead of
+        // handing H.264 to a CPU encoder this build does not compile.
+        assertNull(
+            ConversionRequestFactory.create(
+                job = job(MediaKind.VIDEO, "mp4"),
+                target = target,
+                capabilities = supported,
+                options = ConvertOptions(videoQuality = 70.toUByte(), videoBackend = "cpu"),
+            ),
+        )
+    }
+
+    @Test
+    fun `auto codec falls back to a mediacodec codec the container carries`() {
+        val supported = com.fastconv.android.slimCapabilities().copy(
+            mediacodecCompiled = true,
+            mediacodecVideoOutputSupported = true,
+        )
+        // WebM's default VP9 is not MediaCodec-servable, but WebM carries AV1:
+        // Auto must not refuse while the sheet offers AV1.
+        val request = ConversionRequestFactory.create(
+            job = job(MediaKind.VIDEO, "webm"),
+            target = target,
+            capabilities = supported,
+            options = ConvertOptions(videoQuality = 70.toUByte()),
+        )
+        assertTrue(request is ConversionRequest.TranscodeVideo)
+        val transcode = request as ConversionRequest.TranscodeVideo
+        assertEquals("av1", transcode.vcodec)
+        assertEquals("mediacodec", transcode.backendName)
+    }
+
+    @Test
     fun `video overrides without a compiled encoder are a clean preflight error`() {
         val noEncoder = testCapabilities().copy(videoEncodeCodecs = emptyList())
         val videoJob = job(MediaKind.VIDEO, "mp4")
