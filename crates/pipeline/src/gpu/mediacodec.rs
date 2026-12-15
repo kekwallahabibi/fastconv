@@ -4297,11 +4297,13 @@ mod ffi {
                         "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
                     )));
                 }
-                // Packets may still be drained while this frame stays live, so
-                // shrink the assembler budget to the remaining room. It never
-                // grows back: the frame buffer is reused for the whole track.
-                max_live = max_live.max(live);
-                assembler.set_stream_budget(packet_cap.min(stream_cap.saturating_sub(max_live)));
+                // Bound growth before `resize`: reserve exactly the logical
+                // length instead of the amortized doubling `resize` can trigger.
+                if source_nv12.capacity() < length {
+                    source_nv12
+                        .try_reserve_exact(length.saturating_sub(source_nv12.len()))
+                        .map_err(|_| backend_error("MediaCodec source frame allocation failed"))?;
+                }
                 source_nv12.resize(length, 0_u8);
                 pack(&mut source_nv12, width_us)?;
                 if filter.is_active() {
@@ -4335,6 +4337,27 @@ mod ffi {
                         )));
                     }
                 }
+                // Charge retained *capacities* (not logical lengths) against
+                // the shared cap, then shrink the packet budget to the
+                // remaining room so later drains cannot consume reserved frame
+                // memory. It never grows back while these buffers are reused.
+                let live = source_nv12
+                    .capacity()
+                    .checked_add(destination.y.capacity())
+                    .and_then(|bytes| bytes.checked_add(destination.uv.capacity()))
+                    .and_then(|bytes| bytes.checked_add(workspace_bytes))
+                    .ok_or_else(|| backend_error("MediaCodec live capacity overflow"))?;
+                let projected = assembler
+                    .retained_bytes()
+                    .checked_add(live)
+                    .ok_or_else(|| backend_error("MediaCodec retained plus live size overflow"))?;
+                if projected > stream_cap {
+                    return Err(backend_error(format!(
+                        "MediaCodec live frame plus retained packets need {projected} bytes, exceeding the {stream_cap} byte budget"
+                    )));
+                }
+                max_live = max_live.max(live);
+                assembler.set_stream_budget(packet_cap.min(stream_cap.saturating_sub(max_live)));
                 for (pts_us, duration_us) in emissions {
                     assembler.record_duration(pts_us, duration_us);
                     if filter.is_active() {

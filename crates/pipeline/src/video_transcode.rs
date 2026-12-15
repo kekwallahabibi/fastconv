@@ -6530,6 +6530,13 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
             )
         )
     });
+    let uses_mediacodec = items.iter().any(|item| {
+        matches!(
+            item.video_action(),
+            VideoTrackAction::Encode(mode)
+                if mode.backend() == HardwareBackend::Gpu(GpuBackend::MediaCodec)
+        )
+    });
     let configured_threads = plan.worker_threads().get();
     // Hard ceilings apply to every preset; prefer_performance_cores only
     // steals scheduling, it never grants extra workers or files.
@@ -6709,6 +6716,8 @@ pub fn execute_video_transcode_batch_with_all_filters_and_context<
     let worker_threads = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
     let backend = if uses_nvenc {
         HardwareBackend::Gpu(GpuBackend::Nvenc)
+    } else if uses_mediacodec {
+        HardwareBackend::Gpu(GpuBackend::MediaCodec)
     } else {
         HardwareBackend::Cpu
     };
