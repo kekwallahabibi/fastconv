@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -133,11 +134,18 @@ private fun WavyProgressBar(
     val still = reduced || !animate
     val phase = rememberWavePhase(still)
     val fraction = progress?.invoke()?.coerceIn(0f, 1f)
-    val animatedFraction by animateFloatAsState(
-        targetValue = WaveProgressPolicy.fractionTarget(fraction),
-        animationSpec = if (still) snap() else ExpressiveMotion.spatialDefault.animationSpec(),
-        label = "WavyProgressFraction",
-    )
+    // Keying on determinate/indeterminate restarts the fraction animation when
+    // nullability flips, so a bar that becomes determinate starts at the
+    // reported fraction instead of springing back from the indeterminate
+    // full-track value. Successive determinate values keep one animation and
+    // stay smooth.
+    val animatedFraction by key(fraction == null) {
+        animateFloatAsState(
+            targetValue = WaveProgressPolicy.fractionTarget(fraction),
+            animationSpec = if (still) snap() else ExpressiveMotion.spatialDefault.animationSpec(),
+            label = "WavyProgressFraction",
+        )
+    }
     val amplitude by animateFloatAsState(
         targetValue = waveAmplitudeDp(
             animate = animate,
