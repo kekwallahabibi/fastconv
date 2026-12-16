@@ -540,10 +540,10 @@ mod tests {
         fmt.extend_from_slice(&24_000_u32.to_le_bytes());
         fmt.extend_from_slice(&3_u16.to_le_bytes());
         fmt.extend_from_slice(&8_u16.to_le_bytes());
-        let bytes = riff(&[(b"fmt ", &fmt), (b"data", &[0, 0, 0])]);
+        let bytes = riff(&[(b"fmt ", &fmt), (b"data", &[0, 0, 0, 0])]);
         assert!(matches!(
             WavReader::new(Cursor::new(&bytes)),
-            Err(Error::InvalidChunk(_))
+            Err(Error::InvalidChunk(reason)) if reason.contains("block align")
         ));
     }
 
