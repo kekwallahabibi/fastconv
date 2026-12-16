@@ -126,6 +126,80 @@ settings/hardware state machines.
 cd apps/android && ./gradlew testDebugUnitTest --no-daemon
 ```
 
+## Debug benchmark menu
+
+Debug builds (`BuildConfig.DEBUG`) get an extra **Bench** tab that compares
+fastconv against a device ffmpeg binary on identical generated inputs:
+warm-up + N repeats per engine, median/min/max wall time, output size, an
+objective validation (dimensions, duration, PSNR/exact pixels), a speedup row
+and a copy/share/export plain-text report.
+
+| Piece | Location |
+| :--- | :--- |
+| Release-safe seam (interface + `ServiceLoader` registry, cached) | `app/src/main/java/com/fastconv/android/ui/benchmark/BenchmarkFeature.kt` |
+| Debug implementation, screen wiring | `app/src/debug/java/com/fastconv/android/ui/benchmark/` |
+| Pure logic (stats, presets, report, PSNR, ffmpeg argv) + tests | same tree, `app/src/test/java/com/fastconv/android/ui/benchmark/` |
+| Debug strings | `app/src/debug/res/values/strings.xml` |
+| Service registration | `app/src/debug/resources/META-INF/services/com.fastconv.android.ui.benchmark.BenchmarkFeature` |
+
+Main code never imports the debug implementation. `AdaptiveNavigation`
+appends the destination only when `BuildConfig.DEBUG` and the registry found a
+feature; release APKs contain the interface and registry only - no
+implementation, no ffmpeg asset.
+
+### ffmpeg on the device
+
+The benchmark never skips the ffmpeg contender silently. The documented
+search order, first executable hit wins, is:
+
+1. the path typed on the screen,
+2. an extracted debug asset: `app/src/debug/assets/ffmpeg/<abi>/ffmpeg` copied
+   to `<filesDir>/ffmpeg/<abi>/ffmpeg` on first use,
+3. `<filesDir>/ffmpeg/ffmpeg`,
+4. `/data/local/tmp/ffmpeg`.
+
+Without any hit the ffmpeg card shows install instructions and Run stays
+disabled. Quick push for an emulator:
+
+```bash
+adb push ffmpeg /data/local/tmp/ffmpeg && adb shell chmod 755 /data/local/tmp/ffmpeg
+```
+
+Do not commit the binary; the debug asset directory only carries a README.
+`ffprobe` is optional: when it sits next to a located ffmpeg the extra probe
+runs, otherwise the report labels duration/dimension probes
+"ffprobe-style (MediaMetadataRetriever)".
+
+### Fairness mapping to `xtask bench`
+
+Fixtures are the same media kinds as `xtask/src/fixtures.rs`, but emulator
+sized on purpose (512x384 stills, 2 s audio, 320x240/2 s video, 3-frame
+sequences instead of 4K batches). Presets mirror the head-to-head suite in
+`xtask/src/bench.rs`:
+
+| Android preset | xtask bench equivalent |
+| :--- | :--- |
+| PNG to WebP lossless | `png_to_webp` (lossless class instead of q=80) |
+| PNG to JPEG quality 85 | `png_to_jpeg` (fastconv q=80 vs mjpeg `-q:v 3`; the scales are not numerically equal, the report says so) |
+| PNG to PNG lossless | `webp_to_png` decoder round trip (same lossless class) |
+| PNG to QOI | `png_to_qoi` (`-c:v qoi`) |
+| WAV to MP3 192k | `audio_60s_wav_to_opus` style audio transcode, MP3 at a fixed bitrate |
+| MP4 to MKV remux | stream copy, no desktop equivalent (container write only) |
+| Frames to animated GIF | `stackImages` animation class |
+| Frames to animated WebP | `stackImages` animation class |
+
+### On the emulator
+
+```bash
+cd apps/android
+./gradlew :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Open the **Bench** tab, pick a fixture and preset, adjust warm-up/repeats, run,
+then Copy or Share the report (it is also written to
+`<cacheDir>/benchmark/run-<timestamp>/report.txt`).
+
 ## License
 
 `fastconv` is licensed under **AGPL-3.0-only**; see [`LICENSE`](../../LICENSE).
