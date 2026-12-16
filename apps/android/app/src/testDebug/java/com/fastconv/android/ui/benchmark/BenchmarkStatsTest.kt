@@ -3,6 +3,7 @@ package com.fastconv.android.ui.benchmark
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BenchmarkStatsTest {
@@ -75,6 +76,20 @@ class BenchmarkStatsTest {
         val zeroRepeats = runCatching { BenchmarkRunOrder.interleaved(0, 0) }
         assertEquals(true, negativeWarmup.isFailure)
         assertEquals(true, zeroRepeats.isFailure)
+    }
+
+    @Test
+    fun fastconvOnlyPlanDropsEveryFfmpegSlot() {
+        val plan = BenchmarkRunOrder.fastconvOnly(warmup = 1, repeats = 2)
+        assertEquals(
+            listOf(
+                PlannedRun(EngineKind.FASTCONV, 0, warmup = true),
+                PlannedRun(EngineKind.FASTCONV, 0, warmup = false),
+                PlannedRun(EngineKind.FASTCONV, 1, warmup = false),
+            ),
+            plan,
+        )
+        assertTrue(plan.none { it.engine == EngineKind.FFMPEG })
     }
 
     @Test

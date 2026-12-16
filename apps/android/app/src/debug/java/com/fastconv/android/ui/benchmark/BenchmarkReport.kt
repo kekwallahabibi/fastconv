@@ -18,7 +18,8 @@ data class BenchmarkReportInput(
     val presetLine: String,
     val fairnessLine: String,
     val fastconvParams: String,
-    val ffmpegArgv: List<String>,
+    /** Exact ffmpeg argv in comparison mode; null when fastconv-only skipped ffmpeg. */
+    val ffmpegArgv: List<String>?,
     val warmupRuns: Int,
     val measuredRuns: Int,
     val rows: List<EngineReportRow>,
@@ -45,7 +46,7 @@ object BenchmarkReport {
         appendLine("warm-up runs : ${input.warmupRuns} per engine (not reported)")
         appendLine("repeats      : ${input.measuredRuns} per engine")
         appendLine("fastconv     : ${input.fastconvParams}")
-        appendLine("ffmpeg       : ${input.ffmpegArgv.joinToString(" ")}")
+        appendLine("ffmpeg       : ${input.ffmpegArgv?.joinToString(" ") ?: "skipped (fastconv-only mode)"}")
         appendLine()
         appendTable(input.rows)
         appendLine()

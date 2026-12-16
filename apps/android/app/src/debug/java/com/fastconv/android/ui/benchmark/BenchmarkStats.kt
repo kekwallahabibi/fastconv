@@ -80,6 +80,10 @@ object BenchmarkRunOrder {
         return plan
     }
 
+    /** fastconv-only plan: the same fastconv slots without any ffmpeg slot. */
+    fun fastconvOnly(warmup: Int, repeats: Int): List<PlannedRun> =
+        interleaved(warmup, repeats).filter { it.engine == EngineKind.FASTCONV }
+
     /** Human-readable order for the report, e.g. "fastconv, ffmpeg, fastconv, ffmpeg". */
     fun describe(plan: List<PlannedRun>): String =
         plan.joinToString(", ") { run ->

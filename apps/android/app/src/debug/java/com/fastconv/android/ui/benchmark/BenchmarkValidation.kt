@@ -3,6 +3,7 @@ package com.fastconv.android.ui.benchmark
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -168,10 +169,45 @@ class OutputImageDecoder(
 
     private fun bitmapFactoryBounds(file: File): ImageBounds? {
         if (!file.isFile) return null
+        qoiBounds(file)?.let { return it }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         return ImageBounds(bounds.outWidth, bounds.outHeight)
+    }
+
+    /**
+     * QOI's 14-byte header carries the dimensions; BitmapFactory cannot read
+     * QOI at all, and without ffmpeg (fastconv-only mode) there is nothing to
+     * convert it to PNG first - so the header is parsed directly.
+     */
+    private fun qoiBounds(file: File): ImageBounds? {
+        val header = ByteArray(QOI_HEADER_BYTES)
+        val read = try {
+            file.inputStream().use { stream ->
+                var total = 0
+                // Single read() calls may return fewer bytes than requested.
+                while (total < header.size) {
+                    val n = stream.read(header, total, header.size - total)
+                    if (n < 0) break
+                    total += n
+                }
+                total
+            }
+        } catch (failure: IOException) {
+            return null
+        }
+        if (read < QOI_HEADER_BYTES) return null
+        if (!header.copyOf(QOI_MAGIC.size).contentEquals(QOI_MAGIC)) return null
+        fun beInt(offset: Int): Int =
+            ((header[offset].toInt() and 0xFF) shl 24) or
+                ((header[offset + 1].toInt() and 0xFF) shl 16) or
+                ((header[offset + 2].toInt() and 0xFF) shl 8) or
+                (header[offset + 3].toInt() and 0xFF)
+        val width = beInt(QOI_WIDTH_OFFSET)
+        val height = beInt(QOI_HEIGHT_OFFSET)
+        if (width <= 0 || height <= 0) return null
+        return ImageBounds(width, height)
     }
 
     private fun decodeWithBitmapFactory(file: File, maxPixels: Int): SampledImage? {
@@ -194,6 +230,16 @@ class OutputImageDecoder(
     companion object {
         /** 256x256 is plenty for a PSNR and keeps two decoded images small. */
         const val MAX_SAMPLED_PIXELS = 256 * 256
+
+        private const val QOI_HEADER_BYTES = 14
+        private const val QOI_WIDTH_OFFSET = 4
+        private const val QOI_HEIGHT_OFFSET = 8
+        private val QOI_MAGIC = byteArrayOf(
+            'q'.code.toByte(),
+            'o'.code.toByte(),
+            'i'.code.toByte(),
+            'f'.code.toByte(),
+        )
     }
 }
 
@@ -209,14 +255,31 @@ object BenchmarkValidator {
         preset: BenchmarkPreset,
         fixture: PreparedFixture,
         fastconv: EngineRun,
-        ffmpeg: EngineRun,
+        /** Null in fastconv-only mode; the cross-contender checks are then recorded as skipped. */
+        ffmpeg: EngineRun?,
         probe: MediaProbe,
         decoder: OutputImageDecoder,
     ): List<ValidationCheck> {
         val checks = mutableListOf<ValidationCheck>()
         checks += engineChecks(EngineKind.FASTCONV, fastconv)
-        checks += engineChecks(EngineKind.FFMPEG, ffmpeg)
         val fastconvFile = fastconv.outputPath?.let(::File)
+        if (ffmpeg == null) {
+            // fastconv-only mode: validate the fastconv output on its own, then
+            // record explicitly that nothing compared it against ffmpeg.
+            // passed=true keeps the fastconv row green - the entry is a marker,
+            // not a claim - and its detail starts with "skipped" so the report
+            // can never be read as a completed comparison.
+            if (fastconvFile != null) {
+                checks += fastconvOnlyChecks(preset, fixture, fastconvFile, probe, decoder)
+            }
+            checks += ValidationCheck(
+                "ffmpeg comparison skipped (fastconv-only mode)",
+                passed = true,
+                detail = "no PSNR/exactness cross-checks without an ffmpeg output",
+            )
+            return checks
+        }
+        checks += engineChecks(EngineKind.FFMPEG, ffmpeg)
         val ffmpegFile = ffmpeg.outputPath?.let(::File)
         if (fastconvFile == null || ffmpegFile == null) {
             checks += ValidationCheck(
@@ -231,9 +294,41 @@ object BenchmarkValidator {
             FixtureKind.IMAGE -> checks += imageChecks(preset, fixture, fastconvFile, ffmpegFile, decoder)
             FixtureKind.ANIMATED, FixtureKind.STACK ->
                 checks += frameSequenceChecks(fixture, fastconvFile, ffmpegFile, decoder)
-            FixtureKind.AUDIO, FixtureKind.VIDEO -> checks += mediaChecks(fixture, fastconvFile, ffmpegFile, probe)
+            FixtureKind.AUDIO, FixtureKind.VIDEO -> checks += mediaChecks(
+                fixture,
+                listOf(EngineKind.FASTCONV to fastconvFile, EngineKind.FFMPEG to ffmpegFile),
+                probe,
+            )
         }
         return checks
+    }
+
+    /** fastconv-only structure checks: no second contender, so no cross-comparison. */
+    private suspend fun fastconvOnlyChecks(
+        preset: BenchmarkPreset,
+        fixture: PreparedFixture,
+        fastconvFile: File,
+        probe: MediaProbe,
+        decoder: OutputImageDecoder,
+    ): List<ValidationCheck> = when (preset.fixture) {
+        FixtureKind.IMAGE, FixtureKind.ANIMATED, FixtureKind.STACK -> {
+            val width = fixture.width
+            val height = fixture.height
+            if (width != null && height != null) {
+                listOf(boundsCheck(decoder, EngineKind.FASTCONV, fastconvFile, width, height))
+            } else {
+                listOf(
+                    ValidationCheck(
+                        "fastconv output decodable",
+                        decoder.decode(fastconvFile) != null,
+                        fastconvFile.absolutePath,
+                    ),
+                )
+            }
+        }
+
+        FixtureKind.AUDIO, FixtureKind.VIDEO ->
+            mediaChecks(fixture, listOf(EngineKind.FASTCONV to fastconvFile), probe)
     }
 
     private fun engineChecks(engine: EngineKind, run: EngineRun): List<ValidationCheck> {
@@ -329,13 +424,13 @@ object BenchmarkValidator {
 
     private suspend fun mediaChecks(
         fixture: PreparedFixture,
-        fastconvFile: File,
-        ffmpegFile: File,
+        engines: List<Pair<EngineKind, File>>,
         probe: MediaProbe,
     ): List<ValidationCheck> {
         val checks = mutableListOf<ValidationCheck>()
         val expectedDuration = fixture.durationMs
-        for ((engine, file) in listOf("fastconv" to fastconvFile, "ffmpeg" to ffmpegFile)) {
+        for ((engineKind, file) in engines) {
+            val engine = engineKind.checkName()
             val probed = probe.probe(file)
             if (probed.failure != null) {
                 checks += ValidationCheck("$engine ${probed.label} probe", false, probed.failure)

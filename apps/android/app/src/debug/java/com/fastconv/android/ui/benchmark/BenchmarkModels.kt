@@ -26,6 +26,25 @@ enum class FixtureKind(@StringRes val labelRes: Int) {
 enum class EngineKind { FASTCONV, FFMPEG }
 
 /**
+ * Which contenders a run schedules. fastconv-only never silently drops the
+ * comparison: results, report and validation all label ffmpeg as skipped.
+ */
+enum class BenchmarkMode {
+    /** Both engines run and are compared (speedup, PSNR/exactness). */
+    COMPARISON,
+
+    /** Only fastconv runs; ffmpeg is skipped by explicit user choice. */
+    FASTCONV_ONLY,
+    ;
+
+    /** Stable English label for the report (the UI localizes its own). */
+    fun reportLabel(): String = when (this) {
+        COMPARISON -> "comparison"
+        FASTCONV_ONLY -> "fastconv-only"
+    }
+}
+
+/**
  * What a fastconv run does, expressed as plain data so the runner maps it to
  * the injected [com.fastconv.android.FastconvEngine] calls and unit tests can
  * assert the fairness pairing without touching the engine.
