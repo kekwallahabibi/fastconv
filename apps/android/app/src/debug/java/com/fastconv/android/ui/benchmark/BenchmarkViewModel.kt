@@ -451,7 +451,11 @@ class BenchmarkViewModel(
         if (ffmpeg != null) {
             add(
                 "ffmpeg at: ${ffmpeg.path} [${sourceLabel(ffmpeg.source)}]" +
-                    if (mode == BenchmarkMode.FASTCONV_ONLY) " (fixture generation only)" else "",
+                    if (mode == BenchmarkMode.FASTCONV_ONLY) {
+                        " (not a contender: detection, fixture generation and probing only)"
+                    } else {
+                        ""
+                    },
             )
         }
         add("ffprobe  : ${if (ffprobe != null) ffprobe.path else probeLabel}")
@@ -486,7 +490,10 @@ class BenchmarkViewModel(
         add("Animated outputs are validated on dimensions and size only; frame timing is not validated (decoder support varies).")
         add("Durations were probed with $probeLabel.")
         if (mode == BenchmarkMode.FASTCONV_ONLY) {
-            add("fastconv-only mode: ffmpeg was not run, so there is no speedup and no cross-contender PSNR/exactness check; the validation list records the skip explicitly.")
+            add(
+                "fastconv-only mode: the ffmpeg contender was not run, so there is no speedup and no cross-contender PSNR/exactness check; " +
+                    "detection (-version), fixture generation and media probing may still invoke ffmpeg/ffprobe. The validation list records the skip explicitly.",
+            )
         }
     }
 
