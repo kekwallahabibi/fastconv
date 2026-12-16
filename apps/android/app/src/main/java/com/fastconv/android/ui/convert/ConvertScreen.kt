@@ -45,11 +45,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fastconv.android.R
+import com.fastconv.android.ui.common.WorkspaceLayout
+import com.fastconv.android.ui.common.WorkspaceTitle
 import com.fastconv.android.ui.components.CapabilityChip
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWarningBanner
@@ -57,7 +57,6 @@ import com.fastconv.android.ui.components.StatusTone
 import com.fastconv.android.ui.components.TonalStatusPill
 import com.fastconv.android.ui.icons.FastconvIcons
 import com.fastconv.android.ui.theme.LocalExpressiveShapes
-import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import com.fastconv.android.ui.theme.rememberExpressiveMorphShape
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import kotlinx.coroutines.Dispatchers
@@ -363,20 +362,19 @@ private fun ConvertTopBar(
     onOpenHistory: () -> Unit,
     historyCount: Int,
 ) {
-    val typography = LocalExpressiveTypography.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 8.dp),
+            .padding(
+                start = WorkspaceLayout.horizontalPadding,
+                end = WorkspaceLayout.horizontalPadding,
+                top = WorkspaceLayout.topPadding,
+                bottom = WorkspaceLayout.bottomPadding,
+            ),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = stringResource(R.string.app_name),
-            style = typography.emphasized.headlineMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.semantics { heading() },
-        )
+        WorkspaceTitle(title = stringResource(R.string.app_name))
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,

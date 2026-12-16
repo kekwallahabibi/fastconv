@@ -71,6 +71,8 @@ import com.fastconv.android.data.OutputSettings
 import com.fastconv.android.data.SaveLocationMode
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.ui.common.WorkspaceLayout
+import com.fastconv.android.ui.common.WorkspaceTitle
 import com.fastconv.android.ui.common.friendlyUriLabel
 import com.fastconv.android.ui.components.CapabilityChip
 import com.fastconv.android.ui.components.ExpressiveSectionCard
@@ -153,20 +155,15 @@ fun SettingsScreen(
                 .fillMaxHeight()
                 .widthIn(max = 840.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(
+                    horizontal = WorkspaceLayout.horizontalPadding,
+                    vertical = WorkspaceLayout.verticalPadding,
+                ),
+            verticalArrangement = Arrangement.spacedBy(WorkspaceLayout.sectionSpacing),
         ) {
-            Text(
-                text = stringResource(R.string.nav_settings),
-                // Same display size as Convert/Frames/Stack top bars.
-                style = LocalExpressiveTypography.current.emphasized.headlineMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.semantics { heading() },
-            )
-            Text(
-                text = stringResource(R.string.settings_subtitle),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            WorkspaceTitle(
+                title = stringResource(R.string.nav_settings),
+                subtitle = stringResource(R.string.settings_subtitle),
             )
             AppearanceSection(
                 themeSettings = state.theme,

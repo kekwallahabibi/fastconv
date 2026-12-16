@@ -63,6 +63,8 @@ import com.fastconv.android.ui.settings.SettingsScreen
 import com.fastconv.android.ui.settings.SettingsViewModel
 import com.fastconv.android.ui.stack.StackRoute
 import com.fastconv.android.ui.stack.StackViewModel
+import com.fastconv.android.ui.theme.ExpressiveMotion
+import com.fastconv.android.ui.theme.LocalReducedMotion
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -243,6 +245,10 @@ fun AdaptiveNavigationShell(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: FastconvDestination.CONVERT.route
+    // Captured once for the NavHost transition lambdas (not composable scopes):
+    // reduced motion snaps with no slide, per ExpressiveMotion.tabEnterTransition.
+    val reducedMotion = LocalReducedMotion.current
+    val orderedRoutes = FastconvDestination.entries.map { it.route }
 
     // A warm share must land on the workspace that consumes it, whichever tab
     // the user left open. Key on the restored route too: after rotation the
@@ -320,6 +326,52 @@ fun AdaptiveNavigationShell(
                     navController = navController,
                     startDestination = FastconvDestination.CONVERT.route,
                     modifier = Modifier.weight(1f),
+                    // Direction-aware shared-axis slide (fwd = enter from right /
+                    // exit left, back = vice versa) by destination ordinal.
+                    // Pop reuses the same initial->target direction, so the slide
+                    // reverses. Reduced motion resolves to NONE inside the helper
+                    // and snaps with EnterTransition.None/ExitTransition.None.
+                    // Navigation semantics (navigate/popUpTo/saveState) unchanged.
+                    enterTransition = {
+                        ExpressiveMotion.tabEnterTransition(
+                            ExpressiveMotion.tabSlideDirection(
+                                initialState.destination.route,
+                                targetState.destination.route,
+                                orderedRoutes,
+                                reducedMotion,
+                            ),
+                        )
+                    },
+                    exitTransition = {
+                        ExpressiveMotion.tabExitTransition(
+                            ExpressiveMotion.tabSlideDirection(
+                                initialState.destination.route,
+                                targetState.destination.route,
+                                orderedRoutes,
+                                reducedMotion,
+                            ),
+                        )
+                    },
+                    popEnterTransition = {
+                        ExpressiveMotion.tabEnterTransition(
+                            ExpressiveMotion.tabSlideDirection(
+                                initialState.destination.route,
+                                targetState.destination.route,
+                                orderedRoutes,
+                                reducedMotion,
+                            ),
+                        )
+                    },
+                    popExitTransition = {
+                        ExpressiveMotion.tabExitTransition(
+                            ExpressiveMotion.tabSlideDirection(
+                                initialState.destination.route,
+                                targetState.destination.route,
+                                orderedRoutes,
+                                reducedMotion,
+                            ),
+                        )
+                    },
                 ) {
                     composable(FastconvDestination.CONVERT.route) {
                         ConvertRoute(

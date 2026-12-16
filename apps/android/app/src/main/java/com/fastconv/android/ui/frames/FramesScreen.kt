@@ -41,8 +41,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -55,6 +53,8 @@ import com.fastconv.android.ui.common.progressBarState
 import com.fastconv.android.ui.common.friendlyUriLabel
 import com.fastconv.android.ui.common.openFolder
 import com.fastconv.android.requestedFormat
+import com.fastconv.android.ui.common.WorkspaceLayout
+import com.fastconv.android.ui.common.WorkspaceTitle
 import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar
@@ -62,7 +62,6 @@ import com.fastconv.android.ui.components.StatusTone
 import com.fastconv.android.ui.components.TonalStatusPill
 import com.fastconv.android.ui.sheets.FxSheet
 import com.fastconv.android.ui.sheets.FxTab
-import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import kotlin.math.roundToInt
 
@@ -229,18 +228,15 @@ private fun FramesContent(
                 // and in landscape.
                 .widthIn(max = 840.dp)
                 .verticalScroll(scrollState)
-                .padding(horizontal = 24.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(
+                    horizontal = WorkspaceLayout.horizontalPadding,
+                    vertical = WorkspaceLayout.verticalPadding,
+                ),
+            verticalArrangement = Arrangement.spacedBy(WorkspaceLayout.sectionSpacing),
         ) {
-        Text(
-            text = stringResource(R.string.nav_frames),
-            style = LocalExpressiveTypography.current.emphasized.headlineMedium,
-            modifier = Modifier.semantics { heading() },
-        )
-        Text(
-            text = stringResource(R.string.frames_subtitle),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        WorkspaceTitle(
+            title = stringResource(R.string.nav_frames),
+            subtitle = stringResource(R.string.frames_subtitle),
         )
 
         ExpressiveSectionCard(title = stringResource(R.string.frames_source_title)) {

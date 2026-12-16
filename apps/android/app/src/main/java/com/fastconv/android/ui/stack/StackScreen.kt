@@ -7,7 +7,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -47,8 +46,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,6 +61,8 @@ import com.fastconv.android.ui.common.progressBarState
 import com.fastconv.android.ui.common.friendlyUriLabel
 import com.fastconv.android.ui.common.openOutput
 import com.fastconv.android.requestedFormat
+import com.fastconv.android.ui.common.WorkspaceLayout
+import com.fastconv.android.ui.common.WorkspaceTitle
 import com.fastconv.android.ui.common.shareOutputs
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWavyProgressBar
@@ -75,7 +74,6 @@ import com.fastconv.android.ui.sheets.FxSheet
 import com.fastconv.android.ui.sheets.FxTab
 import com.fastconv.android.ui.sheets.formatNumber
 import com.fastconv.android.ui.theme.LocalExpressiveShapes
-import com.fastconv.android.ui.theme.LocalExpressiveTypography
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
 import kotlin.math.roundToInt
 
@@ -245,22 +243,17 @@ private fun StackContent(
                 .fillMaxHeight()
                 // Same readable measure as Convert and Settings.
                 .widthIn(max = 840.dp),
-            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(
+                horizontal = WorkspaceLayout.horizontalPadding,
+                vertical = WorkspaceLayout.verticalPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(WorkspaceLayout.sectionSpacing),
         ) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = stringResource(R.string.nav_stack),
-                        style = LocalExpressiveTypography.current.emphasized.headlineMedium,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    Text(
-                        text = stringResource(R.string.stack_subtitle),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                WorkspaceTitle(
+                    title = stringResource(R.string.nav_stack),
+                    subtitle = stringResource(R.string.stack_subtitle),
+                )
             }
 
             item {
