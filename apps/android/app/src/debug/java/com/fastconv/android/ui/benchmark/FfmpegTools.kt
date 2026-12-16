@@ -6,8 +6,8 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
@@ -287,7 +287,11 @@ data class FfmpegCandidate(val path: String, val source: FfmpegSource)
  */
 class FfmpegLocator(private val context: Context) {
 
-    fun locate(userPath: String?): FfmpegLookup {
+    /**
+     * Locates a usable ffmpeg. Suspend so the `-version` probe stays in the
+     * caller's cancellation context; callers run it on Dispatchers.IO.
+     */
+    suspend fun locate(userPath: String?): FfmpegLookup {
         val notes = mutableListOf<String>()
         val candidates = FfmpegSearchOrder.candidates(
             userPath = userPath,
@@ -316,7 +320,7 @@ class FfmpegLocator(private val context: Context) {
      * The version probe only runs once the cheap gates (file, exec bit, ABI)
      * passed - spawning a binary the kernel would reject is pointless.
      */
-    private fun inspect(path: String): FfmpegSetupState {
+    private suspend fun inspect(path: String): FfmpegSetupState {
         val file = File(path)
         val exists = file.isFile
         val executable = exists && file.canExecute()
@@ -355,10 +359,16 @@ class FfmpegLocator(private val context: Context) {
         ElfAbiResult.Unreadable(failure.message ?: failure.toString())
     }
 
-    /** Runs `ffmpeg -version` with a short timeout; locate() is already on Dispatchers.IO. */
-    private fun probeVersion(path: String): FfmpegVersionProbe {
+    /**
+     * Runs `ffmpeg -version` with a short timeout in the caller's context, so
+     * cancelling the benchmark interrupts the wait and destroys the child.
+     */
+    private suspend fun probeVersion(path: String): FfmpegVersionProbe {
         val result = try {
-            runBlocking { FfmpegProcess(path, VERSION_TIMEOUT_MS).run(listOf("-version")) }
+            FfmpegProcess(path, VERSION_TIMEOUT_MS, outputRetention = OutputRetention.HEAD)
+                .run(listOf("-version"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: BenchmarkToolException) {
             return FfmpegVersionProbe.Threw(failure.message ?: failure.toString())
         } catch (failure: Exception) {
@@ -408,6 +418,9 @@ data class FfmpegResult(val exitCode: Int, val output: String, val timedOut: Boo
     val succeeded: Boolean get() = exitCode == 0 && !timedOut
 }
 
+/** Which end of an over-long process output survives the cap: the head (version) or the tail (errors). */
+enum class OutputRetention { HEAD, TAIL }
+
 /**
  * Runs ffmpeg through [ProcessBuilder] with an argv list (never a shell
  * string), merged stderr, a drainer thread and a hard timeout. Cancellation
@@ -416,6 +429,7 @@ data class FfmpegResult(val exitCode: Int, val output: String, val timedOut: Boo
 class FfmpegProcess(
     private val binary: String,
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    private val outputRetention: OutputRetention = OutputRetention.TAIL,
 ) {
 
     suspend fun run(args: List<String>): FfmpegResult = withContext(Dispatchers.IO) {
@@ -427,18 +441,31 @@ class FfmpegProcess(
             throw BenchmarkToolException("could not start $binary: ${failure.message}", failure)
         }
         try {
-            // The drainer keeps only a bounded tail, and every read/write of it
-            // is synchronized: a drainer that outlives the join must never be
-            // read concurrently (StringBuilder is not thread-safe).
+            // The drainer keeps only a bounded output window, and every
+            // read/write of it is synchronized: a drainer that outlives the
+            // join must never be read concurrently (StringBuilder is not
+            // thread-safe).
             val output = StringBuilder()
             val outputLock = Any()
             val drainer = thread(name = "benchmark-ffmpeg-drainer", isDaemon = true) {
                 process.inputStream.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
                         synchronized(outputLock) {
-                            output.appendLine(line)
-                            val excess = output.length - MAX_OUTPUT_CHARS
-                            if (excess > 0) output.delete(0, excess)
+                            when (outputRetention) {
+                                // Version probes need the first lines
+                                // (ffmpeg prints its version before the build
+                                // configuration); diagnostics need the last.
+                                OutputRetention.HEAD -> {
+                                    val room = MAX_OUTPUT_CHARS - output.length
+                                    if (room > 0) output.appendLine(line.take(room))
+                                }
+
+                                OutputRetention.TAIL -> {
+                                    output.appendLine(line)
+                                    val excess = output.length - MAX_OUTPUT_CHARS
+                                    if (excess > 0) output.delete(0, excess)
+                                }
+                            }
                         }
                     }
                 }

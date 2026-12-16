@@ -235,7 +235,11 @@ private fun FfmpegSection(
         FfmpegSetupStatus(state)
 
         val userInputStatus = state.ffmpegLookup?.candidateStatuses
-            ?.firstOrNull { it.source == FfmpegSource.USER_INPUT }
+            // Only the verdict for the path currently in the field: a previous
+            // lookup's rejection must not stay under a newly typed path.
+            ?.firstOrNull {
+                it.source == FfmpegSource.USER_INPUT && it.path == state.ffmpegPathInput.trim()
+            }
         val inlineError = userInputStatus?.takeIf { !it.valid }
         val supporting: (@Composable () -> Unit)? = if (inlineError != null) {
             { Text(stringResource(R.string.benchmark_ffmpeg_inline_validation, stateLabel(inlineError.state), inlineError.detail)) }
