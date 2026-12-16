@@ -569,10 +569,10 @@ dependencies = [
  "crossbeam-channel",
  "cudarc",
  "fastconv-domain",
+ "fc-wav",
  "flacenc",
  "gif",
  "heifer",
- "hound",
  "ico",
  "jixel",
  "jpeg-encoder",
@@ -623,6 +623,10 @@ dependencies = [
  "zenwebp",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "fc-wav"
+version = "0.1.0"
 
 [[package]]
 name = "fdeflate"
@@ -823,12 +827,6 @@ checksum = "c6d2df240c6a94f09dbf077f313ae2960baa7ea8cf24b25a53bb6707e3b1cdad"
 dependencies = [
  "thiserror 2.0.21",
 ]
-
-[[package]]
-name = "hound"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
 
 [[package]]
 name = "ico"
@@ -2577,7 +2575,7 @@ version = "0.1.0"
 dependencies = [
  "fastconv-domain",
  "fastconv-probe",
- "hound",
+ "fc-wav",
  "jpeg-encoder",
  "png",
  "serde",

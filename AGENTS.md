@@ -8,9 +8,10 @@
 | :--- | :--- | :--- | :--- |
 | `fastconv-domain` | `crates/domain` | Pure data models, invariants, error enums (no I/O, GPU or FFmpeg) | none |
 | `fastconv-probe` | `crates/probe` | System boundary: parse and validate external input (files, media headers, HW detection) | `fastconv-domain` |
-| `fastconv-pipeline` | `crates/pipeline` | Concrete CPU/GPU backends for validated `ExecutionPlan`s | `fastconv-domain` |
+| `fastconv-pipeline` | `crates/pipeline` | Concrete CPU/GPU backends for validated `ExecutionPlan`s | `fastconv-domain`, `fc-wav` |
 | `fastconv-cli` (`fastconv`) | `crates/cli` | Thin binary orchestrating `probe` → `domain` → `pipeline` | `fastconv-domain`, `fastconv-probe`, `fastconv-pipeline` |
-| `xtask` | `xtask` | Local automation (`cargo xtask verify`, `gen-fixtures`, `bench`) | `fastconv-domain`, `fastconv-probe` |
+| `fc-*` leaf crates | `crates/deps/fc-<slug>` | Zero-external-dependency foundations (e.g. `fc-wav` WAV I/O) | only lower `fc-*` foundations; never `fastconv-*`, `ffi` or `xtask` |
+| `xtask` | `xtask` | Local automation (`cargo xtask verify`, `gen-fixtures`, `bench`) | `fastconv-domain`, `fastconv-probe`, `fc-wav` |
 
 ## Hard invariants
 

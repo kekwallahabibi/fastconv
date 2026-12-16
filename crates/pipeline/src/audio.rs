@@ -1,4 +1,4 @@
-//! Native audio backends. FLAC uses `flacenc` and WAV uses `hound`; the lossy encoder is
+//! Native audio backends. FLAC uses `flacenc` and WAV uses `fc-wav`; the lossy encoder is
 //! `opus-pure`, a dependency-free pure-Rust RFC 6716/Ogg Opus implementation. C-backed crates
 //! such as `libopus`/`vorbis_rs` are deliberately avoided so CI needs no system audio libraries.
 
@@ -17,11 +17,11 @@ use fastconv_domain::{
     AudioRateControl, AudioSampleFormat, AudioStreamInfo, AudioTargetCodec, HardwareBackend,
     TrimRange, VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
 };
+use fc_wav::{SampleFormat, WavSpec, WavWriter};
 use flacenc::bitsink::ByteSink;
 use flacenc::component::{BitRepr, Stream};
 use flacenc::error::{SourceError, Verify};
 use flacenc::source::{Fill, Source};
-use hound::{SampleFormat, WavSpec, WavWriter};
 use opus_pure::{
     Application, DEFAULT_WARMUP_MS, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
     OggOpusWriter, OpusEncoder, OpusHead, ParallelConfig, RateControl, Trim, encode_parallel,
@@ -2102,7 +2102,7 @@ pub(crate) fn encode_wav_to_writer<W: Read + Write + Seek>(
         path: path.to_path_buf(),
         reason: format!("failed to create WAV writer: {err}"),
     })?;
-    let write_err = |err: hound::Error| PipelineError::EncodeFailed {
+    let write_err = |err: fc_wav::Error| PipelineError::EncodeFailed {
         path: path.to_path_buf(),
         reason: format!("WAV sample write failed: {err}"),
     };
@@ -2142,30 +2142,6 @@ pub(crate) fn encode_wav_to_writer<W: Read + Write + Seek>(
             path: path.to_path_buf(),
             reason: format!("failed to finalize WAV: {err}"),
         })?;
-    if depth == AudioBitDepth::Int8 && buf.samples_i16.len() % 2 == 1 {
-        // Hound writes one byte per 8-bit sample but does not pad an odd-sized
-        // `data` chunk. RIFF requires word alignment, so append the pad byte and
-        // set the RIFF size from the final length (the data-chunk length stays
-        // at the sample count). This needs no read, so it works on a write-only
-        // caller FD as well as on a staging file.
-        let io_err = |source| PipelineError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let len = sink.seek(SeekFrom::End(0)).map_err(io_err)?;
-        sink.write_all(&[0]).map_err(io_err)?;
-        let riff_size = len
-            .checked_add(1)
-            .and_then(|total| total.checked_sub(8))
-            .and_then(|size| u32::try_from(size).ok())
-            .ok_or_else(|| PipelineError::EncodeFailed {
-                path: path.to_path_buf(),
-                reason: "WAV RIFF size overflows".to_owned(),
-            })?;
-        sink.seek(SeekFrom::Start(4)).map_err(io_err)?;
-        sink.write_all(&riff_size.to_le_bytes()).map_err(io_err)?;
-        sink.flush().map_err(io_err)?;
-    }
     Ok(())
 }
 
@@ -5040,7 +5016,7 @@ mod tests {
     }
 
     fn read_wav(path: &Path) -> Vec<i16> {
-        let Ok(mut reader) = hound::WavReader::open(path) else {
+        let Ok(mut reader) = fc_wav::WavReader::open(path) else {
             return Vec::new();
         };
         reader.samples::<i16>().filter_map(Result::ok).collect()
@@ -5636,7 +5612,7 @@ mod tests {
 
         let decoded = read_wav(&back);
         assert_ne!(decoded.len(), 0);
-        let spec = hound::WavReader::open(&back)
+        let spec = fc_wav::WavReader::open(&back)
             .map_err(|err| PipelineError::DecodeFailed {
                 path: back.clone(),
                 reason: format!("failed to reopen decoded WAV: {err}"),
@@ -5702,7 +5678,7 @@ mod tests {
     }
 
     fn read_wav_i32(path: &Path) -> Vec<i32> {
-        let Ok(mut reader) = hound::WavReader::open(path) else {
+        let Ok(mut reader) = fc_wav::WavReader::open(path) else {
             return Vec::new();
         };
         reader.samples::<i32>().filter_map(Result::ok).collect()
@@ -5941,7 +5917,7 @@ mod tests {
             fastconv_domain::AudioExecutionMode::CpuWav,
         ))?;
         let mut reader =
-            hound::WavReader::open(&back).map_err(|err| PipelineError::DecodeFailed {
+            fc_wav::WavReader::open(&back).map_err(|err| PipelineError::DecodeFailed {
                 path: back.clone(),
                 reason: format!("failed to reopen 8-bit WAV: {err}"),
             })?;
@@ -6187,7 +6163,7 @@ mod tests {
             fastconv_domain::AudioExecutionMode::CpuWav,
         ))?;
         assert!(!read_wav(&back).is_empty(), "decoded WAV must not be empty");
-        let spec = hound::WavReader::open(&back)
+        let spec = fc_wav::WavReader::open(&back)
             .map_err(|err| PipelineError::DecodeFailed {
                 path: back.clone(),
                 reason: format!("failed to reopen decoded WAV: {err}"),
@@ -6997,8 +6973,8 @@ mod tests {
             .unwrap_or_else(|_| unreachable!())
     }
 
-    fn wav_spec(path: &Path) -> Result<hound::WavSpec, PipelineError> {
-        hound::WavReader::open(path)
+    fn wav_spec(path: &Path) -> Result<fc_wav::WavSpec, PipelineError> {
+        fc_wav::WavReader::open(path)
             .map(|reader| reader.spec())
             .map_err(|err| PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
@@ -7391,7 +7367,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn fixture_wav_err(path: &Path, err: &hound::Error) -> PipelineError {
+    fn fixture_wav_err(path: &Path, err: &fc_wav::Error) -> PipelineError {
         PipelineError::EncodeFailed {
             path: path.to_path_buf(),
             reason: format!("fixture WAV write failed: {err}"),
@@ -7417,7 +7393,10 @@ mod tests {
                 .write_sample(sample)
                 .map_err(|err| fixture_wav_err(path, &err))?;
         }
-        writer.finalize().map_err(|err| fixture_wav_err(path, &err))
+        writer
+            .finalize()
+            .map_err(|err| fixture_wav_err(path, &err))?;
+        Ok(())
     }
 
     fn write_wav_i32(
@@ -7439,11 +7418,14 @@ mod tests {
                 .write_sample(sample)
                 .map_err(|err| fixture_wav_err(path, &err))?;
         }
-        writer.finalize().map_err(|err| fixture_wav_err(path, &err))
+        writer
+            .finalize()
+            .map_err(|err| fixture_wav_err(path, &err))?;
+        Ok(())
     }
 
     fn read_wav_f32(path: &Path) -> Vec<f32> {
-        let Ok(mut reader) = hound::WavReader::open(path) else {
+        let Ok(mut reader) = fc_wav::WavReader::open(path) else {
             return Vec::new();
         };
         reader.samples::<f32>().filter_map(Result::ok).collect()
@@ -7944,7 +7926,7 @@ mod tests {
         assert_eq!(bytes.len() % 2, 0);
         assert_eq!(bytes.last(), Some(&0));
         let mut reader =
-            hound::WavReader::open(&out).map_err(|err| PipelineError::DecodeFailed {
+            fc_wav::WavReader::open(&out).map_err(|err| PipelineError::DecodeFailed {
                 path: out.clone(),
                 reason: format!("cannot reopen padded WAV: {err}"),
             })?;

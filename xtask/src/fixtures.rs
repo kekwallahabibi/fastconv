@@ -440,7 +440,7 @@ fn path_to_str(path: &Path) -> Result<&str, String> {
 }
 
 fn write_short_wav(source: &Path, target: &Path) -> Result<(), String> {
-    let mut reader = hound::WavReader::open(source)
+    let mut reader = fc_wav::WavReader::open(source)
         .map_err(|err| format!("failed to open '{}': {err}", source.display()))?;
     let spec = reader.spec();
     let frames = usize::try_from(AUDIO_BATCH_SECS).unwrap_or(0)
@@ -453,7 +453,7 @@ fn write_short_wav(source: &Path, target: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to read '{}': {err}", source.display()))?;
     let tmp = target.with_extension("wav.tmp");
     {
-        let mut writer = hound::WavWriter::create(&tmp, spec)
+        let mut writer = fc_wav::WavWriter::create(&tmp, spec)
             .map_err(|err| format!("failed to create '{}': {err}", tmp.display()))?;
         for sample in samples {
             writer

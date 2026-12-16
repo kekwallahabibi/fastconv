@@ -81,7 +81,7 @@ containr.workspace = true
 crossbeam-channel.workspace = true
 flacenc = { workspace = true, features = ["par"] }
 heifer = { workspace = true, optional = true }
-hound.workspace = true
+fc-wav.workspace = true
 jpeg-encoder.workspace = true
 jxl = { workspace = true, optional = true }
 jxl-encoder = { workspace = true, optional = true }

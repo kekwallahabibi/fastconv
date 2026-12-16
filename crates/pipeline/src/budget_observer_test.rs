@@ -123,13 +123,13 @@ fn write_png(path: &Path, width: u32, height: u32) -> Result<(), Box<dyn Error>>
 }
 
 fn write_wav(path: &Path, frames: usize) -> Result<(), Box<dyn Error>> {
-    let spec = hound::WavSpec {
+    let spec = fc_wav::WavSpec {
         channels: 2,
         sample_rate: 48_000,
         bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
+        sample_format: fc_wav::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(path, spec)?;
+    let mut writer = fc_wav::WavWriter::create(path, spec)?;
     for frame in 0..frames {
         let value = i16::try_from((frame % 200) * 100).unwrap_or(0) - 10_000;
         writer.write_sample(value)?;
