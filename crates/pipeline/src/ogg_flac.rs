@@ -2,16 +2,16 @@
 //!
 //! The identification packet carries the native FLAC `STREAMINFO` block, the
 //! second packet carries an empty Vorbis comment, and each following Ogg packet
-//! carries exactly one FLAC audio frame. No new dependency is required: `ogg`
-//! already frames Vorbis and Opus packets elsewhere in the workspace.
+//! carries exactly one FLAC audio frame. No new dependency is required: the
+//! in-tree `fc-ogg` crate frames the pages.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use fc_ogg::{PacketWriteEndInfo, PacketWriter};
 use flacenc::bitsink::ByteSink;
 use flacenc::component::{BitRepr, Stream};
-use ogg::{PacketWriteEndInfo, PacketWriter};
 
 use crate::PipelineError;
 
@@ -106,7 +106,7 @@ fn comment_packet(path: &Path) -> Result<Vec<u8>, PipelineError> {
 /// decoded samples that have been emitted so far.
 fn write_frames<W: Write>(
     path: &Path,
-    writer: &mut PacketWriter<'_, W>,
+    writer: &mut PacketWriter<W>,
     stream: &Stream,
 ) -> Result<(), PipelineError> {
     let frame_count = stream.frame_count();
@@ -137,10 +137,10 @@ fn write_frames<W: Write>(
         } else {
             PacketWriteEndInfo::NormalPacket
         };
-        // `PacketWriter` stores packets for the lifetime of the writer, so the
-        // frame bytes must be owned; the sink itself is reused across frames.
+        // `PacketWriter` copies the frame into its page buffer, so the sink
+        // itself can be reused for the next frame.
         writer
-            .write_packet(sink.as_slice().to_vec(), STREAM_SERIAL, end, granule)
+            .write_packet(sink.as_slice(), STREAM_SERIAL, end, granule)
             .map_err(|source| io_err(path, source))?;
     }
     Ok(())

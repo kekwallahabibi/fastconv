@@ -88,7 +88,7 @@ jxl-encoder = { workspace = true, optional = true }
 jixel = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 nvidia-video-codec-sdk = { workspace = true, optional = true }
-ogg.workspace = true
+fc-ogg.workspace = true
 opus-pure.workspace = true
 png.workspace = true
 rubato.workspace = true
