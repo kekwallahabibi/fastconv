@@ -2,9 +2,14 @@ package com.fastconv.android.ui.benchmark
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +31,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +47,10 @@ import com.fastconv.android.ui.common.WorkspaceLayout
 import com.fastconv.android.ui.common.WorkspaceTitle
 import com.fastconv.android.ui.components.ExpressiveSectionCard
 import com.fastconv.android.ui.components.ExpressiveWarningBanner
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Debug benchmark workspace. Renders one [BenchmarkUiState] snapshot and
@@ -48,9 +62,11 @@ fun BenchmarkScreenContent(
     state: BenchmarkUiState,
     onSelectFixture: (FixtureKind) -> Unit,
     onSelectPreset: (String) -> Unit,
+    onSelectMode: (BenchmarkMode) -> Unit,
     onWarmupDelta: (Int) -> Unit,
     onRepeatsDelta: (Int) -> Unit,
     onFfmpegPathChange: (String) -> Unit,
+    onFfmpegPathPicked: (String) -> Unit,
     onRefreshFfmpeg: () -> Unit,
     onRun: () -> Unit,
     onCancel: () -> Unit,
@@ -81,8 +97,8 @@ fun BenchmarkScreenContent(
             FixtureSection(state, onSelectFixture)
             PresetSection(state, onSelectPreset)
             TimingSection(state, onWarmupDelta, onRepeatsDelta)
-            FfmpegSection(state, onFfmpegPathChange, onRefreshFfmpeg)
-            RunSection(state, onRun, onCancel)
+            FfmpegSection(state, onFfmpegPathChange, onRefreshFfmpeg, onFfmpegPathPicked)
+            RunSection(state, onSelectMode, onRun, onCancel)
             ResultsSection(state)
             ReportSection(state, context)
         }
@@ -195,8 +211,41 @@ private fun FfmpegSection(
     state: BenchmarkUiState,
     onPathChange: (String) -> Unit,
     onRefresh: () -> Unit,
+    onPathPicked: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pickerError by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            // The callback runs on the main thread; resolving the Uri does
+            // binder IPC and file stats, so keep it off the UI thread.
+            scope.launch {
+                val path = withContext(Dispatchers.IO) { resolvePickedPath(context, uri) }
+                if (path == null) {
+                    pickerError = context.getString(R.string.benchmark_ffmpeg_picker_unresolved)
+                } else {
+                    pickerError = null
+                    onPathPicked(path)
+                }
+            }
+        }
+    }
     ExpressiveSectionCard(title = stringResource(R.string.benchmark_section_ffmpeg)) {
+        FfmpegSetupStatus(state)
+
+        val userInputStatus = state.ffmpegLookup?.candidateStatuses
+            // Only the verdict for the path currently in the field: a previous
+            // lookup's rejection must not stay under a newly typed path.
+            ?.firstOrNull {
+                it.source == FfmpegSource.USER_INPUT && it.path == state.ffmpegPathInput.trim()
+            }
+        val inlineError = userInputStatus?.takeIf { !it.valid }
+        val supporting: (@Composable () -> Unit)? = if (inlineError != null) {
+            { Text(stringResource(R.string.benchmark_ffmpeg_inline_validation, stateLabel(inlineError.state), inlineError.detail)) }
+        } else {
+            null
+        }
         OutlinedTextField(
             value = state.ffmpegPathInput,
             onValueChange = onPathChange,
@@ -204,49 +253,156 @@ private fun FfmpegSection(
             label = { Text(stringResource(R.string.benchmark_ffmpeg_path_label)) },
             singleLine = true,
             enabled = !state.running,
+            isError = inlineError != null,
+            supportingText = supporting,
         )
-        TextButton(onClick = onRefresh, enabled = !state.running) {
-            Text(stringResource(R.string.benchmark_ffmpeg_recheck))
-        }
-        val lookup = state.ffmpegLookup
-        val tool = lookup?.tool
-        if (tool != null) {
-            Text(
-                text = stringResource(R.string.benchmark_ffmpeg_found, tool.path),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Text(
-                text = stringResource(R.string.benchmark_ffmpeg_source, sourceLabel(tool.source)),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = if (lookup.ffprobe != null) {
-                    stringResource(R.string.benchmark_ffmpeg_probe_present)
-                } else {
-                    stringResource(R.string.benchmark_ffmpeg_probe_absent)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else if (lookup != null) {
-            ExpressiveWarningBanner(
-                title = stringResource(R.string.benchmark_ffmpeg_missing_title),
-                message = stringResource(R.string.benchmark_ffmpeg_missing_body),
-            )
-            if (state.fixture == FixtureKind.VIDEO) {
-                Text(
-                    text = stringResource(R.string.benchmark_ffmpeg_required_video),
-                    style = MaterialTheme.typography.bodySmall,
-                )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onRefresh, enabled = !state.running) {
+                Text(stringResource(R.string.benchmark_ffmpeg_recheck))
             }
+            OutlinedButton(
+                onClick = { picker.launch(arrayOf("*/*")) },
+                enabled = !state.running,
+            ) {
+                Text(stringResource(R.string.benchmark_ffmpeg_pick))
+            }
+        }
+        pickerError?.let { message ->
+            Text(
+                text = message,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (state.ffmpegTool == null) {
+            Text(
+                text = stringResource(R.string.benchmark_ffmpeg_instructions),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** Detected state prominently: valid tool with version/source, or the primary rejection. */
+@Composable
+private fun FfmpegSetupStatus(state: BenchmarkUiState) {
+    val lookup = state.ffmpegLookup ?: return
+    val primary = lookup.primaryStatus
+    val tool = lookup.tool
+    if (tool != null) {
+        Text(
+            text = stringResource(R.string.benchmark_ffmpeg_found, tool.path),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        primary?.versionLine?.let { version ->
+            Text(
+                text = version,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text(
+            text = stringResource(R.string.benchmark_ffmpeg_source, sourceLabel(tool.source)),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = if (lookup.ffprobe != null) {
+                stringResource(R.string.benchmark_ffmpeg_probe_present)
+            } else {
+                stringResource(R.string.benchmark_ffmpeg_probe_absent)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else {
+        ExpressiveWarningBanner(
+            title = if (primary != null) {
+                stringResource(R.string.benchmark_ffmpeg_invalid_title)
+            } else {
+                stringResource(R.string.benchmark_ffmpeg_missing_title)
+            },
+            message = primary?.let { status ->
+                stringResource(R.string.benchmark_ffmpeg_candidate_line, stateLabel(status.state), status.path, status.detail)
+            } ?: stringResource(R.string.benchmark_ffmpeg_missing_body),
+        )
+        if (state.fixture == FixtureKind.VIDEO) {
+            Text(
+                text = stringResource(R.string.benchmark_ffmpeg_required_video),
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
 }
 
 @Composable
-private fun RunSection(state: BenchmarkUiState, onRun: () -> Unit, onCancel: () -> Unit) {
+private fun stateLabel(state: FfmpegSetupState): String = stringResource(
+    when (state) {
+        is FfmpegSetupState.Valid -> R.string.benchmark_ffmpeg_state_valid
+        is FfmpegSetupState.NotFound -> R.string.benchmark_ffmpeg_state_not_found
+        is FfmpegSetupState.NotExecutable -> R.string.benchmark_ffmpeg_state_not_executable
+        is FfmpegSetupState.WrongAbi -> R.string.benchmark_ffmpeg_state_wrong_abi
+        is FfmpegSetupState.VersionFailed -> R.string.benchmark_ffmpeg_state_version_failed
+    },
+)
+
+/**
+ * SAF Uris rarely map to a filesystem path: try the plain path, the
+ * (deprecated) `_data` column and finally an absolute provider path. Null means
+ * "cannot resolve", which the screen shows inline instead of failing silently.
+ */
+private fun resolvePickedPath(context: Context, uri: Uri): String? {
+    if (uri.scheme == ContentResolver.SCHEME_FILE) return uri.path
+    val dataColumn = try {
+        context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)
+            ?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    null
+                } else {
+                    val index = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (index >= 0) cursor.getString(index) else null
+                }
+            }
+    } catch (failure: RuntimeException) {
+        // Providers may reject the query; that is "unresolvable", reported inline.
+        null
+    }
+    if (!dataColumn.isNullOrBlank()) return dataColumn
+    return uri.path?.takeIf { it.startsWith("/") && File(it).exists() }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RunSection(
+    state: BenchmarkUiState,
+    onSelectMode: (BenchmarkMode) -> Unit,
+    onRun: () -> Unit,
+    onCancel: () -> Unit,
+) {
     ExpressiveSectionCard(title = stringResource(R.string.benchmark_run)) {
+        Text(
+            text = stringResource(R.string.benchmark_mode_label),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BenchmarkMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.mode == mode,
+                    onClick = { onSelectMode(mode) },
+                    enabled = !state.running,
+                    label = { Text(stringResource(modeLabelRes(mode))) },
+                )
+            }
+        }
+        if (state.mode == BenchmarkMode.FASTCONV_ONLY) {
+            Text(
+                text = stringResource(R.string.benchmark_mode_fastconv_only_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (state.running) {
             OutlinedButton(onClick = onCancel, enabled = !state.cancelling) {
                 Text(stringResource(R.string.benchmark_cancel))
@@ -261,6 +417,7 @@ private fun RunSection(state: BenchmarkUiState, onRun: () -> Unit, onCancel: () 
             Button(onClick = onRun, enabled = state.canRun) {
                 Text(stringResource(R.string.benchmark_run))
             }
+            state.runBlockReason()?.let { blocker -> RunBlockerLine(blocker) }
         }
         if (state.running) {
             EngineProgressLine(EngineKind.FASTCONV, state)
@@ -277,6 +434,33 @@ private fun RunSection(state: BenchmarkUiState, onRun: () -> Unit, onCancel: () 
     }
 }
 
+/** Inline reason under the disabled Run button; never a silent disabled button. */
+@Composable
+private fun RunBlockerLine(blocker: RunBlocker) {
+    val text = when (blocker) {
+        RunBlocker.NoPreset -> stringResource(R.string.benchmark_blocker_no_preset)
+        RunBlocker.VideoFixtureNeedsFfmpeg -> stringResource(R.string.benchmark_blocker_video_fixture)
+        is RunBlocker.FfmpegUnavailable -> {
+            val setup = blocker.state
+            if (setup == null) {
+                stringResource(R.string.benchmark_blocker_ffmpeg)
+            } else {
+                stringResource(R.string.benchmark_blocker_ffmpeg_state, stateLabel(setup), setup.detail)
+            }
+        }
+    }
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+private fun modeLabelRes(mode: BenchmarkMode): Int = when (mode) {
+    BenchmarkMode.COMPARISON -> R.string.benchmark_mode_comparison
+    BenchmarkMode.FASTCONV_ONLY -> R.string.benchmark_mode_fastconv_only
+}
+
 /**
  * Per-engine progress: waiting, running (with the current run index) or done
  * with the contender's median. Both engines are always listed while a run is
@@ -288,6 +472,9 @@ private fun EngineProgressLine(engine: EngineKind, state: BenchmarkUiState) {
     val finished = if (engine == EngineKind.FASTCONV) state.fastconv else state.ffmpeg
     val phase = state.phase
     val status = when {
+        engine == EngineKind.FFMPEG && state.mode == BenchmarkMode.FASTCONV_ONLY ->
+            stringResource(R.string.benchmark_engine_skipped)
+
         finished != null -> {
             val stats = TimingStats.of(finished.samplesMs)
             val value = stats?.let { formatMs(it.medianMs) }
@@ -360,6 +547,13 @@ private fun ResultsSection(state: BenchmarkUiState) {
         Text(header.joinToString(" | "), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
         state.fastconv?.let { ResultRow(EngineKind.FASTCONV, it, state.checks) }
         state.ffmpeg?.let { ResultRow(EngineKind.FFMPEG, it, state.checks) }
+        if (state.mode == BenchmarkMode.FASTCONV_ONLY) {
+            Text(
+                text = stringResource(R.string.benchmark_results_ffmpeg_skipped),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Text(
             text = "${stringResource(R.string.benchmark_speedup_label)}: ${formatSpeedup(state.speedup)}",
             style = MaterialTheme.typography.titleSmall,

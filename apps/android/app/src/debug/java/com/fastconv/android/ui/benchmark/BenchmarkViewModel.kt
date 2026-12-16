@@ -45,11 +45,23 @@ sealed interface BenchmarkError {
     data class Failure(val message: String) : BenchmarkError
 }
 
+/** Why the Run button is disabled; the screen maps each case to a string. */
+sealed interface RunBlocker {
+    data object NoPreset : RunBlocker
+
+    /** ffmpeg is missing or rejected; [state] is the candidate verdict to explain (null before the first lookup). */
+    data class FfmpegUnavailable(val state: FfmpegSetupState?) : RunBlocker
+
+    /** fastconv-only still needs ffmpeg to generate the video fixture. */
+    data object VideoFixtureNeedsFfmpeg : RunBlocker
+}
+
 /** One immutable snapshot for the whole benchmark workspace. */
 data class BenchmarkUiState(
     val fixture: FixtureKind = FixtureKind.IMAGE,
     val presets: List<BenchmarkPreset> = BenchmarkPresets.forFixture(FixtureKind.IMAGE),
     val preset: BenchmarkPreset? = BenchmarkPresets.forFixture(FixtureKind.IMAGE).firstOrNull(),
+    val mode: BenchmarkMode = BenchmarkMode.COMPARISON,
     val warmupRuns: Int = 1,
     val repeats: Int = 3,
     val ffmpegPathInput: String = "",
@@ -66,8 +78,28 @@ data class BenchmarkUiState(
     val error: BenchmarkError? = null,
 ) {
     val ffmpegTool: FfmpegTool? get() = ffmpegLookup?.tool
-    val canRun: Boolean
-        get() = !running && preset != null && ffmpegTool != null
+
+    /**
+     * Why Run is disabled right now, or null when it can start. Pure (no
+     * coroutines, no Android) so the gating matrix is unit-tested directly.
+     */
+    fun runBlockReason(): RunBlocker? {
+        val selected = preset ?: return RunBlocker.NoPreset
+        val ffmpegReady = ffmpegTool != null
+        return when (mode) {
+            BenchmarkMode.COMPARISON ->
+                if (ffmpegReady) null else RunBlocker.FfmpegUnavailable(ffmpegLookup?.primaryStatus?.state)
+
+            BenchmarkMode.FASTCONV_ONLY ->
+                if (selected.fixture == FixtureKind.VIDEO && !ffmpegReady) {
+                    RunBlocker.VideoFixtureNeedsFfmpeg
+                } else {
+                    null
+                }
+        }
+    }
+
+    val canRun: Boolean get() = !running && runBlockReason() == null
 }
 
 /**
@@ -133,6 +165,31 @@ class BenchmarkViewModel(
     fun setFfmpegPathInput(value: String) {
         if (mutableState.value.running) return
         mutableState.update { it.copy(ffmpegPathInput = value) }
+    }
+
+    /** A path picked from the system file picker: store it, then re-run detection. */
+    fun setFfmpegPathFromPicker(path: String) {
+        if (mutableState.value.running) return
+        mutableState.update { it.copy(ffmpegPathInput = path) }
+        refreshFfmpeg()
+    }
+
+    fun selectMode(mode: BenchmarkMode) {
+        if (mutableState.value.running || mutableState.value.mode == mode) return
+        // A new mode invalidates the previous run's rows: fastconv-only would
+        // otherwise keep showing an ffmpeg row and a speedup it claims to skip.
+        mutableState.update {
+            it.copy(
+                mode = mode,
+                fastconv = null,
+                ffmpeg = null,
+                checks = emptyList(),
+                speedup = null,
+                report = null,
+                reportPath = null,
+                error = null,
+            )
+        }
     }
 
     fun adjustWarmup(delta: Int) {
@@ -210,13 +267,16 @@ class BenchmarkViewModel(
         runJob?.cancel()
     }
 
-    /** Interleaved run (warm-ups + repeats alternating engines), then validation and report. */
+    /** Runs the selected mode (interleaved comparison or fastconv-only), then validation and report. */
     private suspend fun execute(preset: BenchmarkPreset) {
         val snapshot = mutableState.value
+        val mode = snapshot.mode
         val lookup = FfmpegLocator(context).locate(snapshot.ffmpegPathInput)
         mutableState.update { it.copy(ffmpegLookup = lookup) }
         val ffmpeg = lookup.tool
-        if (ffmpeg == null) {
+        // Comparison always needs ffmpeg; fastconv-only still needs it to
+        // generate the video fixture (the only ffmpeg use left in that mode).
+        if (ffmpeg == null && (mode == BenchmarkMode.COMPARISON || preset.fixture == FixtureKind.VIDEO)) {
             mutableState.update { it.copy(error = BenchmarkError.FfmpegMissing, phase = BenchmarkPhase.Idle) }
             return
         }
@@ -257,9 +317,11 @@ class BenchmarkViewModel(
                 }
             },
             isCancelled = { cancelRequested.get() },
+            mode = mode,
         )
         ensureNotCancelled()
         val fastconvRun = session.fastconv
+        // Null only when the mode skipped ffmpeg; a failed ffmpeg is non-null with a failure.
         val ffmpegRun = session.ffmpeg
         mutableState.update {
             it.copy(fastconv = fastconvRun, ffmpeg = ffmpegRun, phase = BenchmarkPhase.Validating)
@@ -275,31 +337,40 @@ class BenchmarkViewModel(
             decoder = OutputImageDecoder(ffmpeg, runDir),
         )
         val fastconvStats = TimingStats.of(fastconvRun.samplesMs)
-        val ffmpegStats = TimingStats.of(ffmpegRun.samplesMs)
+        val ffmpegStats = ffmpegRun?.let { TimingStats.of(it.samplesMs) }
         val ratio = speedup(fastconvStats, ffmpegStats)
-        val ffmpegVersion = ffmpegVersionLabel(ffmpeg)
+        val ffmpegVersion = lookup.validStatus?.versionLine
         val report = BenchmarkReport.format(
             BenchmarkReportInput(
-                headerLines = headerLines(runDir, ffmpeg, lookup.ffprobe, probe.label, ffmpegVersion) +
-                    "run order: ${BenchmarkRunOrder.describe(session.plan)}",
+                headerLines = headerLines(
+                    runDir = runDir,
+                    ffmpeg = ffmpeg,
+                    ffmpegVersion = ffmpegVersion,
+                    ffprobe = lookup.ffprobe,
+                    probeLabel = probe.label,
+                    mode = mode,
+                    ffmpegSkipReason = ffmpegSkipReason(mode, lookup),
+                ) + "run order: ${BenchmarkRunOrder.describe(session.plan)}",
                 fixtureLine = "fixture  : ${context.getString(preset.fixture.labelRes)} - ${fixture.inputs.size} input(s)",
                 presetLine = "preset   : ${preset.id} (${context.getString(preset.labelRes)})",
                 fairnessLine = "fairness : ${context.getString(preset.fairnessNoteRes)}",
                 fastconvParams = preset.fastconv.describe(),
-                ffmpegArgv = listOf(ffmpeg.path) + preset.ffmpeg.args(
-                    inputs = fixture.ffmpegPattern?.let { listOf(it) }
-                        ?: fixture.inputs.map { it.absolutePath },
-                    output = File(runDir, "ffmpeg/repeat-0/out.${preset.outputExtension}").absolutePath,
-                ),
+                ffmpegArgv = ffmpeg?.takeIf { mode == BenchmarkMode.COMPARISON }?.let { tool ->
+                    listOf(tool.path) + preset.ffmpeg.args(
+                        inputs = fixture.ffmpegPattern?.let { listOf(it) }
+                            ?: fixture.inputs.map { it.absolutePath },
+                        output = File(runDir, "ffmpeg/repeat-0/out.${preset.outputExtension}").absolutePath,
+                    )
+                },
                 warmupRuns = snapshot.warmupRuns,
                 measuredRuns = snapshot.repeats,
-                rows = listOf(
+                rows = listOfNotNull(
                     row(EngineKind.FASTCONV, "profile ${fastconvProfile()}", fastconvRun, checks),
-                    row(EngineKind.FFMPEG, ffmpegVersion, ffmpegRun, checks),
+                    ffmpegRun?.let { row(EngineKind.FFMPEG, ffmpegVersion ?: "ffmpeg", it, checks) },
                 ),
                 speedup = ratio,
                 checks = checks,
-                notes = reportNotes(probe.label),
+                notes = reportNotes(probe.label, mode),
             ),
         )
         // Exclusive staging: the report is never overwritten, only created once
@@ -356,18 +427,46 @@ class BenchmarkViewModel(
 
     private fun headerLines(
         runDir: File,
-        ffmpeg: FfmpegTool,
+        ffmpeg: FfmpegTool?,
+        ffmpegVersion: String?,
         ffprobe: FfmpegTool?,
         probeLabel: String,
-        ffmpegVersion: String,
-    ): List<String> = listOf(
-        "device   : ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"})",
-        "app      : ${context.packageName} ${BuildConfig.VERSION_NAME} (debug)",
-        "run dir  : ${runDir.absolutePath}",
-        "ffmpeg   : $ffmpegVersion",
-        "ffmpeg at: ${ffmpeg.path} [${sourceLabel(ffmpeg.source)}]",
-        "ffprobe  : ${if (ffprobe != null) ffprobe.path else probeLabel}",
-    )
+        mode: BenchmarkMode,
+        ffmpegSkipReason: String?,
+    ): List<String> = buildList {
+        add("device   : ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"})")
+        add("app      : ${context.packageName} ${BuildConfig.VERSION_NAME} (debug)")
+        add("run dir  : ${runDir.absolutePath}")
+        add(
+            "mode     : ${mode.reportLabel()}" +
+                (ffmpegSkipReason?.let { " (ffmpeg comparison skipped: $it)" } ?: ""),
+        )
+        add(
+            "ffmpeg   : " + if (mode == BenchmarkMode.COMPARISON) {
+                ffmpegVersion ?: ffmpeg?.path ?: "unavailable"
+            } else {
+                "skipped (fastconv-only mode)"
+            },
+        )
+        if (ffmpeg != null) {
+            add(
+                "ffmpeg at: ${ffmpeg.path} [${sourceLabel(ffmpeg.source)}]" +
+                    if (mode == BenchmarkMode.FASTCONV_ONLY) {
+                        " (not a contender: detection, fixture generation and probing only)"
+                    } else {
+                        ""
+                    },
+            )
+        }
+        add("ffprobe  : ${if (ffprobe != null) ffprobe.path else probeLabel}")
+    }
+
+    /** Why ffmpeg was skipped in fastconv-only mode, for the report's mode line. */
+    private fun ffmpegSkipReason(mode: BenchmarkMode, lookup: FfmpegLookup): String? {
+        if (mode != BenchmarkMode.FASTCONV_ONLY) return null
+        val primary = lookup.primaryStatus ?: return "no ffmpeg detected"
+        return if (primary.valid) "disabled by the user" else "${primary.path}: ${primary.detail}"
+    }
 
     private fun sourceLabel(source: FfmpegSource): String = when (source) {
         FfmpegSource.USER_INPUT -> "typed path"
@@ -383,25 +482,20 @@ class BenchmarkViewModel(
         "unavailable: ${failure.message}"
     }
 
-    private suspend fun ffmpegVersionLabel(tool: FfmpegTool): String {
-        val result = try {
-            FfmpegProcess(tool.path).run(listOf("-version"))
-        } catch (failure: BenchmarkToolException) {
-            return "${tool.path} (version unavailable: ${failure.message})"
+    private fun reportNotes(probeLabel: String, mode: BenchmarkMode): List<String> = buildList {
+        add("Timing wraps only the contender call (System.nanoTime); fixture generation, validation and ffmpeg -version are outside it.")
+        add("Fixtures are emulator-sized versions of xtask/src/fixtures.rs (512x384 stills, 2 s audio, 320x240/2 s video, 3 frames); the desktop suite uses 4K batches - the sizes differ deliberately.")
+        add("Preset/fairness pairs mirror the head-to-head suite in xtask/src/bench.rs; see apps/android/README.md for the per-preset mapping.")
+        add("fastconv runs go through the same process-wide native pipeline mutex as normal conversions, one at a time.")
+        add("Animated outputs are validated on dimensions and size only; frame timing is not validated (decoder support varies).")
+        add("Durations were probed with $probeLabel.")
+        if (mode == BenchmarkMode.FASTCONV_ONLY) {
+            add(
+                "fastconv-only mode: the ffmpeg contender was not run, so there is no speedup and no cross-contender PSNR/exactness check; " +
+                    "detection (-version), fixture generation and media probing may still invoke ffmpeg/ffprobe. The validation list records the skip explicitly.",
+            )
         }
-        if (!result.succeeded) return "${tool.path} (version unavailable: exit ${result.exitCode})"
-        return result.output.lineSequence().firstOrNull { it.startsWith("ffmpeg version") }
-            ?: result.output.lineSequence().firstOrNull().orEmpty()
     }
-
-    private fun reportNotes(probeLabel: String): List<String> = listOf(
-        "Timing wraps only the contender call (System.nanoTime); fixture generation, validation and ffmpeg -version are outside it.",
-        "Fixtures are emulator-sized versions of xtask/src/fixtures.rs (512x384 stills, 2 s audio, 320x240/2 s video, 3 frames); the desktop suite uses 4K batches - the sizes differ deliberately.",
-        "Preset/fairness pairs mirror the head-to-head suite in xtask/src/bench.rs; see apps/android/README.md for the per-preset mapping.",
-        "fastconv runs go through the same process-wide native pipeline mutex as normal conversions, one at a time.",
-        "Animated outputs are validated on dimensions and size only; frame timing is not validated (decoder support varies).",
-        "Durations were probed with $probeLabel.",
-    )
 
     override fun onCleared() {
         // Leaving the screen must also stop an in-flight native run: the

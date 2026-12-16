@@ -1,10 +1,12 @@
 package com.fastconv.android.ui.benchmark
 
 import android.content.Context
+import android.os.Build
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -15,18 +17,237 @@ enum class FfmpegSource { USER_INPUT, BUNDLED_LIB, TMP }
 /** A located executable plus its provenance. */
 data class FfmpegTool(val path: String, val source: FfmpegSource)
 
+/**
+ * Why one candidate path is or is not usable. Sealed so the setup card and the
+ * run gating have to handle every state instead of a nullable tool; the data
+ * variants keep the offending detail (and version line when one was read) for
+ * the UI and the report.
+ */
+sealed interface FfmpegSetupState {
+    /** Human-readable explanation; the debug UI shows it verbatim like the report. */
+    val detail: String
+
+    /** First "ffmpeg version ..." line when the probe produced one. */
+    val versionLine: String?
+
+    /** Probe passed: a file, executable, matching ABI and a real `ffmpeg -version` line. */
+    data class Valid(override val versionLine: String) : FfmpegSetupState {
+        override val detail: String get() = versionLine
+    }
+
+    /** No file at the path (missing, or a directory). */
+    data class NotFound(override val detail: String) : FfmpegSetupState {
+        override val versionLine: String? get() = null
+    }
+
+    /** A file, but the process could not exec it. */
+    data class NotExecutable(override val detail: String) : FfmpegSetupState {
+        override val versionLine: String? get() = null
+    }
+
+    /** ELF header unreadable, not ELF, or an ABI the device does not support. */
+    data class WrongAbi(override val detail: String) : FfmpegSetupState {
+        override val versionLine: String? get() = null
+    }
+
+    /** Executable with the right ABI, but `ffmpeg -version` failed or printed no version. */
+    data class VersionFailed(
+        override val detail: String,
+        override val versionLine: String? = null,
+    ) : FfmpegSetupState
+}
+
+/** One searched candidate with its verdict; the UI can explain every rejected path. */
+data class FfmpegCandidateStatus(
+    val candidate: FfmpegCandidate,
+    val state: FfmpegSetupState,
+) {
+    val path: String get() = candidate.path
+    val source: FfmpegSource get() = candidate.source
+    val detail: String get() = state.detail
+    val versionLine: String? get() = state.versionLine
+    val valid: Boolean get() = state is FfmpegSetupState.Valid
+}
+
 /** Result of the documented search; [tool] null means "blocking error card". */
 data class FfmpegLookup(
     val tool: FfmpegTool?,
     val ffprobe: FfmpegTool?,
     val notes: List<String>,
-)
+    /** Every searched candidate with why it was accepted or rejected. */
+    val candidateStatuses: List<FfmpegCandidateStatus> = emptyList(),
+) {
+    /** The accepted candidate, if any. */
+    val validStatus: FfmpegCandidateStatus? get() = candidateStatuses.firstOrNull { it.valid }
+
+    /**
+     * The state the setup card explains: the accepted tool, else the typed
+     * path (that is what the user can fix), else the first searched candidate.
+     */
+    val primaryStatus: FfmpegCandidateStatus?
+        get() = validStatus
+            ?: candidateStatuses.firstOrNull { it.source == FfmpegSource.USER_INPUT }
+            ?: candidateStatuses.firstOrNull()
+}
+
+/** What the ELF header says about the binary's ABI; pure so it is host-JVM tested. */
+sealed interface ElfAbiResult {
+    /** e_machine mapped to an Android ABI name. */
+    data class Known(val abi: String, val machine: Int) : ElfAbiResult
+
+    data class UnknownMachine(val machine: Int) : ElfAbiResult
+
+    data object NotElf : ElfAbiResult
+
+    data object TooShort : ElfAbiResult
+
+    /** Big-endian ELF: every Android ABI is little-endian, so e_machine is not byte-swapped. */
+    data object UnsupportedEndianness : ElfAbiResult
+
+    data class Unreadable(val message: String) : ElfAbiResult
+}
+
+/**
+ * Minimal ELF ABI reader: magic 0x7F "ELF", then e_machine (u16 at offset 18).
+ *
+ * Android ABIs are little-endian, so e_machine is decoded little-endian and a
+ * big-endian ELF (EI_DATA != 1) is rejected instead of being misread.
+ */
+object ElfAbi {
+    const val EI_DATA_OFFSET: Int = 5
+    const val ELF_DATA_LITTLE_ENDIAN: Int = 1
+    const val E_MACHINE_OFFSET: Int = 18
+    const val MIN_HEADER_BYTES: Int = E_MACHINE_OFFSET + 2
+    const val EM_ARM64: Int = 0xB7
+    const val EM_X86_64: Int = 0x3E
+    const val EM_ARM: Int = 0x28
+    const val EM_386: Int = 0x03
+
+    private const val MAGIC_0 = 0x7F
+    private const val MAGIC_1 = 0x45 // 'E'
+    private const val MAGIC_2 = 0x4C // 'L'
+    private const val MAGIC_3 = 0x46 // 'F'
+
+    /** Android ABI name for an ELF e_machine value, or null when it is not one. */
+    fun abiName(machine: Int): String? = when (machine) {
+        EM_ARM64 -> "arm64-v8a"
+        EM_X86_64 -> "x86_64"
+        EM_ARM -> "armeabi-v7a"
+        EM_386 -> "x86"
+        else -> null
+    }
+
+    fun parse(header: ByteArray): ElfAbiResult {
+        val magic = header.size >= 4 &&
+            header[0].toInt() and 0xFF == MAGIC_0 &&
+            header[1].toInt() and 0xFF == MAGIC_1 &&
+            header[2].toInt() and 0xFF == MAGIC_2 &&
+            header[3].toInt() and 0xFF == MAGIC_3
+        if (!magic) return ElfAbiResult.NotElf
+        if (header.size < MIN_HEADER_BYTES) return ElfAbiResult.TooShort
+        if (header[EI_DATA_OFFSET].toInt() and 0xFF != ELF_DATA_LITTLE_ENDIAN) {
+            return ElfAbiResult.UnsupportedEndianness
+        }
+        val machine = (header[E_MACHINE_OFFSET].toInt() and 0xFF) or
+            ((header[E_MACHINE_OFFSET + 1].toInt() and 0xFF) shl 8)
+        val abi = abiName(machine) ?: return ElfAbiResult.UnknownMachine(machine)
+        return ElfAbiResult.Known(abi, machine)
+    }
+}
+
+/** Outcome of `ffmpeg -version`, modelled so [FfmpegDetection] stays pure. */
+sealed interface FfmpegVersionProbe {
+    data class Success(val output: String) : FfmpegVersionProbe
+
+    data class Failed(val exitCode: Int, val output: String) : FfmpegVersionProbe
+
+    data class TimedOut(val output: String) : FfmpegVersionProbe
+
+    /** The process could not start (missing, not executable, exec format error, ...). */
+    data class Threw(val message: String) : FfmpegVersionProbe
+}
+
+/**
+ * Pure mapping from what was observed on device to an [FfmpegSetupState].
+ *
+ * The production [FfmpegLocator] does the I/O (file checks, ELF header,
+ * `--version` probe); every decision is made here so the whole state machine is
+ * unit-tested on the host JVM without Android framework classes.
+ */
+object FfmpegDetection {
+    const val VERSION_MARKER: String = "ffmpeg version"
+
+    fun classify(
+        exists: Boolean,
+        executable: Boolean,
+        elfAbi: ElfAbiResult?,
+        versionResult: FfmpegVersionProbe?,
+        supportedAbis: List<String>,
+    ): FfmpegSetupState {
+        if (!exists) return FfmpegSetupState.NotFound("no file at this path")
+        if (!executable) {
+            return FfmpegSetupState.NotExecutable("file exists but is not executable (chmod 755?)")
+        }
+        val expected = abiLabel(supportedAbis)
+        when (elfAbi) {
+            null -> return FfmpegSetupState.WrongAbi("could not inspect the ELF header; device needs $expected")
+            ElfAbiResult.NotElf -> return FfmpegSetupState.WrongAbi("not an ELF binary; device needs $expected")
+            ElfAbiResult.TooShort ->
+                return FfmpegSetupState.WrongAbi("ELF header too short to read the ABI; device needs $expected")
+            ElfAbiResult.UnsupportedEndianness ->
+                return FfmpegSetupState.WrongAbi(
+                    "big-endian ELF; Android ABIs are little-endian, device needs $expected",
+                )
+            is ElfAbiResult.Unreadable ->
+                return FfmpegSetupState.WrongAbi("cannot read the ELF header (${elfAbi.message}); device needs $expected")
+            is ElfAbiResult.UnknownMachine -> return FfmpegSetupState.WrongAbi(
+                "ELF machine 0x${elfAbi.machine.toString(16).uppercase()} is not an Android ABI; device needs $expected",
+            )
+            is ElfAbiResult.Known -> if (elfAbi.abi !in supportedAbis) {
+                return FfmpegSetupState.WrongAbi("binary is ${elfAbi.abi}, device needs $expected")
+            }
+        }
+        return when (versionResult) {
+            null -> FfmpegSetupState.VersionFailed("ffmpeg -version was not probed")
+            is FfmpegVersionProbe.Success -> {
+                val line = versionLine(versionResult.output)
+                if (line == null) {
+                    FfmpegSetupState.VersionFailed("output has no \"$VERSION_MARKER\" line")
+                } else {
+                    FfmpegSetupState.Valid(versionLine = line)
+                }
+            }
+            is FfmpegVersionProbe.Failed -> FfmpegSetupState.VersionFailed(
+                "ffmpeg -version exited with code ${versionResult.exitCode}",
+                versionLine(versionResult.output),
+            )
+            is FfmpegVersionProbe.TimedOut -> FfmpegSetupState.VersionFailed(
+                "ffmpeg -version timed out",
+                versionLine(versionResult.output),
+            )
+            is FfmpegVersionProbe.Threw ->
+                FfmpegSetupState.VersionFailed("ffmpeg -version could not run: ${versionResult.message}")
+        }
+    }
+
+    /** First line containing the version marker; the UI and report show it verbatim. */
+    fun versionLine(output: String): String? =
+        output.lineSequence().firstOrNull { it.contains(VERSION_MARKER) }?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** "arm64-v8a/armeabi-v7a" for a device's supported ABIs; used in every ABI detail. */
+    fun abiLabel(supportedAbis: List<String>): String =
+        if (supportedAbis.isEmpty()) "an unknown ABI" else supportedAbis.joinToString("/")
+
+    /** First valid candidate wins; every candidate keeps its verdict. */
+    fun firstValid(statuses: List<FfmpegCandidateStatus>): FfmpegTool? =
+        statuses.firstOrNull { it.valid }?.let { FfmpegTool(it.path, it.source) }
+}
 
 /** Thrown when a tool process cannot start or is killed by the timeout. */
 class BenchmarkToolException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /**
- * Documented ffmpeg search order, first executable hit wins:
+ * Documented ffmpeg search order, first valid hit wins:
  * (a) the path typed on the benchmark screen, (b) a bundled debug binary in
  * the app's native library directory (`jniLibs/<abi>/libffmpeg.so`), (c)
  * `/data/local/tmp/ffmpeg`. Only the native library directory is guaranteed
@@ -66,20 +287,100 @@ data class FfmpegCandidate(val path: String, val source: FfmpegSource)
  */
 class FfmpegLocator(private val context: Context) {
 
-    fun locate(userPath: String?): FfmpegLookup {
+    /**
+     * Locates a usable ffmpeg. Suspend so the `-version` probe stays in the
+     * caller's cancellation context; callers run it on Dispatchers.IO.
+     */
+    suspend fun locate(userPath: String?): FfmpegLookup {
         val notes = mutableListOf<String>()
         val candidates = FfmpegSearchOrder.candidates(
             userPath = userPath,
             nativeLibPath = bundledFfmpegPath(),
         )
-        val tool = candidates
-            .firstOrNull { isExecutableFile(it.path) }
-            ?.let { FfmpegTool(it.path, it.source) }
+        // Search order is authoritative: stop after the first VALID candidate so
+        // locate() costs at most one version probe. Rejected entries stay recorded.
+        val statuses = buildList {
+            for (candidate in candidates) {
+                val status = FfmpegCandidateStatus(candidate, inspect(candidate.path))
+                add(status)
+                if (status.valid) break
+            }
+        }
+        val tool = FfmpegDetection.firstValid(statuses)
         val ffprobe = tool?.let { probeBeside(it) }
         if (tool == null) {
-            notes += "no executable ffmpeg found in: ${candidates.joinToString(", ") { it.path }}"
+            notes += "no usable ffmpeg found in: ${candidates.joinToString(", ") { it.path }}"
+            statuses.forEach { notes += "${it.path} [${it.source}]: ${it.detail}" }
         }
-        return FfmpegLookup(tool = tool, ffprobe = ffprobe, notes = notes)
+        return FfmpegLookup(tool = tool, ffprobe = ffprobe, notes = notes, candidateStatuses = statuses)
+    }
+
+    /**
+     * I/O for one candidate; the verdict itself is [FfmpegDetection.classify].
+     * The version probe only runs once the cheap gates (file, exec bit, ABI)
+     * passed - spawning a binary the kernel would reject is pointless.
+     */
+    private suspend fun inspect(path: String): FfmpegSetupState {
+        val file = File(path)
+        val exists = file.isFile
+        val executable = exists && file.canExecute()
+        val elf = if (exists) readElf(file) else null
+        val abis = supportedAbis()
+        val probe = if (executable && elf is ElfAbiResult.Known && elf.abi in abis) {
+            probeVersion(path)
+        } else {
+            null
+        }
+        return FfmpegDetection.classify(
+            exists = exists,
+            executable = executable,
+            elfAbi = elf,
+            versionResult = probe,
+            supportedAbis = abis,
+        )
+    }
+
+    private fun supportedAbis(): List<String> = Build.SUPPORTED_ABIS.toList()
+
+    private fun readElf(file: File): ElfAbiResult = try {
+        file.inputStream().use { stream ->
+            val header = ByteArray(ELF_HEADER_BYTES)
+            var total = 0
+            // InputStream.read may return fewer bytes than requested; a short
+            // read would misclassify a valid ELF as TooShort.
+            while (total < header.size) {
+                val read = stream.read(header, total, header.size - total)
+                if (read < 0) break
+                total += read
+            }
+            ElfAbi.parse(header.copyOf(total))
+        }
+    } catch (failure: IOException) {
+        ElfAbiResult.Unreadable(failure.message ?: failure.toString())
+    }
+
+    /**
+     * Runs `ffmpeg -version` with a short timeout in the caller's context, so
+     * cancelling the benchmark interrupts the wait and destroys the child.
+     */
+    private suspend fun probeVersion(path: String): FfmpegVersionProbe {
+        val result = try {
+            FfmpegProcess(path, VERSION_TIMEOUT_MS, outputRetention = OutputRetention.HEAD)
+                .run(listOf("-version"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: BenchmarkToolException) {
+            return FfmpegVersionProbe.Threw(failure.message ?: failure.toString())
+        } catch (failure: Exception) {
+            // Any other throw (e.g. SecurityException from ProcessBuilder) is
+            // still a probe verdict shown in the card, never a silent crash.
+            return FfmpegVersionProbe.Threw(failure.message ?: failure.toString())
+        }
+        return when {
+            result.timedOut -> FfmpegVersionProbe.TimedOut(result.output)
+            result.exitCode != 0 -> FfmpegVersionProbe.Failed(result.exitCode, result.output)
+            else -> FfmpegVersionProbe.Success(result.output)
+        }
     }
 
     /** `nativeLibraryDir/libffmpeg.so`, or null when the platform did not extract libs. */
@@ -103,12 +404,22 @@ class FfmpegLocator(private val context: Context) {
         val file = File(path)
         return file.isFile && file.canExecute()
     }
+
+    companion object {
+        /** `-version` answers instantly or not at all; 10 s keeps a hung binary from freezing the screen. */
+        const val VERSION_TIMEOUT_MS: Long = 10_000L
+
+        private const val ELF_HEADER_BYTES = 64
+    }
 }
 
 /** Exit status and capped merged output of one ffmpeg invocation. */
 data class FfmpegResult(val exitCode: Int, val output: String, val timedOut: Boolean) {
     val succeeded: Boolean get() = exitCode == 0 && !timedOut
 }
+
+/** Which end of an over-long process output survives the cap: the head (version) or the tail (errors). */
+enum class OutputRetention { HEAD, TAIL }
 
 /**
  * Runs ffmpeg through [ProcessBuilder] with an argv list (never a shell
@@ -118,6 +429,7 @@ data class FfmpegResult(val exitCode: Int, val output: String, val timedOut: Boo
 class FfmpegProcess(
     private val binary: String,
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    private val outputRetention: OutputRetention = OutputRetention.TAIL,
 ) {
 
     suspend fun run(args: List<String>): FfmpegResult = withContext(Dispatchers.IO) {
@@ -129,18 +441,31 @@ class FfmpegProcess(
             throw BenchmarkToolException("could not start $binary: ${failure.message}", failure)
         }
         try {
-            // The drainer keeps only a bounded tail, and every read/write of it
-            // is synchronized: a drainer that outlives the join must never be
-            // read concurrently (StringBuilder is not thread-safe).
+            // The drainer keeps only a bounded output window, and every
+            // read/write of it is synchronized: a drainer that outlives the
+            // join must never be read concurrently (StringBuilder is not
+            // thread-safe).
             val output = StringBuilder()
             val outputLock = Any()
             val drainer = thread(name = "benchmark-ffmpeg-drainer", isDaemon = true) {
                 process.inputStream.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
                         synchronized(outputLock) {
-                            output.appendLine(line)
-                            val excess = output.length - MAX_OUTPUT_CHARS
-                            if (excess > 0) output.delete(0, excess)
+                            when (outputRetention) {
+                                // Version probes need the first lines
+                                // (ffmpeg prints its version before the build
+                                // configuration); diagnostics need the last.
+                                OutputRetention.HEAD -> {
+                                    val room = MAX_OUTPUT_CHARS - output.length
+                                    if (room > 0) output.appendLine(line.take(room))
+                                }
+
+                                OutputRetention.TAIL -> {
+                                    output.appendLine(line)
+                                    val excess = output.length - MAX_OUTPUT_CHARS
+                                    if (excess > 0) output.delete(0, excess)
+                                }
+                            }
                         }
                     }
                 }

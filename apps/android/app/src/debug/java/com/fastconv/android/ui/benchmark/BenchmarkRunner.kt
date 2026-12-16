@@ -12,7 +12,12 @@ import uniffi.fastconv_ffi.FfiResourceBudget
 /** Both contenders' measured repeats plus the order they actually ran in. */
 data class SessionRuns(
     val fastconv: EngineRun,
-    val ffmpeg: EngineRun,
+    /**
+     * Null when the mode skipped ffmpeg; a failed ffmpeg is a non-null run
+     * with [EngineRun.failure] set - "skipped" and "tried and failed" never
+     * collapse into the same value.
+     */
+    val ffmpeg: EngineRun?,
     val plan: List<PlannedRun>,
 )
 
@@ -45,8 +50,17 @@ class BenchmarkRunner(
         onRun: (engine: EngineKind, completed: Int, total: Int) -> Unit,
         onNativeProgress: (completed: ULong, total: ULong?) -> Unit,
         isCancelled: () -> Boolean,
+        mode: BenchmarkMode = BenchmarkMode.COMPARISON,
     ): SessionRuns {
-        val plan = BenchmarkRunOrder.interleaved(warmup, repeats)
+        val includeFfmpeg = mode == BenchmarkMode.COMPARISON
+        // The ViewModel gates Run, so comparison without a tool is a caller bug,
+        // not a runtime condition to paper over with a fake failure.
+        require(!includeFfmpeg || ffmpeg != null) { "comparison mode needs an ffmpeg tool" }
+        val plan = if (includeFfmpeg) {
+            BenchmarkRunOrder.interleaved(warmup, repeats)
+        } else {
+            BenchmarkRunOrder.fastconvOnly(warmup, repeats)
+        }
         val perEngineTotal = warmup + repeats
         val samples = mapOf(
             EngineKind.FASTCONV to mutableListOf<Double>(),
@@ -55,9 +69,9 @@ class BenchmarkRunner(
         val completed = mutableMapOf(EngineKind.FASTCONV to 0, EngineKind.FFMPEG to 0)
         val lastOutput = mutableMapOf<EngineKind, File>()
         var fastconvFailure: String? = null
-        var ffmpegFailure: String? = if (ffmpeg == null) "ffmpeg not found" else null
+        var ffmpegFailure: String? = null
         var ffmpegTail: String? = null
-        val process = ffmpeg?.let { FfmpegProcess(it.path, timeoutMs) }
+        val process = if (includeFfmpeg) FfmpegProcess(requireNotNull(ffmpeg).path, timeoutMs) else null
         val ffmpegInputs = fixture.ffmpegPattern?.let { listOf(it) }
             ?: fixture.inputs.map { it.absolutePath }
 
@@ -149,7 +163,7 @@ class BenchmarkRunner(
         )
         return SessionRuns(
             fastconv = outcome(EngineKind.FASTCONV, fastconvFailure),
-            ffmpeg = outcome(EngineKind.FFMPEG, ffmpegFailure, ffmpegTail),
+            ffmpeg = if (includeFfmpeg) outcome(EngineKind.FFMPEG, ffmpegFailure, ffmpegTail) else null,
             plan = plan,
         )
     }

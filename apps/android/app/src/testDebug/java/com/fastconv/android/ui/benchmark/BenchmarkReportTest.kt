@@ -70,6 +70,34 @@ class BenchmarkReportTest {
     }
 
     @Test
+    fun fastconvOnlyReportLabelsTheSkippedComparison() {
+        val input = sampleInput().copy(
+            ffmpegArgv = null,
+            speedup = null,
+            rows = listOf(
+                EngineReportRow(
+                    engineLabel = "fastconv",
+                    toolLabel = "profile all-codecs",
+                    stats = TimingStats.of(listOf(100.0)),
+                    outputBytes = 2048,
+                    validationPassed = true,
+                ),
+            ),
+            checks = listOf(
+                ValidationCheck(
+                    "ffmpeg comparison skipped (fastconv-only mode)",
+                    passed = true,
+                    detail = "no PSNR/exactness cross-checks without an ffmpeg output",
+                ),
+            ),
+        )
+        val report = BenchmarkReport.format(input)
+        assertTrue(report.contains("ffmpeg       : skipped (fastconv-only mode)"))
+        assertTrue(report.contains("speedup      : n/a"))
+        assertTrue(report.contains("[PASS] ffmpeg comparison skipped (fastconv-only mode)"))
+    }
+
+    @Test
     fun missingStatsRenderAsNaInsteadOfCrashing() {
         val input = sampleInput().copy(
             rows = listOf(
