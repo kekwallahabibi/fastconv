@@ -73,7 +73,11 @@ impl<W: Write> PacketWriter<W> {
     ///
     /// # Errors
     ///
-    /// Propagates any error from the underlying writer.
+    /// Propagates any error from the underlying writer. After such an error the
+    /// writer is unusable: part of a page may already have been written, so the
+    /// caller must discard the output written so far and restart with a fresh
+    /// writer over clean output. Further calls return
+    /// [`io::ErrorKind::InvalidInput`].
     pub fn write_packet(
         &mut self,
         data: &[u8],
@@ -426,39 +430,45 @@ mod tests {
 
     #[test]
     fn ogg_rejects_writes_after_a_failed_page() {
+        /// Accepts `accept` bytes, then fails every write.
         struct Flaky {
             bytes: Vec<u8>,
-            fail: bool,
+            accept: usize,
         }
         impl io::Write for Flaky {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                if self.fail {
+                if self.accept == 0 {
                     return Err(io::Error::other("disk full"));
                 }
-                self.bytes.extend_from_slice(data);
-                Ok(data.len())
+                let take = data.len().min(self.accept);
+                self.bytes.extend_from_slice(&data[..take]);
+                self.accept -= take;
+                Ok(take)
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
 
+        // The header fits, the segment table write fails: part of the page is
+        // already in the sink.
         let mut writer = PacketWriter::new(Flaky {
             bytes: Vec::new(),
-            fail: true,
+            accept: HEADER_BYTES,
         });
         assert!(
             writer
                 .write_packet(&[1], 1, PacketWriteEndInfo::EndPage, 0)
                 .is_err()
         );
-        // Part of the page may have reached the sink, so the writer must refuse
-        // further packets instead of retrying with stale state.
-        writer.writer.fail = false;
+        assert_eq!(writer.writer.bytes.len(), HEADER_BYTES, "header written");
+        // The writer must refuse further packets and write nothing more.
+        writer.writer.accept = usize::MAX;
         assert!(matches!(
             writer.write_packet(&[2], 1, PacketWriteEndInfo::EndPage, 0),
             Err(error) if error.kind() == io::ErrorKind::InvalidInput
         ));
+        assert_eq!(writer.writer.bytes.len(), HEADER_BYTES, "no more output");
     }
 
     #[test]
