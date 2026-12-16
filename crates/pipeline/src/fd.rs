@@ -944,13 +944,13 @@ mod tests {
         let label_path = temp_path("audio-label.wav");
         let output_path = temp_path("audio-out.wav");
         {
-            let mut writer = hound::WavWriter::create(
+            let mut writer = fc_wav::WavWriter::create(
                 &input_path,
-                hound::WavSpec {
+                fc_wav::WavSpec {
                     channels: 1,
                     sample_rate: 8_000,
                     bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
+                    sample_format: fc_wav::SampleFormat::Int,
                 },
             )
             .map_err(|err| PipelineError::EncodeFailed {
@@ -1023,13 +1023,13 @@ mod tests {
         let output_path = temp_path("audio-budget-out.wav");
         let sentinel = b"keep this document";
         {
-            let mut writer = hound::WavWriter::create(
+            let mut writer = fc_wav::WavWriter::create(
                 &input_path,
-                hound::WavSpec {
+                fc_wav::WavSpec {
                     channels: 1,
                     sample_rate: 8_000,
                     bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
+                    sample_format: fc_wav::SampleFormat::Int,
                 },
             )
             .map_err(|err| PipelineError::EncodeFailed {
@@ -1557,13 +1557,13 @@ mod tests {
         let label_path = temp_path("filtered-audio-label.wav");
         let output_path = temp_path("filtered-audio-out.wav");
         {
-            let mut writer = hound::WavWriter::create(
+            let mut writer = fc_wav::WavWriter::create(
                 &input_path,
-                hound::WavSpec {
+                fc_wav::WavSpec {
                     channels: 1,
                     sample_rate: 8_000,
                     bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
+                    sample_format: fc_wav::SampleFormat::Int,
                 },
             )
             .map_err(|err| PipelineError::EncodeFailed {
@@ -1621,7 +1621,7 @@ mod tests {
         execute_audio_fd_with_filter(&mut input, &output, &request, &HalveFilter, &context)?;
         drop(output);
         let mut reader =
-            hound::WavReader::open(&output_path).map_err(|err| PipelineError::DecodeFailed {
+            fc_wav::WavReader::open(&output_path).map_err(|err| PipelineError::DecodeFailed {
                 path: output_path.clone(),
                 reason: err.to_string(),
             })?;
@@ -1685,13 +1685,13 @@ mod tests {
     }
 
     fn write_test_wav(path: &Path, channels: u16, frames: usize) -> Result<(), PipelineError> {
-        let mut writer = hound::WavWriter::create(
+        let mut writer = fc_wav::WavWriter::create(
             path,
-            hound::WavSpec {
+            fc_wav::WavSpec {
                 channels,
                 sample_rate: 8_000,
                 bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
+                sample_format: fc_wav::SampleFormat::Int,
             },
         )
         .map_err(|err| PipelineError::EncodeFailed {
@@ -1714,7 +1714,8 @@ mod tests {
             .map_err(|err| PipelineError::EncodeFailed {
                 path: path.to_path_buf(),
                 reason: err.to_string(),
-            })
+            })?;
+        Ok(())
     }
 
     fn channel_override_options(channels: u16) -> Result<AudioEncodingOptions, PipelineError> {
@@ -1736,7 +1737,7 @@ mod tests {
         input_channels: u16,
         options: AudioEncodingOptions,
         filter: &ExpectChannelsFilter,
-    ) -> Result<(hound::WavSpec, usize), PipelineError> {
+    ) -> Result<(fc_wav::WavSpec, usize), PipelineError> {
         let input_path = temp_path(&format!("{name}-in.wav"));
         let label_path = temp_path(&format!("{name}-label.wav"));
         let output_path = temp_path(&format!("{name}-out.wav"));
@@ -1776,7 +1777,7 @@ mod tests {
         execute_audio_fd_with_filter(&mut input, &output, &request, filter, &context)?;
         drop(output);
         let mut reader =
-            hound::WavReader::open(&output_path).map_err(|err| PipelineError::DecodeFailed {
+            fc_wav::WavReader::open(&output_path).map_err(|err| PipelineError::DecodeFailed {
                 path: output_path.clone(),
                 reason: err.to_string(),
             })?;

@@ -44,7 +44,7 @@ Profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`. Al
 | Area | Versions |
 | :--- | :--- |
 | Image | `png 0.18`, `zune-jpeg 0.5.16-rc3`, `zenwebp 0.4.6`, `tiff 0.11.3`, `jxl 0.8.0`, `jixel 0.5.14`, `zenavif 0.1.6`, `zenavif-parse 0.6.2`, `gif 0.14.2`, `ico 0.6.0`, `rav1e 0.8.1`, `avif-serialize 0.8.9`, `jpeg-encoder 0.7.1`, `heifer 0.10.2` (CPU HEIC) |
-| Audio | `flacenc 0.5.1`, `hound 3.5.1`, `opus-pure 0.2.6`, `vorbis-enc 0.1.1`, `rusty_mp3 1.2.2`, `rusty_aac 2.3.0`, `alac-encoder 0.3.0`, `symphonia 0.6.1`, `rubato 5.1.0`, `ogg 0.9.2` |
+| Audio | `flacenc 0.5.1`, `fc-wav (workspace)`, `opus-pure 0.2.6`, `vorbis-enc 0.1.1`, `rusty_mp3 1.2.2`, `rusty_aac 2.3.0`, `alac-encoder 0.3.0`, `symphonia 0.6.1`, `rubato 5.1.0`, `ogg 0.9.2` |
 | Video | `rusty_h264 0.17.4`, `rusty_h265 0.8.0` (+ `rusty_h265-accel 0.8.0`), `rav1d-safe 0.6.0` (plus transitive `0.5.7` via `zenavif 0.1.6`), `rusty_vp9 0.3.0`, `containr 0.1.1`, `yuv 0.8.21` |
 | GPU / misc | `cudarc 0.16` (pinned: `nvidia-video-codec-sdk 0.4` exposes `Arc<CudaContext>` from cudarc 0.16 in its public API), `libloading 0.8`, `nvidia-video-codec-sdk 0.4` (nvenc feature only), `serde`/`serde_json 1`; no `wgpu` |
 | Resize / temporal / audio-speed / misc | `fast_image_resize 6.2.0` (SIMD convolution resizer in `fastconv-filters`; reusable per-worker scratch, 512 MiB cap); native `TemporalFrameClock` (exact `u128` rational timeline, O(1) state) with domain `SpeedFactor`/`TargetFps`/`FpsMode`/`TemporalFilter`; streaming WSOLA preserve-pitch filter + `rubato 5.1.0` resample path with domain `AudioSpeedMode`/`SpeedFactor` |

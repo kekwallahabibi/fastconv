@@ -11271,7 +11271,7 @@ mod tests {
         channels: u16,
         frames: usize,
     ) -> Result<AudioStreamInfo, PipelineError> {
-        use hound::{SampleFormat, WavSpec, WavWriter};
+        use fc_wav::{SampleFormat, WavSpec, WavWriter};
         let spec = WavSpec {
             channels,
             sample_rate: rate,

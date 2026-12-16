@@ -8,6 +8,7 @@ members = [
     "crates/cli",
     "crates/filters",
     "crates/fx-cli",
+    "crates/deps/fc-wav",
     "xtask",
 ]
 
@@ -28,6 +29,7 @@ fastconv-domain = { path = "crates/domain" }
 fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }
 fastconv-pipeline = { path = "crates/pipeline" }
+fc-wav = { path = "crates/deps/fc-wav" }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
@@ -36,7 +38,6 @@ flacenc = { version = "0.5.1", default-features = false }
 # No `encoder` feature here: `img-heic-dec` pulls heifer without the HEVC
 # encoder; `img-heic-enc` opts into `heifer/encoder` explicitly.
 heifer = { version = "0.10.2", default-features = false }
-hound = "3.5.1"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 # JPEG XL decode is the pure-Rust `jxl` (jxl-rs) port; encode is the pure-Rust
 # Decode keeps AVX2/SSE4.2/NEON at full speed; drop unused AVX-512/WASM SIMD.
