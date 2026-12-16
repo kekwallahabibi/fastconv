@@ -532,6 +532,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_block_align_not_divisible_by_channels() {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1_u16.to_le_bytes());
+        fmt.extend_from_slice(&2_u16.to_le_bytes());
+        fmt.extend_from_slice(&8_000_u32.to_le_bytes());
+        fmt.extend_from_slice(&24_000_u32.to_le_bytes());
+        fmt.extend_from_slice(&3_u16.to_le_bytes());
+        fmt.extend_from_slice(&8_u16.to_le_bytes());
+        let bytes = riff(&[(b"fmt ", &fmt), (b"data", &[0, 0, 0])]);
+        assert!(matches!(
+            WavReader::new(Cursor::new(&bytes)),
+            Err(Error::InvalidChunk(_))
+        ));
+    }
+
+    #[test]
     fn rejects_unfinished_frames_on_finalize() -> Result<(), Error> {
         let mut stereo = spec(16, SampleFormat::Int);
         stereo.channels = 2;

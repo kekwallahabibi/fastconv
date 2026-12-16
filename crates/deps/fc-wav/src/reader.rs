@@ -209,6 +209,11 @@ fn parse_format<R: Read + Seek>(
     if channels == 0 {
         return Err(Error::InvalidHeader("file contains zero channels"));
     }
+    if block_align % channels != 0 {
+        return Err(Error::InvalidChunk(
+            "block align is not a multiple of the channel count",
+        ));
+    }
     // The container width can exceed the valid bits (24 bits in four bytes).
     let bytes_per_sample = block_align / channels;
     if bytes_per_sample == 0 || u32::from(bits) > u32::from(bytes_per_sample) * 8 {
