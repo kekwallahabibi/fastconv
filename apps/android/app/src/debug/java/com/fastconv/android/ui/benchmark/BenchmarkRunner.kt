@@ -76,6 +76,10 @@ class BenchmarkRunner(
             if (!perRunDir.mkdirs()) throw IllegalStateException("cannot create per-run directory: $perRunDir")
             val output = File(perRunDir, "out.${preset.outputExtension}")
 
+            // Announce the contender before it runs: the UI's active phase (and
+            // its native-progress guard) must name the engine that is working,
+            // not the one that just finished.
+            onRun(contender, completed.getValue(contender) + 1, perEngineTotal)
             when (contender) {
                 EngineKind.FASTCONV -> {
                     val observer = object : ConversionObserver {
@@ -133,7 +137,6 @@ class BenchmarkRunner(
                 }
             }
             completed[contender] = completed.getValue(contender) + 1
-            onRun(contender, completed.getValue(contender), perEngineTotal)
         }
 
         fun outcome(contender: EngineKind, failure: String?, tail: String? = null) = EngineRun(

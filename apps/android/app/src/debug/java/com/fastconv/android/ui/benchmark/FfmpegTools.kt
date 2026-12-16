@@ -1,12 +1,8 @@
 package com.fastconv.android.ui.benchmark
 
 import android.content.Context
-import android.os.Build
 import java.io.File
-import java.io.FileNotFoundException
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardOpenOption
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +10,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 /** Where a located tool came from; every hit is labelled in the UI and report. */
-enum class FfmpegSource { USER_INPUT, DEBUG_ASSET, FILES_DIR, TMP }
+enum class FfmpegSource { USER_INPUT, BUNDLED_LIB, TMP }
 
 /** A located executable plus its provenance. */
 data class FfmpegTool(val path: String, val source: FfmpegSource)
@@ -31,22 +27,25 @@ class BenchmarkToolException(message: String, cause: Throwable? = null) : Except
 
 /**
  * Documented ffmpeg search order, first executable hit wins:
- * (a) the path typed on the benchmark screen, (b) an extracted debug asset
- * (`filesDir/ffmpeg/<abi>/ffmpeg`), (c) `filesDir/ffmpeg/ffmpeg`, (d)
- * `/data/local/tmp/ffmpeg`. Pure so the order is unit-tested.
+ * (a) the path typed on the benchmark screen, (b) a bundled debug binary in
+ * the app's native library directory (`jniLibs/<abi>/libffmpeg.so`), (c)
+ * `/data/local/tmp/ffmpeg`. Only the native library directory is guaranteed
+ * executable by the app on API 29+: files in the app home directory can no
+ * longer be exec'd there. Pure so the order is unit-tested.
  */
 object FfmpegSearchOrder {
     const val TMP_FFMPEG: String = "/data/local/tmp/ffmpeg"
 
+    /** Name of the optional bundled binary inside the native library directory. */
+    const val BUNDLED_FFMPEG: String = "libffmpeg.so"
+
     fun candidates(
         userPath: String?,
-        extractedAssetPath: String?,
-        filesDirPath: String?,
+        nativeLibPath: String?,
         tmpPath: String = TMP_FFMPEG,
     ): List<FfmpegCandidate> = listOfNotNull(
         userPath?.trim()?.takeIf { it.isNotEmpty() }?.let { FfmpegCandidate(it, FfmpegSource.USER_INPUT) },
-        extractedAssetPath?.let { FfmpegCandidate(it, FfmpegSource.DEBUG_ASSET) },
-        filesDirPath?.let { FfmpegCandidate(it, FfmpegSource.FILES_DIR) },
+        nativeLibPath?.let { FfmpegCandidate(it, FfmpegSource.BUNDLED_LIB) },
         FfmpegCandidate(tmpPath, FfmpegSource.TMP),
     )
 }
@@ -54,86 +53,55 @@ object FfmpegSearchOrder {
 data class FfmpegCandidate(val path: String, val source: FfmpegSource)
 
 /**
- * Locates ffmpeg/ffprobe on the device. The debug asset is optional: when
- * `src/debug/assets/ffmpeg/<abi>/ffmpeg` exists it is extracted once into the
- * app files directory and made executable; its absence is not an error, the
- * other search locations still apply (README documents how to add it).
+ * Locates ffmpeg/ffprobe on the device.
+ *
+ * A bundled debug binary is optional: drop it at
+ * `src/debug/jniLibs/<abi>/libffmpeg.so` and the debug manifest's
+ * `extractNativeLibs` makes the platform unpack it into the native library
+ * directory, the one app-owned location Android allows to execute on API 29+.
+ * Nothing is cached in app data, so a rebuilt APK always wins.
+ *
+ * ffprobe is accepted only from the same directory as the selected ffmpeg, so
+ * a probe from another install can never validate this run's outputs.
  */
 class FfmpegLocator(private val context: Context) {
 
     fun locate(userPath: String?): FfmpegLookup {
-        val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
         val notes = mutableListOf<String>()
-        val extracted = extractDebugAsset(abi, notes)
         val candidates = FfmpegSearchOrder.candidates(
             userPath = userPath,
-            extractedAssetPath = extracted,
-            filesDirPath = File(context.filesDir, "ffmpeg/ffmpeg").absolutePath,
+            nativeLibPath = bundledFfmpegPath(),
         )
         val tool = candidates
             .firstOrNull { isExecutableFile(it.path) }
             ?.let { FfmpegTool(it.path, it.source) }
-        val ffprobe = candidates
-            .map { candidate ->
-                FfmpegCandidate(
-                    path = File(File(candidate.path).parentFile, "ffprobe").absolutePath,
-                    source = candidate.source,
-                )
-            }
-            .firstOrNull { isExecutableFile(it.path) }
-            ?.let { FfmpegTool(it.path, it.source) }
+        val ffprobe = tool?.let { probeBeside(it) }
         if (tool == null) {
             notes += "no executable ffmpeg found in: ${candidates.joinToString(", ") { it.path }}"
         }
         return FfmpegLookup(tool = tool, ffprobe = ffprobe, notes = notes)
     }
 
+    /** `nativeLibraryDir/libffmpeg.so`, or null when the platform did not extract libs. */
+    private fun bundledFfmpegPath(): String? {
+        val dir = context.applicationInfo.nativeLibraryDir ?: return null
+        if (dir.isEmpty()) return null
+        return File(dir, FfmpegSearchOrder.BUNDLED_FFMPEG).absolutePath
+    }
+
+    /** ffprobe next to the selected ffmpeg only, plain or `lib`-prefixed. */
+    private fun probeBeside(ffmpeg: FfmpegTool): FfmpegTool? {
+        val dir = File(ffmpeg.path).parentFile ?: return null
+        val probe = listOf("ffprobe", "libffprobe.so")
+            .map { File(dir, it) }
+            .firstOrNull { isExecutableFile(it.absolutePath) }
+            ?: return null
+        return FfmpegTool(probe.absolutePath, ffmpeg.source)
+    }
+
     private fun isExecutableFile(path: String): Boolean {
         val file = File(path)
         return file.isFile && file.canExecute()
-    }
-
-    private fun extractDebugAsset(abi: String, notes: MutableList<String>): String? {
-        val target = File(context.filesDir, "ffmpeg/$abi/ffmpeg")
-        if (target.isFile) {
-            if (!target.canExecute() && !target.setExecutable(true)) {
-                notes += "debug asset ffmpeg is not executable: $target"
-                return null
-            }
-            return target.absolutePath
-        }
-        return try {
-            context.assets.open("ffmpeg/$abi/ffmpeg").use { input ->
-                val parent = target.parentFile
-                if (parent == null || (!parent.isDirectory && !parent.mkdirs())) {
-                    notes += "cannot create asset directory for $target"
-                    return null
-                }
-                // Exclusive staging: never overwrite a partially extracted file.
-                val temp = File(parent, "ffmpeg.tmp")
-                Files.newOutputStream(
-                    temp.toPath(),
-                    StandardOpenOption.CREATE_NEW,
-                    StandardOpenOption.WRITE,
-                ).use { output -> input.copyTo(output) }
-                if (!temp.renameTo(target)) {
-                    temp.delete()
-                    notes += "cannot move extracted ffmpeg into place: $target"
-                    return null
-                }
-            }
-            if (!target.setExecutable(true)) {
-                notes += "extracted ffmpeg is not executable: $target"
-                return null
-            }
-            target.absolutePath
-        } catch (missing: FileNotFoundException) {
-            // Optional asset: the other search locations still apply.
-            null
-        } catch (failure: IOException) {
-            notes += "debug ffmpeg asset extraction failed: ${failure.message}"
-            null
-        }
     }
 }
 

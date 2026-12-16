@@ -6,44 +6,39 @@ import org.junit.Test
 
 class FfmpegSearchOrderTest {
 
+    private val bundled = "/data/app/~~x/com.fastconv.Fastconv-y/lib/x86_64/libffmpeg.so"
+
     @Test
-    fun searchOrderIsUserThenAssetThenFilesThenTmp() {
+    fun searchOrderIsUserThenBundledThenTmp() {
         val candidates = FfmpegSearchOrder.candidates(
             userPath = "/custom/ffmpeg",
-            extractedAssetPath = "/files/ffmpeg/x86_64/ffmpeg",
-            filesDirPath = "/files/ffmpeg/ffmpeg",
+            nativeLibPath = bundled,
         )
         assertEquals(
-            listOf(
-                FfmpegSource.USER_INPUT,
-                FfmpegSource.DEBUG_ASSET,
-                FfmpegSource.FILES_DIR,
-                FfmpegSource.TMP,
-            ),
+            listOf(FfmpegSource.USER_INPUT, FfmpegSource.BUNDLED_LIB, FfmpegSource.TMP),
             candidates.map { it.source },
         )
         assertEquals("/custom/ffmpeg", candidates.first().path)
+        assertEquals(bundled, candidates[1].path)
         assertEquals(FfmpegSearchOrder.TMP_FFMPEG, candidates.last().path)
     }
 
     @Test
-    fun blankUserPathAndMissingAssetAreSkipped() {
-        val candidates = FfmpegSearchOrder.candidates(
-            userPath = "   ",
-            extractedAssetPath = null,
-            filesDirPath = "/files/ffmpeg/ffmpeg",
-        )
-        assertEquals(listOf(FfmpegSource.FILES_DIR, FfmpegSource.TMP), candidates.map { it.source })
+    fun blankUserPathAndMissingBundleAreSkipped() {
+        val candidates = FfmpegSearchOrder.candidates(userPath = "   ", nativeLibPath = null)
+        assertEquals(listOf(FfmpegSource.TMP), candidates.map { it.source })
     }
 
     @Test
     fun userPathIsTrimmed() {
-        val candidates = FfmpegSearchOrder.candidates(
-            userPath = "  /custom/ffmpeg  ",
-            extractedAssetPath = null,
-            filesDirPath = null,
-        )
+        val candidates = FfmpegSearchOrder.candidates(userPath = "  /custom/ffmpeg  ", nativeLibPath = null)
         assertEquals("/custom/ffmpeg", candidates.first().path)
         assertTrue(candidates.none { it.path.contains(' ') })
+    }
+
+    @Test
+    fun bundledCandidateIsTheNativeLibraryExecutableName() {
+        assertEquals("libffmpeg.so", FfmpegSearchOrder.BUNDLED_FFMPEG)
+        assertTrue(bundled.endsWith(FfmpegSearchOrder.BUNDLED_FFMPEG))
     }
 }

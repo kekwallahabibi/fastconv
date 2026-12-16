@@ -79,7 +79,7 @@ object BenchmarkFixtures {
 
             FixtureKind.VIDEO -> {
                 requireNotNull(ffmpeg) { "the video fixture needs ffmpeg" }
-                val file = File(dir, "video.mp4")
+                val file = File(dir, "video.mov")
                 generateTestsrcVideo(ffmpeg, file)
                 PreparedFixture(
                     kind,
@@ -122,12 +122,17 @@ object BenchmarkFixtures {
                 "-y",
                 "-f", "lavfi",
                 "-i", "testsrc2=size=${VIDEO_WIDTH}x${VIDEO_HEIGHT}:rate=$VIDEO_FPS:duration=$VIDEO_SECONDS",
-                "-pix_fmt", "yuv420p",
+                // mjpeg wants full-range JPEG YUV; yuv420p makes the encoder
+                // refuse on stock ffmpeg builds.
+                "-pix_fmt", "yuvj420p",
                 // mjpeg is a built-in encoder of every ffmpeg build and fastconv
                 // decodes it; no optional libx264 dependency for fixture setup.
                 "-c:v", "mjpeg",
                 "-q:v", "3",
                 "-an",
+                // QuickTime writes the `jpeg` sample entry fastconv recognises;
+                // the MP4 muxer writes `mp4v`, which its container parser drops.
+                "-f", "mov",
                 target.absolutePath,
             ),
         )

@@ -22,7 +22,7 @@
     <string name="benchmark_section_fixture_subtitle">Generated on device, deterministically, in a fresh run directory.</string>
     <string name="benchmark_fixture_detail_image">512x384 gradient + checker PNG</string>
     <string name="benchmark_fixture_detail_audio">2 s 44.1 kHz stereo sine WAV</string>
-    <string name="benchmark_fixture_detail_video">320x240 2 s testsrc MP4 (needs ffmpeg)</string>
+    <string name="benchmark_fixture_detail_video">320x240 2 s testsrc MOV/MJPEG (needs ffmpeg)</string>
     <string name="benchmark_fixture_detail_animated">3 PNG frames, 2 fps animated WebP target</string>
     <string name="benchmark_fixture_detail_stack">3 PNG frames, 2 fps animated GIF target</string>
 
@@ -39,8 +39,8 @@
     <string name="benchmark_fairness_png_qoi">Both encode QOI losslessly. ffmpeg needs a QOI encoder (5.1+); without one the run fails loudly with ffmpeg output in the report.</string>
     <string name="benchmark_preset_wav_mp3">WAV to MP3, 192 kbit/s</string>
     <string name="benchmark_fairness_wav_mp3">Both encoders produce 192 kbit/s MP3; bitrate is the comparable knob, encoder internals differ. Duration is validated.</string>
-    <string name="benchmark_preset_mp4_mkv">MP4 to MKV, stream copy</string>
-    <string name="benchmark_fairness_mp4_mkv">Both copy every stream without re-encoding; writing the container is the only work. Duration is validated.</string>
+    <string name="benchmark_preset_mov_mkv">MOV to MKV, stream copy</string>
+    <string name="benchmark_fairness_mov_mkv">Both copy every stream without re-encoding; writing the container is the only work. Duration is validated. QuickTime MJPEG carries the `jpeg` sample entry fastconv recognises (an MP4 muxer writes `mp4v`, which it drops).</string>
     <string name="benchmark_preset_stack_gif">Frames to animated GIF</string>
     <string name="benchmark_fairness_stack_gif">Both produce a 2 fps animated GIF from the same PNG frames; GIF is indexed 256-color on both sides.</string>
     <string name="benchmark_preset_frames_webp">Frames to animated WebP</string>
@@ -61,11 +61,10 @@
     <string name="benchmark_ffmpeg_found">Found: %1$s</string>
     <string name="benchmark_ffmpeg_source">Source: %1$s</string>
     <string name="benchmark_ffmpeg_source_user">typed path</string>
-    <string name="benchmark_ffmpeg_source_asset">extracted debug asset</string>
-    <string name="benchmark_ffmpeg_source_files">app files directory</string>
+    <string name="benchmark_ffmpeg_source_bundled">bundled native library</string>
     <string name="benchmark_ffmpeg_source_tmp">/data/local/tmp</string>
     <string name="benchmark_ffmpeg_missing_title">ffmpeg not found</string>
-    <string name="benchmark_ffmpeg_missing_body">The ffmpeg contender and the video fixture need an ffmpeg binary. Install one of these ways:\n\n1. Type its absolute path in the field above.\n2. adb push ffmpeg /data/local/tmp/ffmpeg, then adb shell chmod 755 /data/local/tmp/ffmpeg\n3. Bundle it as a debug asset at app/src/debug/assets/ffmpeg/&lt;abi&gt;/ffmpeg (never commit the binary) and rebuild: it is extracted to the app files directory on first use.\n\nRun stays disabled until a binary is found. Nothing is skipped silently.</string>
+    <string name="benchmark_ffmpeg_missing_body">The ffmpeg contender and the video fixture need an ffmpeg binary. Install one of these ways:\n\n1. Type its absolute path in the field above.\n2. Bundle it as app/src/debug/jniLibs/&lt;abi&gt;/libffmpeg.so (never commit the binary) and rebuild: the debug manifest extracts native libraries into the app\'s native library directory, the only app-owned place Android 10+ lets the app execute.\n3. adb push ffmpeg /data/local/tmp/ffmpeg, then adb shell chmod 755 /data/local/tmp/ffmpeg (only if the device permits executing from there).\n\nRun stays disabled until a binary is found. Nothing is skipped silently.</string>
     <string name="benchmark_ffmpeg_path_label">ffmpeg path (optional)</string>
     <string name="benchmark_ffmpeg_recheck">Check again</string>
     <string name="benchmark_ffmpeg_probe_present">ffprobe found: extra probe checks enabled.</string>

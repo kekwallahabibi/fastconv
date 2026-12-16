@@ -258,8 +258,19 @@ object BenchmarkValidator {
         val checks = mutableListOf<ValidationCheck>()
         val expectedWidth = fixture.width
         val expectedHeight = fixture.height
-        val fastconvImage = decoder.decode(fastconvFile)
-        val ffmpegImage = decoder.decode(ffmpegFile)
+        // Exactness is only meaningful on every decoded pixel, so lossless
+        // presets decode at the fixture's full resolution; the sampling cap
+        // stays for PSNR, where a downsampled proxy is enough.
+        val decodeCap = if (
+            preset.validation == ValidationMode.LOSSLESS_PIXELS &&
+            expectedWidth != null && expectedHeight != null
+        ) {
+            (expectedWidth.toLong() * expectedHeight).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else {
+            OutputImageDecoder.MAX_SAMPLED_PIXELS
+        }
+        val fastconvImage = decoder.decode(fastconvFile, decodeCap)
+        val ffmpegImage = decoder.decode(ffmpegFile, decodeCap)
         if (expectedWidth != null && expectedHeight != null) {
             // Full-size bounds, not the sampled decode: downsampling keeps the
             // aspect ratio but not the exact pixel dimensions.

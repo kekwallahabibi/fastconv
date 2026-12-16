@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug only: extract native libraries so an optional bundled ffmpeg
+  (src/debug/jniLibs/<abi>/libffmpeg.so) is unpacked into the app's native
+  library directory. On API 29+ that is the only app-owned location where the
+  app may execute a binary; files in the app home directory cannot be exec'd.
+  Release keeps AGP's default (libraries loaded straight from the APK).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application
+        android:extractNativeLibs="true"
+        tools:replace="android:extractNativeLibs" />
+
+</manifest>

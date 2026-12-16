@@ -138,9 +138,10 @@ and a copy/share/export plain-text report.
 | :--- | :--- |
 | Release-safe seam (interface + `ServiceLoader` registry, cached) | `app/src/main/java/com/fastconv/android/ui/benchmark/BenchmarkFeature.kt` |
 | Debug implementation, screen wiring | `app/src/debug/java/com/fastconv/android/ui/benchmark/` |
-| Pure logic (stats, presets, report, PSNR, ffmpeg argv) + tests | same tree, `app/src/test/java/com/fastconv/android/ui/benchmark/` |
+| Pure logic (stats, presets, report, PSNR, ffmpeg argv) + tests | same tree, `app/src/testDebug/java/com/fastconv/android/ui/benchmark/` |
 | Debug strings | `app/src/debug/res/values/strings.xml` |
 | Service registration | `app/src/debug/resources/META-INF/services/com.fastconv.android.ui.benchmark.BenchmarkFeature` |
+| Optional ffmpeg binary (never committed) | `app/src/debug/jniLibs/<abi>/libffmpeg.so` |
 
 Main code never imports the debug implementation. `AdaptiveNavigation`
 appends the destination only when `BuildConfig.DEBUG` and the registry found a
@@ -153,22 +154,27 @@ The benchmark never skips the ffmpeg contender silently. The documented
 search order, first executable hit wins, is:
 
 1. the path typed on the screen,
-2. an extracted debug asset: `app/src/debug/assets/ffmpeg/<abi>/ffmpeg` copied
-   to `<filesDir>/ffmpeg/<abi>/ffmpeg` on first use,
-3. `<filesDir>/ffmpeg/ffmpeg`,
-4. `/data/local/tmp/ffmpeg`.
+2. `<nativeLibraryDir>/libffmpeg.so` from `app/src/debug/jniLibs/<abi>/`
+   (the debug manifest sets `extractNativeLibs="true"` so the platform unpacks
+   it there),
+3. `/data/local/tmp/ffmpeg` (only if the device permits executing from there).
+
+Why the native library directory: on API 29+ an app cannot `execve()` a binary
+stored in its own data directory, so extracting an asset into `filesDir` - the
+previous route - could never work. `nativeLibraryDir` is the one app-owned
+location the platform still allows to execute.
 
 Without any hit the ffmpeg card shows install instructions and Run stays
-disabled. Quick push for an emulator:
+disabled. For a quick emulator push:
 
 ```bash
 adb push ffmpeg /data/local/tmp/ffmpeg && adb shell chmod 755 /data/local/tmp/ffmpeg
 ```
 
-Do not commit the binary; the debug asset directory only carries a README.
-`ffprobe` is optional: when it sits next to a located ffmpeg the extra probe
-runs, otherwise the report labels duration/dimension probes
-"ffprobe-style (MediaMetadataRetriever)".
+Do not commit the binary; `jniLibs` only carries a README.
+`ffprobe` is optional and is only accepted from the same directory as the
+selected ffmpeg (plain `ffprobe` or `libffprobe.so`); otherwise the report
+labels duration/dimension probes "ffprobe-style (MediaMetadataRetriever)".
 
 ### Fairness mapping to `xtask bench`
 
@@ -184,7 +190,7 @@ sequences instead of 4K batches). Presets mirror the head-to-head suite in
 | PNG to PNG lossless | `webp_to_png` decoder round trip (same lossless class) |
 | PNG to QOI | `png_to_qoi` (`-c:v qoi`) |
 | WAV to MP3 192k | `audio_60s_wav_to_opus` style audio transcode, MP3 at a fixed bitrate |
-| MP4 to MKV remux | stream copy, no desktop equivalent (container write only) |
+| MOV to MKV remux | stream copy, no desktop equivalent (container write only) |
 | Frames to animated GIF | `stackImages` animation class |
 | Frames to animated WebP | `stackImages` animation class |
 

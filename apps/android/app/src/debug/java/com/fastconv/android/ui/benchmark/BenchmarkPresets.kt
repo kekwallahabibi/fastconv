@@ -77,9 +77,9 @@ object BenchmarkPresets {
             ffmpeg = FfmpegPlan.SingleInput(listOf("-c:a", "libmp3lame", "-b:a", "192k")),
         ),
         BenchmarkPreset(
-            id = "video_mp4_to_mkv_remux",
-            labelRes = R.string.benchmark_preset_mp4_mkv,
-            fairnessNoteRes = R.string.benchmark_fairness_mp4_mkv,
+            id = "video_mov_to_mkv_remux",
+            labelRes = R.string.benchmark_preset_mov_mkv,
+            fairnessNoteRes = R.string.benchmark_fairness_mov_mkv,
             fixture = FixtureKind.VIDEO,
             outputExtension = "mkv",
             validation = ValidationMode.STRUCTURE,

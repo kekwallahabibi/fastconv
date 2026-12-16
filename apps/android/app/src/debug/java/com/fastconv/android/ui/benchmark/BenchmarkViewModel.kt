@@ -188,7 +188,17 @@ class BenchmarkViewModel(
                     it.copy(error = BenchmarkError.Failure(failure.message ?: failure.toString()))
                 }
             } finally {
-                mutableState.update { it.copy(running = false, cancelling = false) }
+                mutableState.update { current ->
+                    // A cancelled or failed run must not leave "preparing",
+                    // "running" or "validating" on screen; a finished run keeps
+                    // its report visible.
+                    val phase = if (current.phase == BenchmarkPhase.Finished) {
+                        current.phase
+                    } else {
+                        BenchmarkPhase.Idle
+                    }
+                    current.copy(running = false, cancelling = false, phase = phase)
+                }
             }
         }
     }
@@ -361,8 +371,7 @@ class BenchmarkViewModel(
 
     private fun sourceLabel(source: FfmpegSource): String = when (source) {
         FfmpegSource.USER_INPUT -> "typed path"
-        FfmpegSource.DEBUG_ASSET -> "extracted debug asset"
-        FfmpegSource.FILES_DIR -> "app files directory"
+        FfmpegSource.BUNDLED_LIB -> "bundled native library"
         FfmpegSource.TMP -> "/data/local/tmp"
     }
 

@@ -466,8 +466,7 @@ private fun engineLabel(engine: EngineKind): String = stringResource(
 private fun sourceLabel(source: FfmpegSource): String = stringResource(
     when (source) {
         FfmpegSource.USER_INPUT -> R.string.benchmark_ffmpeg_source_user
-        FfmpegSource.DEBUG_ASSET -> R.string.benchmark_ffmpeg_source_asset
-        FfmpegSource.FILES_DIR -> R.string.benchmark_ffmpeg_source_files
+        FfmpegSource.BUNDLED_LIB -> R.string.benchmark_ffmpeg_source_bundled
         FfmpegSource.TMP -> R.string.benchmark_ffmpeg_source_tmp
     },
 )
