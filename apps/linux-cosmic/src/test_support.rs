@@ -4,7 +4,8 @@
 
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Write a small valid RGBA PNG with a deterministic opaque/transparent split.
 pub fn write_tiny_png(
@@ -203,4 +204,147 @@ pub fn write_tiny_av_with_audio(path: &Path) -> Result<(), std::io::Error> {
     );
     bytes.extend_from_slice(&body);
     fs::write(path, bytes)
+}
+
+/// How many name collisions [`TempDir::new`] tolerates before giving up.
+///
+/// Names mix a random per-process nonce with a monotonic counter, so a
+/// collision only happens when a crashed earlier run left directories behind
+/// under the same PID *and* the same nonce.
+const MAX_CREATE_ATTEMPTS: u64 = 128;
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Random per-process value so a recycled PID cannot collide with leftovers
+/// from a previous process.
+fn process_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// Exclusively create `path`, owner-only on Unix.
+fn create_temp_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+/// Self-cleaning temporary directory for tests, built on plain std only.
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// Create a fresh, uniquely named directory under [`std::env::temp_dir`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`std::io::Error`] when the directory cannot be
+    /// created, or [`std::io::ErrorKind::AlreadyExists`] when every attempt
+    /// collided with an existing directory.
+    pub fn new() -> Result<Self, std::io::Error> {
+        let base = std::env::temp_dir();
+        let nonce = process_nonce();
+        for _ in 0..MAX_CREATE_ATTEMPTS {
+            let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!(
+                "fastconv-cosmic-test-{}-{nonce:x}-{counter}",
+                std::process::id()
+            ));
+            match create_temp_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a unique temporary directory",
+        ))
+    }
+
+    /// Path of the created directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Best effort: `Drop` cannot report failure, and a leftover test
+        // directory is harmless compared to a panic during unwinding.
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    fn counter_of(dir: &TempDir) -> Result<u64, Box<dyn Error>> {
+        let name = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("temp dir name is not valid UTF-8")?;
+        let counter = name.rsplit('-').next().unwrap_or_default();
+        Ok(counter.parse()?)
+    }
+
+    #[test]
+    fn new_creates_existing_distinct_directories() -> Result<(), Box<dyn Error>> {
+        let first = TempDir::new()?;
+        let second = TempDir::new()?;
+        assert!(first.path().is_dir());
+        assert!(second.path().is_dir());
+        assert_ne!(first.path(), second.path());
+        assert!(counter_of(&second)? > counter_of(&first)?);
+        Ok(())
+    }
+
+    #[test]
+    fn path_lives_under_temp_dir_and_encodes_pid() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        assert!(dir.path().starts_with(std::env::temp_dir()));
+        let name = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("temp dir name is not valid UTF-8")?;
+        assert!(name.starts_with("fastconv-cosmic-test-"));
+        assert!(name.contains(&std::process::id().to_string()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_creates_owner_only_directory() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new()?;
+        let mode = fs::metadata(dir.path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn drop_removes_directory_and_contents() -> Result<(), Box<dyn Error>> {
+        let path = {
+            let dir = TempDir::new()?;
+            let path = dir.path().to_path_buf();
+            fs::write(path.join("payload.txt"), b"data")?;
+            assert!(path.join("payload.txt").is_file());
+            path
+        };
+        assert!(!path.exists());
+        Ok(())
+    }
 }
