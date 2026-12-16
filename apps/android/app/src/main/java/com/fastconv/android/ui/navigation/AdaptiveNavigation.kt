@@ -48,10 +48,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.fastconv.android.BuildConfig
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.R
 import com.fastconv.android.data.HistoryRepository
 import com.fastconv.android.data.historyPreferencesDataStore
+import com.fastconv.android.ui.benchmark.BenchmarkFeatureRegistry
 import com.fastconv.android.ui.convert.ConvertRoute
 import com.fastconv.android.ui.convert.ConvertViewModel
 import com.fastconv.android.ui.convert.SharedIntake
@@ -75,7 +77,8 @@ import uniffi.fastconv_ffi.FfiCompiledCapabilities
 /** Top-level tabs; [icon] comes from the core icon set or [FastconvIcons]. */
 private enum class FastconvDestination(
     val route: String,
-    val labelRes: Int,
+    /** Main-res label; null when the label lives in the debug source set only. */
+    val labelRes: Int?,
     val icon: ImageVector,
 ) {
     CONVERT("convert", R.string.nav_convert, FastconvIcons.Convert),
@@ -83,6 +86,11 @@ private enum class FastconvDestination(
     FRAMES("frames", R.string.nav_frames, FastconvIcons.Frames),
     STACK("stack", R.string.nav_stack, FastconvIcons.Layers),
     SETTINGS("settings", R.string.nav_settings, Icons.Filled.Settings),
+
+    // Debug-only benchmark menu. The label is resolved from the debug res at
+    // runtime (main code cannot reference debug resources), so release
+    // carries neither the tab nor any benchmark string.
+    DEBUG_TOOLS("debug-tools", null, FastconvIcons.Tune),
 }
 
 /**
@@ -248,7 +256,14 @@ fun AdaptiveNavigationShell(
     // Captured once for the NavHost transition lambdas (not composable scopes):
     // reduced motion snaps with no slide, per ExpressiveMotion.tabEnterTransition.
     val reducedMotion = LocalReducedMotion.current
-    val orderedRoutes = FastconvDestination.entries.map { it.route }
+    // The benchmark tab exists only in debug builds where the ServiceLoader
+    // found an implementation; release short-circuits on BuildConfig.DEBUG and
+    // never even touches the registry.
+    val debugToolsAvailable = BuildConfig.DEBUG && BenchmarkFeatureRegistry.feature != null
+    val destinations = remember(debugToolsAvailable) {
+        FastconvDestination.entries.filter { it != FastconvDestination.DEBUG_TOOLS || debugToolsAvailable }
+    }
+    val orderedRoutes = destinations.map { it.route }
 
     // A warm share must land on the workspace that consumes it, whichever tab
     // the user left open. Key on the restored route too: after rotation the
@@ -281,14 +296,14 @@ fun AdaptiveNavigationShell(
             bottomBar = {
                 if (!widthClass.usesNavigationRail) {
                     NavigationBar {
-                        FastconvDestination.entries.forEach { destination ->
+                        destinations.forEach { destination ->
                             NavigationBarItem(
                                 selected = currentRoute == destination.route,
                                 onClick = { navigate(destination) },
                                 icon = {
                                     Icon(imageVector = destination.icon, contentDescription = null)
                                 },
-                                label = { Text(stringResource(destination.labelRes)) },
+                                label = { DestinationLabel(destination) },
                             )
                         }
                     }
@@ -307,14 +322,14 @@ fun AdaptiveNavigationShell(
                         modifier = Modifier.fillMaxHeight(),
                         windowInsets = WindowInsets(0, 0, 0, 0),
                     ) {
-                        FastconvDestination.entries.forEach { destination ->
+                        destinations.forEach { destination ->
                             NavigationRailItem(
                                 selected = currentRoute == destination.route,
                                 onClick = { navigate(destination) },
                                 icon = {
                                     Icon(imageVector = destination.icon, contentDescription = null)
                                 },
-                                label = { Text(stringResource(destination.labelRes)) },
+                                label = { DestinationLabel(destination) },
                             )
                         }
                     }
@@ -405,6 +420,20 @@ fun AdaptiveNavigationShell(
                             onOpenHistory = { showHistory = true },
                         )
                     }
+                    // Registered even when the feature is absent so the route
+                    // explains itself instead of crashing; without the tab it
+                    // stays unreachable in release builds.
+                    composable(FastconvDestination.DEBUG_TOOLS.route) {
+                        val feature = BenchmarkFeatureRegistry.feature
+                        if (feature != null) {
+                            feature.BenchmarkScreen(
+                                engine = engine,
+                                onBack = { navController.popBackStack() },
+                            )
+                        } else {
+                            DebugToolsUnavailable(BenchmarkFeatureRegistry.unavailableReason)
+                        }
+                    }
                 }
             }
         }
@@ -452,5 +481,58 @@ fun AdaptiveNavigationShell(
             pendingMessage = historyFailure,
             onMessageShown = { historyFailure = null },
         )
+    }
+}
+
+/**
+ * Tab label for [destination]. The debug tools entry has no main-res label:
+ * its text lives in the debug source set and is resolved by name, so the
+ * release APK contains neither the tab nor a benchmark string.
+ */
+@Composable
+private fun DestinationLabel(destination: FastconvDestination) {
+    val labelRes = destination.labelRes
+    if (labelRes != null) {
+        Text(stringResource(labelRes))
+    } else {
+        Text(debugOnlyString("debug_tools_tab"))
+    }
+}
+
+/**
+ * Resolves a string that only exists in the debug source set. Main code
+ * cannot reference debug resources directly (the release variant generates no
+ * R entry for them), so the name is looked up at runtime; [fallback] keeps the
+ * placeholder readable if the resource is ever absent.
+ */
+@Composable
+private fun debugOnlyString(name: String, fallback: String = name): String {
+    val context = LocalContext.current
+    val id = remember(name, context) {
+        context.resources.getIdentifier(name, "string", context.packageName)
+    }
+    return if (id != 0) stringResource(id) else fallback
+}
+
+/** Placeholder for the debug tools route when no implementation is registered. */
+@Composable
+private fun DebugToolsUnavailable(reason: String?) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = debugOnlyString("debug_tools_unavailable", "Unavailable in this build"),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        if (reason != null) {
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
