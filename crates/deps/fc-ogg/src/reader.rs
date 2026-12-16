@@ -345,6 +345,11 @@ impl<R: Read> PacketReader<R> {
                     "Ogg packet continuation is missing its flag"
                 }));
             }
+            // Reject an EOS page that leaves a packet unfinished before any of
+            // its packets are queued, so a rejected page yields no packets.
+            if eos && (segments.last() == Some(&255) || (segments.is_empty() && state.assembling)) {
+                return Err(invalid("Ogg stream ends in the middle of a packet"));
+            }
             state.next_sequence = Some(sequence.wrapping_add(1));
             state.seen_bos |= bos;
         }
@@ -358,11 +363,6 @@ impl<R: Read> PacketReader<R> {
         })?;
 
         if eos {
-            if let Some(state) = self.streams.get(&serial)
-                && state.assembling
-            {
-                return Err(invalid("Ogg stream ends in the middle of a packet"));
-            }
             // A finished stream frees its state; a later BOS page with the
             // same serial starts a chained link.
             self.streams.remove(&serial);

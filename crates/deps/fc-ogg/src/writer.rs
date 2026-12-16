@@ -46,6 +46,8 @@ pub struct PacketWriter<W: Write> {
     granule: Option<u64>,
     /// Whether the open page starts with a continued packet.
     continued: bool,
+    /// Whether an I/O error left the output in an unknown state.
+    failed: bool,
 }
 
 impl<W: Write> PacketWriter<W> {
@@ -59,6 +61,7 @@ impl<W: Write> PacketWriter<W> {
             body: Vec::new(),
             granule: None,
             continued: false,
+            failed: false,
         }
     }
 
@@ -78,6 +81,12 @@ impl<W: Write> PacketWriter<W> {
         end: PacketWriteEndInfo,
         granule: u64,
     ) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Ogg writer is unusable after a failed page write",
+            ));
+        }
         if self
             .streams
             .get(&stream_serial)
@@ -182,13 +191,23 @@ impl<W: Write> PacketWriter<W> {
         checksum = crc::update(checksum, &self.body);
         header[22..26].copy_from_slice(&checksum.to_le_bytes());
 
-        self.writer.write_all(&header)?;
-        self.writer.write_all(&self.segments)?;
-        self.writer.write_all(&self.body)?;
+        // A write may have emitted part of the page, so the output can no
+        // longer be trusted: mark the writer unusable before returning.
+        if let Err(error) = self.writer.write_all(&header) {
+            self.failed = true;
+            return Err(error);
+        }
+        if let Err(error) = self.writer.write_all(&self.segments) {
+            self.failed = true;
+            return Err(error);
+        }
+        if let Err(error) = self.writer.write_all(&self.body) {
+            self.failed = true;
+            return Err(error);
+        }
 
         // Commit the stream state only once the page reached the writer, so a
-        // failed write can be retried without skipping a sequence number or
-        // losing the BOS flag.
+        // failed write cannot skip a sequence number or lose the BOS flag.
         let pages = self.streams.entry(self.serial).or_default();
         pages.bos_written |= bos;
         pages.next_sequence = sequence.wrapping_add(1);
@@ -406,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn ogg_keeps_page_state_when_a_write_fails() -> io::Result<()> {
+    fn ogg_rejects_writes_after_a_failed_page() {
         struct Flaky {
             bytes: Vec<u8>,
             fail: bool,
@@ -433,17 +452,13 @@ mod tests {
                 .write_packet(&[1], 1, PacketWriteEndInfo::EndPage, 0)
                 .is_err()
         );
-        // The failed page kept its BOS flag and sequence number for a retry.
+        // Part of the page may have reached the sink, so the writer must refuse
+        // further packets instead of retrying with stale state.
         writer.writer.fail = false;
-        writer.write_packet(&[2], 1, PacketWriteEndInfo::EndPage, 0)?;
-        let bytes = writer.into_inner().bytes;
-        assert_eq!(bytes[5] & FLAG_BOS, FLAG_BOS);
-        assert_eq!(
-            u32_at(&bytes, 18),
-            0,
-            "sequence not consumed by the failure"
-        );
-        Ok(())
+        assert!(matches!(
+            writer.write_packet(&[2], 1, PacketWriteEndInfo::EndPage, 0),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
     }
 
     #[test]
