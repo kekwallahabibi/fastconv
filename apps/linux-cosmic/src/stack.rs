@@ -817,9 +817,9 @@ impl StackCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use crate::test_support::write_tiny_opaque_png;
     use fastconv_domain::FrameSequencePlan;
-    use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

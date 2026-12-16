@@ -993,10 +993,10 @@ pub fn io_probe_error(path: &Path, source: io::Error) -> InputError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use fastconv_domain::hardware::{CpuInfo, GpuAdapterInfo, GpuVendor};
     use fastconv_domain::{GpuCapability, SimdLevel};
     use std::num::NonZeroUsize;
-    use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

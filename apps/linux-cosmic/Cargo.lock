@@ -1221,7 +1221,6 @@ dependencies = [
  "iced",
  "png 0.18.1",
  "rfd",
- "tempfile",
  "tokio",
 ]
 

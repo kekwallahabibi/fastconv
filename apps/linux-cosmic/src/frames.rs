@@ -1003,10 +1003,10 @@ impl FramesCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use crate::test_support::write_tiny_animated_gif;
     use fastconv_domain::GpuBackend;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

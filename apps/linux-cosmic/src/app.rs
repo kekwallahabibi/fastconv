@@ -8847,8 +8847,8 @@ pub fn run_with_paths(paths: Vec<PathBuf>) -> iced::Result {
 mod tests {
     use super::*;
     use crate::runner::ExecutionSummary;
+    use crate::test_support::TempDir;
     use fastconv_pipeline::{ExecutionObserver, PipelineError};
-    use tempfile::TempDir;
 
     fn test_gui() -> Gui {
         Gui {

@@ -856,10 +856,10 @@ mod tests {
     use super::*;
     use crate::model::FxDraft;
     use crate::options::{AudioCodecChoice, AudioRateMode, ImageOptionsDraft, VideoOptionsDraft};
+    use crate::test_support::TempDir;
     use fastconv_domain::VideoEncodeMode;
     use fastconv_domain::{AudioSpeedMode, FpsMode};
     use std::path::Path;
-    use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
