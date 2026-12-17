@@ -535,7 +535,17 @@ pub struct Decoder<R: Read> {
     pending_start: usize,
     pending_len: usize,
     done: bool,
+    // Terminal codec failure: malformed codes, limit violations, invalid setup.
     failure: Option<io::Error>,
+    // Reader failure kept until it is reported once; the source may recover.
+    source_failure: Option<io::Error>,
+}
+
+/// A decoder step failure, classified by origin: codec failures are terminal,
+/// reader failures are retryable.
+enum StepError {
+    Format(io::Error),
+    Source(io::Error),
 }
 
 impl<R: Read> Decoder<R> {
@@ -565,11 +575,18 @@ impl<R: Read> Decoder<R> {
             } else {
                 Some(invalid_data("invalid LZW minimum code size"))
             },
+            source_failure: None,
         }
     }
 
     fn failure_error(&self) -> Option<io::Error> {
         self.failure
+            .as_ref()
+            .map(|error| io::Error::new(error.kind(), error.to_string()))
+    }
+
+    fn source_failure_error(&self) -> Option<io::Error> {
+        self.source_failure
             .as_ref()
             .map(|error| io::Error::new(error.kind(), error.to_string()))
     }
@@ -590,9 +607,15 @@ impl<R: Read> Decoder<R> {
         Ok(())
     }
 
-    fn step(&mut self) -> io::Result<()> {
-        let Some(code) = self.bits.read(self.table.width())? else {
-            return Err(invalid_data("LZW stream ended before EOI"));
+    fn step(&mut self) -> Result<(), StepError> {
+        let code = match self.bits.read(self.table.width()) {
+            Ok(code) => code,
+            Err(error) => return Err(StepError::Source(error)),
+        };
+        let Some(code) = code else {
+            return Err(StepError::Format(invalid_data(
+                "LZW stream ended before EOI",
+            )));
         };
         if code == self.table.clear() {
             self.table.reset();
@@ -605,26 +628,27 @@ impl<R: Read> Decoder<R> {
         }
         let Some(previous) = self.previous else {
             if code >= self.table.next_free() {
-                return Err(invalid_data("invalid LZW code"));
+                return Err(StepError::Format(invalid_data("invalid LZW code")));
             }
             let needed = usize::from(self.table.length(code));
-            self.check_limit(needed)?;
-            self.fill_pending(code, needed)?;
+            self.check_limit(needed).map_err(StepError::Format)?;
+            self.fill_pending(code, needed).map_err(StepError::Format)?;
             self.previous = Some(code);
             return Ok(());
         };
         if code < self.table.next_free() {
             let needed = usize::from(self.table.length(code));
-            self.check_limit(needed)?;
-            self.fill_pending(code, needed)?;
+            self.check_limit(needed).map_err(StepError::Format)?;
+            self.fill_pending(code, needed).map_err(StepError::Format)?;
             self.table.add(previous, self.pending[0]);
             self.table.grow();
             self.previous = Some(code);
             Ok(())
         } else if code == self.table.next_free() && usize::from(code) < MAX_CODES {
             let needed = usize::from(self.table.length(previous)) + 1;
-            self.check_limit(needed)?;
-            self.fill_pending(previous, needed - 1)?;
+            self.check_limit(needed).map_err(StepError::Format)?;
+            self.fill_pending(previous, needed - 1)
+                .map_err(StepError::Format)?;
             self.pending[needed - 1] = self.pending[0];
             self.pending_len = needed;
             self.produced += 1;
@@ -633,7 +657,7 @@ impl<R: Read> Decoder<R> {
             self.previous = Some(code);
             Ok(())
         } else {
-            Err(invalid_data("invalid LZW code"))
+            Err(StepError::Format(invalid_data("invalid LZW code")))
         }
     }
 }
@@ -662,19 +686,33 @@ impl<R: Read> Read for Decoder<R> {
                 }
                 return Err(error);
             }
+            if let Some(error) = self.source_failure_error() {
+                // Report a reader failure exactly once, on a read that produced
+                // nothing, then let the caller retry the source.
+                if written > 0 {
+                    return Ok(written);
+                }
+                self.source_failure = None;
+                return Err(error);
+            }
             if self.done {
                 return Ok(written);
             }
-            if let Err(error) = self.step() {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    // Format and limit failures are terminal for the stream: the
+            match self.step() {
+                Ok(()) => {}
+                Err(StepError::Format(error)) => {
+                    // Malformed codes and limit violations are terminal: the
                     // codec state after the rejected code is no longer trusted.
                     self.failure = Some(error);
-                } else if written > 0 {
-                    // A source I/O error may be retryable; keep the state and
-                    // let the caller see it on the next read.
-                    return Ok(written);
-                } else {
+                }
+                Err(StepError::Source(error)) => {
+                    // A reader error is retryable; keep the codec state and make
+                    // sure the caller still learns about it after output.
+                    self.source_failure = Some(io::Error::new(error.kind(), error.to_string()));
+                    if written > 0 {
+                        return Ok(written);
+                    }
+                    self.source_failure = None;
                     return Err(error);
                 }
             }

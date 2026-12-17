@@ -351,6 +351,62 @@ impl Write for FailingWriter {
     }
 }
 
+/// Reader that fails once, with `InvalidData`, after `fail_after` bytes and
+/// then recovers, so retryability of source errors can be observed.
+struct FlakyReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    fail_after: usize,
+    failed: bool,
+}
+
+impl Read for FlakyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.failed && self.pos >= self.fail_after {
+            self.failed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "transient source error",
+            ));
+        }
+        let end = (self.pos + buf.len()).min(self.data.len());
+        let read = end - self.pos;
+        buf[..read].copy_from_slice(&self.data[self.pos..end]);
+        self.pos = end;
+        Ok(read)
+    }
+}
+
+#[test]
+fn streaming_decoder_retries_source_errors() -> TestResult {
+    let data = xorshift_bytes(12, 600);
+    let encoded = encode(&data, 8, Flavor::Gif)?;
+    let expected = decode(&encoded, 8, Flavor::Gif, DEFAULT_MAX_OUTPUT)?;
+    let source = FlakyReader {
+        data: &encoded,
+        pos: 0,
+        fail_after: 10,
+        failed: false,
+    };
+    let mut decoder = Decoder::new(source, 8, Flavor::Gif, DEFAULT_MAX_OUTPUT);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4];
+    let mut errors = 0;
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => out.extend_from_slice(&buf[..read]),
+            Err(_) => {
+                errors += 1;
+                assert!(errors < 3, "source error must not become terminal");
+            }
+        }
+    }
+    assert_eq!(errors, 1, "the source error must be reported exactly once");
+    assert_eq!(out, expected);
+    Ok(())
+}
+
 #[test]
 fn streaming_decoder_failures_are_terminal() -> TestResult {
     let mut buf = [0u8; 8];
