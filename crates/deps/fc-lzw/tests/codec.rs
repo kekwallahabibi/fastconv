@@ -1,6 +1,8 @@
 //! Behavioral tests for the fc-lzw public API.
 
+use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::rc::Rc;
 
 use fc_lzw::{
     DEFAULT_MAX_OUTPUT, Decoder, Encoder, Error, Flavor, decode, encode, encode_with_capacity,
@@ -321,6 +323,95 @@ fn streaming_decoder_rejects_invalid_min_code_size() {
         decoder.read(&mut buf),
         Err(ref error) if error.kind() == std::io::ErrorKind::InvalidData
     ));
+}
+
+/// Writer that accepts `limit` bytes in total, then fails every further call.
+/// Bytes it accepted are recorded in a shared log.
+struct FailingWriter {
+    log: Rc<RefCell<Vec<u8>>>,
+    limit: usize,
+}
+
+impl Write for FailingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut log = self.log.borrow_mut();
+        if log.len() >= self.limit {
+            return Err(std::io::Error::other("writer failed"));
+        }
+        let take = buf.len().min(self.limit - log.len());
+        log.extend_from_slice(&buf[..take]);
+        if take < buf.len() {
+            return Err(std::io::Error::other("writer failed mid-buffer"));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn streaming_decoder_failures_are_terminal() -> TestResult {
+    let mut buf = [0u8; 8];
+    let mut decoder = Decoder::new(&b""[..], 1, Flavor::Gif, DEFAULT_MAX_OUTPUT);
+    for _ in 0..3 {
+        assert!(decoder.read(&mut buf).is_err());
+    }
+
+    let encoded = encode(&vec![b'B'; 500], 8, Flavor::Tiff)?;
+    let mut decoder = Decoder::new(&encoded[..], 8, Flavor::Tiff, 16);
+    let mut failed = false;
+    for _ in 0..10 {
+        match decoder.read(&mut buf) {
+            Ok(0) => {
+                assert!(!failed, "decoder reported a clean end after a failure");
+                break;
+            }
+            Ok(_) => assert!(!failed, "decoder resumed after a terminal failure"),
+            Err(_) => failed = true,
+        }
+    }
+    assert!(failed, "the output cap must be enforced");
+    Ok(())
+}
+
+#[test]
+fn encoder_writer_failure_is_permanent_and_not_replayed() -> TestResult {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let writer = FailingWriter {
+        log: Rc::clone(&log),
+        limit: 100,
+    };
+    let mut encoder = Encoder::new(writer, 8, Flavor::Gif)?;
+    let data = xorshift_bytes(5, 10_000);
+    assert!(matches!(encoder.write_chunk(&data), Err(Error::Io(_))));
+    let delivered = log.borrow().len();
+    assert!(delivered > 0);
+    assert!(matches!(encoder.write_chunk(&data), Err(Error::Io(_))));
+    assert_eq!(
+        log.borrow().len(),
+        delivered,
+        "a failed writer must not receive replayed bytes"
+    );
+    assert!(encoder.finish().is_err());
+    assert_eq!(log.borrow().len(), delivered);
+    Ok(())
+}
+
+#[test]
+fn encoder_write_adapter_reports_progress_on_writer_error() -> TestResult {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let writer = FailingWriter {
+        log: Rc::clone(&log),
+        limit: 100,
+    };
+    let mut encoder = Encoder::new(writer, 8, Flavor::Gif)?;
+    let data = xorshift_bytes(6, 10_000);
+    assert_eq!(encoder.write(&data)?, data.len());
+    assert!(encoder.write(&data).is_err());
+    assert!(encoder.finish().is_err());
+    Ok(())
 }
 
 /// Packs `codes`, all `width` bits wide, into bytes in the given bit order.

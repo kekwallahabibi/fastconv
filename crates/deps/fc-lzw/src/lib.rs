@@ -212,7 +212,7 @@ pub fn decode(
         if code < table.next_free() {
             let needed = usize::from(table.length(code));
             check_output_limit(max_output, start, needed)?;
-            output.reserve_exact(needed);
+            grow_output(&mut output, max_output, needed);
             output.resize(start + needed, 0);
             expand(&table, code, &mut output[start..])?;
             if let Some(prefix) = previous {
@@ -224,7 +224,7 @@ pub fn decode(
             let prefix = previous.ok_or(Error::InvalidCode(code))?;
             let needed = usize::from(table.length(prefix)) + 1;
             check_output_limit(max_output, start, needed)?;
-            output.reserve_exact(needed);
+            grow_output(&mut output, max_output, needed);
             output.resize(start + needed, 0);
             expand(&table, prefix, &mut output[start..start + needed - 1])?;
             // The classic KwKwK case: the entry is the previous string plus
@@ -244,6 +244,22 @@ fn check_output_limit(max_output: usize, produced: usize, needed: usize) -> Resu
         Some(remaining) if remaining >= needed => Ok(()),
         _ => Err(Error::OutputTooLarge),
     }
+}
+
+/// Reserves room for `needed` more bytes, doubling the capacity so a highly
+/// compressed stream does not allocate once per emitted phrase. The capacity is
+/// capped at `max_output`, which already bounds the produced bytes.
+fn grow_output(output: &mut Vec<u8>, max_output: usize, needed: usize) {
+    let target = output.len().saturating_add(needed);
+    if target <= output.capacity() {
+        return;
+    }
+    let capacity = output
+        .capacity()
+        .saturating_mul(2)
+        .max(target)
+        .min(max_output);
+    output.reserve_exact(capacity.saturating_sub(output.len()));
 }
 
 /// Expands dictionary entry `code` into `dst`, which must be exactly
@@ -290,6 +306,9 @@ pub struct Encoder<W: Write> {
     early_change: bool,
     prefix: Option<u16>,
     started: bool,
+    // A failed writer is permanent: bytes may already have been accepted, so the
+    // encoder must never resend its buffer and never report success again.
+    failure: Option<io::Error>,
 }
 
 impl<W: Write> Encoder<W> {
@@ -314,6 +333,7 @@ impl<W: Write> Encoder<W> {
             early_change: flavor.early_change(),
             prefix: None,
             started: false,
+            failure: None,
         })
     }
 
@@ -325,13 +345,15 @@ impl<W: Write> Encoder<W> {
     /// alphabet (`byte >= 1 << min_code_size`), and [`Error::Io`] when the
     /// writer fails.
     pub fn write_chunk(&mut self, data: &[u8]) -> Result<(), Error> {
-        self.write_clear_once()?;
+        // Reject an out-of-alphabet symbol before touching any state, so invalid
+        // input consumes nothing and writes nothing.
         let alphabet = 1u16 << self.min;
+        if let Some(&byte) = data.iter().find(|&&byte| u16::from(byte) >= alphabet) {
+            return Err(Error::InvalidCode(u16::from(byte)));
+        }
+        self.write_clear_once()?;
         for &byte in data {
             let symbol = u16::from(byte);
-            if symbol >= alphabet {
-                return Err(Error::InvalidCode(symbol));
-            }
             match self.prefix {
                 None => self.prefix = Some(symbol),
                 Some(prefix) => {
@@ -393,9 +415,24 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
+    fn failure_error(&self) -> Option<io::Error> {
+        self.failure
+            .as_ref()
+            .map(|error| io::Error::new(error.kind(), error.to_string()))
+    }
+
     fn flush_bytes(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failure_error() {
+            return Err(Error::Io(error));
+        }
         if !self.buffer.is_empty() {
-            self.writer.write_all(&self.buffer)?;
+            if let Err(error) = self.writer.write_all(&self.buffer) {
+                // The writer may have accepted a prefix of the buffer, so any
+                // retry could duplicate bytes: drop it and fail permanently.
+                self.buffer.clear();
+                self.failure = Some(io::Error::new(error.kind(), error.to_string()));
+                return Err(Error::Io(error));
+            }
             self.buffer.clear();
         }
         Ok(())
@@ -449,8 +486,17 @@ impl<W: Write> Encoder<W> {
 
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_chunk(buf).map_err(into_io_error)?;
-        Ok(buf.len())
+        if let Some(error) = self.failure_error() {
+            return Err(error);
+        }
+        match self.write_chunk(buf) {
+            // On a writer error the input was consumed into the codec state
+            // before the failure and the encoder is permanently failed: report
+            // progress so the caller never replays the buffer; the next call or
+            // `finish` surfaces the stored error.
+            Ok(()) | Err(Error::Io(_)) => Ok(buf.len()),
+            Err(other) => Err(into_io_error(other)),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -520,6 +566,12 @@ impl<R: Read> Decoder<R> {
                 Some(invalid_data("invalid LZW minimum code size"))
             },
         }
+    }
+
+    fn failure_error(&self) -> Option<io::Error> {
+        self.failure
+            .as_ref()
+            .map(|error| io::Error::new(error.kind(), error.to_string()))
     }
 
     fn check_limit(&self, needed: usize) -> io::Result<()> {
@@ -604,9 +656,8 @@ impl<R: Read> Read for Decoder<R> {
                     return Ok(written);
                 }
             }
-            if let Some(error) = self.failure.take() {
+            if let Some(error) = self.failure_error() {
                 if written > 0 {
-                    self.failure = Some(error);
                     return Ok(written);
                 }
                 return Err(error);
@@ -615,7 +666,17 @@ impl<R: Read> Read for Decoder<R> {
                 return Ok(written);
             }
             if let Err(error) = self.step() {
-                self.failure = Some(error);
+                if error.kind() == io::ErrorKind::InvalidData {
+                    // Format and limit failures are terminal for the stream: the
+                    // codec state after the rejected code is no longer trusted.
+                    self.failure = Some(error);
+                } else if written > 0 {
+                    // A source I/O error may be retryable; keep the state and
+                    // let the caller see it on the next read.
+                    return Ok(written);
+                } else {
+                    return Err(error);
+                }
             }
         }
     }

@@ -50,7 +50,6 @@ jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", 
 jixel = { version = "0.5.14", default-features = false, features = ["avx", "sse", "neon"] }
 nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
-fc-lzw = { path = "crates/deps/fc-lzw" }
 opus-pure = "0.2.6"
 png = { version = "0.18", features = ["zlib-rs"] }
 rubato = "5.1.0"
