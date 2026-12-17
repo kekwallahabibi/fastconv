@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 /// Hard cap on decoded pixels so a hostile/corrupt header cannot allocate.
 /// 16M covers 4K (8.3M) with headroom while keeping the decode buffer plus
@@ -21,7 +21,7 @@ pub(crate) const MIN_WIDTH: u32 = 600;
 pub(crate) const MIN_HEIGHT: u32 = 400;
 
 /// Measured properties of one decoded frame.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct PixelStats {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -274,6 +274,26 @@ pub(crate) fn check_png_file(
             path.display()
         )
     })
+}
+
+impl ToJson for PixelStats {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+            (
+                "distinct_color_buckets",
+                self.distinct_color_buckets.to_json()?,
+            ),
+            ("luma_stddev", self.luma_stddev.to_json()?),
+            ("luma_range", self.luma_range.to_json()?),
+            (
+                "non_transparent_ratio",
+                self.non_transparent_ratio.to_json()?,
+            ),
+            ("visible_ratio", self.visible_ratio.to_json()?),
+        ]))
+    }
 }
 
 #[cfg(test)]

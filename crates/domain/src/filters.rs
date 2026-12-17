@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use crate::ImageDimensions;
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 /// Validation failure for a filter value or a plan/filter combination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +170,6 @@ impl From<FilterError> for String {
 /// raw H.273 code so a pad colour conversion can reject it explicitly rather
 /// than silently guessing a matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum YuvMatrix {
     #[default]
     Bt601,
@@ -181,7 +180,6 @@ pub enum YuvMatrix {
 
 /// Luma range signalled by a source bitstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum YuvRange {
     #[default]
     Limited,
@@ -190,7 +188,6 @@ pub enum YuvRange {
 
 /// Signalled colour description carried with each decoded frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct YuvColor {
     pub matrix: YuvMatrix,
     pub range: YuvRange,
@@ -227,7 +224,6 @@ impl fmt::Display for YuvColor {
 
 /// An 8-bit RGB colour used for padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct RgbColor {
     pub r: u8,
     pub g: u8,
@@ -341,7 +337,6 @@ impl std::str::FromStr for RgbColor {
 /// all; offsets stay plain `u32` because `+0+0` is legal. Alignment and source
 /// bounds are still checked by [`Self::resolve`], which depends on the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct CropSpec {
     pub width: NonZeroU32,
     pub height: NonZeroU32,
@@ -463,7 +458,6 @@ impl std::str::FromStr for CropSpec {
 /// A validated pad request. Explicit offsets are optional; when absent the
 /// source is centred and the offset is rounded down to the alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct PadSpec {
     pub width: u32,
     pub height: u32,
@@ -657,7 +651,6 @@ impl std::str::FromStr for PadSpec {
 
 /// Fully resolved pad geometry and YUV fill colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct PadRect {
     pub width: u32,
     pub height: u32,
@@ -670,7 +663,6 @@ pub struct PadRect {
 
 /// A 90-degree multiple rotation. 180 degrees keeps the source geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum RotateAngle {
     Deg90,
     #[default]
@@ -725,7 +717,6 @@ impl std::str::FromStr for RotateAngle {
 
 /// Axis about which a frame is mirrored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum FlipAxis {
     /// Mirror left-to-right.
     Horizontal,
@@ -769,7 +760,6 @@ impl std::str::FromStr for FlipAxis {
 
 /// An exact microsecond time range, parsed without floating-point arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct TrimRange {
     start_us: u64,
     end_us: u64,
@@ -969,7 +959,6 @@ impl std::str::FromStr for TrimRange {
 
 /// A validated linear audio gain, optionally parsed from decibels.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VolumeGain(f64);
 
 impl VolumeGain {
@@ -1059,7 +1048,6 @@ impl std::str::FromStr for VolumeGain {
 
 /// How a source image is resized before encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ScaleSpec {
     /// Exact target dimensions; must already satisfy the alignment constraint.
     Exact {
@@ -1357,7 +1345,6 @@ impl std::str::FromStr for ScaleSpec {
 
 /// Interpolation kernel used during resizing. `Lanczos3` is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ResizeAlgorithm {
     Bilinear,
     Bicubic,
@@ -1408,7 +1395,6 @@ impl std::str::FromStr for ResizeAlgorithm {
 
 /// A validated finite speed factor in `0.0625..=64.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct SpeedFactor(f64);
 
 impl SpeedFactor {
@@ -1494,7 +1480,6 @@ impl std::str::FromStr for SpeedFactor {
 /// `fastconv_domain::TargetFps` remains at the crate root; this type is only
 /// re-exported from `fastconv_domain::filters`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct TargetFps(f64);
 
 impl TargetFps {
@@ -1587,7 +1572,6 @@ impl std::str::FromStr for TargetFps {
 
 /// Which strategy resolves a target FPS against the source timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum FpsMode {
     /// Resample frames to the requested rate without changing playback speed.
     #[default]
@@ -1637,7 +1621,6 @@ impl std::str::FromStr for FpsMode {
 
 /// A single temporal (timeline-altering) video filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum TemporalFilter {
     /// Resample frames to a target FPS, keeping playback speed unchanged.
     ResampleFps { fps: TargetFps },
@@ -1710,7 +1693,6 @@ impl fmt::Display for TemporalFilter {
 
 /// How audio is timed when a speed filter changes a video's duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioSpeedMode {
     /// Keep the original pitch while stretching/compressing audio.
     #[default]
@@ -1760,7 +1742,6 @@ impl std::str::FromStr for AudioSpeedMode {
 
 /// A validated chain of still-image filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct ImageFilterChain {
     scale: Option<ScaleSpec>,
     algorithm: ResizeAlgorithm,
@@ -1952,7 +1933,6 @@ impl fmt::Display for ImageFilterChain {
 /// A validated chain of video filters. Pixel and temporal filters are tracked
 /// separately so plan validation can reject each family independently.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VideoFilterChain {
     scale: Option<ScaleSpec>,
     algorithm: ResizeAlgorithm,
@@ -2190,7 +2170,6 @@ impl fmt::Display for VideoFilterChain {
 
 /// A validated chain of audio filters.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioFilterChain {
     speed: Option<SpeedFactor>,
     speed_mode: AudioSpeedMode,
@@ -2306,6 +2285,273 @@ impl fmt::Display for AudioFilterChain {
             f.write_str("no audio filters")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for YuvMatrix {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Bt601 => JsonValue::variant("Bt601"),
+            Self::Bt709 => JsonValue::variant("Bt709"),
+            Self::Bt2020 => JsonValue::variant("Bt2020"),
+            Self::Unsupported(value) => JsonValue::tagged("Unsupported", value.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for YuvRange {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Limited => "Limited",
+            Self::Full => "Full",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for YuvColor {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("matrix", self.matrix.to_json()?),
+            ("range", self.range.to_json()?),
+            ("signalled", self.signalled.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for RgbColor {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("r", self.r.to_json()?),
+            ("g", self.g.to_json()?),
+            ("b", self.b.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for CropSpec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+            ("x", self.x.to_json()?),
+            ("y", self.y.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for PadSpec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+            ("x", self.x.to_json()?),
+            ("y", self.y.to_json()?),
+            ("color", self.color.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for PadRect {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+            ("x", self.x.to_json()?),
+            ("y", self.y.to_json()?),
+            ("y_plane", self.y_plane.to_json()?),
+            ("u_plane", self.u_plane.to_json()?),
+            ("v_plane", self.v_plane.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for RotateAngle {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Deg90 => "Deg90",
+            Self::Deg180 => "Deg180",
+            Self::Deg270 => "Deg270",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FlipAxis {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Horizontal => "Horizontal",
+            Self::Vertical => "Vertical",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TrimRange {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("start_us", self.start_us.to_json()?),
+            ("end_us", self.end_us.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VolumeGain {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ScaleSpec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Exact { width, height } => JsonValue::tagged(
+                "Exact",
+                JsonValue::object(vec![
+                    ("width", width.to_json()?),
+                    ("height", height.to_json()?),
+                ]),
+            ),
+            Self::FitWidth { width } => JsonValue::tagged(
+                "FitWidth",
+                JsonValue::object(vec![("width", width.to_json()?)]),
+            ),
+            Self::FitHeight { height } => JsonValue::tagged(
+                "FitHeight",
+                JsonValue::object(vec![("height", height.to_json()?)]),
+            ),
+            Self::FitBox {
+                max_width,
+                max_height,
+            } => JsonValue::tagged(
+                "FitBox",
+                JsonValue::object(vec![
+                    ("max_width", max_width.to_json()?),
+                    ("max_height", max_height.to_json()?),
+                ]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ResizeAlgorithm {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Bilinear => "Bilinear",
+            Self::Bicubic => "Bicubic",
+            Self::Lanczos3 => "Lanczos3",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for SpeedFactor {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TargetFps {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FpsMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Resample => "Resample",
+            Self::Conform => "Conform",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TemporalFilter {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::ResampleFps { fps } => JsonValue::tagged(
+                "ResampleFps",
+                JsonValue::object(vec![("fps", fps.to_json()?)]),
+            ),
+            Self::Speed { speed, output_fps } => JsonValue::tagged(
+                "Speed",
+                JsonValue::object(vec![
+                    ("speed", speed.to_json()?),
+                    ("output_fps", output_fps.to_json()?),
+                ]),
+            ),
+            Self::ConformFps { fps } => JsonValue::tagged(
+                "ConformFps",
+                JsonValue::object(vec![("fps", fps.to_json()?)]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioSpeedMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::PreservePitch => "PreservePitch",
+            Self::Resample => "Resample",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageFilterChain {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("scale", self.scale.to_json()?),
+            ("algorithm", self.algorithm.to_json()?),
+            ("crop", self.crop.to_json()?),
+            ("pad", self.pad.to_json()?),
+            ("rotate", self.rotate.to_json()?),
+            ("flip", self.flip.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoFilterChain {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("scale", self.scale.to_json()?),
+            ("algorithm", self.algorithm.to_json()?),
+            ("temporal", self.temporal.to_json()?),
+            ("audio_speed_mode", self.audio_speed_mode.to_json()?),
+            ("crop", self.crop.to_json()?),
+            ("pad", self.pad.to_json()?),
+            ("rotate", self.rotate.to_json()?),
+            ("flip", self.flip.to_json()?),
+            ("trim", self.trim.to_json()?),
+            ("volume", self.volume.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioFilterChain {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("speed", self.speed.to_json()?),
+            ("speed_mode", self.speed_mode.to_json()?),
+            ("trim", self.trim.to_json()?),
+            ("volume", self.volume.to_json()?),
+        ]))
     }
 }
 

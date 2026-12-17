@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{DomainError, MediaKind, require_non_empty, u64_to_f64};
 
@@ -11,7 +11,6 @@ const BYTES_PER_MEGABYTE: f64 = 1_000_000.0;
 
 /// Peak resident memory observed during a benchmark run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum PeakMemory {
     MeasuredBytes(NonZeroU64),
     Unavailable,
@@ -19,7 +18,6 @@ pub enum PeakMemory {
 
 /// Primary work unit used to compute benchmark throughput.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum WorkloadUnit {
     Bytes,
     VideoFrames(NonZeroU64),
@@ -27,7 +25,6 @@ pub enum WorkloadUnit {
 
 /// Derived throughput metric guaranteed to match measured duration and size.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum Throughput {
     MegabytesPerSec(f64),
     FramesPerSec { fps: f64, megabytes_per_sec: f64 },
@@ -57,7 +54,6 @@ pub struct BenchmarkSample {
 
 /// Validated, self-consistent performance record for a benchmark workload.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct BenchmarkMetrics {
     workload_name: String,
     media_kind: MediaKind,
@@ -155,6 +151,63 @@ impl BenchmarkMetrics {
     #[must_use]
     pub fn size_ratio(&self) -> f64 {
         u64_to_f64(self.output_bytes.get()) / u64_to_f64(self.input_bytes.get())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for PeakMemory {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::MeasuredBytes(bytes) => JsonValue::tagged("MeasuredBytes", bytes.to_json()?),
+            Self::Unavailable => JsonValue::variant("Unavailable"),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for WorkloadUnit {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Bytes => JsonValue::variant("Bytes"),
+            Self::VideoFrames(frames) => JsonValue::tagged("VideoFrames", frames.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for Throughput {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::MegabytesPerSec(megabytes_per_sec) => {
+                JsonValue::tagged("MegabytesPerSec", megabytes_per_sec.to_json()?)
+            }
+            Self::FramesPerSec {
+                fps,
+                megabytes_per_sec,
+            } => JsonValue::tagged(
+                "FramesPerSec",
+                JsonValue::object(vec![
+                    ("fps", fps.to_json()?),
+                    ("megabytes_per_sec", megabytes_per_sec.to_json()?),
+                ]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for BenchmarkMetrics {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("workload_name", self.workload_name.to_json()?),
+            ("media_kind", self.media_kind.to_json()?),
+            ("tool_label", self.tool_label.to_json()?),
+            ("duration_ms", self.duration_ms.to_json()?),
+            ("input_bytes", self.input_bytes.to_json()?),
+            ("output_bytes", self.output_bytes.to_json()?),
+            ("throughput", self.throughput.to_json()?),
+            ("peak_memory", self.peak_memory.to_json()?),
+        ]))
     }
 }
 

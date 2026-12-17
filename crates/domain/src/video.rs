@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{
     AudioInputFormat, AudioStreamInfo, DomainError, GpuBackend, HardwareBackend, PathRole,
@@ -13,7 +13,6 @@ use crate::{
 
 /// Video container formats supported for remuxing and transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoContainerFormat {
     Mp4,
     Mkv,
@@ -247,7 +246,6 @@ impl fmt::Display for VideoContainerFormat {
 
 /// Video/audio codecs that fastconv recognises in containers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoCodec {
     H264,
     Hevc,
@@ -504,7 +502,6 @@ impl fmt::Display for VideoCodec {
 
 /// Video codec selected for re-encoding, distinct from probed bitstream codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum TargetVideoCodec {
     H264,
     Hevc,
@@ -647,7 +644,6 @@ impl fmt::Display for TargetVideoCodec {
 
 /// Audio codec selected for re-encoding inside a video container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum TargetAudioCodec {
     Aac,
     Opus,
@@ -745,7 +741,6 @@ impl fmt::Display for TargetAudioCodec {
 
 /// Validated lossy video quality factor in `0..=100`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VideoQuality(u8);
 
 impl VideoQuality {
@@ -851,7 +846,6 @@ const fn bitrate_display(bps: u32) -> (u32, &'static str) {
 
 /// Validated video bitrate in bits per second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VideoBitrate(u32);
 
 impl VideoBitrate {
@@ -900,7 +894,6 @@ impl fmt::Display for VideoBitrate {
 /// Validated audio bitrate in bits per second. Codec-specific limits are
 /// applied by [`AudioEncodeConfig::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioBitrate(u32);
 
 impl AudioBitrate {
@@ -948,7 +941,6 @@ impl fmt::Display for AudioBitrate {
 
 /// Validated audio sample rate in Hz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioSampleRate(NonZeroU32);
 
 impl AudioSampleRate {
@@ -977,7 +969,6 @@ impl fmt::Display for AudioSampleRate {
 
 /// Validated audio channel count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioChannels(NonZeroU16);
 
 impl AudioChannels {
@@ -1008,7 +999,6 @@ impl fmt::Display for AudioChannels {
 /// container. Nothing here is applied until it has been checked against a
 /// concrete codec by [`AudioEncodeConfig::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioEncodeOptions {
     bitrate: Option<AudioBitrate>,
     sample_rate: Option<AudioSampleRate>,
@@ -1053,7 +1043,6 @@ impl AudioEncodeOptions {
 /// Validated audio encoder settings for one target codec, with all unspecified
 /// fields left as `None` so the pipeline can keep its existing defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioEncodeConfig {
     codec: TargetAudioCodec,
     bitrate: Option<AudioBitrate>,
@@ -1326,7 +1315,6 @@ pub fn validate_audio_options_for_container(
 /// codec and the selected encoder backend. Forced `Nvdec` never silently
 /// degrades to CPU decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum HardwareDecodeBackend {
     Auto,
     Cpu,
@@ -1457,7 +1445,6 @@ impl fmt::Display for HardwareDecodeBackend {
 
 /// Concrete, validated decode path carried from probe into the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoDecodeMode {
     Cpu,
     Nvdec,
@@ -1541,7 +1528,6 @@ pub fn validate_mediacodec_zero_copy_filters(
 /// each item is resolved separately, so one batch may use both paths. `NoVideo`
 /// means no item dispatched a video decode (e.g. an audio-only copy batch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoDecodePaths {
     NoVideo,
     Cpu,
@@ -1639,7 +1625,6 @@ impl From<VideoDecodeMode> for VideoDecodePaths {
 
 /// Explicit rate-control choice for video encoders that support it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoRateControl {
     Quality(VideoQuality),
     Bitrate(VideoBitrate),
@@ -1676,7 +1661,6 @@ impl fmt::Display for VideoRateControl {
 
 /// Compile-time-legal video encoder choice: a codec/backend pair and its rate control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoEncodeMode {
     CpuH264 { rate_control: VideoRateControl },
     CpuAv1 { rate_control: VideoRateControl },
@@ -1934,7 +1918,6 @@ impl fmt::Display for VideoEncodeMode {
 
 /// Per-track decision for a video stream during transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoTrackAction {
     Copy,
     Encode(VideoEncodeMode),
@@ -1961,7 +1944,6 @@ impl fmt::Display for VideoTrackAction {
 
 /// Per-track decision for an audio stream during video transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioTrackAction {
     Copy,
     Encode(AudioEncodeConfig),
@@ -1999,7 +1981,6 @@ impl fmt::Display for AudioTrackAction {
 
 /// How an external audio track relates to the source video's own audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ExternalAudioMode {
     /// Keep the source audio tracks and add the external track after them.
     Append,
@@ -2112,7 +2093,6 @@ impl ExternalAudioTrack {
 
 /// Kind of a stream inside a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoStreamKind {
     Video,
     Audio,
@@ -2137,7 +2117,6 @@ impl fmt::Display for VideoStreamKind {
 /// Playback loop count signalled by an animation source. `Times(1)` plays once;
 /// there is deliberately no `Times(0)` (that bit pattern means "forever").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AnimationLoop {
     #[default]
     Infinite,
@@ -2147,7 +2126,6 @@ pub enum AnimationLoop {
 /// Animation facts validated once at the probe boundary and carried unchanged
 /// into execution, so the pipeline never re-parses container metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AnimationMeta {
     loop_count: AnimationLoop,
     has_alpha: bool,
@@ -2191,7 +2169,6 @@ impl AnimationMeta {
 
 /// Probed stream metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VideoStreamInfo {
     codec: VideoCodec,
     kind: VideoStreamKind,
@@ -2439,7 +2416,6 @@ impl VideoRemuxPlan {
 
 /// Report after a remux batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VideoRemuxReport {
     files_remuxed: NonZeroUsize,
     total_input_bytes: NonZeroU64,
@@ -2960,7 +2936,6 @@ impl VideoTranscodePlan {
 
 /// Report after a transcode batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct VideoTranscodeReport {
     files_converted: NonZeroUsize,
     frames_processed: u64,
@@ -3070,6 +3045,394 @@ impl VideoTranscodeReport {
             return 0.0;
         }
         u64_to_f64(self.frames_processed) / secs
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoContainerFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Mp4 => "Mp4",
+            Self::Mkv => "Mkv",
+            Self::Webm => "Webm",
+            Self::Mov => "Mov",
+            Self::Avi => "Avi",
+            Self::Ts => "Ts",
+            Self::Gif => "Gif",
+            Self::Webp => "Webp",
+            Self::Apng => "Apng",
+            Self::Jxl => "Jxl",
+            Self::Avif => "Avif",
+            Self::Heic => "Heic",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoCodec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::H264 => "H264",
+            Self::Hevc => "Hevc",
+            Self::Av1 => "Av1",
+            Self::Vp9 => "Vp9",
+            Self::Mjpeg => "Mjpeg",
+            Self::Aac => "Aac",
+            Self::Opus => "Opus",
+            Self::Mp3 => "Mp3",
+            Self::Vorbis => "Vorbis",
+            Self::Flac => "Flac",
+            Self::Pcm => "Pcm",
+            Self::TimedText => "TimedText",
+            Self::Gif => "Gif",
+            Self::Webp => "Webp",
+            Self::Apng => "Apng",
+            Self::Jxl => "Jxl",
+            Self::Avif => "Avif",
+            Self::Heic => "Heic",
+            Self::Unknown => "Unknown",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TargetVideoCodec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::H264 => "H264",
+            Self::Hevc => "Hevc",
+            Self::Av1 => "Av1",
+            Self::Vp9 => "Vp9",
+            Self::Mjpeg => "Mjpeg",
+            Self::Gif => "Gif",
+            Self::Webp => "Webp",
+            Self::Apng => "Apng",
+            Self::Jxl => "Jxl",
+            Self::Avif => "Avif",
+            Self::Heic => "Heic",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TargetAudioCodec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Aac => "Aac",
+            Self::Opus => "Opus",
+            Self::Mp3 => "Mp3",
+            Self::Vorbis => "Vorbis",
+            Self::Flac => "Flac",
+            Self::Pcm => "Pcm",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoQuality {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoBitrate {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioBitrate {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioSampleRate {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioChannels {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioEncodeOptions {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("bitrate", self.bitrate.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("channels", self.channels.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioEncodeConfig {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("codec", self.codec.to_json()?),
+            ("bitrate", self.bitrate.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("channels", self.channels.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for HardwareDecodeBackend {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "Cpu",
+            Self::Nvdec => "Nvdec",
+            Self::MediaCodec => "MediaCodec",
+            Self::V4l2 => "V4l2",
+            Self::VideoToolbox => "VideoToolbox",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoDecodeMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Cpu => "Cpu",
+            Self::Nvdec => "Nvdec",
+            Self::MediaCodec => "MediaCodec",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoDecodePaths {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::NoVideo => JsonValue::variant("NoVideo"),
+            Self::Cpu => JsonValue::variant("Cpu"),
+            Self::Nvdec => JsonValue::variant("Nvdec"),
+            Self::MediaCodec => JsonValue::variant("MediaCodec"),
+            Self::Mixed {
+                nvdec_files,
+                cpu_files,
+            } => JsonValue::tagged(
+                "Mixed",
+                JsonValue::object(vec![
+                    ("nvdec_files", nvdec_files.to_json()?),
+                    ("cpu_files", cpu_files.to_json()?),
+                ]),
+            ),
+            Self::MixedMediaCodec {
+                mediacodec_files,
+                cpu_files,
+            } => JsonValue::tagged(
+                "MixedMediaCodec",
+                JsonValue::object(vec![
+                    ("mediacodec_files", mediacodec_files.to_json()?),
+                    ("cpu_files", cpu_files.to_json()?),
+                ]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoRateControl {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Quality(quality) => JsonValue::tagged("Quality", quality.to_json()?),
+            Self::Bitrate(bitrate) => JsonValue::tagged("Bitrate", bitrate.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoEncodeMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::CpuH264 { rate_control } => JsonValue::tagged(
+                "CpuH264",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::CpuAv1 { rate_control } => JsonValue::tagged(
+                "CpuAv1",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::CpuVp9 { rate_control } => JsonValue::tagged(
+                "CpuVp9",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::CpuMjpeg { quality } => JsonValue::tagged(
+                "CpuMjpeg",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::CpuGif { quality } => JsonValue::tagged(
+                "CpuGif",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::CpuWebp { quality } => JsonValue::tagged(
+                "CpuWebp",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::CpuApng { quality } => JsonValue::tagged(
+                "CpuApng",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::CpuJxl { quality } => JsonValue::tagged(
+                "CpuJxl",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::CpuAvif { quality } => JsonValue::tagged(
+                "CpuAvif",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::CpuHeic { quality } => JsonValue::tagged(
+                "CpuHeic",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::NvencH264 { rate_control } => JsonValue::tagged(
+                "NvencH264",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::NvencHevc { rate_control } => JsonValue::tagged(
+                "NvencHevc",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::MediaCodecH264 { rate_control } => JsonValue::tagged(
+                "MediaCodecH264",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::MediaCodecHevc { rate_control } => JsonValue::tagged(
+                "MediaCodecHevc",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+            Self::MediaCodecAv1 { rate_control } => JsonValue::tagged(
+                "MediaCodecAv1",
+                JsonValue::object(vec![("rate_control", rate_control.to_json()?)]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoTrackAction {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Copy => JsonValue::variant("Copy"),
+            Self::Encode(mode) => JsonValue::tagged("Encode", mode.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioTrackAction {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Copy => JsonValue::variant("Copy"),
+            Self::Encode(config) => JsonValue::tagged("Encode", config.to_json()?),
+            Self::Drop => JsonValue::variant("Drop"),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ExternalAudioMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Append => "Append",
+            Self::Replace => "Replace",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoStreamKind {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Subtitle => "Subtitle",
+            Self::Data => "Data",
+            Self::Other => "Other",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AnimationLoop {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Infinite => JsonValue::variant("Infinite"),
+            Self::Times(count) => JsonValue::tagged("Times", count.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AnimationMeta {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("loop_count", self.loop_count.to_json()?),
+            ("has_alpha", self.has_alpha.to_json()?),
+            ("frame_count", self.frame_count.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoStreamInfo {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("codec", self.codec.to_json()?),
+            ("kind", self.kind.to_json()?),
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+            ("channels", self.channels.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("timebase_num", self.timebase_num.to_json()?),
+            ("timebase_den", self.timebase_den.to_json()?),
+            ("duration", self.duration.to_json()?),
+            ("language", self.language.to_json()?),
+            ("animation", self.animation.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoRemuxReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("files_remuxed", self.files_remuxed.to_json()?),
+            ("total_input_bytes", self.total_input_bytes.to_json()?),
+            ("total_output_bytes", self.total_output_bytes.to_json()?),
+            ("duration", self.duration.to_json()?),
+            ("worker_threads_used", self.worker_threads_used.to_json()?),
+            ("backend", self.backend.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoTranscodeReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("files_converted", self.files_converted.to_json()?),
+            ("frames_processed", self.frames_processed.to_json()?),
+            ("total_input_bytes", self.total_input_bytes.to_json()?),
+            ("total_output_bytes", self.total_output_bytes.to_json()?),
+            ("duration", self.duration.to_json()?),
+            ("worker_threads_used", self.worker_threads_used.to_json()?),
+            ("backend", self.backend.to_json()?),
+            ("hardware_device", self.hardware_device.to_json()?),
+            ("decode_paths", self.decode_paths.to_json()?),
+        ]))
     }
 }
 

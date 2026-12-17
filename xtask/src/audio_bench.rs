@@ -7,10 +7,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::json::{FromJson, JsonValue, ToJson};
 use fastconv_domain::{
     BenchmarkMetrics, BenchmarkSample, HostHardware, MediaKind, PeakMemory, WorkloadUnit,
 };
-use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -32,14 +32,13 @@ const AV_SYNC_TOLERANCE: f64 = 0.3;
 const AV_SYNC_CLIP_SECS: u32 = 5;
 const SPEED_FACTORS: [f64; 3] = [0.5, 1.5, 2.0];
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 struct ContentCheck {
     check: String,
     detail: String,
     passed: bool,
 }
 
-#[derive(Serialize)]
 struct AudioBenchReport {
     schema_version: u32,
     ffmpeg_version: String,
@@ -49,7 +48,7 @@ struct AudioBenchReport {
     content_checks: Vec<ContentCheck>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct AudioValidation {
     workload: String,
     tool: String,
@@ -59,7 +58,6 @@ struct AudioValidation {
     duration_secs: f64,
 }
 
-#[derive(Serialize)]
 struct AudioSpeedReport {
     schema_version: u32,
     ffmpeg_version: String,
@@ -70,7 +68,7 @@ struct AudioSpeedReport {
     content_checks: Vec<ContentCheck>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct AvSyncValidation {
     workload: String,
     tool: String,
@@ -82,19 +80,16 @@ struct AvSyncValidation {
     passed: bool,
 }
 
-#[derive(Deserialize)]
 struct FfprobeOutput {
     streams: Vec<FfprobeStream>,
     format: Option<FfprobeFormat>,
 }
 
-#[derive(Deserialize)]
 struct SyncProbeOutput {
     streams: Vec<SyncProbeStream>,
     format: Option<FfprobeFormat>,
 }
 
-#[derive(Deserialize)]
 struct SyncProbeStream {
     codec_type: String,
     codec_name: String,
@@ -103,12 +98,10 @@ struct SyncProbeStream {
     avg_frame_rate: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct FfprobeStream {
     codec_name: String,
     sample_rate: Option<String>,
@@ -519,8 +512,11 @@ pub fn run(root: &Path) -> Result<(), String> {
         validation,
         content_checks,
     };
-    let json = serde_json::to_string_pretty(&report)
-        .map_err(|err| format!("failed to serialize audio benchmark: {err}"))?;
+    let json = crate::json::to_string_pretty(
+        &report
+            .to_json()
+            .map_err(|err| format!("failed to serialize audio benchmark: {err}"))?,
+    )?;
     let json_path = bench_dir.join("audio-head-to-head.json");
     fs::write(&json_path, format!("{json}\n"))
         .map_err(|err| format!("failed to write '{}': {err}", json_path.display()))?;
@@ -1233,7 +1229,7 @@ fn validate(
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)
+    let parsed: FfprobeOutput = crate::json::parse(&probe.stdout)
         .map_err(|err| format!("invalid ffprobe JSON for '{}': {err}", output.display()))?;
     let stream = parsed
         .streams
@@ -1411,7 +1407,7 @@ fn validate_av_sync(
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let parsed: SyncProbeOutput = serde_json::from_slice(&probe.stdout)
+    let parsed: SyncProbeOutput = crate::json::parse(&probe.stdout)
         .map_err(|err| format!("invalid ffprobe JSON for '{}': {err}", output.display()))?;
     let video = parsed
         .streams
@@ -1788,8 +1784,11 @@ pub fn run_audio_speed(root: &Path) -> Result<(), String> {
         sync_validation,
         content_checks,
     };
-    let json = serde_json::to_string_pretty(&report)
-        .map_err(|err| format!("failed to serialize audio speed benchmark: {err}"))?;
+    let json = crate::json::to_string_pretty(
+        &report
+            .to_json()
+            .map_err(|err| format!("failed to serialize audio speed benchmark: {err}"))?,
+    )?;
     let json_path = bench_dir.join("audio-speed-head-to-head.json");
     fs::write(&json_path, format!("{json}\n"))
         .map_err(|err| format!("failed to write '{}': {err}", json_path.display()))?;
@@ -1799,6 +1798,125 @@ pub fn run_audio_speed(root: &Path) -> Result<(), String> {
     fs::remove_dir_all(&tmp)
         .map_err(|err| format!("failed to clean '{}': {err}", tmp.display()))?;
     Ok(())
+}
+
+impl ToJson for ContentCheck {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("check", self.check.to_json()?),
+            ("detail", self.detail.to_json()?),
+            ("passed", self.passed.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for AudioBenchReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("schema_version", self.schema_version.to_json()?),
+            ("ffmpeg_version", self.ffmpeg_version.to_json()?),
+            ("hardware", self.hardware.to_json()?),
+            ("results", self.results.to_json()?),
+            ("validation", self.validation.to_json()?),
+            ("content_checks", self.content_checks.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for AudioValidation {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("workload", self.workload.to_json()?),
+            ("tool", self.tool.to_json()?),
+            ("codec", self.codec.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("channels", self.channels.to_json()?),
+            ("duration_secs", self.duration_secs.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for AudioSpeedReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("schema_version", self.schema_version.to_json()?),
+            ("ffmpeg_version", self.ffmpeg_version.to_json()?),
+            ("hardware", self.hardware.to_json()?),
+            ("results", self.results.to_json()?),
+            ("validation", self.validation.to_json()?),
+            ("sync_validation", self.sync_validation.to_json()?),
+            ("content_checks", self.content_checks.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for AvSyncValidation {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("workload", self.workload.to_json()?),
+            ("tool", self.tool.to_json()?),
+            ("video_codec", self.video_codec.to_json()?),
+            ("audio_codec", self.audio_codec.to_json()?),
+            ("video_duration_secs", self.video_duration_secs.to_json()?),
+            ("audio_duration_secs", self.audio_duration_secs.to_json()?),
+            ("delta_secs", self.delta_secs.to_json()?),
+            ("passed", self.passed.to_json()?),
+        ]))
+    }
+}
+
+impl FromJson for FfprobeOutput {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            streams: crate::json::required(fields, "streams")?,
+            format: crate::json::optional(fields, "format")?,
+        })
+    }
+}
+
+impl FromJson for SyncProbeOutput {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            streams: crate::json::required(fields, "streams")?,
+            format: crate::json::optional(fields, "format")?,
+        })
+    }
+}
+
+impl FromJson for SyncProbeStream {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            codec_type: crate::json::required(fields, "codec_type")?,
+            codec_name: crate::json::required(fields, "codec_name")?,
+            duration: crate::json::optional(fields, "duration")?,
+            nb_frames: crate::json::optional(fields, "nb_frames")?,
+            avg_frame_rate: crate::json::optional(fields, "avg_frame_rate")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeFormat {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            duration: crate::json::optional(fields, "duration")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeStream {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            codec_name: crate::json::required(fields, "codec_name")?,
+            sample_rate: crate::json::optional(fields, "sample_rate")?,
+            channels: crate::json::optional(fields, "channels")?,
+            duration: crate::json::optional(fields, "duration")?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1831,5 +1949,53 @@ mod tests {
             })
             .collect();
         assert_eq!(outputs, ["track.flac"; 4]);
+    }
+
+    #[test]
+    fn parses_ffprobe_audio_json() -> Result<(), String> {
+        let sample = r#"{"streams":[{"codec_name":"aac","sample_rate":"48000","channels":2,"duration":"3.5"}],"format":{"duration":"3.5"}}"#;
+        let parsed: super::FfprobeOutput = crate::json::parse_str(sample)?;
+        assert_eq!(parsed.streams[0].codec_name, "aac");
+        assert_eq!(parsed.streams[0].sample_rate.as_deref(), Some("48000"));
+        assert_eq!(parsed.streams[0].channels, Some(2));
+        assert_eq!(parsed.streams[0].duration.as_deref(), Some("3.5"));
+        assert_eq!(
+            parsed.format.and_then(|format| format.duration).as_deref(),
+            Some("3.5")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prints_audio_report_shape_subset() -> Result<(), String> {
+        use crate::json::{JsonValue, ToJson};
+
+        let validation = super::AudioValidation {
+            workload: "wav".to_owned(),
+            tool: "fastconv".to_owned(),
+            codec: "pcm_s16le".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration_secs: 1.5,
+        };
+        let check = super::ContentCheck {
+            check: "rms".to_owned(),
+            detail: "ok".to_owned(),
+            passed: true,
+        };
+        let value = JsonValue::object(vec![
+            ("validation", vec![validation].to_json()?),
+            ("content_checks", vec![check].to_json()?),
+        ]);
+        assert_eq!(
+            crate::json::to_string(&value)?,
+            concat!(
+                "{\"validation\":[{\"workload\":\"wav\",\"tool\":\"fastconv\",",
+                "\"codec\":\"pcm_s16le\",\"sample_rate\":48000,\"channels\":2,",
+                "\"duration_secs\":1.5}],\"content_checks\":[{\"check\":\"rms\",",
+                "\"detail\":\"ok\",\"passed\":true}]}"
+            )
+        );
+        Ok(())
     }
 }

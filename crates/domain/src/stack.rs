@@ -12,7 +12,7 @@ use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{
     AnimationLoop, DomainError, GpuBackend, HardwareBackend, HostHardware, ImageDimensions,
@@ -29,7 +29,6 @@ const MJPEG_MAX_PIXELS: u64 = 16_777_216;
 /// Animation-only output formats. Video containers are intentionally absent:
 /// Feature 6 extends [`StackExecutionMode`] instead of overloading this enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum StackTargetFormat {
     Gif,
     Webp,
@@ -125,7 +124,6 @@ impl fmt::Display for StackTargetFormat {
 /// exactly once in `fastconv-probe`; an explicit GPU backend is never replaced
 /// by a CPU encoder when hardware is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum StackBackendRequest {
     Auto,
     Explicit(HardwareBackend),
@@ -177,7 +175,6 @@ impl fmt::Display for StackBackendRequest {
 /// Finite, strictly positive frame rate. The bounds keep one frame
 /// duration at least 1 µs and below `u64::MAX` µs even after multiplication.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct StackFps(f64);
 
 impl StackFps {
@@ -318,7 +315,6 @@ impl fmt::Display for StackFps {
 
 /// One validated source frame of a stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct StackFrame {
     source: PathBuf,
     format: ImageInputFormat,
@@ -404,7 +400,6 @@ impl StackFrame {
 /// compatibility check. The fields are private so a caller cannot build an
 /// incompatible pair (for example `WebM` with CPU H.264) by struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct StackVideoMode {
     container: VideoContainerFormat,
     encode_mode: VideoEncodeMode,
@@ -426,7 +421,6 @@ impl StackVideoMode {
 /// of the variant, so a backend can never disagree with it and a video plan can
 /// never carry an animation loop count (or vice versa).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum StackExecutionMode {
     Animation {
         format: StackTargetFormat,
@@ -722,7 +716,6 @@ impl fmt::Display for StackExecutionMode {
 
 /// Validated, non-empty, uniformly sized frame sequence ready for execution.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct FrameSequencePlan {
     frames: Vec<StackFrame>,
     dimensions: ImageDimensions,
@@ -910,7 +903,6 @@ impl FrameSequencePlan {
 
 /// Execution summary returned after a frame sequence is encoded.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct FrameSequenceReport {
     frames_encoded: NonZeroU64,
     dimensions: ImageDimensions,
@@ -1021,6 +1013,112 @@ pub fn parse_animation_loop(raw: &str) -> Result<AnimationLoop, DomainError> {
             raw: raw.to_owned(),
         })?;
     Ok(AnimationLoop::Times(times))
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for StackTargetFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Gif => "Gif",
+            Self::Webp => "Webp",
+            Self::Apng => "Apng",
+            Self::Jxl => "Jxl",
+            Self::Avif => "Avif",
+            Self::Heic => "Heic",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for StackBackendRequest {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Auto => JsonValue::variant("Auto"),
+            Self::Explicit(backend) => JsonValue::tagged("Explicit", backend.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for StackFps {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for StackFrame {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("source", self.source.to_json()?),
+            ("format", self.format.to_json()?),
+            ("has_alpha", self.has_alpha.to_json()?),
+            ("source_dimensions", self.source_dimensions.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for StackVideoMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("container", self.container.to_json()?),
+            ("encode_mode", self.encode_mode.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for StackExecutionMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Animation {
+                format,
+                quality,
+                loop_count,
+            } => JsonValue::tagged(
+                "Animation",
+                JsonValue::object(vec![
+                    ("format", format.to_json()?),
+                    ("quality", quality.to_json()?),
+                    ("loop_count", loop_count.to_json()?),
+                ]),
+            ),
+            Self::Video(video) => JsonValue::tagged("Video", video.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FrameSequencePlan {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("frames", self.frames.to_json()?),
+            ("dimensions", self.dimensions.to_json()?),
+            ("fps", self.fps.to_json()?),
+            ("target_path", self.target_path.to_json()?),
+            ("mode", self.mode.to_json()?),
+            ("worker_threads", self.worker_threads.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FrameSequenceReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("frames_encoded", self.frames_encoded.to_json()?),
+            ("dimensions", self.dimensions.to_json()?),
+            ("fps", self.fps.to_json()?),
+            ("target_container", self.target_container.to_json()?),
+            ("video_codec", self.video_codec.to_json()?),
+            ("backend", self.backend.to_json()?),
+            ("hardware_device", self.hardware_device.to_json()?),
+            ("target_path", self.target_path.to_json()?),
+            ("output_bytes", self.output_bytes.to_json()?),
+            ("worker_threads", self.worker_threads.to_json()?),
+        ]))
+    }
 }
 
 #[cfg(test)]

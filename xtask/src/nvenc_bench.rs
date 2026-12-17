@@ -6,10 +6,10 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::json::{FromJson, JsonValue};
 use fastconv_domain::{
     BenchmarkMetrics, BenchmarkSample, MediaKind, PeakMemory, WorkloadUnit, u64_to_f64,
 };
-use serde::Deserialize;
 
 use crate::bench::format_baseline_table;
 use crate::fixtures::{VIDEO_DURATION_SECS, VIDEO_TOTAL_FRAMES, video_mp4_path};
@@ -18,13 +18,11 @@ const REPETITIONS: usize = 3;
 const MAX_CAPTURE_BYTES: u64 = 64 * 1024;
 const MIN_NVENC_PSNR_DB: f64 = 35.0;
 
-#[derive(Deserialize)]
 struct FfprobeOutput {
     streams: Vec<FfprobeStream>,
     format: FfprobeFormat,
 }
 
-#[derive(Deserialize)]
 struct FfprobeStream {
     codec_name: String,
     codec_type: String,
@@ -33,37 +31,32 @@ struct FfprobeStream {
     nb_read_packets: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct FfprobeFormat {
     duration: String,
 }
 
-#[derive(Deserialize)]
 struct FfprobeFramesOutput {
     frames: Vec<FfprobeFrame>,
 }
 
-#[derive(Deserialize)]
 struct FfprobeFrame {
     pict_type: Option<String>,
 }
 
 /// ffprobe emits packet timestamps as JSON numbers on some builds and as
 /// strings on others, so both representations are accepted.
-#[derive(Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 enum TimestampValue {
     Text(String),
     Number(i64),
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 struct FfprobePacket {
     pts: Option<TimestampValue>,
     dts: Option<TimestampValue>,
 }
 
-#[derive(Deserialize)]
 struct FfprobePacketsOutput {
     packets: Vec<FfprobePacket>,
 }
@@ -304,14 +297,12 @@ fn print_results(results: &[BenchmarkMetrics], validations: &[NvencValidation]) 
     }
 }
 
-#[derive(Deserialize)]
 struct CargoBuildMessage {
     reason: String,
     target: Option<CargoTarget>,
     executable: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct CargoTarget {
     name: String,
 }
@@ -322,7 +313,7 @@ pub(crate) fn parse_cargo_executable_from_messages(
 ) -> Option<PathBuf> {
     let mut executable = None;
     for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<CargoBuildMessage>(line) else {
+        let Ok(message) = crate::json::parse_str::<CargoBuildMessage>(line) else {
             continue;
         };
         if message.reason == "compiler-artifact"
@@ -621,7 +612,7 @@ fn check_stream_metadata(
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)
+    let parsed: FfprobeOutput = crate::json::parse(&probe.stdout)
         .map_err(|err| format!("failed to parse ffprobe JSON: {err}"))?;
 
     let video = parsed
@@ -695,7 +686,7 @@ fn check_packet_timestamps(output: &Path, workload: &str) -> Result<(), String> 
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let parsed: FfprobePacketsOutput = serde_json::from_slice(&probe.stdout)
+    let parsed: FfprobePacketsOutput = crate::json::parse(&probe.stdout)
         .map_err(|err| format!("failed to parse ffprobe packet JSON: {err}"))?;
     verify_packet_timestamps(&parsed.packets)
         .map_err(|err| format!("'{workload}' packet timestamps invalid: {err}"))
@@ -792,7 +783,7 @@ fn count_b_frames(output: &Path, workload: &str) -> Result<usize, String> {
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let parsed: FfprobeFramesOutput = serde_json::from_slice(&probe.stdout)
+    let parsed: FfprobeFramesOutput = crate::json::parse(&probe.stdout)
         .map_err(|err| format!("failed to parse ffprobe frame JSON: {err}"))?;
     let count = parsed
         .frames
@@ -874,6 +865,111 @@ fn parse_psnr_average_db(output: &str) -> Option<f64> {
         }
     }
     None
+}
+
+impl FromJson for FfprobeOutput {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            streams: crate::json::required(fields, "streams")?,
+            format: crate::json::required(fields, "format")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeStream {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            codec_name: crate::json::required(fields, "codec_name")?,
+            codec_type: crate::json::required(fields, "codec_type")?,
+            width: crate::json::optional(fields, "width")?,
+            height: crate::json::optional(fields, "height")?,
+            nb_read_packets: crate::json::optional(fields, "nb_read_packets")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeFormat {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            duration: crate::json::required(fields, "duration")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeFramesOutput {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            frames: crate::json::required(fields, "frames")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeFrame {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            pict_type: crate::json::optional(fields, "pict_type")?,
+        })
+    }
+}
+
+impl FromJson for TimestampValue {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        match value {
+            JsonValue::String(text) => Ok(Self::Text(text.clone())),
+            JsonValue::Int(number) => Ok(Self::Number(*number)),
+            JsonValue::UInt(number) => i64::try_from(*number)
+                .map(Self::Number)
+                .map_err(|_| format!("timestamp {number} does not fit into i64")),
+            other => Err(format!(
+                "timestamp must be a string or an integer, got {}",
+                crate::json::kind(other)
+            )),
+        }
+    }
+}
+
+impl FromJson for FfprobePacket {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            pts: crate::json::optional(fields, "pts")?,
+            dts: crate::json::optional(fields, "dts")?,
+        })
+    }
+}
+
+impl FromJson for FfprobePacketsOutput {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            packets: crate::json::required(fields, "packets")?,
+        })
+    }
+}
+
+impl FromJson for CargoBuildMessage {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            reason: crate::json::required(fields, "reason")?,
+            target: crate::json::optional(fields, "target")?,
+            executable: crate::json::optional(fields, "executable")?,
+        })
+    }
+}
+
+impl FromJson for CargoTarget {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            name: crate::json::required(fields, "name")?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -999,5 +1095,70 @@ frame=600 fps=0.0 q=-0.0 size=N/A time=00:00:10.00 bitrate=N/A speed=20x
         let mut not_a_number = valid;
         not_a_number[10] = packet("333330", "N/A");
         assert!(verify_packet_timestamps(&not_a_number).is_err());
+    }
+
+    #[test]
+    fn parses_ffprobe_json_fields_and_rejects_bad_input() -> Result<(), String> {
+        let sample = r#"{"streams":[{"codec_name":"h264","codec_type":"video","width":1920,"height":1080,"nb_read_packets":"600"}],"format":{"duration":"10.5"}}"#;
+        let parsed: super::FfprobeOutput = crate::json::parse_str(sample)?;
+        assert_eq!(parsed.streams.len(), 1);
+        assert_eq!(parsed.streams[0].codec_name, "h264");
+        assert_eq!(parsed.streams[0].width, Some(1920));
+        assert_eq!(parsed.streams[0].nb_read_packets.as_deref(), Some("600"));
+        assert_eq!(parsed.format.duration, "10.5");
+
+        let missing =
+            crate::json::parse_str::<super::FfprobeOutput>(r#"{"format":{"duration":"1"}}"#);
+        assert_eq!(
+            missing.err(),
+            Some("missing required field `streams`".to_owned())
+        );
+
+        let wrong_type =
+            crate::json::parse_str::<super::FfprobeOutput>(r#"{"streams":[],"format":"x"}"#);
+        assert_eq!(
+            wrong_type.err(),
+            Some("field `format`: expected a JSON object, got a string".to_owned())
+        );
+
+        let out_of_range = crate::json::parse_str::<super::FfprobeOutput>(
+            r#"{"streams":[{"codec_name":"h264","codec_type":"video","width":4294967296}],"format":{"duration":"1"}}"#,
+        );
+        assert_eq!(
+            out_of_range.err(),
+            Some(
+                "field `streams`: field `width`: integer 4294967296 is out of range for u32"
+                    .to_owned()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_timestamp_value_as_text_or_number() -> Result<(), String> {
+        match crate::json::parse_str::<TimestampValue>("\"123\"")? {
+            TimestampValue::Text(text) => assert_eq!(text, "123"),
+            TimestampValue::Number(_) => return Err("expected text timestamp".to_owned()),
+        }
+        match crate::json::parse_str::<TimestampValue>("123")? {
+            TimestampValue::Number(number) => assert_eq!(number, 123),
+            TimestampValue::Text(_) => return Err("expected numeric timestamp".to_owned()),
+        }
+        assert!(crate::json::parse_str::<TimestampValue>("1.5").is_err());
+        assert!(crate::json::parse_str::<TimestampValue>("null").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_cargo_build_message_with_unknown_keys() -> Result<(), String> {
+        let line = r#"{"reason":"compiler-artifact","target":{"name":"fastconv","kind":["bin"]},"executable":"/tmp/fastconv","fresh":false}"#;
+        let message: super::CargoBuildMessage = crate::json::parse_str(line)?;
+        assert_eq!(message.reason, "compiler-artifact");
+        assert_eq!(
+            message.target.as_ref().map(|target| target.name.as_str()),
+            Some("fastconv")
+        );
+        assert_eq!(message.executable.as_deref(), Some("/tmp/fastconv"));
+        Ok(())
     }
 }

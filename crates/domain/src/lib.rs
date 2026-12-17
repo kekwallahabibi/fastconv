@@ -5,6 +5,8 @@ pub mod filters;
 pub mod frames;
 pub mod hardware;
 pub mod image;
+#[cfg(feature = "serde")]
+pub mod json;
 pub mod metrics;
 pub mod stack;
 pub mod video;
@@ -61,7 +63,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+pub use json::{JsonValue, ToJson};
 
 /// Deterministic `u64` -> `f64` conversion for throughput/quality reporting.
 /// Splitting into two `u32` halves keeps every crate's rounded results identical.
@@ -74,7 +76,6 @@ pub fn u64_to_f64(value: u64) -> f64 {
 
 /// High-level media category supported by `fastconv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum MediaKind {
     Video,
     Audio,
@@ -83,7 +84,6 @@ pub enum MediaKind {
 
 /// Subset of media kinds eligible for zero-copy GPU execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum GpuMediaKind {
     Video,
     Image,
@@ -91,7 +91,6 @@ pub enum GpuMediaKind {
 
 /// Concrete hardware acceleration backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum GpuBackend {
     Nvenc,
     Vaapi,
@@ -105,7 +104,6 @@ pub enum GpuBackend {
 
 /// Execution backend explicitly selected for a conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum HardwareBackend {
     Cpu,
     Gpu(GpuBackend),
@@ -955,6 +953,53 @@ impl ExecutionPlan {
             Self::Cpu { .. } => HardwareBackend::Cpu,
             Self::GpuZeroCopy { backend, .. } => HardwareBackend::Gpu(*backend),
         }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for MediaKind {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Image => "Image",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for GpuMediaKind {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Video => "Video",
+            Self::Image => "Image",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for GpuBackend {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Nvenc => "Nvenc",
+            Self::Vaapi => "Vaapi",
+            Self::Qsv => "Qsv",
+            Self::Amf => "Amf",
+            Self::VideoToolbox => "VideoToolbox",
+            Self::Vulkan => "Vulkan",
+            Self::MediaCodec => "MediaCodec",
+            Self::V4l2 => "V4l2",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for HardwareBackend {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Cpu => JsonValue::variant("Cpu"),
+            Self::Gpu(backend) => JsonValue::tagged("Gpu", backend.to_json()?),
+        })
     }
 }
 

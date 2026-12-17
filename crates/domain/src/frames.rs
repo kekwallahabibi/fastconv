@@ -8,7 +8,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{
     DomainError, HardwareBackend, ImageDimensions, ImageExecutionMode, ImageOutputFormat, PathRole,
@@ -18,7 +18,6 @@ use crate::{
 /// A finite, strictly positive target frame rate. The field is private so the
 /// enum variant that carries it cannot be built with NaN or a non-positive rate.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct TargetFps(f64);
 
 impl TargetFps {
@@ -53,7 +52,6 @@ impl fmt::Display for TargetFps {
 /// FPS, or a zero sampling interval) can only be built through the validated
 /// constructor.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum FrameSelection {
     /// Keep every frame in the requested range.
     All,
@@ -93,7 +91,6 @@ impl fmt::Display for FrameSelection {
 
 /// Inclusive, zero-based frame range `[start..=end]`; `None` means "to the end".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct FrameRange {
     start: u64,
     end: Option<u64>,
@@ -223,7 +220,6 @@ pub fn validate_dimensions(
 
 /// A validated request to extract still frames from one video/animation source.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct FrameExtractionPlan {
     source: PathBuf,
     source_container: VideoContainerFormat,
@@ -410,7 +406,6 @@ impl FrameExtractionPlan {
 
 /// Execution summary returned after a frame extraction completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct FrameExtractionReport {
     frames_extracted: NonZeroU64,
     width: NonZeroU32,
@@ -477,6 +472,66 @@ impl FrameExtractionReport {
     #[must_use]
     pub const fn worker_threads(&self) -> NonZeroUsize {
         self.worker_threads
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TargetFps {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FrameSelection {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::All => JsonValue::variant("All"),
+            Self::Every(every) => JsonValue::tagged("Every", every.to_json()?),
+            Self::TargetFps(fps) => JsonValue::tagged("TargetFps", fps.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FrameRange {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("start", self.start.to_json()?),
+            ("end", self.end.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FrameExtractionPlan {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("source", self.source.to_json()?),
+            ("source_container", self.source_container.to_json()?),
+            ("source_dimensions", self.source_dimensions.to_json()?),
+            ("output_dir", self.output_dir.to_json()?),
+            ("output_format", self.output_format.to_json()?),
+            ("mode", self.mode.to_json()?),
+            ("selection", self.selection.to_json()?),
+            ("range", self.range.to_json()?),
+            ("worker_threads", self.worker_threads.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for FrameExtractionReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("frames_extracted", self.frames_extracted.to_json()?),
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+            ("output_format", self.output_format.to_json()?),
+            ("output_dir", self.output_dir.to_json()?),
+            ("total_output_bytes", self.total_output_bytes.to_json()?),
+            ("worker_threads", self.worker_threads.to_json()?),
+        ]))
     }
 }
 

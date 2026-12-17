@@ -4,7 +4,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{
     DomainError, GpuBackend, GpuCapability, HardwareBackend, HostHardware, PathRole, VideoCodec,
@@ -12,7 +12,6 @@ use crate::{
 
 /// Non-zero pixel dimensions of a decoded or probed image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct ImageDimensions {
     width: NonZeroU32,
     height: NonZeroU32,
@@ -56,7 +55,6 @@ impl fmt::Display for ImageDimensions {
 
 /// Supported still-image input container formats validated at the boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ImageInputFormat {
     Png,
     Jpeg,
@@ -100,7 +98,6 @@ impl fmt::Display for ImageInputFormat {
 
 /// Supported still-image output container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ImageOutputFormat {
     Webp,
     Heic,
@@ -144,7 +141,6 @@ impl fmt::Display for ImageOutputFormat {
 
 /// Validated lossy image quality factor in `0..=100`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct ImageQuality(u8);
 
 impl ImageQuality {
@@ -180,7 +176,6 @@ impl ImageQuality {
 /// Compression mode requested for an image conversion, making lossless + quality
 /// contradictions unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ImageCompression {
     Lossy { quality: ImageQuality },
     Lossless,
@@ -197,7 +192,6 @@ impl fmt::Display for ImageCompression {
 
 /// Effort/speed tradeoff for image encoders that expose multiple compression levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum CompressionLevel {
     Fast,
     Balanced,
@@ -217,7 +211,6 @@ impl fmt::Display for CompressionLevel {
 
 /// User-selected TIFF compression family, before an effort level is resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum TiffCompressionKind {
     Deflate,
     Lzw,
@@ -240,7 +233,6 @@ impl fmt::Display for TiffCompressionKind {
 /// Validated TIFF compression, making `CompressionLevel` + non-Deflate combinations
 /// compile-time unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum TiffCompression {
     Deflate { level: CompressionLevel },
     Lzw,
@@ -267,7 +259,6 @@ impl fmt::Display for TiffCompression {
 
 /// Chroma subsampling for formats that expose a 4:2:0 / 4:4:4 choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ChromaSubsampling {
     Yuv420,
     Yuv444,
@@ -285,7 +276,6 @@ impl fmt::Display for ChromaSubsampling {
 
 /// Optional encoder controls validated once at the probe boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct ImageEncodeOptions {
     pub compression_level: Option<CompressionLevel>,
     pub tiff_compression: Option<TiffCompressionKind>,
@@ -301,7 +291,6 @@ pub struct ImageEncodeOptions {
 /// ([`Self::NvencHeic`]) or Android `MediaCodec` ([`Self::MediaCodecHeic`]); the GPU
 /// modes never silently fall back to the CPU path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum ImageExecutionMode {
     CpuWebp {
         compression: ImageCompression,
@@ -1016,7 +1005,6 @@ impl ImageBatchPlan {
 
 /// Execution summary returned after completing an [`ImageBatchPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct ImageConversionReport {
     files_converted: NonZeroUsize,
     total_input_bytes: NonZeroU64,
@@ -1074,6 +1062,215 @@ impl ImageConversionReport {
     #[must_use]
     pub fn hardware_device(&self) -> Option<&str> {
         self.hardware_device.as_deref()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageDimensions {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("width", self.width.to_json()?),
+            ("height", self.height.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageInputFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Png => "Png",
+            Self::Jpeg => "Jpeg",
+            Self::Webp => "Webp",
+            Self::Bmp => "Bmp",
+            Self::Qoi => "Qoi",
+            Self::Tiff => "Tiff",
+            Self::Jxl => "Jxl",
+            Self::Avif => "Avif",
+            Self::Heic => "Heic",
+            Self::Gif => "Gif",
+            Self::Ico => "Ico",
+            Self::Pnm => "Pnm",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageOutputFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Webp => "Webp",
+            Self::Heic => "Heic",
+            Self::Jpeg => "Jpeg",
+            Self::Png => "Png",
+            Self::Bmp => "Bmp",
+            Self::Qoi => "Qoi",
+            Self::Tiff => "Tiff",
+            Self::Jxl => "Jxl",
+            Self::Avif => "Avif",
+            Self::Gif => "Gif",
+            Self::Ico => "Ico",
+            Self::Pnm => "Pnm",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageQuality {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageCompression {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Lossy { quality } => JsonValue::tagged(
+                "Lossy",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::Lossless => JsonValue::variant("Lossless"),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for CompressionLevel {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Best => "Best",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TiffCompressionKind {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Deflate => "Deflate",
+            Self::Lzw => "Lzw",
+            Self::Packbits => "Packbits",
+            Self::None => "None",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for TiffCompression {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Deflate { level } => JsonValue::tagged(
+                "Deflate",
+                JsonValue::object(vec![("level", level.to_json()?)]),
+            ),
+            Self::Lzw => JsonValue::variant("Lzw"),
+            Self::Packbits => JsonValue::variant("Packbits"),
+            Self::None => JsonValue::variant("None"),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ChromaSubsampling {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Yuv420 => "Yuv420",
+            Self::Yuv444 => "Yuv444",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageEncodeOptions {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("compression_level", self.compression_level.to_json()?),
+            ("tiff_compression", self.tiff_compression.to_json()?),
+            ("chroma", self.chroma.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageExecutionMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::CpuWebp { compression, level } => JsonValue::tagged(
+                "CpuWebp",
+                JsonValue::object(vec![
+                    ("compression", compression.to_json()?),
+                    ("level", level.to_json()?),
+                ]),
+            ),
+            Self::CpuJpeg { quality, chroma } => JsonValue::tagged(
+                "CpuJpeg",
+                JsonValue::object(vec![
+                    ("quality", quality.to_json()?),
+                    ("chroma", chroma.to_json()?),
+                ]),
+            ),
+            Self::CpuPng { level } => JsonValue::tagged(
+                "CpuPng",
+                JsonValue::object(vec![("level", level.to_json()?)]),
+            ),
+            Self::CpuBmp => JsonValue::variant("CpuBmp"),
+            Self::CpuQoi => JsonValue::variant("CpuQoi"),
+            Self::CpuTiff { compression } => JsonValue::tagged(
+                "CpuTiff",
+                JsonValue::object(vec![("compression", compression.to_json()?)]),
+            ),
+            Self::CpuJxl { compression, level } => JsonValue::tagged(
+                "CpuJxl",
+                JsonValue::object(vec![
+                    ("compression", compression.to_json()?),
+                    ("level", level.to_json()?),
+                ]),
+            ),
+            Self::CpuAvif {
+                quality,
+                level,
+                chroma,
+            } => JsonValue::tagged(
+                "CpuAvif",
+                JsonValue::object(vec![
+                    ("quality", quality.to_json()?),
+                    ("level", level.to_json()?),
+                    ("chroma", chroma.to_json()?),
+                ]),
+            ),
+            Self::CpuGif => JsonValue::variant("CpuGif"),
+            Self::CpuIco => JsonValue::variant("CpuIco"),
+            Self::CpuPnm => JsonValue::variant("CpuPnm"),
+            Self::CpuHeic { quality } => JsonValue::tagged(
+                "CpuHeic",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::NvencHeic { quality } => JsonValue::tagged(
+                "NvencHeic",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+            Self::MediaCodecHeic { quality } => JsonValue::tagged(
+                "MediaCodecHeic",
+                JsonValue::object(vec![("quality", quality.to_json()?)]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ImageConversionReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("files_converted", self.files_converted.to_json()?),
+            ("total_input_bytes", self.total_input_bytes.to_json()?),
+            ("total_output_bytes", self.total_output_bytes.to_json()?),
+            ("worker_threads_used", self.worker_threads_used.to_json()?),
+            ("backend", self.backend.to_json()?),
+            ("hardware_device", self.hardware_device.to_json()?),
+        ]))
     }
 }
 

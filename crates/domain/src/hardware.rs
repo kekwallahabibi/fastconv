@@ -2,13 +2,12 @@ use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{DomainError, GpuBackend, require_non_empty};
 
 /// Highest SIMD instruction set detected on the host CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum SimdLevel {
     Scalar,
     X86Sse2,
@@ -46,7 +45,6 @@ impl fmt::Display for SimdLevel {
 
 /// Validated CPU topology, SIMD level, and host system memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct CpuInfo {
     model_name: String,
     architecture: String,
@@ -56,7 +54,6 @@ pub struct CpuInfo {
     total_memory_bytes: Option<NonZeroU64>,
     /// Count of high-performance cores on heterogeneous (big.LITTLE) hosts.
     /// `None` means homogeneous or unknown topology; omitted from JSON when absent.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     performance_cores: Option<NonZeroUsize>,
 }
 
@@ -147,7 +144,6 @@ impl CpuInfo {
 
 /// GPU hardware vendor derived from PCI vendor IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum GpuVendor {
     Nvidia,
     Amd,
@@ -206,7 +202,6 @@ impl fmt::Display for GpuVendor {
 
 /// Validated description of a GPU adapter discovered from host sysfs/DRM data.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct GpuAdapterInfo {
     name: String,
     vendor: GpuVendor,
@@ -266,7 +261,6 @@ impl GpuAdapterInfo {
 
 /// Verified video/compute capability level of a detected GPU backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum GpuCapability {
     ComputeOnly,
     VideoDecodeOnly,
@@ -300,7 +294,6 @@ impl fmt::Display for GpuCapability {
 
 /// Validated GPU acceleration backend detected on the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct DetectedGpuBackend {
     backend: GpuBackend,
     capability: GpuCapability,
@@ -308,7 +301,6 @@ pub struct DetectedGpuBackend {
     evidence: String,
     /// Verified hardware encoder codecs for this backend, when the platform can
     /// report them. Empty means only the coarse capability is known.
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
     video_encode_codecs: Vec<crate::VideoCodec>,
 }
 
@@ -381,7 +373,6 @@ impl DetectedGpuBackend {
 
 /// Complete, validated snapshot of the host CPU, GPU adapters, and native GPU backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct HostHardware {
     cpu: CpuInfo,
     gpu_adapters: Vec<GpuAdapterInfo>,
@@ -460,6 +451,113 @@ impl HostHardware {
             }
         }
         fallback
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for SimdLevel {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Scalar => "Scalar",
+            Self::X86Sse2 => "X86Sse2",
+            Self::X86Sse42 => "X86Sse42",
+            Self::X86Avx => "X86Avx",
+            Self::X86Avx2 => "X86Avx2",
+            Self::X86Avx2Fma => "X86Avx2Fma",
+            Self::X86Avx512 => "X86Avx512",
+            Self::ArmNeon => "ArmNeon",
+            Self::ArmNeonDotProd => "ArmNeonDotProd",
+            Self::ArmNeonI8mm => "ArmNeonI8mm",
+            Self::ArmSve => "ArmSve",
+            Self::ArmSve2 => "ArmSve2",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for CpuInfo {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        let mut fields = vec![
+            ("model_name", self.model_name.to_json()?),
+            ("architecture", self.architecture.to_json()?),
+            ("physical_cores", self.physical_cores.to_json()?),
+            ("logical_threads", self.logical_threads.to_json()?),
+            ("simd_level", self.simd_level.to_json()?),
+            ("total_memory_bytes", self.total_memory_bytes.to_json()?),
+        ];
+        if let Some(performance_cores) = self.performance_cores {
+            fields.push(("performance_cores", performance_cores.to_json()?));
+        }
+        Ok(JsonValue::object(fields))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for GpuVendor {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Nvidia => JsonValue::variant("Nvidia"),
+            Self::Amd => JsonValue::variant("Amd"),
+            Self::Intel => JsonValue::variant("Intel"),
+            Self::Apple => JsonValue::variant("Apple"),
+            Self::Qualcomm => JsonValue::variant("Qualcomm"),
+            Self::Arm => JsonValue::variant("Arm"),
+            Self::Broadcom => JsonValue::variant("Broadcom"),
+            Self::ImgTec => JsonValue::variant("ImgTec"),
+            Self::Other(id) => JsonValue::tagged("Other", id.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for GpuAdapterInfo {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("name", self.name.to_json()?),
+            ("vendor", self.vendor.to_json()?),
+            ("device_id", self.device_id.to_json()?),
+            ("driver", self.driver.to_json()?),
+            ("driver_info", self.driver_info.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for GpuCapability {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::ComputeOnly => "ComputeOnly",
+            Self::VideoDecodeOnly => "VideoDecodeOnly",
+            Self::VideoEncodeOnly => "VideoEncodeOnly",
+            Self::VideoEncodeAndDecode => "VideoEncodeAndDecode",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for DetectedGpuBackend {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        let mut fields = vec![
+            ("backend", self.backend.to_json()?),
+            ("capability", self.capability.to_json()?),
+            ("device_name", self.device_name.to_json()?),
+            ("evidence", self.evidence.to_json()?),
+        ];
+        if !self.video_encode_codecs.is_empty() {
+            fields.push(("video_encode_codecs", self.video_encode_codecs.to_json()?));
+        }
+        Ok(JsonValue::object(fields))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for HostHardware {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("cpu", self.cpu.to_json()?),
+            ("gpu_adapters", self.gpu_adapters.to_json()?),
+            ("gpu_backends", self.gpu_backends.to_json()?),
+        ]))
     }
 }
 
