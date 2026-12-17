@@ -620,6 +620,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fc-lzw"
+version = "0.1.0"
+
+[[package]]
 name = "fc-ogg"
 version = "0.1.0"
 
