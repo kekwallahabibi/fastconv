@@ -575,7 +575,6 @@ dependencies = [
  "jpeg-encoder",
  "jxl",
  "jxl-encoder",
- "libloading",
  "nvidia-video-codec-sdk",
  "opus-pure",
  "png",

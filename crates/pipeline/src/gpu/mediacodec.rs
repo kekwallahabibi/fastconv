@@ -2567,7 +2567,6 @@ mod ffi {
         GpuBackend, ImageBatchPlan, ImageConversionReport, ImageQuality, VideoCodec,
         VideoEncodeMode, VideoRateControl, YuvColor, YuvMatrix, YuvRange,
     };
-    use libloading::Library;
 
     use super::{
         DEFAULT_MAX_FRAMES, DEFAULT_MAX_PACKET_BYTES, MediaCodecBitrateConfig,
@@ -2580,6 +2579,7 @@ mod ffi {
         Nv12Destination, Nv12Source, RationalFps, SpatialFilter, VideoTemporalFilter,
         estimate_source_rational_fps,
     };
+    use crate::gpu::dynlib::Library;
     use crate::observer::{ExecutionContext, ExecutionObserver};
     use crate::video_bitstream::{avcc_to_annex_b, hvcc_to_annex_b};
     use crate::video_codecs::{
@@ -2721,71 +2721,59 @@ mod ffi {
     /// The caller must pass a function-pointer type matching the NDK header.
     #[allow(
         unsafe_code,
-        reason = "libloading::Library::get is an unsafe dynamic-symbol lookup guarded by the NDK signature on each call site"
+        reason = "dynlib::Library::get is an unsafe dynamic-symbol lookup guarded by the NDK signature on each call site"
     )]
-    fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, String> {
+    fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, String> {
         // SAFETY: the caller declares the matching extern "C" signature from
         // media/NdkMediaCodec.h / media/NdkImageReader.h for every symbol.
         unsafe {
-            library.get::<T>(name).map(|symbol| *symbol).map_err(|err| {
-                format!(
-                    "system library is missing {}: {err}",
-                    String::from_utf8_lossy(name)
-                )
-            })
+            library
+                .get::<T>(name)
+                .map(|symbol| *symbol)
+                .map_err(|err| format!("system library is missing {name}: {err}"))
         }
     }
 
     impl NdkApi {
-        #[allow(
-            unsafe_code,
-            reason = "loading Android system libraries has no Rust safety contract; every symbol is resolved with its exact NDK signature"
-        )]
         fn load() -> Result<Self, String> {
-            // SAFETY: loading a system library has no Rust safety contract.
-            let library = unsafe { Library::new("libmediandk.so") }
+            // Loading a system library has no Rust safety contract.
+            let library = Library::new("libmediandk.so")
                 .map_err(|err| format!("failed to load libmediandk.so: {err}"))?;
-            // SAFETY: loading a system library has no Rust safety contract.
-            let android_lib = unsafe { Library::new("libandroid.so") }
+            // Loading a system library has no Rust safety contract.
+            let android_lib = Library::new("libandroid.so")
                 .map_err(|err| format!("failed to load libandroid.so: {err}"))?;
             // Every symbol below is resolved with its exact NDK C signature
             // and the library handles are stored in the returned API.
             Ok(Self {
-                format_new: symbol(&library, b"AMediaFormat_new\0")?,
-                format_delete: symbol(&library, b"AMediaFormat_delete\0")?,
-                format_set_i32: symbol(&library, b"AMediaFormat_setInt32\0")?,
-                format_get_i32: symbol(&library, b"AMediaFormat_getInt32\0")?,
-                format_get_buffer: symbol(&library, b"AMediaFormat_getBuffer\0")?,
-                format_set_string: symbol(&library, b"AMediaFormat_setString\0")?,
-                codec_decoder_by_type: symbol(&library, b"AMediaCodec_createDecoderByType\0")?,
-                codec_encoder_by_type: symbol(&library, b"AMediaCodec_createEncoderByType\0")?,
+                format_new: symbol(&library, "AMediaFormat_new")?,
+                format_delete: symbol(&library, "AMediaFormat_delete")?,
+                format_set_i32: symbol(&library, "AMediaFormat_setInt32")?,
+                format_get_i32: symbol(&library, "AMediaFormat_getInt32")?,
+                format_get_buffer: symbol(&library, "AMediaFormat_getBuffer")?,
+                format_set_string: symbol(&library, "AMediaFormat_setString")?,
+                codec_decoder_by_type: symbol(&library, "AMediaCodec_createDecoderByType")?,
+                codec_encoder_by_type: symbol(&library, "AMediaCodec_createEncoderByType")?,
                 // Hardware-component verification needs API >= 28; keep older
                 // devices loadable and reject their encode sessions explicitly.
-                codec_get_name: symbol(&library, b"AMediaCodec_getName\0").ok(),
-                codec_release_name: symbol(&library, b"AMediaCodec_releaseName\0").ok(),
-                codec_configure: symbol(&library, b"AMediaCodec_configure\0")?,
-                codec_start: symbol(&library, b"AMediaCodec_start\0")?,
-                codec_stop: symbol(&library, b"AMediaCodec_stop\0")?,
-                codec_delete: symbol(&library, b"AMediaCodec_delete\0")?,
-                codec_create_input_surface: symbol(&library, b"AMediaCodec_createInputSurface\0")?,
+                codec_get_name: symbol(&library, "AMediaCodec_getName").ok(),
+                codec_release_name: symbol(&library, "AMediaCodec_releaseName").ok(),
+                codec_configure: symbol(&library, "AMediaCodec_configure")?,
+                codec_start: symbol(&library, "AMediaCodec_start")?,
+                codec_stop: symbol(&library, "AMediaCodec_stop")?,
+                codec_delete: symbol(&library, "AMediaCodec_delete")?,
+                codec_create_input_surface: symbol(&library, "AMediaCodec_createInputSurface")?,
                 codec_signal_end_of_input_stream: symbol(
                     &library,
-                    b"AMediaCodec_signalEndOfInputStream\0",
+                    "AMediaCodec_signalEndOfInputStream",
                 )?,
-                codec_dequeue_input_buffer: symbol(&library, b"AMediaCodec_dequeueInputBuffer\0")?,
-                codec_get_input_buffer: symbol(&library, b"AMediaCodec_getInputBuffer\0")?,
-                codec_queue_input_buffer: symbol(&library, b"AMediaCodec_queueInputBuffer\0")?,
-                codec_dequeue_output_buffer: symbol(
-                    &library,
-                    b"AMediaCodec_dequeueOutputBuffer\0",
-                )?,
-                codec_get_output_buffer: symbol(&library, b"AMediaCodec_getOutputBuffer\0")?,
-                codec_get_output_format: symbol(&library, b"AMediaCodec_getOutputFormat\0")?,
-                codec_release_output_buffer: symbol(
-                    &library,
-                    b"AMediaCodec_releaseOutputBuffer\0",
-                )?,
-                native_window_release: symbol(&android_lib, b"ANativeWindow_release\0")?,
+                codec_dequeue_input_buffer: symbol(&library, "AMediaCodec_dequeueInputBuffer")?,
+                codec_get_input_buffer: symbol(&library, "AMediaCodec_getInputBuffer")?,
+                codec_queue_input_buffer: symbol(&library, "AMediaCodec_queueInputBuffer")?,
+                codec_dequeue_output_buffer: symbol(&library, "AMediaCodec_dequeueOutputBuffer")?,
+                codec_get_output_buffer: symbol(&library, "AMediaCodec_getOutputBuffer")?,
+                codec_get_output_format: symbol(&library, "AMediaCodec_getOutputFormat")?,
+                codec_release_output_buffer: symbol(&library, "AMediaCodec_releaseOutputBuffer")?,
+                native_window_release: symbol(&android_lib, "ANativeWindow_release")?,
                 _android_lib: android_lib,
                 _library: library,
             })

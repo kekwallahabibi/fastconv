@@ -20,10 +20,10 @@ mod enabled {
 
     use cudarc::driver::{CudaContext, CudaEvent, CudaStream, sys};
     use fastconv_domain::VideoCodec;
-    use libloading::Library;
     use nvidia_video_codec_sdk::sys::{cuviddec, nvcuvid};
 
     use crate::PipelineError;
+    use crate::gpu::dynlib::Library;
     use crate::video_container::ContainerPacket;
 
     const US_CLOCK_RATE: c_uint = 1_000_000;
@@ -98,47 +98,41 @@ mod enabled {
     // SAFETY: every caller names a function whose C ABI matches `T` as declared
     // in nvcuvid.h / cuviddec.h / cuda_runtime_api.h.
     #[allow(unsafe_code)]
-    fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, String> {
-        // libloading accepts a byte slice directly and null-terminates it
-        // internally; pass `name` rather than `&Vec<u8>`.
+    fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, String> {
+        // SAFETY: the caller declares `T` as the C signature of `name`.
         unsafe {
-            library.get::<T>(name).map(|symbol| *symbol).map_err(|err| {
-                format!(
-                    "libnvcuvid.so.1 is missing {}: {err}",
-                    String::from_utf8_lossy(name)
-                )
-            })
+            library
+                .get::<T>(name)
+                .map(|symbol| *symbol)
+                .map_err(|err| format!("libnvcuvid.so.1 is missing {name}: {err}"))
         }
     }
 
     impl CuvidApi {
-        #[allow(unsafe_code)]
         fn load() -> Result<Self, String> {
-            // SAFETY: loading a system codec/driver library has no Rust safety
+            // Loading a system codec/driver library has no Rust safety
             // contract; all resolved symbols are checked against SDK signatures.
-            let (library, cuda) = unsafe {
-                (
-                    Library::new("libnvcuvid.so.1").or_else(|_| Library::new("libnvcuvid.so")),
-                    Library::new("libcuda.so.1").or_else(|_| Library::new("libcuda.so")),
-                )
-            };
+            let (library, cuda) = (
+                Library::new("libnvcuvid.so.1").or_else(|_| Library::new("libnvcuvid.so")),
+                Library::new("libcuda.so.1").or_else(|_| Library::new("libcuda.so")),
+            );
             let library =
                 library.map_err(|err| format!("failed to load libnvcuvid.so.1: {err}"))?;
             let cuda = cuda.map_err(|err| format!("failed to load libcuda.so.1: {err}"))?;
-            let memcpy2d = symbol::<Memcpy2DFn>(&cuda, b"cuMemcpy2DAsync_v2")
+            let memcpy2d = symbol::<Memcpy2DFn>(&cuda, "cuMemcpy2DAsync_v2")
                 .map_err(|err| format!("libcuda.so.1: {err}"))?;
             Ok(Self {
-                get_caps: symbol(&library, b"cuvidGetDecoderCaps")?,
-                create_decoder: symbol(&library, b"cuvidCreateDecoder")?,
-                destroy_decoder: symbol(&library, b"cuvidDestroyDecoder")?,
-                decode_picture: symbol(&library, b"cuvidDecodePicture")?,
-                map_frame: symbol(&library, b"cuvidMapVideoFrame64")?,
-                unmap_frame: symbol(&library, b"cuvidUnmapVideoFrame64")?,
-                create_parser: symbol(&library, b"cuvidCreateVideoParser")?,
-                parse_data: symbol(&library, b"cuvidParseVideoData")?,
-                destroy_parser: symbol(&library, b"cuvidDestroyVideoParser")?,
-                lock_create: symbol(&library, b"cuvidCtxLockCreate")?,
-                lock_destroy: symbol(&library, b"cuvidCtxLockDestroy")?,
+                get_caps: symbol(&library, "cuvidGetDecoderCaps")?,
+                create_decoder: symbol(&library, "cuvidCreateDecoder")?,
+                destroy_decoder: symbol(&library, "cuvidDestroyDecoder")?,
+                decode_picture: symbol(&library, "cuvidDecodePicture")?,
+                map_frame: symbol(&library, "cuvidMapVideoFrame64")?,
+                unmap_frame: symbol(&library, "cuvidUnmapVideoFrame64")?,
+                create_parser: symbol(&library, "cuvidCreateVideoParser")?,
+                parse_data: symbol(&library, "cuvidParseVideoData")?,
+                destroy_parser: symbol(&library, "cuvidDestroyVideoParser")?,
+                lock_create: symbol(&library, "cuvidCtxLockCreate")?,
+                lock_destroy: symbol(&library, "cuvidCtxLockDestroy")?,
                 memcpy2d,
                 // Moved last: all symbol lookups above borrow `library` and `cuda`.
                 _library: library,
