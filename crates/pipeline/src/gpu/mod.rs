@@ -1,3 +1,5 @@
+#[cfg(any(feature = "nvenc", all(target_os = "android", feature = "mediacodec")))]
+pub(crate) mod dynlib;
 pub mod heic;
 pub mod mediacodec;
 #[cfg(feature = "nvenc")]

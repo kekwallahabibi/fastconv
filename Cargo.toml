@@ -47,8 +47,6 @@ jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", 
 # `jixel` is the pure-Rust JPEG XL encoder used for JXL output.
 # It is dual-licensed BSD-3-Clause OR Apache-2.0.
 jixel = { version = "0.5.14", default-features = false, features = ["avx", "sse", "neon"] }
-# 0.8 matches cudarc's transitive version so the nvenc build links one copy.
-libloading = "0.8"
 nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
 opus-pure = "0.2.6"

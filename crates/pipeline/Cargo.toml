@@ -6,10 +6,10 @@ license.workspace = true
 
 [features]
 default = ["all-codecs"]
-nvenc = ["dep:cudarc", "dep:libloading", "dep:nvidia-video-codec-sdk"]
-# Android MediaCodec/NDK path. `libloading` is already an optional workspace dep,
-# so this adds no new crate to the root lockfile.
-mediacodec = ["dep:libloading"]
+nvenc = ["dep:cudarc", "dep:nvidia-video-codec-sdk"]
+# Android MediaCodec/NDK path. The NDK libraries are loaded at runtime by the
+# in-tree `gpu::dynlib` module, so this adds no dependency.
+mediacodec = []
 
 # Granular image codecs.
 img-ico = ["dep:ico"]
@@ -85,7 +85,6 @@ jpeg-encoder.workspace = true
 jxl = { workspace = true, optional = true }
 jxl-encoder = { workspace = true, optional = true }
 jixel = { workspace = true, optional = true }
-libloading = { workspace = true, optional = true }
 nvidia-video-codec-sdk = { workspace = true, optional = true }
 fc-ogg.workspace = true
 opus-pure.workspace = true
