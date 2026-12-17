@@ -83,6 +83,7 @@ mod mpegts;
     reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
 )]
 mod mpegts;
+pub(crate) mod mpmc;
 pub mod observer;
 mod ogg_flac;
 #[cfg(feature = "img-pnm")]
