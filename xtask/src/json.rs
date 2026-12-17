@@ -223,16 +223,6 @@ pub fn push_field(fields: &mut Vec<(String, JsonValue)>, key: String, value: Jso
     }
 }
 
-/// FNV-1a hash used only to detect duplicate object keys in linear time.
-fn key_hash(key: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in key.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 impl ToJsonValue for JsonValue {
     fn to_json_value(self) -> JsonValue {
         self
@@ -597,8 +587,8 @@ impl<'a> Parser<'a> {
         check_depth(depth, start)?;
         let mut fields: Vec<(String, JsonValue)> = Vec::new();
         // Duplicate keys are rare, but scanning every earlier field for each key
-        // would make a wide object quadratic; a hash index keeps it linear.
-        let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        // would make a wide object quadratic; an exact-key index keeps it linear.
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         self.skip_whitespace();
         if self.eat('}') {
             return Ok(JsonValue::Object(fields));
@@ -635,15 +625,11 @@ impl<'a> Parser<'a> {
                 }
             }
             let value = self.parse_value(depth + 1)?;
-            let hash = key_hash(&key);
-            match index.get(&hash).copied() {
-                Some(slot) if fields[slot].0 == key => fields[slot].1 = value,
-                // Hash collision between distinct keys: fall back to the exact lookup.
-                Some(_) => push_field(&mut fields, key, value),
-                None => {
-                    index.insert(hash, fields.len());
-                    fields.push((key, value));
-                }
+            if let Some(slot) = index.get(&key).copied() {
+                fields[slot].1 = value;
+            } else {
+                index.insert(key.clone(), fields.len());
+                fields.push((key, value));
             }
             self.skip_whitespace();
             match self.chars.next() {
@@ -1370,6 +1356,17 @@ mod tests {
                 ("b".to_owned(), JsonValue::Int(2)),
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn colliding_key_hashes_still_resolve() -> Result<(), String> {
+        // These two keys share the FNV-1a 64-bit hash 184ade9a961953a2, so an
+        // index keyed on a hash alone would lose the second one.
+        let value = from_str(r#"{"7mohtcOFVz":1,"c1E51sSEyx":2,"7mohtcOFVz":3,"c1E51sSEyx":4}"#)?;
+        assert_eq!(value.get("7mohtcOFVz"), Some(&JsonValue::Int(3)));
+        assert_eq!(value.get("c1E51sSEyx"), Some(&JsonValue::Int(4)));
+        assert_eq!(value.as_object().map(<[(String, JsonValue)]>::len), Some(2));
         Ok(())
     }
 
