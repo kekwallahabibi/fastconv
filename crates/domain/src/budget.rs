@@ -10,7 +10,7 @@ use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{CpuInfo, DomainError};
 
@@ -40,7 +40,6 @@ const MIB: u64 = 1024 * 1024;
 /// identical to the pre-budget constants; `mobile_preset` implements the
 /// tiered low-memory policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct ResourceBudget {
     max_heavy_image_workers: NonZeroUsize,
     max_animation_workers: NonZeroUsize,
@@ -310,6 +309,35 @@ impl fmt::Display for ResourceBudget {
             self.max_decoded_video_frame_pool_bytes,
             self.prefer_performance_cores
         )
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for ResourceBudget {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            (
+                "max_heavy_image_workers",
+                self.max_heavy_image_workers.to_json()?,
+            ),
+            (
+                "max_animation_workers",
+                self.max_animation_workers.to_json()?,
+            ),
+            (
+                "max_cpu_video_file_workers",
+                self.max_cpu_video_file_workers.to_json()?,
+            ),
+            ("max_scratch_bytes", self.max_scratch_bytes.to_json()?),
+            (
+                "max_decoded_video_frame_pool_bytes",
+                self.max_decoded_video_frame_pool_bytes.to_json()?,
+            ),
+            (
+                "prefer_performance_cores",
+                self.prefer_performance_cores.to_json()?,
+            ),
+        ]))
     }
 }
 

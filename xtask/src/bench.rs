@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::json::{JsonValue, ToJson};
 use fastconv_domain::{
     BenchmarkMetrics, BenchmarkSample, GpuBackend, HostHardware, ImageInputFormat,
     ImageOutputFormat, MediaKind, PeakMemory, WorkloadUnit, u64_to_f64,
 };
-use serde::Serialize;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -90,7 +90,6 @@ impl SourceBatchFormat {
     }
 }
 
-#[derive(Serialize)]
 struct BaselineReport {
     schema_version: u32,
     ffmpeg_version: String,
@@ -98,7 +97,7 @@ struct BaselineReport {
     results: Vec<BenchmarkMetrics>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct BatchValidationSummary {
     files_validated: usize,
     resolution: String,
@@ -108,13 +107,11 @@ pub struct BatchValidationSummary {
     mean_psnr_db: Option<f64>,
 }
 
-#[derive(Serialize)]
 struct HeadToHeadEntry {
     metrics: BenchmarkMetrics,
     validation: BatchValidationSummary,
 }
 
-#[derive(Serialize)]
 struct HeadToHeadComparison {
     workload_name: String,
     fastconv_speedup_vs_ffmpeg: f64,
@@ -124,7 +121,6 @@ struct HeadToHeadComparison {
     fastconv_psnr_delta_db: Option<f64>,
 }
 
-#[derive(Serialize)]
 struct HeadToHeadReport {
     schema_version: u32,
     ffmpeg_version: String,
@@ -240,8 +236,11 @@ pub fn run_head_to_head(root: &Path) -> Result<(), String> {
     print_head_to_head_summary(&report);
 
     let json_path = bench_dir.join("head-to-head.json");
-    let json = serde_json::to_string_pretty(&report)
-        .map_err(|err| format!("failed to serialize head-to-head report: {err}"))?;
+    let json = crate::json::to_string_pretty(
+        &report
+            .to_json()
+            .map_err(|err| format!("failed to serialize head-to-head report: {err}"))?,
+    )?;
     fs::write(&json_path, format!("{json}\n"))
         .map_err(|err| format!("failed to write '{}': {err}", json_path.display()))?;
 
@@ -1013,8 +1012,11 @@ pub fn run_baseline(root: &Path) -> Result<(), String> {
         hardware,
         results,
     };
-    let json = serde_json::to_string_pretty(&report)
-        .map_err(|err| format!("failed to serialize baseline report: {err}"))?;
+    let json = crate::json::to_string_pretty(
+        &report
+            .to_json()
+            .map_err(|err| format!("failed to serialize baseline report: {err}"))?,
+    )?;
     fs::write(&json_path, format!("{json}\n"))
         .map_err(|err| format!("failed to write '{}': {err}", json_path.display()))?;
 
@@ -3086,6 +3088,94 @@ fn format_mb(bytes: u64) -> String {
 fn format_mib(bytes: u64) -> String {
     let mib = u64_to_f64(bytes) / (1024.0 * 1024.0);
     format!("{mib:.1} MiB")
+}
+
+impl ToJson for BaselineReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("schema_version", self.schema_version.to_json()?),
+            ("ffmpeg_version", self.ffmpeg_version.to_json()?),
+            ("hardware", self.hardware.to_json()?),
+            ("results", self.results.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for BatchValidationSummary {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("files_validated", self.files_validated.to_json()?),
+            ("resolution", self.resolution.to_json()?),
+            ("total_output_bytes", self.total_output_bytes.to_json()?),
+            ("exact_pixel_match", self.exact_pixel_match.to_json()?),
+            ("min_psnr_db", self.min_psnr_db.to_json()?),
+            ("mean_psnr_db", self.mean_psnr_db.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for HeadToHeadEntry {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("metrics", self.metrics.to_json()?),
+            ("validation", self.validation.to_json()?),
+        ]))
+    }
+}
+
+impl ToJson for HeadToHeadComparison {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("workload_name", self.workload_name.to_json()?),
+            (
+                "fastconv_speedup_vs_ffmpeg",
+                self.fastconv_speedup_vs_ffmpeg.to_json()?,
+            ),
+            (
+                "both_match_reference_rgb",
+                self.both_match_reference_rgb.to_json()?,
+            ),
+            (
+                "fastconv_psnr_delta_db",
+                self.fastconv_psnr_delta_db.to_json()?,
+            ),
+        ]))
+    }
+}
+
+impl ToJson for HeadToHeadReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("schema_version", self.schema_version.to_json()?),
+            ("ffmpeg_version", self.ffmpeg_version.to_json()?),
+            ("hardware", self.hardware.to_json()?),
+            ("png_to_webp_fastconv", self.png_to_webp_fastconv.to_json()?),
+            ("png_to_webp_ffmpeg", self.png_to_webp_ffmpeg.to_json()?),
+            ("png_to_jpeg_fastconv", self.png_to_jpeg_fastconv.to_json()?),
+            ("png_to_jpeg_ffmpeg", self.png_to_jpeg_ffmpeg.to_json()?),
+            (
+                "jpeg_to_webp_fastconv",
+                self.jpeg_to_webp_fastconv.to_json()?,
+            ),
+            ("jpeg_to_webp_ffmpeg", self.jpeg_to_webp_ffmpeg.to_json()?),
+            ("webp_to_png_fastconv", self.webp_to_png_fastconv.to_json()?),
+            ("webp_to_png_ffmpeg", self.webp_to_png_ffmpeg.to_json()?),
+            ("png_to_qoi_fastconv", self.png_to_qoi_fastconv.to_json()?),
+            ("png_to_qoi_ffmpeg", self.png_to_qoi_ffmpeg.to_json()?),
+            ("webp_to_bmp_fastconv", self.webp_to_bmp_fastconv.to_json()?),
+            ("webp_to_bmp_ffmpeg", self.webp_to_bmp_ffmpeg.to_json()?),
+            ("png_to_tiff_fastconv", self.png_to_tiff_fastconv.to_json()?),
+            ("png_to_tiff_ffmpeg", self.png_to_tiff_ffmpeg.to_json()?),
+            ("png_to_jxl_fastconv", self.png_to_jxl_fastconv.to_json()?),
+            ("png_to_jxl_ffmpeg", self.png_to_jxl_ffmpeg.to_json()?),
+            ("png_to_avif_fastconv", self.png_to_avif_fastconv.to_json()?),
+            ("png_to_avif_ffmpeg", self.png_to_avif_ffmpeg.to_json()?),
+            ("png_to_heic_nvenc", self.png_to_heic_nvenc.to_json()?),
+            ("jpeg_to_heic_nvenc", self.jpeg_to_heic_nvenc.to_json()?),
+            ("webp_to_heic_nvenc", self.webp_to_heic_nvenc.to_json()?),
+            ("comparisons", self.comparisons.to_json()?),
+        ]))
+    }
 }
 
 #[cfg(test)]

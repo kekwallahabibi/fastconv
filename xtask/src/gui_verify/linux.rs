@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use crate::json::{FromJson, JsonValue};
 use serde_json::Value;
 
 use super::process::{self, ChildGuard, CommandSpec, McpClient};
@@ -24,22 +24,52 @@ const WINDOW_POLL: Duration = Duration::from_millis(250);
 const MIN_WINDOW_WIDTH: u32 = 800;
 const MIN_WINDOW_HEIGHT: u32 = 500;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 struct WindowsPayload {
     windows: Vec<WindowInfo>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 struct WindowInfo {
     title: Option<String>,
     pid: Option<u32>,
     bounds: Option<WindowBounds>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 struct WindowBounds {
     width: u32,
     height: u32,
+}
+
+impl FromJson for WindowsPayload {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            windows: crate::json::required(fields, "windows")?,
+        })
+    }
+}
+
+impl FromJson for WindowInfo {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            title: crate::json::optional(fields, "title")?,
+            pid: crate::json::optional(fields, "pid")?,
+            bounds: crate::json::optional(fields, "bounds")?,
+        })
+    }
+}
+
+impl FromJson for WindowBounds {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            width: crate::json::required(fields, "width")?,
+            height: crate::json::required(fields, "height")?,
+        })
+    }
 }
 
 fn find_app_window(payload: &WindowsPayload, pid: u32) -> Option<&WindowInfo> {
@@ -226,7 +256,7 @@ fn wait_for_window(
             .deadline(Duration::from_secs(15));
         match process::run_command(&spec) {
             Ok(outcome) if outcome.success() => {
-                match serde_json::from_slice::<WindowsPayload>(&outcome.stdout) {
+                match crate::json::parse::<WindowsPayload>(&outcome.stdout) {
                     Ok(payload) => {
                         if let Some(window) = find_app_window(&payload, pid) {
                             let size = window.bounds.map_or_else(

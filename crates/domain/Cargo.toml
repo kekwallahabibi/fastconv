@@ -7,11 +7,9 @@ license.workspace = true
 [features]
 default = []
 # Only xtask serializes domain models for benchmark reports; the CLI binary
-# needs none of the serde derive machinery.
-serde = ["dep:serde"]
-
-[dependencies]
-serde = { workspace = true, optional = true }
+# needs none of the JSON machinery. The name is kept for build-flag
+# compatibility with existing invocations.
+serde = []
 
 [lints]
 workspace = true

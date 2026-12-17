@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::json::{FromJson, JsonValue};
 use fastconv_domain::{BenchmarkMetrics, BenchmarkSample, MediaKind, PeakMemory, WorkloadUnit};
-use serde::Deserialize;
 
 use crate::bench::format_baseline_table;
 use crate::fixtures::{VIDEO_TOTAL_FRAMES, video_mp4_path};
@@ -15,13 +15,11 @@ use crate::fixtures::{VIDEO_TOTAL_FRAMES, video_mp4_path};
 const REPETITIONS: usize = 3;
 const MAX_STDERR_BYTES: u64 = 8 * 1024;
 
-#[derive(Deserialize)]
 struct FfprobeOutput {
     streams: Vec<FfprobeStream>,
     format: FfprobeFormat,
 }
 
-#[derive(Deserialize)]
 struct FfprobeStream {
     codec_name: String,
     codec_type: String,
@@ -30,9 +28,40 @@ struct FfprobeStream {
     nb_read_packets: Option<String>,
 }
 
-#[derive(Deserialize)]
 struct FfprobeFormat {
     duration: String,
+}
+
+impl FromJson for FfprobeOutput {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            streams: crate::json::required(fields, "streams")?,
+            format: crate::json::required(fields, "format")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeStream {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            codec_name: crate::json::required(fields, "codec_name")?,
+            codec_type: crate::json::required(fields, "codec_type")?,
+            width: crate::json::optional(fields, "width")?,
+            height: crate::json::optional(fields, "height")?,
+            nb_read_packets: crate::json::optional(fields, "nb_read_packets")?,
+        })
+    }
+}
+
+impl FromJson for FfprobeFormat {
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let fields = crate::json::as_object(value)?;
+        Ok(Self {
+            duration: crate::json::required(fields, "duration")?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -336,7 +365,7 @@ fn validate(output: &Path, workload: &str, tool: &str) -> Result<RemuxValidation
             String::from_utf8_lossy(&probe.stderr).trim()
         ));
     }
-    let parsed: FfprobeOutput = serde_json::from_slice(&probe.stdout)
+    let parsed: FfprobeOutput = crate::json::parse(&probe.stdout)
         .map_err(|err| format!("failed to parse ffprobe JSON: {err}"))?;
 
     let video = parsed

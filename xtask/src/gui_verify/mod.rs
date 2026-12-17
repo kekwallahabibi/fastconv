@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use process::{CommandOutcome, CommandSpec, tail_chars};
 
@@ -34,8 +34,7 @@ pub(crate) const APP_PACKAGE: &str = "com.fastconv.Fastconv";
 /// Fully qualified launcher activity.
 pub(crate) const MAIN_ACTIVITY: &str = "com.fastconv.Fastconv/com.fastconv.android.MainActivity";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Target {
     Linux,
     Android,
@@ -229,8 +228,12 @@ fn execute(root: &Path, options: &Options) -> Result<(), String> {
         targets: target_reports,
     };
     let report_path = artifacts.join("gui-verify-report.json");
-    let json = serde_json::to_vec_pretty(&report)
-        .map_err(|err| format!("failed to serialize the GUI verification report: {err}"))?;
+    let json = crate::json::to_string_pretty(
+        &report
+            .to_json()
+            .map_err(|err| format!("failed to serialize the GUI verification report: {err}"))?,
+    )?
+    .into_bytes();
     if let Err(write_err) = atomic_write(&report_path, &json) {
         // A failed target must stay visible even when the report itself cannot
         // be published: keep the nonzero exit and surface both errors.
@@ -461,28 +464,22 @@ pub(crate) fn guard_no_nvenc(spec: &CommandSpec) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StepStatus {
     Passed,
     Failed,
     Skipped,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct StepRecord {
     name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
     status: StepStatus,
     duration_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     stdout_tail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     stderr_tail: Option<String>,
 }
 
@@ -570,25 +567,23 @@ impl StepRecord {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct ScreenshotRecord {
     pub(crate) kind: String,
     pub(crate) path: String,
-    #[serde(flatten)]
     pub(crate) stats: visual::PixelStats,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct TargetReport {
     target: Target,
     status: StepStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     steps: Vec<StepRecord>,
     screenshots: Vec<ScreenshotRecord>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct GuiVerifyReport {
     schema_version: u32,
     generated_at_unix: u64,
@@ -698,12 +693,100 @@ impl TargetRecorder {
     }
 }
 
+impl ToJson for Target {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Linux => "linux",
+            Self::Android => "android",
+        }))
+    }
+}
+
+impl ToJson for StepStatus {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }))
+    }
+}
+
+impl ToJson for StepRecord {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        let mut fields = vec![("name", self.name.to_json()?)];
+        if let Some(command) = &self.command {
+            fields.push(("command", command.to_json()?));
+        }
+        fields.push(("status", self.status.to_json()?));
+        fields.push(("duration_ms", self.duration_ms.to_json()?));
+        if let Some(exit_code) = self.exit_code {
+            fields.push(("exit_code", exit_code.to_json()?));
+        }
+        if let Some(detail) = &self.detail {
+            fields.push(("detail", detail.to_json()?));
+        }
+        if let Some(stdout_tail) = &self.stdout_tail {
+            fields.push(("stdout_tail", stdout_tail.to_json()?));
+        }
+        if let Some(stderr_tail) = &self.stderr_tail {
+            fields.push(("stderr_tail", stderr_tail.to_json()?));
+        }
+        Ok(JsonValue::object(fields))
+    }
+}
+
+impl ToJson for ScreenshotRecord {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        let mut fields = vec![
+            ("kind".to_owned(), self.kind.to_json()?),
+            ("path".to_owned(), self.path.to_json()?),
+        ];
+        if let JsonValue::Object(stats) = self.stats.to_json()? {
+            fields.extend(stats);
+        }
+        Ok(JsonValue::Object(fields))
+    }
+}
+
+impl ToJson for TargetReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        let mut fields = vec![
+            ("target", self.target.to_json()?),
+            ("status", self.status.to_json()?),
+        ];
+        if let Some(error) = &self.error {
+            fields.push(("error", error.to_json()?));
+        }
+        fields.push(("steps", self.steps.to_json()?));
+        fields.push(("screenshots", self.screenshots.to_json()?));
+        Ok(JsonValue::object(fields))
+    }
+}
+
+impl ToJson for GuiVerifyReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("schema_version", self.schema_version.to_json()?),
+            ("generated_at_unix", self.generated_at_unix.to_json()?),
+            ("repo_root", self.repo_root.to_json()?),
+            ("mode", self.mode.to_json()?),
+            ("targets_requested", self.targets_requested.to_json()?),
+            ("nvenc_tested", self.nvenc_tested.to_json()?),
+            ("overall_status", self.overall_status.to_json()?),
+            ("targets", self.targets.to_json()?),
+        ]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        GuiVerifyReport, Mode, Options, Parsed, StepStatus, Target, guard_no_nvenc, parse_args,
+        GuiVerifyReport, Mode, Options, Parsed, ScreenshotRecord, StepRecord, StepStatus, Target,
+        TargetReport, guard_no_nvenc, parse_args,
     };
     use crate::gui_verify::process::CommandSpec;
+    use crate::json::ToJson;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -825,13 +908,74 @@ mod tests {
             generated_at_unix: 0,
             repo_root: "/repo".to_owned(),
             mode: "build-only",
+            targets_requested: vec![Target::Linux, Target::Android],
+            nvenc_tested: false,
+            overall_status: StepStatus::Passed,
+            targets: vec![TargetReport {
+                target: Target::Linux,
+                status: StepStatus::Failed,
+                error: None,
+                steps: vec![StepRecord {
+                    name: "build".to_owned(),
+                    command: Some("cargo build".to_owned()),
+                    status: StepStatus::Passed,
+                    duration_ms: 42,
+                    exit_code: None,
+                    detail: Some("ok".to_owned()),
+                    stdout_tail: None,
+                    stderr_tail: None,
+                }],
+                screenshots: vec![ScreenshotRecord {
+                    kind: "window".to_owned(),
+                    path: "/tmp/shot.png".to_owned(),
+                    stats: super::visual::PixelStats {
+                        width: 800,
+                        height: 600,
+                        distinct_color_buckets: 12,
+                        luma_stddev: 3.5,
+                        luma_range: 200.0,
+                        non_transparent_ratio: 1.0,
+                        visible_ratio: 0.75,
+                    },
+                }],
+            }],
+        };
+        let json = crate::json::to_string(&report.to_json()?)?;
+        assert_eq!(
+            json,
+            concat!(
+                "{\"schema_version\":1,\"generated_at_unix\":0,\"repo_root\":\"/repo\",",
+                "\"mode\":\"build-only\",\"targets_requested\":[\"linux\",\"android\"],",
+                "\"nvenc_tested\":false,\"overall_status\":\"passed\",\"targets\":[",
+                "{\"target\":\"linux\",\"status\":\"failed\",\"steps\":[{\"name\":\"build\",",
+                "\"command\":\"cargo build\",\"status\":\"passed\",\"duration_ms\":42,",
+                "\"detail\":\"ok\"}],\"screenshots\":[{\"kind\":\"window\",",
+                "\"path\":\"/tmp/shot.png\",\"width\":800,\"height\":600,",
+                "\"distinct_color_buckets\":12,\"luma_stddev\":3.5,\"luma_range\":200.0,",
+                "\"non_transparent_ratio\":1.0,\"visible_ratio\":0.75}]}]}"
+            )
+        );
+        assert!(json.contains("\"nvenc_tested\":false"), "{json}");
+        Ok(())
+    }
+
+    #[test]
+    fn report_without_targets_is_still_valid_json() -> Result<(), String> {
+        let report = GuiVerifyReport {
+            schema_version: 1,
+            generated_at_unix: 0,
+            repo_root: "/repo".to_owned(),
+            mode: "build-only",
             targets_requested: vec![Target::Linux],
             nvenc_tested: false,
             overall_status: StepStatus::Passed,
             targets: Vec::new(),
         };
-        let json = serde_json::to_string(&report).map_err(|err| err.to_string())?;
-        assert!(json.contains("\"nvenc_tested\":false"), "{json}");
+        let json = crate::json::to_string(&report.to_json()?)?;
+        assert_eq!(
+            json,
+            "{\"schema_version\":1,\"generated_at_unix\":0,\"repo_root\":\"/repo\",\"mode\":\"build-only\",\"targets_requested\":[\"linux\"],\"nvenc_tested\":false,\"overall_status\":\"passed\",\"targets\":[]}"
+        );
         Ok(())
     }
 

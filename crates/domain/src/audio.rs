@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(feature = "serde")]
-use serde::Serialize;
+use crate::json::{JsonValue, ToJson};
 
 use crate::{DomainError, HardwareBackend, PathRole, VideoContainerFormat, u64_to_f64};
 
@@ -14,7 +14,6 @@ use crate::{DomainError, HardwareBackend, PathRole, VideoContainerFormat, u64_to
 /// containers: `Gif` and `Webp` can never be audio extraction sources, so an
 /// `AudioInputFormat::Video` value cannot represent them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum VideoAudioContainer {
     Mp4,
     Mov,
@@ -75,7 +74,6 @@ impl fmt::Display for VideoAudioContainer {
 
 /// Audio container/codec formats accepted at the system boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioInputFormat {
     Wav,
     Flac,
@@ -155,7 +153,6 @@ impl fmt::Display for AudioInputFormat {
 
 /// Native Rust audio encoders available to the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioOutputFormat {
     Wav,
     Flac,
@@ -370,7 +367,6 @@ impl fmt::Display for AudioOutputFormat {
 /// [`AudioOutputFormat::resolve_codec`] before a plan can be built, so an
 /// `(AudioOutputFormat, AudioTargetCodec)` pair inside a plan is always valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioTargetCodec {
     Pcm,
     Flac,
@@ -452,7 +448,6 @@ impl fmt::Display for AudioTargetCodec {
 /// This is a lossless-encoder knob only: lossy codecs consume normalized `f32`
 /// samples and reject every explicit depth at the domain boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioBitDepth {
     Int8,
     Int16,
@@ -497,7 +492,6 @@ impl fmt::Display for AudioBitDepth {
 
 /// Whether a decoded stream carries integer or IEEE float samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioSampleFormat {
     #[default]
     Int,
@@ -506,7 +500,6 @@ pub enum AudioSampleFormat {
 
 /// Validated lossy-audio target bitrate in bits per second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioOptionBitrate(NonZeroU32);
 
 impl AudioOptionBitrate {
@@ -551,7 +544,6 @@ pub const fn aac_frame_capacity_bps(hz: u32, channels: u16) -> u32 {
 
 /// Validated lossy-audio quality on a 0..=100 scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioQuality(u8);
 
 impl AudioQuality {
@@ -579,7 +571,6 @@ impl AudioQuality {
 
 /// Mutually exclusive rate-control choice for lossy audio encoders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioRateControl {
     #[default]
     Default,
@@ -589,7 +580,6 @@ pub enum AudioRateControl {
 
 /// Validated audio sample rate in Hz plus the rate tables of the native encoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioOptionSampleRate(NonZeroU32);
 
 impl AudioOptionSampleRate {
@@ -636,7 +626,6 @@ impl AudioOptionSampleRate {
 
 /// Validated channel count for audio conversion (1..=8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioOptionChannels(NonZeroU16);
 
 impl AudioOptionChannels {
@@ -672,7 +661,6 @@ impl AudioOptionChannels {
 /// A default instance selects the exact encoder settings used before these
 /// options existed, so the type carries no behaviour change on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioEncodingOptions {
     rate_control: AudioRateControl,
     sample_rate: Option<AudioOptionSampleRate>,
@@ -1011,7 +999,6 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 /// range here. Downstream crates consume these values without re-parsing the
 /// header; they only open the file and read the validated byte range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct PcmWavLayout {
     channels: NonZeroU16,
     bits_per_sample: NonZeroU16,
@@ -1132,7 +1119,6 @@ impl PcmWavLayout {
 
 /// Validated decoded stream metadata produced by the boundary probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioStreamInfo {
     channels: NonZeroU16,
     sample_rate: NonZeroU32,
@@ -1243,7 +1229,6 @@ impl AudioStreamInfo {
 /// There is no GPU variant: audio conversion on a GPU backend is rejected before a plan is
 /// created, so a GPU audio plan cannot be represented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub enum AudioExecutionMode {
     CpuWav,
     CpuFlac,
@@ -1374,7 +1359,6 @@ impl fmt::Display for AudioExecutionMode {
 
 /// Single validated audio conversion item.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioBatchItem {
     source: PathBuf,
     target: PathBuf,
@@ -1435,7 +1419,6 @@ impl AudioBatchItem {
 
 /// Validated non-empty audio batch with conflict-free targets and one explicit CPU encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioBatchPlan {
     items: Vec<AudioBatchItem>,
     mode: AudioExecutionMode,
@@ -1536,7 +1519,6 @@ impl AudioBatchPlan {
 
 /// Execution summary returned after an [`AudioBatchPlan`] completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct AudioConversionReport {
     files_converted: NonZeroUsize,
     total_input_bytes: NonZeroU64,
@@ -1611,6 +1593,242 @@ impl AudioConversionReport {
             return 0.0;
         }
         (u64_to_f64(self.total_input_bytes.get()) / 1_000_000.0) / secs
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for VideoAudioContainer {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Mp4 => "Mp4",
+            Self::Mov => "Mov",
+            Self::Mkv => "Mkv",
+            Self::Webm => "Webm",
+            Self::Avi => "Avi",
+            Self::Ts => "Ts",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioInputFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Wav => JsonValue::variant("Wav"),
+            Self::Flac => JsonValue::variant("Flac"),
+            Self::Mp3 => JsonValue::variant("Mp3"),
+            Self::Vorbis => JsonValue::variant("Vorbis"),
+            Self::Opus => JsonValue::variant("Opus"),
+            Self::OggFlac => JsonValue::variant("OggFlac"),
+            Self::Aac => JsonValue::variant("Aac"),
+            Self::M4a => JsonValue::variant("M4a"),
+            Self::Alac => JsonValue::variant("Alac"),
+            Self::Aiff => JsonValue::variant("Aiff"),
+            Self::Video {
+                container,
+                track_index,
+            } => JsonValue::tagged(
+                "Video",
+                JsonValue::object(vec![
+                    ("container", container.to_json()?),
+                    ("track_index", track_index.to_json()?),
+                ]),
+            ),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioOutputFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Wav => "Wav",
+            Self::Flac => "Flac",
+            Self::Opus => "Opus",
+            Self::Ogg => "Ogg",
+            Self::Mp3 => "Mp3",
+            Self::Aac => "Aac",
+            Self::M4a => "M4a",
+            Self::Alac => "Alac",
+            Self::Aiff => "Aiff",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioTargetCodec {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Pcm => "Pcm",
+            Self::Flac => "Flac",
+            Self::Opus => "Opus",
+            Self::Vorbis => "Vorbis",
+            Self::Mp3 => "Mp3",
+            Self::Aac => "Aac",
+            Self::Alac => "Alac",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioBitDepth {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Int8 => "Int8",
+            Self::Int16 => "Int16",
+            Self::Int24 => "Int24",
+            Self::Int32 => "Int32",
+            Self::Float32 => "Float32",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioSampleFormat {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::Int => "Int",
+            Self::Float => "Float",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioOptionBitrate {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioQuality {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioRateControl {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(match self {
+            Self::Default => JsonValue::variant("Default"),
+            Self::Bitrate(bitrate) => JsonValue::tagged("Bitrate", bitrate.to_json()?),
+            Self::Quality(quality) => JsonValue::tagged("Quality", quality.to_json()?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioOptionSampleRate {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioOptionChannels {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        self.0.to_json()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioEncodingOptions {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("rate_control", self.rate_control.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("channels", self.channels.to_json()?),
+            ("bit_depth", self.bit_depth.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for PcmWavLayout {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("channels", self.channels.to_json()?),
+            ("bits_per_sample", self.bits_per_sample.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("block_align", self.block_align.to_json()?),
+            ("channel_mask", self.channel_mask.to_json()?),
+            ("data_offset", self.data_offset.to_json()?),
+            ("data_bytes", self.data_bytes.to_json()?),
+            ("header_fingerprint", self.header_fingerprint.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioStreamInfo {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("channels", self.channels.to_json()?),
+            ("sample_rate", self.sample_rate.to_json()?),
+            ("bits_per_sample", self.bits_per_sample.to_json()?),
+            ("sample_format", self.sample_format.to_json()?),
+            ("total_samples", self.total_samples.to_json()?),
+            ("pcm_wav_layout", self.pcm_wav_layout.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioExecutionMode {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::variant(match self {
+            Self::CpuWav => "CpuWav",
+            Self::CpuFlac => "CpuFlac",
+            Self::CpuOpus => "CpuOpus",
+            Self::CpuOgg => "CpuOgg",
+            Self::CpuOggOpus => "CpuOggOpus",
+            Self::CpuOggFlac => "CpuOggFlac",
+            Self::CpuMp3 => "CpuMp3",
+            Self::CpuAac => "CpuAac",
+            Self::CpuM4a => "CpuM4a",
+            Self::CpuM4aAlac => "CpuM4aAlac",
+            Self::CpuAlac => "CpuAlac",
+            Self::CpuAiff => "CpuAiff",
+        }))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioBatchItem {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("source", self.source.to_json()?),
+            ("target", self.target.to_json()?),
+            ("input_format", self.input_format.to_json()?),
+            ("stream", self.stream.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioBatchPlan {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("items", self.items.to_json()?),
+            ("mode", self.mode.to_json()?),
+            ("worker_threads", self.worker_threads.to_json()?),
+            ("options", self.options.to_json()?),
+        ]))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ToJson for AudioConversionReport {
+    fn to_json(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::object(vec![
+            ("files_converted", self.files_converted.to_json()?),
+            ("total_input_bytes", self.total_input_bytes.to_json()?),
+            ("total_output_bytes", self.total_output_bytes.to_json()?),
+            ("duration", self.duration.to_json()?),
+            ("worker_threads_used", self.worker_threads_used.to_json()?),
+            ("backend", self.backend.to_json()?),
+        ]))
     }
 }
 

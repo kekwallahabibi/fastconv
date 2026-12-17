@@ -2,6 +2,7 @@ mod audio_bench;
 mod bench;
 mod fixtures;
 mod gui_verify;
+mod json;
 mod nvenc_bench;
 mod remux_bench;
 
