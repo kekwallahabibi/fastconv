@@ -597,8 +597,8 @@ impl<'a> Parser<'a> {
         check_depth(depth, start)?;
         let mut fields: Vec<(String, JsonValue)> = Vec::new();
         // Duplicate keys are rare, but scanning every earlier field for each key
-        // would make a wide object quadratic; remembered hashes keep it linear.
-        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // would make a wide object quadratic; a hash index keeps it linear.
+        let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
         self.skip_whitespace();
         if self.eat('}') {
             return Ok(JsonValue::Object(fields));
@@ -635,10 +635,15 @@ impl<'a> Parser<'a> {
                 }
             }
             let value = self.parse_value(depth + 1)?;
-            if seen.insert(key_hash(&key)) {
-                fields.push((key, value));
-            } else {
-                push_field(&mut fields, key, value);
+            let hash = key_hash(&key);
+            match index.get(&hash).copied() {
+                Some(slot) if fields[slot].0 == key => fields[slot].1 = value,
+                // Hash collision between distinct keys: fall back to the exact lookup.
+                Some(_) => push_field(&mut fields, key, value),
+                None => {
+                    index.insert(hash, fields.len());
+                    fields.push((key, value));
+                }
             }
             self.skip_whitespace();
             match self.chars.next() {
