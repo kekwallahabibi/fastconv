@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use crate::json::{JsonValueAccess as _, Value, json};
 
 /// Poll interval while waiting for a child to exit.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -710,14 +710,15 @@ impl McpClient {
     }
 
     pub(crate) fn initialize(&mut self) -> Result<(), String> {
+        let version = env!("CARGO_PKG_VERSION");
         self.request(
             "initialize",
-            Some(serde_json::json!({
+            Some(json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
                 "clientInfo": {
                     "name": "fastconv-xtask",
-                    "version": env!("CARGO_PKG_VERSION"),
+                    "version": version,
                 },
             })),
         )?;
@@ -727,12 +728,16 @@ impl McpClient {
     pub(crate) fn call_tool(&mut self, name: &str, arguments: &Value) -> Result<Value, String> {
         let result = self.request(
             "tools/call",
-            Some(serde_json::json!({
+            Some(json!({
                 "name": name,
                 "arguments": arguments,
             })),
         )?;
-        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        if result
+            .get("isError")
+            .and_then(crate::json::JsonValueAccess::as_bool)
+            == Some(true)
+        {
             return Err(format!(
                 "MCP tool '{name}' reported an error: {}",
                 mcp_error_text(&result)
@@ -742,7 +747,7 @@ impl McpClient {
     }
 
     fn notify(&mut self, method: &str) -> Result<(), String> {
-        let frame = serde_json::json!({
+        let frame = json!({
             "jsonrpc": "2.0",
             "method": method,
         });
@@ -752,7 +757,7 @@ impl McpClient {
     fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let mut frame = serde_json::json!({
+        let mut frame = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
@@ -760,7 +765,7 @@ impl McpClient {
         if let Some(params) = params
             && let Some(object) = frame.as_object_mut()
         {
-            object.insert("params".to_owned(), params);
+            object.push(("params".to_owned(), params));
         }
         self.write_frame(&frame)?;
         wait_for_response(&self.lines, id, self.response_deadline)
@@ -771,7 +776,7 @@ impl McpClient {
             .stdin
             .as_mut()
             .ok_or_else(|| "MCP server stdin is closed".to_owned())?;
-        let mut line = serde_json::to_string(frame)
+        let mut line = crate::json::to_string(frame)
             .map_err(|err| format!("failed to encode MCP frame: {err}"))?;
         line.push('\n');
         stdin
@@ -857,16 +862,16 @@ fn read_lines(stdout: impl Read, sender: &SyncSender<String>) {
 }
 
 fn mcp_error_text(result: &Value) -> String {
-    let mut texts: Vec<String> = match result.get("content").and_then(Value::as_array) {
+    let mut texts: Vec<String> = match result.get("content").and_then(|value| value.as_array()) {
         Some(items) => items
             .iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .filter_map(|item| item.get("text").and_then(|value| value.as_str()))
             .map(str::to_owned)
             .collect(),
         None => Vec::new(),
     };
     if texts.is_empty() {
-        texts.push(result.to_string());
+        texts.push(crate::json::to_string(result).unwrap_or_default());
     }
     texts.join(" | ")
 }
@@ -879,11 +884,16 @@ enum Incoming {
 }
 
 fn classify_incoming(target_id: u64, line: &str) -> Incoming {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
+    let Ok(value) = crate::json::from_str(line) else {
         return Incoming::Skip;
     };
     let is_response = value.get("method").is_none();
-    if is_response && value.get("id").and_then(Value::as_u64) == Some(target_id) {
+    if is_response
+        && value
+            .get("id")
+            .and_then(crate::json::JsonValueAccess::as_u64)
+            == Some(target_id)
+    {
         Incoming::Response(value)
     } else {
         Incoming::Skip
@@ -918,7 +928,10 @@ fn wait_for_response(
                 }
                 if let Incoming::Response(value) = classify_incoming(target_id, &line) {
                     if let Some(error) = value.get("error") {
-                        return Err(format!("MCP error response for id {target_id}: {error}"));
+                        return Err(format!(
+                            "MCP error response for id {target_id}: {}",
+                            crate::json::to_string(error).unwrap_or_default()
+                        ));
                     }
                     return value
                         .get("result")
@@ -947,7 +960,7 @@ mod tests {
         BoundedBuffer, CommandSpec, FRAME_ERROR_PREFIX, classify_incoming, read_frame, run_command,
         wait_for_response,
     };
-    use serde_json::Value;
+    use crate::json::{JsonValueAccess as _, Value, json};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -1180,7 +1193,7 @@ mod tests {
         let matching = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
         match classify_incoming(7, matching) {
             super::Incoming::Response(value) => {
-                assert_eq!(value.get("result"), Some(&serde_json::json!({"ok": true})));
+                assert_eq!(value.get("result"), Some(&json!({"ok": true})));
             }
             super::Incoming::Skip => return Err("matching response must be selected".to_owned()),
         }
@@ -1200,7 +1213,7 @@ mod tests {
             .send(r#"{"jsonrpc":"2.0","id":2,"result":{"wanted":true}}"#.to_owned())
             .map_err(|err| err.to_string())?;
         let value: Value = wait_for_response(&receiver, 2, Duration::from_secs(5))?;
-        assert_eq!(value, serde_json::json!({"wanted": true}));
+        assert_eq!(value, json!({"wanted": true}));
         Ok(())
     }
 

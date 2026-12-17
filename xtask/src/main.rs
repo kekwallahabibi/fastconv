@@ -15,6 +15,7 @@ use std::process::{Command, ExitCode};
 use crate::fixtures::{
     IMAGE_BATCH_COUNT, audio_wav_path, image_path, jpeg_image_path, video_mp4_path, webp_image_path,
 };
+use crate::json::{JsonValue, JsonValueAccess as _};
 
 fn workspace_root() -> Result<PathBuf, String> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -356,27 +357,27 @@ fn check_licenses(root: &Path) -> Result<(), String> {
         ));
     }
 
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let metadata: JsonValue = crate::json::from_slice(&output.stdout)
         .map_err(|err| format!("failed to parse cargo metadata JSON: {err}"))?;
 
     scan_licenses(&metadata)
 }
 
-fn scan_licenses(metadata: &serde_json::Value) -> Result<(), String> {
+fn scan_licenses(metadata: &JsonValue) -> Result<(), String> {
     let workspace_members = metadata
         .get("workspace_members")
-        .and_then(serde_json::Value::as_array)
+        .and_then(|value| value.as_array())
         .map_or_default(|items| {
             items
                 .iter()
-                .filter_map(serde_json::Value::as_str)
+                .filter_map(|value| value.as_str())
                 .map(str::to_owned)
                 .collect::<std::collections::BTreeSet<String>>()
         });
 
     let packages = metadata
         .get("packages")
-        .and_then(serde_json::Value::as_array)
+        .and_then(|value| value.as_array())
         .ok_or_else(|| "cargo metadata is missing 'packages'".to_owned())?;
 
     let mut forbidden: Vec<(String, String)> = Vec::new();
@@ -385,7 +386,7 @@ fn scan_licenses(metadata: &serde_json::Value) -> Result<(), String> {
     for package in packages {
         let id = package
             .get("id")
-            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.as_str())
             .unwrap_or_default();
         if workspace_members.contains(id) {
             continue;
@@ -393,13 +394,13 @@ fn scan_licenses(metadata: &serde_json::Value) -> Result<(), String> {
 
         let name = package
             .get("name")
-            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.as_str())
             .unwrap_or(id)
             .to_owned();
 
         let license = package
             .get("license")
-            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.as_str())
             .unwrap_or_default()
             .to_owned();
 
@@ -811,8 +812,8 @@ fn helper<'a>(s: &'a str) -> char { let _ = s; '\"' }
                 { "id": "unknown 0.2.0", "name": "unknown" }
             ]
         }"#;
-        let metadata: serde_json::Value =
-            serde_json::from_str(json).map_err(|err| format!("valid JSON expected: {err}"))?;
+        let metadata =
+            crate::json::from_str(json).map_err(|err| format!("valid JSON expected: {err}"))?;
         let err = scan_licenses(&metadata)
             .err()
             .ok_or_else(|| "incompatible licenses must be flagged".to_owned())?;

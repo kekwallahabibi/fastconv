@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::json::{FromJson, JsonValue, ToJson};
+use crate::json::{FromJson, JsonValue, JsonValueAccess as _, ToJson};
 use fastconv_domain::{
     BenchmarkMetrics, BenchmarkSample, HostHardware, MediaKind, PeakMemory, WorkloadUnit,
 };
@@ -848,7 +848,7 @@ fn build_fastconv(root: &Path) -> Result<PathBuf, String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(message) = crate::json::from_str(line) else {
             continue;
         };
         if message.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
@@ -893,7 +893,7 @@ fn build_fastconv_fx(root: &Path) -> Result<PathBuf, String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(message) = crate::json::from_str(line) else {
             continue;
         };
         if message.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
