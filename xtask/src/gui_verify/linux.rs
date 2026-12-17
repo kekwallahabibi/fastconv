@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::json::{FromJson, JsonValue};
-use serde_json::Value;
+use crate::json::{FromJson, JsonValue, JsonValueAccess as _, Value, json};
 
 use super::process::{self, ChildGuard, CommandSpec, McpClient};
 use super::{
@@ -213,20 +212,21 @@ fn check_computer_use(recorder: &mut TargetRecorder, computer_use: &Path) -> Res
             .arg("doctor")
             .deadline(Duration::from_secs(15)),
     )?;
-    let doctor: Value = serde_json::from_slice(&outcome.stdout).map_err(|err| {
+    let doctor: Value = crate::json::from_slice(&outcome.stdout).map_err(|err| {
         format!("computer-use-linux doctor did not emit JSON readiness output: {err}")
     })?;
     let can_query_windows = doctor
         .pointer("/readiness/can_query_windows")
-        .and_then(Value::as_bool)
+        .and_then(crate::json::JsonValueAccess::as_bool)
         == Some(true);
     if !can_query_windows {
-        let blockers = doctor
-            .pointer("/readiness/blockers")
-            .map_or_else(|| "none reported".to_owned(), Value::to_string);
+        let blockers = doctor.pointer("/readiness/blockers").map_or_else(
+            || "none reported".to_owned(),
+            |value| crate::json::to_string(value).unwrap_or_default(),
+        );
         let hint = doctor
             .pointer("/readiness/recommended_next_step")
-            .and_then(Value::as_str)
+            .and_then(|value| value.as_str())
             .unwrap_or("run 'computer-use-linux setup'");
         return Err(format!(
             "computer-use-linux cannot query windows (blockers: {blockers}); {hint}"
@@ -312,10 +312,10 @@ fn check_screenshot(recorder: &mut TargetRecorder, path: &Path, kind: &str) -> R
 /// Text payloads of an MCP tool result, parsed as JSON when possible.
 fn tool_payloads(result: &Value) -> Vec<Value> {
     let mut payloads = Vec::new();
-    if let Some(items) = result.get("content").and_then(Value::as_array) {
+    if let Some(items) = result.get("content").and_then(|value| value.as_array()) {
         for item in items {
-            if let Some(text) = item.get("text").and_then(Value::as_str)
-                && let Ok(value) = serde_json::from_str::<Value>(text)
+            if let Some(text) = item.get("text").and_then(|value| value.as_str())
+                && let Ok(value) = crate::json::from_str(text)
             {
                 payloads.push(value);
             }
@@ -332,7 +332,7 @@ fn screenshot_error(result: &Value) -> Option<String> {
         .find_map(|payload| match payload.get("screenshot_error") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if text.is_empty() => None,
-            Some(error) => Some(error.to_string()),
+            Some(error) => Some(crate::json::to_string(error).unwrap_or_default()),
         })
 }
 
@@ -374,10 +374,10 @@ fn drive_mcp(
     }
 
     let activate_started = Instant::now();
-    mcp.call_tool("activate_window", &serde_json::json!({ "pid": pid }))?;
+    mcp.call_tool("activate_window", &json!({ "pid": pid }))?;
     let screenshot = mcp.call_tool(
         "screenshot",
-        &serde_json::json!({
+        &json!({
             "pid": pid,
             "raise_window": true,
             "format": "png",
@@ -397,7 +397,7 @@ fn drive_mcp(
     let input_started = Instant::now();
     let pressed = mcp.call_tool(
         "press_key",
-        &serde_json::json!({
+        &json!({
             "pid": pid,
             "key": "Tab",
             "screenshot_after": "window",
@@ -498,19 +498,20 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::{WindowBounds, WindowInfo, WindowsPayload, find_app_window, screenshot_error};
+    use crate::json::json;
     use std::path::Path;
 
     #[test]
     fn screenshot_error_is_only_reported_when_non_empty() {
-        let ok = serde_json::json!({
+        let ok = json!({
             "content": [{"type": "text", "text": "{\"ok\":true,\"screenshot_error\":null}"}]
         });
         assert!(screenshot_error(&ok).is_none());
-        let empty = serde_json::json!({
+        let empty = json!({
             "content": [{"type": "text", "text": "{\"screenshot_error\":\"\"}"}]
         });
         assert!(screenshot_error(&empty).is_none());
-        let failed = serde_json::json!({
+        let failed = json!({
             "content": [{"type": "text", "text": "{\"ok\":true,\"screenshot_error\":\"xwd exited 1\"}"}]
         });
         let error = screenshot_error(&failed).unwrap_or_default();
