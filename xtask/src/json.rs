@@ -223,6 +223,16 @@ pub fn push_field(fields: &mut Vec<(String, JsonValue)>, key: String, value: Jso
     }
 }
 
+/// FNV-1a hash used only to detect duplicate object keys in linear time.
+fn key_hash(key: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 impl ToJsonValue for JsonValue {
     fn to_json_value(self) -> JsonValue {
         self
@@ -343,11 +353,13 @@ impl<T: ToJsonValue> ToJsonValue for Option<T> {
 /// Builds a [`JsonValue`] from a JSON-like literal.
 ///
 /// Supported shapes: `null`, `true`/`false`, string and number literals,
-/// identifiers or single expressions, negative numbers, nested arrays and
+/// identifiers or single expressions, negative literals, nested arrays and
 /// objects (keys are string literals), empty `[]`/`{}` and trailing commas.
 /// Every array element and object value must be a single token tree (a
 /// literal, an identifier or a bracketed group); hoist a complex expression
-/// such as `env!(...)` into a binding first.
+/// such as `env!(...)` into a binding first. A leading `-` is only special
+/// inside arrays and objects and only for a literal (`-2`, `-128_i8`); group
+/// any other negated expression, e.g. `[(-count)]`.
 macro_rules! json {
     ($($json:tt)+) => {
         $crate::json::json_internal!($($json)+)
@@ -380,19 +392,16 @@ macro_rules! json_internal {
     (false) => {
         $crate::json::JsonValue::Bool(false)
     };
-    (- $value:expr) => {
-        $crate::json::json_value(-$value)
-    };
     ($value:expr) => {
         $crate::json::json_value($value)
     };
 
     (@array $items:ident;) => {};
-    (@array $items:ident; - $value:expr, $($rest:tt)*) => {{
+    (@array $items:ident; - $value:literal, $($rest:tt)*) => {{
         $items.push($crate::json::json_value(-$value));
         $crate::json::json_internal!(@array $items; $($rest)*);
     }};
-    (@array $items:ident; - $value:expr) => {{
+    (@array $items:ident; - $value:literal) => {{
         $items.push($crate::json::json_value(-$value));
     }};
     (@array $items:ident; $first:tt, $($rest:tt)*) => {{
@@ -404,7 +413,7 @@ macro_rules! json_internal {
     }};
 
     (@object $fields:ident;) => {};
-    (@object $fields:ident; $key:literal : - $value:expr, $($rest:tt)*) => {{
+    (@object $fields:ident; $key:literal : - $value:literal, $($rest:tt)*) => {{
         $crate::json::push_field(
             &mut $fields,
             ::std::string::String::from($key),
@@ -412,7 +421,7 @@ macro_rules! json_internal {
         );
         $crate::json::json_internal!(@object $fields; $($rest)*);
     }};
-    (@object $fields:ident; $key:literal : - $value:expr) => {{
+    (@object $fields:ident; $key:literal : - $value:literal) => {{
         $crate::json::push_field(
             &mut $fields,
             ::std::string::String::from($key),
@@ -587,6 +596,9 @@ impl<'a> Parser<'a> {
     fn parse_object(&mut self, depth: usize, start: usize) -> Result<JsonValue, String> {
         check_depth(depth, start)?;
         let mut fields: Vec<(String, JsonValue)> = Vec::new();
+        // Duplicate keys are rare, but scanning every earlier field for each key
+        // would make a wide object quadratic; remembered hashes keep it linear.
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         self.skip_whitespace();
         if self.eat('}') {
             return Ok(JsonValue::Object(fields));
@@ -623,7 +635,11 @@ impl<'a> Parser<'a> {
                 }
             }
             let value = self.parse_value(depth + 1)?;
-            push_field(&mut fields, key, value);
+            if seen.insert(key_hash(&key)) {
+                fields.push((key, value));
+            } else {
+                push_field(&mut fields, key, value);
+            }
             self.skip_whitespace();
             match self.chars.next() {
                 Some((_, '}')) => return Ok(JsonValue::Object(fields)),
@@ -1484,6 +1500,12 @@ mod tests {
                 ("a".to_owned(), JsonValue::Int(3)),
                 ("b".to_owned(), JsonValue::Int(2)),
             ])
+        );
+        // The macro must not change Rust expression precedence.
+        assert_eq!(json!(-2 + 3), JsonValue::Int(1));
+        assert_eq!(
+            json!([-1, -128_i8]),
+            JsonValue::Array(vec![JsonValue::Int(-1), JsonValue::Int(-128)])
         );
     }
 
