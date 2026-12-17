@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 
-use crossbeam_channel as channel;
+use crate::mpmc as channel;
 
 use fastconv_domain::{
     FrameExtractionPlan, FrameExtractionReport, FrameRange, FrameSelection, ImageDimensions,
@@ -2597,13 +2597,13 @@ mod tests {
     use crate::filter_hook::NoopSpatialFilter;
     use crate::filter_hook::SpatialFilter;
     use crate::filter_hook::tests::TargetFilter;
+    use crate::mpmc as channel;
     use crate::observer::NoopObserver;
     use crate::video_anim::{AnimFrameInfo, encode_animation_stream};
     use crate::video_codecs::{
         Yuv420Frame, YuvColor, decode_video_track_streaming_ctrl, encode_video_cpu, nv12_buffer_len,
     };
     use crate::video_container::{ContainerMedia, demux_video, mux_video};
-    use crossbeam_channel as channel;
     use fastconv_domain::{
         AnimationLoop, FrameRange, FrameSelection, ImageDimensions, ImageExecutionMode,
         ImageOutputFormat, VideoContainerFormat, VideoEncodeMode, VideoQuality, VideoRateControl,
