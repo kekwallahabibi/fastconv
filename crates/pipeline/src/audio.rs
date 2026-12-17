@@ -6269,12 +6269,12 @@ mod tests {
         )
     }
 
-    fn ogg_packets(path: &Path) -> Result<Vec<ogg::Packet>, PipelineError> {
+    fn ogg_packets(path: &Path) -> Result<Vec<fc_ogg::Packet>, PipelineError> {
         let file = File::open(path).map_err(|source| PipelineError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut reader = ogg::reading::PacketReader::new(file);
+        let mut reader = fc_ogg::reading::PacketReader::new(file);
         let mut packets = Vec::new();
         loop {
             match reader.read_packet() {
@@ -6382,7 +6382,7 @@ mod tests {
             );
             previous_granule = packet.absgp_page();
         }
-        assert!(packets.last().is_some_and(ogg::Packet::last_in_stream));
+        assert!(packets.last().is_some_and(fc_ogg::Packet::last_in_stream));
         assert_eq!(previous_granule, u64::try_from(FRAMES).unwrap_or(u64::MAX));
 
         let mut decoded_buf = AudioWorkerBuffer::new();
@@ -8168,7 +8168,7 @@ mod tests {
             granule = granule.max(packet.absgp_page());
         }
         assert_eq!(granule, 8_000);
-        assert!(packets.last().is_some_and(ogg::Packet::last_in_stream));
+        assert!(packets.last().is_some_and(fc_ogg::Packet::last_in_stream));
 
         execute_audio_batch(&plan(
             vec![item(

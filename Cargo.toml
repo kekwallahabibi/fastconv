@@ -9,6 +9,7 @@ members = [
     "crates/filters",
     "crates/fx-cli",
     "crates/deps/fc-wav",
+    "crates/deps/fc-ogg",
     "xtask",
 ]
 
@@ -52,7 +53,7 @@ jixel = { version = "0.5.14", default-features = false, features = ["avx", "sse"
 # 0.8 matches cudarc's transitive version so the nvenc build links one copy.
 libloading = "0.8"
 nvidia-video-codec-sdk = "0.4"
-ogg = "0.9.2"
+fc-ogg = { path = "crates/deps/fc-ogg" }
 opus-pure = "0.2.6"
 png = { version = "0.18", features = ["zlib-rs"] }
 rubato = "5.1.0"
