@@ -134,12 +134,6 @@ impl ToJson for isize {
     }
 }
 
-impl ToJson for f32 {
-    fn to_json(&self) -> Result<JsonValue, String> {
-        Ok(JsonValue::Float(f64::from(*self)))
-    }
-}
-
 impl ToJson for f64 {
     fn to_json(&self) -> Result<JsonValue, String> {
         Ok(JsonValue::Float(*self))
