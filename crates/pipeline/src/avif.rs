@@ -1,4 +1,4 @@
-//! Direct 8-bit AVIF encoding via rav1e + avif-serialize.
+//! Direct 8-bit AVIF encoding via rav1e + fc-avif-mux.
 //!
 //! Decoded pixels are converted once into full-range BT.601 YUV 4:2:0 and
 //! written straight into a still AV1 frame, avoiding the `ravif` RGBA8 -> u8
@@ -7,9 +7,9 @@
 
 use std::path::Path;
 
-#[cfg(feature = "img-avif-enc")]
-use avif_serialize::Aviffy;
 use fastconv_domain::{ChromaSubsampling, CompressionLevel, ImageQuality};
+#[cfg(feature = "img-avif-enc")]
+use fc_avif_mux::Aviffy;
 #[cfg(feature = "img-avif-enc")]
 use rav1e::color::{
     ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
@@ -608,7 +608,7 @@ struct AvifColorPlan {
 #[cfg(feature = "img-avif-enc")]
 impl AvifColorPlan {
     fn new(chroma: ChromaSubsampling) -> Self {
-        // Color frames always carry three planes: avif-serialize 0.8.9 hardcodes a
+        // Color frames always carry three planes: fc-avif-mux hardcodes a
         // 3-channel PixiBox even when monochrome is signalled, so grayscale sources
         // use neutral chroma rather than a single-plane AV1 frame.
         let (sampling, fill, seq_profile, subsampled_xy) = match chroma {
@@ -751,9 +751,9 @@ fn serialize_avif(
         .set_chroma_subsampling(plan.subsampled_xy)
         .set_monochrome(false)
         .set_full_color_range(true)
-        .set_color_primaries(avif_serialize::constants::ColorPrimaries::Bt709)
-        .set_transfer_characteristics(avif_serialize::constants::TransferCharacteristics::Srgb)
-        .set_matrix_coefficients(avif_serialize::constants::MatrixCoefficients::Bt601);
+        .set_color_primaries(fc_avif_mux::constants::ColorPrimaries::Bt709)
+        .set_transfer_characteristics(fc_avif_mux::constants::TransferCharacteristics::Srgb)
+        .set_matrix_coefficients(fc_avif_mux::constants::MatrixCoefficients::Bt601);
     aviffy
         .write(
             &mut *encoded_buf,

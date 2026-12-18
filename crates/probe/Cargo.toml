@@ -63,7 +63,7 @@ tiff = { workspace = true, optional = true }
 zune-jpeg.workspace = true
 
 [dev-dependencies]
-avif-serialize.workspace = true
+fc-avif-mux.workspace = true
 jpeg-encoder.workspace = true
 rav1e.workspace = true
 zenwebp.workspace = true

@@ -3878,7 +3878,7 @@ mod tests {
             .map_err(|_| in_memory_error(path, "AVIF test width is too large"))?;
         let height = u32::try_from(height)
             .map_err(|_| in_memory_error(path, "AVIF test height is too large"))?;
-        let bytes = avif_serialize::serialize_to_vec(&av1, None, width, height, 8);
+        let bytes = fc_avif_mux::serialize_to_vec(&av1, None, width, height, 8);
         fs::write(path, bytes).map_err(|source| ProbeError::Io {
             path: path.to_path_buf(),
             source,
