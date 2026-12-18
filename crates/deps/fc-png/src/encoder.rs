@@ -101,6 +101,18 @@ impl<W: Write> Encoder<W> {
                 "animated PNG needs at least one frame".to_owned(),
             ));
         }
+        // The APNG spec limits both counts to 2^31-1. `u32::MAX` is the
+        // deferred-count sentinel the animation pipeline patches after finish.
+        if num_frames != u32::MAX && num_frames > 0x7FFF_FFFF {
+            return Err(EncodingError::Parameter(
+                "the APNG frame count exceeds 2^31-1".to_owned(),
+            ));
+        }
+        if num_plays > 0x7FFF_FFFF {
+            return Err(EncodingError::Parameter(
+                "the APNG play count exceeds 2^31-1".to_owned(),
+            ));
+        }
         self.animated = Some((num_frames, num_plays));
         Ok(())
     }

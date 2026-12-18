@@ -338,3 +338,57 @@ fn finish_without_image_data_is_rejected() -> TestResult {
     assert!(writer.finish().is_err());
     Ok(())
 }
+
+#[test]
+fn encoder_rejects_out_of_range_animation_counts() {
+    let mut encoder = Encoder::new(Vec::new(), 1, 1);
+    assert!(encoder.set_animated(2, 0x8000_0000).is_err());
+    assert!(encoder.set_animated(0x8000_0000, 0).is_err());
+    assert!(encoder.set_animated(2, 1).is_ok());
+}
+
+/// Deterministic high-entropy bytes so the compressed frame spans several
+/// `fdAT` chunks.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            u8::try_from(state >> 24).unwrap_or(0)
+        })
+        .collect()
+}
+
+#[test]
+fn frame_data_is_collected_across_ancillary_chunks() -> TestResult {
+    let (width, height) = (128_u32, 128_u32);
+    let len = usize::try_from(width * height * 4)?;
+    let first = noise(len, 1);
+    let second = noise(len, 2);
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut bytes, width, height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_animated(2, 0)?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&first)?;
+        writer.write_image_data(&second)?;
+        writer.finish()?;
+    }
+    // Split the second frame's fdAT sequence with an ancillary chunk.
+    let text = support::chunk(*b"tEXt", b"key\0value");
+    splice_after(&mut bytes, *b"fdAT", 0, &text)?;
+    let mut reader = Decoder::new(Cursor::new(&bytes)).read_info()?;
+    let mut buffer = vec![
+        0_u8;
+        reader
+            .output_buffer_size()
+            .ok_or("output buffer size overflows")?
+    ];
+    reader.next_frame(&mut buffer)?;
+    reader.next_frame_info()?;
+    reader.next_frame(&mut buffer)?;
+    assert_eq!(buffer, second);
+    Ok(())
+}

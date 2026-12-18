@@ -840,7 +840,20 @@ impl<R: Read> Reader<R> {
                 .current_kind()
                 .ok_or(DecodingError::Format("chunk stream ended unexpectedly"))?;
             if current != kind {
-                break;
+                // Tolerate ancillary metadata embedded between the data chunks
+                // of one frame. A control chunk, the other data kind or a
+                // critical chunk starts something new and ends this frame.
+                if current == *b"fcTL"
+                    || current == *b"acTL"
+                    || current == *b"IDAT"
+                    || current == *b"fdAT"
+                    || is_critical(current)
+                {
+                    break;
+                }
+                self.stream.skip_remaining()?;
+                self.stream.end_chunk_with_policy(self.lenient_crc())?;
+                continue;
             }
             if kind == *b"fdAT" {
                 let mut sequence = [0_u8; 4];
