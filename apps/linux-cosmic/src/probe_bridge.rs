@@ -371,9 +371,9 @@ fn apng_declares_animation(path: &Path) -> Result<bool, InputError> {
 
 fn gif_has_multiple_frames(path: &Path) -> Result<bool, InputError> {
     let file = File::open(path).map_err(|source| io_error(path, source))?;
-    let mut options = gif::DecodeOptions::new();
+    let mut options = fc_gif::DecodeOptions::new();
     options.skip_frame_decoding(true);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
+    options.set_memory_limit(fc_gif::MemoryLimit::Bytes(
         NonZeroU64::new(512 * 1024 * 1024).unwrap_or(NonZeroU64::MIN),
     ));
     let mut decoder = options.read_info(BufReader::new(file)).map_err(|err| {

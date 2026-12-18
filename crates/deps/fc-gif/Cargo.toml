@@ -1,0 +1,11 @@
+[package]
+name = "fc-gif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-lzw = { path = "../fc-lzw" }
+
+[lints]
+workspace = true

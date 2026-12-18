@@ -329,12 +329,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "color_quant"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
-
-[[package]]
 name = "containr"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -565,10 +559,10 @@ dependencies = [
  "containr",
  "cudarc",
  "fastconv-domain",
+ "fc-gif",
  "fc-ogg",
  "fc-wav",
  "flacenc",
- "gif",
  "heifer",
  "ico",
  "jixel",
@@ -603,7 +597,7 @@ dependencies = [
  "avif-serialize",
  "containr",
  "fastconv-domain",
- "gif",
+ "fc-gif",
  "heifer",
  "ico",
  "jpeg-encoder",
@@ -622,6 +616,13 @@ dependencies = [
 [[package]]
 name = "fc-deflate"
 version = "0.1.0"
+
+[[package]]
+name = "fc-gif"
+version = "0.1.0"
+dependencies = [
+ "fc-lzw",
+]
 
 [[package]]
 name = "fc-lzw"
@@ -738,16 +739,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
-]
-
-[[package]]
-name = "gif"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
-dependencies = [
- "color_quant",
- "weezl",
 ]
 
 [[package]]

@@ -1594,9 +1594,9 @@ fn probe_ts(
 /// A zero delay is normalised to 10 cs, which is the conventional minimum
 /// presentation time used by animated GIF players.
 fn probe_gif_video(path: &Path, file: File) -> Result<Vec<VideoStreamInfo>, ProbeError> {
-    let mut options = gif::DecodeOptions::new();
+    let mut options = fc_gif::DecodeOptions::new();
     options.skip_frame_decoding(true);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
+    options.set_memory_limit(fc_gif::MemoryLimit::Bytes(
         NonZeroU64::new(GIF_FRAME_MEMORY_LIMIT).unwrap_or(NonZeroU64::MIN),
     ));
     let mut decoder = options.read_info(BufReader::new(file)).map_err(|err| {
@@ -1631,8 +1631,8 @@ fn probe_gif_video(path: &Path, file: File) -> Result<Vec<VideoStreamInfo>, Prob
     // count is the number of *replays* after the first play, while
     // `AnimationLoop::Times` counts total plays. No extension means one play.
     let loop_count = match decoder.repeat() {
-        gif::Repeat::Infinite => AnimationLoop::Infinite,
-        gif::Repeat::Finite(count) => {
+        fc_gif::Repeat::Infinite => AnimationLoop::Infinite,
+        fc_gif::Repeat::Finite(count) => {
             let plays = count.checked_add(1).ok_or_else(|| {
                 invalid_video(path, "GIF loop count exceeds the maximum play count")
             })?;

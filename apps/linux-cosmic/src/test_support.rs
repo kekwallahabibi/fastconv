@@ -100,13 +100,13 @@ pub fn write_tiny_wav(path: &Path, sample_rate: u32, frames: u32) -> Result<(), 
 pub fn write_tiny_animated_gif(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let file = fs::File::create(path)?;
     let palette = [0_u8, 0, 0, 255, 255, 255];
-    let mut encoder = gif::Encoder::new(file, 2, 2, &palette)?;
-    encoder.set_repeat(gif::Repeat::Infinite)?;
+    let mut encoder = fc_gif::Encoder::new(file, 2, 2, &palette)?;
+    encoder.set_repeat(fc_gif::Repeat::Infinite)?;
     for (index, color) in [0_u8, 1_u8].into_iter().enumerate() {
-        let mut frame = gif::Frame::from_indexed_pixels(2, 2, vec![color; 4], None);
+        let mut frame = fc_gif::Frame::from_indexed_pixels(2, 2, vec![color; 4], None);
         frame.delay = 10;
         if index == 1 {
-            frame.dispose = gif::DisposalMethod::Background;
+            frame.dispose = fc_gif::DisposalMethod::Background;
         }
         encoder.write_frame(&frame)?;
     }

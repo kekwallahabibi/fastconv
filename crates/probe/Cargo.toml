@@ -49,7 +49,7 @@ all-codecs = [
 
 [dependencies]
 containr.workspace = true
-gif.workspace = true
+fc-gif.workspace = true
 heifer = { workspace = true, optional = true }
 ico = { workspace = true, optional = true }
 zenavif-parse = { workspace = true, optional = true }
