@@ -151,6 +151,12 @@ opt-level = 3
 [profile.release-mobile.package.alac-encoder]
 opt-level = 3
 
+[profile.release-mobile.package.fc-lzw]
+opt-level = 3
+
+[profile.dev.package.fc-lzw]
+opt-level = 3
+
 [lints.rust]
 # UniFFI's proc-macro scaffolding emits `pub unsafe extern "C" fn` wrappers,
 # and the Unix FD bridge uses `BorrowedFd::borrow_raw` on a caller-supplied fd

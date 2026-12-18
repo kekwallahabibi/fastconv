@@ -10,6 +10,7 @@ members = [
     "crates/fx-cli",
     "crates/deps/fc-wav",
     "crates/deps/fc-ogg",
+    "crates/deps/fc-lzw",
     "xtask",
 ]
 
@@ -156,6 +157,9 @@ opt-level = 3
 [profile.release-mobile.package.alac-encoder]
 opt-level = 3
 
+[profile.release-mobile.package.fc-lzw]
+opt-level = 3
+
 [profile.dev.package.alac-encoder]
 opt-level = 3
 
@@ -251,6 +255,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.gif]
+opt-level = 3
+
+[profile.dev.package.fc-lzw]
 opt-level = 3
 
 [profile.dev.package.color_quant]
