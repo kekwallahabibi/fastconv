@@ -605,11 +605,14 @@ impl Aviffy {
         if let Some(index) = layout.colr_index {
             out.write_all(&[index])?;
         }
+        // `irot`/`imir` are transformative properties: a reader that does not
+        // understand them would show a wrong orientation, so they are marked
+        // essential (MIAF 7.3). `colr` above stays a plain association.
         if let Some(index) = layout.rotation_index {
-            out.write_all(&[index])?;
+            out.write_all(&[0x80 | index])?;
         }
         if let Some(index) = layout.mirror_index {
-            out.write_all(&[index])?;
+            out.write_all(&[0x80 | index])?;
         }
         if let Some((alpha_av1c_index, alpha_pixi_index, auxc_index)) = layout.alpha_indices {
             write_u16(out, 2)?;
@@ -850,6 +853,9 @@ mod tests {
         assert_eq!(actual.len(), base.len() + 20);
         assert!(actual.windows(4).any(|window| window == b"irot"));
         assert!(actual.windows(4).any(|window| window == b"imir"));
+        // With `colr` and alpha present `irot`/`imir` are properties 8 and 9,
+        // and both associations carry the essential bit (`0x80 | index`).
+        assert!(actual.windows(2).any(|window| window == [0x88, 0x89]));
     }
 
     #[test]
