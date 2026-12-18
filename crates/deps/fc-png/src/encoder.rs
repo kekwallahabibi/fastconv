@@ -152,11 +152,10 @@ impl<W: Write> Encoder<W> {
             compression: self.compression,
             animated: self.animated,
             sep_def_img: self.sep_def_img,
-            idat_written: false,
             animation_frames: 0,
             sequence: 0,
             pending: PendingControl::default(),
-            finished: false,
+            state: WriterState::Header,
         };
         writer.inner.write_all(&SIGNATURE)?;
         let mut header = [0_u8; 13];
@@ -176,6 +175,19 @@ impl<W: Write> Encoder<W> {
     }
 }
 
+/// Lifecycle of a [`Writer`]'s output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterState {
+    /// Header written, no image data yet.
+    Header,
+    /// At least one image or animation frame was written successfully.
+    Image,
+    /// An output error left a partial chunk behind: the stream is unusable.
+    Poisoned,
+    /// `IEND` was written.
+    Finished,
+}
+
 /// Writes image data and animation frame controls for one PNG/APNG stream.
 pub struct Writer<W: Write> {
     inner: W,
@@ -186,11 +198,10 @@ pub struct Writer<W: Write> {
     compression: Compression,
     animated: Option<(u32, u32)>,
     sep_def_img: bool,
-    idat_written: bool,
     animation_frames: u32,
     sequence: u32,
     pending: PendingControl,
-    finished: bool,
+    state: WriterState,
 }
 
 impl<W: Write> Writer<W> {
@@ -341,14 +352,30 @@ impl<W: Write> Writer<W> {
     /// # Errors
     ///
     /// Returns an error when the data length does not match the frame
-    /// geometry exactly, the frame rectangle is invalid, or the write fails.
+    /// geometry exactly, the frame rectangle is invalid, more frames are
+    /// written than declared, or the write fails. After an output error the
+    /// writer is unusable.
     pub fn write_image_data(&mut self, data: &[u8]) -> Result<(), EncodingError> {
-        if self.animated.is_none() && self.idat_written {
+        match self.state {
+            WriterState::Poisoned => {
+                return Err(EncodingError::Parameter(
+                    "the PNG writer failed earlier and cannot continue".to_owned(),
+                ));
+            }
+            WriterState::Finished => {
+                return Err(EncodingError::Parameter(
+                    "the PNG stream is already finished".to_owned(),
+                ));
+            }
+            WriterState::Header | WriterState::Image => {}
+        }
+        let first_image = self.state == WriterState::Header;
+        if self.animated.is_none() && !first_image {
             return Err(EncodingError::Parameter(
                 "image data was already written".to_owned(),
             ));
         }
-        let animated_frame = self.animated.is_some() && (self.idat_written || !self.sep_def_img);
+        let animated_frame = self.animated.is_some() && (!first_image || !self.sep_def_img);
         let control = if animated_frame {
             Some(self.build_control()?)
         } else {
@@ -366,9 +393,27 @@ impl<W: Write> Writer<W> {
             )));
         }
         if let Some(control) = control {
-            self.write_fctl(&control)?;
-            self.animation_frames = self.animation_frames.saturating_add(1);
+            if first_image
+                && (control.width != self.width
+                    || control.height != self.height
+                    || control.x_offset != 0
+                    || control.y_offset != 0)
+            {
+                return Err(EncodingError::Parameter(
+                    "the default image must cover the whole canvas".to_owned(),
+                ));
+            }
+            let over_declared = self.animated.is_some_and(|(declared, _)| {
+                declared != u32::MAX && self.animation_frames >= declared
+            });
+            if over_declared {
+                return Err(EncodingError::Parameter(
+                    "more frames written than declared".to_owned(),
+                ));
+            }
         }
+        // Every fallible step without output side effects runs first: a
+        // failure here leaves the writer usable and no partial chunk behind.
         let filtered = filter_image(
             data,
             frame_width,
@@ -378,12 +423,25 @@ impl<W: Write> Writer<W> {
             self.compression,
         )?;
         let compressed = fc_deflate::zlib_compress(&filtered, deflate_level(self.compression))?;
-        if self.idat_written {
-            self.write_fdat(&compressed)?;
-        } else {
-            write_idat(&mut self.inner, &compressed, DATA_CHUNK_BYTES)?;
-            self.idat_written = true;
+        // From here on an error can leave a half-written chunk in the sink.
+        let written = (|| -> Result<(), EncodingError> {
+            if let Some(control) = control {
+                self.write_fctl(&control)?;
+            }
+            if first_image {
+                write_idat(&mut self.inner, &compressed, DATA_CHUNK_BYTES)
+            } else {
+                self.write_fdat(&compressed)
+            }
+        })();
+        if let Err(error) = written {
+            self.state = WriterState::Poisoned;
+            return Err(error);
         }
+        if control.is_some() {
+            self.animation_frames = self.animation_frames.saturating_add(1);
+        }
+        self.state = WriterState::Image;
         self.pending = PendingControl::default();
         Ok(())
     }
@@ -403,7 +461,7 @@ impl<W: Write> Writer<W> {
                 "streaming is not supported for animated PNG".to_owned(),
             ));
         }
-        if self.idat_written {
+        if self.state != WriterState::Header {
             return Err(EncodingError::Parameter(
                 "image data was already written".to_owned(),
             ));
@@ -421,35 +479,84 @@ impl<W: Write> Writer<W> {
     ///
     /// # Errors
     ///
-    /// Returns an error when an animated image has no frames or the write
-    /// fails.
+    /// Returns an error when no image data was written, the writer failed
+    /// earlier, the animated frame count does not match the declared count
+    /// (unless the count was deferred with `u32::MAX`), or the write fails.
     pub fn finish(mut self) -> Result<(), EncodingError> {
-        if self.animated.is_some() && self.animation_frames == 0 {
-            self.finished = true;
-            return Err(EncodingError::Parameter(
-                "animated PNG has no frames".to_owned(),
-            ));
+        match self.state {
+            WriterState::Poisoned => {
+                return Err(EncodingError::Parameter(
+                    "the PNG writer failed earlier and cannot be finalized".to_owned(),
+                ));
+            }
+            WriterState::Header => {
+                return Err(EncodingError::Parameter(
+                    "no image data was written".to_owned(),
+                ));
+            }
+            WriterState::Finished => {
+                return Err(EncodingError::Parameter(
+                    "the PNG stream is already finished".to_owned(),
+                ));
+            }
+            WriterState::Image => {}
         }
-        self.finished = true;
+        if let Some((declared, _)) = self.animated {
+            if self.animation_frames == 0 {
+                return Err(EncodingError::Parameter(
+                    "animated PNG has no frames".to_owned(),
+                ));
+            }
+            if declared != u32::MAX && declared != self.animation_frames {
+                return Err(EncodingError::Parameter(format!(
+                    "declared {declared} frames but wrote {}",
+                    self.animation_frames
+                )));
+            }
+        }
         self.finish_inner()
     }
 
+    /// Whether dropping the writer leaves a complete, valid PNG behind.
+    fn can_finalize(&self) -> bool {
+        if self.state != WriterState::Image {
+            return false;
+        }
+        match self.animated {
+            // An explicit `u32::MAX` declares a deferred count that is patched
+            // into the file after the writer is dropped.
+            None => true,
+            Some((declared, _)) => {
+                self.animation_frames > 0
+                    && (declared == u32::MAX || declared == self.animation_frames)
+            }
+        }
+    }
+
     fn finish_inner(&mut self) -> Result<(), EncodingError> {
-        write_chunk(&mut self.inner, *b"IEND", &[])?;
-        self.inner.flush()?;
-        Ok(())
+        let result = write_chunk(&mut self.inner, *b"IEND", &[])
+            .and_then(|()| self.inner.flush().map_err(EncodingError::Io));
+        match result {
+            Ok(()) => {
+                self.state = WriterState::Finished;
+                Ok(())
+            }
+            Err(error) => {
+                self.state = WriterState::Poisoned;
+                Err(error)
+            }
+        }
     }
 }
 
 impl<W: Write> Drop for Writer<W> {
     fn drop(&mut self) {
-        if self.finished {
+        if !self.can_finalize() {
             return;
         }
         // Destructors cannot report errors, so a caller that needs the I/O
-        // result must call `finish`; dropping still completes the stream so the
-        // file is a valid PNG.
-        self.finished = self.finish_inner().is_ok();
+        // result must call `finish`; dropping still completes a valid stream.
+        std::mem::drop(self.finish_inner());
     }
 }
 
@@ -492,8 +599,11 @@ impl<W: Write> StreamWriter<'_, W> {
         )?;
         let compressed =
             fc_deflate::zlib_compress(&filtered, deflate_level(self.writer.compression))?;
-        write_idat(&mut self.writer.inner, &compressed, self.chunk_bytes)?;
-        self.writer.idat_written = true;
+        if let Err(error) = write_idat(&mut self.writer.inner, &compressed, self.chunk_bytes) {
+            self.writer.state = WriterState::Poisoned;
+            return Err(error);
+        }
+        self.writer.state = WriterState::Image;
         Ok(())
     }
 }

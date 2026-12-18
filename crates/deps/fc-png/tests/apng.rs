@@ -135,14 +135,18 @@ fn apng_frame_dimension_is_validated() -> TestResult {
     let mut encoder = Encoder::new(&mut bytes, 2, 2);
     encoder.set_color(ColorType::Rgba);
     encoder.set_depth(BitDepth::Eight);
-    encoder.set_animated(1, 0)?;
+    encoder.set_animated(2, 0)?;
     let mut writer = encoder.write_header()?;
     assert!(writer.set_frame_dimension(3, 2).is_err());
     assert!(writer.set_frame_position(2, 0).is_err());
-    writer.set_frame_dimension(2, 2)?;
-    writer.set_frame_position(1, 1)?;
-    assert!(writer.write_image_data(&solid(2, 2, [0, 0, 0, 0])).is_err());
+    // The default image written through IDAT must cover the whole canvas.
     writer.set_frame_dimension(1, 1)?;
+    assert!(writer.write_image_data(&solid(1, 1, [0, 0, 0, 0])).is_err());
+    writer.set_frame_dimension(2, 2)?;
+    writer.write_image_data(&solid(2, 2, [0, 0, 0, 0]))?;
+    // Later fdAT frames may be smaller.
+    writer.set_frame_dimension(1, 1)?;
+    writer.set_frame_position(1, 1)?;
     writer.write_image_data(&solid(1, 1, [0, 0, 0, 0]))?;
     writer.finish()?;
     Ok(())
@@ -177,13 +181,18 @@ fn truncated_animation_errors_instead_of_ending_silently() -> TestResult {
         let mut encoder = Encoder::new(&mut bytes, width, height);
         encoder.set_color(ColorType::Rgba);
         encoder.set_depth(BitDepth::Eight);
-        // Declares three frames but the writer only emits two.
-        encoder.set_animated(3, 0)?;
+        // Deferred count: patched below to claim three frames.
+        encoder.set_animated(u32::MAX, 0)?;
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&solid(width, height, [1, 2, 3, 4]))?;
         writer.write_image_data(&solid(width, height, [5, 6, 7, 8]))?;
         writer.finish()?;
     }
+    // Layout: 8 signature + 25 IHDR => acTL length at 33, data at 41..49,
+    // CRC at 49..53. Claim one frame more than the file contains.
+    bytes[41..45].copy_from_slice(&3_u32.to_be_bytes());
+    let crc = fc_deflate::crc32(&bytes[37..49]);
+    bytes[49..53].copy_from_slice(&crc.to_be_bytes());
     let mut reader = Decoder::new(Cursor::new(&bytes)).read_info()?;
     let mut buffer = vec![
         0_u8;
@@ -216,5 +225,116 @@ fn malformed_actl_is_ignored_like_the_replaced_png_crate() -> TestResult {
     let mut buffer = [0_u8; 3];
     reader.next_frame(&mut buffer)?;
     assert_eq!(buffer, [1, 2, 3]);
+    Ok(())
+}
+
+/// Inserts `extra` right after the `occurrence`-th chunk of `kind`.
+fn splice_after(bytes: &mut Vec<u8>, kind: [u8; 4], occurrence: usize, extra: &[u8]) -> TestResult {
+    let mut position = 8_usize;
+    let mut seen = 0_usize;
+    while position.saturating_add(12) <= bytes.len() {
+        let length = usize::try_from(u32::from_be_bytes(
+            bytes
+                .get(position..position + 4)
+                .ok_or("chunk length")?
+                .try_into()?,
+        ))?;
+        let end = position
+            .checked_add(12)
+            .and_then(|value| value.checked_add(length))
+            .ok_or("chunk end")?;
+        if bytes.get(position + 4..position + 8) == Some(&kind[..]) {
+            if seen == occurrence {
+                bytes.splice(end..end, extra.iter().copied());
+                return Ok(());
+            }
+            seen += 1;
+        }
+        position = end;
+    }
+    Err("chunk not found".into())
+}
+
+#[test]
+fn ancillary_chunks_between_frames_are_skipped() -> TestResult {
+    let (width, height) = (2_u32, 2_u32);
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut bytes, width, height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_depth(BitDepth::Eight);
+        encoder.set_animated(2, 0)?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&solid(width, height, [1, 2, 3, 4]))?;
+        writer.write_image_data(&solid(width, height, [5, 6, 7, 8]))?;
+        writer.finish()?;
+    }
+    // One tEXt between IDAT and the next fcTL, one between fcTL and fdAT.
+    let text = support::chunk(*b"tEXt", b"key\0value");
+    splice_after(&mut bytes, *b"IDAT", 0, &text)?;
+    splice_after(&mut bytes, *b"fcTL", 1, &text)?;
+    let mut reader = Decoder::new(Cursor::new(&bytes)).read_info()?;
+    let mut buffer = vec![
+        0_u8;
+        reader
+            .output_buffer_size()
+            .ok_or("output buffer size overflows")?
+    ];
+    reader.next_frame(&mut buffer)?;
+    reader.next_frame_info()?;
+    reader.next_frame(&mut buffer)?;
+    Ok(())
+}
+
+#[test]
+fn default_image_fctl_must_match_the_canvas() {
+    let mut animation = [0_u8; 8];
+    animation[0..4].copy_from_slice(&1_u32.to_be_bytes());
+    let mut control = [0_u8; 26];
+    control[4..8].copy_from_slice(&1_u32.to_be_bytes());
+    control[8..12].copy_from_slice(&1_u32.to_be_bytes());
+    control[12..16].copy_from_slice(&1_u32.to_be_bytes());
+    let mut bytes = support::SIGNATURE.to_vec();
+    bytes.extend_from_slice(&support::ihdr(2, 2, 8, 6, 0));
+    bytes.extend_from_slice(&support::chunk(*b"acTL", &animation));
+    bytes.extend_from_slice(&support::chunk(*b"fcTL", &control));
+    assert!(Decoder::new(Cursor::new(&bytes)).read_info().is_err());
+}
+
+#[test]
+fn encoder_enforces_the_declared_frame_count() -> TestResult {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, 2, 2);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    encoder.set_animated(1, 0)?;
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&solid(2, 2, [0, 0, 0, 0]))?;
+    assert!(writer.write_image_data(&solid(2, 2, [0, 0, 0, 0])).is_err());
+    writer.finish()?;
+    Ok(())
+}
+
+#[test]
+fn finish_rejects_an_incomplete_declared_count() -> TestResult {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    encoder.set_animated(2, 0)?;
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&solid(1, 1, [0, 0, 0, 0]))?;
+    assert!(writer.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn finish_without_image_data_is_rejected() -> TestResult {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    let writer = encoder.write_header()?;
+    assert!(writer.finish().is_err());
     Ok(())
 }

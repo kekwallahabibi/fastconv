@@ -272,7 +272,7 @@ impl<R: Read> ChunkStream<R> {
         if total > cap {
             return Err(DecodingError::LimitsExceeded);
         }
-        out.reserve(length);
+        out.reserve(length.min(32 * 1024));
         let mut buffer = vec![0_u8; 32 * 1024];
         let step = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
         let mut left = remaining;
@@ -542,40 +542,52 @@ impl<R: Read> Reader<R> {
                 "PNG stream is finished".to_owned(),
             ));
         }
-        if self.stream.current.is_none() {
-            self.stream.start_chunk()?;
-        }
-        let kind = self
-            .stream
-            .current_kind()
-            .ok_or(DecodingError::Format("chunk stream ended unexpectedly"))?;
+        // Ancillary chunks may sit between a frame control and its data; skip
+        // them exactly like the header scan does.
+        let kind = loop {
+            if self.stream.current.is_none() {
+                self.stream.start_chunk()?;
+            }
+            let kind = self
+                .stream
+                .current_kind()
+                .ok_or(DecodingError::Format("chunk stream ended unexpectedly"))?;
+            if kind == *b"IDAT" || kind == *b"fdAT" {
+                break kind;
+            }
+            if is_critical(kind) {
+                return Err(DecodingError::Parameter(
+                    "no image data to decode".to_owned(),
+                ));
+            }
+            self.stream.skip_remaining()?;
+            self.stream.end_chunk_with_policy(self.lenient_crc())?;
+        };
         if kind == *b"IDAT" {
             if self.image_decoded {
                 return Err(DecodingError::Parameter(
                     "image data was already decoded".to_owned(),
                 ));
             }
-        } else if kind == *b"fdAT" {
-            if self.pending_control.is_none() {
-                return Err(DecodingError::Format("fdAT without a frame control"));
-            }
-        } else {
-            return Err(DecodingError::Parameter(
-                "no image data to decode".to_owned(),
-            ));
-        }
-        // Downstream sizes its scratch with the canvas and expects interlaced
-        // sub-frames to be rejected through a line-size mismatch. Reject them
-        // explicitly instead of relying on a heuristic.
-        if self.info.interlaced && self.info.animation_control.is_some() {
-            return Err(DecodingError::Parameter(
-                "interlaced APNG frames are not supported".to_owned(),
-            ));
+        } else if self.pending_control.is_none() {
+            return Err(DecodingError::Format("fdAT without a frame control"));
         }
         let (frame_width, frame_height) = match self.pending_control {
             Some(control) => (control.width, control.height),
             None => (self.info.width, self.info.height),
         };
+        // Downstream sizes its scratch with the canvas and expects interlaced
+        // sub-frames to be rejected through a line-size mismatch. Full-canvas
+        // frames are fine; reject only sub-frames explicitly instead of
+        // relying on a heuristic.
+        if self.info.interlaced
+            && self.info.animation_control.is_some()
+            && (frame_width != self.info.width || frame_height != self.info.height)
+        {
+            return Err(DecodingError::Parameter(
+                "interlaced APNG sub-frames are not supported".to_owned(),
+            ));
+        }
         let raw_len = filtered_size(
             frame_width,
             frame_height,
@@ -605,8 +617,9 @@ impl<R: Read> Reader<R> {
                 "output buffer is smaller than the frame".to_owned(),
             ));
         }
-        let compressed = self.collect_frame_data(kind, raw_len)?;
+        let compressed = self.collect_frame_data(kind)?;
         let raw = fc_deflate::zlib_decompress(&compressed, raw_len)?;
+        drop(compressed);
         if raw.len() != raw_len {
             return Err(DecodingError::Format(
                 "decompressed image data has the wrong length",
@@ -643,6 +656,7 @@ impl<R: Read> Reader<R> {
         if self.stream.current.is_none() {
             self.stream.start_chunk()?;
         }
+        let mut skipped_frame = false;
         loop {
             let kind = self
                 .stream
@@ -650,10 +664,16 @@ impl<R: Read> Reader<R> {
                 .ok_or(DecodingError::Format("chunk stream ended unexpectedly"))?;
             if kind == *b"IDAT" || kind == *b"fdAT" {
                 self.skip_data_chunk(kind)?;
+                skipped_frame = true;
                 if self.stream.current.is_none() {
                     self.stream.start_chunk()?;
                 }
                 continue;
+            }
+            if skipped_frame {
+                // One whole data sequence was skipped instead of decoded.
+                self.remaining_frames = self.remaining_frames.saturating_sub(1);
+                skipped_frame = false;
             }
             if kind == *b"fcTL" {
                 let length = self
@@ -693,6 +713,9 @@ impl<R: Read> Reader<R> {
             }
             self.stream.skip_remaining()?;
             self.stream.end_chunk_with_policy(self.lenient_crc())?;
+            if self.stream.current.is_none() {
+                self.stream.start_chunk()?;
+            }
         }
     }
 
@@ -736,12 +759,14 @@ impl<R: Read> Reader<R> {
             if kind == *b"fcTL" {
                 // `finish` may follow a partially read animation: consume the
                 // control chunk's sequence number so later fdAT chunks keep
-                // their order check.
+                // their order check. The sequence counts only once the CRC is
+                // accepted.
                 let mut sequence = [0_u8; 4];
                 self.stream.read_into(&mut sequence)?;
-                self.check_sequence(u32::from_be_bytes(sequence), "fcTL")?;
                 self.stream.skip_remaining()?;
-                self.stream.end_chunk_with_policy(self.lenient_crc())?;
+                if self.stream.end_chunk_with_policy(self.lenient_crc())? {
+                    self.check_sequence(u32::from_be_bytes(sequence), "fcTL")?;
+                }
                 continue;
             }
             if kind == *b"acTL" {
@@ -781,27 +806,30 @@ impl<R: Read> Reader<R> {
 
     /// Skips the payload of an `IDAT`/`fdAT` chunk without inflating it.
     fn skip_data_chunk(&mut self, kind: [u8; 4]) -> Result<(), DecodingError> {
-        if kind == *b"fdAT" {
+        let sequence = if kind == *b"fdAT" {
             let mut sequence = [0_u8; 4];
             self.stream.read_into(&mut sequence)?;
-            self.check_sequence(u32::from_be_bytes(sequence), "fdAT")?;
-        }
+            Some(u32::from_be_bytes(sequence))
+        } else {
+            None
+        };
         self.stream.skip_remaining()?;
-        self.stream.end_chunk_with_policy(self.lenient_crc())?;
+        if !self.stream.end_chunk_with_policy(self.lenient_crc())? {
+            return Err(DecodingError::Format("fdAT chunk failed its CRC"));
+        }
+        if let Some(sequence) = sequence {
+            self.check_sequence(sequence, "fdAT")?;
+        }
         Ok(())
     }
 
     /// Collects the compressed payload of the current frame.
-    fn collect_frame_data(
-        &mut self,
-        kind: [u8; 4],
-        raw_len: usize,
-    ) -> Result<Vec<u8>, DecodingError> {
-        // A zlib stream can be larger than its payload: stored blocks add
-        // 5 bytes per 64 KiB, and a valid (if wasteful) Huffman code may spend
-        // up to 15 bits per literal, so allow twice the raw size plus slack.
-        // The actual output is still bounded exactly by `zlib_decompress`.
-        let cap = raw_len.saturating_mul(2).saturating_add(65_536);
+    fn collect_frame_data(&mut self, kind: [u8; 4]) -> Result<Vec<u8>, DecodingError> {
+        // The compressed stream is bounded by the caller's memory budget, not
+        // by the filtered size: valid zlib streams can be larger than their
+        // payload (stored blocks, empty blocks, wasteful Huffman codes).
+        // Inflation itself is still bounded exactly by `zlib_decompress`.
+        let cap = self.limits.bytes;
         let mut compressed = Vec::new();
         loop {
             if self.stream.current.is_none() {
@@ -820,7 +848,9 @@ impl<R: Read> Reader<R> {
                 self.check_sequence(u32::from_be_bytes(sequence), "fdAT")?;
             }
             self.stream.append_remaining(&mut compressed, cap)?;
-            self.stream.end_chunk_with_policy(self.lenient_crc())?;
+            if !self.stream.end_chunk_with_policy(self.lenient_crc())? {
+                return Err(DecodingError::Format("fdAT chunk failed its CRC"));
+            }
         }
         Ok(compressed)
     }
@@ -1123,6 +1153,17 @@ impl<R: Read> Reader<R> {
                     if self.info.frame_control.is_some() {
                         return Err(DecodingError::Format(
                             "more than one fcTL before the image data",
+                        ));
+                    }
+                    // The default image's control must describe the full
+                    // canvas (PNG 3 §11.3.6.2).
+                    if control.width != self.info.width
+                        || control.height != self.info.height
+                        || control.x_offset != 0
+                        || control.y_offset != 0
+                    {
+                        return Err(DecodingError::Format(
+                            "the fcTL before IDAT must match IHDR",
                         ));
                     }
                     self.info.frame_control = Some(control);
