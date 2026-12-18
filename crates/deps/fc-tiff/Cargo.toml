@@ -1,0 +1,12 @@
+[package]
+name = "fc-tiff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-lzw = { path = "../fc-lzw" }
+fc-deflate = { path = "../fc-deflate" }
+
+[lints]
+workspace = true

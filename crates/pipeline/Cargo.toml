@@ -15,7 +15,7 @@ mediacodec = []
 img-ico = ["dep:ico"]
 img-bmp = []
 img-pnm = []
-img-tiff = ["dep:tiff"]
+img-tiff = ["dep:fc-tiff"]
 img-qoi = []
 img-jxl = ["dep:jxl", "dep:jxl-encoder", "dep:jixel"]
 img-avif-dec = ["dep:zenavif", "dep:zenavif-parse", "dep:rav1d-safe"]
@@ -101,7 +101,7 @@ rav1d-safe = { workspace = true, optional = true }
 rusty_h264 = { workspace = true, optional = true }
 rusty_h265 = { workspace = true, optional = true }
 rusty_vp9 = { workspace = true, optional = true }
-tiff = { workspace = true, optional = true }
+fc-tiff = { workspace = true, optional = true }
 vorbis-enc.workspace = true
 zenavif = { workspace = true, optional = true }
 zenavif-parse = { workspace = true, optional = true }
