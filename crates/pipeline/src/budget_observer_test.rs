@@ -104,9 +104,9 @@ fn assert_no_staging_files(dir: &Path) -> Result<(), Box<dyn Error>> {
 
 fn write_png(path: &Path, width: u32, height: u32) -> Result<(), Box<dyn Error>> {
     let file = File::create(path)?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
+    let mut encoder = fc_png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(fc_png::ColorType::Rgb);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut writer = encoder.write_header()?;
     let mut pixels = Vec::with_capacity(usize::try_from(width * height * 3).unwrap_or(0));
     for y in 0..height {

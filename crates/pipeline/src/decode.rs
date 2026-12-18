@@ -499,8 +499,9 @@ fn decode_png_slice_into(
     input_file_bytes: u64,
     pixel_buf: &mut Vec<u8>,
 ) -> Result<DecodedFrameMeta, PipelineError> {
-    let mut decoder = png::Decoder::new(io::Cursor::new(file_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut decoder = fc_png::Decoder::new(io::Cursor::new(file_bytes));
+    decoder
+        .set_transformations(fc_png::Transformations::EXPAND | fc_png::Transformations::STRIP_16);
     decoder.set_ignore_text_chunk(true);
     // Colour management is uniform across decoders: never spend time parsing an
     // embedded ICC profile whose bytes we discard anyway.
@@ -547,10 +548,10 @@ fn decode_png_slice_into(
     verify_decoded_dimensions(source, expected, frame.width, frame.height)?;
 
     let format = match (frame.color_type, frame.bit_depth) {
-        (png::ColorType::Grayscale, png::BitDepth::Eight) => DecodedPixelFormat::L8,
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => DecodedPixelFormat::La8,
-        (png::ColorType::Rgb, png::BitDepth::Eight) => DecodedPixelFormat::Rgb8,
-        (png::ColorType::Rgba, png::BitDepth::Eight) => DecodedPixelFormat::Rgba8,
+        (fc_png::ColorType::Grayscale, fc_png::BitDepth::Eight) => DecodedPixelFormat::L8,
+        (fc_png::ColorType::GrayscaleAlpha, fc_png::BitDepth::Eight) => DecodedPixelFormat::La8,
+        (fc_png::ColorType::Rgb, fc_png::BitDepth::Eight) => DecodedPixelFormat::Rgb8,
+        (fc_png::ColorType::Rgba, fc_png::BitDepth::Eight) => DecodedPixelFormat::Rgba8,
         (color, depth) => {
             return Err(PipelineError::UnsupportedPixelFormat {
                 path: source.to_path_buf(),
@@ -1235,9 +1236,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
         {
-            let mut encoder = png::Encoder::new(&mut bytes, 64, 64);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
+            let mut encoder = fc_png::Encoder::new(&mut bytes, 64, 64);
+            encoder.set_color(fc_png::ColorType::Rgba);
+            encoder.set_depth(fc_png::BitDepth::Eight);
             let mut writer = encoder.write_header()?;
             writer.write_image_data(&vec![0_u8; 64 * 64 * 4])?;
         }

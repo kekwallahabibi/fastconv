@@ -550,16 +550,16 @@ mod tests {
         path: &Path,
         width: u32,
         height: u32,
-        color: png::ColorType,
+        color: fc_png::ColorType,
         pixels: &[u8],
     ) -> Result<(), PipelineError> {
         let file = File::create(path).map_err(|source| PipelineError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+        let mut encoder = fc_png::Encoder::new(BufWriter::new(file), width, height);
         encoder.set_color(color);
-        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
             .map_err(|err| PipelineError::EncodeFailed {
@@ -665,8 +665,8 @@ mod tests {
             }
         }
 
-        write_test_png(&rgb_path, 64, 48, png::ColorType::Rgb, &rgb_pixels)?;
-        write_test_png(&alpha_path, 32, 24, png::ColorType::Rgba, &alpha_pixels)?;
+        write_test_png(&rgb_path, 64, 48, fc_png::ColorType::Rgb, &rgb_pixels)?;
+        write_test_png(&alpha_path, 32, 24, fc_png::ColorType::Rgba, &alpha_pixels)?;
 
         let workers = NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN);
         let lossy_plan = ImageBatchPlan::new(
@@ -775,11 +775,17 @@ mod tests {
             .collect();
         let opaque_la: Vec<u8> = grad_luma.iter().flat_map(|&v| [v, 255]).collect();
 
-        write_test_png(&png_rgb, 64, 48, png::ColorType::Rgb, &grad_rgb)?;
-        write_test_png(&png_luma, 32, 48, png::ColorType::Grayscale, &grad_luma)?;
-        write_test_png(&png_rgba, 64, 48, png::ColorType::Rgba, &opaque_rgba)?;
+        write_test_png(&png_rgb, 64, 48, fc_png::ColorType::Rgb, &grad_rgb)?;
+        write_test_png(&png_luma, 32, 48, fc_png::ColorType::Grayscale, &grad_luma)?;
+        write_test_png(&png_rgba, 64, 48, fc_png::ColorType::Rgba, &opaque_rgba)?;
         write_test_jpeg(&jpg_color, 64, 48, JpegColorType::Rgb, &grad_rgb)?;
-        write_test_png(&png_la, 32, 48, png::ColorType::GrayscaleAlpha, &opaque_la)?;
+        write_test_png(
+            &png_la,
+            32,
+            48,
+            fc_png::ColorType::GrayscaleAlpha,
+            &opaque_la,
+        )?;
 
         let workers = NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN);
         let plan = ImageBatchPlan::new(
@@ -866,7 +872,7 @@ mod tests {
             .map(|i| u8::try_from((i * 7) % 256).unwrap_or(0))
             .collect();
         let grad_luma_rgb: Vec<u8> = grad_luma.iter().flat_map(|&v| [v, v, v]).collect();
-        write_test_png(&png_rgb, 64, 48, png::ColorType::Rgb, &grad_rgb)?;
+        write_test_png(&png_rgb, 64, 48, fc_png::ColorType::Rgb, &grad_rgb)?;
         write_test_jpeg(&jpg_color, 64, 48, JpegColorType::Rgb, &grad_rgb)?;
         write_test_jpeg(&jpg_luma, 32, 48, JpegColorType::Luma, &grad_luma)?;
 
@@ -929,7 +935,7 @@ mod tests {
             &alpha_png,
             8,
             8,
-            png::ColorType::Rgba,
+            fc_png::ColorType::Rgba,
             &vec![128_u8; 8 * 8 * 4],
         )?;
 
@@ -997,7 +1003,7 @@ mod tests {
             &alpha_la_png,
             8,
             8,
-            png::ColorType::GrayscaleAlpha,
+            fc_png::ColorType::GrayscaleAlpha,
             &[128_u8; 8 * 8 * 2],
         )?;
         let alpha_la_plan = ImageBatchPlan::new(
@@ -1024,7 +1030,7 @@ mod tests {
             &q0_src,
             16,
             16,
-            png::ColorType::Rgb,
+            fc_png::ColorType::Rgb,
             &make_rgb_gradient(16, 16),
         )?;
         let q0_plan = ImageBatchPlan::new(
@@ -1059,7 +1065,7 @@ mod tests {
             &src,
             256,
             256,
-            png::ColorType::Rgb,
+            fc_png::ColorType::Rgb,
             &make_rgb_gradient(256, 256),
         )?;
         let plan = ImageBatchPlan::new(
@@ -1094,7 +1100,7 @@ mod tests {
             &src,
             64,
             64,
-            png::ColorType::Rgb,
+            fc_png::ColorType::Rgb,
             &make_rgb_gradient(64, 64),
         )?;
         let plan = ImageBatchPlan::new(
@@ -1123,11 +1129,11 @@ mod tests {
         pixels: Vec<u8>,
         width: u32,
         height: u32,
-        color_type: png::ColorType,
+        color_type: fc_png::ColorType,
     }
 
     fn decode_test_png(path: &Path) -> Result<DecodedTestPng, Box<dyn std::error::Error>> {
-        let dec = png::Decoder::new(std::io::BufReader::new(File::open(path)?));
+        let dec = fc_png::Decoder::new(std::io::BufReader::new(File::open(path)?));
         let mut reader = dec.read_info()?;
         let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buf")?];
         let frame = reader.next_frame(&mut buf)?;
@@ -1155,8 +1161,8 @@ mod tests {
 
         let src_png = root.join("src.png");
         let src_alpha_png = root.join("src_alpha.png");
-        write_test_png(&src_png, 53, 37, png::ColorType::Rgb, &grad_rgb)?;
-        write_test_png(&src_alpha_png, 53, 37, png::ColorType::Rgba, &alpha_rgba)?;
+        write_test_png(&src_png, 53, 37, fc_png::ColorType::Rgb, &grad_rgb)?;
+        write_test_png(&src_alpha_png, 53, 37, fc_png::ColorType::Rgba, &alpha_rgba)?;
         let workers = NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN);
 
         let qoi_rgb = root.join("stage1/rgb.qoi");
@@ -1206,14 +1212,14 @@ mod tests {
         let dec_rgb = decode_test_png(&png_rgb)?;
         assert_eq!(
             (dec_rgb.width, dec_rgb.height, dec_rgb.color_type),
-            (53, 37, png::ColorType::Rgb)
+            (53, 37, fc_png::ColorType::Rgb)
         );
         assert_eq!(dec_rgb.pixels, grad_rgb);
 
         let dec_alpha = decode_test_png(&png_rgba)?;
         assert_eq!(
             (dec_alpha.width, dec_alpha.height, dec_alpha.color_type),
-            (53, 37, png::ColorType::Rgba)
+            (53, 37, fc_png::ColorType::Rgba)
         );
         assert_eq!(dec_alpha.pixels, alpha_rgba);
 
@@ -1237,8 +1243,8 @@ mod tests {
 
         let src_png = root.join("src.png");
         let src_alpha_png = root.join("src_alpha.png");
-        write_test_png(&src_png, 53, 37, png::ColorType::Rgb, &grad_rgb)?;
-        write_test_png(&src_alpha_png, 53, 37, png::ColorType::Rgba, &alpha_rgba)?;
+        write_test_png(&src_png, 53, 37, fc_png::ColorType::Rgb, &grad_rgb)?;
+        write_test_png(&src_alpha_png, 53, 37, fc_png::ColorType::Rgba, &alpha_rgba)?;
         let workers = NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN);
 
         let bmp_rgb = root.join("rgb.bmp");
@@ -1310,7 +1316,7 @@ mod tests {
         let src_webp = root.join("src.webp");
         let src_bmp = root.join("src.bmp");
         let src_qoi = root.join("src.qoi");
-        write_test_png(&src_png, 53, 37, png::ColorType::Rgb, &grad_rgb)?;
+        write_test_png(&src_png, 53, 37, fc_png::ColorType::Rgb, &grad_rgb)?;
         write_test_jpeg(&src_jpg, 53, 37, JpegColorType::Rgb, &grad_rgb)?;
         execute_image_batch(&ImageBatchPlan::new(
             vec![jpeg_item(
@@ -1420,7 +1426,7 @@ mod tests {
         let out_e = root.join("out/e.heic");
 
         let grad = make_rgb_gradient(256, 256);
-        write_test_png(&src_png, 256, 256, png::ColorType::Rgb, &grad)?;
+        write_test_png(&src_png, 256, 256, fc_png::ColorType::Rgb, &grad)?;
         write_test_jpeg(&src_jpg, 256, 256, JpegColorType::Rgb, &grad)?;
         execute_image_batch(&ImageBatchPlan::new(
             vec![jpeg_item(
@@ -1500,7 +1506,7 @@ mod tests {
         for _ in 0..(256 * 256) {
             alpha_pixels.extend_from_slice(&[120, 180, 220, 128]);
         }
-        write_test_png(&src, 256, 256, png::ColorType::Rgba, &alpha_pixels)?;
+        write_test_png(&src, 256, 256, fc_png::ColorType::Rgba, &alpha_pixels)?;
 
         let plan = ImageBatchPlan::new(
             vec![ImageBatchItem::new(
@@ -1535,7 +1541,7 @@ mod tests {
         let avif = root.join("stage/test.avif");
         let out = root.join("out.png");
         let pixels = make_rgb_gradient(64, 48);
-        write_test_png(&src, 64, 48, png::ColorType::Rgb, &pixels)?;
+        write_test_png(&src, 64, 48, fc_png::ColorType::Rgb, &pixels)?;
 
         // `yuv`'s aarch64 NEON bilinear YUV420 chroma upsampling diverges badly
         // on this high-frequency gradient; YUV444 exercises the same AVIF
@@ -1573,7 +1579,7 @@ mod tests {
         let decoded = decode_test_png(&out)?;
         assert_eq!(
             (decoded.width, decoded.height, decoded.color_type),
-            (64, 48, png::ColorType::Rgb)
+            (64, 48, fc_png::ColorType::Rgb)
         );
         assert_eq!(decoded.pixels.len(), pixels.len());
         let mean_diff = mean_abs_channel_diff(&decoded.pixels, &pixels)?;
@@ -1610,12 +1616,12 @@ mod tests {
         }
         let opaque_png = root.join("opaque.png");
         let alpha_png = root.join("alpha.png");
-        write_test_png(&opaque_png, 53, 37, png::ColorType::Rgb, &opaque)?;
-        write_test_png(&alpha_png, 53, 37, png::ColorType::Rgba, &transparent)?;
+        write_test_png(&opaque_png, 53, 37, fc_png::ColorType::Rgb, &opaque)?;
+        write_test_png(&alpha_png, 53, 37, fc_png::ColorType::Rgba, &transparent)?;
 
         for (name, src, input_color) in [
-            ("opaque", &opaque_png, png::ColorType::Rgb),
-            ("alpha", &alpha_png, png::ColorType::Rgba),
+            ("opaque", &opaque_png, fc_png::ColorType::Rgb),
+            ("alpha", &alpha_png, fc_png::ColorType::Rgba),
         ] {
             let gif = root.join(format!("stage/{name}.gif"));
             let out = root.join(format!("{name}.png"));
@@ -1643,7 +1649,7 @@ mod tests {
                 (decoded.width, decoded.height, decoded.color_type),
                 (53, 37, input_color)
             );
-            if input_color == png::ColorType::Rgb {
+            if input_color == fc_png::ColorType::Rgb {
                 assert_eq!(decoded.pixels, opaque);
             } else {
                 for (i, pixel) in decoded.pixels.as_chunks::<4>().0.iter().enumerate() {
@@ -1678,12 +1684,12 @@ mod tests {
         }
         let opaque_png = root.join("opaque.png");
         let alpha_png = root.join("alpha.png");
-        write_test_png(&opaque_png, 32, 32, png::ColorType::Rgb, &opaque)?;
-        write_test_png(&alpha_png, 32, 32, png::ColorType::Rgba, &transparent)?;
+        write_test_png(&opaque_png, 32, 32, fc_png::ColorType::Rgb, &opaque)?;
+        write_test_png(&alpha_png, 32, 32, fc_png::ColorType::Rgba, &transparent)?;
 
         for (name, src, input_color) in [
-            ("opaque", &opaque_png, png::ColorType::Rgb),
-            ("alpha", &alpha_png, png::ColorType::Rgba),
+            ("opaque", &opaque_png, fc_png::ColorType::Rgb),
+            ("alpha", &alpha_png, fc_png::ColorType::Rgba),
         ] {
             let ico = root.join(format!("stage/{name}.ico"));
             let out = root.join(format!("{name}.png"));
@@ -1712,7 +1718,7 @@ mod tests {
             );
             assert_eq!(
                 decoded.pixels,
-                if input_color == png::ColorType::Rgb {
+                if input_color == fc_png::ColorType::Rgb {
                     opaque.clone()
                 } else {
                     transparent.clone()
@@ -1722,7 +1728,7 @@ mod tests {
 
         let big_png = root.join("big.png");
         let big_pixels = vec![32_u8; 257 * 257 * 3];
-        write_test_png(&big_png, 257, 257, png::ColorType::Rgb, &big_pixels)?;
+        write_test_png(&big_png, 257, 257, fc_png::ColorType::Rgb, &big_pixels)?;
         let oversized = ImageBatchPlan::new(
             vec![jpeg_item(
                 big_png,
@@ -1762,20 +1768,25 @@ mod tests {
         let rgb_png = root.join("rgb.png");
         let luma_png = root.join("luma.png");
         let alpha_png = root.join("rgba.png");
-        write_test_png(&rgb_png, 53, 37, png::ColorType::Rgb, &rgb)?;
-        write_test_png(&luma_png, 53, 37, png::ColorType::Grayscale, &luma)?;
-        write_test_png(&alpha_png, 53, 37, png::ColorType::Rgba, &rgba)?;
+        write_test_png(&rgb_png, 53, 37, fc_png::ColorType::Rgb, &rgb)?;
+        write_test_png(&luma_png, 53, 37, fc_png::ColorType::Grayscale, &luma)?;
+        write_test_png(&alpha_png, 53, 37, fc_png::ColorType::Rgba, &rgba)?;
 
         for (name, src, expected, color) in [
-            ("out.pnm", &rgb_png, rgb.as_slice(), png::ColorType::Rgb),
-            ("out.ppm", &rgb_png, rgb.as_slice(), png::ColorType::Rgb),
+            ("out.pnm", &rgb_png, rgb.as_slice(), fc_png::ColorType::Rgb),
+            ("out.ppm", &rgb_png, rgb.as_slice(), fc_png::ColorType::Rgb),
             (
                 "out.pgm",
                 &luma_png,
                 luma.as_slice(),
-                png::ColorType::Grayscale,
+                fc_png::ColorType::Grayscale,
             ),
-            ("out.pam", &alpha_png, rgba.as_slice(), png::ColorType::Rgba),
+            (
+                "out.pam",
+                &alpha_png,
+                rgba.as_slice(),
+                fc_png::ColorType::Rgba,
+            ),
         ] {
             let pnm = root.join(format!("stage/{name}"));
             let out = root.join(format!("{name}.png"));
@@ -1855,7 +1866,7 @@ mod tests {
             })
             .collect();
         let src = root.join("src.png");
-        write_test_png(&src, width, height, png::ColorType::Rgb, &pixels)?;
+        write_test_png(&src, width, height, fc_png::ColorType::Rgb, &pixels)?;
 
         let quality = ImageQuality::new(95)?;
         let mut diffs = Vec::new();
@@ -1902,7 +1913,7 @@ mod tests {
         let root = create_temp_dir("control-dispatch")?;
         let src = root.join("src.png");
         let pixels = make_rgb_gradient(32, 24);
-        write_test_png(&src, 32, 24, png::ColorType::Rgb, &pixels)?;
+        write_test_png(&src, 32, 24, fc_png::ColorType::Rgb, &pixels)?;
 
         for (index, (mode, ext)) in [
             (
@@ -2076,35 +2087,35 @@ mod tests {
             &root.join("rgb.png"),
             width,
             height,
-            png::ColorType::Rgb,
+            fc_png::ColorType::Rgb,
             &rgb,
         )?;
         write_test_png(
             &root.join("opaque_rgba.png"),
             width,
             height,
-            png::ColorType::Rgba,
+            fc_png::ColorType::Rgba,
             &opaque_rgba,
         )?;
         write_test_png(
             &root.join("alpha_rgba.png"),
             width,
             height,
-            png::ColorType::Rgba,
+            fc_png::ColorType::Rgba,
             &alpha_rgba,
         )?;
         write_test_png(
             &root.join("luma.png"),
             width,
             height,
-            png::ColorType::Grayscale,
+            fc_png::ColorType::Grayscale,
             &luma,
         )?;
         write_test_png(
             &root.join("la.png"),
             width,
             height,
-            png::ColorType::GrayscaleAlpha,
+            fc_png::ColorType::GrayscaleAlpha,
             &la,
         )?;
         write_test_jpeg(
@@ -2228,7 +2239,7 @@ mod tests {
         for (width, height) in [(77_u32, 51_u32), (600, 300)] {
             let rgb = make_rgb_gradient(width, height);
             let src = root.join("src.png");
-            write_test_png(&src, width, height, png::ColorType::Rgb, &rgb)?;
+            write_test_png(&src, width, height, fc_png::ColorType::Rgb, &rgb)?;
             let mut errors = Vec::new();
             for quality in [50, 90] {
                 let target = root.join(format!("{width}x{height}-q{quality}.heic"));

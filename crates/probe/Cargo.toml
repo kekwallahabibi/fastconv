@@ -54,7 +54,7 @@ heifer = { workspace = true, optional = true }
 ico = { workspace = true, optional = true }
 zenavif-parse = { workspace = true, optional = true }
 opus-pure.workspace = true
-png.workspace = true
+fc-png.workspace = true
 rusty_aac.workspace = true
 symphonia.workspace = true
 fastconv-domain.workspace = true

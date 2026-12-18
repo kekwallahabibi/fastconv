@@ -359,9 +359,9 @@ mod tests {
     fn fd_probes_a_png_and_rewinds() -> Result<(), Box<dyn std::error::Error>> {
         let path = temp_path("probe.png");
         let mut file = File::create(&path)?;
-        let mut encoder = png::Encoder::new(&mut file, 2, 2);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
+        let mut encoder = fc_png::Encoder::new(&mut file, 2, 2);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|err| ProbeError::Io {
             path: path.clone(),
             source: std::io::Error::other(err.to_string()),

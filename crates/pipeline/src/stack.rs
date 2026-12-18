@@ -1056,16 +1056,16 @@ mod tests {
         path: &Path,
         width: u32,
         height: u32,
-        color: png::ColorType,
+        color: fc_png::ColorType,
         pixels: &[u8],
     ) -> Result<(), PipelineError> {
         let file = fs::File::create(path).map_err(|source| PipelineError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        let mut encoder = fc_png::Encoder::new(std::io::BufWriter::new(file), width, height);
         encoder.set_color(color);
-        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
             .map_err(|err| PipelineError::EncodeFailed {
@@ -1173,7 +1173,7 @@ mod tests {
                 &path,
                 24,
                 16,
-                png::ColorType::Rgb,
+                fc_png::ColorType::Rgb,
                 &solid_rgb(24, 16, index),
             )?;
             frames.push(frame(path, false)?);
@@ -1246,7 +1246,7 @@ mod tests {
                 &path,
                 24,
                 16,
-                png::ColorType::Rgb,
+                fc_png::ColorType::Rgb,
                 &solid_rgb(24, 16, index),
             )?;
             frames.push(frame(path, false)?);
@@ -1331,8 +1331,8 @@ mod tests {
             let alpha = if index % 2 == 0 { 0 } else { 255 };
             transparent_pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
         }
-        write_png(&rgb, 24, 16, png::ColorType::Rgb, &opaque_pixels)?;
-        write_png(&rgba, 24, 16, png::ColorType::Rgba, &transparent_pixels)?;
+        write_png(&rgb, 24, 16, fc_png::ColorType::Rgb, &opaque_pixels)?;
+        write_png(&rgba, 24, 16, fc_png::ColorType::Rgba, &transparent_pixels)?;
         let frames = vec![frame(rgb, false)?, frame(rgba, true)?];
 
         for format in [
@@ -1379,7 +1379,7 @@ mod tests {
             &source,
             24,
             16,
-            png::ColorType::Rgb,
+            fc_png::ColorType::Rgb,
             &rgb_gradient(24, 16, 0),
         )?;
         let frames = vec![frame(source, false)?];
@@ -1406,7 +1406,13 @@ mod tests {
     fn reports_effective_worker_count_capped_at_encoder_limit() -> Result<(), PipelineError> {
         let root = temp_dir("worker-cap")?;
         let source = root.join("source.png");
-        write_png(&source, 24, 16, png::ColorType::Rgb, &solid_rgb(24, 16, 0))?;
+        write_png(
+            &source,
+            24,
+            16,
+            fc_png::ColorType::Rgb,
+            &solid_rgb(24, 16, 0),
+        )?;
         let frames = vec![frame(source, false)?];
 
         let target = root.join("capped.gif");
@@ -1516,7 +1522,7 @@ mod tests {
                 &source,
                 24,
                 16,
-                png::ColorType::Rgb,
+                fc_png::ColorType::Rgb,
                 &solid_rgb(24, 16, index),
             )?;
             frames.push(frame(source, false)?);
@@ -1602,15 +1608,21 @@ mod tests {
         let la8_path = root.join("la8.png");
         // Fully transparent white must flatten to black (0, 0, 0), not leak 255.
         let transparent_white = [255_u8, 255, 255, 0].repeat((24 * 16) as usize);
-        write_png(&rgba_path, 24, 16, png::ColorType::Rgba, &transparent_white)?;
+        write_png(
+            &rgba_path,
+            24,
+            16,
+            fc_png::ColorType::Rgba,
+            &transparent_white,
+        )?;
         let gray = vec![160_u8; (24 * 16) as usize];
-        write_png(&l8_path, 24, 16, png::ColorType::Grayscale, &gray)?;
+        write_png(&l8_path, 24, 16, fc_png::ColorType::Grayscale, &gray)?;
         let gray_alpha = [200_u8, 0].repeat((24 * 16) as usize);
         write_png(
             &la8_path,
             24,
             16,
-            png::ColorType::GrayscaleAlpha,
+            fc_png::ColorType::GrayscaleAlpha,
             &gray_alpha,
         )?;
 
@@ -1722,7 +1734,13 @@ mod tests {
     fn nvenc_stack_fails_explicitly_without_the_feature() -> Result<(), PipelineError> {
         let root = temp_dir("nvenc-disabled")?;
         let source = root.join("frame.png");
-        write_png(&source, 24, 16, png::ColorType::Rgb, &solid_rgb(24, 16, 0))?;
+        write_png(
+            &source,
+            24,
+            16,
+            fc_png::ColorType::Rgb,
+            &solid_rgb(24, 16, 0),
+        )?;
         let target = root.join("out.mp4");
         let plan = video_plan(
             vec![frame(source, false)?],
@@ -1757,7 +1775,7 @@ mod tests {
                 &source,
                 320,
                 240,
-                png::ColorType::Rgb,
+                fc_png::ColorType::Rgb,
                 &solid_rgb(320, 240, index),
             )?;
             frames.push(frame(source, false)?);

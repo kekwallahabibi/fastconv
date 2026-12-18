@@ -2452,7 +2452,7 @@ fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
         return Err(invalid_image(path, "ICO icon entry has no image data"));
     }
     if entry.is_png() {
-        let decoder = png::Decoder::new(Cursor::new(entry.data()));
+        let decoder = fc_png::Decoder::new(Cursor::new(entry.data()));
         let reader = decoder
             .read_info()
             .map_err(|err| invalid_image(path, format!("invalid embedded ICO PNG: {err}")))?;
@@ -2919,7 +2919,7 @@ fn probe_opened_image_with_alpha(
     reject_disabled_image_input(path, format)?;
     let (dimensions, has_alpha) = match format {
         ImageInputFormat::Png => {
-            let mut decoder = png::Decoder::new(BufReader::new(file));
+            let mut decoder = fc_png::Decoder::new(BufReader::new(file));
             decoder.set_ignore_text_chunk(true);
             let reader = decoder
                 .read_info()
@@ -2933,7 +2933,7 @@ fn probe_opened_image_with_alpha(
             }
             let has_alpha = matches!(
                 info.color_type,
-                png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+                fc_png::ColorType::Rgba | fc_png::ColorType::GrayscaleAlpha
             ) || info.trns.is_some();
             (ImageDimensions::new(info.width, info.height)?, has_alpha)
         }
@@ -3690,9 +3690,9 @@ mod tests {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
+        let mut encoder = fc_png::Encoder::new(BufWriter::new(file), width, height);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
             .map_err(|err| ProbeError::InvalidImage {
@@ -3817,9 +3817,9 @@ mod tests {
     fn make_tiny_png_bytes(width: u32, height: u32) -> Result<Vec<u8>, ProbeError> {
         let mut bytes = Vec::new();
         {
-            let mut encoder = png::Encoder::new(&mut bytes, width, height);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
+            let mut encoder = fc_png::Encoder::new(&mut bytes, width, height);
+            encoder.set_color(fc_png::ColorType::Rgb);
+            encoder.set_depth(fc_png::BitDepth::Eight);
             let mut writer = encoder
                 .write_header()
                 .map_err(|err| in_memory_error(Path::new("memory.png"), err.to_string()))?;

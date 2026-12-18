@@ -44,8 +44,8 @@ struct DecodedImage {
 
 /// Decode any PNG into tightly packed RGBA8.
 fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut decoder = fc_png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(fc_png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("failed to read PNG header: {err}"))?;
@@ -78,11 +78,11 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
     })?;
     let color = frame.color_type;
     let channels = match color {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Indexed => {
+        fc_png::ColorType::Grayscale => 1,
+        fc_png::ColorType::GrayscaleAlpha => 2,
+        fc_png::ColorType::Rgb => 3,
+        fc_png::ColorType::Rgba => 4,
+        fc_png::ColorType::Indexed => {
             return Err("PNG palette was not expanded by the decoder".to_owned());
         }
     };
@@ -111,17 +111,17 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
             .ok_or_else(|| "PNG decoder returned a short buffer".to_owned())?;
         for pixel in line.chunks_exact(channels) {
             match color {
-                png::ColorType::Grayscale => {
+                fc_png::ColorType::Grayscale => {
                     rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]);
                 }
-                png::ColorType::GrayscaleAlpha => {
+                fc_png::ColorType::GrayscaleAlpha => {
                     rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
                 }
-                png::ColorType::Rgb => {
+                fc_png::ColorType::Rgb => {
                     rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
                 }
-                png::ColorType::Rgba => rgba.extend_from_slice(pixel),
-                png::ColorType::Indexed => {
+                fc_png::ColorType::Rgba => rgba.extend_from_slice(pixel),
+                fc_png::ColorType::Indexed => {
                     return Err("PNG palette was not expanded by the decoder".to_owned());
                 }
             }
@@ -330,9 +330,9 @@ mod tests {
     fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         {
-            let mut encoder = png::Encoder::new(Cursor::new(&mut out), width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
+            let mut encoder = fc_png::Encoder::new(Cursor::new(&mut out), width, height);
+            encoder.set_color(fc_png::ColorType::Rgba);
+            encoder.set_depth(fc_png::BitDepth::Eight);
             let mut writer = encoder
                 .write_header()
                 .map_err(|err| format!("failed to write PNG header: {err}"))?;

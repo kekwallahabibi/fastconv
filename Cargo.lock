@@ -523,7 +523,7 @@ dependencies = [
  "fastconv-domain",
  "fastconv-pipeline",
  "fastconv-probe",
- "png",
+ "fc-png",
 ]
 
 [[package]]
@@ -547,7 +547,7 @@ dependencies = [
  "fastconv-filters",
  "fastconv-pipeline",
  "fastconv-probe",
- "png",
+ "fc-png",
 ]
 
 [[package]]
@@ -561,6 +561,7 @@ dependencies = [
  "fastconv-domain",
  "fc-gif",
  "fc-ogg",
+ "fc-png",
  "fc-wav",
  "flacenc",
  "heifer",
@@ -571,7 +572,6 @@ dependencies = [
  "jxl-encoder",
  "nvidia-video-codec-sdk",
  "opus-pure",
- "png",
  "rav1d-safe 0.6.0",
  "rav1e",
  "rubato",
@@ -598,12 +598,12 @@ dependencies = [
  "containr",
  "fastconv-domain",
  "fc-gif",
+ "fc-png",
  "heifer",
  "ico",
  "jpeg-encoder",
  "jxl",
  "opus-pure",
- "png",
  "rav1e",
  "rusty_aac",
  "symphonia",
@@ -631,6 +631,13 @@ version = "0.1.0"
 [[package]]
 name = "fc-ogg"
 version = "0.1.0"
+
+[[package]]
+name = "fc-png"
+version = "0.1.0"
+dependencies = [
+ "fc-deflate",
+]
 
 [[package]]
 name = "fc-wav"
@@ -2515,9 +2522,9 @@ version = "0.1.0"
 dependencies = [
  "fastconv-domain",
  "fastconv-probe",
+ "fc-png",
  "fc-wav",
  "jpeg-encoder",
- "png",
  "symphonia",
  "zenwebp",
  "zune-jpeg",
