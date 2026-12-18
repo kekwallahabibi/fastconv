@@ -1466,9 +1466,6 @@ where
             }
         })?;
 
-        if disposal == fc_gif::DisposalMethod::Previous {
-            save_gif_previous_canvas(path, &canvas, canvas_memory_limit, &mut saved)?;
-        }
         // `needs_backup` tells the caller to charge a second canvas only for
         // `Previous` disposal, since only those frames retain a backup.
         with_frame_buf(
@@ -1476,6 +1473,12 @@ where
             pooled_frame_len,
             disposal == fc_gif::DisposalMethod::Previous,
             &mut |frame_buf| {
+                // The backup is allocated only after the pool admitted the 2x
+                // canvas hold for `Previous` frames, so it never escapes the
+                // aggregate budget; it must still precede the composite.
+                if disposal == fc_gif::DisposalMethod::Previous {
+                    save_gif_previous_canvas(path, &canvas, canvas_memory_limit, &mut saved)?;
+                }
                 let (rgba, indices) = frame_buf.split_at_mut(frame_buf_len);
                 decoder
                     .read_into_buffer_with_scratch(rgba, indices)
