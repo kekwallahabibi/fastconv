@@ -1455,6 +1455,16 @@ where
         );
         let delay = frame_info.delay;
         let frame_buf_len = byte_len(u32::from(frame_info.width), u32::from(frame_info.height), 4)?;
+        // `read_into_buffer_with_scratch` needs one index byte per pixel next
+        // to the RGBA output; charge both to the pool so its aggregate budget
+        // covers every decoder allocation for the frame.
+        let index_buf_len = byte_len(u32::from(frame_info.width), u32::from(frame_info.height), 1)?;
+        let pooled_frame_len = frame_buf_len.checked_add(index_buf_len).ok_or_else(|| {
+            PipelineError::DecodeFailed {
+                path: path.to_path_buf(),
+                reason: "GIF frame buffer size overflows usize".to_owned(),
+            }
+        })?;
 
         if disposal == fc_gif::DisposalMethod::Previous {
             save_gif_previous_canvas(path, &canvas, canvas_memory_limit, &mut saved)?;
@@ -1463,13 +1473,14 @@ where
         // `Previous` disposal, since only those frames retain a backup.
         with_frame_buf(
             canvas_len,
-            frame_buf_len,
+            pooled_frame_len,
             disposal == fc_gif::DisposalMethod::Previous,
             &mut |frame_buf| {
+                let (rgba, indices) = frame_buf.split_at_mut(frame_buf_len);
                 decoder
-                    .read_into_buffer(frame_buf)
+                    .read_into_buffer_with_scratch(rgba, indices)
                     .map_err(|err| decode_error(path, format!("GIF frame is invalid: {err}")))?;
-                composite_gif_frame(&mut canvas, (width, height), frame_buf, rect);
+                composite_gif_frame(&mut canvas, (width, height), rgba, rect);
                 Ok(())
             },
         )?;

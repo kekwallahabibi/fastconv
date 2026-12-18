@@ -31,7 +31,6 @@ fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }
 fastconv-pipeline = { path = "crates/pipeline" }
 fc-wav = { path = "crates/deps/fc-wav" }
-fc-lzw = { path = "crates/deps/fc-lzw" }
 fc-gif = { path = "crates/deps/fc-gif" }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 flacenc = { version = "0.5.1", default-features = false }

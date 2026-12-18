@@ -3876,8 +3876,8 @@ mod tests {
     fn decode_animation_enforces_gif_budget_end_to_end() -> Result<(), Box<dyn Error>> {
         let root = temp_root("gif-budget")?;
         // Animated GIF with DisposalMethod::Previous (4x4 RGBA = 64 bytes/canvas).
-        // Hold = 2 * 64 = 128 bytes; sub-frame / output frame = 64 bytes;
-        // exact single-frame budget = 192 bytes.
+        // Hold = 2 * 64 = 128 bytes; sub-frame RGBA (64) + index scratch (16)
+        // = 80 bytes; exact single-frame budget = 208 bytes.
         let gif_path = root.join("prev.gif");
         {
             let file = File::create(&gif_path)?;
@@ -3899,7 +3899,8 @@ mod tests {
             }
         }
         let gif_canvas = 4 * 4 * 4;
-        let gif_budget = gif_canvas * 3;
+        // Canvas hold (2x) + sub-frame RGBA + index scratch.
+        let gif_budget = gif_canvas * 3 + gif_canvas / 4;
         let gif_pool = PixelPool::new(gif_budget);
         let (job_tx, job_rx) = channel::unbounded::<FrameJob<'_>>();
         let (_error_tx, error_rx) = channel::unbounded::<PipelineError>();
@@ -3981,11 +3982,11 @@ mod tests {
                 encoder.write_frame(&frame)?;
             }
         }
-        // Exactly 2x canvas: enough for the 1x canvas hold + 1x sub-frame.
-        // A 2x backup hold would reject; `Keep` frames must never be charged
-        // for a backup they do not retain.
+        // Exactly canvas hold + sub-frame RGBA + index scratch
+        // (64 + 64 + 16 = 144). A 2x backup hold would reject; `Keep` frames
+        // must never be charged for a backup they do not retain.
         let canvas = 4 * 4 * 4;
-        let pool = PixelPool::new(canvas * 2);
+        let pool = PixelPool::new(canvas * 2 + canvas / 4);
         let (job_tx, job_rx) = channel::unbounded::<FrameJob<'_>>();
         let (_error_tx, error_rx) = channel::unbounded::<PipelineError>();
         let failed = AtomicBool::new(false);
@@ -4013,7 +4014,7 @@ mod tests {
             Ok(emitter.sequence)
         })?;
         assert_eq!(emitted, 3);
-        assert!(pool.peak_live_bytes() <= canvas * 2);
+        assert!(pool.peak_live_bytes() <= canvas * 2 + canvas / 4);
         assert_eq!(pool.leased_bytes(), 0);
         fs::remove_dir_all(&root)?;
         Ok(())

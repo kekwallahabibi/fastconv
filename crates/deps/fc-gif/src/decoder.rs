@@ -294,6 +294,30 @@ impl<R: Read> Decoder<R> {
     /// the active color table, [`Error::InvalidCode`] for a malformed `LZW`
     /// stream, and [`Error::Io`]/[`Error::Truncated`] for reader failures.
     pub fn read_into_buffer(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        let pixels = {
+            let pending = self.pending.as_ref().ok_or(Error::InvalidFrame)?;
+            pixel_count(pending.info)?
+        };
+        let mut indices = vec![0_u8; pixels];
+        self.read_into_buffer_with_scratch(buf, &mut indices)
+    }
+
+    /// Decodes the pending frame into `buf` using caller-provided index
+    /// scratch.
+    ///
+    /// Same as [`Self::read_into_buffer`], but the `width * height` index
+    /// buffer comes from `scratch` instead of an internal allocation, so a
+    /// caller with its own memory budget can charge every decoder allocation.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::read_into_buffer`], plus [`Error::InvalidFrame`] when
+    /// `scratch` is shorter than the frame's pixel count.
+    pub fn read_into_buffer_with_scratch(
+        &mut self,
+        buf: &mut [u8],
+        scratch: &mut [u8],
+    ) -> Result<(), Error> {
         let (pixels, expected) = {
             let pending = self.pending.as_ref().ok_or(Error::InvalidFrame)?;
             let pixels = pixel_count(pending.info)?;
@@ -306,10 +330,10 @@ impl<R: Read> Decoder<R> {
         if buf.len() != expected {
             return Err(Error::InvalidFrame);
         }
+        let indices = scratch.get_mut(..pixels).ok_or(Error::InvalidFrame)?;
         let pending = self.pending.take().ok_or(Error::InvalidFrame)?;
-        let mut indices = vec![0_u8; pixels];
-        self.decode_indices(&pending, &mut indices)?;
-        expand_into(&pending, &indices, buf, self.color_output)
+        self.decode_indices(&pending, indices)?;
+        expand_into(&pending, indices, buf, self.color_output)
     }
 
     /// Allocates and returns the next fully decoded frame.
@@ -455,16 +479,22 @@ impl<R: Read> Decoder<R> {
         let pixels = usize::from(width)
             .checked_mul(usize::from(height))
             .ok_or(Error::InvalidFrame)?;
-        let output = match self.color_output {
-            ColorOutput::RGBA => pixels.checked_mul(4),
-            ColorOutput::Indexed => Some(pixels),
-        }
-        .ok_or(Error::InvalidFrame)?;
-        let total = palette
-            .len()
-            .checked_add(output)
-            .and_then(|bytes| bytes.checked_add(pixels))
+        // Metadata-only scans never allocate the pixel or index buffers, so
+        // only the retained color table is charged against the limit.
+        let total = if self.skip_frame_decoding {
+            palette.len()
+        } else {
+            let output = match self.color_output {
+                ColorOutput::RGBA => pixels.checked_mul(4),
+                ColorOutput::Indexed => Some(pixels),
+            }
             .ok_or(Error::InvalidFrame)?;
+            palette
+                .len()
+                .checked_add(output)
+                .and_then(|bytes| bytes.checked_add(pixels))
+                .ok_or(Error::InvalidFrame)?
+        };
         check_memory_limit(self.memory_limit, total)?;
         self.pending = Some(PendingFrame {
             info,
@@ -519,15 +549,15 @@ fn pixel_count(info: FrameInfo) -> Result<usize, Error> {
 }
 
 /// Rows in the order their pixels appear in the (optionally interlaced) stream.
-fn row_order(height: usize, interlaced: bool) -> Vec<usize> {
-    if !interlaced {
-        return (0..height).collect();
-    }
-    let mut rows = Vec::with_capacity(height);
-    for (start, step) in [(0_usize, 8_usize), (4, 8), (2, 4), (1, 2)] {
-        rows.extend((start..height).step_by(step));
-    }
-    rows
+fn row_order(height: usize, interlaced: bool) -> impl Iterator<Item = usize> {
+    const SEQUENTIAL: [(usize, usize); 1] = [(0, 1)];
+    const INTERLACED: [(usize, usize); 4] = [(0, 8), (4, 8), (2, 4), (1, 2)];
+    // Non-allocating on purpose: the row list is file-derived (up to 65535
+    // entries) and must not escape the decoder's memory accounting.
+    let passes: &'static [(usize, usize)] = if interlaced { &INTERLACED } else { &SEQUENTIAL };
+    passes
+        .iter()
+        .flat_map(move |&(start, step)| (start..height).step_by(step))
 }
 
 fn expand_into(

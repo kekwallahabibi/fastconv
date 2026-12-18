@@ -75,7 +75,9 @@ impl<W: Write> Encoder<W> {
     /// Writes the `NETSCAPE2.0` loop extension.
     ///
     /// [`Repeat::Infinite`] writes count 0; [`Repeat::Finite`] writes its count
-    /// as the number of replays after the first play.
+    /// as the number of replays after the first play. A count of 0 on the wire
+    /// means "loop forever", so [`Repeat::Finite(0)`](Repeat::Finite) (play
+    /// once) writes no extension at all.
     ///
     /// # Errors
     ///
@@ -87,6 +89,7 @@ impl<W: Write> Encoder<W> {
         }
         let count = match repeat {
             Repeat::Infinite => 0,
+            Repeat::Finite(0) => return Ok(()),
             Repeat::Finite(count) => count,
         };
         let writer = self.writer.as_mut().ok_or(Error::InvalidFrame)?;

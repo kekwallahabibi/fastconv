@@ -237,9 +237,9 @@ fn transparent_index_disposal_and_delay_roundtrip() -> TestResult {
 #[test]
 fn repeat_extension_roundtrips() -> TestResult {
     let cases = [
-        // On the wire a count of 0 means "loop forever", so Finite(0) and
-        // Infinite are the same encoding and both decode as Infinite.
-        (Repeat::Finite(0), Repeat::Infinite),
+        // A count of 0 on the wire means "loop forever", so `Finite(0)` (play
+        // once) writes no extension and decodes back as the default `Finite(0)`.
+        (Repeat::Finite(0), Repeat::Finite(0)),
         (Repeat::Finite(3), Repeat::Finite(3)),
         (Repeat::Infinite, Repeat::Infinite),
     ];
