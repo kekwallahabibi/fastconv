@@ -115,6 +115,10 @@ const MAX_BLOCKS: usize = 1_000_000;
 /// Upper bound on values expanded from one integer tag before conversion.
 const MAX_TAG_VALUES: usize = 4_000_000;
 
+/// Upper bound on total block work for one image. Per-block caps alone let
+/// many blocks alias the same file bytes; this bounds I/O and decompression.
+const MAX_AGGREGATE_BLOCK_BYTES: u64 = 2 * MAX_DECODED_BYTES as u64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputKind {
     Packed,
@@ -220,6 +224,14 @@ impl<R: Read + Seek> Decoder<R> {
     pub fn colortype(&mut self) -> Result<ColorType, Error> {
         let info = self.image_info()?;
         let bits = info.bits;
+        // An explicitly unspecified extra channel is not alpha; treating it as
+        // alpha would make probe report transparency and the pipeline scale it.
+        let extra_sample = self
+            .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)?
+            .and_then(|values| values.first().copied());
+        if extra_sample == Some(0) && matches!((info.photometric, info.spp), (0 | 1, 2) | (2, 4)) {
+            return Err(Error::invalid("TIFF extra sample is not alpha"));
+        }
         let color = match (info.photometric, info.spp) {
             (0 | 1, 1) => ColorType::Gray(bits),
             (0 | 1, 2) => ColorType::GrayA(bits),
@@ -356,11 +368,17 @@ impl<R: Read + Seek> Decoder<R> {
     /// is too small, or when decoding fails as in [`Self::read_image`].
     pub fn read_image_bytes(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         let info = self.image_info()?;
+        if info.width == 0 || info.height == 0 {
+            return Err(Error::invalid("TIFF image has zero dimensions"));
+        }
         if info.bits != 8 || output_kind(&info)? != OutputKind::U8 {
             return Err(Error::invalid(
                 "read_image_bytes requires 8-bit unsigned samples",
             ));
         }
+        // Validate the tag even though an 8-bit sample is byte-aligned; FillOrder
+        // only reorders bits inside packed sub-byte samples here.
+        self.fill_order()?;
         let compression = self.tag_u16_or(Tag::Compression, 1)?;
         let predictor = self.tag_u16_or(Tag::Predictor, 1)?;
         if predictor != 1 && predictor != 2 {
@@ -474,11 +492,25 @@ impl<R: Read + Seek> Decoder<R> {
         if tiled && stripped {
             return Err(Error::invalid("TIFF image has both tiles and strips"));
         }
-        if tiled {
-            self.build_tile_blocks(info)
+        let blocks = if tiled {
+            self.build_tile_blocks(info)?
         } else {
-            self.build_strip_blocks(info)
+            self.build_strip_blocks(info)?
+        };
+        let mut decoded = 0_u64;
+        let mut compressed = 0_u64;
+        for block in &blocks {
+            decoded = decoded
+                .checked_add(u64::try_from(block.expected).map_err(|_| Error::LimitExceeded)?)
+                .ok_or(Error::LimitExceeded)?;
+            compressed = compressed
+                .checked_add(u64::try_from(block.byte_count).map_err(|_| Error::LimitExceeded)?)
+                .ok_or(Error::LimitExceeded)?;
         }
+        if decoded > MAX_AGGREGATE_BLOCK_BYTES || compressed > MAX_AGGREGATE_BLOCK_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(blocks)
     }
 
     fn build_strip_blocks(&mut self, info: &ImageInfo) -> Result<Vec<Block>, Error> {
@@ -831,22 +863,28 @@ impl<R: Read + Seek> Decoder<R> {
             .checked_mul(block_spp)
             .ok_or(Error::LimitExceeded)?;
         let row_bytes = packed_row_bytes(samples_per_row, info.bits)?;
-        let mask = u16::try_from((1_u32 << info.bits) - 1).unwrap_or(u16::MAX);
+        let needed_samples = block
+            .clip_w
+            .checked_mul(block_spp)
+            .ok_or(Error::LimitExceeded)?;
+        let mask = sample_mask(info.bits);
         for row in 0..block.grid_h {
+            if row >= block.clip_h {
+                continue;
+            }
             let start = row.checked_mul(row_bytes).ok_or(Error::LimitExceeded)?;
             let end = start.checked_add(row_bytes).ok_or(Error::LimitExceeded)?;
             let packed = data
                 .get(start..end)
                 .ok_or(Error::invalid("packed block row out of range"))?;
-            let mut values = unpack_row(packed, samples_per_row, info.bits, fill_order)?;
+            // Right padding is discarded; horizontal prediction only needs
+            // earlier samples in the retained prefix.
+            let mut values = unpack_row(packed, needed_samples, info.bits, fill_order)?;
             if predictor == 2 {
                 for index in block_spp..values.len() {
                     let previous = values[index - block_spp];
                     values[index] = values[index].wrapping_add(previous) & mask;
                 }
-            }
-            if row >= block.clip_h {
-                continue;
             }
             for column in 0..block.clip_w {
                 for sample in 0..block_spp {

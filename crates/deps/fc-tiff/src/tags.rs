@@ -58,8 +58,8 @@ pub enum Tag {
     TileOffsets = 324,
     /// `TileByteCounts` tag (325).
     TileByteCounts = 325,
-    /// `Copyright` tag (334).
-    Copyright = 334,
+    /// `Copyright` tag (33432).
+    Copyright = 33432,
     /// `ExtraSamples` tag (338).
     ExtraSamples = 338,
     /// `SampleFormat` tag (339).

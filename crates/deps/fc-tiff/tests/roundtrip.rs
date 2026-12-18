@@ -168,6 +168,36 @@ fn encoder_rejects_floating_point_predictor() -> TestResult {
 }
 
 #[test]
+fn multi_strip_roundtrip_is_bounded_and_complete() -> TestResult {
+    let width = 1024_u32;
+    let height = 4096_u32;
+    let samples: Vec<u8> = (0..width as usize * height as usize)
+        .map(|index| u8::try_from((index.wrapping_mul(37).wrapping_add(11)) % 256).unwrap_or(0))
+        .collect();
+    let mut cursor = Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut cursor)?
+        .with_compression(Compression::Deflate(DeflateLevel::Balanced))
+        .with_predictor(Predictor::Horizontal);
+    encoder.write_image::<colortype::Gray8>(width, height, &samples)?;
+    let bytes = cursor.into_inner();
+    let mut decoder = Decoder::new(Cursor::new(&bytes))?;
+    let offsets = decoder
+        .find_tag_unsigned_vec::<u32>(Tag::StripOffsets)?
+        .ok_or("missing StripOffsets")?;
+    let counts = decoder
+        .find_tag_unsigned_vec::<u32>(Tag::StripByteCounts)?
+        .ok_or("missing StripByteCounts")?;
+    assert!(offsets.len() > 1, "large image must use bounded strips");
+    assert_eq!(offsets.len(), counts.len());
+    let mut decoder = Decoder::new(Cursor::new(&bytes))?;
+    match decoder.read_image()? {
+        DecodingResult::U8(pixels) => assert_eq!(pixels, samples),
+        other => return Err(format!("unexpected result {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
 fn directory_is_word_aligned_for_an_odd_strip() -> TestResult {
     let samples = [7_u8; 15];
     let mut cursor = Cursor::new(Vec::new());

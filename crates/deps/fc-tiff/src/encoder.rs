@@ -1,4 +1,4 @@
-//! Single-strip classic-TIFF encoding.
+//! Classic-TIFF encoding in bounded strips.
 //!
 //! The file layout is `header | strip bytes | IFD | external tag values`.
 //! All values are written little-endian, the directory entries are sorted by
@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 
 use crate::Error;
 use crate::compress::packbits_encode;
-use crate::tags::{Predictor, Tag};
+use crate::tags::{ExtraSamples, Predictor, Tag};
 
 /// Compression scheme for the single strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -145,7 +145,11 @@ impl SampleBytes for u16 {
     }
 }
 
-/// Encoder for a single classic-TIFF image with one strip.
+/// Encoder strip target: keeps raw and compressed strip buffers bounded
+/// instead of materializing the whole image a second time.
+const TARGET_STRIP_BYTES: usize = 1 << 20;
+
+/// Encoder for a single classic-TIFF image split into bounded strips.
 #[derive(Debug)]
 pub struct TiffEncoder<W: Write + Seek> {
     writer: W,
@@ -228,6 +232,12 @@ impl<W: Write + Seek> TiffEncoder<W> {
                 | Tag::StripByteCounts
                 | Tag::PlanarConfiguration
                 | Tag::Predictor
+                | Tag::TileWidth
+                | Tag::TileLength
+                | Tag::TileOffsets
+                | Tag::TileByteCounts
+                | Tag::SampleFormat
+                | Tag::FillOrder
         ) {
             return Err(Error::invalid(
                 "TIFF custom tag would overwrite a managed tag",
@@ -303,50 +313,80 @@ impl<W: Write + Seek> TiffEncoder<W> {
                 "TIFF sample count does not match dimensions",
             ));
         }
-        let mut data = Vec::with_capacity(expected.saturating_mul(sample_bytes::<C>()));
-        for sample in samples {
-            sample.encode_le(&mut data);
+        let width_usize = usize::try_from(width).map_err(|_| Error::LimitExceeded)?;
+        let height_usize = usize::try_from(height).map_err(|_| Error::LimitExceeded)?;
+        let row_samples = width_usize
+            .checked_mul(C::SAMPLES_PER_PIXEL)
+            .ok_or(Error::LimitExceeded)?;
+        let row_bytes = row_samples
+            .checked_mul(sample_bytes::<C>())
+            .ok_or(Error::LimitExceeded)?;
+        if row_bytes == 0 {
+            return Err(Error::LimitExceeded);
         }
-        if self.predictor == Predictor::Horizontal {
-            apply_horizontal_predictor::<C>(
-                &mut data,
-                usize::try_from(width).map_err(|_| Error::LimitExceeded)?,
-            );
+        let rows_per_strip = (TARGET_STRIP_BYTES / row_bytes).max(1).min(height_usize);
+        let rows_per_strip_u32 = u32::try_from(rows_per_strip).map_err(|_| Error::LimitExceeded)?;
+        let mut strip_offsets = Vec::new();
+        let mut strip_counts = Vec::new();
+        let mut row = 0_usize;
+        while row < height_usize {
+            let rows = rows_per_strip.min(height_usize - row);
+            let first = row.checked_mul(row_samples).ok_or(Error::LimitExceeded)?;
+            let strip_samples = rows.checked_mul(row_samples).ok_or(Error::LimitExceeded)?;
+            let end = first
+                .checked_add(strip_samples)
+                .ok_or(Error::LimitExceeded)?;
+            let strip = samples
+                .get(first..end)
+                .ok_or_else(|| Error::invalid("TIFF sample count does not match dimensions"))?;
+            let mut data = Vec::with_capacity(strip_samples.saturating_mul(sample_bytes::<C>()));
+            for sample in strip {
+                sample.encode_le(&mut data);
+            }
+            if self.predictor == Predictor::Horizontal {
+                apply_horizontal_predictor::<C>(&mut data, width_usize);
+            }
+            let compressed = compress_block(self.compression, data, row_bytes)?;
+            let strip_position = self.writer.stream_position()?;
+            let strip_offset = strip_position
+                .checked_sub(self.start)
+                .ok_or(Error::LimitExceeded)?;
+            // The classic directory can only address 32-bit file offsets;
+            // check before the strip bytes go out so no partial strip is
+            // produced for a file that could never be described.
+            let strip_end = strip_offset
+                .checked_add(u64::try_from(compressed.len()).unwrap_or(u64::MAX))
+                .ok_or(Error::LimitExceeded)?;
+            if strip_offset > u64::from(u32::MAX) || strip_end > u64::from(u32::MAX) {
+                return Err(Error::LimitExceeded);
+            }
+            self.writer.write_all(&compressed)?;
+            strip_offsets.push(u32::try_from(strip_offset).map_err(|_| Error::LimitExceeded)?);
+            strip_counts.push(u32::try_from(compressed.len()).map_err(|_| Error::LimitExceeded)?);
+            row += rows;
         }
-        let compressed = compress_block(self.compression, data)?;
         let entries = build_entries::<C>(
             width,
             height,
-            compressed.len(),
+            &StripDirectory {
+                rows_per_strip: rows_per_strip_u32,
+                offsets: strip_offsets,
+                counts: strip_counts,
+            },
             self.compression,
             self.predictor,
             &self.custom_tags,
         )?;
-        self.write_strip_and_directory(&compressed, &entries)
+        self.write_directory_and_patch(&entries)
     }
 
-    fn write_strip_and_directory(
+    fn write_directory_and_patch(
         &mut self,
-        compressed: &[u8],
         entries: &BTreeMap<u16, DirectoryEntry>,
     ) -> Result<(), Error> {
-        let strip_position = self.writer.stream_position()?;
-        let strip_offset = strip_position
-            .checked_sub(self.start)
-            .ok_or(Error::LimitExceeded)?;
-        // The classic directory can only address 32-bit file offsets; check
-        // before the strip bytes go out so no partial strip is produced for
-        // a file that could never be patched.
-        let strip_end = strip_offset
-            .checked_add(u64::try_from(compressed.len()).unwrap_or(u64::MAX))
-            .ok_or(Error::LimitExceeded)?;
-        if strip_offset > u64::from(u32::MAX) || strip_end > u64::from(u32::MAX) {
-            return Err(Error::LimitExceeded);
-        }
         if entries.len() > usize::from(u16::MAX) {
             return Err(Error::LimitExceeded);
         }
-        self.writer.write_all(compressed)?;
         let mut ifd_offset = self
             .writer
             .stream_position()?
@@ -360,11 +400,7 @@ impl<W: Write + Seek> TiffEncoder<W> {
             return Err(Error::LimitExceeded);
         }
         let ifd_offset_u32 = u32::try_from(ifd_offset).map_err(|_| Error::LimitExceeded)?;
-        let mut directory: BTreeMap<u16, DirectoryEntry> = entries.clone();
-        if let Some(entry) = directory.get_mut(&Tag::StripOffsets.code()) {
-            entry.value = strip_offset_u32(strip_offset)?.to_le_bytes().to_vec();
-        }
-        write_directory(&mut self.writer, &directory, ifd_offset)?;
+        write_directory(&mut self.writer, entries, ifd_offset)?;
         self.writer.seek(SeekFrom::Start(self.start + 4))?;
         self.writer.write_all(&ifd_offset_u32.to_le_bytes())?;
         self.writer.seek(SeekFrom::End(0))?;
@@ -397,8 +433,11 @@ struct DirectoryEntry {
     value: Vec<u8>,
 }
 
-fn strip_offset_u32(offset: u64) -> Result<u32, Error> {
-    u32::try_from(offset).map_err(|_| Error::LimitExceeded)
+#[derive(Debug)]
+struct StripDirectory {
+    rows_per_strip: u32,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
 }
 
 fn sample_bytes<C: colortype::Colortype>() -> usize {
@@ -408,12 +447,11 @@ fn sample_bytes<C: colortype::Colortype>() -> usize {
 fn build_entries<C: colortype::Colortype>(
     width: u32,
     height: u32,
-    compressed_len: usize,
+    strips: &StripDirectory,
     compression: Compression,
     predictor: Predictor,
     custom_tags: &[(Tag, Vec<u16>)],
 ) -> Result<BTreeMap<u16, DirectoryEntry>, Error> {
-    let compressed_count = u32::try_from(compressed_len).map_err(|_| Error::LimitExceeded)?;
     let mut entries: BTreeMap<u16, DirectoryEntry> = BTreeMap::new();
     let insert_long = |entries: &mut BTreeMap<u16, DirectoryEntry>, tag: Tag, value: u32| {
         entries.insert(
@@ -435,6 +473,24 @@ fn build_entries<C: colortype::Colortype>(
             },
         );
     };
+    let insert_long_values = |entries: &mut BTreeMap<u16, DirectoryEntry>,
+                              tag: Tag,
+                              values: &[u32]|
+     -> Result<(), Error> {
+        let mut value = Vec::with_capacity(values.len().saturating_mul(4));
+        for item in values {
+            value.extend_from_slice(&item.to_le_bytes());
+        }
+        entries.insert(
+            tag.code(),
+            DirectoryEntry {
+                field_type: 4,
+                count: u32::try_from(values.len()).map_err(|_| Error::LimitExceeded)?,
+                value,
+            },
+        );
+        Ok(())
+    };
     insert_long(&mut entries, Tag::ImageWidth, width);
     insert_long(&mut entries, Tag::ImageLength, height);
     let bits_value: Vec<u8> = (0..C::SAMPLES_PER_PIXEL)
@@ -450,15 +506,14 @@ fn build_entries<C: colortype::Colortype>(
     );
     insert_short(&mut entries, Tag::Compression, compression.code());
     insert_short(&mut entries, Tag::PhotometricInterpretation, C::PHOTOMETRIC);
-    // Placeholder, patched with the real strip offset before writing.
-    insert_long(&mut entries, Tag::StripOffsets, 0);
+    insert_long_values(&mut entries, Tag::StripOffsets, &strips.offsets)?;
     insert_short(
         &mut entries,
         Tag::SamplesPerPixel,
         u16::try_from(C::SAMPLES_PER_PIXEL).map_err(|_| Error::LimitExceeded)?,
     );
-    insert_long(&mut entries, Tag::RowsPerStrip, height);
-    insert_long(&mut entries, Tag::StripByteCounts, compressed_count);
+    insert_long(&mut entries, Tag::RowsPerStrip, strips.rows_per_strip);
+    insert_long_values(&mut entries, Tag::StripByteCounts, &strips.counts)?;
     insert_short(&mut entries, Tag::PlanarConfiguration, 1);
     insert_short(&mut entries, Tag::Predictor, predictor.to_u16());
     for (tag, values) in custom_tags {
@@ -474,6 +529,13 @@ fn build_entries<C: colortype::Colortype>(
                 count,
                 value,
             },
+        );
+    }
+    if C::SAMPLES_PER_PIXEL == 4 && !entries.contains_key(&Tag::ExtraSamples.code()) {
+        insert_short(
+            &mut entries,
+            Tag::ExtraSamples,
+            ExtraSamples::UnassociatedAlpha.to_u16(),
         );
     }
     Ok(entries)
@@ -525,10 +587,20 @@ fn write_directory<W: Write>(
     Ok(())
 }
 
-fn compress_block(compression: Compression, data: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn compress_block(
+    compression: Compression,
+    data: Vec<u8>,
+    row_bytes: usize,
+) -> Result<Vec<u8>, Error> {
     let compressed = match compression {
         Compression::Uncompressed => data,
-        Compression::PackBits => packbits_encode(&data),
+        Compression::PackBits => {
+            let mut packed = Vec::new();
+            for row in data.chunks(row_bytes) {
+                packed.extend_from_slice(&packbits_encode(row));
+            }
+            packed
+        }
         Compression::Lzw => fc_lzw::encode(&data, 8, fc_lzw::Flavor::Tiff)?,
         Compression::Deflate(level) => {
             let level = match level {

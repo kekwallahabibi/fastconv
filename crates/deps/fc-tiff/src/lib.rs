@@ -4,7 +4,7 @@
 //! headers, the first image file directory ([`tags`]), strip and tile geometry
 //! in chunky or planar configuration, the `None`, `LZW`, `Deflate` and
 //! `PackBits` compressions, horizontal prediction, sub-byte packing, and a
-//! single-strip classic-`TIFF` encoder.
+//! classic-`TIFF` encoder that emits bounded strips.
 //!
 //! Decoding validates every offset and count against the file length with
 //! checked arithmetic before allocating from untrusted values, and caps the
