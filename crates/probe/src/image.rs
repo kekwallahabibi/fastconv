@@ -2424,15 +2424,15 @@ fn probe_gif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
 
 #[cfg(feature = "img-ico")]
 fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
-    let icon_dir = ico::IconDir::read(BufReader::new(file))
+    let icon_dir = fc_ico::IconDir::read(BufReader::new(file))
         .map_err(|err| invalid_image(path, format!("invalid ICO container: {err}")))?;
-    if icon_dir.resource_type() != ico::ResourceType::Icon {
+    if icon_dir.resource_type() != fc_ico::ResourceType::Icon {
         return Err(invalid_image(
             path,
             "CUR cursor files are not supported (expected ICO icon resource)",
         ));
     }
-    let mut best: Option<&ico::IconDirEntry> = None;
+    let mut best: Option<&fc_ico::IconDirEntry> = None;
     for entry in icon_dir.entries() {
         let score = (
             u64::from(entry.width()).saturating_mul(u64::from(entry.height())),
@@ -2463,6 +2463,12 @@ fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
             .read_info()
             .map_err(|err| invalid_image(path, format!("invalid embedded ICO PNG: {err}")))?;
         let info = reader.info();
+        if info.animation_control().is_some() {
+            return Err(invalid_image(
+                path,
+                "animated PNG (APNG) is not supported inside ICO entries",
+            ));
+        }
         if info.width != entry.width() || info.height != entry.height() {
             return Err(invalid_image(
                 path,

@@ -12,7 +12,7 @@ nvenc = ["dep:cudarc", "dep:nvidia-video-codec-sdk"]
 mediacodec = []
 
 # Granular image codecs.
-img-ico = ["dep:ico"]
+img-ico = ["dep:fc-ico"]
 img-bmp = []
 img-pnm = []
 img-tiff = ["dep:fc-tiff"]
@@ -95,7 +95,7 @@ rusty_mp3.workspace = true
 symphonia.workspace = true
 fc-avif-mux = { workspace = true, optional = true }
 fc-gif.workspace = true
-ico = { workspace = true, optional = true }
+fc-ico = { workspace = true, optional = true }
 rav1e = { workspace = true, optional = true }
 rav1d-safe = { workspace = true, optional = true }
 rusty_h264 = { workspace = true, optional = true }
