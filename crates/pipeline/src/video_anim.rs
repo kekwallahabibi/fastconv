@@ -16,6 +16,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoContainerFormat, VideoQuality};
+use fc_png::{
+    BitDepth as PngBitDepth, BlendOp as PngBlendOp, ColorType as PngColorType,
+    Compression as PngCompression, DecodeOptions as PngDecodeOptions, Decoder as PngDecoder,
+    DisposeOp as PngDisposeOp, Encoder as PngEncoder, Limits as PngLimits,
+    Transformations as PngTransformations, Writer as PngWriter,
+};
 #[cfg(feature = "img-jxl")]
 use jxl::api::{
     Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
@@ -26,12 +32,6 @@ use jxl_encoder::{
     AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
     LosslessConfig as JxlLosslessConfig, LossyConfig as JxlLossyConfig,
     PixelLayout as JxlPixelLayout,
-};
-use png::{
-    BitDepth as PngBitDepth, BlendOp as PngBlendOp, ColorType as PngColorType,
-    Compression as PngCompression, DecodeOptions as PngDecodeOptions, Decoder as PngDecoder,
-    DisposeOp as PngDisposeOp, Encoder as PngEncoder, Limits as PngLimits,
-    Transformations as PngTransformations, Writer as PngWriter,
 };
 use yuv::{
     BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
@@ -1210,7 +1210,7 @@ fn png_limits() -> PngLimits {
 /// W3C APNG delay: a zero denominator means hundredths of a second. A zero
 /// numerator asks for the fastest possible display; like GIF/WebP we clamp it
 /// to 100 ms so timing stays well defined.
-fn apng_duration_us(control: &png::FrameControl) -> u64 {
+fn apng_duration_us(control: &fc_png::FrameControl) -> u64 {
     let denominator = if control.delay_den == 0 {
         100_u64
     } else {
@@ -2366,7 +2366,7 @@ where
         } else {
             match reader.next_frame_info() {
                 Ok(control) => *control,
-                Err(png::DecodingError::Parameter(_)) => break,
+                Err(fc_png::DecodingError::Parameter(_)) => break,
                 Err(err) => {
                     return Err(decode_error(
                         path,

@@ -15,9 +15,9 @@ pub fn write_tiny_png(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = fs::File::create(path)?;
     let mut writer = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(&mut writer, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
+    let mut encoder = fc_png::Encoder::new(&mut writer, width, height);
+    encoder.set_color(fc_png::ColorType::Rgba);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut encoder = encoder.write_header()?;
     let mut pixels = Vec::with_capacity(usize::try_from(width)? * usize::try_from(height)? * 4);
     for y in 0..height {
@@ -47,9 +47,9 @@ pub fn write_tiny_opaque_png(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = fs::File::create(path)?;
     let mut writer = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(&mut writer, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
+    let mut encoder = fc_png::Encoder::new(&mut writer, width, height);
+    encoder.set_color(fc_png::ColorType::Rgb);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut encoder = encoder.write_header()?;
     let mut pixels = Vec::with_capacity(usize::try_from(width)? * usize::try_from(height)? * 3);
     for y in 0..height {

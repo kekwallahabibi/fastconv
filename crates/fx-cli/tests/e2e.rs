@@ -77,13 +77,13 @@ impl Drop for TempDir {
 
 fn write_png(path: &Path, width: u32, height: u32, alpha: bool) -> Result<(), String> {
     let file = File::create(path).map_err(|err| format!("cannot create PNG: {err}"))?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    let mut encoder = fc_png::Encoder::new(BufWriter::new(file), width, height);
     if alpha {
-        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_color(fc_png::ColorType::Rgba);
     } else {
-        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_color(fc_png::ColorType::Rgb);
     }
-    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut writer = encoder
         .write_header()
         .map_err(|err| format!("cannot write PNG header: {err}"))?;
@@ -113,7 +113,7 @@ fn write_png(path: &Path, width: u32, height: u32, alpha: bool) -> Result<(), St
 }
 
 fn png_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    let decoder = png::Decoder::new(BufReader::new(
+    let decoder = fc_png::Decoder::new(BufReader::new(
         File::open(path).map_err(|err| format!("cannot open PNG: {err}"))?,
     ));
     let reader = decoder
@@ -123,7 +123,7 @@ fn png_dimensions(path: &Path) -> Result<(u32, u32), String> {
 }
 
 fn png_has_opaque_and_transparent(path: &Path) -> Result<bool, String> {
-    let decoder = png::Decoder::new(BufReader::new(
+    let decoder = fc_png::Decoder::new(BufReader::new(
         File::open(path).map_err(|err| format!("cannot open PNG: {err}"))?,
     ));
     let mut reader = decoder
@@ -136,7 +136,7 @@ fn png_has_opaque_and_transparent(path: &Path) -> Result<bool, String> {
     let info = reader
         .next_frame(&mut buffer)
         .map_err(|err| format!("cannot decode PNG: {err}"))?;
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+    if info.color_type != fc_png::ColorType::Rgba || info.bit_depth != fc_png::BitDepth::Eight {
         return Ok(false);
     }
     let mut saw_opaque = false;

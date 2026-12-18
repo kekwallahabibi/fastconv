@@ -1,0 +1,11 @@
+[package]
+name = "fc-png"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-deflate.workspace = true
+
+[lints]
+workspace = true

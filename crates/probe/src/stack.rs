@@ -639,9 +639,9 @@ mod tests {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
+        let mut encoder = fc_png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
             .map_err(|err| ProbeError::InvalidImage {
@@ -712,9 +712,9 @@ mod tests {
                 path: rgba_path.clone(),
                 source,
             })?;
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
+            let mut encoder = fc_png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            encoder.set_color(fc_png::ColorType::Rgba);
+            encoder.set_depth(fc_png::BitDepth::Eight);
             let mut writer = encoder
                 .write_header()
                 .map_err(|err| invalid_alpha_image(&rgba_path, err.to_string()))?;

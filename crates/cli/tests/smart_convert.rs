@@ -79,9 +79,9 @@ fn str_path(path: &Path) -> Result<&str, String> {
 
 fn write_png(path: &Path) -> Result<(), String> {
     let file = fs::File::create(path).map_err(|err| err.to_string())?;
-    let mut encoder = png::Encoder::new(file, 8, 8);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
+    let mut encoder = fc_png::Encoder::new(file, 8, 8);
+    encoder.set_color(fc_png::ColorType::Rgb);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
     let pixels = vec![90_u8; 8 * 8 * 3];
     writer

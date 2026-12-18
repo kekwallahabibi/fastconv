@@ -73,7 +73,7 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [dev-dependencies]
-png = { version = "0.18", features = ["zlib-rs"] }
+fc-png = { path = "../deps/fc-png" }
 
 [profile.release]
 opt-level = 3
@@ -98,7 +98,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.jpeg-encoder]
 opt-level = 3
-[profile.release-mobile.package.png]
+[profile.release-mobile.package.fc-png]
 opt-level = 3
 [profile.release-mobile.package.fdeflate]
 opt-level = 3
@@ -167,6 +167,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-gif]
+opt-level = 3
+
+[profile.dev.package.fc-png]
 opt-level = 3
 
 [lints.rust]

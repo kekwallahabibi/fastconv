@@ -1218,8 +1218,8 @@ dependencies = [
  "fastconv-pipeline",
  "fastconv-probe",
  "fc-gif",
+ "fc-png",
  "iced",
- "png 0.18.1",
  "rfd",
  "tokio",
 ]
@@ -1248,6 +1248,7 @@ dependencies = [
  "fastconv-domain",
  "fc-gif",
  "fc-ogg",
+ "fc-png",
  "fc-wav",
  "flacenc",
  "heifer",
@@ -1258,7 +1259,6 @@ dependencies = [
  "jxl-encoder",
  "nvidia-video-codec-sdk",
  "opus-pure",
- "png 0.18.1",
  "rav1d-safe 0.6.0",
  "rav1e",
  "rubato",
@@ -1284,11 +1284,11 @@ dependencies = [
  "containr",
  "fastconv-domain",
  "fc-gif",
+ "fc-png",
  "heifer",
  "ico",
  "jxl",
  "opus-pure",
- "png 0.18.1",
  "rusty_aac",
  "symphonia",
  "tiff",
@@ -1301,6 +1301,10 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fc-deflate"
+version = "0.1.0"
 
 [[package]]
 name = "fc-gif"
@@ -1316,6 +1320,13 @@ version = "0.1.0"
 [[package]]
 name = "fc-ogg"
 version = "0.1.0"
+
+[[package]]
+name = "fc-png"
+version = "0.1.0"
+dependencies = [
+ "fc-deflate",
+]
 
 [[package]]
 name = "fc-wav"

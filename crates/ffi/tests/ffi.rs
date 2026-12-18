@@ -68,9 +68,9 @@ fn write_png(path: &Path, width: u32, height: u32) -> Result<(), FfiError> {
         }
     }
     let file = File::create(path)?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
+    let mut encoder = fc_png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(fc_png::ColorType::Rgb);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|source| FfiError::Io {
         reason: source.to_string(),
     })?;
@@ -83,7 +83,7 @@ fn write_png(path: &Path, width: u32, height: u32) -> Result<(), FfiError> {
 }
 
 fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), FfiError> {
-    let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path)?));
+    let decoder = fc_png::Decoder::new(std::io::BufReader::new(File::open(path)?));
     let mut reader = decoder.read_info().map_err(|source| FfiError::Io {
         reason: source.to_string(),
     })?;

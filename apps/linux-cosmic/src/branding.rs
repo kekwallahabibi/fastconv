@@ -49,8 +49,8 @@ impl Raster {
 
 /// Decode a PNG into tightly packed, non-premultiplied RGBA8.
 fn decode(png_bytes: &[u8]) -> Result<Raster, String> {
-    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut decoder = fc_png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(fc_png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
     let capacity = reader
         .output_buffer_size()
@@ -60,28 +60,28 @@ fn decode(png_bytes: &[u8]) -> Result<Raster, String> {
         .next_frame(&mut buffer)
         .map_err(|err| err.to_string())?;
     buffer.truncate(info.buffer_size());
-    if info.bit_depth != png::BitDepth::Eight {
+    if info.bit_depth != fc_png::BitDepth::Eight {
         return Err(format!("unsupported bit depth {:?}", info.bit_depth));
     }
     let rgba = match info.color_type {
-        png::ColorType::Rgba => buffer,
-        png::ColorType::Rgb => buffer
+        fc_png::ColorType::Rgba => buffer,
+        fc_png::ColorType::Rgb => buffer
             .as_chunks::<3>()
             .0
             .iter()
             .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 0xff])
             .collect(),
-        png::ColorType::Grayscale => buffer
+        fc_png::ColorType::Grayscale => buffer
             .iter()
             .flat_map(|&gray| [gray, gray, gray, 0xff])
             .collect(),
-        png::ColorType::GrayscaleAlpha => buffer
+        fc_png::ColorType::GrayscaleAlpha => buffer
             .as_chunks::<2>()
             .0
             .iter()
             .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
             .collect(),
-        png::ColorType::Indexed => return Err("indexed PNG was not expanded".to_owned()),
+        fc_png::ColorType::Indexed => return Err("indexed PNG was not expanded".to_owned()),
     };
     Ok(Raster {
         width: info.width,

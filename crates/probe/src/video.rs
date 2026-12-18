@@ -4676,9 +4676,9 @@ mod tests {
     fn encoded_apng() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
         {
-            let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
+            let mut encoder = fc_png::Encoder::new(&mut bytes, 8, 8);
+            encoder.set_color(fc_png::ColorType::Rgba);
+            encoder.set_depth(fc_png::BitDepth::Eight);
             encoder.set_animated(3, 0)?;
             let mut writer = encoder.write_header()?;
             for frame in 0_u8..3 {

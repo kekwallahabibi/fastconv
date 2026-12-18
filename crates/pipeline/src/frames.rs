@@ -2827,7 +2827,7 @@ mod tests {
     }
 
     fn decode_png(path: &Path) -> Result<(u32, u32, usize), Box<dyn Error>> {
-        let decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+        let decoder = fc_png::Decoder::new(BufReader::new(File::open(path)?));
         let mut reader = decoder.read_info()?;
         let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buffer")?];
         let frame = reader.next_frame(&mut buf)?;
@@ -3331,11 +3331,11 @@ mod tests {
             )?)?;
             assert_eq!(report.frames_extracted().get(), 3);
             let decoder =
-                png::Decoder::new(BufReader::new(File::open(out.join("frame_000002.png"))?));
+                fc_png::Decoder::new(BufReader::new(File::open(out.join("frame_000002.png"))?));
             let mut reader = decoder.read_info()?;
             let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buffer")?];
             let frame = reader.next_frame(&mut buf)?;
-            assert_eq!(frame.color_type, png::ColorType::Rgba);
+            assert_eq!(frame.color_type, fc_png::ColorType::Rgba);
             assert_eq!(buf[3], 255, "{format} left half stays opaque");
             assert_eq!(
                 buf[(4 * 7 + 3) * 4 + 3],
@@ -3422,11 +3422,12 @@ mod tests {
             FrameRange::new(0, None)?,
         )?)?;
         assert_eq!(report.frames_extracted().get(), 3);
-        let decoder = png::Decoder::new(BufReader::new(File::open(out.join("frame_000002.png"))?));
+        let decoder =
+            fc_png::Decoder::new(BufReader::new(File::open(out.join("frame_000002.png"))?));
         let mut reader = decoder.read_info()?;
         let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buffer")?];
         let frame = reader.next_frame(&mut buf)?;
-        assert_eq!(frame.color_type, png::ColorType::Rgba);
+        assert_eq!(frame.color_type, fc_png::ColorType::Rgba);
         assert_eq!(buf[3], 255, "left half stays opaque");
         assert_eq!(buf[(4 * 7 + 3) * 4 + 3], 0, "right half stays transparent");
         fs::remove_dir_all(&root)?;
@@ -3466,7 +3467,7 @@ mod tests {
         )?)?;
         assert_eq!(report.frames_extracted().get(), 4);
         let pixel = |file: &str, x: usize, y: usize| -> Result<[u8; 4], Box<dyn Error>> {
-            let decoder = png::Decoder::new(BufReader::new(File::open(out.join(file))?));
+            let decoder = fc_png::Decoder::new(BufReader::new(File::open(out.join(file))?));
             let mut reader = decoder.read_info()?;
             let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("png buffer")?];
             reader.next_frame(&mut buf)?;

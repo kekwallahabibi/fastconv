@@ -243,10 +243,10 @@ fn write_single_4k_png(root: &Path, index: usize) -> Result<(), String> {
         let file = File::create(&tmp)
             .map_err(|err| format!("failed to create '{}': {err}", tmp.display()))?;
         let writer = BufWriter::with_capacity(256 * 1024, file);
-        let mut encoder = png::Encoder::new(writer, IMAGE_WIDTH, IMAGE_HEIGHT);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
+        let mut encoder = fc_png::Encoder::new(writer, IMAGE_WIDTH, IMAGE_HEIGHT);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
+        encoder.set_compression(fc_png::Compression::Fast);
 
         let mut png_writer = encoder
             .write_header()

@@ -1063,11 +1063,11 @@ fn write_encoded_buffer<O: ExecutionObserver>(
     Ok(u64::try_from(encoded_buf.len()).unwrap_or(u64::MAX))
 }
 
-const fn png_compression(level: CompressionLevel) -> png::Compression {
+const fn png_compression(level: CompressionLevel) -> fc_png::Compression {
     match level {
-        CompressionLevel::Fast => png::Compression::Fastest,
-        CompressionLevel::Balanced => png::Compression::Balanced,
-        CompressionLevel::Best => png::Compression::High,
+        CompressionLevel::Fast => fc_png::Compression::Fastest,
+        CompressionLevel::Balanced => fc_png::Compression::Balanced,
+        CompressionLevel::Best => fc_png::Compression::High,
     }
 }
 
@@ -1093,14 +1093,14 @@ fn encode_png_to_writer<W: Write, O: ExecutionObserver>(
     let mut writer = CountingWriter::new(sink);
 
     let write_res = (|| -> Result<(), PipelineError> {
-        let mut encoder = png::Encoder::new(&mut writer, decoded.width, decoded.height);
+        let mut encoder = fc_png::Encoder::new(&mut writer, decoded.width, decoded.height);
         encoder.set_color(match decoded.format {
-            DecodedPixelFormat::L8 => png::ColorType::Grayscale,
-            DecodedPixelFormat::La8 => png::ColorType::GrayscaleAlpha,
-            DecodedPixelFormat::Rgb8 => png::ColorType::Rgb,
-            DecodedPixelFormat::Rgba8 => png::ColorType::Rgba,
+            DecodedPixelFormat::L8 => fc_png::ColorType::Grayscale,
+            DecodedPixelFormat::La8 => fc_png::ColorType::GrayscaleAlpha,
+            DecodedPixelFormat::Rgb8 => fc_png::ColorType::Rgb,
+            DecodedPixelFormat::Rgba8 => fc_png::ColorType::Rgba,
         });
-        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         // Fast uses fdeflate + `Filter::Up`; Balanced and High spend more effort for
         // progressively smaller output. All three remain streamable with bounded IDAT chunks.
         encoder.set_compression(png_compression(level));
@@ -2493,7 +2493,7 @@ mod tests {
             )?;
             assert_eq!(usize::try_from(written)?, encoded.len());
 
-            let mut reader = png::Decoder::new(Cursor::new(&encoded))
+            let mut reader = fc_png::Decoder::new(Cursor::new(&encoded))
                 .read_info()
                 .map_err(|err| format!("invalid PNG at {level}: {err}"))?;
             let mut decoded = vec![0_u8; reader.output_buffer_size().ok_or("PNG buffer")?];

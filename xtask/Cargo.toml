@@ -9,7 +9,7 @@ fastconv-domain = { workspace = true, features = ["serde"] }
 fastconv-probe.workspace = true
 fc-wav.workspace = true
 jpeg-encoder.workspace = true
-png.workspace = true
+fc-png.workspace = true
 symphonia.workspace = true
 zenwebp.workspace = true
 zune-jpeg.workspace = true

@@ -880,9 +880,9 @@ mod tests {
             path: input_path.clone(),
             source,
         })?;
-        let mut encoder = png::Encoder::new(file, 2, 2);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
+        let mut encoder = fc_png::Encoder::new(file, 2, 2);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
             .map_err(|err| PipelineError::EncodeFailed {
@@ -1301,9 +1301,9 @@ mod tests {
                 path: input_path.clone(),
                 source,
             })?;
-            let mut encoder = png::Encoder::new(file, 2, 2);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
+            let mut encoder = fc_png::Encoder::new(file, 2, 2);
+            encoder.set_color(fc_png::ColorType::Rgb);
+            encoder.set_depth(fc_png::BitDepth::Eight);
             let mut writer = encoder
                 .write_header()
                 .map_err(|err| PipelineError::EncodeFailed {
@@ -1428,7 +1428,7 @@ mod tests {
     }
 
     fn read_png_dimensions(path: &Path) -> Result<(u32, u32), PipelineError> {
-        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path).map_err(
+        let decoder = fc_png::Decoder::new(std::io::BufReader::new(File::open(path).map_err(
             |source| PipelineError::Io {
                 path: path.to_path_buf(),
                 source,
@@ -1454,9 +1454,9 @@ mod tests {
             path: input_path.clone(),
             source,
         })?;
-        let mut encoder = png::Encoder::new(file, 4, 4);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
+        let mut encoder = fc_png::Encoder::new(file, 4, 4);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
             .map_err(|err| PipelineError::EncodeFailed {

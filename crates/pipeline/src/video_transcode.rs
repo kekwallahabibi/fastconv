@@ -12625,7 +12625,7 @@ mod tests {
             "no frames were extracted"
         );
         let first = out_dir.join("frame_000001.png");
-        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&first).map_err(
+        let decoder = fc_png::Decoder::new(std::io::BufReader::new(File::open(&first).map_err(
             |source| PipelineError::Io {
                 path: first.clone(),
                 source,

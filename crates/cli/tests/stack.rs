@@ -55,9 +55,9 @@ fn solid(width: u32, height: u32, level: u8) -> Vec<u8> {
 
 fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
     let file = fs::File::create(path).map_err(|err| err.to_string())?;
-    let mut encoder = png::Encoder::new(file, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
+    let mut encoder = fc_png::Encoder::new(file, width, height);
+    encoder.set_color(fc_png::ColorType::Rgb);
+    encoder.set_depth(fc_png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
     writer
         .write_image_data(pixels)
@@ -81,13 +81,16 @@ fn extracted_frames(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn png_first_pixel(path: &Path) -> Result<(u32, u32, [u8; 3]), String> {
-    let decoder = png::Decoder::new(std::io::BufReader::new(
+    let decoder = fc_png::Decoder::new(std::io::BufReader::new(
         fs::File::open(path).map_err(|err| err.to_string())?,
     ));
     let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
     let mut buf = vec![0_u8; reader.output_buffer_size().ok_or("PNG buffer size")?];
     let frame = reader.next_frame(&mut buf).map_err(|err| err.to_string())?;
-    if !matches!(frame.color_type, png::ColorType::Rgb | png::ColorType::Rgba) {
+    if !matches!(
+        frame.color_type,
+        fc_png::ColorType::Rgb | fc_png::ColorType::Rgba
+    ) {
         return Err(format!("unexpected PNG color type {:?}", frame.color_type));
     }
     let rgb = [buf[0], buf[1], buf[2]];

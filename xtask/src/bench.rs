@@ -2303,8 +2303,9 @@ fn decode_webp_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
 fn decode_png_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let file = File::open(path)
         .map_err(|err| format!("failed to open PNG '{}': {err}", path.display()))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut decoder = fc_png::Decoder::new(BufReader::new(file));
+    decoder
+        .set_transformations(fc_png::Transformations::EXPAND | fc_png::Transformations::STRIP_16);
     decoder.set_ignore_text_chunk(true);
 
     let mut reader = decoder
@@ -2317,7 +2318,7 @@ fn decode_png_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|err| format!("failed to decode PNG '{}': {err}", path.display()))?;
-    if frame.bit_depth != png::BitDepth::Eight {
+    if frame.bit_depth != fc_png::BitDepth::Eight {
         return Err(format!(
             "unsupported decoded PNG bit depth {:?} in '{}'",
             frame.bit_depth,
@@ -2329,8 +2330,8 @@ fn decode_png_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
         .ok_or_else(|| format!("PNG frame exceeded buffer for '{}'", path.display()))?;
 
     let rgb = match frame.color_type {
-        png::ColorType::Rgb => slice.to_vec(),
-        png::ColorType::Rgba => {
+        fc_png::ColorType::Rgb => slice.to_vec(),
+        fc_png::ColorType::Rgba => {
             let mut out = Vec::with_capacity((slice.len() / 4) * 3);
             let (chunks, remainder) = slice.as_chunks::<4>();
             if !remainder.is_empty() {
@@ -2345,14 +2346,14 @@ fn decode_png_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
             }
             out
         }
-        png::ColorType::Grayscale => {
+        fc_png::ColorType::Grayscale => {
             let mut out = Vec::with_capacity(slice.len() * 3);
             for &g in slice {
                 out.extend_from_slice(&[g, g, g]);
             }
             out
         }
-        png::ColorType::GrayscaleAlpha => {
+        fc_png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity((slice.len() / 2) * 3);
             let (chunks, remainder) = slice.as_chunks::<2>();
             if !remainder.is_empty() {
@@ -2368,7 +2369,7 @@ fn decode_png_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
             }
             out
         }
-        other @ png::ColorType::Indexed => {
+        other @ fc_png::ColorType::Indexed => {
             return Err(format!(
                 "unsupported decoded PNG color type {other:?} in '{}'",
                 path.display()
@@ -3212,9 +3213,9 @@ mod tests {
 
     fn write_rgb_png(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
         let file = File::create(path).map_err(|err| err.to_string())?;
-        let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
+        let mut encoder = fc_png::Encoder::new(BufWriter::new(file), width, height);
+        encoder.set_color(fc_png::ColorType::Rgb);
+        encoder.set_depth(fc_png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
         writer
             .write_image_data(pixels)

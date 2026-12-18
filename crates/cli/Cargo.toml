@@ -62,7 +62,7 @@ fastconv-probe = { path = "../probe", default-features = false }
 fastconv-pipeline = { path = "../pipeline", default-features = false }
 
 [dev-dependencies]
-png.workspace = true
+fc-png.workspace = true
 
 [lints]
 workspace = true
