@@ -15,7 +15,8 @@ fn roundtrip(data: &[u8], level: Compression) -> Result<usize, fc_deflate::Error
 fn match_at_exact_window_distance() -> Result<(), fc_deflate::Error> {
     let base = common::xorshift(0x0BAD_CAFE, 32_768);
     let mut data = base.clone();
-    data.extend_from_slice(&base[100..400]);
+    // The repeat starts at byte 32,768, so the source is exactly one window back.
+    data.extend_from_slice(&base[..300]);
     for level in [Compression::Default, Compression::Best] {
         let compressed = roundtrip(&data, level)?;
         assert!(
@@ -30,10 +31,18 @@ fn match_at_exact_window_distance() -> Result<(), fc_deflate::Error> {
 #[test]
 fn match_beyond_window_is_not_emitted() -> Result<(), fc_deflate::Error> {
     let base = common::xorshift(0x0BAD_CAFE, 32_768);
-    let mut data = base.clone();
-    data.push(0x5A);
-    data.extend_from_slice(&base[100..400]);
-    roundtrip(&data, Compression::Best)?;
+    let mut exact = base.clone();
+    exact.extend_from_slice(&base[..300]);
+    let mut beyond = base.clone();
+    beyond.push(0x5A);
+    // The repeat now starts at byte 32,769: one byte past the window.
+    beyond.extend_from_slice(&base[..300]);
+    let exact_len = roundtrip(&exact, Compression::Best)?;
+    let beyond_len = roundtrip(&beyond, Compression::Best)?;
+    assert!(
+        beyond_len > exact_len,
+        "beyond-window repeat was matched: {beyond_len} vs {exact_len}"
+    );
     Ok(())
 }
 

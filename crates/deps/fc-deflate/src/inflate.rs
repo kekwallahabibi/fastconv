@@ -36,8 +36,9 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
 /// Largest literal/length alphabet RFC 1951 defines.
 const MAX_LITLEN: usize = 286;
 
-/// Largest distance alphabet RFC 1951 defines.
-const MAX_DIST: usize = 30;
+/// Largest distance alphabet a dynamic header may declare (RFC 1951 §3.2.7
+/// allows 1..=32; entries 30 and 31 are reserved and never valid in payloads).
+const MAX_DIST_HEADER: usize = 32;
 
 /// Inflates a raw RFC 1951 stream, ignoring bytes after the final block.
 ///
@@ -193,7 +194,7 @@ fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(DecodeTable, DecodeTabl
     let litlen_count = reader.read(5)? as usize + 257;
     let dist_count = reader.read(5)? as usize + 1;
     let code_length_count = reader.read(4)? as usize + 4;
-    if litlen_count > MAX_LITLEN || dist_count > MAX_DIST {
+    if litlen_count > MAX_LITLEN || dist_count > MAX_DIST_HEADER {
         return Err(Error::InvalidCode);
     }
     let mut code_lengths = [0u8; 19];
@@ -216,9 +217,6 @@ fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(DecodeTable, DecodeTabl
                 let Some(&previous) = index.checked_sub(1).and_then(|i| lengths.get(i)) else {
                     return Err(Error::InvalidCode);
                 };
-                if previous == 0 {
-                    return Err(Error::InvalidCode);
-                }
                 let repeat = reader.read(2)? as usize + 3;
                 if repeat > total - index {
                     return Err(Error::InvalidCode);

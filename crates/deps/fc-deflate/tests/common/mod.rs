@@ -58,7 +58,7 @@ pub fn abc_repeat() -> Vec<u8> {
 ///
 /// Recipe (mirrored exactly by the python snippet that produced the embedded
 /// level-1 sizes): a 1280-word vocabulary is the mixed-radix product of
-/// `ONSETS[i % 16]`, `VOWELS[(i / 16) % 5]`, `CODAS[(i / 80) % 16]`;
+/// `ONSETS[(i / 80) % 16]`, `VOWELS[(i / 16) % 5]`, `CODAS[i % 16]`;
 /// `state = 0x1234_5678`; loop until 32 KiB: `state = xorshift32(state)`
 /// (`^= <<13`, `^= >>17`, `^= <<5`), append word `state % 1280`, xorshift
 /// again, append `SEPARATORS[state % 5]`.
