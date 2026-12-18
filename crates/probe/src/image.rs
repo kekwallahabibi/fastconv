@@ -3012,6 +3012,14 @@ fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
             format!("unsupported TIFF sample depth {bits} (expected 1..=16 bits)"),
         ));
     }
+    if bits < 8 && !matches!(color, fc_tiff::ColorType::Gray(_)) {
+        return Err(invalid_image(
+            path,
+            format!(
+                "unsupported sub-byte TIFF color type {color:?}; only single-channel grayscale is supported"
+            ),
+        ));
+    }
     if width == 0 || height == 0 {
         return Err(invalid_image(
             path,
