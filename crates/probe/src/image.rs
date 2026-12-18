@@ -38,6 +38,8 @@ const MAX_QOI_PIXELS: u64 = 128 * 1024 * 1024;
 const BMP_MAGIC: [u8; 2] = *b"BM";
 const TIFF_LE_MAGIC: [u8; 4] = *b"II*\0";
 const TIFF_BE_MAGIC: [u8; 4] = *b"MM\0*";
+const BIGTIFF_LE_MAGIC: [u8; 4] = *b"II+\0";
+const BIGTIFF_BE_MAGIC: [u8; 4] = *b"MM\0+";
 // 512 Mi samples = 512 MiB RGBA8; keeps a hostile JXL header from forcing huge allocations.
 #[cfg(feature = "img-jxl")]
 const MAX_JXL_SAMPLES: usize = 512 * 1024 * 1024;
@@ -518,7 +520,11 @@ pub(crate) fn sniff_magic_format(
         let dib_bytes = header.get(14..18)?;
         let dib_size = u32::from_le_bytes([dib_bytes[0], dib_bytes[1], dib_bytes[2], dib_bytes[3]]);
         is_known_bmp_dib_size(dib_size).then_some(ImageInputFormat::Bmp)
-    } else if header.starts_with(&TIFF_LE_MAGIC) || header.starts_with(&TIFF_BE_MAGIC) {
+    } else if header.starts_with(&TIFF_LE_MAGIC)
+        || header.starts_with(&TIFF_BE_MAGIC)
+        || header.starts_with(&BIGTIFF_LE_MAGIC)
+        || header.starts_with(&BIGTIFF_BE_MAGIC)
+    {
         Some(ImageInputFormat::Tiff)
     } else if is_jxl_header(header) {
         Some(ImageInputFormat::Jxl)
@@ -2978,7 +2984,7 @@ fn probe_opened_image_with_alpha(
 
 #[cfg(feature = "img-tiff")]
 fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
-    let mut decoder = tiff::decoder::Decoder::new(BufReader::new(file))
+    let mut decoder = fc_tiff::decoder::Decoder::new(BufReader::new(file))
         .map_err(|err| invalid_image(path, format!("invalid TIFF header: {err}")))?;
     let (width, height) = decoder
         .dimensions()
@@ -2987,10 +2993,10 @@ fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
         .colortype()
         .map_err(|err| invalid_image(path, format!("invalid TIFF color type: {err}")))?;
     let bits = match color {
-        tiff::ColorType::Gray(bits)
-        | tiff::ColorType::GrayA(bits)
-        | tiff::ColorType::RGB(bits)
-        | tiff::ColorType::RGBA(bits) => bits,
+        fc_tiff::ColorType::Gray(bits)
+        | fc_tiff::ColorType::GrayA(bits)
+        | fc_tiff::ColorType::RGB(bits)
+        | fc_tiff::ColorType::RGBA(bits) => bits,
         other => {
             return Err(invalid_image(
                 path,
@@ -3012,7 +3018,10 @@ fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
             format!("invalid TIFF dimensions {width}x{height}"),
         ));
     }
-    let has_alpha = matches!(color, tiff::ColorType::RGBA(_) | tiff::ColorType::GrayA(_));
+    let has_alpha = matches!(
+        color,
+        fc_tiff::ColorType::RGBA(_) | fc_tiff::ColorType::GrayA(_)
+    );
     Ok((ImageDimensions::new(width, height)?, has_alpha))
 }
 

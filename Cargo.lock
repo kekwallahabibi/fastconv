@@ -387,12 +387,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "crunchy"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -553,6 +547,7 @@ dependencies = [
  "fc-gif",
  "fc-ogg",
  "fc-png",
+ "fc-tiff",
  "fc-wav",
  "flacenc",
  "heifer",
@@ -572,7 +567,6 @@ dependencies = [
  "rusty_mp3",
  "rusty_vp9",
  "symphonia",
- "tiff",
  "vorbis-enc",
  "yuv",
  "zenavif",
@@ -590,6 +584,7 @@ dependencies = [
  "fc-avif-mux",
  "fc-gif",
  "fc-png",
+ "fc-tiff",
  "heifer",
  "ico",
  "jpeg-encoder",
@@ -598,7 +593,6 @@ dependencies = [
  "rav1e",
  "rusty_aac",
  "symphonia",
- "tiff",
  "zenavif-parse",
  "zenwebp",
  "zune-jpeg",
@@ -632,6 +626,14 @@ name = "fc-png"
 version = "0.1.0"
 dependencies = [
  "fc-deflate",
+]
+
+[[package]]
+name = "fc-tiff"
+version = "0.1.0"
+dependencies = [
+ "fc-deflate",
+ "fc-lzw",
 ]
 
 [[package]]
@@ -741,17 +743,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
-]
-
-[[package]]
-name = "half"
-version = "2.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
-dependencies = [
- "cfg-if",
- "crunchy",
- "zerocopy",
 ]
 
 [[package]]
@@ -1399,12 +1390,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "quick-error"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quote"
@@ -2127,18 +2112,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiff"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
-dependencies = [
- "flate2",
- "half",
- "quick-error",
- "weezl",
-]
-
-[[package]]
 name = "to_method"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2319,12 +2292,6 @@ checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "weezl"
-version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "whereat"

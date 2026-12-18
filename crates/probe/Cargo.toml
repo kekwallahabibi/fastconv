@@ -12,7 +12,7 @@ default = ["all-codecs"]
 img-ico = ["dep:ico"]
 img-bmp = []
 img-pnm = []
-img-tiff = ["dep:tiff"]
+img-tiff = ["dep:fc-tiff"]
 img-qoi = []
 img-jxl = ["dep:jxl"]
 img-avif = ["dep:zenavif-parse"]
@@ -59,7 +59,7 @@ rusty_aac.workspace = true
 symphonia.workspace = true
 fastconv-domain.workspace = true
 jxl = { workspace = true, optional = true }
-tiff = { workspace = true, optional = true }
+fc-tiff = { workspace = true, optional = true }
 zune-jpeg.workspace = true
 
 [dev-dependencies]

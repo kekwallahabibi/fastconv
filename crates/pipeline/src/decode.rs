@@ -4,15 +4,15 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
+#[cfg(feature = "img-tiff")]
+use fc_tiff::decoder::Decoder as TiffDecoder;
+#[cfg(feature = "img-tiff")]
+use fc_tiff::tags::Tag;
 #[cfg(feature = "img-jxl")]
 use jxl::api::{
     Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat,
 };
-#[cfg(feature = "img-tiff")]
-use tiff::decoder::Decoder as TiffDecoder;
-#[cfg(feature = "img-tiff")]
-use tiff::tags::Tag;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -106,7 +106,7 @@ fn decode_jxl_slice_into(
 
 // 512 MiB decoded RGBA8, matching the probe budget for hostile headers.
 #[cfg(feature = "img-tiff")]
-const MAX_TIFF_DECODED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TIFF_DECODED_BYTES: usize = fc_tiff::MAX_DECODED_BYTES;
 // Hostile metadata may claim an arbitrarily large file length; reserve at most
 // this much up front and let `read_to_end` grow the buffer for anything larger.
 const MAX_FILE_RESERVE_BYTES: usize = 512 * 1024 * 1024;
@@ -760,10 +760,10 @@ fn decode_tiff_slice_into(
         })?;
 
     let (channels, format, bits) = match color {
-        tiff::ColorType::Gray(bits) => (1_usize, DecodedPixelFormat::L8, bits),
-        tiff::ColorType::GrayA(bits) => (2_usize, DecodedPixelFormat::La8, bits),
-        tiff::ColorType::RGB(bits) => (3_usize, DecodedPixelFormat::Rgb8, bits),
-        tiff::ColorType::RGBA(bits) => (4_usize, DecodedPixelFormat::Rgba8, bits),
+        fc_tiff::ColorType::Gray(bits) => (1_usize, DecodedPixelFormat::L8, bits),
+        fc_tiff::ColorType::GrayA(bits) => (2_usize, DecodedPixelFormat::La8, bits),
+        fc_tiff::ColorType::RGB(bits) => (3_usize, DecodedPixelFormat::Rgb8, bits),
+        fc_tiff::ColorType::RGBA(bits) => (4_usize, DecodedPixelFormat::Rgba8, bits),
         other => {
             return Err(PipelineError::UnsupportedPixelFormat {
                 path: source.to_path_buf(),
@@ -775,6 +775,12 @@ fn decode_tiff_slice_into(
         return Err(PipelineError::UnsupportedPixelFormat {
             path: source.to_path_buf(),
             format: format!("TIFF sample depth {bits}"),
+        });
+    }
+    if bits < 8 && format != DecodedPixelFormat::L8 {
+        return Err(PipelineError::UnsupportedPixelFormat {
+            path: source.to_path_buf(),
+            format: format!("sub-byte TIFF samples with {channels} channels"),
         });
     }
 
@@ -836,7 +842,7 @@ fn decode_tiff_slice_into(
     })?;
     let fast_u8 = bits == 8
         && layout.planes == 1
-        && layout.sample_type == Some(tiff::decoder::DecodingSampleType::U8)
+        && layout.sample_type == Some(fc_tiff::decoder::DecodingSampleType::U8)
         && layout.complete_len == expected_len
         && layout
             .row_stride
@@ -897,7 +903,7 @@ fn decode_tiff_slice_into(
     let mut has_non_opaque_native_alpha = false;
 
     match result {
-        tiff::decoder::DecodingResult::U8(mut samples) => {
+        fc_tiff::decoder::DecodingResult::U8(mut samples) => {
             if bits < 8 && format == DecodedPixelFormat::L8 {
                 let row_bytes = width_usize
                     .checked_mul(usize::from(bits))
@@ -986,7 +992,7 @@ fn decode_tiff_slice_into(
                 }
             }
         }
-        tiff::decoder::DecodingResult::U16(mut samples) => {
+        fc_tiff::decoder::DecodingResult::U16(mut samples) => {
             if samples.len() < expected_len {
                 return Err(PipelineError::DecodeFailed {
                     path: source.to_path_buf(),

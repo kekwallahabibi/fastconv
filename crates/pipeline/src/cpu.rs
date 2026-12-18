@@ -10,6 +10,12 @@ use fastconv_domain::{
     ImageBatchPlan, ImageCompression, ImageConversionReport, ImageQuality, ResourceBudget,
     TiffCompression,
 };
+#[cfg(feature = "img-tiff")]
+use fc_tiff::encoder::{
+    Compression as TiffEncoderCompression, DeflateLevel, TiffEncoder, colortype,
+};
+#[cfg(feature = "img-tiff")]
+use fc_tiff::tags::{ExtraSamples, Predictor, Tag};
 #[cfg(feature = "img-jxl")]
 use jixel::{
     EncodeConfig, EncodeError as JixelEncodeError, Speed, distance_from_quality, encode_image,
@@ -19,10 +25,6 @@ use jpeg_encoder::{
     ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, ImageBuffer,
     JpegColorType as PlanarColorType, SamplingFactor,
 };
-#[cfg(feature = "img-tiff")]
-use tiff::encoder::{Compression as TiffEncoderCompression, DeflateLevel, TiffEncoder, colortype};
-#[cfg(feature = "img-tiff")]
-use tiff::tags::{ExtraSamples, Predictor, Tag};
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     rgb_to_yuv444, rgba_to_yuv444,
@@ -1616,7 +1618,7 @@ fn tiff_encoder_settings(compression: TiffCompression) -> (TiffEncoderCompressio
             )
         }
         TiffCompression::Lzw => (TiffEncoderCompression::Lzw, Predictor::Horizontal),
-        TiffCompression::Packbits => (TiffEncoderCompression::Packbits, Predictor::None),
+        TiffCompression::Packbits => (TiffEncoderCompression::PackBits, Predictor::None),
         TiffCompression::None => (TiffEncoderCompression::Uncompressed, Predictor::None),
     }
 }
@@ -2262,9 +2264,9 @@ mod tests {
         use super::encode_tiff_streaming;
         use crate::decode::{DecodeTargetHint, decode_image_into};
         use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
+        use fc_tiff::decoder::Decoder;
+        use fc_tiff::tags::Tag;
         use std::fs::File;
-        use tiff::decoder::Decoder;
-        use tiff::tags::Tag;
 
         let id = CPU_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("fastconv-cpu-tiff-modes-{}-{id}", process::id()));
