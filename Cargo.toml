@@ -14,6 +14,7 @@ members = [
     "crates/deps/fc-deflate",
     "crates/deps/fc-gif",
     "crates/deps/fc-png",
+    "crates/deps/fc-avif-mux",
     "xtask",
 ]
 
@@ -34,6 +35,7 @@ fastconv-pipeline = { path = "crates/pipeline" }
 fc-wav = { path = "crates/deps/fc-wav" }
 fc-gif = { path = "crates/deps/fc-gif" }
 fc-png = { path = "crates/deps/fc-png" }
+fc-avif-mux = { path = "crates/deps/fc-avif-mux" }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
@@ -63,9 +65,8 @@ rav1d-safe = "0.6.0"
 rusty_h264 = "0.17.4"
 rusty_h265 = "0.8.0"
 rusty_vp9 = "0.3.0"
-# Direct AVIF pipeline: avif-serialize (BSD-3-Clause) writes ISOBMFF boxes and
-# rav1e (BSD-2-Clause) encodes AV1 frames. flate2 stays zlib-rs based via tiff.
-avif-serialize = "0.8.9"
+# Direct AVIF pipeline: fc-avif-mux (workspace) writes ISOBMFF boxes and
+# rav1e (BSD-2-Clause) encodes AV1 frames. flate2 stays zlib-rs based via png/tiff.
 rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
 rusty_aac = "2.3.0"
 rusty_mp3 = "1.2.2"
