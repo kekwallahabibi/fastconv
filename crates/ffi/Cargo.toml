@@ -154,7 +154,13 @@ opt-level = 3
 [profile.release-mobile.package.fc-lzw]
 opt-level = 3
 
+[profile.release-mobile.package.fc-deflate]
+opt-level = 3
+
 [profile.dev.package.fc-lzw]
+opt-level = 3
+
+[profile.dev.package.fc-deflate]
 opt-level = 3
 
 [lints.rust]
