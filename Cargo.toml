@@ -12,6 +12,7 @@ members = [
     "crates/deps/fc-ogg",
     "crates/deps/fc-lzw",
     "crates/deps/fc-deflate",
+    "crates/deps/fc-gif",
     "xtask",
 ]
 
@@ -30,6 +31,8 @@ fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }
 fastconv-pipeline = { path = "crates/pipeline" }
 fc-wav = { path = "crates/deps/fc-wav" }
+fc-lzw = { path = "crates/deps/fc-lzw" }
+fc-gif = { path = "crates/deps/fc-gif" }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
@@ -66,7 +69,6 @@ avif-serialize = "0.8.9"
 rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
 rusty_aac = "2.3.0"
 rusty_mp3 = "1.2.2"
-gif = "0.14.2"
 ico = "0.6.0"
 # AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
 # (AGPL-3.0-only OR LicenseRef-Imazen-Commercial); zenavif-parse parses ISOBMFF boxes (MPL-2.0).
@@ -165,6 +167,9 @@ opt-level = 3
 [profile.release-mobile.package.fc-deflate]
 opt-level = 3
 
+[profile.release-mobile.package.fc-gif]
+opt-level = 3
+
 [profile.dev.package.alac-encoder]
 opt-level = 3
 
@@ -259,16 +264,13 @@ opt-level = 3
 [profile.dev.package.yuv]
 opt-level = 3
 
-[profile.dev.package.gif]
-opt-level = 3
-
 [profile.dev.package.fc-lzw]
 opt-level = 3
 
 [profile.dev.package.fc-deflate]
 opt-level = 3
 
-[profile.dev.package.color_quant]
+[profile.dev.package.fc-gif]
 opt-level = 3
 
 [workspace.lints.rust]

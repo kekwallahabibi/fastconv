@@ -94,7 +94,7 @@ rusty_aac.workspace = true
 rusty_mp3.workspace = true
 symphonia.workspace = true
 avif-serialize = { workspace = true, optional = true }
-gif.workspace = true
+fc-gif.workspace = true
 ico = { workspace = true, optional = true }
 rav1e = { workspace = true, optional = true }
 rav1d-safe = { workspace = true, optional = true }

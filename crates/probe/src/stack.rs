@@ -746,10 +746,15 @@ mod tests {
                 source,
             })?;
             let mut encoder =
-                gif::Encoder::new(std::io::BufWriter::new(file), 1, 1, &[255, 0, 0, 0, 255, 0])
+                fc_gif::Encoder::new(std::io::BufWriter::new(file), 1, 1, &[255, 0, 0, 0, 255, 0])
                     .map_err(|err| invalid_alpha_image(&gif_path, err.to_string()))?;
             encoder
-                .write_frame(&gif::Frame::from_rgba_speed(1, 1, &mut [0_u8, 0, 0, 0], 10))
+                .write_frame(&fc_gif::Frame::from_rgba_speed(
+                    1,
+                    1,
+                    &mut [0_u8, 0, 0, 0],
+                    10,
+                ))
                 .map_err(|err| invalid_alpha_image(&gif_path, err.to_string()))?;
         }
         assert!(crate::probe_image_with_alpha(&gif_path)?.has_alpha);

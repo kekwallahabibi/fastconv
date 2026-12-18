@@ -3439,20 +3439,21 @@ mod tests {
         let source = root.join("anim.gif");
         {
             let file = File::create(&source)?;
-            let mut encoder = gif::Encoder::new(file, 4, 4, &[])?;
-            encoder.set_repeat(gif::Repeat::Infinite)?;
-            let mut put = |mut rgba: [u8; 4], left: u16, top: u16, dispose: gif::DisposalMethod| {
-                let mut frame = gif::Frame::from_rgba_speed(1, 1, &mut rgba, 10);
-                frame.left = left;
-                frame.top = top;
-                frame.delay = 10;
-                frame.dispose = dispose;
-                encoder.write_frame(&frame)
-            };
-            put([255, 0, 0, 255], 0, 0, gif::DisposalMethod::Keep)?;
-            put([0, 255, 0, 255], 1, 1, gif::DisposalMethod::Keep)?;
-            put([0, 0, 0, 0], 1, 1, gif::DisposalMethod::Background)?;
-            put([0, 0, 255, 255], 2, 2, gif::DisposalMethod::Keep)?;
+            let mut encoder = fc_gif::Encoder::new(file, 4, 4, &[])?;
+            encoder.set_repeat(fc_gif::Repeat::Infinite)?;
+            let mut put =
+                |mut rgba: [u8; 4], left: u16, top: u16, dispose: fc_gif::DisposalMethod| {
+                    let mut frame = fc_gif::Frame::from_rgba_speed(1, 1, &mut rgba, 10);
+                    frame.left = left;
+                    frame.top = top;
+                    frame.delay = 10;
+                    frame.dispose = dispose;
+                    encoder.write_frame(&frame)
+                };
+            put([255, 0, 0, 255], 0, 0, fc_gif::DisposalMethod::Keep)?;
+            put([0, 255, 0, 255], 1, 1, fc_gif::DisposalMethod::Keep)?;
+            put([0, 0, 0, 0], 1, 1, fc_gif::DisposalMethod::Background)?;
+            put([0, 0, 255, 255], 2, 2, fc_gif::DisposalMethod::Keep)?;
         }
         let out = root.join("png");
         let report = execute_frame_extraction(&plan(
@@ -3880,19 +3881,19 @@ mod tests {
         let gif_path = root.join("prev.gif");
         {
             let file = File::create(&gif_path)?;
-            let mut encoder = gif::Encoder::new(file, 4, 4, &[])?;
-            encoder.set_repeat(gif::Repeat::Infinite)?;
+            let mut encoder = fc_gif::Encoder::new(file, 4, 4, &[])?;
+            encoder.set_repeat(fc_gif::Repeat::Infinite)?;
             for step in 0_u8..4 {
                 let mut rgba = vec![step.saturating_mul(50); 4 * 4 * 4];
                 for px in rgba.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
-                let mut frame = gif::Frame::from_rgba_speed(4, 4, &mut rgba, 10);
+                let mut frame = fc_gif::Frame::from_rgba_speed(4, 4, &mut rgba, 10);
                 frame.delay = 10;
                 frame.dispose = if step % 2 == 0 {
-                    gif::DisposalMethod::Previous
+                    fc_gif::DisposalMethod::Previous
                 } else {
-                    gif::DisposalMethod::Keep
+                    fc_gif::DisposalMethod::Keep
                 };
                 encoder.write_frame(&frame)?;
             }
@@ -3967,16 +3968,16 @@ mod tests {
         let gif_path = root.join("keep.gif");
         {
             let file = File::create(&gif_path)?;
-            let mut encoder = gif::Encoder::new(file, 4, 4, &[])?;
-            encoder.set_repeat(gif::Repeat::Infinite)?;
+            let mut encoder = fc_gif::Encoder::new(file, 4, 4, &[])?;
+            encoder.set_repeat(fc_gif::Repeat::Infinite)?;
             for step in 0_u8..3 {
                 let mut rgba = vec![step.saturating_mul(70); 4 * 4 * 4];
                 for px in rgba.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
-                let mut frame = gif::Frame::from_rgba_speed(4, 4, &mut rgba, 10);
+                let mut frame = fc_gif::Frame::from_rgba_speed(4, 4, &mut rgba, 10);
                 frame.delay = 10;
-                frame.dispose = gif::DisposalMethod::Keep;
+                frame.dispose = fc_gif::DisposalMethod::Keep;
                 encoder.write_frame(&frame)?;
             }
         }

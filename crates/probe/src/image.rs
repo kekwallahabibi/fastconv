@@ -2370,8 +2370,8 @@ fn probe_ico(_file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
 }
 
 fn probe_gif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
-    let mut options = gif::DecodeOptions::new();
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
+    let mut options = fc_gif::DecodeOptions::new();
+    options.set_memory_limit(fc_gif::MemoryLimit::Bytes(
         NonZeroU64::new(MAX_GIF_DECODE_BYTES).unwrap_or(NonZeroU64::MIN),
     ));
     options.skip_frame_decoding(true);
@@ -3896,7 +3896,7 @@ mod tests {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut encoder = gif::Encoder::new(
+        let mut encoder = fc_gif::Encoder::new(
             BufWriter::new(file),
             width,
             height,
@@ -3906,13 +3906,15 @@ mod tests {
         if frames == 0 {
             // An application extension lets `read_info` complete so the
             // zero-frame rejection is exercised at the frame-count check.
-            encoder.set_repeat(gif::Repeat::Infinite).map_err(|err| {
-                in_memory_error(path, format!("failed to write GIF extension: {err}"))
-            })?;
+            encoder
+                .set_repeat(fc_gif::Repeat::Infinite)
+                .map_err(|err| {
+                    in_memory_error(path, format!("failed to write GIF extension: {err}"))
+                })?;
         }
         let palette = vec![0_u8, 0, 0, 255, 255, 255];
         for _ in 0..frames {
-            let frame = gif::Frame::from_palette_pixels(
+            let frame = fc_gif::Frame::from_palette_pixels(
                 width,
                 height,
                 vec![0_u8; usize::from(width) * usize::from(height)],

@@ -677,9 +677,9 @@ pub(crate) fn nv12_to_rgb8(
 
 /// Fast metadata scan of an animated GIF: one track and one packet per frame.
 pub(crate) fn demux_gif_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
-    let mut options = gif::DecodeOptions::new();
+    let mut options = fc_gif::DecodeOptions::new();
     options.skip_frame_decoding(true);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
+    options.set_memory_limit(fc_gif::MemoryLimit::Bytes(
         NonZeroU64::new(ANIM_MEMORY_LIMIT).unwrap_or(NonZeroU64::MIN),
     ));
     let file = File::open(path).map_err(|source| io_error(path, source))?;
@@ -1396,7 +1396,7 @@ type GifFrameFill<'a> = dyn FnMut(&mut [u8]) -> Result<(), PipelineError> + 'a;
 /// RGB8 (flattened) or RGBA8 (transparency preserved).
 ///
 /// Decodes each sub-frame directly into a buffer supplied by `with_frame_buf`
-/// via `next_frame_info` + `read_into_buffer`, so `gif::Decoder` never retains
+/// via `next_frame_info` + `read_into_buffer`, so `fc_gif::Decoder` never retains
 /// an unbudgeted internal `frame.buffer` allocation.
 fn gif_streaming_pixels_impl<W, F>(
     path: &Path,
@@ -1411,9 +1411,9 @@ where
 {
     let preserve_alpha = mode != AnimPixelMode::FlattenedRgb;
     let decoder_limit = ANIM_MEMORY_LIMIT.min(canvas_memory_limit.max(1));
-    let mut options = gif::DecodeOptions::new();
-    options.set_color_output(gif::ColorOutput::RGBA);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
+    let mut options = fc_gif::DecodeOptions::new();
+    options.set_color_output(fc_gif::ColorOutput::RGBA);
+    options.set_memory_limit(fc_gif::MemoryLimit::Bytes(
         NonZeroU64::new(decoder_limit).unwrap_or(NonZeroU64::MIN),
     ));
     let file = File::open(path).map_err(|source| io_error(path, source))?;
@@ -1456,7 +1456,7 @@ where
         let delay = frame_info.delay;
         let frame_buf_len = byte_len(u32::from(frame_info.width), u32::from(frame_info.height), 4)?;
 
-        if disposal == gif::DisposalMethod::Previous {
+        if disposal == fc_gif::DisposalMethod::Previous {
             save_gif_previous_canvas(path, &canvas, canvas_memory_limit, &mut saved)?;
         }
         // `needs_backup` tells the caller to charge a second canvas only for
@@ -1464,7 +1464,7 @@ where
         with_frame_buf(
             canvas_len,
             frame_buf_len,
-            disposal == gif::DisposalMethod::Previous,
+            disposal == fc_gif::DisposalMethod::Previous,
             &mut |frame_buf| {
                 decoder
                     .read_into_buffer(frame_buf)
@@ -1510,7 +1510,7 @@ fn apply_gif_disposal(
     canvas: &mut Vec<u8>,
     width: usize,
     rect: (usize, usize, usize, usize),
-    disposal: gif::DisposalMethod,
+    disposal: fc_gif::DisposalMethod,
     saved: &mut Option<Vec<u8>>,
 ) {
     let (left, top, fw, fh) = rect;
@@ -1520,19 +1520,19 @@ fn apply_gif_disposal(
     let x1 = left.saturating_add(fw).min(width);
     let y1 = top.saturating_add(fh).min(height);
     match disposal {
-        gif::DisposalMethod::Background => {
+        fc_gif::DisposalMethod::Background => {
             for y in y0..y1 {
                 let start = (y * width + x0) * 4;
                 let end = (y * width + x1) * 4;
                 canvas[start..end].fill(0);
             }
         }
-        gif::DisposalMethod::Previous => {
+        fc_gif::DisposalMethod::Previous => {
             if let Some(previous) = saved.take() {
                 *canvas = previous;
             }
         }
-        gif::DisposalMethod::Keep | gif::DisposalMethod::Any => {}
+        fc_gif::DisposalMethod::Keep | fc_gif::DisposalMethod::Any => {}
     }
 }
 
@@ -2962,7 +2962,7 @@ struct AnimJob {
 }
 
 enum PreparedFrame {
-    Gif(gif::Frame<'static>),
+    Gif(fc_gif::Frame<'static>),
     Webp {
         inner: Vec<u8>,
         delay_ms: u32,
@@ -3039,18 +3039,18 @@ fn prepare_frame(
             // GIF stores a one-bit transparency mask; `from_rgba_speed`
             // selects a transparent palette index for zero-alpha pixels.
             let mut rgba = job.rgb;
-            gif::Frame::from_rgba_speed(w, h, &mut rgba, gif_speed(quality))
+            fc_gif::Frame::from_rgba_speed(w, h, &mut rgba, gif_speed(quality))
         } else {
-            gif::Frame::from_rgb_speed(w, h, &job.rgb, gif_speed(quality))
+            fc_gif::Frame::from_rgb_speed(w, h, &job.rgb, gif_speed(quality))
         };
         frame.delay = u16::try_from(job.delay).unwrap_or(u16::MAX);
         // Each RGBA frame is an independent full-canvas snapshot; clearing to
         // background prevents prior opaque pixels from showing through later
         // transparent pixels.
         frame.dispose = if job.info.channels == 4 {
-            gif::DisposalMethod::Background
+            fc_gif::DisposalMethod::Background
         } else {
-            gif::DisposalMethod::Keep
+            fc_gif::DisposalMethod::Keep
         };
         Ok(PreparedFrame::Gif(frame))
     } else {
@@ -4067,7 +4067,7 @@ fn patch_apng_frame_count(
 }
 
 struct AnimationWriters<'a> {
-    gif: Option<gif::Encoder<BufWriter<&'a File>>>,
+    gif: Option<fc_gif::Encoder<BufWriter<&'a File>>>,
     webp: Option<BufWriter<&'a File>>,
     apng: Option<PngWriter<BufWriter<&'a File>>>,
     apng_frames: u64,
@@ -4106,13 +4106,15 @@ fn init_animation_writer<'a>(
     let height = u16::try_from(info.height).unwrap_or(u16::MAX);
     match (format, prepared) {
         (VideoContainerFormat::Gif, PreparedFrame::Gif(_)) => {
-            let mut encoder = gif::Encoder::new(BufWriter::new(file), width, height, &[])
+            let mut encoder = fc_gif::Encoder::new(BufWriter::new(file), width, height, &[])
                 .map_err(|err| encode_error(path, format!("GIF encoder failed: {err}")))?;
             // `Times` counts total plays; the GIF repeat extension counts
             // replays after the first one (`Finite(0)` means play once).
             let repeat = match loop_count {
-                AnimationLoop::Infinite => gif::Repeat::Infinite,
-                AnimationLoop::Times(times) => gif::Repeat::Finite(times.get().saturating_sub(1)),
+                AnimationLoop::Infinite => fc_gif::Repeat::Infinite,
+                AnimationLoop::Times(times) => {
+                    fc_gif::Repeat::Finite(times.get().saturating_sub(1))
+                }
             };
             encoder
                 .set_repeat(repeat)
@@ -4626,27 +4628,30 @@ mod tests {
         let path = dir.join("sub.gif");
         {
             let mut file = create_rw(&path).map_err(|source| io_error(&path, source))?;
-            let mut encoder = gif::Encoder::new(&mut file, 5, 5, &[])
+            let mut encoder = fc_gif::Encoder::new(&mut file, 5, 5, &[])
                 .map_err(|err| encode_error(&path, format!("{err}")))?;
-            let mut put =
-                |rgba: [u8; 4], left: u16, top: u16, delay: u16, dispose: gif::DisposalMethod| {
-                    let mut pixels = rgba.to_vec();
-                    let mut frame = gif::Frame::from_rgba_speed(1, 1, &mut pixels, 1);
-                    frame.left = left;
-                    frame.top = top;
-                    frame.delay = delay;
-                    frame.dispose = dispose;
-                    encoder
-                        .write_frame(&frame)
-                        .map_err(|err| encode_error(&path, format!("{err}")))
-                };
+            let mut put = |rgba: [u8; 4],
+                           left: u16,
+                           top: u16,
+                           delay: u16,
+                           dispose: fc_gif::DisposalMethod| {
+                let mut pixels = rgba.to_vec();
+                let mut frame = fc_gif::Frame::from_rgba_speed(1, 1, &mut pixels, 1);
+                frame.left = left;
+                frame.top = top;
+                frame.delay = delay;
+                frame.dispose = dispose;
+                encoder
+                    .write_frame(&frame)
+                    .map_err(|err| encode_error(&path, format!("{err}")))
+            };
             // Opaque red sub-rect, transparent frame with background disposal,
             // then an opaque green sub-rect that must survive a `Previous` frame.
-            put([255, 0, 0, 255], 1, 1, 0, gif::DisposalMethod::Keep)?;
-            put([0, 0, 0, 0], 1, 1, 2, gif::DisposalMethod::Background)?;
-            put([0, 255, 0, 255], 3, 3, 3, gif::DisposalMethod::Keep)?;
-            put([0, 0, 0, 0], 3, 3, 1, gif::DisposalMethod::Previous)?;
-            put([0, 0, 0, 0], 0, 0, 1, gif::DisposalMethod::Keep)?;
+            put([255, 0, 0, 255], 1, 1, 0, fc_gif::DisposalMethod::Keep)?;
+            put([0, 0, 0, 0], 1, 1, 2, fc_gif::DisposalMethod::Background)?;
+            put([0, 255, 0, 255], 3, 3, 3, fc_gif::DisposalMethod::Keep)?;
+            put([0, 0, 0, 0], 3, 3, 1, fc_gif::DisposalMethod::Previous)?;
+            put([0, 0, 0, 0], 0, 0, 1, fc_gif::DisposalMethod::Keep)?;
         }
         let mut frames = Vec::new();
         decode_gif_frames_streaming_rgb(&path, |frame, rgb| {
@@ -5075,7 +5080,7 @@ mod tests {
             );
             done_tx.send(result).ok();
         });
-        let frame = || PreparedFrame::Gif(gif::Frame::from_rgb_speed(2, 2, &[0_u8; 12], 1));
+        let frame = || PreparedFrame::Gif(fc_gif::Frame::from_rgb_speed(2, 2, &[0_u8; 12], 1));
         for index in [2_usize, 3, 0, 1] {
             ready_tx
                 .send((index, info(2, 2), frame()))

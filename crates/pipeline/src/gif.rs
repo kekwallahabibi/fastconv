@@ -139,9 +139,9 @@ pub(crate) fn decode_gif_slice_into(
     file_bytes: &[u8],
     pixel_buf: &mut Vec<u8>,
 ) -> Result<(u32, u32, DecodedPixelFormat, usize), PipelineError> {
-    let mut options = gif::DecodeOptions::new();
-    options.set_color_output(gif::ColorOutput::RGBA);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
+    let mut options = fc_gif::DecodeOptions::new();
+    options.set_color_output(fc_gif::ColorOutput::RGBA);
+    options.set_memory_limit(fc_gif::MemoryLimit::Bytes(
         NonZeroU64::new(MAX_GIF_DECODE_BYTES).unwrap_or(NonZeroU64::MIN),
     ));
     let mut decoder = options
@@ -288,19 +288,19 @@ pub(crate) fn encode_gif_into(
     let frame = match decoded.format {
         DecodedPixelFormat::L8 => {
             let palette: Vec<u8> = (0_u8..=255).flat_map(|v| [v, v, v]).collect();
-            gif::Frame::from_palette_pixels(w, h, pixels.to_vec(), palette, None)
+            fc_gif::Frame::from_palette_pixels(w, h, pixels.to_vec(), palette, None)
         }
-        DecodedPixelFormat::La8 => gif::Frame::from_grayscale_with_alpha(w, h, pixels),
-        DecodedPixelFormat::Rgb8 => gif::Frame::from_rgb_speed(w, h, pixels, 10),
+        DecodedPixelFormat::La8 => fc_gif::Frame::from_grayscale_with_alpha(w, h, pixels),
+        DecodedPixelFormat::Rgb8 => fc_gif::Frame::from_rgb_speed(w, h, pixels, 10),
         DecodedPixelFormat::Rgba8 => {
             aux_buf.clear();
             aux_buf.extend_from_slice(pixels);
-            gif::Frame::from_rgba_speed(w, h, aux_buf.as_mut_slice(), 10)
+            fc_gif::Frame::from_rgba_speed(w, h, aux_buf.as_mut_slice(), 10)
         }
     };
 
     encoded_buf.clear();
-    let mut encoder = gif::Encoder::new(&mut *encoded_buf, w, h, &[])
+    let mut encoder = fc_gif::Encoder::new(&mut *encoded_buf, w, h, &[])
         .map_err(|err| reason(format!("failed to create GIF encoder: {err}")))?;
     encoder
         .write_frame(&frame)
@@ -466,16 +466,16 @@ mod tests {
     fn sub_rectangle_canvas_decode() -> Result<(), PipelineError> {
         let mut encoded = Vec::new();
         let palette: Vec<u8> = vec![0, 0, 0, 255, 0, 0];
-        let frame = gif::Frame {
+        let frame = fc_gif::Frame {
             left: 1,
             top: 1,
             width: 2,
             height: 2,
             buffer: std::borrow::Cow::Borrowed(&[0, 1, 1, 0]),
             palette: Some(palette),
-            ..gif::Frame::default()
+            ..fc_gif::Frame::default()
         };
-        let mut gif_encoder = gif::Encoder::new(&mut encoded, 4, 4, &[])
+        let mut gif_encoder = fc_gif::Encoder::new(&mut encoded, 4, 4, &[])
             .map_err(|err| decode_error(Path::new("test.gif"), err.to_string()))?;
         gif_encoder
             .write_frame(&frame)
@@ -507,9 +507,9 @@ mod tests {
     fn animated_gif_is_rejected() -> Result<(), PipelineError> {
         let mut encoded = Vec::new();
         {
-            let mut gif_encoder = gif::Encoder::new(&mut encoded, 4, 4, &[])
+            let mut gif_encoder = fc_gif::Encoder::new(&mut encoded, 4, 4, &[])
                 .map_err(|err| decode_error(Path::new("test.gif"), err.to_string()))?;
-            let frame = gif::Frame::from_rgb_speed(4, 4, &[64_u8; 4 * 4 * 3], 10);
+            let frame = fc_gif::Frame::from_rgb_speed(4, 4, &[64_u8; 4 * 4 * 3], 10);
             gif_encoder
                 .write_frame(&frame)
                 .map_err(|err| decode_error(Path::new("test.gif"), err.to_string()))?;
