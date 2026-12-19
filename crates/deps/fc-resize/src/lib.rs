@@ -474,6 +474,66 @@ fn f64_to_i32(value: f64) -> i32 {
     value as i32
 }
 
+/// Exact box membership for one source sample in one output window.
+///
+/// The offset `x` is inside when `-0.5 < x <= 0.5`. Comparing that in
+/// `f64` is not reliable on shared window boundaries: rounding can make
+/// both neighbouring windows accept the same sample. The comparison is
+/// done in integers instead, with
+/// `x = ((2*source + 1) * out - (2*output + 1) * in) / (2 * max(in, out))`.
+fn box_weight(source: u32, output: u32, in_size: u32, out_size: u32) -> f64 {
+    let numerator = i128::from(2 * u64::from(source) + 1) * i128::from(out_size)
+        - i128::from(2 * u64::from(output) + 1) * i128::from(in_size);
+    let span = i128::from(in_size.max(out_size));
+    if numerator + span > 0 && numerator <= span {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Identity table: one full-weight tap per output.
+fn identity_table(in_size: u32) -> CoefficientTable {
+    let len = usize::try_from(in_size).unwrap_or(0);
+    CoefficientTable {
+        starts: (0..=in_size).collect(),
+        source_starts: (0..in_size).collect(),
+        weights: vec![i32::try_from(QUANT).unwrap_or(i32::MAX); len],
+    }
+}
+
+/// Quantizes normalized taps to `i32` fixed point summing to exactly
+/// [`QUANT`].
+///
+/// Rounding residuals are diffused into the next tap so per-tap error does
+/// not accumulate on huge tap counts; the final residual is absorbed by the
+/// largest-|weight| tap.
+fn quantize_taps(taps: &[f64], sum: f64, weights: &mut Vec<i32>) {
+    let weights_start = weights.len();
+    let mut quantized_sum: i64 = 0;
+    let mut largest: usize = 0;
+    let mut largest_abs = -1.0_f64;
+    let mut carried = 0.0_f64;
+    for (position, weight) in taps.iter().enumerate() {
+        let exact = (weight / sum).mul_add(65536.0, carried);
+        let rounded = exact.round();
+        carried = exact - rounded;
+        let quantized = f64_to_i32(rounded);
+        weights.push(quantized);
+        quantized_sum += i64::from(quantized);
+        if weight.abs() > largest_abs {
+            largest_abs = weight.abs();
+            largest = position;
+        }
+    }
+    let correction = QUANT - quantized_sum;
+    if correction != 0 {
+        let index = weights_start + largest;
+        let fixed = i64::from(weights[index]) + correction;
+        weights[index] = i32::try_from(fixed).unwrap_or(i32::MAX);
+    }
+}
+
 /// Builds the flat fixed-point table for one axis.
 ///
 /// Weights are computed in `f64` into one reused transient scratch vector
@@ -495,17 +555,7 @@ fn build_coefficient_table(
     let mut source_starts: Vec<u32> = Vec::with_capacity(out_len);
     let mut weights: Vec<i32> = Vec::new();
     if in_size == out_size {
-        for index in 0..in_size {
-            starts.push(index);
-            source_starts.push(index);
-            weights.push(i32::try_from(QUANT).unwrap_or(i32::MAX));
-        }
-        starts.push(in_size);
-        return Ok(CoefficientTable {
-            starts,
-            source_starts,
-            weights,
-        });
+        return Ok(identity_table(in_size));
     }
     let in_f = f64::from(in_size);
     let out_f = f64::from(out_size);
@@ -513,6 +563,7 @@ fn build_coefficient_table(
     let stretch = scale.max(1.0);
     let radius = filter.support() * stretch;
     let in_i64 = i64::from(in_size);
+    let is_box = matches!(filter, FilterType::Box);
     let mut scratch: Vec<f64> = Vec::new();
     for output in 0..out_size {
         let center = (f64::from(output) + 0.5) * scale - 0.5;
@@ -520,6 +571,12 @@ fn build_coefficient_table(
         let mut last = f64_to_i64((center + 0.5 + radius).ceil());
         first = first.clamp(0, in_i64);
         last = last.clamp(0, in_i64);
+        if is_box {
+            // Widen by one on each side so exact integer membership never
+            // loses a tap to `f64` rounding; zero taps are trimmed below.
+            first = (first - 1).max(0);
+            last = (last + 1).min(in_i64);
+        }
         if first >= last {
             let nearest = f64_to_i64(center.round().clamp(0.0, in_f - 1.0));
             first = nearest;
@@ -527,8 +584,13 @@ fn build_coefficient_table(
         }
         scratch.clear();
         for source in first..last {
-            let source_f = f64::from(u32::try_from(source).unwrap_or(0));
-            scratch.push(kernel(filter, (source_f - center) / stretch));
+            let source_u32 = u32::try_from(source).unwrap_or(0);
+            let weight = if is_box {
+                box_weight(source_u32, output, in_size, out_size)
+            } else {
+                kernel(filter, (f64::from(source_u32) - center) / stretch)
+            };
+            scratch.push(weight);
         }
         // Trim zero-weight edge taps; interior zeros stay inside the
         // contiguous tap range at (quantized) weight zero.
@@ -554,31 +616,7 @@ fn build_coefficient_table(
             weights.push(i32::try_from(QUANT).unwrap_or(i32::MAX));
             continue;
         }
-        let weights_start = weights.len();
-        let mut quantized_sum: i64 = 0;
-        let mut largest: usize = 0;
-        let mut largest_abs = -1.0_f64;
-        // Error diffusion: carry each tap's rounding residual into the next
-        // tap so the per-tap error does not accumulate on huge tap counts.
-        let mut carried = 0.0_f64;
-        for (position, weight) in taps.iter().enumerate() {
-            let exact = (weight / sum).mul_add(65536.0, carried);
-            let rounded = exact.round();
-            carried = exact - rounded;
-            let quantized = f64_to_i32(rounded);
-            weights.push(quantized);
-            quantized_sum += i64::from(quantized);
-            if weight.abs() > largest_abs {
-                largest_abs = weight.abs();
-                largest = position;
-            }
-        }
-        let correction = QUANT - quantized_sum;
-        if correction != 0 {
-            let index = weights_start + largest;
-            let fixed = i64::from(weights[index]) + correction;
-            weights[index] = i32::try_from(fixed).unwrap_or(i32::MAX);
-        }
+        quantize_taps(taps, sum, &mut weights);
     }
     let total = u32::try_from(weights.len()).map_err(|_| overflow())?;
     starts.push(total);
@@ -1287,6 +1325,29 @@ mod tests {
                 .use_alpha(false),
         )?;
         assert_eq!(dst, [128, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn box_shared_boundary_uses_exact_integer_membership() -> Result<(), ResizeError> {
+        // 15 -> 14: source 7 sits on a window boundary whose f64 offset
+        // rounds to just inside both windows. Exact integer membership must
+        // give it to exactly one output (the right-inclusive left window).
+        let mut src = [0_u8; 15];
+        src[7] = 255;
+        let dst = resize_bytes(
+            &src,
+            15,
+            1,
+            PixelType::U8,
+            14,
+            1,
+            ResizeOptions::new()
+                .resize_alg(convolution(FilterType::Box))
+                .use_alpha(false),
+        )?;
+        assert_eq!(dst[6], 128);
+        assert_eq!(dst[7], 0);
         Ok(())
     }
 
