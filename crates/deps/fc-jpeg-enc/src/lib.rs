@@ -23,10 +23,11 @@ pub enum ColorType {
     Rgb,
     /// Red/green/blue/alpha samples; alpha is ignored, colour as `Rgb`.
     Rgba,
-    /// Cyan/magenta/yellow/black samples, stored as-is (`Adobe` transform 0).
+    /// Cyan/magenta/yellow/black samples, stored inverted (`Adobe`
+    /// transform 0), the convention decoders expect for `CMYK` JPEG.
     Cmyk,
-    /// `CMYK` samples; `CMY` is inverted to `RGB` and converted to
-    /// `YCbCr`, `K` is kept (`Adobe` transform 2, `YCCK`).
+    /// `CMYK` samples; `CMY` is treated as `RGB` and converted to `YCbCr`,
+    /// `K` is inverted (`Adobe` transform 2, `YCCK`).
     CmykAsYcck,
 }
 
@@ -1209,11 +1210,7 @@ impl<W: Write> Encoder<W> {
             .try_reserve_exact(ncomp)
             .map_err(|_| allocation_failure())?;
         for _ in 0..ncomp {
-            let mut plane = Vec::new();
-            plane
-                .try_reserve_exact(pixels)
-                .map_err(|_| allocation_failure())?;
-            planes.push(plane);
+            planes.push(Vec::new());
         }
         let mut buffers: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let row_len = usize::from(width);
@@ -1227,6 +1224,12 @@ impl<W: Write> Encoder<W> {
                 if row.len() < row_len {
                     return Err(Error::InvalidBufferLength);
                 }
+                // Reserve per delivered row, not from the declared size: a
+                // buffer that lies about its dimensions cannot force a
+                // multi-gigabyte reservation before the first row arrives.
+                plane
+                    .try_reserve(row_len)
+                    .map_err(|_| allocation_failure())?;
                 plane.extend_from_slice(&row[..row_len]);
             }
         }
@@ -1424,7 +1427,7 @@ fn planes_from_interleaved(
             ];
             for (idx, px) in data.as_chunks::<4>().0.iter().enumerate() {
                 for (plane, &value) in planes.iter_mut().zip(px.iter()) {
-                    plane[idx] = value;
+                    plane[idx] = 255 - value;
                 }
             }
             (planes, ScanKind::Cmyk)
@@ -1437,11 +1440,11 @@ fn planes_from_interleaved(
                 vec![0_u8; pixels],
             ];
             for (idx, px) in data.as_chunks::<4>().0.iter().enumerate() {
-                let (y, cb, cr) = rgb_to_ycbcr(255 - px[0], 255 - px[1], 255 - px[2]);
+                let (y, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
                 planes[0][idx] = y;
                 planes[1][idx] = cb;
                 planes[2][idx] = cr;
-                planes[3][idx] = px[3];
+                planes[3][idx] = 255 - px[3];
             }
             (planes, ScanKind::Ycck)
         }
@@ -1702,6 +1705,23 @@ mod tests {
         assert_eq!(table.codes[0], 0);
         assert_eq!(table.lens[1], 2);
         assert_eq!(table.codes[1], 0b10);
+    }
+
+    #[test]
+    fn cmyk_and_ycck_use_the_adobe_sample_convention() {
+        let px = [11_u8, 7, 200, 30];
+        let (planes, kind) = super::planes_from_interleaved(&px, 1, 1, ColorType::Cmyk);
+        assert_eq!(kind, super::ScanKind::Cmyk);
+        for (plane, &value) in planes.iter().zip(px.iter()) {
+            assert_eq!(plane, &[255 - value]);
+        }
+        let (planes, kind) = super::planes_from_interleaved(&px, 1, 1, ColorType::CmykAsYcck);
+        assert_eq!(kind, super::ScanKind::Ycck);
+        let (y, cb, cr) = super::rgb_to_ycbcr(px[0], px[1], px[2]);
+        assert_eq!(&planes[0], &[y]);
+        assert_eq!(&planes[1], &[cb]);
+        assert_eq!(&planes[2], &[cr]);
+        assert_eq!(&planes[3], &[255 - px[3]]);
     }
 
     #[test]
