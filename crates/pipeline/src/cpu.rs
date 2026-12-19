@@ -10,6 +10,10 @@ use fastconv_domain::{
     ImageBatchPlan, ImageCompression, ImageConversionReport, ImageQuality, ResourceBudget,
     TiffCompression,
 };
+use fc_jpeg_enc::{
+    ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, ImageBuffer,
+    JpegColorType as PlanarColorType, SamplingFactor,
+};
 #[cfg(feature = "img-tiff")]
 use fc_tiff::encoder::{
     Compression as TiffEncoderCompression, DeflateLevel, TiffEncoder, colortype,
@@ -20,10 +24,6 @@ use fc_tiff::tags::{ExtraSamples, Predictor, Tag};
 use jixel::{
     EncodeConfig, EncodeError as JixelEncodeError, Speed, distance_from_quality, encode_image,
     encode_image_gray, encode_image_gray_alpha, encode_image_with_alpha,
-};
-use jpeg_encoder::{
-    ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, ImageBuffer,
-    JpegColorType as PlanarColorType, SamplingFactor,
 };
 use yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
@@ -1361,7 +1361,7 @@ fn encode_webp_into(
     })
 }
 
-/// `jpeg_encoder::ImageBuffer` adapter converting one RGB(A) row at a time with
+/// `fc_jpeg_enc::ImageBuffer` adapter converting one RGB(A) row at a time with
 /// the SIMD yuv BT.601 full-range RGB→YCbCr path. Scratch planes are allocated
 /// once and reused; the encoder only needs the visible width per row.
 struct SimdJpegBuffer<'a> {
@@ -2594,7 +2594,7 @@ mod tests {
     fn simd_jpeg_buffer_matches_builtin_encoder() -> Result<(), Box<dyn std::error::Error>> {
         use super::SimdJpegBuffer;
         use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
-        use jpeg_encoder::{
+        use fc_jpeg_enc::{
             ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder,
             SamplingFactor,
         };

@@ -3191,7 +3191,7 @@ mod tests {
         BenchmarkMetrics, BenchmarkSample, CpuInfo, HostHardware, ImageInputFormat, MediaKind,
         PeakMemory, SimdLevel, WorkloadUnit,
     };
-    use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
+    use fc_jpeg_enc::{ColorType as JpegColorType, Encoder as JpegEncoder};
     use std::env;
     use std::fs::{self, File};
     use std::io::BufWriter;
