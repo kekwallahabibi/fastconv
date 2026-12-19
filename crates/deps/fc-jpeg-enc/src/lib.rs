@@ -38,9 +38,11 @@ pub enum JpegColorType {
     Luma,
     /// `Y`, `Cb`, `Cr` planes at full resolution.
     Ycbcr,
-    /// `C`, `M`, `Y`, `K` planes at full resolution.
+    /// `C`, `M`, `Y`, `K` planes at full resolution, already in the Adobe
+    /// storage convention (samples inverted).
     Cmyk,
-    /// `Y`, `Cb`, `Cr`, `K` planes at full resolution.
+    /// `Y`, `Cb`, `Cr`, `K` planes at full resolution; `YCbCr` computed from
+    /// conventional `CMY` and `K` already inverted.
     Ycck,
 }
 
@@ -96,6 +98,11 @@ pub enum ChromaSubsamplingMethod {
 /// The encoder clears `buffers` and calls [`fill_buffers`](ImageBuffer::fill_buffers)
 /// once per row `y = 0..height`; implementations append that row's samples
 /// at full resolution (the encoder subsamples chroma itself).
+///
+/// Samples are written unchanged, so a `CMYK` source must already be in the
+/// Adobe storage convention (inverted) and a `YCCK` source must already hold
+/// `YCbCr` from conventional `CMY` plus an inverted `K` plane, exactly as a
+/// decoder expects them.
 pub trait ImageBuffer {
     /// Planar colour type of the buffers.
     fn get_jpeg_color_type(&self) -> JpegColorType;
@@ -429,19 +436,22 @@ fn rgb_to_ycbcr(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
 }
 
 fn subsample(
-    plane: &[u8],
+    plane: Vec<u8>,
     width: usize,
     height: usize,
     step_x: usize,
     step_y: usize,
     method: ChromaSubsamplingMethod,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     if step_x == 1 && step_y == 1 {
-        return plane.to_vec();
+        return Ok(plane);
     }
     let out_w = div_ceil(width, step_x);
     let out_h = div_ceil(height, step_y);
-    let mut out = vec![0_u8; out_w * out_h];
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_w * out_h)
+        .map_err(|_| allocation_failure())?;
+    out.resize(out_w * out_h, 0_u8);
     for sy in 0..out_h {
         for sx in 0..out_w {
             let value = match method {
@@ -466,7 +476,7 @@ fn subsample(
             out[sy * out_w + sx] = value;
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1125,7 +1135,8 @@ impl<W: Write> Encoder<W> {
     }
 
     /// Set the chroma sampling factor (default: `4:2:0` below quality 90,
-    /// `4:4:4` at quality 90 and above; luma/`CMYK` stay `1x1`).
+    /// `4:4:4` at quality 90 and above). Luma and `CMYK` stay `1x1`; `YCCK`
+    /// applies it to `Y` and `K` with chroma at `1x1`.
     pub fn set_sampling_factor(&mut self, factor: SamplingFactor) {
         self.sampling_factor = Some(factor);
     }
@@ -1174,8 +1185,8 @@ impl<W: Write> Encoder<W> {
         if data.len() != expected {
             return Err(Error::InvalidBufferLength);
         }
-        let (planes, kind) = planes_from_interleaved(data, width, height, color);
-        let prepared = self.prepare(&planes, width, height, kind);
+        let (planes, kind) = planes_from_interleaved(data, width, height, color)?;
+        let prepared = self.prepare(planes, width, height, kind)?;
         self.encode_prepared(&prepared)
     }
 
@@ -1233,17 +1244,17 @@ impl<W: Write> Encoder<W> {
                 plane.extend_from_slice(&row[..row_len]);
             }
         }
-        let prepared = self.prepare(&planes, width, height, kind);
+        let prepared = self.prepare(planes, width, height, kind)?;
         self.encode_prepared(&prepared)
     }
 
     fn prepare(
         &self,
-        planes_full: &[Vec<u8>],
+        planes_full: Vec<Vec<u8>>,
         width: u16,
         height: u16,
         kind: ScanKind,
-    ) -> Prepared {
+    ) -> Result<Prepared, Error> {
         let width_usize = usize::from(width);
         let height_usize = usize::from(height);
         let factor = self.sampling_factor.unwrap_or(if self.quality < 90 {
@@ -1259,10 +1270,19 @@ impl<W: Write> Encoder<W> {
                 samplings.push((1, 1));
                 samplings.push((1, 1));
             }
-            ScanKind::Cmyk | ScanKind::Ycck => {
+            // CMYK writes `K` at 1x1 (the sampling override does not apply),
+            // while YCCK follows the pinned encoder: the factor on `Y` and
+            // `K`, chroma always 1x1.
+            ScanKind::Cmyk => {
                 for _ in 0..4 {
                     samplings.push((1, 1));
                 }
+            }
+            ScanKind::Ycck => {
+                samplings.push(factor.luma_sampling());
+                samplings.push((1, 1));
+                samplings.push((1, 1));
+                samplings.push(factor.luma_sampling());
             }
         }
         let h_max = samplings
@@ -1278,7 +1298,7 @@ impl<W: Write> Encoder<W> {
         let mut components = Vec::with_capacity(samplings.len());
         let mut planes = Vec::with_capacity(samplings.len());
         let mut plane_dims = Vec::with_capacity(samplings.len());
-        for (idx, &(h, v)) in samplings.iter().enumerate() {
+        for (idx, (&(h, v), plane)) in samplings.iter().zip(planes_full).enumerate() {
             let (quant_table, dc_table, ac_table) = component_tables(kind, idx);
             components.push(Component {
                 id: usize_to_u8(idx + 1),
@@ -1295,13 +1315,13 @@ impl<W: Write> Encoder<W> {
                 div_ceil(height_usize, step_y),
             ));
             planes.push(subsample(
-                &planes_full[idx],
+                plane,
                 width_usize,
                 height_usize,
                 step_x,
                 step_y,
                 self.chroma_method,
-            ));
+            )?);
         }
         let mcus_x = div_ceil(width_usize, h_max * 8);
         let mcus_y = div_ceil(height_usize, v_max * 8);
@@ -1309,7 +1329,7 @@ impl<W: Write> Encoder<W> {
             .iter()
             .map(|c| usize::from(c.h) * usize::from(c.v))
             .sum();
-        Prepared {
+        Ok(Prepared {
             width16: width,
             height16: height,
             kind,
@@ -1324,7 +1344,7 @@ impl<W: Write> Encoder<W> {
             mcus_y,
             blocks_per_mcu,
             total_mcus: mcus_x * mcus_y,
-        }
+        })
     }
 
     fn encode_prepared(&self, prep: &Prepared) -> Result<(), Error> {
@@ -1394,22 +1414,42 @@ const fn component_tables(kind: ScanKind, idx: usize) -> (usize, usize, usize) {
     }
 }
 
+fn zeroed_plane(len: usize) -> Result<Vec<u8>, Error> {
+    let mut plane = Vec::new();
+    plane
+        .try_reserve_exact(len)
+        .map_err(|_| allocation_failure())?;
+    plane.resize(len, 0_u8);
+    Ok(plane)
+}
+
 fn planes_from_interleaved(
     data: &[u8],
     width: u16,
     height: u16,
     color: ColorType,
-) -> (Vec<Vec<u8>>, ScanKind) {
+) -> Result<(Vec<Vec<u8>>, ScanKind), Error> {
     let pixels = usize::from(width) * usize::from(height);
-    match color {
-        ColorType::Luma => (vec![data.to_vec()], ScanKind::Luma),
+    let planes = match color {
+        ColorType::Luma => {
+            let mut plane = Vec::new();
+            plane
+                .try_reserve_exact(data.len())
+                .map_err(|_| allocation_failure())?;
+            plane.extend_from_slice(data);
+            (vec![plane], ScanKind::Luma)
+        }
         ColorType::Rgb | ColorType::Rgba => {
             let bpp = if matches!(color, ColorType::Rgb) {
                 3
             } else {
                 4
             };
-            let mut planes = vec![vec![0_u8; pixels], vec![0_u8; pixels], vec![0_u8; pixels]];
+            let mut planes = vec![
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
+            ];
             for (idx, px) in data.chunks_exact(bpp).enumerate() {
                 let (y, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
                 planes[0][idx] = y;
@@ -1420,10 +1460,10 @@ fn planes_from_interleaved(
         }
         ColorType::Cmyk => {
             let mut planes = vec![
-                vec![0_u8; pixels],
-                vec![0_u8; pixels],
-                vec![0_u8; pixels],
-                vec![0_u8; pixels],
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
             ];
             for (idx, px) in data.as_chunks::<4>().0.iter().enumerate() {
                 for (plane, &value) in planes.iter_mut().zip(px.iter()) {
@@ -1434,10 +1474,10 @@ fn planes_from_interleaved(
         }
         ColorType::CmykAsYcck => {
             let mut planes = vec![
-                vec![0_u8; pixels],
-                vec![0_u8; pixels],
-                vec![0_u8; pixels],
-                vec![0_u8; pixels],
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
+                zeroed_plane(pixels)?,
             ];
             for (idx, px) in data.as_chunks::<4>().0.iter().enumerate() {
                 let (y, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
@@ -1448,7 +1488,8 @@ fn planes_from_interleaved(
             }
             (planes, ScanKind::Ycck)
         }
-    }
+    };
+    Ok(planes)
 }
 
 #[cfg(test)]
@@ -1708,20 +1749,53 @@ mod tests {
     }
 
     #[test]
-    fn cmyk_and_ycck_use_the_adobe_sample_convention() {
+    fn ycck_sampling_override_reaches_sof0() -> Result<(), Box<dyn std::error::Error>> {
+        let pixels = gradient(16, 16, 4);
+        let mut out = Vec::new();
+        let mut enc = Encoder::new(&mut out, 80);
+        enc.set_sampling_factor(SamplingFactor::F_2_2);
+        enc.encode(&pixels, 16, 16, ColorType::CmykAsYcck)?;
+        let sof = out
+            .windows(2)
+            .position(|w| w == [0xff, 0xc0])
+            .ok_or("missing SOF0")?;
+        assert_eq!(out[sof + 9], 4);
+        let sampling = |i: usize| out[sof + 11 + i * 3];
+        assert_eq!(sampling(0), 0x22, "Y follows the override");
+        assert_eq!(sampling(1), 0x11, "Cb stays 1x1");
+        assert_eq!(sampling(2), 0x11, "Cr stays 1x1");
+        assert_eq!(sampling(3), 0x22, "K follows the override");
+
+        let mut cmyk = Vec::new();
+        let mut enc = Encoder::new(&mut cmyk, 80);
+        enc.set_sampling_factor(SamplingFactor::F_2_2);
+        enc.encode(&pixels, 16, 16, ColorType::Cmyk)?;
+        let sof = cmyk
+            .windows(2)
+            .position(|w| w == [0xff, 0xc0])
+            .ok_or("missing SOF0")?;
+        for i in 0..4 {
+            assert_eq!(cmyk[sof + 11 + i * 3], 0x11, "CMYK stays 1x1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cmyk_and_ycck_use_the_adobe_sample_convention() -> Result<(), super::Error> {
         let px = [11_u8, 7, 200, 30];
-        let (planes, kind) = super::planes_from_interleaved(&px, 1, 1, ColorType::Cmyk);
+        let (planes, kind) = super::planes_from_interleaved(&px, 1, 1, ColorType::Cmyk)?;
         assert_eq!(kind, super::ScanKind::Cmyk);
         for (plane, &value) in planes.iter().zip(px.iter()) {
             assert_eq!(plane, &[255 - value]);
         }
-        let (planes, kind) = super::planes_from_interleaved(&px, 1, 1, ColorType::CmykAsYcck);
+        let (planes, kind) = super::planes_from_interleaved(&px, 1, 1, ColorType::CmykAsYcck)?;
         assert_eq!(kind, super::ScanKind::Ycck);
         let (y, cb, cr) = super::rgb_to_ycbcr(px[0], px[1], px[2]);
         assert_eq!(&planes[0], &[y]);
         assert_eq!(&planes[1], &[cb]);
         assert_eq!(&planes[2], &[cr]);
         assert_eq!(&planes[3], &[255 - px[3]]);
+        Ok(())
     }
 
     #[test]

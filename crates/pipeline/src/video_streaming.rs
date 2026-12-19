@@ -1817,10 +1817,18 @@ impl CpuVideoStreamEncoder {
                     .checked_mul(h)
                     .and_then(|count| count.checked_mul(3))
                     .ok_or_else(|| encode_error(&self.path, "MJPEG RGB buffer length overflow"))?;
+                // The encoder materializes three full-resolution planes and,
+                // at 4:2:0, keeps a quarter-size chroma pair alive while
+                // subsampling: charge 1.5 RGB buffers on top of the RGB
+                // scratch, the packet cap and the source frame.
+                let encoder_planes = u64::try_from(rgb_len)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(u64::try_from(rgb_len / 2).unwrap_or(u64::MAX));
                 let working = u64::try_from(rgb_len)
                     .unwrap_or(u64::MAX)
                     .saturating_add(u64::try_from(MJPEG_PACKET_CAP).unwrap_or(u64::MAX))
-                    .saturating_add(geometry.frame_bytes);
+                    .saturating_add(geometry.frame_bytes)
+                    .saturating_add(encoder_planes);
                 // Admit the RGB scratch before reserving it: a rejected cap
                 // must never allocate a full-size MJPEG plane.
                 let slots = self.admit_slots(geometry, working, &self.path)?;
