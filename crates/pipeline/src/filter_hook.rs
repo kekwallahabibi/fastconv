@@ -205,6 +205,12 @@ pub trait SpatialFilter: Send + Sync {
 
     /// Filters planar YUV420 into `dst` (a reusable worker destination).
     ///
+    /// `dst` is reusable storage: when the resolved output fits its retained
+    /// capacity, implementations must resize the existing planes in place
+    /// instead of replacing them with fresh allocations. The streaming budget
+    /// relies on that to charge the retained destination once rather than
+    /// retained plus growth.
+    ///
     /// # Errors
     ///
     /// Returns [`PipelineError::SpatialFilterFailed`] when the input is not
