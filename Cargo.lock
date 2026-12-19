@@ -511,6 +511,7 @@ dependencies = [
  "fc-gif",
  "fc-ico",
  "fc-jpeg-dec",
+ "fc-jpeg-enc",
  "fc-ogg",
  "fc-png",
  "fc-tiff",
@@ -518,7 +519,6 @@ dependencies = [
  "flacenc",
  "heifer",
  "jixel",
- "jpeg-encoder",
  "jxl",
  "jxl-encoder",
  "nvidia-video-codec-sdk",
@@ -549,10 +549,10 @@ dependencies = [
  "fc-gif",
  "fc-ico",
  "fc-jpeg-dec",
+ "fc-jpeg-enc",
  "fc-png",
  "fc-tiff",
  "heifer",
- "jpeg-encoder",
  "jxl",
  "opus-pure",
  "rav1e",
@@ -588,8 +588,12 @@ dependencies = [
 name = "fc-jpeg-dec"
 version = "0.1.0"
 dependencies = [
- "jpeg-encoder",
+ "fc-jpeg-enc",
 ]
+
+[[package]]
+name = "fc-jpeg-enc"
+version = "0.1.0"
 
 [[package]]
 name = "fc-lzw"
@@ -825,12 +829,6 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
-
-[[package]]
-name = "jpeg-encoder"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "jxl"
@@ -2392,9 +2390,9 @@ dependencies = [
  "fastconv-domain",
  "fastconv-probe",
  "fc-jpeg-dec",
+ "fc-jpeg-enc",
  "fc-png",
  "fc-wav",
- "jpeg-encoder",
  "symphonia",
  "zenwebp",
 ]

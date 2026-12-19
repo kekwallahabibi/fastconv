@@ -19,6 +19,7 @@ members = [
     "crates/deps/fc-ico",
     "crates/deps/fc-resize",
     "crates/deps/fc-jpeg-dec",
+    "crates/deps/fc-jpeg-enc",
     "xtask",
 ]
 
@@ -50,7 +51,7 @@ flacenc = { version = "0.5.1", default-features = false }
 # No `encoder` feature here: `img-heic-dec` pulls heifer without the HEVC
 # encoder; `img-heic-enc` opts into `heifer/encoder` explicitly.
 heifer = { version = "0.10.2", default-features = false }
-jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
 # JPEG XL decode is the pure-Rust `jxl` (jxl-rs) port; encode is the pure-Rust
 # Decode keeps AVX2/SSE4.2/NEON at full speed; drop unused AVX-512/WASM SIMD.
 jxl = { version = "0.8.0", default-features = false, features = ["avx", "sse42", "neon"] }
@@ -109,7 +110,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
-[profile.release-mobile.package.jpeg-encoder]
+[profile.release-mobile.package.fc-jpeg-enc]
 opt-level = 3
 [profile.release-mobile.package.fc-png]
 opt-level = 3
@@ -218,7 +219,7 @@ opt-level = 3
 [profile.dev.package.fc-jpeg-dec]
 opt-level = 3
 
-[profile.dev.package.jpeg-encoder]
+[profile.dev.package.fc-jpeg-enc]
 opt-level = 3
 
 [profile.dev.package.jxl]

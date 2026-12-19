@@ -705,7 +705,7 @@ const fn default_lossy() -> ImageCompression {
     }
 }
 
-/// `jpeg-encoder 0.7.1` downsamples chroma below quality 90 and uses 4:4:4 above it.
+/// `fc-jpeg-enc` downsamples chroma below quality 90 and uses 4:4:4 above it.
 const fn default_jpeg_chroma(quality: ImageQuality) -> ChromaSubsampling {
     if quality.get() < 90 {
         ChromaSubsampling::Yuv420
@@ -2424,7 +2424,7 @@ mod tests {
             );
         }
 
-        // jpeg-encoder 0.7.1 switches from 4:2:0 to 4:4:4 at quality 90.
+        // fc-jpeg-enc switches from 4:2:0 to 4:4:4 at quality 90.
         assert_eq!(
             ImageExecutionMode::resolve_cpu(
                 ImageOutputFormat::Jpeg,

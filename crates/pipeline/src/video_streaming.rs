@@ -52,7 +52,7 @@ use crate::video_container::US_TIMESCALE;
 pub(crate) const STREAMING_VIDEO_MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Headroom reserved for codec-internal state that has no published estimator
-/// (`rav1e`, `rusty_vp9`, `jpeg-encoder`). Keeping this explicit makes the cap
+/// (`rav1e`, `rusty_vp9`, `fc-jpeg-enc`). Keeping this explicit makes the cap
 /// check reproducible instead of relying on luck. Four megabytes is enough for
 /// their scratch buffers without falsely rejecting tight-cap streams.
 #[cfg(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc"))]
@@ -771,14 +771,14 @@ impl SerialCodec {
                     encode_error(path, format!("MJPEG YUV→RGB conversion failed: {err}"))
                 })?;
                 let mut jpeg = Vec::new();
-                let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, *quality);
-                encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+                let mut encoder = fc_jpeg_enc::Encoder::new(&mut jpeg, *quality);
+                encoder.set_sampling_factor(fc_jpeg_enc::SamplingFactor::F_2_2);
                 encoder
                     .encode(
                         &rgb[..rgb_len],
                         *width16,
                         *height16,
-                        jpeg_encoder::ColorType::Rgb,
+                        fc_jpeg_enc::ColorType::Rgb,
                     )
                     .map_err(|err| encode_error(path, format!("MJPEG encode failed: {err}")))?;
                 if jpeg.len() > MJPEG_PACKET_CAP {

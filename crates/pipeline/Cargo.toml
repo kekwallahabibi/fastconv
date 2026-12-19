@@ -81,7 +81,7 @@ containr.workspace = true
 flacenc = { workspace = true, features = ["par"] }
 heifer = { workspace = true, optional = true }
 fc-wav.workspace = true
-jpeg-encoder.workspace = true
+fc-jpeg-enc.workspace = true
 jxl = { workspace = true, optional = true }
 jxl-encoder = { workspace = true, optional = true }
 jixel = { workspace = true, optional = true }

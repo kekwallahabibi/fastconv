@@ -115,7 +115,7 @@ fn video_containers() -> Vec<&'static str> {
 }
 
 fn video_decode_codecs() -> Vec<&'static str> {
-    // MJPEG is the one video codec with no feature gate: `jpeg-encoder` and the
+    // MJPEG is the one video codec with no feature gate: `fc-jpeg-enc` and the
     // in-tree JPEG decoder are unconditional dependencies.
     let mut codecs = vec!["mjpeg"];
     if cfg!(feature = "video-cpu-h264-dec") {
