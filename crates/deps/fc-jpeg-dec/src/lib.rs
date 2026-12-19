@@ -12,11 +12,9 @@
 //! `input_colorspace` reports `Luma` for one component. For three
 //! components, explicit `R,G,B` component ids (or an Adobe transform of
 //! 0) mean raw RGB; everything else is JFIF YCbCr (BT.601 full range).
-//! For four components, explicit `C,M,Y,K` ids mean CMYK, explicit
-//! `Y,C,C,K` ids or an Adobe transform of 2 mean YCCK, an Adobe transform
-//! of 0 means CMYK, and the fallback is YCCK (the libjpeg convention).
-//! Explicit component-id sets take precedence over the Adobe transform
-//! byte when both are present and disagree.
+//! For four components, an Adobe transform of 2 or explicit `Y,C,C,K`
+//! ids mean YCCK; explicit `C,M,Y,K` ids, an Adobe transform of 0, and
+//! the no-marker fallback are all CMYK (the libjpeg convention).
 //!
 //! Adobe CMYK/YCCK samples are stored inverted (`255 - value`); when an
 //! APP14 marker with transform 0 or 2 is present the samples are inverted

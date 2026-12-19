@@ -20,11 +20,16 @@ const ZIGZAG: [usize; 64] = [
 ];
 
 /// Inverse of [`ZIGZAG`]: `INV_ZIGZAG[raster]` is the zigzag position.
-const INV_ZIGZAG: [usize; 64] = [
-    0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11,
-    18, 24, 31, 40, 44, 57, 10, 19, 23, 32, 39, 45, 56, 58, 20, 22, 33, 38, 46, 55, 59, 60, 21, 34,
-    37, 47, 54, 61, 62, 35, 36, 48, 53, 63, 49, 50, 51, 52,
-];
+/// Derived at compile time so the two tables can never drift apart.
+const INV_ZIGZAG: [usize; 64] = {
+    let mut inverse = [0_usize; 64];
+    let mut k = 0;
+    while k < ZIGZAG.len() {
+        inverse[ZIGZAG[k]] = k;
+        k += 1;
+    }
+    inverse
+};
 
 fn format_err(reason: &'static str) -> Error {
     Error::Format(reason)
@@ -651,14 +656,12 @@ fn input_colorspace(frame: &Frame, adobe_transform: Option<u8>) -> ColorSpace {
             }
         }
         4 => {
-            if ids == *b"CMYK" {
-                ColorSpace::CMYK
-            } else if ids == *b"YCCK" || adobe_transform == Some(2) {
+            if ids == *b"YCCK" || adobe_transform == Some(2) {
                 ColorSpace::YCCK
-            } else if adobe_transform == Some(0) {
-                ColorSpace::CMYK
             } else {
-                ColorSpace::YCCK
+                // Explicit CMYK ids, an Adobe transform of 0, or no APP14 at
+                // all: libjpeg assumes plain CMYK here.
+                ColorSpace::CMYK
             }
         }
         _ => ColorSpace::YCbCr,
@@ -1729,4 +1732,20 @@ fn finish_decode(
     idct_components(&mut frame, tables)?;
     convert_pixels(&frame, input, output, adobe_transform, out_slice)?;
     Ok((allocated, info, input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INV_ZIGZAG, ZIGZAG};
+
+    #[test]
+    fn zigzag_tables_are_exact_inverses() {
+        let mut seen = [false; 64];
+        for (position, &raster) in ZIGZAG.iter().enumerate() {
+            assert!(!seen[raster], "ZIGZAG is not a permutation at {raster}");
+            seen[raster] = true;
+            assert_eq!(INV_ZIGZAG[raster], position);
+        }
+        assert!(seen.iter().all(|&hit| hit));
+    }
 }

@@ -330,3 +330,40 @@ fn decode_into_rejects_short_buffer() -> TestResult {
     assert!(decoder.decode_into(&mut short).is_err());
     Ok(())
 }
+
+/// Remove every APP14 segment, to exercise the no-Adobe colour defaults.
+fn removed_adobe(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if index + 4 <= bytes.len() && bytes[index..].starts_with(&[0xFF, 0xEE]) {
+            let len = usize::from(u16::from_be_bytes([bytes[index + 2], bytes[index + 3]]));
+            index += 2 + len;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Four-component JPEGs without an Adobe APP14 marker are plain CMYK
+/// (the libjpeg convention), not YCCK.
+#[test]
+fn four_component_without_app14_defaults_to_cmyk() -> TestResult {
+    let mut pixels = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16_u32 {
+        for x in 0..16_u32 {
+            pixels.extend_from_slice(&[byte(x * 9), byte(y * 7), byte(x + y), 0]);
+        }
+    }
+    let bytes = encode_with(&pixels, SIZE, SIZE, ColorType::Cmyk, false)?;
+    let stripped = removed_adobe(&bytes);
+    assert!(stripped.len() < bytes.len(), "fixture must carry an APP14");
+    let mut decoder = JpegDecoder::new(stripped.as_slice());
+    decoder.decode_headers()?;
+    assert_eq!(decoder.input_colorspace(), Some(ColorSpace::CMYK));
+    let rgb = decode_rgb(&stripped)?;
+    assert_eq!(rgb.len(), 16 * 16 * 3);
+    Ok(())
+}
