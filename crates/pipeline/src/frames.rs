@@ -1635,7 +1635,7 @@ fn decode_animation<O: ExecutionObserver>(
                 crate::video_anim::ANIM_MEMORY_LIMIT,
             )?;
             let grid_still = {
-                let parser = zenavif_parse::AvifParser::from_bytes(&bytes).map_err(|err| {
+                let parser = fc_avif_parse::AvifParser::from_bytes(&bytes).map_err(|err| {
                     PipelineError::DecodeFailed {
                         path: source.to_path_buf(),
                         reason: format!("invalid AVIF container: {err}"),

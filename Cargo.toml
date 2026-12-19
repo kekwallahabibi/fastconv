@@ -20,6 +20,7 @@ members = [
     "crates/deps/fc-resize",
     "crates/deps/fc-jpeg-dec",
     "crates/deps/fc-jpeg-enc",
+    "crates/deps/fc-avif-parse",
     "xtask",
 ]
 
@@ -44,6 +45,7 @@ fc-avif-mux = { path = "crates/deps/fc-avif-mux" }
 fc-ico = { path = "crates/deps/fc-ico" }
 fc-resize = { path = "crates/deps/fc-resize" }
 fc-jpeg-dec = { path = "crates/deps/fc-jpeg-dec" }
+fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
@@ -78,9 +80,10 @@ rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threa
 rusty_aac = "2.3.0"
 rusty_mp3 = "1.2.2"
 # AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
-# (AGPL-3.0-only OR LicenseRef-Imazen-Commercial); zenavif-parse parses ISOBMFF boxes (MPL-2.0).
+# (AGPL-3.0-only OR LicenseRef-Imazen-Commercial). ISOBMFF/AVIF parsing is the
+# in-tree `fc-avif-parse` leaf crate above; the `zenavif` crate still pulls the
+# external `zenavif-parse` transitively until its own queue entry replaces it.
 zenavif = "0.1.6"
-zenavif-parse = "0.6.2"
 # `aiff`/`alac` are NOT enabled here: the `audio-aiff`/`audio-alac` features
 # in each crate turn on `symphonia/aiff` and `symphonia/alac` individually.
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "flac", "vorbis", "mp3", "ogg", "aac", "isomp4", "id3v2"] }
@@ -113,6 +116,8 @@ opt-level = 3
 [profile.release-mobile.package.fc-jpeg-enc]
 opt-level = 3
 [profile.release-mobile.package.fc-png]
+opt-level = 3
+[profile.release-mobile.package.fc-avif-parse]
 opt-level = 3
 [profile.release-mobile.package.fdeflate]
 opt-level = 3
@@ -205,6 +210,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-png]
+opt-level = 3
+
+[profile.dev.package.fc-avif-parse]
 opt-level = 3
 
 [profile.dev.package.fdeflate]

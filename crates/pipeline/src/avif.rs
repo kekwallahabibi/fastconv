@@ -857,20 +857,16 @@ pub(crate) fn decode_avif_slice_into(
     file_bytes: &[u8],
     pixel_buf: &mut Vec<u8>,
 ) -> Result<(u32, u32, DecodedPixelFormat, usize), PipelineError> {
-    let parse_config = zenavif_parse::DecodeConfig::default()
+    let parse_config = fc_avif_parse::DecodeConfig::default()
         .lenient(true)
         .with_peak_memory_limit(512 * 1024 * 1024)
         .with_total_megapixels_limit(128);
-    let parser = zenavif_parse::AvifParser::from_bytes_with_config(
-        file_bytes,
-        &parse_config,
-        &zenavif_parse::Unstoppable,
-    )
-    .map_err(|err| PipelineError::DecodeFailed {
-        path: source.to_path_buf(),
-        reason: format!("invalid AVIF container: {err}"),
-    })?;
-    if parser.major_brand() == b"avis" || parser.animation_info().is_some() {
+    let parser = fc_avif_parse::AvifParser::from_bytes_with_config(file_bytes, &parse_config)
+        .map_err(|err| PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: format!("invalid AVIF container: {err}"),
+        })?;
+    if parser.major_brand() == *b"avis" || parser.animation_info().is_some() {
         return Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: "animated AVIF is not supported by the still-image pipeline".to_owned(),

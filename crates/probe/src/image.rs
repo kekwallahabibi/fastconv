@@ -1189,18 +1189,14 @@ fn probe_qoi(file: &mut File, path: &Path) -> Result<(ImageDimensions, bool), Pr
 
 #[cfg(feature = "img-avif")]
 fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
-    let config = zenavif_parse::DecodeConfig::default()
+    let config = fc_avif_parse::DecodeConfig::default()
         .lenient(true)
         .with_peak_memory_limit(512 * 1024 * 1024)
         .with_total_megapixels_limit(128);
     let mut reader = BufReader::new(file);
-    let parser = zenavif_parse::AvifParser::from_reader_with_config(
-        &mut reader,
-        &config,
-        &zenavif_parse::Unstoppable,
-    )
-    .map_err(|err| invalid_image(path, format!("invalid AVIF container: {err}")))?;
-    if parser.major_brand() == b"avis" || parser.animation_info().is_some() {
+    let parser = fc_avif_parse::AvifParser::from_reader_with_config(&mut reader, &config)
+        .map_err(|err| invalid_image(path, format!("invalid AVIF container: {err}")))?;
+    if parser.major_brand() == *b"avis" || parser.animation_info().is_some() {
         return Err(invalid_image(
             path,
             "animated AVIF is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
@@ -1227,7 +1223,7 @@ fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
     }
     Ok((
         ImageDimensions::new(width, height)?,
-        parser.alpha_metadata().is_some(),
+        matches!(parser.alpha_metadata(), Ok(Some(_))),
     ))
 }
 
@@ -5892,7 +5888,7 @@ mod tests {
         assert_eq!(probe_image(&avif_path)?.format, ImageInputFormat::Avif);
 
         // A full ftyp with an avif compatible brand past the 64-byte prefix sniffs
-        // as HEIC. zenavif_parse requires an avif/avis major brand, so this
+        // as HEIC. fc-avif-parse requires an avif/avis major brand, so this
         // synthetic buffer is not a decodable AVIF; what matters here is that the
         // dispatch no longer treats it as HEIC.
         let mut ftyp = vec![0_u8; 80];
