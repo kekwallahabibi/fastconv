@@ -837,6 +837,9 @@ impl SerialCodec {
                         ),
                     ));
                 }
+                // The assembler retains this packet: hand it over at its exact
+                // length instead of the doubled capacity left by the encoder.
+                jpeg.shrink_to_fit();
                 Ok(vec![(jpeg, true)])
             }
         }
