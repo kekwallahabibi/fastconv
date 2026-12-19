@@ -1912,8 +1912,8 @@ mod container_tests {
             .map(|index| u8::try_from(index % 251).unwrap_or(0).wrapping_add(seed))
             .collect();
         let mut jpeg = Vec::new();
-        jpeg_encoder::Encoder::new(&mut jpeg, 80)
-            .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+        fc_jpeg_enc::Encoder::new(&mut jpeg, 80)
+            .encode(&pixels, width, height, fc_jpeg_enc::ColorType::Rgb)
             .map_err(|err| format!("MJPEG fixture encode failed: {err}"))?;
         Ok(jpeg)
     }

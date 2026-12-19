@@ -1213,7 +1213,7 @@ mod tests {
     use super::{DecodeTargetHint, DecodedPixelFormat, decode_image_into, decode_png_slice_into};
     use crate::PipelineError;
     use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
-    use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
+    use fc_jpeg_enc::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
     use std::env;
     use std::fs;
     use std::path::Path;

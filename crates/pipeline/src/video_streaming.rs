@@ -10,6 +10,7 @@
 #[cfg(feature = "video-cpu-h264-enc")]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::io::Write;
 #[cfg(any(feature = "video-cpu-h264-enc", feature = "video-cpu-av1-enc"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ use crate::video_container::US_TIMESCALE;
 pub(crate) const STREAMING_VIDEO_MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Headroom reserved for codec-internal state that has no published estimator
-/// (`rav1e`, `rusty_vp9`, `jpeg-encoder`). Keeping this explicit makes the cap
+/// (`rav1e`, `rusty_vp9`, `fc-jpeg-enc`). Keeping this explicit makes the cap
 /// check reproducible instead of relying on luck. Four megabytes is enough for
 /// their scratch buffers without falsely rejecting tight-cap streams.
 #[cfg(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc"))]
@@ -623,6 +624,48 @@ impl StreamPacketAssembler {
     }
 }
 
+/// Bounded sink for one `MJPEG` frame: rejects the chunk that would cross the
+/// packet cap instead of letting the output `Vec` grow past its admission.
+struct CappedVec<'a> {
+    bytes: &'a mut Vec<u8>,
+    cap: usize,
+}
+
+/// Maximum output growth step: below it the buffer doubles, above it the
+/// capacity advances by this much. Retained capacity (the packet assembler
+/// keeps these buffers) stays within one step of the encoded length while a
+/// tiny frame is not rounded up to a full step.
+const MJPEG_OUTPUT_GROWTH_BYTES: usize = 1024 * 1024;
+
+impl Write for CappedVec<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let needed = self.bytes.len().saturating_add(buf.len());
+        if needed > self.cap {
+            return Err(std::io::Error::other(format!(
+                "MJPEG frame exceeds the {}-byte cap",
+                self.cap
+            )));
+        }
+        if needed > self.bytes.capacity() {
+            let capacity = self.bytes.capacity();
+            let grown = capacity
+                .saturating_mul(2)
+                .min(capacity.saturating_add(MJPEG_OUTPUT_GROWTH_BYTES));
+            let target = grown.max(needed).min(self.cap);
+            let additional = target.saturating_sub(self.bytes.len());
+            self.bytes
+                .try_reserve_exact(additional)
+                .map_err(|_| std::io::Error::other("MJPEG output allocation failed"))?;
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Per-frame CPU codec state. Moved into a worker whenever the pool affords
 /// more than one slot. Contexts stay inline: boxing would add a per-frame
 /// indirection and an allocation that the memory cap already accounts for.
@@ -771,14 +814,20 @@ impl SerialCodec {
                     encode_error(path, format!("MJPEG YUV→RGB conversion failed: {err}"))
                 })?;
                 let mut jpeg = Vec::new();
-                let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, *quality);
-                encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+                let mut encoder = fc_jpeg_enc::Encoder::new(
+                    CappedVec {
+                        bytes: &mut jpeg,
+                        cap: MJPEG_PACKET_CAP,
+                    },
+                    *quality,
+                );
+                encoder.set_sampling_factor(fc_jpeg_enc::SamplingFactor::F_2_2);
                 encoder
                     .encode(
                         &rgb[..rgb_len],
                         *width16,
                         *height16,
-                        jpeg_encoder::ColorType::Rgb,
+                        fc_jpeg_enc::ColorType::Rgb,
                     )
                     .map_err(|err| encode_error(path, format!("MJPEG encode failed: {err}")))?;
                 if jpeg.len() > MJPEG_PACKET_CAP {
@@ -790,6 +839,7 @@ impl SerialCodec {
                         ),
                     ));
                 }
+
                 Ok(vec![(jpeg, true)])
             }
         }
@@ -1817,10 +1867,19 @@ impl CpuVideoStreamEncoder {
                     .checked_mul(h)
                     .and_then(|count| count.checked_mul(3))
                     .ok_or_else(|| encode_error(&self.path, "MJPEG RGB buffer length overflow"))?;
+                // Peak encoder workspace beyond the RGB scratch: three
+                // full-resolution planes, plus the quarter-size chroma output
+                // while the full chroma plane it replaces is still alive
+                // during subsampling = 3.25 bytes per pixel.
+                let encoder_planes = u64::from(geometry.width)
+                    .saturating_mul(u64::from(geometry.height))
+                    .saturating_mul(13)
+                    / 4;
                 let working = u64::try_from(rgb_len)
                     .unwrap_or(u64::MAX)
                     .saturating_add(u64::try_from(MJPEG_PACKET_CAP).unwrap_or(u64::MAX))
-                    .saturating_add(geometry.frame_bytes);
+                    .saturating_add(geometry.frame_bytes)
+                    .saturating_add(encoder_planes);
                 // Admit the RGB scratch before reserving it: a rejected cap
                 // must never allocate a full-size MJPEG plane.
                 let slots = self.admit_slots(geometry, working, &self.path)?;

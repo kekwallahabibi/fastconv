@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 
 [dev-dependencies]
-jpeg-encoder.workspace = true
+fc-jpeg-enc.workspace = true
 
 [lints]
 workspace = true

@@ -5971,14 +5971,23 @@ fn transcode_file<
                                 } else {
                                     (decoded.width, decoded.height)
                                 };
+                                let destination_retained =
+                                    frame_yuv_bytes_destination(&destination);
+                                let destination_growth =
+                                    estimated_plane_bytes(target_width, target_height, 1);
+                                // A same-size filter reuses the retained
+                                // destination: charge that allocation once.
+                                // Only a real growth keeps the old and new
+                                // planes alive together.
+                                let destination_peak = if destination_retained >= destination_growth
+                                {
+                                    destination_retained
+                                } else {
+                                    destination_retained.saturating_add(destination_growth)
+                                };
                                 let combined_working_bytes =
                                     streaming_source_working_bytes(decoded.width, decoded.height)
-                                        .saturating_add(estimated_plane_bytes(
-                                            target_width,
-                                            target_height,
-                                            1,
-                                        ))
-                                        .saturating_add(frame_yuv_bytes_destination(&destination))
+                                        .saturating_add(destination_peak)
                                         .saturating_add(filter.workspace_bytes(
                                             decoded.width,
                                             decoded.height,

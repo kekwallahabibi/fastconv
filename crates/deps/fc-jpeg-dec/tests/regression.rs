@@ -2,11 +2,12 @@
 //! zune-image#496 (a YCbCr JPEG decoded as if its samples were already
 //! RGB), plus progressive/restart, limit, and strictness coverage.
 //!
-//! Fixtures are produced in-test with the workspace `jpeg-encoder`
-//! dev-dependency; no binary fixtures are required.
+//! Most fixtures are produced in-test with the workspace `fc-jpeg-enc`
+//! dev-dependency; the progressive one is checked in because that encoder
+//! writes baseline streams only.
 
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, Error, JpegDecoder};
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use fc_jpeg_enc::{ColorType, Encoder, SamplingFactor};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -37,22 +38,24 @@ fn encode_with(
     width: u16,
     height: u16,
     color: ColorType,
-    progressive_restart: bool,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     let mut encoder = Encoder::new(&mut out, 95);
     encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
-    if progressive_restart {
-        encoder.set_progressive(true);
-        encoder.set_restart_interval(2);
-    }
     encoder.encode(pixels, width, height, color)?;
     Ok(out)
 }
 
 fn encode_quadrants() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    encode_with(&quadrant_pixels(), SIZE, SIZE, ColorType::Rgb, false)
+    encode_with(&quadrant_pixels(), SIZE, SIZE, ColorType::Rgb)
 }
+
+/// Progressive (`SOF2`) JPEG with one MCU per restart interval, pre-encoded
+/// from the [`progressive_with_restart_roundtrips`] source gradient at
+/// quality 95, 4:4:4 (Pillow: `progressive=True, restart_marker_blocks=1,
+/// subsampling=0`). `fc-jpeg-enc` writes baseline streams only, so this
+/// fixture is checked in instead of generated in-test.
+const PROGRESSIVE_RESTART: &[u8] = include_bytes!("data/progressive_restart.jpg");
 
 fn decode_rgb(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
@@ -202,13 +205,7 @@ fn progressive_with_restart_roundtrips() -> TestResult {
             ]);
         }
     }
-    let bytes = encode_with(
-        &source,
-        u16::try_from(width)?,
-        u16::try_from(height)?,
-        ColorType::Rgb,
-        true,
-    )?;
+    let bytes = PROGRESSIVE_RESTART;
     assert!(
         bytes.windows(2).any(|pair| pair == [0xFF, 0xC2]),
         "fixture must use SOF2 (progressive)"
@@ -216,7 +213,7 @@ fn progressive_with_restart_roundtrips() -> TestResult {
     let options = DecoderOptions::default()
         .set_strict_mode(true)
         .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let pixels = JpegDecoder::new_with_options(bytes.as_slice(), options).decode()?;
+    let pixels = JpegDecoder::new_with_options(bytes, options).decode()?;
     assert_eq!(pixels.len(), source.len());
     let mean: f64 = pixels
         .iter()
@@ -239,7 +236,7 @@ fn grayscale_defaults_to_luma_and_replicates() -> TestResult {
             luma.push(byte(x * 13 + y * 7));
         }
     }
-    let bytes = encode_with(&luma, SIZE, SIZE, ColorType::Luma, false)?;
+    let bytes = encode_with(&luma, SIZE, SIZE, ColorType::Luma)?;
     let mut decoder = JpegDecoder::new(bytes.as_slice());
     decoder.decode_headers()?;
     assert_eq!(decoder.input_colorspace(), Some(ColorSpace::Luma));
@@ -290,15 +287,16 @@ fn widen_frame_to_three_components(bytes: &mut Vec<u8>) -> Result<(), Box<dyn st
     let len = u16::from_be_bytes([bytes[sof + 2], bytes[sof + 3]]);
     bytes[sof + 2..sof + 4].copy_from_slice(&(len + 6).to_be_bytes());
     bytes[sof + 9] = 3;
-    // Insert two extra component specs after the existing one.
-    bytes.splice(sof + 13..sof + 13, [1, 0x11, 0, 2, 0x11, 0]);
+    // Insert two extra component specs after the existing one (distinct ids:
+    // the single-component fixture uses id 1).
+    bytes.splice(sof + 13..sof + 13, [2, 0x11, 0, 3, 0x11, 0]);
     Ok(())
 }
 
 #[test]
 fn strict_rejects_missing_component_scan() -> TestResult {
     let luma = vec![128_u8; 16 * 16];
-    let mut bytes = encode_with(&luma, SIZE, SIZE, ColorType::Luma, false)?;
+    let mut bytes = encode_with(&luma, SIZE, SIZE, ColorType::Luma)?;
     widen_frame_to_three_components(&mut bytes)?;
     let strict = DecoderOptions::default()
         .set_strict_mode(true)
@@ -398,7 +396,7 @@ fn four_component_without_app14_defaults_to_cmyk() -> TestResult {
             pixels.extend_from_slice(&[byte(x * 9), byte(y * 7), byte(x + y), 0]);
         }
     }
-    let bytes = encode_with(&pixels, SIZE, SIZE, ColorType::Cmyk, false)?;
+    let bytes = encode_with(&pixels, SIZE, SIZE, ColorType::Cmyk)?;
     let stripped = removed_adobe(&bytes);
     assert!(stripped.len() < bytes.len(), "fixture must carry an APP14");
     let mut decoder = JpegDecoder::new(stripped.as_slice());
