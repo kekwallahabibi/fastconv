@@ -635,7 +635,7 @@ fn decode_jpeg_slice_into(
     };
 
     if final_cs != initial_cs {
-        // Re-create so `color_convert_16` and `output_buffer_size` match `final_cs`.
+        // Re-create so `output_buffer_size` matches `final_cs`.
         decoder = JpegDecoder::new_with_options(
             file_bytes,
             DecoderOptions::default().jpeg_set_out_colorspace(final_cs),
