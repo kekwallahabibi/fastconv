@@ -106,7 +106,7 @@ vorbis-enc.workspace = true
 zenavif = { workspace = true, optional = true }
 zenavif-parse = { workspace = true, optional = true }
 zenwebp.workspace = true
-zune-jpeg.workspace = true
+fc-jpeg-dec.workspace = true
 yuv.workspace = true
 
 [lints.rust]

@@ -29,6 +29,7 @@ use fastconv_domain::{VideoCodec, VideoQuality};
     reason = "rate-control helper is used only by feature-gated video tests"
 )]
 use fastconv_domain::{VideoEncodeMode, VideoRateControl};
+use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
 #[cfg(feature = "video-cpu-av1-dec")]
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h264-dec")]
@@ -38,10 +39,6 @@ use rusty_h265::Decoder as HevcDecoder;
 #[cfg(feature = "video-cpu-vp9-dec")]
 use rusty_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 use yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::PipelineError;
 #[cfg(test)]
@@ -434,8 +431,8 @@ fn mjpeg_decode_rgb(
             ),
         ));
     }
-    // `zune-jpeg` treats premature EOF as recoverable and may still return
-    // pixels, so require a complete image with an EOI marker before decoding.
+    // Require a complete image with an EOI marker before decoding;
+    // truncated scans must not be treated as recoverable.
     let mut end = packet.len();
     while end > 0 && packet[end - 1] == 0 {
         end -= 1;
@@ -452,7 +449,7 @@ fn mjpeg_decode_rgb(
         .jpeg_set_out_colorspace(ColorSpace::RGB)
         .set_max_width(max_dim)
         .set_max_height(max_dim);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(prepared.as_ref()), options);
+    let mut decoder = JpegDecoder::new_with_options(prepared.as_ref(), options);
     decoder
         .decode_headers()
         .map_err(|err| decode_error(path, format!("MJPEG header parse failed: {err}")))?;

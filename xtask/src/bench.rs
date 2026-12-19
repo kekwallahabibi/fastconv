@@ -14,10 +14,7 @@ use fastconv_domain::{
     BenchmarkMetrics, BenchmarkSample, GpuBackend, HostHardware, ImageInputFormat,
     ImageOutputFormat, MediaKind, PeakMemory, WorkloadUnit, u64_to_f64,
 };
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
+use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
 
 use crate::fixtures::{self, IMAGE_BATCH_COUNT, IMAGE_HEIGHT, IMAGE_WIDTH, VIDEO_TOTAL_FRAMES};
 
@@ -2390,7 +2387,7 @@ fn decode_jpeg_bytes_to_rgb8(bytes: &[u8], path: &Path) -> Result<(Vec<u8>, u32,
     let options = DecoderOptions::default()
         .set_strict_mode(true)
         .jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let mut decoder = JpegDecoder::new_with_options(bytes, options);
     decoder
         .decode_headers()
         .map_err(|err| format!("invalid JPEG output '{}': {err}", path.display()))?;

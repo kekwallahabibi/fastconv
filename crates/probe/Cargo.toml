@@ -60,7 +60,7 @@ symphonia.workspace = true
 fastconv-domain.workspace = true
 jxl = { workspace = true, optional = true }
 fc-tiff = { workspace = true, optional = true }
-zune-jpeg.workspace = true
+fc-jpeg-dec.workspace = true
 
 [dev-dependencies]
 fc-avif-mux.workspace = true
