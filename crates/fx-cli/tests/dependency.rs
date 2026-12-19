@@ -34,6 +34,13 @@ fn dependency_tree(package: &str, depth: Option<usize>) -> Result<String, String
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// True when the tree actually contains the package, not just a path that
+/// happens to spell its name (cargo tree prints local checkout paths).
+fn tree_contains_package(tree: &str, package: &str) -> bool {
+    tree.lines()
+        .any(|line| line.split_whitespace().next() == Some(package))
+}
+
 #[test]
 fn fastconv_cli_manifest_has_no_filter_dependency() {
     assert!(
@@ -75,18 +82,18 @@ fn manifests_keep_resize_out_of_every_non_filter_crate() {
         ),
     ] {
         assert!(
-            !manifest.contains("fast_image_resize"),
-            "{package} must not declare fast_image_resize"
+            !manifest.contains("fc-resize"),
+            "{package} must not declare fc-resize"
         );
     }
     assert!(
-        include_str!("../../filters/Cargo.toml").contains("fast_image_resize"),
+        include_str!("../../filters/Cargo.toml").contains("fc-resize"),
         "fastconv-filters owns the resize kernel"
     );
     // `fastconv-fx` reaches the kernel transitively through `fastconv-filters`;
     // it must never redeclare it locally (one implementation of the bridge).
     assert!(
-        !FX_MANIFEST.contains("fast_image_resize"),
+        !FX_MANIFEST.contains("fc-resize"),
         "fastconv-fx must use fastconv-filters' resizers, not the kernel directly"
     );
 }
@@ -101,8 +108,8 @@ fn resize_kernel_is_absent_from_the_default_binary_trees() -> Result<(), String>
     ] {
         let tree = dependency_tree(package, None)?;
         assert!(
-            !tree.contains("fast_image_resize"),
-            "{package} pulled in fast_image_resize: {tree}"
+            !tree_contains_package(&tree, "fc-resize"),
+            "{package} pulled in fc-resize: {tree}"
         );
     }
     Ok(())
@@ -113,8 +120,8 @@ fn resize_kernel_is_present_only_in_the_filter_and_fx_trees() -> Result<(), Stri
     for package in ["fastconv-filters", "fastconv-fx"] {
         let tree = dependency_tree(package, None)?;
         assert!(
-            tree.contains("fast_image_resize"),
-            "{package} is missing fast_image_resize: {tree}"
+            tree_contains_package(&tree, "fc-resize"),
+            "{package} is missing fc-resize: {tree}"
         );
     }
     Ok(())
