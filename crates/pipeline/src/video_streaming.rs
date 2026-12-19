@@ -796,6 +796,10 @@ impl SerialCodec {
                     encode_error(path, format!("MJPEG YUV→RGB conversion failed: {err}"))
                 })?;
                 let mut jpeg = Vec::new();
+                // Reserve the admitted cap up front so `Vec` doubling can
+                // never push the capacity past the memory charge.
+                jpeg.try_reserve_exact(MJPEG_PACKET_CAP)
+                    .map_err(|_| encode_error(path, "cannot reserve MJPEG output buffer"))?;
                 let mut encoder = fc_jpeg_enc::Encoder::new(
                     CappedVec {
                         bytes: &mut jpeg,
