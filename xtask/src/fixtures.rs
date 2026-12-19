@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use jpeg_encoder::{
+use fc_jpeg_enc::{
     ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor,
 };
 use zenwebp::{EncodeRequest, LossyConfig, PixelLayout};

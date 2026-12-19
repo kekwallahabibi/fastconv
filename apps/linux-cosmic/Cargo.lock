@@ -1227,6 +1227,8 @@ dependencies = [
  "fc-avif-mux",
  "fc-gif",
  "fc-ico",
+ "fc-jpeg-dec",
+ "fc-jpeg-enc",
  "fc-ogg",
  "fc-png",
  "fc-tiff",
@@ -1234,7 +1236,6 @@ dependencies = [
  "flacenc",
  "heifer",
  "jixel",
- "jpeg-encoder",
  "jxl",
  "jxl-encoder",
  "nvidia-video-codec-sdk",
@@ -1253,7 +1254,6 @@ dependencies = [
  "zenavif",
  "zenavif-parse",
  "zenwebp",
- "zune-jpeg 0.5.16-rc3",
 ]
 
 [[package]]
@@ -1264,6 +1264,7 @@ dependencies = [
  "fastconv-domain",
  "fc-gif",
  "fc-ico",
+ "fc-jpeg-dec",
  "fc-png",
  "fc-tiff",
  "heifer",
@@ -1272,7 +1273,6 @@ dependencies = [
  "rusty_aac",
  "symphonia",
  "zenavif-parse",
- "zune-jpeg 0.5.16-rc3",
 ]
 
 [[package]]
@@ -1302,6 +1302,14 @@ version = "0.1.0"
 dependencies = [
  "fc-png",
 ]
+
+[[package]]
+name = "fc-jpeg-dec"
+version = "0.1.0"
+
+[[package]]
+name = "fc-jpeg-enc"
+version = "0.1.0"
 
 [[package]]
 name = "fc-lzw"
@@ -2203,12 +2211,6 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
-
-[[package]]
-name = "jpeg-encoder"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
@@ -3826,7 +3828,7 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg 0.4.21",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -6333,27 +6335,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
 
 [[package]]
-name = "zune-core"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
-
-[[package]]
 name = "zune-jpeg"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
 dependencies = [
- "zune-core 0.4.12",
-]
-
-[[package]]
-name = "zune-jpeg"
-version = "0.5.16-rc3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df4c448e855250a3ffd70f393894383667d049c05eca66dcdb4d3f2f194e90c6"
-dependencies = [
- "zune-core 0.5.4",
+ "zune-core",
 ]
 
 [[package]]

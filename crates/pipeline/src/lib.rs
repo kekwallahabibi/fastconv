@@ -524,7 +524,7 @@ mod tests {
         ImageDimensions, ImageExecutionMode, ImageInputFormat, ImageQuality, MediaKind, u64_to_f64,
     };
     use fc_jpeg_dec::JpegDecoder;
-    use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
+    use fc_jpeg_enc::{ColorType as JpegColorType, Encoder as JpegEncoder};
     use std::env;
     use std::fs::{self, File};
     use std::io::BufWriter;

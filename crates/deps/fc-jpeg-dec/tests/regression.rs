@@ -2,11 +2,11 @@
 //! zune-image#496 (a YCbCr JPEG decoded as if its samples were already
 //! RGB), plus progressive/restart, limit, and strictness coverage.
 //!
-//! Fixtures are produced in-test with the workspace `jpeg-encoder`
+//! Fixtures are produced in-test with the workspace `fc-jpeg-enc`
 //! dev-dependency; no binary fixtures are required.
 
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, Error, JpegDecoder};
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use fc_jpeg_enc::{ColorType, Encoder, SamplingFactor};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
