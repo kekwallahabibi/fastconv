@@ -4,7 +4,9 @@
 //! `BI_BITFIELDS` and top-down (negative height) DIBs are rejected: the ico
 //! crate this replaces ignored the compression field (misreading bitfield
 //! masks as palette/bitmap data) and also rejected negative heights, so a
-//! clear error is the honest behavior.
+//! clear error is the honest behavior. A 32 bpp entry may omit the AND mask
+//! bytes (legacy icons): its alpha channel is authoritative, and the mask is
+//! only a fallback for images whose alpha is entirely zero.
 
 use crate::{Error, le_u16, le_u32};
 
@@ -130,15 +132,22 @@ fn parse_header(data: &[u8], entry_width: u32, entry_height: u32) -> Result<Head
         }
         SampleKind::Bgr24 | SampleKind::Bgr555 | SampleKind::Bgra32 => 0,
     };
-    let (xor_offset, xor_stride, mask_offset, mask_stride) =
-        compute_layout(data.len(), width, height, bpp, palette_entries, has_mask)?;
+    let (xor_offset, xor_stride, mask_offset, mask_stride) = compute_layout(
+        data.len(),
+        width,
+        height,
+        bpp,
+        palette_entries,
+        has_mask,
+        matches!(kind, SampleKind::Bgra32),
+    )?;
 
     Ok(Header {
         width,
         height,
         kind,
         palette_entries,
-        has_mask,
+        has_mask: mask_stride != 0,
         xor_offset,
         xor_stride,
         mask_offset,
@@ -147,6 +156,9 @@ fn parse_header(data: &[u8], entry_width: u32, entry_height: u32) -> Result<Head
 }
 
 /// Validates the bitmap and mask extents, returning their offsets and strides.
+///
+/// With `mask_optional` (32 bpp), a doubled stored height is accepted without
+/// mask bytes, because the alpha channel alone is sufficient there.
 fn compute_layout(
     data_len: usize,
     width: usize,
@@ -154,6 +166,7 @@ fn compute_layout(
     bpp: u16,
     palette_entries: usize,
     has_mask: bool,
+    mask_optional: bool,
 ) -> Result<(usize, usize, usize, usize), Error> {
     let palette_len = palette_entries
         .checked_mul(4)
@@ -189,9 +202,14 @@ fn compute_layout(
             .checked_add(mask_len)
             .ok_or_else(|| Error::format("ICO BMP mask size overflows"))?;
         if mask_end > data_len {
-            return Err(Error::format("truncated ICO BMP AND mask"));
+            if mask_optional && data_len == xor_end {
+                (xor_end, 0)
+            } else {
+                return Err(Error::format("truncated ICO BMP AND mask"));
+            }
+        } else {
+            (xor_end, mask_stride)
         }
-        (xor_end, mask_stride)
     } else {
         (xor_end, 0)
     };

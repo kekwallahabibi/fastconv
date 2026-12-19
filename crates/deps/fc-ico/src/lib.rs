@@ -147,35 +147,29 @@ pub struct IconDirEntry {
 }
 
 impl IconDirEntry {
-    /// Encodes `icon` as a 32 bpp BMP DIB entry (XOR bitmap plus AND mask).
+    /// Encodes `icon` as a directory entry, choosing PNG for large images or
+    /// non-binary alpha and a 32 bpp BMP DIB (XOR bitmap plus AND mask)
+    /// otherwise.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Format`] when a dimension is outside `1..=256` or
-    /// `icon`'s RGBA buffer length does not match `width * height * 4`.
+    /// Returns [`Error::Format`] when a dimension is outside `1..=256`,
+    /// `icon`'s RGBA buffer length does not match `width * height * 4`, or the
+    /// PNG encoder fails.
     pub fn encode(icon: &IconImage) -> Result<Self, Error> {
-        let width = icon.width;
-        let height = icon.height;
-        let width_byte = encode_dimension(width)?;
-        let height_byte = encode_dimension(height)?;
-        let width_usize = usize::try_from(width)
-            .map_err(|_| Error::format("ICO width exceeds addressable memory"))?;
-        let height_usize = usize::try_from(height)
-            .map_err(|_| Error::format("ICO height exceeds addressable memory"))?;
-        let expected = width_usize
-            .checked_mul(height_usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| Error::format("ICO canvas size overflow"))?;
-        if icon.rgba_data.len() != expected {
-            return Err(Error::format(format!(
-                "ICO RGBA buffer has {} bytes, expected {expected}",
-                icon.rgba_data.len()
-            )));
+        // Same heuristic as the replaced `ico` crate: PNG pays off for large
+        // images and for alpha that a 1-bit AND mask cannot express.
+        let area = u64::from(icon.width).saturating_mul(u64::from(icon.height));
+        if area > 64 * 64 || has_nonbinary_alpha(&icon.rgba_data) {
+            Self::encode_png(icon)
+        } else {
+            Self::encode_bmp(icon)
         }
-        let (word1, word2) = match icon.cursor_hotspot {
-            Some((hotspot_x, hotspot_y)) => (hotspot_x, hotspot_y),
-            None => (1, 32),
-        };
+    }
+
+    fn encode_bmp(icon: &IconImage) -> Result<Self, Error> {
+        let (width_byte, height_byte, width, height) = validate_encode_input(icon)?;
+        let (word1, word2) = encode_words(icon);
         Ok(Self {
             width: width_byte,
             height: height_byte,
@@ -183,7 +177,36 @@ impl IconDirEntry {
             reserved: 0,
             word1,
             word2,
-            data: bmp::encode(width_usize, height_usize, &icon.rgba_data),
+            data: bmp::encode(width, height, &icon.rgba_data),
+        })
+    }
+
+    fn encode_png(icon: &IconImage) -> Result<Self, Error> {
+        let (width_byte, height_byte, _, _) = validate_encode_input(icon)?;
+        let (word1, word2) = encode_words(icon);
+        let mut data = Vec::new();
+        {
+            let mut encoder = fc_png::Encoder::new(&mut data, icon.width, icon.height);
+            encoder.set_color(fc_png::ColorType::Rgba);
+            encoder.set_depth(fc_png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|err| Error::format(format!("failed to encode ICO PNG entry: {err}")))?;
+            writer
+                .write_image_data(&icon.rgba_data)
+                .map_err(|err| Error::format(format!("failed to encode ICO PNG entry: {err}")))?;
+            writer
+                .finish()
+                .map_err(|err| Error::format(format!("failed to encode ICO PNG entry: {err}")))?;
+        }
+        Ok(Self {
+            width: width_byte,
+            height: height_byte,
+            color_count: 0,
+            reserved: 0,
+            word1,
+            word2,
+            data,
         })
     }
 
@@ -469,6 +492,44 @@ fn parse_entry(
         word2,
         data,
     })
+}
+
+/// Validates an image for encoding and returns its directory bytes plus
+/// addressable dimensions.
+fn validate_encode_input(icon: &IconImage) -> Result<(u8, u8, usize, usize), Error> {
+    let width_byte = encode_dimension(icon.width)?;
+    let height_byte = encode_dimension(icon.height)?;
+    let width = usize::try_from(icon.width)
+        .map_err(|_| Error::format("ICO width exceeds addressable memory"))?;
+    let height = usize::try_from(icon.height)
+        .map_err(|_| Error::format("ICO height exceeds addressable memory"))?;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| Error::format("ICO canvas size overflow"))?;
+    if icon.rgba_data.len() != expected {
+        return Err(Error::format(format!(
+            "ICO RGBA buffer has {} bytes, expected {expected}",
+            icon.rgba_data.len()
+        )));
+    }
+    Ok((width_byte, height_byte, width, height))
+}
+
+/// Directory words for an encoded entry: cursor hotspot, or planes/bit count.
+fn encode_words(icon: &IconImage) -> (u16, u16) {
+    match icon.cursor_hotspot {
+        Some((hotspot_x, hotspot_y)) => (hotspot_x, hotspot_y),
+        None => (1, 32),
+    }
+}
+
+/// Whether any alpha sample is neither fully opaque nor fully transparent.
+fn has_nonbinary_alpha(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|&[_, _, _, alpha]| alpha != 0 && alpha != 255)
 }
 
 /// Converts a validated 1..=256 dimension into its directory byte (256 ⇒ 0).

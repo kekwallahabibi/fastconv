@@ -2493,6 +2493,24 @@ fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
                 format!("unsupported embedded ICO BMP DIB header size {dib_size} (expected 40)"),
             ));
         }
+        // Mirror fc-ico's decoder contract so probe never admits an entry the
+        // pipeline will reject later.
+        let bit_count = u16::from_le_bytes([data[14], data[15]]);
+        if !matches!(bit_count, 1 | 4 | 8 | 16 | 24 | 32) {
+            return Err(invalid_image(
+                path,
+                format!("unsupported embedded ICO BMP bit depth {bit_count}"),
+            ));
+        }
+        let compression = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+        if compression != 0 {
+            return Err(invalid_image(
+                path,
+                format!(
+                    "unsupported embedded ICO BMP compression {compression} (expected uncompressed)"
+                ),
+            ));
+        }
     }
     let pixel_count = u64::from(entry.width()).saturating_mul(u64::from(entry.height()));
     if pixel_count > MAX_STILL_IMAGE_PIXELS {

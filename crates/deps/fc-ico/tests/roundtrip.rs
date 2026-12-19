@@ -146,6 +146,17 @@ fn empty_directory_parses() -> TestResult {
 }
 
 #[test]
+fn large_icons_encode_as_png() -> TestResult {
+    // 256x256 of one color: the BMP DIB would be ~270 KB, PNG is tiny.
+    let image = IconImage::from_rgba_data(256, 256, vec![7; 256 * 256 * 4]);
+    let entry = IconDirEntry::encode(&image)?;
+    assert!(entry.is_png());
+    assert!(entry.data().len() < 4096);
+    assert_eq!(entry.decode()?.rgba_data(), image.rgba_data());
+    Ok(())
+}
+
+#[test]
 fn icon_encode_uses_planes_and_bit_count_words() -> TestResult {
     let entry = IconDirEntry::encode(&IconImage::from_rgba_data(16, 16, vec![255; 16 * 16 * 4]))?;
     assert_eq!(entry.bits_per_pixel(), 32);

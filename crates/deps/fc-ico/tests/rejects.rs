@@ -70,8 +70,8 @@ fn rejects_malformed_bmp_payloads() -> TestResult {
             .is_err()
     );
 
-    // AND mask missing although biHeight is 2 * height.
-    let mut payload = dib_header(2, 2, 32, 0);
+    // AND mask missing although biHeight is 2 * height (24 bpp needs it).
+    let mut payload = dib_header(2, 2, 24, 0);
     payload.extend_from_slice(&[0_u8; 8]);
     assert!(
         first_entry(&single_entry_container(2, 1, 1, 32, &payload))?

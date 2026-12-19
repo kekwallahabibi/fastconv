@@ -4,8 +4,8 @@ mod support;
 
 use fc_ico::IconImage;
 use support::{
-    TestResult, dib, first_entry, pack_1bpp, pack_4bpp, pack_8bpp, pack_bgr24, pack_bgra32,
-    pack_mask, png_bytes, single_entry_container,
+    TestResult, dib, dib_header, first_entry, pack_1bpp, pack_4bpp, pack_8bpp, pack_bgr24,
+    pack_bgra32, pack_mask, png_bytes, single_entry_container,
 };
 
 fn decode_entry(
@@ -177,6 +177,17 @@ fn decodes_32bpp_zero_alpha_falls_back_to_mask() -> TestResult {
     let mask_rows = [pack_mask(&[false, true])];
     let image = decode_entry(2, 1, &dib(2, 1, 32, 0, &[], &xor_rows, &mask_rows))?;
     assert_pixels(&image, &[[10, 11, 12, 255], [13, 14, 15, 0]]);
+    Ok(())
+}
+
+#[test]
+fn decodes_32bpp_doubled_height_without_mask_bytes() -> TestResult {
+    // Legacy layout: biHeight counts a mask row that was never written. The
+    // alpha channel is authoritative, so the entry still decodes.
+    let mut payload = dib_header(1, 2, 32, 0);
+    payload.extend_from_slice(&pack_bgra32(&[[1, 2, 3, 200]]));
+    let image = decode_entry(1, 1, &payload)?;
+    assert_pixels(&image, &[[1, 2, 3, 200]]);
     Ok(())
 }
 
