@@ -631,9 +631,10 @@ struct CappedVec<'a> {
     cap: usize,
 }
 
-/// Fixed output growth step: keeps the retained capacity within one step of
-/// the encoded length (the packet assembler keeps these buffers) while
-/// bounding the number of reallocations for a multi-megabyte frame.
+/// Maximum output growth step: below it the buffer doubles, above it the
+/// capacity advances by this much. Retained capacity (the packet assembler
+/// keeps these buffers) stays within one step of the encoded length while a
+/// tiny frame is not rounded up to a full step.
 const MJPEG_OUTPUT_GROWTH_BYTES: usize = 1024 * 1024;
 
 impl Write for CappedVec<'_> {
@@ -646,12 +647,11 @@ impl Write for CappedVec<'_> {
             )));
         }
         if needed > self.bytes.capacity() {
-            let target = self
-                .bytes
-                .capacity()
-                .saturating_add(MJPEG_OUTPUT_GROWTH_BYTES)
-                .max(needed)
-                .min(self.cap);
+            let capacity = self.bytes.capacity();
+            let grown = capacity
+                .saturating_mul(2)
+                .min(capacity.saturating_add(MJPEG_OUTPUT_GROWTH_BYTES));
+            let target = grown.max(needed).min(self.cap);
             let additional = target.saturating_sub(self.bytes.len());
             self.bytes
                 .try_reserve_exact(additional)
