@@ -34,6 +34,13 @@ fn dependency_tree(package: &str, depth: Option<usize>) -> Result<String, String
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// True when the tree actually contains the package, not just a path that
+/// happens to spell its name (cargo tree prints local checkout paths).
+fn tree_contains_package(tree: &str, package: &str) -> bool {
+    tree.lines()
+        .any(|line| line.split_whitespace().next() == Some(package))
+}
+
 #[test]
 fn fastconv_cli_manifest_has_no_filter_dependency() {
     assert!(
@@ -101,7 +108,7 @@ fn resize_kernel_is_absent_from_the_default_binary_trees() -> Result<(), String>
     ] {
         let tree = dependency_tree(package, None)?;
         assert!(
-            !tree.contains("fc-resize"),
+            !tree_contains_package(&tree, "fc-resize"),
             "{package} pulled in fc-resize: {tree}"
         );
     }
@@ -113,7 +120,7 @@ fn resize_kernel_is_present_only_in_the_filter_and_fx_trees() -> Result<(), Stri
     for package in ["fastconv-filters", "fastconv-fx"] {
         let tree = dependency_tree(package, None)?;
         assert!(
-            tree.contains("fc-resize"),
+            tree_contains_package(&tree, "fc-resize"),
             "{package} is missing fc-resize: {tree}"
         );
     }

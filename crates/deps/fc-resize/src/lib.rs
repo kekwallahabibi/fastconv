@@ -428,11 +428,10 @@ fn bicubic(x: f64, b: f64, c: f64) -> f64 {
 fn kernel(filter: FilterType, x: f64) -> f64 {
     match filter {
         FilterType::Nearest | FilterType::Box => {
-            if x.abs() < 0.5 {
-                1.0
-            } else {
-                0.0
-            }
+            // Half-open window like the crate this replaces: the right
+            // endpoint belongs to the window, the left one does not, so a
+            // sample on a shared boundary is counted exactly once.
+            if x > -0.5 && x <= 0.5 { 1.0 } else { 0.0 }
         }
         FilterType::Bilinear => (1.0 - x.abs()).max(0.0),
         FilterType::Hamming => {
@@ -517,8 +516,8 @@ fn build_coefficient_table(
     let mut scratch: Vec<f64> = Vec::new();
     for output in 0..out_size {
         let center = (f64::from(output) + 0.5) * scale - 0.5;
-        let mut first = f64_to_i64((center - radius).floor() + 1.0);
-        let mut last = f64_to_i64((center + radius).ceil());
+        let mut first = f64_to_i64((center + 0.5 - radius).floor());
+        let mut last = f64_to_i64((center + 0.5 + radius).ceil());
         first = first.clamp(0, in_i64);
         last = last.clamp(0, in_i64);
         if first >= last {
@@ -1267,6 +1266,27 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn box_downscale_counts_shared_boundary_samples_once() -> Result<(), ResizeError> {
+        // 3 -> 2: source 1 sits exactly on the boundary shared by both
+        // windows. With a half-open window (right endpoint inclusive) it must
+        // keep its weight in exactly one output instead of being dropped by
+        // both.
+        let dst = resize_bytes(
+            &[0, 255, 0],
+            3,
+            1,
+            PixelType::U8,
+            2,
+            1,
+            ResizeOptions::new()
+                .resize_alg(convolution(FilterType::Box))
+                .use_alpha(false),
+        )?;
+        assert_eq!(dst, [128, 0]);
         Ok(())
     }
 
