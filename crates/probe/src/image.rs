@@ -4,8 +4,6 @@
 )]
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-#[cfg(feature = "img-ico")]
-use std::io::Cursor;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -2457,61 +2455,11 @@ fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
     if entry.data().is_empty() {
         return Err(invalid_image(path, "ICO icon entry has no image data"));
     }
-    if entry.is_png() {
-        let decoder = fc_png::Decoder::new(Cursor::new(entry.data()));
-        let reader = decoder
-            .read_info()
-            .map_err(|err| invalid_image(path, format!("invalid embedded ICO PNG: {err}")))?;
-        let info = reader.info();
-        if info.animation_control().is_some() {
-            return Err(invalid_image(
-                path,
-                "animated PNG (APNG) is not supported inside ICO entries",
-            ));
-        }
-        if info.width != entry.width() || info.height != entry.height() {
-            return Err(invalid_image(
-                path,
-                format!(
-                    "embedded ICO PNG is {}x{} but directory entry declares {}x{}",
-                    info.width,
-                    info.height,
-                    entry.width(),
-                    entry.height()
-                ),
-            ));
-        }
-    } else {
-        let data = entry.data();
-        if data.len() < 40 {
-            return Err(invalid_image(path, "truncated embedded ICO BMP DIB header"));
-        }
-        let dib_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if dib_size != 40 {
-            return Err(invalid_image(
-                path,
-                format!("unsupported embedded ICO BMP DIB header size {dib_size} (expected 40)"),
-            ));
-        }
-        // Mirror fc-ico's decoder contract so probe never admits an entry the
-        // pipeline will reject later.
-        let bit_count = u16::from_le_bytes([data[14], data[15]]);
-        if !matches!(bit_count, 1 | 4 | 8 | 16 | 24 | 32) {
-            return Err(invalid_image(
-                path,
-                format!("unsupported embedded ICO BMP bit depth {bit_count}"),
-            ));
-        }
-        let compression = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-        if compression != 0 {
-            return Err(invalid_image(
-                path,
-                format!(
-                    "unsupported embedded ICO BMP compression {compression} (expected uncompressed)"
-                ),
-            ));
-        }
-    }
+    // The codec owns the payload contract: probe must not admit an entry that
+    // decode would reject (bad DIB layout, missing mask, PNG dimension drift).
+    entry
+        .validate()
+        .map_err(|err| invalid_image(path, format!("invalid ICO icon: {err}")))?;
     let pixel_count = u64::from(entry.width()).saturating_mul(u64::from(entry.height()));
     if pixel_count > MAX_STILL_IMAGE_PIXELS {
         return Err(invalid_image(

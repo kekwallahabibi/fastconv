@@ -6,6 +6,28 @@ use fc_png::{BitDepth, ColorType, Decoder, FrameInfo, Transformations};
 
 use crate::{Error, IconImage};
 
+/// Validates a PNG payload's header without decoding pixel data.
+pub(crate) fn validate(data: &[u8], width: u32, height: u32) -> Result<(), Error> {
+    let mut decoder = Decoder::new(Cursor::new(data));
+    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
+    let reader = decoder
+        .read_info()
+        .map_err(|err| Error::format(format!("invalid embedded PNG: {err}")))?;
+    let info = reader.info();
+    if info.animation_control().is_some() {
+        return Err(Error::format(
+            "animated PNG (APNG) is not supported inside ICO entries",
+        ));
+    }
+    if info.width != width || info.height != height {
+        return Err(Error::format(format!(
+            "embedded PNG is {}x{} but the ICO entry declares {width}x{height}",
+            info.width, info.height
+        )));
+    }
+    Ok(())
+}
+
 /// Decodes a PNG payload whose `IHDR` dimensions must match the directory entry.
 pub(crate) fn decode(data: &[u8], width: u32, height: u32) -> Result<IconImage, Error> {
     let mut decoder = Decoder::new(Cursor::new(data));

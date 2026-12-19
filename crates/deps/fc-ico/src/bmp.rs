@@ -11,7 +11,7 @@
 use crate::{Error, le_u16, le_u32};
 
 /// Parsed DIB header plus the offsets of the XOR bitmap and optional AND mask.
-struct Header {
+pub(crate) struct Header {
     width: usize,
     height: usize,
     kind: SampleKind,
@@ -50,7 +50,11 @@ fn le_i32(bytes: &[u8], offset: usize) -> Option<i32> {
 }
 
 /// Validates the DIB header and computes every bitmap offset and stride.
-fn parse_header(data: &[u8], entry_width: u32, entry_height: u32) -> Result<Header, Error> {
+pub(crate) fn parse_header(
+    data: &[u8],
+    entry_width: u32,
+    entry_height: u32,
+) -> Result<Header, Error> {
     if data.len() < 40 {
         return Err(Error::format("truncated ICO BMP DIB header"));
     }

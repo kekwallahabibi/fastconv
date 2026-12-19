@@ -240,6 +240,23 @@ impl IconDirEntry {
         self.data.starts_with(&PNG_SIGNATURE)
     }
 
+    /// Validates the payload structure without decoding pixel data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] for malformed BMP DIB or PNG payloads,
+    /// including payloads whose dimensions disagree with the directory entry,
+    /// so callers can reject an entry before building a conversion plan.
+    pub fn validate(&self) -> Result<(), Error> {
+        let width = self.width();
+        let height = self.height();
+        if self.is_png() {
+            png::validate(&self.data, width, height)
+        } else {
+            bmp::parse_header(&self.data, width, height).map(|_| ())
+        }
+    }
+
     /// Decodes the payload into an RGBA image.
     ///
     /// # Errors

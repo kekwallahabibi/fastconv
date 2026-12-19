@@ -305,6 +305,29 @@ fn rejects_apng_payload() -> TestResult {
 }
 
 #[test]
+fn validate_matches_decode_admission() -> TestResult {
+    // 24 bpp, doubled height, no AND mask bytes: decode rejects, so validate
+    // must reject too (probe relies on it before planning a conversion).
+    let mut payload = dib_header(2, 2, 24, 0);
+    payload.extend_from_slice(&[0_u8; 8]);
+    let entry = first_entry(&single_entry_container(2, 1, 1, 32, &payload))?;
+    assert!(entry.validate().is_err());
+
+    // A well-formed 32 bpp entry validates.
+    let payload = dib(
+        1,
+        1,
+        32,
+        0,
+        &[],
+        &[pack_bgra32(&[[1, 2, 3, 4]])],
+        &[pack_mask(&[false])],
+    );
+    first_entry(&single_entry_container(1, 1, 1, 32, &payload))?.validate()?;
+    Ok(())
+}
+
+#[test]
 fn entry_accessors_report_stored_fields() -> TestResult {
     let payload = dib(
         2,
