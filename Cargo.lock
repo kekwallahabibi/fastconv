@@ -510,6 +510,7 @@ dependencies = [
  "fc-avif-mux",
  "fc-gif",
  "fc-ico",
+ "fc-jpeg-dec",
  "fc-ogg",
  "fc-png",
  "fc-tiff",
@@ -536,7 +537,6 @@ dependencies = [
  "zenavif",
  "zenavif-parse",
  "zenwebp",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -548,6 +548,7 @@ dependencies = [
  "fc-avif-mux",
  "fc-gif",
  "fc-ico",
+ "fc-jpeg-dec",
  "fc-png",
  "fc-tiff",
  "heifer",
@@ -559,7 +560,6 @@ dependencies = [
  "symphonia",
  "zenavif-parse",
  "zenwebp",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -582,6 +582,13 @@ name = "fc-ico"
 version = "0.1.0"
 dependencies = [
  "fc-png",
+]
+
+[[package]]
+name = "fc-jpeg-dec"
+version = "0.1.0"
+dependencies = [
+ "jpeg-encoder",
 ]
 
 [[package]]
@@ -2384,12 +2391,12 @@ version = "0.1.0"
 dependencies = [
  "fastconv-domain",
  "fastconv-probe",
+ "fc-jpeg-dec",
  "fc-png",
  "fc-wav",
  "jpeg-encoder",
  "symphonia",
  "zenwebp",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -2543,19 +2550,4 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "zune-core"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
-
-[[package]]
-name = "zune-jpeg"
-version = "0.5.16-rc3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df4c448e855250a3ffd70f393894383667d049c05eca66dcdb4d3f2f194e90c6"
-dependencies = [
- "zune-core",
 ]

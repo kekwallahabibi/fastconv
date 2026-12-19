@@ -2593,18 +2593,15 @@ mod tests {
     #[test]
     fn simd_jpeg_buffer_matches_builtin_encoder() -> Result<(), Box<dyn std::error::Error>> {
         use super::SimdJpegBuffer;
+        use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
         use jpeg_encoder::{
             ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder,
             SamplingFactor,
         };
-        use zune_jpeg::JpegDecoder;
-        use zune_jpeg::zune_core::bytestream::ZCursor;
-        use zune_jpeg::zune_core::colorspace::ColorSpace;
-        use zune_jpeg::zune_core::options::DecoderOptions;
 
         fn decode_rgb(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             let mut decoder = JpegDecoder::new_with_options(
-                ZCursor::new(bytes),
+                bytes,
                 DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB),
             );
             decoder.decode_headers()?;

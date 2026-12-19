@@ -13,14 +13,13 @@ use fastconv_domain::{
     ImageDimensions, ImageEncodeOptions, ImageExecutionMode, ImageInputFormat, ImageOutputFormat,
     PathRole,
 };
+use fc_jpeg_dec::{ColorSpace, JpegDecoder};
 #[cfg(feature = "img-heic")]
 use heifer::heifer_isobmff::boxes::{ConstructionMethod, FileType, HevcConfig, Property};
 #[cfg(feature = "img-heic")]
 use heifer::heifer_isobmff::{BoxIter, HeifFile, Item, ItemId, read_box_header};
 #[cfg(feature = "img-jxl")]
 use jxl::api::JxlBitstreamInput;
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
 
 use crate::{ProbeError, available_cpu_threads, canonical_or_parent, detect_host_hardware};
 

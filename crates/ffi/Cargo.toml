@@ -94,7 +94,7 @@ opt-level = "s"
 opt-level = 3
 [profile.release-mobile.package.yuv]
 opt-level = 3
-[profile.release-mobile.package.zune-jpeg]
+[profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
 [profile.release-mobile.package.jpeg-encoder]
 opt-level = 3

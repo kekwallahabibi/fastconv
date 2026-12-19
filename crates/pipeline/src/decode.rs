@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
+use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
 #[cfg(feature = "img-tiff")]
 use fc_tiff::decoder::Decoder as TiffDecoder;
 #[cfg(feature = "img-tiff")]
@@ -13,10 +14,6 @@ use jxl::api::{
     Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat,
 };
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::PipelineError;
 #[cfg(feature = "img-avif-dec")]
@@ -593,7 +590,7 @@ fn decode_jpeg_slice_into(
     };
 
     let mut decoder = JpegDecoder::new_with_options(
-        ZCursor::new(file_bytes),
+        file_bytes,
         DecoderOptions::default().jpeg_set_out_colorspace(initial_cs),
     );
     decoder
@@ -619,8 +616,7 @@ fn decode_jpeg_slice_into(
             DecodeTargetHint::Native,
             Some(ColorSpace::YCbCr | ColorSpace::RGB | ColorSpace::CMYK | ColorSpace::YCCK),
         ) => (ColorSpace::RGB, DecodedPixelFormat::Rgb8),
-        // `zune-jpeg` leaves RGB->RGBA unimplemented and packs 3-byte pixels/strides into
-        // CMYK/YCCK->RGBA outputs; route all three via RGB so the caller expands to RGBA8 cleanly.
+        // Route RGB/CMYK/YCCK via RGB so the caller expands to RGBA8 cleanly.
         #[cfg(feature = "nvenc")]
         (
             DecodeTargetHint::OpaqueRgba8,
@@ -639,9 +635,9 @@ fn decode_jpeg_slice_into(
     };
 
     if final_cs != initial_cs {
-        // Re-create so `color_convert_16` and `output_buffer_size` match `final_cs`.
+        // Re-create so `output_buffer_size` matches `final_cs`.
         decoder = JpegDecoder::new_with_options(
-            ZCursor::new(file_bytes),
+            file_bytes,
             DecoderOptions::default().jpeg_set_out_colorspace(final_cs),
         );
         decoder

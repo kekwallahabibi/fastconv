@@ -12,7 +12,7 @@ jpeg-encoder.workspace = true
 fc-png.workspace = true
 symphonia.workspace = true
 zenwebp.workspace = true
-zune-jpeg.workspace = true
+fc-jpeg-dec.workspace = true
 
 [lints]
 workspace = true
