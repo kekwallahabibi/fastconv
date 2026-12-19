@@ -404,13 +404,21 @@ fn sinc(x: f64) -> f64 {
     }
 }
 
-/// Mitchell-family bicubic with shape parameters `b` and `c`.
+/// Mitchell-Netravali bicubic with shape parameters `b` and `c`.
+///
+/// `(b, c) = (0, 0.5)` is Catmull-Rom and `(1/3, 1/3)` is Mitchell. Both
+/// pieces use the same `(b, c)` pair: using the Keys single-parameter form in
+/// only one of them breaks partition of unity and flips the outer lobe.
 fn bicubic(x: f64, b: f64, c: f64) -> f64 {
     let ax = x.abs();
     if ax < 1.0 {
-        ((b + 2.0) * ax - (b + 3.0)) * ax * ax + 1.0
+        (((12.0 - 9.0 * b - 6.0 * c) * ax + (-18.0 + 12.0 * b + 6.0 * c)) * ax * ax
+            + (6.0 - 2.0 * b))
+            / 6.0
     } else if ax < 2.0 {
-        ((c * ax - 5.0 * c) * ax + 8.0 * c) * ax - 4.0 * c
+        ((((-b - 6.0 * c) * ax + (6.0 * b + 30.0 * c)) * ax + (-12.0 * b - 48.0 * c)) * ax
+            + (8.0 * b + 24.0 * c))
+            / 6.0
     } else {
         0.0
     }
@@ -483,8 +491,9 @@ fn build_coefficient_table(
         width: in_size,
         height: out_size,
     };
-    let mut starts: Vec<u32> = Vec::new();
-    let mut source_starts: Vec<u32> = Vec::new();
+    let out_len = usize::try_from(out_size).unwrap_or(0);
+    let mut starts: Vec<u32> = Vec::with_capacity(out_len.saturating_add(1));
+    let mut source_starts: Vec<u32> = Vec::with_capacity(out_len);
     let mut weights: Vec<i32> = Vec::new();
     if in_size == out_size {
         for index in 0..in_size {
@@ -550,8 +559,14 @@ fn build_coefficient_table(
         let mut quantized_sum: i64 = 0;
         let mut largest: usize = 0;
         let mut largest_abs = -1.0_f64;
+        // Error diffusion: carry each tap's rounding residual into the next
+        // tap so the per-tap error does not accumulate on huge tap counts.
+        let mut carried = 0.0_f64;
         for (position, weight) in taps.iter().enumerate() {
-            let quantized = f64_to_i32((weight / sum * 65536.0).round());
+            let exact = (weight / sum).mul_add(65536.0, carried);
+            let rounded = exact.round();
+            carried = exact - rounded;
+            let quantized = f64_to_i32(rounded);
             weights.push(quantized);
             quantized_sum += i64::from(quantized);
             if weight.abs() > largest_abs {
@@ -828,17 +843,10 @@ fn run_convolution<S: Sample, const CHANNELS: usize>(
         .and_then(|pixels| pixels.checked_mul(stride))
         .ok_or_else(overflow)?;
     let premultiply_alpha = use_alpha && (CHANNELS == 2 || CHANNELS == 4);
-    if premultiply_alpha {
-        alpha_buffer.resize(src_bytes, 0);
-        premultiply::<S, CHANNELS>(&src[..src_bytes], &mut alpha_buffer[..src_bytes]);
-    }
-    let effective_src: &[u8] = if premultiply_alpha {
-        &alpha_buffer[..src_bytes]
-    } else {
-        src
-    };
     let need_vertical = geometry.src_height != geometry.dst_height;
     let need_horizontal = geometry.src_width != geometry.dst_width;
+    // Build the tables before growing the retained alpha buffer: a table
+    // error must not leave capacity that the caller's budget never sees.
     let vertical_table = if need_vertical {
         Some(build_coefficient_table(
             geometry.src_height,
@@ -856,6 +864,15 @@ fn run_convolution<S: Sample, const CHANNELS: usize>(
         )?)
     } else {
         None
+    };
+    if premultiply_alpha {
+        alpha_buffer.resize(src_bytes, 0);
+        premultiply::<S, CHANNELS>(&src[..src_bytes], &mut alpha_buffer[..src_bytes]);
+    }
+    let effective_src: &[u8] = if premultiply_alpha {
+        &alpha_buffer[..src_bytes]
+    } else {
+        src
     };
     match (&vertical_table, &horizontal_table) {
         (Some(vertical), Some(horizontal)) => {
@@ -1083,7 +1100,7 @@ impl Resizer {
 #[cfg(test)]
 mod tests {
     use super::images::{Image, ImageRef};
-    use super::{FilterType, PixelType, ResizeAlg, ResizeError, ResizeOptions, Resizer};
+    use super::{FilterType, PixelType, ResizeAlg, ResizeError, ResizeOptions, Resizer, kernel};
 
     fn assert_send<T: Send>() {}
 
@@ -1201,6 +1218,55 @@ mod tests {
                 .use_alpha(false),
         )?;
         assert_eq!(up, [10, 10, 20, 20]);
+        Ok(())
+    }
+
+    #[test]
+    fn catmull_rom_and_mitchell_match_reference_kernels() {
+        // Hand-computed Mitchell-Netravali values: Catmull-Rom is Keys a=-0.5,
+        // Mitchell is (B, C) = (1/3, 1/3). Both pieces must use the same pair.
+        let cases = [
+            (0.0_f64, 1.0_f64, 8.0 / 9.0),
+            (0.5, 0.5625, 0.534_722_222_222_222_2),
+            (1.0, 0.0, 1.0 / 18.0),
+            (1.5, -0.0625, -0.034_722_222_222_222_22),
+        ];
+        for (x, catmull, mitchell) in cases {
+            assert!(
+                (kernel(FilterType::CatmullRom, x) - catmull).abs() < 1e-12,
+                "CatmullRom at {x}"
+            );
+            assert!(
+                (kernel(FilterType::Mitchell, x) - mitchell).abs() < 1e-12,
+                "Mitchell at {x}"
+            );
+        }
+    }
+
+    #[test]
+    fn bicubic_filters_reproduce_a_linear_ramp() -> Result<(), ResizeError> {
+        let src: Vec<u8> = (0..16_u8).collect();
+        for filter in [FilterType::CatmullRom, FilterType::Mitchell] {
+            let dst = resize_bytes(
+                &src,
+                16,
+                1,
+                PixelType::U8,
+                8,
+                1,
+                ResizeOptions::new()
+                    .resize_alg(convolution(filter))
+                    .use_alpha(false),
+            )?;
+            // Scale 2: interior output x samples the ramp at center = 2x + 0.5.
+            for (x, value) in dst.iter().enumerate().skip(1).take(6) {
+                let center = 2.0 * f64::from(u32::try_from(x).unwrap_or(0)) + 0.5;
+                assert!(
+                    (f64::from(*value) - center).abs() <= 1.0,
+                    "{filter:?} x={x}: got {value}, want {center}"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! SIMD image resizing with bounded, reusable buffers.
+//! Image resizing with bounded, reusable buffers.
 //!
 //! This module wraps the in-tree `fc_resize` crate so every decoded
 //! frame can be scaled in place on a worker thread without allocating a fresh
@@ -319,11 +319,14 @@ fn coefficients_bytes(
         .and_then(|bytes| bytes.checked_add(2 * size_of::<u32>()))
         .ok_or_else(|| cap_error(label, max))?;
     // Flat tables live during the passes: per-output start accounting plus
-    // at most `window` i32 weights (tap count never exceeds the window).
+    // at most `window` i32 weights (tap count never exceeds the window),
+    // charged twice to cover the amortized-growth reallocation of the
+    // weights vector (old and new backing store coexist during a realloc).
     let normalized = size_of::<[usize; 4]>()
         .checked_add(
             window
                 .checked_mul(size_of::<i32>())
+                .and_then(|bytes| bytes.checked_mul(2))
                 .ok_or_else(|| cap_error(label, max))?,
         )
         .ok_or_else(|| cap_error(label, max))?;
@@ -701,7 +704,7 @@ fn scatter_rows(
     Ok(())
 }
 
-/// A reusable SIMD resizer for 8-bit packed pixel buffers.
+/// A reusable resizer for 8-bit packed pixel buffers.
 #[derive(Debug)]
 pub struct PackedResizer {
     resizer: Resizer,
@@ -886,7 +889,7 @@ fn resize_plane(
         .map_err(resize_error)
 }
 
-/// A reusable SIMD resizer for planar YUV420 and interleaved NV12 buffers.
+/// A reusable resizer for planar YUV420 and interleaved NV12 buffers.
 ///
 /// Luma is resized as `PixelType::U8` and chroma as `U8` (planar) or `U8x2`
 /// (NV12), always with alpha blending disabled. No RGB conversion happens.
@@ -1470,7 +1473,8 @@ impl Yuv420Resizer {
 /// growth of the backend's separately retained alpha and convolution buffers;
 /// the coefficient bound covers the transient `f64` build scratch (dropped
 /// before the passes) and the flat `Vec<u32>` starts / source-starts and
-/// `Vec<i32>` weights tables live during the passes. Identity resizes
+/// `Vec<i32>` weights tables live during the passes, with the weights charge
+/// doubled to cover their amortized-growth reallocation. Identity resizes
 /// need no workspace and return `(0, 0)`.
 ///
 /// # Errors
@@ -2154,9 +2158,9 @@ mod tests {
 
     #[test]
     fn workspace_counts_normalized_coefficient_tables() -> Result<(), ScaleError> {
-        // 1x2 -> 8,500,000x1: the transient f64 build plus flat starts alone
-        // are ~680 MB. The flat `Vec<u32>` starts and `Vec<i32>` weights add
-        // several hundred MB more for every output pixel.
+        // 1x2 -> 8,500,000x1: the per-axis charge is dominated by the flat
+        // `Vec<u32>` starts/source-starts plus the `Vec<i32>` weights (charged
+        // with a growth factor), on top of the transient f64 build scratch.
         let (images, coefficients) = resize_workspace_upper_bound(
             1,
             2,

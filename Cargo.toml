@@ -177,7 +177,7 @@ opt-level = 3
 [profile.dev.package.alac-encoder]
 opt-level = 3
 
-# SIMD resize kernels must run at full speed even in debug-profile tests.
+# Resize kernels must run at full speed even in debug-profile tests.
 [profile.dev.package.fc-resize]
 opt-level = 3
 
