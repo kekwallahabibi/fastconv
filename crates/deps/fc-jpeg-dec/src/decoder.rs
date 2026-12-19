@@ -1532,14 +1532,14 @@ pub(crate) fn decode_all(
     let mut frame: Option<Frame> = None;
     let mut adobe_transform: Option<u8> = None;
     let mut restart_interval = 0_usize;
-    let mut scan_count = 0_usize;
+    let mut scan_state = ScanState::default();
     let mut saw_eoi = false;
 
     loop {
         let marker = match reader.next_marker() {
             Ok(marker) => marker,
             Err(err) => {
-                if options.strict || frame.is_none() || scan_count == 0 {
+                if options.strict || frame.is_none() || scan_state.scan_count == 0 {
                     return Err(err);
                 }
                 break;
@@ -1586,6 +1586,7 @@ pub(crate) fn decode_all(
                     ));
                 }
                 allocate_coefficients(&mut parsed)?;
+                scan_state.component_seen = vec![false; parsed.components.len()];
                 frame = Some(parsed);
             }
             0xEE => {
@@ -1601,7 +1602,7 @@ pub(crate) fn decode_all(
                     data,
                     options,
                     restart_interval,
-                    &mut scan_count,
+                    &mut scan_state,
                 )?;
             }
             marker if is_unsupported_frame_marker(marker) => {
@@ -1613,10 +1614,13 @@ pub(crate) fn decode_all(
         }
     }
 
+    if options.strict && !scan_state.component_seen.iter().all(|&seen| seen) {
+        return Err(format_err("JPEG is missing scan data for a component"));
+    }
     finish_decode(
         frame,
         &tables,
-        scan_count,
+        scan_state.scan_count,
         saw_eoi,
         adobe_transform,
         options,
@@ -1638,6 +1642,14 @@ fn allocate_coefficients(frame: &mut Frame) -> Result<(), Error> {
 
 /// Decode one SOS scan: parse its header, classify the scan kind, and run
 /// the entropy decoder over the scan data.
+/// Per-stream scan bookkeeping: how many scans were decoded and which
+/// frame components were covered by an initial scan.
+#[derive(Debug, Default)]
+struct ScanState {
+    scan_count: usize,
+    component_seen: Vec<bool>,
+}
+
 fn decode_one_scan(
     reader: &mut MarkerReader<'_>,
     frame: &mut Frame,
@@ -1645,14 +1657,24 @@ fn decode_one_scan(
     data: &[u8],
     options: &DecoderOptions,
     restart_interval: usize,
-    scan_count: &mut usize,
+    state: &mut ScanState,
 ) -> Result<(), Error> {
     let (start, len) = reader.segment()?;
     let (components, ss, se, ah, al) = parse_sos_header(data, start, len, frame)?;
     let max_scans = 64 * frame.components.len();
-    *scan_count += 1;
-    if *scan_count > max_scans {
+    state.scan_count += 1;
+    if state.scan_count > max_scans {
         return Err(limit_err("too many JPEG scans"));
+    }
+    // A sequential scan codes every coefficient of its components; a
+    // progressive component is complete once its DC first scan ran (later
+    // AC bands and refinement scans may legitimately be absent or empty).
+    if !frame.progressive || (ss == 0 && ah == 0) {
+        for scan_comp in &components {
+            if let Some(slot) = state.component_seen.get_mut(scan_comp.component_index) {
+                *slot = true;
+            }
+        }
     }
     let kind = if frame.progressive {
         if ss == 0 {

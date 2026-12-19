@@ -42,10 +42,11 @@
 //! silently mis-decoded.
 //!
 //! In strict mode truncated entropy data, a missing restart marker, a
-//! missing EOI, and invalid Huffman codes are errors. In lenient
-//! (default) mode a truncated scan is padded with one-bits, mirroring
-//! libjpeg's treatment of damaged streams; callers that need completeness
-//! (MJPEG) check EOI themselves before decoding.
+//! missing EOI, invalid Huffman codes, and a frame component that never
+//! appears in a scan are errors. In lenient (default) mode a truncated
+//! scan is padded with one-bits, mirroring libjpeg's treatment of damaged
+//! streams; callers that need completeness (MJPEG) check EOI themselves
+//! before decoding.
 
 #![forbid(unsafe_code)]
 

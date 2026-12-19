@@ -276,6 +276,47 @@ fn rgba_output_is_available_for_rgb_input() -> TestResult {
     Ok(())
 }
 
+/// Rewrite a one-component SOF0 into a three-component frame whose scan
+/// still codes only the first component, i.e. a JPEG that is missing scan
+/// data for two components.
+fn widen_frame_to_three_components(bytes: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+    let sof = bytes
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xC0])
+        .ok_or("fixture has an SOF0 marker")?;
+    if bytes[sof + 9] != 1 {
+        return Err("fixture must be single-component".into());
+    }
+    let len = u16::from_be_bytes([bytes[sof + 2], bytes[sof + 3]]);
+    bytes[sof + 2..sof + 4].copy_from_slice(&(len + 6).to_be_bytes());
+    bytes[sof + 9] = 3;
+    // Insert two extra component specs after the existing one.
+    bytes.splice(sof + 13..sof + 13, [1, 0x11, 0, 2, 0x11, 0]);
+    Ok(())
+}
+
+#[test]
+fn strict_rejects_missing_component_scan() -> TestResult {
+    let luma = vec![128_u8; 16 * 16];
+    let mut bytes = encode_with(&luma, SIZE, SIZE, ColorType::Luma, false)?;
+    widen_frame_to_three_components(&mut bytes)?;
+    let strict = DecoderOptions::default()
+        .set_strict_mode(true)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    assert!(
+        JpegDecoder::new_with_options(bytes.as_slice(), strict)
+            .decode()
+            .is_err(),
+        "strict mode must reject a component without scan data"
+    );
+    // Lenient mode still reconstructs the image from what is present.
+    assert_eq!(
+        JpegDecoder::new(bytes.as_slice()).decode()?.len(),
+        16 * 16 * 3
+    );
+    Ok(())
+}
+
 #[test]
 fn cmyk_output_is_an_explicit_error() -> TestResult {
     let bytes = encode_quadrants()?;
