@@ -43,6 +43,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::num::NonZeroU32;
@@ -60,6 +61,8 @@ const MAX_ITEMS: usize = 1 << 20;
 const MAX_EXTENTS: usize = 1 << 22;
 /// Most compatible brands retained from a single `ftyp` box.
 const MAX_COMPATIBLE_BRANDS: usize = 1024;
+/// Hard cap on nested box depth validated under `meta`/`moov`.
+const MAX_CONTAINER_DEPTH: usize = 32;
 /// Alpha-signal URNs searched for inside a track's bytes (aux track cue).
 const ALPHA_AUX_URNS: [&[u8]; 2] = [
     b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
@@ -468,6 +471,21 @@ fn full_box(payload: &[u8]) -> Result<(u8, u32, &[u8])> {
     Ok((version, flags, &payload[4..]))
 }
 
+/// Rejects a parsed buffer whose live bytes would exceed the configured
+/// peak cap. Callers charge every simultaneously live buffer *before*
+/// reserving it, so a file whose declared tables expand past the cap fails
+/// instead of over-allocating.
+fn charge_peak(peak: Option<u64>, bytes: u64, what: &str) -> Result<()> {
+    if let Some(limit) = peak
+        && bytes > limit
+    {
+        return Err(Error::resource(format!(
+            "{what} exceeds the peak memory limit"
+        )));
+    }
+    Ok(())
+}
+
 /// One item property from `ipco`, in stored order.
 #[derive(Clone, Debug)]
 enum Property {
@@ -543,37 +561,27 @@ impl MetaIndex {
             .map_or(&[], |(_, indexes)| indexes.as_slice())
     }
 
-    /// Alpha still identification, strongest signal first: `iref/auxl`
-    /// targeting the primary, then an alpha `auxC` association, then an
-    /// `av01` item carrying any `auxC` association.
+    /// Alpha still identification: an `auxl` link targeting the primary whose
+    /// source item declares an alpha `auxC`, then any non-grid item with an
+    /// alpha `auxC` association. The link alone (or any `auxC`) is not proof:
+    /// depth and other auxiliary types also use `auxl`/`auxC`.
     fn alpha_item_id(&self) -> Option<u32> {
         let primary = self.primary_id?;
+        let has_alpha_auxc = |item_id: u32| {
+            self.properties_for(item_id)
+                .iter()
+                .any(|property| matches!(property, Property::AuxC { alpha: true }))
+        };
         for reference in &self.refs {
-            if reference.kind == *b"auxl" && reference.to_ids.contains(&primary) {
+            if reference.kind == *b"auxl"
+                && reference.to_ids.contains(&primary)
+                && has_alpha_auxc(reference.from_id)
+            {
                 return Some(reference.from_id);
             }
         }
-        let has_aux = |want_alpha: bool, item_id: u32| {
-            self.properties_for(item_id)
-                .iter()
-                .any(|property| match property {
-                    Property::AuxC { alpha } => *alpha || !want_alpha,
-                    Property::Other
-                    | Property::Ispe { .. }
-                    | Property::Av1C(_)
-                    | Property::Colr(_)
-                    | Property::Irot(_)
-                    | Property::Imir(_)
-                    | Property::Clap(_) => false,
-                })
-        };
         for item in &self.items {
-            if item.id != primary && item.item_type != Some(*b"grid") && has_aux(true, item.id) {
-                return Some(item.id);
-            }
-        }
-        for item in &self.items {
-            if item.id != primary && item.item_type == Some(*b"av01") && has_aux(false, item.id) {
+            if item.id != primary && item.item_type != Some(*b"grid") && has_alpha_auxc(item.id) {
                 return Some(item.id);
             }
         }
@@ -628,7 +636,6 @@ pub struct AvifParser<'a> {
     compatible_brands: Vec<[u8; 4]>,
     meta_range: Option<Range<usize>>,
     moov_range: Option<Range<usize>>,
-    mdat_content_start: Option<usize>,
     idat_range: Option<Range<usize>>,
     primary_meta_cache: OnceCell<Result<ImageMetadata>>,
     alpha_meta_cache: OnceCell<Result<Option<ImageMetadata>>>,
@@ -644,8 +651,8 @@ impl<'a> AvifParser<'a> {
     /// # Errors
     ///
     /// Returns [`Error`] when the input exceeds the peak cap, its first
-    /// box is not a well-formed `ftyp`, the major brand is not `avif` or
-    /// `avis`, a box extends past its container, known dimensions exceed
+    /// box is not a well-formed `ftyp`, `ftyp` carries no `avif` or `avis`
+    /// brand, a box extends past its container, known dimensions exceed
     /// the megapixel cap, or a sample table claims more entries than its
     /// box payload can hold.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
@@ -690,7 +697,9 @@ impl<'a> AvifParser<'a> {
         Self::construct(Cow::Owned(bytes), config.clone(), Some(limit))
     }
 
-    /// The `ftyp` major brand (`avif` or `avis` for accepted inputs).
+    /// The `ftyp` major brand, preserved verbatim. Accepted inputs carry an
+    /// `avif`/`avis` brand as major or compatible, so this is not necessarily
+    /// `avif` (a `mif1` major with an `avif` compatible brand is accepted).
     #[must_use]
     pub fn major_brand(&self) -> [u8; 4] {
         self.major_brand
@@ -753,6 +762,16 @@ impl<'a> AvifParser<'a> {
             Ok(metadata) => Ok(metadata.as_ref()),
             Err(error) => Err(error.clone()),
         }
+    }
+
+    /// Whether a still alpha auxiliary item is identified, independent of
+    /// whether its metadata is usable. Callers that only need alpha presence
+    /// (animation demux) use this instead of [`Self::alpha_metadata`], which
+    /// errors when the alpha item has no `ispe`.
+    #[must_use]
+    pub fn has_alpha_item(&self) -> bool {
+        self.resolve_meta()
+            .is_ok_and(|meta| meta.alpha_item_id().is_some())
     }
 
     /// Concatenated extents of the primary still item.
@@ -862,7 +881,6 @@ impl<'a> AvifParser<'a> {
             compatible_brands: top.compatible_brands,
             meta_range: top.meta_range,
             moov_range: top.moov_range,
-            mdat_content_start: top.mdat_content_start,
             idat_range: top.idat_range,
             primary_meta_cache: OnceCell::new(),
             alpha_meta_cache: OnceCell::new(),
@@ -885,12 +903,13 @@ struct TopLevel {
     compatible_brands: Vec<[u8; 4]>,
     meta_range: Option<Range<usize>>,
     moov_range: Option<Range<usize>>,
-    mdat_content_start: Option<usize>,
     idat_range: Option<Range<usize>>,
 }
 
-/// Walks top-level boxes, requires `ftyp` first with an `avif`/`avis`
-/// major brand, and records the first `meta`/`moov`/`mdat`/`idat` ranges.
+/// Walks top-level boxes, requires `ftyp` first with an `avif`/`avis` brand
+/// (major or compatible), and records the first `meta`/`moov`/`mdat`/`idat`
+/// ranges. Duplicate singleton boxes are rejected in strict mode and keep the
+/// first occurrence in lenient mode.
 fn scan_top_level(data: &[u8], lenient: bool) -> Result<TopLevel> {
     let mut iter = BoxIter::new(data, 0, data.len(), lenient);
     let first = iter
@@ -907,9 +926,6 @@ fn scan_top_level(data: &[u8], lenient: bool) -> Result<TopLevel> {
     }
     let mut major_brand = [0_u8; 4];
     major_brand.copy_from_slice(&ftyp[..4]);
-    if major_brand != *b"avif" && major_brand != *b"avis" {
-        return Err(Error::invalid("ftyp major brand is not avif or avis"));
-    }
     let brand_count = (ftyp.len() - 8) / 4;
     if brand_count > MAX_COMPATIBLE_BRANDS && !lenient {
         return Err(Error::resource("ftyp carries too many compatible brands"));
@@ -925,23 +941,23 @@ fn scan_top_level(data: &[u8], lenient: bool) -> Result<TopLevel> {
         brand.copy_from_slice(&ftyp[start..start + 4]);
         compatible_brands.push(brand);
     }
+    let is_avif = |brand: &[u8; 4]| *brand == *b"avif" || *brand == *b"avis";
+    if !is_avif(&major_brand) && !compatible_brands.iter().any(is_avif) {
+        return Err(Error::invalid("ftyp carries no avif or avis brand"));
+    }
     let mut top = TopLevel {
         major_brand,
         compatible_brands,
         meta_range: None,
         moov_range: None,
-        mdat_content_start: None,
         idat_range: None,
     };
     for raw in &mut iter {
         let raw_box = raw?;
         match &raw_box.kind {
-            b"meta" if top.meta_range.is_none() => top.meta_range = Some(raw_box.content),
-            b"moov" if top.moov_range.is_none() => top.moov_range = Some(raw_box.content),
-            b"mdat" if top.mdat_content_start.is_none() => {
-                top.mdat_content_start = Some(raw_box.content.start);
-            }
-            b"idat" if top.idat_range.is_none() => top.idat_range = Some(raw_box.content),
+            b"meta" => set_singleton(&mut top.meta_range, raw_box.content, lenient, "meta")?,
+            b"moov" => set_singleton(&mut top.moov_range, raw_box.content, lenient, "moov")?,
+            b"idat" => set_singleton(&mut top.idat_range, raw_box.content, lenient, "idat")?,
             _ => {}
         }
     }
@@ -956,13 +972,30 @@ fn scan_top_level(data: &[u8], lenient: bool) -> Result<TopLevel> {
             for raw in &mut iter {
                 let Ok(raw_box) = raw else { break };
                 if raw_box.kind == *b"idat" {
-                    top.idat_range = Some(raw_box.content);
-                    break;
+                    set_singleton(&mut top.idat_range, raw_box.content, lenient, "idat")?;
                 }
             }
         }
     }
     Ok(top)
+}
+
+/// Records a singleton box range: a duplicate is an error in strict mode and
+/// keeps the first occurrence in lenient mode.
+fn set_singleton(
+    slot: &mut Option<Range<usize>>,
+    value: Range<usize>,
+    lenient: bool,
+    what: &str,
+) -> Result<()> {
+    if slot.is_some() {
+        if lenient {
+            return Ok(());
+        }
+        return Err(Error::invalid(format!("duplicate {what} box")));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 impl AvifParser<'_> {
@@ -1005,10 +1038,10 @@ impl AvifParser<'_> {
     /// ranges. Only known containers are descended into.
     fn validate_structure(&self) -> Result<()> {
         if let Some(meta) = &self.meta_range {
-            self.validate_container(meta, 4)?;
+            self.validate_container(meta, 4, 0)?;
         }
         if let Some(moov) = &self.moov_range {
-            self.validate_container(moov, 0)?;
+            self.validate_container(moov, 0, 0)?;
         }
         Ok(())
     }
@@ -1017,7 +1050,10 @@ impl AvifParser<'_> {
         clippy::too_many_lines,
         reason = "one match over the container vocabulary keeps the descent table in one place"
     )]
-    fn validate_container(&self, parent: &Range<usize>, skip: usize) -> Result<()> {
+    fn validate_container(&self, parent: &Range<usize>, skip: usize, depth: usize) -> Result<()> {
+        if depth > MAX_CONTAINER_DEPTH {
+            return Err(Error::resource("AVIF box nesting exceeds the depth limit"));
+        }
         for raw in self.children(parent, skip)? {
             let raw_box = raw?;
             let content = &raw_box.content;
@@ -1026,20 +1062,20 @@ impl AvifParser<'_> {
                     if self.content_of(content).len() < 4 {
                         return Err(Error::invalid("truncated FullBox container header"));
                     }
-                    self.validate_container(content, 4)?;
+                    self.validate_container(content, 4, depth + 1)?;
                 }
                 b"iinf" => {
                     let bytes = self.content_of(content);
                     let (version, _, _) = full_box(bytes)?;
                     let count_bytes = if version == 0 { 2 } else { 4 };
-                    self.validate_container(content, 4 + count_bytes)?;
+                    self.validate_container(content, 4 + count_bytes, depth + 1)?;
                 }
                 b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"tref" | b"iprp"
                 | b"ipco" | b"dinf" | b"mvex" | b"udta" => {
-                    self.validate_container(content, 0)?;
+                    self.validate_container(content, 0, depth + 1)?;
                 }
                 b"dref" => {
-                    self.validate_container(content, 8)?;
+                    self.validate_container(content, 8, depth + 1)?;
                 }
                 _ => {}
             }
@@ -1078,24 +1114,27 @@ impl AvifParser<'_> {
                 }
             }
         }
-        if dims.is_none()
-            && self.moov_range.is_some()
+        let cap = u64::from(limit) * 1_000_000;
+        if let Some((width, height)) = dims
+            && u64::from(width) * u64::from(height) > cap
+        {
+            return Err(Error::resource(
+                "AVIF dimensions exceed the megapixel limit",
+            ));
+        }
+        // A still primary does not exempt the main track: each known
+        // dimension source is checked against the constructor's own cap.
+        if self.moov_range.is_some()
             && let Ok(tracks) = self.resolve_tracks()
             && let Some(main) = select_main_track(&tracks)
             && let Some(track) = tracks.get(main)
             && track.width > 0
             && track.height > 0
+            && u64::from(track.width) * u64::from(track.height) > cap
         {
-            dims = Some((track.width, track.height));
-        }
-        if let Some((width, height)) = dims {
-            let pixels = u64::from(width) * u64::from(height);
-            let cap = u64::from(limit) * 1_000_000;
-            if pixels > cap {
-                return Err(Error::resource(
-                    "AVIF dimensions exceed the megapixel limit",
-                ));
-            }
+            return Err(Error::resource(
+                "AVIF track dimensions exceed the megapixel limit",
+            ));
         }
         Ok(())
     }
@@ -1275,7 +1314,17 @@ impl AvifParser<'_> {
                 if raw_box.kind != *b"infe" {
                     continue;
                 }
+                if infe_items.len() >= MAX_ITEMS {
+                    return Err(Error::resource("iinf carries too many items"));
+                }
                 infe_items.push(parse_infe(self.content_of(&raw_box.content))?);
+            }
+            if !self.config.lenient
+                && u64::try_from(infe_items.len()).unwrap_or(u64::MAX) != entry_count
+            {
+                return Err(Error::invalid(
+                    "iinf entry count does not match its declared count",
+                ));
             }
         }
         if let Some(iprp) = self.find_child(meta, 4, *b"iprp")? {
@@ -1290,15 +1339,29 @@ impl AvifParser<'_> {
         }
         // Merge: iloc order first (it carries the extents), then any
         // infe-only items, enriching matches with infe type/hidden flags.
+        // Index the infe records once so the merge stays linear instead of
+        // rescanning the list per iloc item.
+        let mut infe_by_id: HashMap<u32, &ItemInfo> = HashMap::new();
+        infe_by_id
+            .try_reserve(infe_items.len())
+            .map_err(|_| Error::resource("item index allocation failed"))?;
+        for infe in &infe_items {
+            infe_by_id.entry(infe.id).or_insert(infe);
+        }
+        let mut merged_ids: HashSet<u32> = HashSet::new();
+        merged_ids
+            .try_reserve(iloc_items.len().saturating_add(infe_items.len()))
+            .map_err(|_| Error::resource("item index allocation failed"))?;
         for mut item in iloc_items {
-            if let Some(infe) = infe_items.iter().find(|entry| entry.id == item.id) {
+            if let Some(infe) = infe_by_id.get(&item.id) {
                 item.item_type = infe.item_type;
                 item.hidden = infe.hidden;
             }
+            merged_ids.insert(item.id);
             index.items.push(item);
         }
         for infe in infe_items {
-            if index.items.iter().all(|item| item.id != infe.id) {
+            if merged_ids.insert(infe.id) {
                 index.items.push(infe);
             }
         }
@@ -1317,9 +1380,14 @@ impl AvifParser<'_> {
                     .push(parse_property(self, &raw_box, self.peak_limit)?);
             }
         }
-        if let Some(ipma) = self.find_child(iprp, 0, *b"ipma")? {
-            index.associations = parse_ipma(self.content_of(&ipma.content))?;
+        let mut associations = Vec::new();
+        for raw in self.children(iprp, 0)? {
+            let raw_box = raw?;
+            if raw_box.kind == *b"ipma" {
+                associations.extend(parse_ipma(self.content_of(&raw_box.content))?);
+            }
         }
+        index.associations = associations;
         Ok(())
     }
 
@@ -1331,7 +1399,9 @@ impl AvifParser<'_> {
             let mut cursor = Cursor::new(self.content_of(&raw_box.content));
             let (from_id, mut to_ids) = if version == 1 {
                 let from = cursor.u32()?;
-                let count = cursor.u32()?;
+                // Version 1 widens the item ids only; the reference count
+                // stays 16-bit.
+                let count = cursor.u16()?;
                 let mut tos = Vec::new();
                 for _ in 0..count {
                     tos.push(cursor.u32()?);
@@ -1476,23 +1546,30 @@ impl AvifParser<'_> {
                 "iloc data_reference_index outside this file is not supported",
             ));
         }
-        let anchor: u64 = match item.construction_method {
-            0 => 0,
-            1 => u64::try_from(
-                self.mdat_content_start
-                    .ok_or_else(|| Error::invalid("mdat-relative item in a file without mdat"))?,
-            )
-            .unwrap_or(u64::MAX),
-            2 => u64::try_from(
-                self.idat_range
+        // Source range the extents address: the whole file for construction
+        // method 0, the `meta/idat` payload for method 1. Method 2
+        // (item-relative) is not implemented.
+        let file_len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
+        let (anchor, source_end) = match item.construction_method {
+            0 => (0, file_len),
+            1 => {
+                let idat = self
+                    .idat_range
                     .as_ref()
-                    .map(|range| range.start)
-                    .ok_or_else(|| Error::invalid("idat-relative item without idat"))?,
-            )
-            .unwrap_or(u64::MAX),
+                    .ok_or_else(|| Error::invalid("idat-relative item in a file without idat"))?;
+                (
+                    u64::try_from(idat.start).unwrap_or(u64::MAX),
+                    u64::try_from(idat.end).unwrap_or(u64::MAX),
+                )
+            }
+            2 => {
+                return Err(Error::unsupported(
+                    "item-relative iloc construction method is not supported",
+                ));
+            }
             _ => {
                 return Err(Error::unsupported(
-                    "iloc construction_method above 2 is not supported",
+                    "iloc construction method above 2 is not supported",
                 ));
             }
         };
@@ -1500,18 +1577,20 @@ impl AvifParser<'_> {
             .checked_add(extent.base_offset)
             .and_then(|value| value.checked_add(extent.offset))
             .ok_or_else(|| Error::invalid("iloc extent offset overflows"))?;
+        if start > source_end {
+            return Err(Error::invalid(
+                "iloc extent starts past the end of its source",
+            ));
+        }
         let length = if extent.length_to_eof {
-            u64::try_from(self.data.len())
-                .unwrap_or(u64::MAX)
-                .checked_sub(start)
-                .ok_or_else(|| Error::invalid("iloc extent starts past end of file"))?
+            source_end - start
         } else {
             extent.length
         };
         let end = start
             .checked_add(length)
             .ok_or_else(|| Error::invalid("iloc extent overflows the file"))?;
-        if end > u64::try_from(self.data.len()).unwrap_or(u64::MAX) {
+        if end > source_end {
             return Err(Error::invalid("iloc extent out of bounds"));
         }
         let start_usize = usize::try_from(start)
@@ -1641,8 +1720,31 @@ impl AvifParser<'_> {
     }
 
     fn resolve_stbl(&self, stbl: &Range<usize>, track: &mut TrackInfo) -> Result<()> {
+        // Singleton sample-table boxes follow the crate-wide policy:
+        // duplicates are rejected in strict mode and keep the first
+        // occurrence in lenient mode. `stsz`/`stz2` and `stco`/`co64` are
+        // alternative spellings of one table, so they share a group.
+        let mut seen: Vec<[u8; 4]> = Vec::new();
         for raw in self.children(stbl, 0)? {
             let raw_box = raw?;
+            let group = match &raw_box.kind {
+                b"stsd" => Some(*b"stsd"),
+                b"stts" => Some(*b"stts"),
+                b"stsz" | b"stz2" => Some(*b"samp"),
+                b"stsc" => Some(*b"stsc"),
+                b"stco" | b"co64" => Some(*b"chof"),
+                b"ctts" => Some(*b"ctts"),
+                _ => None,
+            };
+            if let Some(group) = group {
+                if seen.contains(&group) {
+                    if self.config.lenient {
+                        continue;
+                    }
+                    return Err(Error::invalid("duplicate sample table box"));
+                }
+                seen.push(group);
+            }
             let payload = self.content_of(&raw_box.content);
             let (_, _, rest) = full_box(payload)?;
             match &raw_box.kind {
@@ -1679,6 +1781,23 @@ impl AvifParser<'_> {
         };
         let aux_index = select_aux_track(&tracks, main_index, &self.data);
         let main = &tracks[main_index];
+        // Charge every buffer this call keeps live (both sample-range vectors
+        // plus the frame vector) against the peak cap before reserving.
+        let aux_samples = aux_index.map_or(0, |index| tracks[index].sample_sizes.len());
+        let range_bytes = u64::try_from(main.sample_sizes.len().saturating_add(aux_samples))
+            .unwrap_or(u64::MAX)
+            .checked_mul(u64::try_from(std::mem::size_of::<Range<usize>>()).unwrap_or(u64::MAX))
+            .ok_or_else(|| Error::resource("sample range size overflow"))?;
+        let frame_bytes = u64::try_from(main.sample_sizes.len())
+            .unwrap_or(u64::MAX)
+            .checked_mul(
+                u64::try_from(std::mem::size_of::<AnimatedFrame<'_>>()).unwrap_or(u64::MAX),
+            )
+            .ok_or_else(|| Error::resource("frame buffer size overflow"))?;
+        let live_bytes = range_bytes
+            .checked_add(frame_bytes)
+            .ok_or_else(|| Error::resource("frame buffer size overflow"))?;
+        charge_peak(self.peak_limit, live_bytes, "animation frame buffers")?;
         let main_ranges = track_sample_ranges(main, &self.data)?;
         let aux_ranges: Vec<Range<usize>> = match aux_index {
             Some(index) => track_sample_ranges(&tracks[index], &self.data)?,
@@ -1718,19 +1837,29 @@ fn select_main_track(tracks: &[TrackInfo]) -> Option<usize> {
         .position(|track| track.first_sample_type == Some(*b"av01") && track.handler != *b"auxv")
 }
 
-/// Picks the aux track for `main`: auxiliary handler, a `tref/auxl`
-/// reference to the main track id, or an alpha URN inside the track bytes.
+/// Picks the aux track for `main`: a `tref/auxl` reference to the main track
+/// wins, then an auxiliary handler or an alpha URN inside the track bytes.
+/// A candidate whose `auxl` points at another track is never selected by the
+/// fallback, so it cannot shadow a correctly linked alpha track.
 fn select_aux_track(tracks: &[TrackInfo], main: usize, data: &[u8]) -> Option<usize> {
     let main_track = tracks.get(main)?;
+    let linked = |track: &TrackInfo| {
+        main_track.track_id != 0 && track.auxl_targets.contains(&main_track.track_id)
+    };
+    if let Some((index, _)) = tracks
+        .iter()
+        .enumerate()
+        .find(|(index, track)| *index != main && linked(track) && track.handler == *b"auxv")
+    {
+        return Some(index);
+    }
     tracks
         .iter()
         .enumerate()
         .find(|(index, track)| {
             *index != main
-                && (track.handler == *b"auxv"
-                    || (main_track.track_id != 0
-                        && track.auxl_targets.contains(&main_track.track_id))
-                    || contains_alpha_urn(data, track))
+                && (track.auxl_targets.is_empty() || linked(track))
+                && (track.handler == *b"auxv" || contains_alpha_urn(data, track))
         })
         .map(|(index, _)| index)
 }
@@ -1935,29 +2064,34 @@ fn parse_property(
 }
 
 /// Parses `av1C` per the `AV1CodecConfigurationRecord` bit packing:
-/// marker(1), profile(3), level(5), tier(1), `high_bitdepth(1)`,
-/// `twelve_bit(1)`, monochrome(1), `subsampling_x(1)`, `subsampling_y(1)`,
-/// `chroma_sample_position(2)`, all MSB-first.
+/// marker(1)=1 + version(7)=1 in byte 0, profile(3) + level(5) in byte 1,
+/// tier(1), `high_bitdepth(1)`, `twelve_bit(1)`, monochrome(1),
+/// `subsampling_x(1)`, `subsampling_y(1)`, `chroma_sample_position(2)` in
+/// byte 2, all MSB-first.
 fn parse_av1c(payload: &[u8]) -> Option<Av1Config> {
     let b0 = *payload.first()?;
     let b1 = *payload.get(1)?;
     let b2 = *payload.get(2)?;
-    let high_bitdepth = (b1 >> 5) & 1 == 1;
-    let twelve_bit = (b1 >> 4) & 1 == 1;
+    // Marker bit must be set and the record version must be 1.
+    if b0 & 0x80 == 0 || b0 & 0x7F != 1 {
+        return None;
+    }
+    let high_bitdepth = (b2 >> 6) & 1 == 1;
+    let twelve_bit = (b2 >> 5) & 1 == 1;
     let bit_depth = if high_bitdepth {
         if twelve_bit { 12 } else { 10 }
     } else {
         8
     };
     Some(Av1Config {
-        profile: (b0 >> 4) & 0x07,
-        level: ((b0 & 0x0F) << 1) | (b1 >> 7),
-        tier: (b1 >> 6) & 1,
+        profile: b1 >> 5,
+        level: b1 & 0x1F,
+        tier: b2 >> 7,
         bit_depth,
-        monochrome: (b1 >> 3) & 1 == 1,
-        chroma_subsampling_x: (b1 >> 2) & 1,
-        chroma_subsampling_y: (b1 >> 1) & 1,
-        chroma_sample_position: ((b1 & 1) << 1) | (b2 >> 7),
+        monochrome: (b2 >> 4) & 1 == 1,
+        chroma_subsampling_x: (b2 >> 3) & 1,
+        chroma_subsampling_y: (b2 >> 2) & 1,
+        chroma_sample_position: b2 & 0x03,
     })
 }
 
@@ -2002,10 +2136,13 @@ fn parse_colr(payload: &[u8], peak: Option<u64>) -> Result<Option<ColorInformati
 
 /// Parses `ipma` into per-item 1-based property index lists.
 fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
-    let (version, _, rest) = full_box(payload)?;
+    let (version, flags, rest) = full_box(payload)?;
     if version > 1 {
         return Err(Error::unsupported("ipma version is not 0 or 1"));
     }
+    // Version selects the item-id width; flag bit 0 selects the association
+    // width (and therefore the property-index mask).
+    let wide_associations = flags & 1 == 1;
     let mut cursor = Cursor::new(rest);
     let entry_count = cursor.u32()?;
     let mut associations = Vec::new();
@@ -2018,12 +2155,12 @@ fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
         let assoc_count = cursor.u8()?;
         let mut indexes = Vec::new();
         for _ in 0..assoc_count {
-            let raw = if version == 1 {
+            let raw = if wide_associations {
                 u32::from(cursor.u16()?)
             } else {
                 u32::from(cursor.u8()?)
             };
-            let property_index = if version == 1 {
+            let property_index = if wide_associations {
                 raw & 0x7FFF
             } else {
                 raw & 0x7F
@@ -2069,6 +2206,7 @@ fn parse_iloc(payload: &[u8]) -> Result<Vec<ItemInfo>> {
     items
         .try_reserve_exact(entry_count)
         .map_err(|_| Error::resource("iloc item allocation failed"))?;
+    let mut total_extents: usize = 0;
     for _ in 0..entry_count {
         let id = if version == 2 {
             cursor.u32()?
@@ -2079,7 +2217,10 @@ fn parse_iloc(payload: &[u8]) -> Result<Vec<ItemInfo>> {
         let data_reference_index = cursor.u16()?;
         let base_offset = cursor.uint_n(base_offset_size)?;
         let extent_count = usize::from(cursor.u16()?);
-        if items.len() + extent_count > MAX_EXTENTS {
+        total_extents = total_extents
+            .checked_add(extent_count)
+            .ok_or_else(|| Error::resource("iloc extent count overflows"))?;
+        if total_extents > MAX_EXTENTS {
             return Err(Error::resource("iloc declares too many extents"));
         }
         let mut extents = Vec::new();
@@ -2243,7 +2384,7 @@ fn parse_stsz(rest: &[u8], peak: Option<u64>) -> Result<Vec<u32>> {
     Ok(sizes)
 }
 
-fn parse_stz2(rest: &[u8], _peak: Option<u64>) -> Result<Vec<u32>> {
+fn parse_stz2(rest: &[u8], peak: Option<u64>) -> Result<Vec<u32>> {
     let mut cursor = Cursor::new(rest);
     cursor.skip(3)?;
     let field_size = cursor.u8()?;
@@ -2262,6 +2403,12 @@ fn parse_stz2(rest: &[u8], _peak: Option<u64>) -> Result<Vec<u32>> {
     }
     let count_usize =
         usize::try_from(count).map_err(|_| Error::resource("stz2 sample count does not fit"))?;
+    // The packed payload is bounded above, but the expanded table is four
+    // bytes per sample: charge that expansion against the peak cap.
+    let table_bytes = u64::from(count)
+        .checked_mul(4)
+        .ok_or_else(|| Error::resource("stz2 expansion size overflow"))?;
+    charge_peak(peak, table_bytes, "stz2 sample table")?;
     let mut sizes = Vec::new();
     sizes
         .try_reserve_exact(count_usize)

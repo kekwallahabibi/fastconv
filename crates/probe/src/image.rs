@@ -1223,7 +1223,7 @@ fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
     }
     Ok((
         ImageDimensions::new(width, height)?,
-        matches!(parser.alpha_metadata(), Ok(Some(_))),
+        parser.has_alpha_item(),
     ))
 }
 

@@ -152,10 +152,7 @@ pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
             }
             (durations, info.has_alpha)
         }
-        None => (
-            vec![100_000_u64],
-            matches!(parser.alpha_metadata(), Ok(Some(_))),
-        ),
+        None => (vec![100_000_u64], parser.has_alpha_item()),
     };
     Ok(animation_media(width, height, VideoCodec::Avif, &durations))
 }
@@ -689,7 +686,7 @@ where
     } else {
         let (width, height) = primary_dimensions(&bytes)
             .ok_or_else(|| decode_error(path, "still AVIF has no readable image dimensions"))?;
-        let alpha = matches!(parser.alpha_metadata(), Ok(Some(_)));
+        let alpha = parser.has_alpha_item();
         (width, height, alpha)
     };
     if width == 0 || height == 0 {

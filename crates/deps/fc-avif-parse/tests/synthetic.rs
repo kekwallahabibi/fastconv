@@ -41,18 +41,18 @@ fn ftyp(major: [u8; 4]) -> Vec<u8> {
     bx(*b"ftyp", &body)
 }
 
-/// Packs an `av1C` record with the MSB-first bit layout the parser reads:
-/// marker(1) profile(3) level(5) tier(1) high(1) twelve(1) mono(1) ssx(1)
-/// ssy(1) csp(2), then a reserved byte.
+/// Packs an `av1C` record per `AV1CodecConfigurationRecord`:
+/// marker(1)+version(7) = `0x81`, profile(3)+level(5),
+/// tier(1)+high(1)+twelve(1)+mono(1)+ssx(1)+ssy(1)+csp(2), reserved byte.
 fn av1c(profile: u8, level: u8, tier: u8, high: bool, twelve: bool, mono: bool) -> Vec<u8> {
-    let b0 = 0x80 | ((profile & 0x07) << 4) | ((level >> 1) & 0x0F);
-    let b1 = ((level & 1) << 7)
-        | ((tier & 1) << 6)
-        | (u8::from(high) << 5)
-        | (u8::from(twelve) << 4)
-        | (u8::from(mono) << 3)
-        | (1 << 2); // ssx
-    vec![b0, b1, 0x00, 0x00]
+    let b0 = 0x81;
+    let b1 = ((profile & 0x07) << 5) | (level & 0x1F);
+    let b2 = ((tier & 1) << 7)
+        | (u8::from(high) << 6)
+        | (u8::from(twelve) << 5)
+        | (u8::from(mono) << 4)
+        | (1 << 3); // ssx
+    vec![b0, b1, b2, 0x00]
 }
 
 fn colr_nclx() -> Vec<u8> {
@@ -142,7 +142,10 @@ fn meta_still(
     ispe_body.extend_from_slice(&16_u32.to_be_bytes());
     ispe_body.extend_from_slice(&12_u32.to_be_bytes());
     ipco.extend_from_slice(&full(*b"ispe", 0, 0, &ispe_body));
-    ipco.extend_from_slice(&bx(*b"av1C", &av1c(0, 7, 0, true, false, false)));
+    // Independent wire record (not produced by the `av1c` helper):
+    // marker+version 0x81, profile 0 level 7, tier 0 high-bitdepth 4:2:0
+    // with chroma sample position 2.
+    ipco.extend_from_slice(&bx(*b"av1C", &[0x81, 0x07, 0x4E, 0x00]));
     ipco.extend_from_slice(&colr_nclx());
     ipco.extend_from_slice(&bx(*b"irot", &[1]));
     ipco.extend_from_slice(&bx(*b"imir", &[1]));
@@ -490,8 +493,12 @@ fn still_primary_dims_data_method0() -> Result<()> {
         .ok_or_else(|| Error::invalid("missing av1C"))?;
     assert_eq!(config.profile, 0);
     assert_eq!(config.level, 7);
+    assert_eq!(config.tier, 0);
     assert_eq!(config.bit_depth, 10);
     assert!(!config.monochrome);
+    assert_eq!(config.chroma_subsampling_x, 1);
+    assert_eq!(config.chroma_subsampling_y, 1);
+    assert_eq!(config.chroma_sample_position, 2);
     let color = meta
         .color
         .clone()
@@ -518,10 +525,93 @@ fn still_primary_dims_data_method0() -> Result<()> {
 }
 
 #[test]
-fn still_primary_data_method1_mdat_relative() -> Result<()> {
-    let bytes = still_file(1, false);
+fn still_primary_data_method1_idat_relative() -> Result<()> {
+    // Construction method 1 addresses the `meta/idat` payload (here a
+    // top-level idat, which the top-level scan records).
+    let header = ftyp(*b"avif");
+    let iloc = iloc_v1(1, &[(1, 0, COLOR_DATA.len() as u64)]);
+    let meta = meta_still(&iloc, false, *b"av01", &[], &[1, 2, 3, 4, 5, 6]);
+    let mut bytes = header;
+    bytes.extend_from_slice(&meta);
+    bytes.extend_from_slice(&bx(*b"idat", COLOR_DATA));
     let parser = AvifParser::from_bytes(&bytes)?;
     assert_eq!(parser.primary_data()?, COLOR_DATA);
+    Ok(())
+}
+
+#[test]
+fn still_primary_data_method1_extent_past_idat_is_err() -> Result<()> {
+    let header = ftyp(*b"avif");
+    let iloc = iloc_v1(1, &[(1, 0, COLOR_DATA.len() as u64 + 4)]);
+    let meta = meta_still(&iloc, false, *b"av01", &[], &[1, 2, 3, 4, 5, 6]);
+    let mut bytes = header;
+    bytes.extend_from_slice(&meta);
+    bytes.extend_from_slice(&bx(*b"idat", COLOR_DATA));
+    let parser = AvifParser::from_bytes(&bytes)?;
+    assert!(parser.primary_data().is_err());
+    Ok(())
+}
+
+#[test]
+fn still_primary_data_method2_item_relative_is_unsupported() -> Result<()> {
+    let bytes = still_file(2, false);
+    let parser = AvifParser::from_bytes(&bytes)?;
+    let first = parser.primary_data();
+    assert!(matches!(&first, Err(error) if error.to_string().contains("item-relative")));
+    Ok(())
+}
+
+#[test]
+fn compatible_avif_brand_is_accepted() -> Result<()> {
+    // Major brand mif1 with an avif compatible brand: the probe routes this
+    // to the AVIF parser, so construction must accept it and keep the major
+    // brand verbatim.
+    let mut bytes = still_file(0, false);
+    let mut body = Vec::new();
+    body.extend_from_slice(b"mif1");
+    body.extend_from_slice(&0_u32.to_be_bytes());
+    body.extend_from_slice(b"avif");
+    body.extend_from_slice(b"mif1");
+    let replacement = bx(*b"ftyp", &body);
+    assert_eq!(replacement.len(), 24);
+    bytes.splice(..24, replacement);
+    let parser = AvifParser::from_bytes(&bytes)?;
+    assert_eq!(parser.major_brand(), *b"mif1");
+    assert_eq!(parser.primary_data()?, COLOR_DATA);
+    Ok(())
+}
+
+#[test]
+fn ftyp_without_avif_brand_is_rejected() {
+    let mut bytes = still_file(0, false);
+    let mut body = Vec::new();
+    body.extend_from_slice(b"mif1");
+    body.extend_from_slice(&0_u32.to_be_bytes());
+    body.extend_from_slice(b"mif1");
+    body.extend_from_slice(b"miaf");
+    let replacement = bx(*b"ftyp", &body);
+    assert_eq!(replacement.len(), 24);
+    bytes.splice(..24, replacement);
+    assert!(AvifParser::from_bytes(&bytes).is_err());
+}
+
+#[test]
+fn duplicate_top_level_meta_strict_rejects_lenient_first_wins() -> Result<()> {
+    let header = ftyp(*b"avif");
+    let meta = meta_still(
+        &iloc_v0(&[(1, 0, COLOR_DATA.len() as u64)]),
+        false,
+        *b"av01",
+        &[],
+        &[1, 2, 3, 4, 5, 6],
+    );
+    let mut bytes = header;
+    bytes.extend_from_slice(&meta);
+    bytes.extend_from_slice(&meta);
+    assert!(AvifParser::from_bytes(&bytes).is_err());
+    let config = DecodeConfig::default().lenient(true);
+    let parser = AvifParser::from_bytes_with_config(&bytes, &config)?;
+    assert_eq!(parser.primary_metadata()?.max_frame_width.get(), 16);
     Ok(())
 }
 
@@ -603,6 +693,9 @@ fn bad_major_brand_is_construction_error() {
     let bytes = still_file(0, false);
     let mut heic = bytes.clone();
     heic[8..12].copy_from_slice(b"heic");
+    // Remove the avif compatible brand too: only a major brand swap is now
+    // accepted when an AVIF compatible brand remains.
+    heic[16..20].copy_from_slice(b"heic");
     assert!(AvifParser::from_bytes(&heic).is_err());
 }
 
@@ -745,11 +838,11 @@ fn meta_minimal(iloc: &[u8], extra: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn construction_method2_idat_inside_meta_resolves() -> Result<()> {
+fn construction_method1_idat_inside_meta_resolves() -> Result<()> {
     // HEIF-standard placement: the idat payload lives INSIDE meta and the
-    // primary extent is idat-relative (construction_method 2, offset 0).
+    // primary extent is idat-relative (construction method 1, offset 0).
     let iloc = iloc_v1(
-        2,
+        1,
         &[(1, 0, u64::try_from(COLOR_DATA.len()).unwrap_or(u64::MAX))],
     );
     let meta = meta_minimal(&iloc, &bx(*b"idat", COLOR_DATA));
@@ -894,6 +987,31 @@ fn constant_stsz_huge_count_small_peak_is_err() -> Result<()> {
     let parser = AvifParser::from_bytes_with_config(&bytes, &config)?;
     assert!(matches!(parser.frames().next(), Some(Err(_))));
     assert!(parser.animation_info().is_none());
+    Ok(())
+}
+
+#[test]
+fn stz2_expansion_is_charged_against_peak() -> Result<()> {
+    // 1024 16-bit samples expand to a 4 KiB table; a 2 KiB peak must reject
+    // the expansion even though the packed payload itself is small.
+    let bytes = single_track_avis(&stz2_box(16, &[0_u32; 1024]), 1024, &frame_payload());
+    let config = DecodeConfig::default().with_peak_memory_limit(3000);
+    let parser = AvifParser::from_bytes_with_config(&bytes, &config)?;
+    let first = parser.frames().next();
+    assert!(matches!(&first, Some(Err(error)) if error.to_string().contains("peak")));
+    Ok(())
+}
+
+#[test]
+fn frame_buffers_are_charged_against_peak() -> Result<()> {
+    // The sample-size and duration tables fit a 20 KiB peak, but the range
+    // and frame vectors for 1000 samples (16 + 40 bytes each) do not.
+    let sizes = vec![0_u32; 1000];
+    let bytes = single_track_avis(&stsz_variable(&sizes), 1000, &frame_payload());
+    let config = DecodeConfig::default().with_peak_memory_limit(20_000);
+    let parser = AvifParser::from_bytes_with_config(&bytes, &config)?;
+    let first = parser.frames().next();
+    assert!(matches!(&first, Some(Err(error)) if error.to_string().contains("peak")));
     Ok(())
 }
 
