@@ -633,11 +633,27 @@ struct CappedVec<'a> {
 
 impl Write for CappedVec<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len().saturating_add(buf.len()) > self.cap {
+        let needed = self.bytes.len().saturating_add(buf.len());
+        if needed > self.cap {
             return Err(std::io::Error::other(format!(
                 "MJPEG frame exceeds the {}-byte cap",
                 self.cap
             )));
+        }
+        if needed > self.bytes.capacity() {
+            // Geometric growth capped at the admitted budget keeps both the
+            // length and the capacity bounded, without reserving the full cap
+            // for a small frame that is then retained by the packet assembler.
+            let target = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(self.cap);
+            let additional = target.saturating_sub(self.bytes.len());
+            self.bytes
+                .try_reserve_exact(additional)
+                .map_err(|_| std::io::Error::other("MJPEG output allocation failed"))?;
         }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())
@@ -796,10 +812,6 @@ impl SerialCodec {
                     encode_error(path, format!("MJPEG YUV→RGB conversion failed: {err}"))
                 })?;
                 let mut jpeg = Vec::new();
-                // Reserve the admitted cap up front so `Vec` doubling can
-                // never push the capacity past the memory charge.
-                jpeg.try_reserve_exact(MJPEG_PACKET_CAP)
-                    .map_err(|_| encode_error(path, "cannot reserve MJPEG output buffer"))?;
                 let mut encoder = fc_jpeg_enc::Encoder::new(
                     CappedVec {
                         bytes: &mut jpeg,
