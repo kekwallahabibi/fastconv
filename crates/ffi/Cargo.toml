@@ -90,7 +90,7 @@ strip = true
 inherits = "release"
 opt-level = "s"
 
-[profile.release-mobile.package.fast_image_resize]
+[profile.release-mobile.package.fc-resize]
 opt-level = 3
 [profile.release-mobile.package.yuv]
 opt-level = 3

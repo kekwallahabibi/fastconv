@@ -17,6 +17,7 @@ members = [
     "crates/deps/fc-avif-mux",
     "crates/deps/fc-tiff",
     "crates/deps/fc-ico",
+    "crates/deps/fc-resize",
     "xtask",
 ]
 
@@ -39,7 +40,7 @@ fc-gif = { path = "crates/deps/fc-gif" }
 fc-png = { path = "crates/deps/fc-png" }
 fc-avif-mux = { path = "crates/deps/fc-avif-mux" }
 fc-ico = { path = "crates/deps/fc-ico" }
-fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
+fc-resize = { path = "crates/deps/fc-resize" }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
@@ -103,7 +104,7 @@ strip = true
 inherits = "release"
 opt-level = "s"
 
-[profile.release-mobile.package.fast_image_resize]
+[profile.release-mobile.package.fc-resize]
 opt-level = 3
 [profile.release-mobile.package.yuv]
 opt-level = 3
@@ -177,7 +178,7 @@ opt-level = 3
 opt-level = 3
 
 # SIMD resize kernels must run at full speed even in debug-profile tests.
-[profile.dev.package.fast_image_resize]
+[profile.dev.package.fc-resize]
 opt-level = 3
 
 # HEVC intra encoding is CPU-bound; keep debug-profile tests fast without

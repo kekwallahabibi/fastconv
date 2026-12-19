@@ -1,6 +1,6 @@
 //! SIMD image resizing with bounded, reusable buffers.
 //!
-//! This module wraps `fast_image_resize` (MIT OR Apache-2.0) so every decoded
+//! This module wraps the in-tree `fc_resize` crate so every decoded
 //! frame can be scaled in place on a worker thread without allocating a fresh
 //! image or scratch buffer per frame. All byte counts are validated with
 //! checked arithmetic against a configurable memory cap *before* any
@@ -12,16 +12,16 @@
 use std::fmt;
 use std::mem::size_of;
 
-use fast_image_resize::images::{Image, ImageRef};
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use fastconv_domain::ResourceBudget;
+use fc_resize::images::{Image, ImageRef};
+use fc_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 /// Default per-resizer byte cap: 512 MiB of scratch buffers.
 pub const DEFAULT_MAX_SCALE_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 
 /// Conservative amortized-growth factor for buffers grown by the backend.
 ///
-/// `fast_image_resize` grows its internal `alpha_buffer` and
+/// `fc_resize` grows its internal `alpha_buffer` and
 /// `convolution_buffer` with `Vec::resize`, which reserves roughly twice the
 /// requested length when it reallocates. A cap that charged only the requested
 /// length could therefore be exceeded after a second resize.
@@ -52,7 +52,7 @@ impl PackedPixelFormat {
         }
     }
 
-    /// The matching `fast_image_resize` pixel type.
+    /// The matching `fc_resize` pixel type.
     #[must_use]
     pub const fn pixel_type(self) -> PixelType {
         match self {
@@ -117,7 +117,7 @@ pub enum ScaleError {
         requested: usize,
         max: usize,
     },
-    /// `fast_image_resize` rejected a resize operation.
+    /// `fc_resize` rejected a resize operation.
     ResizeFailed(String),
 }
 
@@ -246,7 +246,7 @@ fn options(algorithm: ResizeAlgorithm, use_alpha: bool) -> ResizeOptions {
         .use_alpha(use_alpha)
 }
 
-fn resize_error(err: fast_image_resize::ResizeError) -> ScaleError {
+fn resize_error(err: fc_resize::ResizeError) -> ScaleError {
     ScaleError::ResizeFailed(err.to_string())
 }
 
@@ -269,19 +269,20 @@ fn filter_support(algorithm: ResizeAlgorithm) -> usize {
 
 /// Upper bound on the bytes one axis' coefficient tables occupy at peak.
 ///
-/// `precompute_coefficients` allocates `window_size` `f64` weights and one
-/// `Bound` (two `u32`s) per destination pixel, where
+/// Building one axis allocates a reused transient scratch of `window_size`
+/// `f64` weights, where
 /// `window_size = ceil(support * max(in/out, 1.0)) * 2 + 1`. The extra radius
-/// absorbs the crate's `f64` rounding, so the result is an upper bound.
-///
-/// The original tables are still live while the convolution normalizer is
-/// built: for 8-bit pixels every convolution calls `Normalizer16::new(coeffs)`,
-/// which keeps the original `Coefficients` alive and allocates one
-/// `CoefficientsI16Chunk` descriptor (`u32` start plus a `Vec<i16>`) and at
-/// most `window_size` `i16` weights per output pixel. A descriptor is at most
-/// `size_of::<[usize; 4]>()` bytes (32 on 64-bit, 16 on 32-bit). The `f32`
-/// path's `CoefficientsChunk` descriptors (`u32` + `&[f64]`) are no larger, and
-/// their weights slice into the original values, so this also bounds them.
+/// absorbs `f64` rounding, so the result is an upper bound. The transient
+/// `f64` scratch is dropped before the passes; the flat tables that remain
+/// live during the passes are `starts: Vec<u32>` (weight offsets, one per
+/// output pixel plus a sentinel), `source_starts: Vec<u32>` (first tap per
+/// output pixel) and `weights: Vec<i32>` (at most `window_size` per output
+/// pixel). The original-table charge below (`window` `f64`
+/// weights plus two `u32`s per output) stays as the conservative upper bound
+/// for the transient `f64` build plus the flat starts, and the normalized
+/// charge bounds the live flat `i32` weights together with the per-output
+/// start accounting, so the total remains an upper bound of the real
+/// allocations at peak.
 fn coefficients_bytes(
     label: &'static str,
     in_size: usize,
@@ -311,17 +312,18 @@ fn coefficients_bytes(
         .checked_mul(2)
         .and_then(|w| w.checked_add(1))
         .ok_or_else(|| cap_error(label, max))?;
-    // Original tables: `window` f64 weights + one `Bound` (two u32s).
+    // Transient build: `window` f64 weights + flat starts (start plus
+    // sentinel charged as two u32s per output).
     let original = window
         .checked_mul(size_of::<f64>())
         .and_then(|bytes| bytes.checked_add(2 * size_of::<u32>()))
         .ok_or_else(|| cap_error(label, max))?;
-    // Normalized tables, live at the same time: a chunk descriptor plus at
-    // most `window` i16 weights (`bound.size` never exceeds the window).
+    // Flat tables live during the passes: per-output start accounting plus
+    // at most `window` i32 weights (tap count never exceeds the window).
     let normalized = size_of::<[usize; 4]>()
         .checked_add(
             window
-                .checked_mul(size_of::<i16>())
+                .checked_mul(size_of::<i32>())
                 .ok_or_else(|| cap_error(label, max))?,
         )
         .ok_or_else(|| cap_error(label, max))?;
@@ -338,22 +340,20 @@ fn coefficients_bytes(
 /// coefficient tables allocated per call:
 /// `(alpha_image_bytes, convolution_temp_bytes, coefficient_tables_bytes)`.
 ///
-/// `fast_image_resize::do_convolution` computes
-/// `need_horizontal = dst_width != crop.width` and
-/// `need_vertical = dst_height != crop.height`. It only allocates the
-/// two-pass intermediate image when **both** axes change, and only computes
+/// `fc_resize` computes `need_horizontal = dst_width != src_width` and
+/// `need_vertical = dst_height != src_height`, then runs the vertical pass
+/// first and the horizontal pass second. It only allocates the two-pass
+/// intermediate image when **both** axes change, and only computes
 /// coefficient tables for the axes that change. Mirror that here so a resize
 /// along a single axis is not overcharged for a table/temp image the backend
-/// never creates. Equal dimensions take the crate's `copy_image` path and need
-/// no workspace at all.
+/// never creates. Equal dimensions take the plain-copy path and need no
+/// workspace at all.
 ///
-/// `get_temp_image_from_buffer` adds one pixel as an alignment gap, so that
-/// gap is included for both images. For 8-bit pixels the crate performs the
-/// vertical pass first and uses a temp image of at most
-/// `src_width * dst_height * bpp`; both pass orders are covered by taking the
-/// larger of the two orientations. The alpha image is the full source image
-/// size and is allocated whenever alpha blending is requested, even for a
-/// single-axis resize.
+/// The estimator still adds one pixel of slack to both retained images. The
+/// temp image is `src_width * dst_height * bpp` (vertical pass first); both
+/// pass orders are covered by taking the larger of the two orientations.
+/// The alpha image is the full source image size and is allocated whenever
+/// alpha blending is requested, even for a single-axis resize.
 #[allow(
     clippy::too_many_arguments,
     reason = "source/destination geometry, pixel size, alpha use and filter support are independent workspace inputs"
@@ -464,7 +464,7 @@ fn sum_checked(label: &'static str, parts: &[usize], max: usize) -> Result<usize
     Ok(total)
 }
 
-/// Upper bounds on the capacities of the two images `fast_image_resize`
+/// Upper bounds on the capacities of the two images `fc_resize`
 /// retains independently in a `Resizer`.
 ///
 /// The backend keeps `alpha_buffer` and `convolution_buffer` as separate
@@ -858,7 +858,7 @@ fn resize_plane(
     dst_width: u32,
     dst_height: u32,
     pixel_type: PixelType,
-    opts: &ResizeOptions,
+    opts: ResizeOptions,
 ) -> Result<(), ScaleError> {
     let bpp = pixel_type.size();
     let expected = checked_bytes("source plane", src_width, src_height, bpp, max_buffer_bytes)?;
@@ -882,7 +882,7 @@ fn resize_plane(
     let mut dst_image = Image::from_slice_u8(dst_width, dst_height, dst, pixel_type)
         .map_err(|err| ScaleError::ResizeFailed(err.to_string()))?;
     resizer
-        .resize(&src_image, &mut dst_image, Some(opts))
+        .resize(&src_image, &mut dst_image, Some(&opts))
         .map_err(resize_error)
 }
 
@@ -1102,7 +1102,7 @@ impl Yuv420Resizer {
             dst_width,
             dst_height,
             PixelType::U8,
-            &opts,
+            opts,
         )?;
         resize_plane(
             &mut self.resizer,
@@ -1114,7 +1114,7 @@ impl Yuv420Resizer {
             dw,
             dh,
             PixelType::U8,
-            &opts,
+            opts,
         )?;
         resize_plane(
             &mut self.resizer,
@@ -1126,7 +1126,7 @@ impl Yuv420Resizer {
             dw,
             dh,
             PixelType::U8,
-            &opts,
+            opts,
         )?;
         commit_backend(&mut self.backend, plan);
         Ok(())
@@ -1334,7 +1334,7 @@ impl Yuv420Resizer {
                 dst_width,
                 dst_height,
                 PixelType::U8,
-                &opts,
+                opts,
             )?;
             resize_plane(
                 &mut self.resizer,
@@ -1346,7 +1346,7 @@ impl Yuv420Resizer {
                 dst_width / 2,
                 dst_height / 2,
                 PixelType::U8x2,
-                &opts,
+                opts,
             )?;
             commit_backend(&mut self.backend, plan);
             return Ok(());
@@ -1428,7 +1428,7 @@ impl Yuv420Resizer {
             dst_width,
             dst_height,
             PixelType::U8,
-            &opts,
+            opts,
         )?;
         resize_plane(
             &mut self.resizer,
@@ -1440,7 +1440,7 @@ impl Yuv420Resizer {
             dst_width / 2,
             dst_height / 2,
             PixelType::U8x2,
-            &opts,
+            opts,
         )?;
         resize_exact("destination Y", dst_y, dst_y_bytes, self.max_buffer_bytes)?;
         resize_exact(
@@ -1468,8 +1468,9 @@ impl Yuv420Resizer {
 /// Returns `(retained_image_upper_bound_including_growth,
 /// coefficient_tables_upper_bound)`. The image bound includes the amortized
 /// growth of the backend's separately retained alpha and convolution buffers;
-/// the coefficient bound covers both the original `f64`/`Bound` tables and
-/// the normalized tables built while they are still live. Identity resizes
+/// the coefficient bound covers the transient `f64` build scratch (dropped
+/// before the passes) and the flat `Vec<u32>` starts / source-starts and
+/// `Vec<i32>` weights tables live during the passes. Identity resizes
 /// need no workspace and return `(0, 0)`.
 ///
 /// # Errors
@@ -1572,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn pixel_formats_map_to_fast_image_resize_types() {
+    fn pixel_formats_map_to_fc_resize_types() {
         assert_eq!(PackedPixelFormat::L8.bytes_per_pixel(), 1);
         assert_eq!(PackedPixelFormat::La8.bytes_per_pixel(), 2);
         assert_eq!(PackedPixelFormat::Rgb8.bytes_per_pixel(), 3);
@@ -2153,9 +2154,9 @@ mod tests {
 
     #[test]
     fn workspace_counts_normalized_coefficient_tables() -> Result<(), ScaleError> {
-        // 1x2 -> 8,500,000x1: the original f64/Bound tables alone are ~680 MB.
-        // While they are live, `Normalizer16::new` adds a chunk descriptor and
-        // i16 weights for every output pixel (~425 MB more).
+        // 1x2 -> 8,500,000x1: the transient f64 build plus flat starts alone
+        // are ~680 MB. The flat `Vec<u32>` starts and `Vec<i32>` weights add
+        // several hundred MB more for every output pixel.
         let (images, coefficients) = resize_workspace_upper_bound(
             1,
             2,
