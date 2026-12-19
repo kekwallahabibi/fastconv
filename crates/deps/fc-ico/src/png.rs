@@ -10,21 +10,28 @@ use crate::{Error, IconImage};
 pub(crate) fn validate(data: &[u8], width: u32, height: u32) -> Result<(), Error> {
     let mut decoder = Decoder::new(Cursor::new(data));
     decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
-    let reader = decoder
+    let mut reader = decoder
         .read_info()
         .map_err(|err| Error::format(format!("invalid embedded PNG: {err}")))?;
-    let info = reader.info();
-    if info.animation_control().is_some() {
-        return Err(Error::format(
-            "animated PNG (APNG) is not supported inside ICO entries",
-        ));
+    {
+        let info = reader.info();
+        if info.animation_control().is_some() {
+            return Err(Error::format(
+                "animated PNG (APNG) is not supported inside ICO entries",
+            ));
+        }
+        if info.width != width || info.height != height {
+            return Err(Error::format(format!(
+                "embedded PNG is {}x{} but the ICO entry declares {width}x{height}",
+                info.width, info.height
+            )));
+        }
     }
-    if info.width != width || info.height != height {
-        return Err(Error::format(format!(
-            "embedded PNG is {}x{} but the ICO entry declares {width}x{height}",
-            info.width, info.height
-        )));
-    }
+    // Walk the remaining chunks (CRCs included) so a payload decode would
+    // reject is not admitted here either.
+    reader
+        .finish()
+        .map_err(|err| Error::format(format!("invalid embedded PNG trailer: {err}")))?;
     Ok(())
 }
 

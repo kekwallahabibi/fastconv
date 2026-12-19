@@ -156,6 +156,7 @@ fn rejects_malformed_png_payloads() -> TestResult {
     let len = png.len();
     png[len - 12..len - 8].copy_from_slice(&1_u32.to_le_bytes());
     let entry = first_entry(&single_entry_container(1, 1, 1, 32, &png))?;
+    assert!(entry.validate().is_err());
     assert!(entry.decode().is_err());
     Ok(())
 }
