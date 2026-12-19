@@ -10,6 +10,7 @@
 #[cfg(feature = "video-cpu-h264-enc")]
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::io::Write;
 #[cfg(any(feature = "video-cpu-h264-enc", feature = "video-cpu-av1-enc"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -623,6 +624,30 @@ impl StreamPacketAssembler {
     }
 }
 
+/// Bounded sink for one `MJPEG` frame: rejects the chunk that would cross the
+/// packet cap instead of letting the output `Vec` grow past its admission.
+struct CappedVec<'a> {
+    bytes: &'a mut Vec<u8>,
+    cap: usize,
+}
+
+impl Write for CappedVec<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > self.cap {
+            return Err(std::io::Error::other(format!(
+                "MJPEG frame exceeds the {}-byte cap",
+                self.cap
+            )));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Per-frame CPU codec state. Moved into a worker whenever the pool affords
 /// more than one slot. Contexts stay inline: boxing would add a per-frame
 /// indirection and an allocation that the memory cap already accounts for.
@@ -771,7 +796,13 @@ impl SerialCodec {
                     encode_error(path, format!("MJPEG YUV→RGB conversion failed: {err}"))
                 })?;
                 let mut jpeg = Vec::new();
-                let mut encoder = fc_jpeg_enc::Encoder::new(&mut jpeg, *quality);
+                let mut encoder = fc_jpeg_enc::Encoder::new(
+                    CappedVec {
+                        bytes: &mut jpeg,
+                        cap: MJPEG_PACKET_CAP,
+                    },
+                    *quality,
+                );
                 encoder.set_sampling_factor(fc_jpeg_enc::SamplingFactor::F_2_2);
                 encoder
                     .encode(
