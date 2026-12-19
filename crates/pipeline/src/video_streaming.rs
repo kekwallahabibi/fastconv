@@ -631,6 +631,11 @@ struct CappedVec<'a> {
     cap: usize,
 }
 
+/// Fixed output growth step: keeps the retained capacity within one step of
+/// the encoded length (the packet assembler keeps these buffers) while
+/// bounding the number of reallocations for a multi-megabyte frame.
+const MJPEG_OUTPUT_GROWTH_BYTES: usize = 1024 * 1024;
+
 impl Write for CappedVec<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let needed = self.bytes.len().saturating_add(buf.len());
@@ -641,13 +646,10 @@ impl Write for CappedVec<'_> {
             )));
         }
         if needed > self.bytes.capacity() {
-            // Geometric growth capped at the admitted budget keeps both the
-            // length and the capacity bounded, without reserving the full cap
-            // for a small frame that is then retained by the packet assembler.
             let target = self
                 .bytes
                 .capacity()
-                .saturating_mul(2)
+                .saturating_add(MJPEG_OUTPUT_GROWTH_BYTES)
                 .max(needed)
                 .min(self.cap);
             let additional = target.saturating_sub(self.bytes.len());
@@ -837,9 +839,7 @@ impl SerialCodec {
                         ),
                     ));
                 }
-                // The assembler retains this packet: hand it over at its exact
-                // length instead of the doubled capacity left by the encoder.
-                jpeg.shrink_to_fit();
+
                 Ok(vec![(jpeg, true)])
             }
         }
