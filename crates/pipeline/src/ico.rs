@@ -65,16 +65,16 @@ pub(crate) fn decode_ico_slice_into(
     file_bytes: &[u8],
     pixel_buf: &mut Vec<u8>,
 ) -> Result<(u32, u32, DecodedPixelFormat, usize), PipelineError> {
-    let icon_dir = ico::IconDir::read(Cursor::new(file_bytes))
+    let icon_dir = fc_ico::IconDir::read(Cursor::new(file_bytes))
         .map_err(|err| decode_error(source, format!("invalid ICO container: {err}")))?;
-    if icon_dir.resource_type() != ico::ResourceType::Icon {
+    if icon_dir.resource_type() != fc_ico::ResourceType::Icon {
         return Err(decode_error(
             source,
             "CUR cursor files are not supported (expected ICO icon resource)",
         ));
     }
 
-    let mut best: Option<&ico::IconDirEntry> = None;
+    let mut best: Option<&fc_ico::IconDirEntry> = None;
     for entry in icon_dir.entries() {
         let score = (
             u64::from(entry.width()).saturating_mul(u64::from(entry.height())),
@@ -176,10 +176,10 @@ pub(crate) fn encode_ico_into(
             .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
     };
-    let icon = ico::IconImage::from_rgba_data(decoded.width, decoded.height, rgba);
-    let entry = ico::IconDirEntry::encode(&icon)
+    let icon = fc_ico::IconImage::from_rgba_data(decoded.width, decoded.height, rgba);
+    let entry = fc_ico::IconDirEntry::encode(&icon)
         .map_err(|err| reason(format!("failed to encode ICO entry: {err}")))?;
-    let mut dir = ico::IconDir::new(ico::ResourceType::Icon);
+    let mut dir = fc_ico::IconDir::new(fc_ico::ResourceType::Icon);
     dir.add_entry(entry);
 
     encoded_buf.clear();
@@ -336,12 +336,12 @@ mod tests {
         let small_encoded = encode_pixels(DecodedPixelFormat::Rgb8, 16, 16, &small)?;
         let large_encoded = encode_pixels(DecodedPixelFormat::Rgb8, 32, 32, &large)?;
 
-        let mut dir = ico::IconDir::new(ico::ResourceType::Icon);
-        let small_entry = ico::IconDir::read(Cursor::new(&small_encoded))
+        let mut dir = fc_ico::IconDir::new(fc_ico::ResourceType::Icon);
+        let small_entry = fc_ico::IconDir::read(Cursor::new(&small_encoded))
             .map_err(|err| decode_error(Path::new("test.ico"), err.to_string()))?
             .entries()[0]
             .clone();
-        let large_entry = ico::IconDir::read(Cursor::new(&large_encoded))
+        let large_entry = fc_ico::IconDir::read(Cursor::new(&large_encoded))
             .map_err(|err| decode_error(Path::new("test.ico"), err.to_string()))?
             .entries()[0]
             .clone();
@@ -382,11 +382,11 @@ mod tests {
 
     #[test]
     fn rejects_cursor_resource_type() -> Result<(), PipelineError> {
-        let mut icon = ico::IconImage::from_rgba_data(16, 16, vec![255_u8; 16 * 16 * 4]);
+        let mut icon = fc_ico::IconImage::from_rgba_data(16, 16, vec![255_u8; 16 * 16 * 4]);
         icon.set_cursor_hotspot(Some((0, 0)));
-        let entry = ico::IconDirEntry::encode(&icon)
+        let entry = fc_ico::IconDirEntry::encode(&icon)
             .map_err(|err| decode_error(Path::new("test.ico"), err.to_string()))?;
-        let mut dir = ico::IconDir::new(ico::ResourceType::Cursor);
+        let mut dir = fc_ico::IconDir::new(fc_ico::ResourceType::Cursor);
         dir.add_entry(entry);
         let mut bytes = Vec::new();
         dir.write(&mut bytes)

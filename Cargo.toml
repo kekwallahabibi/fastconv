@@ -16,6 +16,7 @@ members = [
     "crates/deps/fc-png",
     "crates/deps/fc-avif-mux",
     "crates/deps/fc-tiff",
+    "crates/deps/fc-ico",
     "xtask",
 ]
 
@@ -37,6 +38,7 @@ fc-wav = { path = "crates/deps/fc-wav" }
 fc-gif = { path = "crates/deps/fc-gif" }
 fc-png = { path = "crates/deps/fc-png" }
 fc-avif-mux = { path = "crates/deps/fc-avif-mux" }
+fc-ico = { path = "crates/deps/fc-ico" }
 fast_image_resize = { version = "6.2.0", default-features = false, features = ["std"] }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
@@ -71,7 +73,6 @@ rusty_vp9 = "0.3.0"
 rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
 rusty_aac = "2.3.0"
 rusty_mp3 = "1.2.2"
-ico = "0.6.0"
 # AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
 # (AGPL-3.0-only OR LicenseRef-Imazen-Commercial); zenavif-parse parses ISOBMFF boxes (MPL-2.0).
 zenavif = "0.1.6"

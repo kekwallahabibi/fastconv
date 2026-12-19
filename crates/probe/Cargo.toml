@@ -9,7 +9,7 @@ default = ["all-codecs"]
 
 # Granular formats/containers. An optional dependency is pulled in only by the
 # feature that actually needs it, so stripped builds link no dead codecs.
-img-ico = ["dep:ico"]
+img-ico = ["dep:fc-ico"]
 img-bmp = []
 img-pnm = []
 img-tiff = ["dep:fc-tiff"]
@@ -51,7 +51,7 @@ all-codecs = [
 containr.workspace = true
 fc-gif.workspace = true
 heifer = { workspace = true, optional = true }
-ico = { workspace = true, optional = true }
+fc-ico = { workspace = true, optional = true }
 zenavif-parse = { workspace = true, optional = true }
 opus-pure.workspace = true
 fc-png.workspace = true

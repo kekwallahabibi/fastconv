@@ -4,8 +4,6 @@
 )]
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-#[cfg(feature = "img-ico")]
-use std::io::Cursor;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -2424,15 +2422,15 @@ fn probe_gif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
 
 #[cfg(feature = "img-ico")]
 fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
-    let icon_dir = ico::IconDir::read(BufReader::new(file))
+    let icon_dir = fc_ico::IconDir::read(BufReader::new(file))
         .map_err(|err| invalid_image(path, format!("invalid ICO container: {err}")))?;
-    if icon_dir.resource_type() != ico::ResourceType::Icon {
+    if icon_dir.resource_type() != fc_ico::ResourceType::Icon {
         return Err(invalid_image(
             path,
             "CUR cursor files are not supported (expected ICO icon resource)",
         ));
     }
-    let mut best: Option<&ico::IconDirEntry> = None;
+    let mut best: Option<&fc_ico::IconDirEntry> = None;
     for entry in icon_dir.entries() {
         let score = (
             u64::from(entry.width()).saturating_mul(u64::from(entry.height())),
@@ -2457,37 +2455,11 @@ fn probe_ico(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
     if entry.data().is_empty() {
         return Err(invalid_image(path, "ICO icon entry has no image data"));
     }
-    if entry.is_png() {
-        let decoder = fc_png::Decoder::new(Cursor::new(entry.data()));
-        let reader = decoder
-            .read_info()
-            .map_err(|err| invalid_image(path, format!("invalid embedded ICO PNG: {err}")))?;
-        let info = reader.info();
-        if info.width != entry.width() || info.height != entry.height() {
-            return Err(invalid_image(
-                path,
-                format!(
-                    "embedded ICO PNG is {}x{} but directory entry declares {}x{}",
-                    info.width,
-                    info.height,
-                    entry.width(),
-                    entry.height()
-                ),
-            ));
-        }
-    } else {
-        let data = entry.data();
-        if data.len() < 40 {
-            return Err(invalid_image(path, "truncated embedded ICO BMP DIB header"));
-        }
-        let dib_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if dib_size != 40 {
-            return Err(invalid_image(
-                path,
-                format!("unsupported embedded ICO BMP DIB header size {dib_size} (expected 40)"),
-            ));
-        }
-    }
+    // The codec owns the payload contract: probe must not admit an entry that
+    // decode would reject (bad DIB layout, missing mask, PNG dimension drift).
+    entry
+        .validate()
+        .map_err(|err| invalid_image(path, format!("invalid ICO icon: {err}")))?;
     let pixel_count = u64::from(entry.width()).saturating_mul(u64::from(entry.height()));
     if pixel_count > MAX_STILL_IMAGE_PIXELS {
         return Err(invalid_image(
