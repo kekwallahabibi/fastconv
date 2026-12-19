@@ -5,7 +5,7 @@
 //! tight packed buffers described by [`images::ImageRef`] and [`images::Image`].
 //! Convolution is separable: a vertical pass followed by a horizontal pass,
 //! with per-axis coefficient tables quantized to `i32` fixed point (scale
-//! `1 << 16`, weights summing to exactly `65536`). Inner loops accumulate in
+//! `1 << 20`, weights summing to exactly `1048576`). Inner loops accumulate in
 //! integers only (`i32` for 8-bit samples, `i64` for 16-bit) and clamp after
 //! each pass, and a single generic pass implementation serves every pixel
 //! type through a private sample trait dispatched with a const-generic
@@ -19,8 +19,15 @@
 
 use std::fmt;
 
+/// Fractional bits of the fixed-point convolution weights.
+///
+/// 20 bits keeps a weight for a 1-in-1M downscale representable (131072 equal
+/// taps still get an exact weight of 8), while the largest possible `i32`
+/// accumulator for 8-bit samples stays far below `i32::MAX`.
+const QUANT_SHIFT: u32 = 20;
+
 /// Fixed-point scale for quantized convolution weights.
-const QUANT: i64 = 1 << 16;
+const QUANT: i64 = 1 << QUANT_SHIFT;
 
 /// A packed pixel layout in a tight byte buffer.
 ///
@@ -515,7 +522,7 @@ fn quantize_taps(taps: &[f64], sum: f64, weights: &mut Vec<i32>) {
     let mut largest_abs = -1.0_f64;
     let mut carried = 0.0_f64;
     for (position, weight) in taps.iter().enumerate() {
-        let exact = (weight / sum).mul_add(65536.0, carried);
+        let exact = (weight / sum).mul_add(f64::from(1_u32 << QUANT_SHIFT), carried);
         let rounded = exact.round();
         carried = exact - rounded;
         let quantized = f64_to_i32(rounded);
@@ -539,8 +546,8 @@ fn quantize_taps(taps: &[f64], sum: f64, weights: &mut Vec<i32>) {
 /// Weights are computed in `f64` into one reused transient scratch vector
 /// (dropped when this function returns, before any pass runs), zero edge
 /// taps are trimmed, the remaining taps are normalized to sum 1, quantized
-/// with scale `1 << 16`, and the largest-|weight| tap absorbs the rounding
-/// residual so the quantized weights sum to exactly `65536`.
+/// with scale `1 << 20`, and the largest-|weight| tap absorbs the rounding
+/// residual so the quantized weights sum to exactly `QUANT`.
 fn build_coefficient_table(
     in_size: u32,
     out_size: u32,
@@ -629,7 +636,8 @@ fn build_coefficient_table(
 
 /// Private sample trait behind the single generic pass implementation:
 /// `U8Sample` accumulates in `i32`, `U16Sample` in `i64`, both rounding by
-/// `+1 << 15` before the `>> 16` shift and clamping to the sample range.
+/// `+1 << (QUANT_SHIFT - 1)` before the `>> QUANT_SHIFT` shift and clamping
+/// to the sample range.
 trait Sample: Copy {
     /// Bytes per sample in the tight buffer.
     const BYTES: usize;
@@ -649,9 +657,10 @@ trait Sample: Copy {
     fn value_from_i64(value: i64) -> Self::Value;
     /// Zero accumulator.
     fn zero_acc() -> Self::Acc;
-    /// Adds `value * weight` (fixed point, scale `1 << 16`) to `acc`.
+    /// Adds `value * weight` (fixed point, scale `1 << 20`) to `acc`.
     fn add_weighted(acc: Self::Acc, value: Self::Value, weight: i32) -> Self::Acc;
-    /// Rounds (`+1 << 15`), shifts (`>> 16`), and clamps an accumulator.
+    /// Rounds (`+1 << (QUANT_SHIFT - 1)`), shifts (`>> QUANT_SHIFT`), and
+    /// clamps an accumulator.
     fn finish(acc: Self::Acc) -> Self::Value;
 }
 
@@ -690,7 +699,7 @@ impl Sample for U8Sample {
     }
 
     fn finish(acc: i32) -> u8 {
-        let shifted = (acc + (1 << 15)) >> 16;
+        let shifted = (acc + (1 << (QUANT_SHIFT - 1))) >> QUANT_SHIFT;
         Self::value_from_i64(i64::from(shifted))
     }
 }
@@ -730,7 +739,7 @@ impl Sample for U16Sample {
     }
 
     fn finish(acc: i64) -> u16 {
-        let shifted = (acc + (1 << 15)) >> 16;
+        let shifted = (acc + (1 << (QUANT_SHIFT - 1))) >> QUANT_SHIFT;
         Self::value_from_i64(shifted)
     }
 }
@@ -1303,6 +1312,34 @@ mod tests {
                     "{filter:?} x={x}: got {value}, want {center}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_box_window_averages_both_phases() -> Result<(), ResizeError> {
+        // 131072 -> 1: every exact tap is 1/131072. At 20-bit fixed point
+        // each weight is exactly 8, so an even-white and an odd-white line
+        // both average to 128 instead of collapsing onto one phase.
+        let even: Vec<u8> = (0..131_072_u32)
+            .map(|i| if i % 2 == 0 { 255 } else { 0 })
+            .collect();
+        let odd: Vec<u8> = (0..131_072_u32)
+            .map(|i| if i % 2 == 0 { 0 } else { 255 })
+            .collect();
+        for src in [&even, &odd] {
+            let dst = resize_bytes(
+                src,
+                131_072,
+                1,
+                PixelType::U8,
+                1,
+                1,
+                ResizeOptions::new()
+                    .resize_alg(convolution(FilterType::Box))
+                    .use_alpha(false),
+            )?;
+            assert_eq!(dst, [128]);
         }
         Ok(())
     }
