@@ -40,7 +40,6 @@ use rusty_h265::Decoder as HevcDecoder;
 #[cfg(feature = "video-cpu-vp9-dec")]
 use rusty_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 
-
 use crate::PipelineError;
 #[cfg(test)]
 use crate::filter_hook::RationalFps;
