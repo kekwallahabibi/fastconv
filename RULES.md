@@ -31,9 +31,9 @@
 - **Provenance:** `[CR]` PR #6, #17–#18, #22, #26, #30, #32–#34, #36–#37, #41, #43–#44, #48, #51–#54, #56–#57, #68, #76, #87, #103–#104, #106, #108, #110; `[MS]` PR #76; `[OCR]` PR #52, #56, #76, `fc-resize`; `[Verifier]` `dep-tiff-f13`, `dep-zenavif-parse` (80+ items).
 
 ### `R-MEM-02`: Fallible allocations & step-bounded growth
-- **Rule:** Always use `try_reserve`/`try_reserve_exact` on media/packet buffers; NEVER call infallible `Vec::resize`, `to_vec`, `vec![]`, or `shrink_to_fit()` on untrusted media. Grow variable packet `Vec`s in bounded steps (doubling `< 1 MiB`, fixed `1 MiB` steps above) and compact before retaining.
-- **Prevents:** Allocator `SIGABRT` on malformed streams, std `Vec` doubling overshooting `MJPEG_PACKET_CAP`, and 600 tiny packets pinning 1 MiB each.
-- **Provenance:** `[CR]` PR #5, #9, #104 (`fc-png`), #110 (`fc-jpeg-enc`, `video_streaming.rs`); `[MS]` PR #76 (`audio.rs`); `[OCR]` PR #56 (`video_streaming.rs`), `fc-resize`.
+- **Rule:** Always use `try_reserve`/`try_reserve_exact` on media/packet buffers; NEVER call infallible `Vec::resize`, `to_vec`, `vec![]`, or `shrink_to_fit()` on untrusted media. Grow variable packet `Vec`s in bounded steps (doubling `< 1 MiB`, fixed `1 MiB` steps above) and compact before retaining. Charge expanded tables and every simultaneously live vector (e.g. sample ranges + frames) against the peak cap *before* reserving.
+- **Prevents:** Allocator `SIGABRT` on malformed streams, std `Vec` doubling overshooting `MJPEG_PACKET_CAP`, 600 tiny packets pinning 1 MiB each, and a declared-but-unexpanded table bypassing the peak cap.
+- **Provenance:** `[CR]` PR #5, #9, #104 (`fc-png`), #110 (`fc-jpeg-enc`, `video_streaming.rs`), #112 (`fc-avif-parse`); `[MS]` PR #76 (`audio.rs`); `[OCR]` PR #56 (`video_streaming.rs`), `fc-resize`.
 
 ### `R-MEM-03`: Stream-abort bounds & single-handle `.take(LIMIT + 1)` reads
 - **Rule:** Enforce frame, chunk, dimension, and byte caps *inside* scan/decode loops; never pair `metadata().len()` with `fs::read`. Count only inspected metadata bytes during skip-scans, separate metadata-only caps from decoded pixel caps (do NOT impose a 64 MiB still cap in `fc-png` that breaks 4K+ stills), treat exact-EOF scan completion as valid still, distinguish `ScanBudgetExhausted` from `Unsupported`, and re-validate actual decoded frame dimensions before resize.
@@ -41,9 +41,9 @@
 - **Provenance:** `[CR]` PR #11, #17, #29, #44, #48, #57–#58, #60–#61, #64, #68; `[OCR]` PR #52, #56 (`video_codecs.rs`, `video_transcode.rs`).
 
 ### `R-MEM-04`: Cumulative directory/IFD anti-aliasing & DAG visit caps
-- **Rule:** Enforce one cumulative byte budget and overlap/alias rejection across ICO/TIFF IFD entries; cap derived vectors (`Vec<Block>`, `Vec<RawValue>`, `palette <= 1 << bpp`) before allocation; bound ISOBMFF `grid` DAG visits via `MAX_*_VISITS` and resolve shared `idat` once; never call `try_reserve_exact` in per-segment loops; cache or charge duplicate strip/tile byte ranges.
-- **Prevents:** Aliasing `u16::MAX` IFD entries to amplify 32 MiB to 16 GiB, `10^12`-visit `grid` bombs, and $O(N^2)$ 552 GiB Ogg segment copies.
-- **Provenance:** `[CR]` PR #29, #35, #106 (`fc-tiff`); `[OCR]` `fc-ico`, `fc-tiff`, `fc-ogg`, `fc-png`; `[Verifier]` `dep-tiff-f13`, `dep-zenavif-parse`.
+- **Rule:** Enforce one cumulative byte budget and overlap/alias rejection across ICO/TIFF IFD entries; cap derived vectors (`Vec<Block>`, `Vec<RawValue>`, `palette <= 1 << bpp`) before allocation; bound ISOBMFF `grid` DAG visits via `MAX_*_VISITS`, bound recursive container depth before descending, and resolve shared `idat` once; never call `try_reserve_exact` in per-segment loops; cache or charge duplicate strip/tile byte ranges.
+- **Prevents:** Aliasing `u16::MAX` IFD entries to amplify 32 MiB to 16 GiB, `10^12`-visit `grid` bombs, stack exhaustion from re-entrant containers (CWE-674), and $O(N^2)$ 552 GiB Ogg segment copies.
+- **Provenance:** `[CR]` PR #29, #35, #106 (`fc-tiff`), #112 (`fc-avif-parse`); `[OCR]` `fc-ico`, `fc-tiff`, `fc-ogg`, `fc-png`; `[Verifier]` `dep-tiff-f13`, `dep-zenavif-parse`.
 
 ### `R-MEM-05`: Streaming RAM parity on in-tree codec swaps
 - **Rule:** Replacing streaming external crates (`png`, `tiff`, `jpeg-encoder`) with in-tree `fc-*` crates must preserve bounded strip/row/MCU streaming or update `PixelPool` admission in the same PR; distinguish per-row scratch `Limits` from high-res still caps.
@@ -56,9 +56,9 @@
 - **Provenance:** `[CR]` PR #6, #10, #13, #17, #44–#45, #57, #86 (`ffi/lib.rs`); `[OCR]` `cpu.rs`, `remux.rs`, `audio.rs` (2026-12-03/05 audits).
 
 ### `R-MEM-07`: No $O(N^2)$ loops, capacity-dropping clones, or `reserve`-vs-`len` bugs
-- **Rule:** Ban `Vec::drain(..n)` front pops, per-item linear scans (keys/boxes/packets/selection/paths), full `ContainerPacket` clones for timestamps, and `vec![Vec::with_capacity(n); k]`. Compute `vec.reserve(target.saturating_sub(vec.len()))`, truncate reusable scratch planes on resolution shrink, and check queue capacity before inserting into `seen`.
-- **Prevents:** $O(N^2)$ MCP JSON key scans, stale trailing pixels on resolution shrink, and capacity loss on planes `1..N`.
-- **Provenance:** `[CR]` PR #6–#7, #10, #13, #15, #29, #33–#34, #37, #42, #52, #68, #96 (`fc-ogg`), #98 (`xtask/json.rs`); `[MS]` PR #83; `[OCR]` PR #52.
+- **Rule:** Ban `Vec::drain(..n)` front pops, per-item linear scans (keys/boxes/packets/selection/paths), full `ContainerPacket` clones for timestamps, and `vec![Vec::with_capacity(n); k]`. Compute `vec.reserve(target.saturating_sub(vec.len()))`, truncate reusable scratch planes on resolution shrink, and check queue capacity before inserting into `seen`. Index ids in a budgeted `HashMap`/`HashSet` before merging two lists instead of rescanning the merged list per entry.
+- **Prevents:** $O(N^2)$ MCP JSON key scans, stale trailing pixels on resolution shrink, capacity loss on planes `1..N`, and quadratic item/infe merges.
+- **Provenance:** `[CR]` PR #6–#7, #10, #13, #15, #29, #33–#34, #37, #42, #52, #68, #96 (`fc-ogg`), #98 (`xtask/json.rs`), #112 (`fc-avif-parse`); `[MS]` PR #83; `[OCR]` PR #52.
 
 ---
 
@@ -94,9 +94,9 @@
 - **Provenance:** `[CR]` PR #5, #9, #13, #17, #30–#31, #33–#34, #95–#96, #102–#107, #109–#110; `[OCR]` `fc-*`, `FfmpegTools.kt`, `BenchmarkValidation.kt`; `[Verifier]` `dep-prereq-lzw`, `dep-gif-fc-gif`, `dep-prereq-deflate`, `dep-tiff-f13`, `dep-zenavif-parse`, `dep-zune-jpeg`.
 
 ### `R-CODEC-02`: Exact bitstream syntax, emulation-prevention & static math verification
-- **Rule:** Strip `0x00 0x00 0x03` RBSP before reading SPS/PPS/VPS fields; use MSB-first `esds` lengths; pad even RIFF/ANMF chunks; verify ISOBMFF offsets (`colr` plain box vs `FullBox`, `ftyp`/`mdat` `largesize`, `pitm` v0/v1 + `ipma` essential `0x80`, `irot` before dimension match, `iloc` v1/v2); reject truncated/unrepresentable configs instead of fabricating `1920x1080`/8-bit defaults; assert compile-time/unit identities on static tables & kernels (`INV_ZIGZAG[ZIGZAG[k]] == k`, linear-ramp reproduction, Mitchell-Netravali vs Keys, exact `f32` JSON).
-- **Prevents:** Corrupted 17-entry `INV_ZIGZAG`, sign-flipped bicubic kernels, and rotated HEIC thumbnail mismatches.
-- **Provenance:** `[CR]` PR #4–#5, #9, #13, #17, #33, #48–#49, #97, #105, #108–#109; `[OCR]` PR #13, Animation Stage 1–3, `fc-jpeg-dec`, `fc-resize`; `[Verifier]` `dep-zenavif-parse`.
+- **Rule:** Strip `0x00 0x00 0x03` RBSP before reading SPS/PPS/VPS fields; use MSB-first `esds` lengths; pad even RIFF/ANMF chunks; verify ISOBMFF offsets (`colr` plain box vs `FullBox`, `ftyp`/`mdat` `largesize`, `pitm` v0/v1 + `ipma` essential `0x80` and flag-bit-0 association width, `irot` before dimension match, `iloc` v1/v2); read `av1C` as marker+version byte 0 (`0x81`), profile/level byte 1, tier/depth/subsampling byte 2; reject truncated/unrepresentable configs instead of fabricating `1920x1080`/8-bit defaults; assert compile-time/unit identities on static tables & kernels (`INV_ZIGZAG[ZIGZAG[k]] == k`, linear-ramp reproduction, Mitchell-Netravali vs Keys, exact `f32` JSON).
+- **Prevents:** Corrupted 17-entry `INV_ZIGZAG`, sign-flipped bicubic kernels, rotated HEIC thumbnail mismatches, and misread `av1C` depth/level.
+- **Provenance:** `[CR]` PR #4–#5, #9, #13, #17, #33, #48–#49, #97, #105, #108–#109, #112; `[OCR]` PR #13, Animation Stage 1–3, `fc-jpeg-dec`, `fc-resize`; `[Verifier]` `dep-zenavif-parse`.
 
 ### `R-CODEC-03`: Streaming writer poisoning & trailer finalization
 - **Rule:** Poison streaming writers on any partial sink `write`/`flush` failure so retries/`Drop` never replay bytes or append bogus `IEND`/headers; commit sequence/BOS state only after `write_all` succeeds; latch first sink error (`Ok(0) -> WriteZero`); always call `finish()`/`finalize()` to verify CRC/`IEND`/EOS trailers; reject structural IFD tag overrides; hold trailing-dependent headers until `finish()`.
@@ -138,9 +138,9 @@
 - **Provenance:** `[CR]` PR #41, #43, #50–#54, #59, #65, #76; `[OCR]` PR #52, #76, FFI Parity Integrator (`fd.rs`).
 
 ### `R-MEDIA-05`: Symmetric geometry, codec & container bounds across `probe`/`domain`/`pipeline`
-- **Rule:** Share one constant/validator across `probe`, `domain`, and `pipeline` for max dimensions, pixel caps, packet caps, AVI `u32` µs duration, and MP3/AAC/ALAC/Opus rate-channel bounds so admitted inputs never fail late and emitted outputs always reopen.
-- **Prevents:** Admitting `131073×128` or 8 kHz AAC files only to fail after full decode, or emitting unreadable MJPEG/QOI outputs.
-- **Provenance:** `[CR]` PR #5, #26–#28, #32, #35, #42, #45, #76, #106–#107, #109.
+- **Rule:** Share one constant/validator across `probe`, `domain`, and `pipeline` for max dimensions, pixel caps, packet caps, AVI `u32` µs duration, and MP3/AAC/ALAC/Opus rate-channel bounds so admitted inputs never fail late and emitted outputs always reopen. Check every dimension source independently (still primary *and* main track) against the same cap, and resolve `iloc` construction methods per spec: 0 = file-relative (EOF bound), 1 = `meta/idat`-relative (bound extents and implicit lengths by `idat.end`), 2 = item-relative (reject as unsupported unless implemented).
+- **Prevents:** Admitting `131073×128` or 8 kHz AAC files only to fail after full decode, emitting unreadable MJPEG/QOI outputs, or returning container bytes from the wrong `iloc` source.
+- **Provenance:** `[CR]` PR #5, #26–#28, #32, #35, #42, #45, #76, #106–#107, #109, #112.
 
 ---
 
@@ -267,9 +267,9 @@
 - **Provenance:** `[CR]` PR #4, #6, #9, #22, #97, #100, #103–#104, #107–#110; `[OCR]` `dep-*`, Android audits; `[Verifier]` `dep-gif`, `dep-yuv`.
 
 ### `R-BUILD-02`: Non-vacuous, feature-gated, RAII-cleaned tests
-- **Rule:** Use `Drop` `TempDir` guards; assert exact error variants/flag diagnostics, non-default overrides, asymmetric/full-resolution pixels, and real container layouts (never `.is_err()`, `ok || err`, `synthetic_png` IDAT-only APNG, or `inSampleSize=2` lossless checks); gate tests on the exact union of encoder+decoder features + usable GPU; use `runCurrent()` for `backgroundScope` coroutine tests; never call `std::process::abort()` in unit tests; keep tests independent of `CARGO_TARGET_DIR` and host `/tmp`.
-- **Prevents:** Vacuous tests passing on dead code, missing feature-gate compile breaks, and leaked temp dirs.
-- **Provenance:** `[CR]` PR #4–#7, #9, #11, #13–#17, #26, #29–#30, #32, #34, #36, #42–#43, #45, #48, #51–#52, #56, #58, #60, #65, #67, #79, #82, #92, #102, #104, #106, #108–#109; `[OCR]` PR #52, Android audits.
+- **Rule:** Use `Drop` `TempDir` guards; assert exact error variants/flag diagnostics, non-default overrides, asymmetric/full-resolution pixels, and real container layouts (never `.is_err()`, `ok || err`, `synthetic_png` IDAT-only APNG, or `inSampleSize=2` lossless checks); gate tests on the exact union of encoder+decoder features + usable GPU; use `runCurrent()` for `backgroundScope` coroutine tests; never call `std::process::abort()` in unit tests; keep tests independent of `CARGO_TARGET_DIR` and host `/tmp`. Synthetic wire fixtures must be independent literal records (or a helper with its own documented layout), never generated by a helper that mirrors the parser under test.
+- **Prevents:** Vacuous tests passing on dead code, missing feature-gate compile breaks, leaked temp dirs, and a fixture helper that hides a bit-layout defect by sharing it with the parser.
+- **Provenance:** `[CR]` PR #4–#7, #9, #11, #13–#17, #26, #29–#30, #32, #34, #36, #42–#43, #45, #48, #51–#52, #56, #58, #60, #65, #67, #79, #82, #92, #102, #104, #106, #108–#109, #112; `[OCR]` PR #52, Android audits.
 
 ### `R-BUILD-03`: Cargo artifact resolution, subprocess supervision & script safety
 - **Rule:** Resolve binaries via `cargo --message-format=json` parsed with a JSON parser (never hardcoded `target/release`); supervise subprocesses in process groups with deadlines, concurrent stderr draining, and separate EOF-vs-truncation flags; remove stale screenshots/`uiautomator` dumps before capture; match crash logs by PID/package; never rewrite `gradlew` in-place; assign shell `$(...)` to variables under `set -e`; set `persist-credentials: false` on `actions/checkout` and pass `--locked` in verify/release scripts.
