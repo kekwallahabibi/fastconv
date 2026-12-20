@@ -42,9 +42,12 @@ const POLYPHASE_MAX_HALF: f64 = 8192.0;
 /// Hard cap on the kernel radius in input frames. The radius grows like
 /// `sinc_len / cutoff`, so a crafted rate pair (or an explicit tiny cutoff)
 /// could otherwise demand multi-GB history and hours of per-output work.
-/// 8192 frames is ~170 ms at 48 kHz, already far beyond any audio use, and
-/// keeps every buffer and the tap loop finite.
-const MAX_KERNEL_RADIUS: f64 = 8192.0;
+/// 16384 frames is ~340 ms at 48 kHz, already far beyond any audio use; it
+/// keeps every buffer and the tap loop finite while leaving the direct
+/// per-output evaluator reachable above the polyphase table's 8192-frame
+/// limit. Total work stays O(input frames * `sinc_len`) because the tap count
+/// and the emission rate move in opposite directions with the ratio.
+const MAX_KERNEL_RADIUS: f64 = 16_384.0;
 
 pub(crate) struct SincEngine<T> {
     channels: usize,

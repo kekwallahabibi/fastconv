@@ -1112,6 +1112,18 @@ mod tests {
     }
 
     #[test]
+    fn direct_kernel_path_is_chunk_independent() {
+        // ratio 0.01 makes the kernel radius 12 800 frames, above the
+        // polyphase table limit, so the direct per-output evaluator runs.
+        let signal: Vec<f32> = (0..20_000_usize)
+            .map(|i| ((i % 331) as f32) / 331.0 - 0.5)
+            .collect();
+        let whole = collect_async_raw(&signal, 1, 0.01, 4_096, 100);
+        let odd = collect_async_raw(&signal, 1, 0.01, 137, 100);
+        assert_eq!(whole, odd);
+    }
+
+    #[test]
     fn indexing_offsets_shift_buffers() {
         let params = SincInterpolationParameters::default();
         let signal: Vec<f32> = sine(512, 440.0, 48_000.0);
