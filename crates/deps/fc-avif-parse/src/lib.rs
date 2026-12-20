@@ -571,11 +571,13 @@ impl MetaIndex {
         // reference would be quadratic.
         let mut alpha_items: HashSet<u32> = HashSet::new();
         alpha_items
-            .try_reserve(self.items.len())
+            .try_reserve(self.associations.len())
             .map_err(|_| Error::resource("alpha item index allocation failed"))?;
-        for item in &self.items {
-            if self.item_has_alpha_auxc(item.id) {
-                alpha_items.insert(item.id);
+        // Iterate unique association IDs (a map key), not `items`: duplicate
+        // `iloc` IDs would otherwise rescan the same list per duplicate.
+        for item_id in self.associations.keys() {
+            if self.item_has_alpha_auxc(*item_id) {
+                alpha_items.insert(*item_id);
             }
         }
         for reference in &self.refs {
