@@ -423,8 +423,10 @@ impl StreamingResampler {
         })
     }
 
-    /// Retained bytes of engine state plus staging/work buffers, charged by
-    /// the caller against its scratch budget before the stream is admitted.
+    /// Peak bytes of engine state plus staging/work buffers, for the
+    /// admission budget regression tests (admission itself is enforced in
+    /// [`Self::new`] and [`Self::push`]).
+    #[cfg(test)]
     fn working_set_bytes(&self) -> usize {
         let f32_bytes = std::mem::size_of::<f32>();
         // staging is bounded by one input block; the per-block output copy by
@@ -3242,21 +3244,29 @@ where
                 cancelled.store(true, Ordering::Release);
                 return Ok(());
             }
-            let created =
-                StreamingResampler::new(usize::from(channels), rate, to_rate, max_scratch_bytes)?;
-            let resampler_bytes = created.working_set_bytes();
-            resampler = Some(created);
-            if run_filter {
-                let scratch = audio_filter
-                    .scratch_bytes_upper_bound(rate, channels)
-                    .saturating_add(resampler_bytes);
+            // The filter state coexists with the resampler, so reserve its
+            // bound out of the resampler's budget before the engine is sized.
+            let filter_reserve = if run_filter {
+                let scratch = audio_filter.scratch_bytes_upper_bound(rate, channels);
                 if scratch > max_scratch_bytes {
                     return Err(PipelineError::AudioFilterFailed {
                         reason: format!(
-                            "audio filter plus resampler needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
+                            "audio filter needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
                         ),
                     });
                 }
+                scratch
+            } else {
+                0
+            };
+            let created = StreamingResampler::new(
+                usize::from(channels),
+                rate,
+                to_rate,
+                max_scratch_bytes.saturating_sub(filter_reserve),
+            )?;
+            resampler = Some(created);
+            if run_filter {
                 filter_state = Some(
                     audio_filter
                         .new_state_with_max_bytes(
@@ -8276,7 +8286,15 @@ mod tests {
         drop(probe);
         let mut streaming = StreamingResampler::new(channels, 44_100, 48_000, budget)?;
         let samples = vec![0.25_f32; block.saturating_mul(4).saturating_mul(channels)];
-        assert!(streaming.push(&samples).is_err());
+        let err = streaming.push(&samples);
+        assert!(
+            matches!(
+                &err,
+                Err(PipelineError::EncodeFailed { reason, .. })
+                    if reason.contains("scratch budget")
+            ),
+            "expected a scratch-budget error, got {err:?}"
+        );
         Ok(())
     }
 
