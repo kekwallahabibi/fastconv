@@ -100,6 +100,14 @@ same way for an iOS target.
   `FfiAudioOptions` (rate/channels/depth/bitrate/track) and `FfiVideoOptions`
   (audio overrides + animation loop count). Invalid combinations raise
   `FfiException.InvalidArgument`; nothing is silently ignored.
+- `convertAudio`, `transcodeVideo`, `extractFrames` and `stackImages` take a
+  single request record (`FfiConvertAudioRequest`, `FfiTranscodeVideoRequest`,
+  `FfiExtractFramesRequest`, `FfiStackImagesRequest`) plus the observer. One
+  record lowers to one `RustBuffer` argument at the JNA/`libffi` boundary;
+  the former many-argument forms spilled `ByValue` structs onto the ARM64
+  stack, where `libffi` undercounts the spill area and corrupts trailing
+  arguments (`transcodeVideo` crashed with SIGSEGV on Android ARM64).
+  `convertImage` and `remuxVideo` keep their flat signatures.
 
 FD targets have deliberate limits: audio FD always reads the first audio track
 and encodes WAV, and video/container audio is not available over FD (use path

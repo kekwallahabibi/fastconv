@@ -16,15 +16,19 @@ import kotlinx.coroutines.withContext
 import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
+import uniffi.fastconv_ffi.FfiConvertAudioRequest
 import uniffi.fastconv_ffi.FfiException
 import uniffi.fastconv_ffi.FfiExecutionObserver
+import uniffi.fastconv_ffi.FfiExtractFramesRequest
 import uniffi.fastconv_ffi.FfiHardwareInfo
 import uniffi.fastconv_ffi.FfiImageOptions
 import uniffi.fastconv_ffi.FfiMediaEndpoint
 import uniffi.fastconv_ffi.FfiMediaInfo
 import uniffi.fastconv_ffi.FfiResourceBudget
 import uniffi.fastconv_ffi.FfiSpatialFilter
+import uniffi.fastconv_ffi.FfiStackImagesRequest
 import uniffi.fastconv_ffi.FfiTemporalFilter
+import uniffi.fastconv_ffi.FfiTranscodeVideoRequest
 import uniffi.fastconv_ffi.FfiVideoOptions
 import uniffi.fastconv_ffi.compiledCapabilities as ffiCompiledCapabilities
 import uniffi.fastconv_ffi.convertAudio as ffiConvertAudio
@@ -138,7 +142,19 @@ class NativeFastconvEngine(
         observer: ConversionObserver?,
     ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
-            ffiConvertAudio(source, target, format, codec, quality, options, audioFilter, budget, observerFor(observer, token))
+            ffiConvertAudio(
+                FfiConvertAudioRequest(
+                    source = source,
+                    target = target,
+                    format = format,
+                    codec = codec,
+                    quality = quality,
+                    options = options,
+                    audioFilter = audioFilter,
+                    budget = budget,
+                ),
+                observerFor(observer, token),
+            )
         }
     }
 
@@ -173,20 +189,22 @@ class NativeFastconvEngine(
     ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiTranscodeVideo(
-                source,
-                target,
-                format,
-                vcodec,
-                acodec,
-                quality,
-                vbitrate,
-                backendName,
-                hwdecode,
-                videoOptions,
-                spatialFilter,
-                temporalFilter,
-                audioFilter,
-                budget,
+                FfiTranscodeVideoRequest(
+                    source = source,
+                    target = target,
+                    format = format,
+                    vcodec = vcodec,
+                    acodec = acodec,
+                    quality = quality,
+                    vbitrate = vbitrate,
+                    backendName = backendName,
+                    hwdecode = hwdecode,
+                    videoOptions = videoOptions,
+                    spatialFilter = spatialFilter,
+                    temporalFilter = temporalFilter,
+                    audioFilter = audioFilter,
+                    budget = budget,
+                ),
                 observerFor(observer, token),
             )
         }
@@ -207,16 +225,18 @@ class NativeFastconvEngine(
     ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiExtractFrames(
-                source,
-                outputDir,
-                format,
-                quality,
-                every,
-                fps,
-                start,
-                end,
-                spatialFilter,
-                budget,
+                FfiExtractFramesRequest(
+                    source = source,
+                    outputDir = outputDir,
+                    format = format,
+                    quality = quality,
+                    every = every,
+                    fps = fps,
+                    start = start,
+                    end = end,
+                    spatialFilter = spatialFilter,
+                    budget = budget,
+                ),
                 observerFor(observer, token),
             )
         }
@@ -237,16 +257,18 @@ class NativeFastconvEngine(
     ): String = nativeCall(observer) { token ->
         withContext(Dispatchers.IO) {
             ffiStackImages(
-                sources,
-                target,
-                fps,
-                format,
-                vcodec,
-                quality,
-                loopCount,
-                spatialFilter,
-                backendName,
-                budget,
+                FfiStackImagesRequest(
+                    sources = sources,
+                    target = target,
+                    fps = fps,
+                    format = format,
+                    vcodec = vcodec,
+                    quality = quality,
+                    loopCount = loopCount,
+                    spatialFilter = spatialFilter,
+                    backendName = backendName,
+                    budget = budget,
+                ),
                 observerFor(observer, token),
             )
         }
