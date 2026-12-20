@@ -1861,7 +1861,7 @@ fn select_aux_track(tracks: &[TrackInfo], main: usize, data: &[u8]) -> Option<us
         .find(|(index, track)| {
             *index != main
                 && (track.auxl_targets.is_empty() || linked(track))
-                && (track.handler == *b"auxv" || contains_alpha_urn(data, track))
+                && contains_alpha_urn(data, track)
         })
         .map(|(index, _)| index)
 }

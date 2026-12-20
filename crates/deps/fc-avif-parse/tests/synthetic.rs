@@ -395,6 +395,8 @@ fn trak(
     if handler == *b"auxv" {
         let mut tref_body = Vec::new();
         tref_body.extend_from_slice(&bx(*b"auxl", &1_u32.to_be_bytes()));
+        // Declared auxiliary type: alpha.
+        tref_body.extend_from_slice(&full(*b"auxi", 0, 0, ALPHA_URN));
         body.extend_from_slice(&bx(*b"tref", &tref_body));
     }
     if let Some(elst_flags_value) = elst_flags {

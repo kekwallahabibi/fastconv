@@ -123,9 +123,9 @@
 - **Provenance:** `[CR]` PR #7, #13, #15, #17, #41–#42, #49, #52–#54, #76, #84, #87; `[MS]` PR #76; `[OCR]` PR #13, #52.
 
 ### `R-MEDIA-02`: Multi-track sync, container clocks & PCM contiguity
-- **Rule:** Retime or explicitly reject *all* surviving audio, external-audio (including `Replace`), and timed-text tracks on video speed/VFR-conform changes; preserve or reject PCM timing gaps/overlaps; reassemble multi-packet TS PAT/PMT, unwrap 33-bit clocks continuously, never init PID clocks from unstamped PES, interleave all tracks by DTS before `<= 100 ms` PCRs, keep CC unchanged on PCR-only packets; infer durations in presentation order; map chunk IDs by original stream ordinal.
-- **Prevents:** 26.5 h TS rollover glitches, desynced subtitles/replaced audio, and dropped 990 ms AVI PCM gaps.
-- **Provenance:** `[CR]` PR #13, #15, #33, #42, #52–#53; `[OCR]` PR #13 (`avi.rs`, `mpegts.rs`), PR #76 (`ffi/lib.rs`).
+- **Rule:** Retime or explicitly reject *all* surviving audio, external-audio (including `Replace`), and timed-text tracks on video speed/VFR-conform changes; preserve or reject PCM timing gaps/overlaps; reassemble multi-packet TS PAT/PMT, unwrap 33-bit clocks continuously, never init PID clocks from unstamped PES, interleave all tracks by DTS before `<= 100 ms` PCRs, keep CC unchanged on PCR-only packets; infer durations in presentation order; map chunk IDs by original stream ordinal. Select auxiliary tracks by their declared auxiliary type (exact alpha URN, e.g. `auxi`/`auxC`), never by handler alone, and never let an untyped or conflictingly linked aux track shadow the alpha track.
+- **Prevents:** 26.5 h TS rollover glitches, desynced subtitles/replaced audio, dropped 990 ms AVI PCM gaps, and alpha paired with a depth/other aux track.
+- **Provenance:** `[CR]` PR #13, #15, #33, #42, #52–#53, #112; `[OCR]` PR #13 (`avi.rs`, `mpegts.rs`), PR #76 (`ffi/lib.rs`).
 
 ### `R-MEDIA-03`: Speaker-layout remixing & resampler delay/tail discipline
 - **Rule:** Remap/fold *all* source channels by validated speaker mask/layout (never channel count alone or truncating channels `>= target`); flush Rubato with zero-padding guarded by `available > 0`, skip `output_delay()`, cap drained frames to remaining `expected`, reject `EmptyOutput` before opening writers, and split upsampled chunks to codec frame caps (`VORBIS_CHUNK_FRAMES`).
