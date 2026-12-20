@@ -504,9 +504,8 @@ fn fill_yuv_simd(
     let h = u32::try_from(height)
         .map_err(|_| encode_error("AVIF height exceeds u32::MAX".to_owned()))?;
 
-    // `yuv` uses `.last()` on the row iterator to find the final row when the
-    // height is odd, so the borrowed slices must end at the last visible row;
-    // rav1e's bottom padding would otherwise be mistaken for that row.
+    // The borrowed slices must end at the last visible row so their lengths
+    // equal the visible geometry; rav1e's bottom padding is not part of it.
     let chroma_h = match chroma {
         ChromaSubsampling::Yuv420 => height.div_ceil(2),
         ChromaSubsampling::Yuv444 => height,

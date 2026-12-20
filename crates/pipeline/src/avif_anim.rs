@@ -191,10 +191,8 @@ impl PlaneScratch {
         channels: usize,
         external_bytes: u64,
     ) -> Result<usize, PipelineError> {
-        // The `yuv` SIMD converters require a minimum row stride; padding the
-        // scratch keeps small frames on the same fast path as large ones.
-        // The SIMD converters require a stride covering a full packed output
-        // row as well as a 64-byte floor for small frames.
+        // The stride must cover a full packed output row, and the 64-byte
+        // floor keeps small frames on the same aligned layout as large ones.
         let stride = width
             .checked_mul(channels)
             .ok_or_else(|| decode_error(Path::new("avif-decoder"), "AVIF stride overflow"))?
@@ -274,9 +272,8 @@ fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversio
         Rav1dRange::Full => SimdRange::Full,
         Rav1dRange::Limited => SimdRange::Limited,
     };
-    // Only matrices the `yuv` converters below can implement are mapped.
-    // BT.470BG shares the BT.601 matrix (H.273 table 4); `yuv`'s Bt470_6
-    // variant means a different matrix. Unspecified keeps the conventional
+    // Only matrices `fc-yuv` can implement are mapped. BT.470BG shares the
+    // BT.601 matrix (H.273 table 4). Unspecified keeps the conventional
     // BT.601 fallback used elsewhere in the pipeline.
     let matrix = match matrix {
         Rav1dMatrix::BT709 => YuvStandardMatrix::Bt709,

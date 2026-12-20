@@ -2647,7 +2647,7 @@ fn quality_to_av1_quantizer(quality: VideoQuality) -> usize {
     )
 }
 
-/// Maps the signalled source colour to the `yuv` converter inputs. An
+/// Maps the signalled source colour to the `fc-yuv` converter inputs. An
 /// unsupported matrix is rejected where RGB is produced, mirroring the
 /// streaming path instead of silently using a different matrix.
 fn mjpeg_color(
