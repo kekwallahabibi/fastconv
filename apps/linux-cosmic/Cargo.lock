@@ -1156,18 +1156,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dab93c7205280c4785c44517fe84d99751b81f6deb8450cb196da6be88e332bb"
 
 [[package]]
-name = "fast_image_resize"
-version = "6.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f056f6b866ac980e0ebf973c6579170fa03285cb79d448435bd4d8fa2a74b511"
-dependencies = [
- "cfg-if",
- "document-features",
- "num-traits",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "fastconv-cosmic"
 version = "0.1.0"
 dependencies = [
@@ -1190,9 +1178,9 @@ version = "0.1.0"
 name = "fastconv-filters"
 version = "0.1.0"
 dependencies = [
- "fast_image_resize",
  "fastconv-domain",
  "fc-resample",
+ "fc-resize",
 ]
 
 [[package]]
@@ -1204,16 +1192,20 @@ dependencies = [
  "cudarc",
  "fastconv-domain",
  "fc-avif-mux",
+ "fc-avif-parse",
  "fc-gif",
+ "fc-ico",
+ "fc-jpeg-dec",
+ "fc-jpeg-enc",
  "fc-ogg",
  "fc-png",
  "fc-resample",
+ "fc-tiff",
  "fc-wav",
+ "fc-yuv",
  "flacenc",
  "heifer",
- "ico",
  "jixel",
- "jpeg-encoder",
  "jxl",
  "jxl-encoder",
  "nvidia-video-codec-sdk",
@@ -1226,13 +1218,9 @@ dependencies = [
  "rusty_mp3",
  "rusty_vp9",
  "symphonia",
- "tiff",
  "vorbis-enc",
- "yuv",
  "zenavif",
- "zenavif-parse",
  "zenwebp",
- "zune-jpeg 0.5.16-rc3",
 ]
 
 [[package]]
@@ -1241,17 +1229,17 @@ version = "0.1.0"
 dependencies = [
  "containr",
  "fastconv-domain",
+ "fc-avif-parse",
  "fc-gif",
+ "fc-ico",
+ "fc-jpeg-dec",
  "fc-png",
+ "fc-tiff",
  "heifer",
- "ico",
  "jxl",
  "opus-pure",
  "rusty_aac",
  "symphonia",
- "tiff",
- "zenavif-parse",
- "zune-jpeg 0.5.16-rc3",
 ]
 
 [[package]]
@@ -1265,6 +1253,10 @@ name = "fc-avif-mux"
 version = "0.1.0"
 
 [[package]]
+name = "fc-avif-parse"
+version = "0.1.0"
+
+[[package]]
 name = "fc-deflate"
 version = "0.1.0"
 
@@ -1274,6 +1266,21 @@ version = "0.1.0"
 dependencies = [
  "fc-lzw",
 ]
+
+[[package]]
+name = "fc-ico"
+version = "0.1.0"
+dependencies = [
+ "fc-png",
+]
+
+[[package]]
+name = "fc-jpeg-dec"
+version = "0.1.0"
+
+[[package]]
+name = "fc-jpeg-enc"
+version = "0.1.0"
 
 [[package]]
 name = "fc-lzw"
@@ -1295,7 +1302,23 @@ name = "fc-resample"
 version = "0.1.0"
 
 [[package]]
+name = "fc-resize"
+version = "0.1.0"
+
+[[package]]
+name = "fc-tiff"
+version = "0.1.0"
+dependencies = [
+ "fc-deflate",
+ "fc-lzw",
+]
+
+[[package]]
 name = "fc-wav"
+version = "0.1.0"
+
+[[package]]
+name = "fc-yuv"
 version = "0.1.0"
 
 [[package]]
@@ -2028,16 +2051,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ico"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d75e94d66081e4d8dcd098bd8dc5254800fea14a26389b298410158d834de167"
-dependencies = [
- "byteorder",
- "png 0.18.1",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2177,12 +2190,6 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
-
-[[package]]
-name = "jpeg-encoder"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
@@ -3387,19 +3394,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "png"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
-dependencies = [
- "bitflags 2.13.2",
- "crc32fast",
- "fdeflate",
- "flate2",
- "miniz_oxide 0.8.9",
-]
-
-[[package]]
 name = "polling"
 version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3804,7 +3798,7 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg 0.4.21",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4719,18 +4713,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiff"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
-dependencies = [
- "flate2",
- "half",
- "quick-error",
- "weezl",
-]
-
-[[package]]
 name = "tiny-skia"
 version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4741,7 +4723,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
- "png 0.17.16",
+ "png",
  "tiny-skia-path",
 ]
 
@@ -6287,27 +6269,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
 
 [[package]]
-name = "zune-core"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
-
-[[package]]
 name = "zune-jpeg"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
 dependencies = [
- "zune-core 0.4.12",
-]
-
-[[package]]
-name = "zune-jpeg"
-version = "0.5.16-rc3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df4c448e855250a3ffd70f393894383667d049c05eca66dcdb4d3f2f194e90c6"
-dependencies = [
- "zune-core 0.5.4",
+ "zune-core",
 ]
 
 [[package]]
