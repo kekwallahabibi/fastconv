@@ -345,6 +345,24 @@ impl StreamingResampler {
         let chunk_in = resampler.input_frames_next();
         let chunk_out = resampler.output_frames_next().max(1);
         let delay = resampler.output_delay();
+        let in_len = chunk_in.saturating_mul(channels);
+        let out_len = chunk_out.saturating_mul(channels);
+        let mut in_storage = Vec::new();
+        in_storage.try_reserve_exact(in_len).map_err(|_| {
+            encode_error(
+                Path::new("resampler"),
+                format!("cannot allocate {in_len} resampler input samples"),
+            )
+        })?;
+        in_storage.resize(in_len, 0.0_f32);
+        let mut out_storage = Vec::new();
+        out_storage.try_reserve_exact(out_len).map_err(|_| {
+            encode_error(
+                Path::new("resampler"),
+                format!("cannot allocate {out_len} resampler output samples"),
+            )
+        })?;
+        out_storage.resize(out_len, 0.0_f32);
         Ok(Self {
             resampler: Some(resampler),
             channels,
@@ -354,8 +372,8 @@ impl StreamingResampler {
             chunk_in,
             chunk_out,
             skip_remaining: delay,
-            in_storage: vec![0.0_f32; chunk_in.saturating_mul(channels)],
-            out_storage: vec![0.0_f32; chunk_out.saturating_mul(channels)],
+            in_storage,
+            out_storage,
             total_in_frames: 0,
             emitted_out_frames: 0,
         })

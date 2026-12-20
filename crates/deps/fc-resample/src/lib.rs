@@ -61,6 +61,12 @@ pub enum Error {
     InvalidSincLength,
     /// The explicit relative cutoff was outside `(0, 1]`.
     InvalidCutoff,
+    /// The kernel support implied by the ratio and cutoff exceeds the
+    /// documented bound, so retained history and per-output work stay finite.
+    KernelTooWide,
+    /// One input chunk would produce more output frames than the documented
+    /// bound, so caller-side output buffers stay bounded.
+    OutputTooLarge,
     /// A buffer's length did not match `channels * frames`.
     BufferLengthMismatch,
     /// A buffer's channel count differs from the resampler's.
@@ -78,6 +84,8 @@ impl fmt::Display for Error {
             Self::InvalidMaxRatio => "maximum relative ratio must be finite and positive",
             Self::InvalidSincLength => "sinc length must be at least 2",
             Self::InvalidCutoff => "relative cutoff must be in (0, 1]",
+            Self::KernelTooWide => "resampling kernel exceeds the supported width",
+            Self::OutputTooLarge => "resampler output block exceeds the supported size",
             Self::BufferLengthMismatch => "buffer length does not match channels * frames",
             Self::ChannelMismatch => "buffer channel count differs from the resampler's",
         };
@@ -395,12 +403,12 @@ impl<T: Sample> Fft<T> {
             let ratio = to as f64 / from as f64;
             let params = SincInterpolationParameters::default();
             let engine = sinc::SincEngine::new(ratio, 1.0, &params, nbr_channels)?;
-            let chunk_out = output_frames_for(chunk_size, ratio, 1);
+            let chunk_out = output_frames_for(chunk_size, ratio, 2)?;
             Ok(Self {
                 engine: FftEngine::Sinc(Box::new(engine)),
                 chunk_in: chunk_size,
                 chunk_out_next: chunk_out,
-                out_max: chunk_out.saturating_add(1),
+                out_max: chunk_out,
                 delay: 0,
             })
         }
@@ -494,7 +502,7 @@ impl<T: Sample> Async<T> {
             parameters,
             nbr_channels,
         )?;
-        let out_max = output_frames_for(chunk_size, resample_ratio, 2);
+        let out_max = output_frames_for(chunk_size, resample_ratio, 2)?;
         Ok(Self {
             engine,
             chunk_in: chunk_size,
@@ -530,23 +538,34 @@ impl<T: Sample> Resampler<T> for Async<T> {
     }
 }
 
-/// `ceil(chunk * ratio) + slack`, saturating instead of overflowing.
+/// Upper bound on the output frames one input chunk may produce. Real call
+/// sites stay far below it (a 4096-frame chunk at the widest supported ratio
+/// is ~65k frames); the cap keeps caller-side output buffers and per-call
+/// work bounded for crafted rate pairs.
+pub(crate) const MAX_OUTPUT_FRAMES_PER_CHUNK: usize = 1 << 18;
+
+/// `ceil(chunk * ratio) + slack`, or [`Error::OutputTooLarge`] when the block
+/// would exceed [`MAX_OUTPUT_FRAMES_PER_CHUNK`].
 #[allow(
     clippy::cast_precision_loss,
     reason = "Chunk sizes and ratios at the call sites keep the product far below 2^53, where f64 integers are exact"
 )]
-fn output_frames_for(chunk: usize, ratio: f64, slack: usize) -> usize {
+fn output_frames_for(chunk: usize, ratio: f64, slack: usize) -> Result<usize, Error> {
     let value = (chunk as f64 * ratio).ceil();
-    if value >= f64::from(u32::MAX) {
-        return usize::MAX;
+    if !value.is_finite() || value > MAX_OUTPUT_FRAMES_PER_CHUNK as f64 {
+        return Err(Error::OutputTooLarge);
     }
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "The value is a checked non-negative ceil below u32::MAX, so it fits usize exactly"
+        reason = "The value is a checked non-negative ceil within the output cap, so it fits usize exactly"
     )]
     let frames = value as usize;
-    frames.saturating_add(slack)
+    let frames = frames.saturating_add(slack);
+    if frames > MAX_OUTPUT_FRAMES_PER_CHUNK {
+        return Err(Error::OutputTooLarge);
+    }
+    Ok(frames)
 }
 
 /// Modified Bessel function I0 via its power series; accurate for the
@@ -988,6 +1007,29 @@ mod tests {
     }
 
     #[test]
+    fn sinc_fallback_is_chunk_independent_and_accurate() {
+        let input = sine(20_000, 300.0, 99_991.0);
+        let whole = collect_fft_raw(&input, 1, 99_991, 48_000, 1_024, 6_000);
+        let odd = collect_fft_raw(&input, 1, 99_991, 48_000, 137, 6_000);
+        let first = whole
+            .iter()
+            .zip(odd.iter())
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert!(
+            first.is_none(),
+            "first mismatch at {first:?}: {first:?} -> {:?} vs {:?}",
+            first.map(|i| whole[i]),
+            first.map(|i| odd[i])
+        );
+        let start = whole.len() / 4;
+        let slice = &whole[start..whole.len() / 2];
+        let snr = snr_db(slice, |i| {
+            (2.0 * std::f64::consts::PI * 300.0 * (start + i) as f64 / 48_000.0).sin()
+        });
+        assert!(snr >= 60.0, "fallback snr {snr:.1} dB");
+    }
+
+    #[test]
     fn async_dc_and_sine_and_antialias() {
         let dc = vec![0.5_f32; 16_384];
         let out = resample_async(&dc, 1, 48000.0 / 44100.0);
@@ -1038,6 +1080,35 @@ mod tests {
         let input = sine(24_000, 440.0, 48_000.0);
         let out = resample_async(&input, 1, 0.5);
         assert!((out.len() as f64 - 12_000.0).abs() <= 2.0, "{}", out.len());
+    }
+
+    #[test]
+    fn async_channels_do_not_bleed() {
+        let params = SincInterpolationParameters::default();
+        let frames = 4_096_usize;
+        let channels = 2_usize;
+        let mut input = vec![0.0_f32; frames * channels];
+        for frame in 0..frames {
+            input[frame * channels] = ((frame % 101) as f32) / 101.0 - 0.5;
+        }
+        let mut resampler =
+            Async::<f32>::new_sinc(1.0, 1.0, &params, frames, channels, FixedAsync::Input)
+                .expect("async");
+        let out_max = resampler.output_frames_max();
+        let in_view = owned(input, channels, frames);
+        let mut out_view = owned(vec![0.0_f32; out_max * channels], channels, out_max);
+        let (_, written) = resampler
+            .process_into_buffer(&in_view, &mut out_view, None)
+            .expect("process");
+        assert!(written > 0);
+        let data = out_view.take_data();
+        let other = data[..written * channels]
+            .iter()
+            .skip(1)
+            .step_by(channels)
+            .map(|sample| sample.abs())
+            .fold(0.0_f32, f32::max);
+        assert_eq!(other, 0.0, "silent channel leaked {other}");
     }
 
     #[test]
@@ -1123,6 +1194,16 @@ mod tests {
         assert_eq!(
             Async::<f32>::new_sinc(1.0, 1.0, &params, 4096, 65, FixedAsync::Input).err(),
             Some(Error::InvalidChannelCount)
+        );
+        // Extreme rate pairs are rejected at construction instead of
+        // sizing multi-GB history or output buffers.
+        assert_eq!(
+            Async::<f32>::new_sinc(1e-6, 1.0, &params, 4096, 2, FixedAsync::Input).err(),
+            Some(Error::KernelTooWide)
+        );
+        assert_eq!(
+            Async::<f32>::new_sinc(1e6, 1.0, &params, 4096, 2, FixedAsync::Input).err(),
+            Some(Error::OutputTooLarge)
         );
         let bad_params = SincInterpolationParameters {
             sinc_len: 0,

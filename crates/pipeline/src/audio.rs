@@ -2202,11 +2202,28 @@ pub(crate) fn resample_f32(
     buf.resampled_f32.clear();
     if buf.resampled_f32.capacity() < interleaved_reserve {
         buf.resampled_f32
-            .reserve(interleaved_reserve.saturating_sub(buf.resampled_f32.len()));
+            .try_reserve(interleaved_reserve.saturating_sub(buf.resampled_f32.len()))
+            .map_err(|_| {
+                fail(format!(
+                    "resampled PCM exceeds the {pcm_cap}-byte per-file limit"
+                ))
+            })?;
     }
 
-    let mut in_storage = vec![0.0_f32; chunk_in.saturating_mul(channels)];
-    let mut out_storage = vec![0.0_f32; chunk_out.saturating_mul(channels)];
+    let in_len = chunk_in.saturating_mul(channels);
+    let out_len = chunk_out.saturating_mul(channels);
+    let mut in_storage = Vec::new();
+    in_storage
+        .try_reserve_exact(in_len)
+        .map_err(|_| fail(format!("cannot allocate {in_len} resampler input samples")))?;
+    in_storage.resize(in_len, 0.0_f32);
+    let mut out_storage = Vec::new();
+    out_storage.try_reserve_exact(out_len).map_err(|_| {
+        fail(format!(
+            "cannot allocate {out_len} resampler output samples"
+        ))
+    })?;
+    out_storage.resize(out_len, 0.0_f32);
     let mut consumed = 0_usize;
     let mut produced = 0_usize;
     for _ in 0..max_calls {

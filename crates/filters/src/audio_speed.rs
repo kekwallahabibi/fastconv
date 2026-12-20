@@ -1196,37 +1196,49 @@ impl ResampleStage {
 
     fn upper_bound(channels: usize) -> usize {
         // fc-resample `Async<f32>` with `FixedAsync::Input`, a max relative
-        // ratio of 1 and the default sinc (sinc_len 256 taps):
-        //   pending + in_storage: 2 * input_frames_next() = 2 * 4096 frames
-        //   out_storage: output_frames_max() <= 2 * 4096 + 10 frames, the worst
-        //     case being ratio 2.0 (speed 0.5)
-        //   retained sinc history: chunk_size + 2 * kernel radius; the radius
-        //     is at most sinc_len at ratio >= 0.5, so <= 4096 + 512 frames/ch
-        //   channel_mask: 1 byte/ch
-        //   engine tables/scratch per stage: fc-resample's polyphase table
-        //     is 257 phase rows x (2 * radius + 1) taps of f64; at the
-        //     widest stage ratio (0.5) the radius is sinc_len, so
-        //     257 * (2 * sinc_len + 1) * 8 bytes ~= 1.05 MiB, plus its
-        //     2049-entry Kaiser window table (~16 KiB) and a per-call
-        //     planar f64 snapshot of the retained history (<= chunk +
-        //     2 * radius frames/ch, inside the per-frame term above).
+        // ratio of 1 and the default sinc (sinc_len 256 taps), ratio in
+        // [0.5, 2.0]:
+        //   interleaved f32 buffers: pending + in_storage (2 * 4096 frames),
+        //     out_storage (<= 2 * 4096 + 2 frames at ratio 2.0), retained
+        //     history (chunk + 2 * kernel radius; the radius is at most
+        //     sinc_len at ratio >= 0.5, so <= 4096 + 512 frames/ch) and the
+        //     channel mask (1 byte/ch)
+        //   planar f64 snapshot of the retained history (same frames/ch) plus
+        //     the per-output f64 weights (2 * radius + 2 entries)
+        //   engine tables: polyphase 257 phase rows x (2 * radius + 1) taps of
+        //     f64 (~1.05 MiB at the widest stage) and the 2049-entry Kaiser
+        //     window table (~16 KiB)
+        //   history compaction retains up to 1 << 16 dead f32 elements
         // Using the 2x ratio for every stage is a documented overestimate.
         const SINC_LEN: usize = 256;
         const POLYPHASE_PHASES: usize = 256;
+        const WINDOW_TABLE_INTERVALS: usize = 2048;
+        const COMPACT_ELEMENTS: usize = 1 << 16;
         const OUTPUT_HEADROOM: usize = 10;
-        let frames = RESAMPLE_CHUNK_FRAMES
+        let history_frames = RESAMPLE_CHUNK_FRAMES.saturating_add(2 * SINC_LEN);
+        let pcm_frames = RESAMPLE_CHUNK_FRAMES
             .saturating_mul(5)
             .saturating_add(OUTPUT_HEADROOM)
             .saturating_add(2 * SINC_LEN);
-        frames
+        let pcm_bytes = pcm_frames
             .saturating_mul(channels)
             .saturating_mul(std::mem::size_of::<f32>())
-            .saturating_add(channels)
+            .saturating_add(channels);
+        let planar_bytes = history_frames
+            .saturating_mul(channels)
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add((2 * SINC_LEN + 2).saturating_mul(std::mem::size_of::<f64>()));
+        let table_bytes = (POLYPHASE_PHASES + 1)
+            .saturating_mul(2 * SINC_LEN + 1)
+            .saturating_mul(std::mem::size_of::<f64>())
             .saturating_add(
-                (POLYPHASE_PHASES + 1)
-                    .saturating_mul(2 * SINC_LEN + 1)
-                    .saturating_mul(std::mem::size_of::<f64>()),
-            )
+                (WINDOW_TABLE_INTERVALS + 1).saturating_mul(std::mem::size_of::<f64>()),
+            );
+        let compact_bytes = COMPACT_ELEMENTS.saturating_mul(std::mem::size_of::<f32>());
+        pcm_bytes
+            .saturating_add(planar_bytes)
+            .saturating_add(table_bytes)
+            .saturating_add(compact_bytes)
     }
 
     #[allow(

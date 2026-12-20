@@ -39,6 +39,12 @@ const POLYPHASE_MAX_ENTRIES: usize = 1_048_576;
 /// Radii above this many input frames use direct per-output evaluation
 /// instead of a table (tiny cutoffs would need unbounded tap grids).
 const POLYPHASE_MAX_HALF: f64 = 8192.0;
+/// Hard cap on the kernel radius in input frames. The radius grows like
+/// `sinc_len / cutoff`, so a crafted rate pair (or an explicit tiny cutoff)
+/// could otherwise demand multi-GB history and hours of per-output work.
+/// 8192 frames is ~170 ms at 48 kHz, already far beyond any audio use, and
+/// keeps every buffer and the tap loop finite.
+const MAX_KERNEL_RADIUS: f64 = 8192.0;
 
 pub(crate) struct SincEngine<T> {
     channels: usize,
@@ -100,6 +106,9 @@ impl<T: Sample> SincEngine<T> {
             reason = "sinc_len is a small caller constant (256 by default), exact in f64"
         )]
         let radius = (parameters.sinc_len / 2) as f64 / cutoff;
+        if !radius.is_finite() || radius > MAX_KERNEL_RADIUS {
+            return Err(Error::KernelTooWide);
+        }
         let i0_beta = bessel_i0(KAISER_BETA);
         #[allow(
             clippy::cast_precision_loss,
@@ -133,7 +142,17 @@ impl<T: Sample> SincEngine<T> {
             half: 0,
             tap_lo: 0,
         };
-        engine.build_polyphase();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "The radius is validated to be finite and at most MAX_KERNEL_RADIUS, so the cast is exact and small"
+        )]
+        let max_taps = (radius.ceil() as usize).saturating_mul(2).saturating_add(2);
+        engine
+            .weights
+            .try_reserve_exact(max_taps)
+            .map_err(|_| Error::AllocationFailed)?;
+        engine.build_polyphase()?;
         Ok(engine)
     }
 
@@ -147,21 +166,24 @@ impl<T: Sample> SincEngine<T> {
         clippy::cast_possible_wrap,
         reason = "Tap offsets are bounded by POLYPHASE_MAX_HALF frames around the output position, exactly representable in f64"
     )]
-    fn build_polyphase(&mut self) {
+    fn build_polyphase(&mut self) -> Result<(), Error> {
         let half_f = self.radius.ceil();
         if !half_f.is_finite() || half_f > POLYPHASE_MAX_HALF {
-            return;
+            return Ok(());
         }
         let half = half_f as i64;
         let taps = i64_to_usize(half.saturating_mul(2).saturating_add(1));
         if taps == 0 {
-            return;
+            return Ok(());
         }
         let mut phases = POLYPHASE_PHASES;
         while phases > 16 && phases.saturating_mul(taps) > POLYPHASE_MAX_ENTRIES {
             phases /= 2;
         }
-        let mut table = Vec::with_capacity((phases + 1).saturating_mul(taps));
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact((phases + 1).saturating_mul(taps))
+            .map_err(|_| Error::AllocationFailed)?;
         for p in 0..=phases {
             let phi = p as f64 / phases as f64;
             for ti in 0..taps {
@@ -182,6 +204,7 @@ impl<T: Sample> SincEngine<T> {
         self.taps = taps;
         self.half = half;
         self.table = table;
+        Ok(())
     }
 
     pub(crate) fn process(
@@ -266,17 +289,24 @@ impl<T: Sample> SincEngine<T> {
             return None;
         }
         self.build_weights(x);
-        let normalizer: f64 = self.weights.iter().sum();
         let n_lo = self.tap_lo;
         // Taps before the retained history contribute nothing (zero input);
         // skip them in one step instead of branching per tap.
         let skip = i64_to_usize(self.hist_start.saturating_sub(n_lo));
-        let weights = &self.weights[skip.min(self.weights.len())..];
+        let available_weights = &self.weights[skip.min(self.weights.len())..];
         let hist_frame = i64_to_usize(
             n_lo.saturating_add(skip as i64)
                 .saturating_sub(self.hist_start),
         );
         let hist_frames = self.planar.len() / self.channels;
+        // Normalise by the weights actually applied, not the full kernel: at
+        // the stream edges skipped taps correspond to zero samples, and the
+        // full-kernel sum would attenuate the valid output there.
+        let available = available_weights
+            .len()
+            .min(hist_frames.saturating_sub(hist_frame));
+        let weights = &available_weights[..available];
+        let normalizer: f64 = weights.iter().sum();
         let base = written * self.channels;
         for channel in 0..self.channels {
             let mut acc = 0.0_f64;
@@ -307,6 +337,13 @@ impl<T: Sample> SincEngine<T> {
         reason = "Positions are clamped to the table's 2048 intervals over [0, 1], so indices fit usize exactly"
     )]
     fn window_at(&self, t_abs: f64) -> f64 {
+        // The Kaiser window is zero outside its support. Outermost taps can
+        // sit slightly beyond one kernel radius (tap grid is ceil-rounded),
+        // and history pruning may drop exactly those; returning the clamped
+        // table endpoint there would make the weight depend on retention.
+        if t_abs >= 1.0 {
+            return 0.0;
+        }
         let scaled = t_abs * WINDOW_TABLE_INTERVALS as f64;
         let base = scaled.floor();
         let frac = scaled - base;
