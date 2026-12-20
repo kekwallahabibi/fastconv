@@ -451,6 +451,9 @@ impl<T: Sample> Fft<T> {
             let ratio = to as f64 / from as f64;
             let params = SincInterpolationParameters::default();
             let (_, radius) = sinc::kernel_layout(ratio, 1.0, &params)?;
+            // Match `new`'s rejection so the preflight never succeeds where
+            // construction would fail.
+            let _ = output_frames_for(chunk_size, ratio, 2)?;
             Ok(sinc::peak_bytes::<T>(radius, chunk_size, nbr_channels))
         }
     }
@@ -597,6 +600,9 @@ impl<T: Sample> Async<T> {
         }
         let (_, radius) =
             sinc::kernel_layout(resample_ratio, max_resample_ratio_relative, parameters)?;
+        // Match `new_sinc`'s rejection so the preflight never succeeds where
+        // construction would fail.
+        let _ = output_frames_for(chunk_size, resample_ratio, 2)?;
         Ok(sinc::peak_bytes::<T>(radius, chunk_size, nbr_channels))
     }
 
@@ -1339,6 +1345,15 @@ mod tests {
         );
         assert_eq!(
             Async::<f32>::new_sinc(1e6, 1.0, &params, 4096, 2, FixedAsync::Input).err(),
+            Some(Error::OutputTooLarge)
+        );
+        // Preflight sizing must reject exactly what the constructors reject.
+        assert_eq!(
+            Fft::<f32>::peak_bytes(1, 1_000_000, 4096, 1).err(),
+            Some(Error::OutputTooLarge)
+        );
+        assert_eq!(
+            Async::<f32>::peak_bytes(1e6, 1.0, &params, 4096, 1).err(),
             Some(Error::OutputTooLarge)
         );
         let bad_params = SincInterpolationParameters {

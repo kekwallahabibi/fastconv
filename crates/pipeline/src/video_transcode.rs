@@ -303,6 +303,9 @@ struct StreamingResampler {
     out_storage: Vec<f32>,
     total_in_frames: u64,
     emitted_out_frames: u64,
+    /// Hard cap on the output accumulated by one `push`, in samples, so the
+    /// transient output vector can never exceed the scratch budget.
+    max_output_samples: usize,
 }
 
 impl StreamingResampler {
@@ -332,6 +335,7 @@ impl StreamingResampler {
                 out_storage: Vec::new(),
                 total_in_frames: 0,
                 emitted_out_frames: 0,
+                max_output_samples: usize::MAX,
             });
         }
         let from = usize::try_from(from_rate).unwrap_or(usize::MAX);
@@ -411,6 +415,7 @@ impl StreamingResampler {
             out_storage,
             total_in_frames: 0,
             emitted_out_frames: 0,
+            max_output_samples: max_scratch_bytes / std::mem::size_of::<f32>(),
         })
     }
 
@@ -440,7 +445,7 @@ impl StreamingResampler {
 
     /// Appends full output frames to `out`, dropping the leading startup delay
     /// and never exceeding `budget` total emitted frames.
-    fn emit(&mut self, out: &mut Vec<f32>, raw: &[f32], budget: u64) {
+    fn emit(&mut self, out: &mut Vec<f32>, raw: &[f32], budget: u64) -> Result<(), PipelineError> {
         let channels = self.channels.max(1);
         for frame in raw.chunks(channels) {
             if self.skip_remaining > 0 {
@@ -450,9 +455,16 @@ impl StreamingResampler {
             if self.emitted_out_frames >= budget {
                 break;
             }
+            if out.len().saturating_add(frame.len()) > self.max_output_samples {
+                return Err(encode_error(
+                    Path::new("resampler"),
+                    "resampled audio chunk exceeds the scratch budget",
+                ));
+            }
             out.extend_from_slice(frame);
             self.emitted_out_frames = self.emitted_out_frames.saturating_add(1);
         }
+        Ok(())
     }
 
     /// Processes one zero-padded input chunk with `valid_frames` real frames at
@@ -507,7 +519,7 @@ impl StreamingResampler {
             )
         })?;
         raw.extend_from_slice(&self.out_storage[..usable]);
-        self.emit(out, &raw, budget);
+        self.emit(out, &raw, budget)?;
         Ok(())
     }
 
@@ -525,17 +537,19 @@ impl StreamingResampler {
             ));
         }
         let block_samples = self.chunk_in.saturating_mul(self.channels);
-        let mut out = Vec::new();
-        let mut rest = samples;
-        while !rest.is_empty() {
-            let need = block_samples.saturating_sub(self.staging.len());
-            let take = need.min(rest.len());
-            self.staging.try_reserve(take).map_err(|_| {
+        self.staging
+            .try_reserve_exact(block_samples.saturating_sub(self.staging.len()))
+            .map_err(|_| {
                 encode_error(
                     Path::new("resampler"),
                     "cannot allocate resampler staging buffer",
                 )
             })?;
+        let mut out = Vec::new();
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let need = block_samples.saturating_sub(self.staging.len());
+            let take = need.min(rest.len());
             self.staging.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
             if self.staging.len() == block_samples {
