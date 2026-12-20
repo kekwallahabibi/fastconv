@@ -619,10 +619,10 @@ struct TrackInfo {
     elst_repeat: Option<bool>,
     /// `tref/auxl` target track ids.
     auxl_targets: Vec<u32>,
+    /// `tref/auxi` declares an alpha auxiliary type.
+    alpha_aux: bool,
     width: u32,
     height: u32,
-    /// Content range of the `trak` box, for auxiliary-URN scanning.
-    raw_range: Range<usize>,
 }
 
 /// Lazy AVIF parser. Construction stores only box ranges; item and track
@@ -1636,7 +1636,7 @@ impl AvifParser<'_> {
         Some(AnimationInfo {
             frame_count: track.sample_sizes.len(),
             loop_count: u32::from(track.elst_repeat != Some(true)),
-            has_alpha: select_aux_track(&tracks, main, &self.data).is_some(),
+            has_alpha: select_aux_track(&tracks, main).is_some(),
         })
     }
 
@@ -1660,10 +1660,7 @@ impl AvifParser<'_> {
         reason = "one track is one sequential descent through tkhd/edts/mdia/minf/stbl"
     )]
     fn resolve_track(&self, trak_range: &Range<usize>) -> Result<TrackInfo> {
-        let mut track = TrackInfo {
-            raw_range: trak_range.clone(),
-            ..TrackInfo::default()
-        };
+        let mut track = TrackInfo::default();
         if let Some(tkhd) = self.find_child(trak_range, 0, *b"tkhd")? {
             let (version, _, rest) = full_box(self.content_of(&tkhd.content))?;
             let mut cursor = Cursor::new(rest);
@@ -1678,13 +1675,23 @@ impl AvifParser<'_> {
         if let Some(tref) = self.find_child(trak_range, 0, *b"tref")? {
             for raw in self.children(&tref.content, 0)? {
                 let raw_box = raw?;
-                if raw_box.kind == *b"auxl" {
-                    let payload = self.content_of(&raw_box.content);
-                    for chunk in payload.as_chunks::<4>().0 {
-                        track
-                            .auxl_targets
-                            .push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                match &raw_box.kind {
+                    b"auxl" => {
+                        let payload = self.content_of(&raw_box.content);
+                        for chunk in payload.as_chunks::<4>().0 {
+                            track
+                                .auxl_targets
+                                .push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                        }
                     }
+                    b"auxi" => {
+                        // Declared auxiliary type: a FullBox carrying a
+                        // NUL-terminated URN. Only an exact alpha URN counts.
+                        let (_, _, rest) = full_box(self.content_of(&raw_box.content))?;
+                        let mut cursor = Cursor::new(rest);
+                        track.alpha_aux = ALPHA_AUX_URNS.contains(&cursor.cstring());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1748,7 +1755,11 @@ impl AvifParser<'_> {
             let payload = self.content_of(&raw_box.content);
             let (_, _, rest) = full_box(payload)?;
             match &raw_box.kind {
-                b"stsd" => track.first_sample_type = parse_stsd_first_type(rest)?,
+                b"stsd" => {
+                    let (kind, alpha) = parse_stsd_first_entry(rest)?;
+                    track.first_sample_type = kind;
+                    track.alpha_aux |= alpha;
+                }
                 b"stts" => track.durations = parse_stts_durations(rest, self.peak_limit)?,
                 b"stsz" => track.sample_sizes = parse_stsz(rest, self.peak_limit)?,
                 b"stz2" => track.sample_sizes = parse_stz2(rest, self.peak_limit)?,
@@ -1779,7 +1790,7 @@ impl AvifParser<'_> {
         let Some(main_index) = select_main_track(&tracks) else {
             return Ok(Vec::new());
         };
-        let aux_index = select_aux_track(&tracks, main_index, &self.data);
+        let aux_index = select_aux_track(&tracks, main_index);
         let main = &tracks[main_index];
         // Charge every buffer this call keeps live (both sample-range vectors
         // plus the frame vector) against the peak cap before reserving.
@@ -1838,42 +1849,28 @@ fn select_main_track(tracks: &[TrackInfo]) -> Option<usize> {
 }
 
 /// Picks the aux track for `main`: a `tref/auxl` reference to the main track
-/// whose bytes declare an alpha auxiliary type wins, then an auxiliary
-/// handler or an alpha URN inside the track bytes. A candidate whose `auxl`
-/// points at another track is never selected by the fallback, so it cannot
-/// shadow a correctly linked alpha track.
-fn select_aux_track(tracks: &[TrackInfo], main: usize, data: &[u8]) -> Option<usize> {
+/// whose declared auxiliary type is alpha wins, then a non-conflicting track
+/// that declares an alpha type. The type comes from the `tref/auxi` box, never
+/// a raw byte scan, so a depth or other aux track cannot be paired as alpha.
+fn select_aux_track(tracks: &[TrackInfo], main: usize) -> Option<usize> {
     let main_track = tracks.get(main)?;
     let linked = |track: &TrackInfo| {
         main_track.track_id != 0 && track.auxl_targets.contains(&main_track.track_id)
     };
-    if let Some((index, _)) = tracks.iter().enumerate().find(|(index, track)| {
-        *index != main
-            && linked(track)
-            && track.handler == *b"auxv"
-            && contains_alpha_urn(data, track)
-    }) {
+    if let Some((index, _)) = tracks
+        .iter()
+        .enumerate()
+        .find(|(index, track)| *index != main && linked(track) && track.alpha_aux)
+    {
         return Some(index);
     }
     tracks
         .iter()
         .enumerate()
         .find(|(index, track)| {
-            *index != main
-                && (track.auxl_targets.is_empty() || linked(track))
-                && contains_alpha_urn(data, track)
+            *index != main && (track.auxl_targets.is_empty() || linked(track)) && track.alpha_aux
         })
         .map(|(index, _)| index)
-}
-
-/// Raw-byte URN scan over one track's content range.
-fn contains_alpha_urn(data: &[u8], track: &TrackInfo) -> bool {
-    let Some(bytes) = data.get(track.raw_range.clone()) else {
-        return false;
-    };
-    ALPHA_AUX_URNS
-        .iter()
-        .any(|urn| bytes.windows(urn.len()).any(|window| window == *urn))
 }
 
 fn duration_ms(delta: u32, timescale: u32) -> u32 {
@@ -2294,11 +2291,11 @@ fn parse_grid_payload(payload: &[u8]) -> Result<GridConfig> {
     })
 }
 
-fn parse_stsd_first_type(rest: &[u8]) -> Result<Option<[u8; 4]>> {
+fn parse_stsd_first_entry(rest: &[u8]) -> Result<(Option<[u8; 4]>, bool)> {
     let mut cursor = Cursor::new(rest);
     let entry_count = cursor.u32()?;
     if entry_count == 0 {
-        return Ok(None);
+        return Ok((None, false));
     }
     let entry_start = cursor.pos;
     let size = cursor.u32()?;
@@ -2310,7 +2307,20 @@ fn parse_stsd_first_type(rest: &[u8]) -> Result<Option<[u8; 4]>> {
     if size < 8 || entry_end > rest.len() {
         return Err(Error::invalid("stsd entry extends past the box"));
     }
-    Ok(Some(kind))
+    // The sample entry may declare its auxiliary type with an `auxi` box
+    // (fastconv's own AVIF sequence muxer does this for alpha tracks). The
+    // fixed VisualSampleEntry header is 78 bytes before the child boxes.
+    let mut alpha = false;
+    let child_start = entry_start.saturating_add(8).saturating_add(78);
+    for raw in BoxIter::new(rest, child_start, entry_end, false) {
+        let raw_box = raw?;
+        if raw_box.kind == *b"auxi" {
+            let (_, _, aux_rest) = full_box(&rest[raw_box.content])?;
+            let mut aux_cursor = Cursor::new(aux_rest);
+            alpha = ALPHA_AUX_URNS.contains(&aux_cursor.cstring());
+        }
+    }
+    Ok((Some(kind), alpha))
 }
 
 fn parse_stts_durations(rest: &[u8], peak: Option<u64>) -> Result<Vec<u32>> {
