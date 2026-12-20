@@ -486,6 +486,39 @@ fn charge_peak(peak: Option<u64>, bytes: u64, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// One shared live-memory budget for a single resolution pass. Every
+/// allocation that stays live is charged before it is reserved; temporaries
+/// are released when dropped.
+struct PeakBudget {
+    limit: Option<u64>,
+    used: u64,
+}
+
+impl PeakBudget {
+    fn new(limit: Option<u64>) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    fn charge(&mut self, bytes: u64, what: &str) -> Result<()> {
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .ok_or_else(|| Error::resource(format!("{what} exceeds the peak memory limit")))?;
+        if let Some(limit) = self.limit
+            && self.used > limit
+        {
+            return Err(Error::resource(format!(
+                "{what} exceeds the peak memory limit"
+            )));
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: u64) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+}
+
 /// One item property from `ipco`, in stored order.
 #[derive(Clone, Debug)]
 enum Property {
@@ -547,6 +580,9 @@ struct MetaIndex {
     /// `item_id -> 1-based property indexes` in `ipma` order.
     associations: HashMap<u32, Vec<u32>>,
     refs: Vec<ItemRef>,
+    /// Bytes this index keeps live, charged against the peak cap by
+    /// [`Self::alpha_item_id`].
+    retained_bytes: u64,
 }
 
 impl MetaIndex {
@@ -566,15 +602,18 @@ impl MetaIndex {
         let Some(primary) = self.primary_id else {
             return Ok(None);
         };
-        // Classify every unique, existing item once: association lists can be
-        // arbitrarily large and `items` may repeat an id, so a per-reference or
-        // per-duplicate scan would be quadratic. Charge the index against the
-        // peak budget before reserving it.
+        // Charge the classification index on top of every allocation this
+        // `MetaIndex` already keeps live (source, item tables, associations,
+        // references), so the total is bounded by one cap.
         let index_bytes = u64::try_from(self.items.len())
             .unwrap_or(u64::MAX)
             .checked_mul(16)
             .ok_or_else(|| Error::resource("alpha item index size overflow"))?;
-        charge_peak(peak, index_bytes, "alpha item index")?;
+        let live_bytes = self
+            .retained_bytes
+            .checked_add(index_bytes)
+            .ok_or_else(|| Error::resource("alpha item index size overflow"))?;
+        charge_peak(peak, live_bytes, "alpha item index")?;
         let mut alpha_by_item: HashMap<u32, bool> = HashMap::new();
         alpha_by_item
             .try_reserve(self.items.len())
@@ -1311,6 +1350,12 @@ impl AvifParser<'_> {
         reason = "meta resolution is one sequential pass over pitm/iinf/iprp/iref/iloc"
     )]
     fn resolve_meta(&self) -> Result<MetaIndex> {
+        let mut budget = PeakBudget::new(self.peak_limit);
+        // The source bytes stay live for the whole parser lifetime.
+        budget.charge(
+            u64::try_from(self.data.len()).unwrap_or(u64::MAX),
+            "AVIF source",
+        )?;
         let mut index = MetaIndex::default();
         let Some(meta) = &self.meta_range else {
             // No meta box: an empty index; primary accessors turn the
@@ -1353,6 +1398,13 @@ impl AvifParser<'_> {
                 if infe_items.len() >= MAX_ITEMS {
                     return Err(Error::resource("iinf carries too many items"));
                 }
+                budget.charge(
+                    u64::try_from(std::mem::size_of::<ItemInfo>()).unwrap_or(u64::MAX),
+                    "iinf items",
+                )?;
+                infe_items
+                    .try_reserve(1)
+                    .map_err(|_| Error::resource("iinf item allocation failed"))?;
                 infe_items.push(parse_infe(self.content_of(&raw_box.content))?);
             }
             if !self.config.lenient
@@ -1364,18 +1416,18 @@ impl AvifParser<'_> {
             }
         }
         if let Some(iprp) = self.find_child(meta, 4, *b"iprp")? {
-            self.resolve_iprp(&iprp.content, &mut index)?;
+            self.resolve_iprp(&iprp.content, &mut index, &mut budget)?;
         }
         if let Some(iref) = self.find_child(meta, 4, *b"iref")? {
-            index.refs = self.resolve_iref(&iref.content)?;
+            index.refs = self.resolve_iref(&iref.content, &mut budget)?;
         }
         let mut iloc_items = Vec::new();
         if let Some(iloc) = self.find_child(meta, 4, *b"iloc")? {
-            iloc_items = parse_iloc(self.content_of(&iloc.content), self.peak_limit)?;
+            iloc_items = parse_iloc(self.content_of(&iloc.content), &mut budget)?;
         }
         // Index the infe records once so the merge stays linear instead of
         // rescanning the list per iloc item. Charge both lookups before
-        // reserving them.
+        // reserving them and release them once the merge is done.
         let lookup_entries = infe_items
             .len()
             .saturating_add(iloc_items.len())
@@ -1384,7 +1436,7 @@ impl AvifParser<'_> {
             .unwrap_or(u64::MAX)
             .checked_mul(16)
             .ok_or_else(|| Error::resource("item lookup index size overflow"))?;
-        charge_peak(self.peak_limit, lookup_bytes, "item lookup indexes")?;
+        budget.charge(lookup_bytes, "item lookup indexes")?;
         let mut infe_by_id: HashMap<u32, &ItemInfo> = HashMap::new();
         infe_by_id
             .try_reserve(infe_items.len())
@@ -1404,86 +1456,112 @@ impl AvifParser<'_> {
             merged_ids.insert(item.id);
             index.items.push(item);
         }
+        drop(infe_by_id);
         for infe in infe_items {
             if merged_ids.insert(infe.id) {
                 index.items.push(infe);
             }
         }
+        drop(merged_ids);
+        budget.release(lookup_bytes);
+        index.retained_bytes = budget.used;
         Ok(index)
     }
 
-    fn resolve_iprp(&self, iprp: &Range<usize>, index: &mut MetaIndex) -> Result<()> {
+    fn resolve_iprp(
+        &self,
+        iprp: &Range<usize>,
+        index: &mut MetaIndex,
+        budget: &mut PeakBudget,
+    ) -> Result<()> {
         if let Some(ipco) = self.find_child(iprp, 0, *b"ipco")? {
             for raw in self.children(&ipco.content, 0)? {
                 let raw_box = raw?;
                 if index.properties.len() >= MAX_ITEMS {
                     return Err(Error::resource("ipco carries too many properties"));
                 }
+                budget.charge(
+                    u64::try_from(std::mem::size_of::<Property>()).unwrap_or(u64::MAX),
+                    "ipco properties",
+                )?;
+                index
+                    .properties
+                    .try_reserve(1)
+                    .map_err(|_| Error::resource("ipco property allocation failed"))?;
                 index
                     .properties
                     .push(parse_property(self, &raw_box, self.peak_limit)?);
             }
         }
-        let mut association_entries: u64 = 0;
         for raw in self.children(iprp, 0)? {
             let raw_box = raw?;
-            if raw_box.kind == *b"ipma" {
-                for (item_id, indexes) in parse_ipma(self.content_of(&raw_box.content))? {
-                    association_entries = association_entries
-                        .checked_add(u64::try_from(indexes.len()).unwrap_or(u64::MAX))
-                        .ok_or_else(|| Error::resource("ipma association count overflow"))?;
-                    charge_peak(
-                        self.peak_limit,
-                        association_entries.saturating_mul(4),
-                        "ipma associations",
-                    )?;
-                    if !index.associations.contains_key(&item_id)
-                        && index.associations.len() >= MAX_ITEMS
-                    {
-                        return Err(Error::resource("ipma carries too many items"));
-                    }
-                    index
-                        .associations
-                        .entry(item_id)
-                        .or_default()
-                        .extend(indexes);
-                }
+            if raw_box.kind != *b"ipma" {
+                continue;
             }
+            let entry_bytes =
+                u64::try_from(std::mem::size_of::<(u32, Vec<u32>)>()).unwrap_or(u64::MAX);
+            let associations = parse_ipma(self.content_of(&raw_box.content), budget)?;
+            let entry_count = u64::try_from(associations.len()).unwrap_or(u64::MAX);
+            for (item_id, indexes) in associations {
+                if !index.associations.contains_key(&item_id)
+                    && index.associations.len() >= MAX_ITEMS
+                {
+                    return Err(Error::resource("ipma carries too many items"));
+                }
+                budget.charge(8, "ipma item keys")?;
+                index
+                    .associations
+                    .entry(item_id)
+                    .or_default()
+                    .extend(indexes);
+            }
+            // The outer entry vector is gone now; its payloads moved into
+            // the association map and stay charged.
+            budget.release(entry_bytes.saturating_mul(entry_count));
         }
         Ok(())
     }
 
-    fn resolve_iref(&self, iref: &Range<usize>) -> Result<Vec<ItemRef>> {
+    fn resolve_iref(&self, iref: &Range<usize>, budget: &mut PeakBudget) -> Result<Vec<ItemRef>> {
         let (version, _, _) = full_box(self.content_of(iref))?;
         let mut refs = Vec::new();
         for raw in self.children(iref, 4)? {
             let raw_box = raw?;
             let mut cursor = Cursor::new(self.content_of(&raw_box.content));
-            let (from_id, mut to_ids) = if version == 1 {
-                let from = cursor.u32()?;
+            let (from_id, target_width, count) = if version == 1 {
                 // Version 1 widens the item ids only; the reference count
                 // stays 16-bit.
-                let count = cursor.u16()?;
-                let mut tos = Vec::new();
-                for _ in 0..count {
-                    tos.push(cursor.u32()?);
-                }
-                (from, tos)
+                (cursor.u32()?, 4_u64, u64::from(cursor.u16()?))
             } else {
-                let from = u32::from(cursor.u16()?);
-                let count = cursor.u16()?;
-                let mut tos = Vec::new();
-                for _ in 0..count {
-                    tos.push(u32::from(cursor.u16()?));
-                }
-                (from, tos)
+                (u32::from(cursor.u16()?), 2_u64, u64::from(cursor.u16()?))
             };
-            // Guard the allocation above conceptually: cursor failures on
-            // a short box already returned Err, so `tos` is payload-sized.
+            budget.charge(
+                u64::try_from(std::mem::size_of::<ItemRef>()).unwrap_or(u64::MAX),
+                "iref records",
+            )?;
+            budget.charge(
+                count
+                    .checked_mul(target_width)
+                    .ok_or_else(|| Error::resource("iref target table size overflow"))?,
+                "iref targets",
+            )?;
+            let mut to_ids = Vec::new();
+            to_ids
+                .try_reserve(usize::try_from(count).unwrap_or(usize::MAX))
+                .map_err(|_| Error::resource("iref target allocation failed"))?;
+            for _ in 0..count {
+                to_ids.push(if version == 1 {
+                    cursor.u32()?
+                } else {
+                    u32::from(cursor.u16()?)
+                });
+            }
+            refs.try_reserve(1)
+                .map_err(|_| Error::resource("iref record allocation failed"))?;
             refs.push(ItemRef {
                 kind: raw_box.kind,
                 from_id,
-                to_ids: std::mem::take(&mut to_ids),
+                to_ids,
             });
         }
         Ok(refs)
@@ -2198,8 +2276,9 @@ fn parse_colr(payload: &[u8], peak: Option<u64>) -> Result<Option<ColorInformati
     }
 }
 
-/// Parses `ipma` into per-item 1-based property index lists.
-fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
+/// Parses `ipma` into per-item 1-based property index lists, charging each
+/// entry and its association payload against the shared budget as it is read.
+fn parse_ipma(payload: &[u8], budget: &mut PeakBudget) -> Result<Vec<(u32, Vec<u32>)>> {
     let (version, flags, rest) = full_box(payload)?;
     if version > 1 {
         return Err(Error::unsupported("ipma version is not 0 or 1"));
@@ -2209,7 +2288,20 @@ fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
     let wide_associations = flags & 1 == 1;
     let mut cursor = Cursor::new(rest);
     let entry_count = cursor.u32()?;
+    if u64::from(entry_count) > u64::try_from(MAX_ITEMS).unwrap_or(u64::MAX) {
+        return Err(Error::resource("ipma carries too many items"));
+    }
+    let entry_bytes = u64::try_from(std::mem::size_of::<(u32, Vec<u32>)>()).unwrap_or(u64::MAX);
+    budget.charge(
+        u64::from(entry_count)
+            .checked_mul(entry_bytes)
+            .ok_or_else(|| Error::resource("ipma entry table size overflow"))?,
+        "ipma entries",
+    )?;
     let mut associations = Vec::new();
+    associations
+        .try_reserve(usize::try_from(entry_count).unwrap_or(usize::MAX))
+        .map_err(|_| Error::resource("ipma entry allocation failed"))?;
     for _ in 0..entry_count {
         let item_id = if version == 1 {
             cursor.u32()?
@@ -2218,6 +2310,12 @@ fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
         };
         let assoc_count = cursor.u8()?;
         let mut indexes = Vec::new();
+        if assoc_count > 0 {
+            budget.charge(u64::from(assoc_count) * 4, "ipma associations")?;
+            indexes
+                .try_reserve(usize::from(assoc_count))
+                .map_err(|_| Error::resource("ipma association allocation failed"))?;
+        }
         for _ in 0..assoc_count {
             let raw = if wide_associations {
                 u32::from(cursor.u16()?)
@@ -2239,7 +2337,7 @@ fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
 }
 
 /// Parses `iloc` versions 0, 1 and 2 into merged item records.
-fn parse_iloc(payload: &[u8], peak: Option<u64>) -> Result<Vec<ItemInfo>> {
+fn parse_iloc(payload: &[u8], budget: &mut PeakBudget) -> Result<Vec<ItemInfo>> {
     let (version, _, rest) = full_box(payload)?;
     if version > 2 {
         return Err(Error::unsupported("iloc version is not 0..=2"));
@@ -2271,7 +2369,7 @@ fn parse_iloc(payload: &[u8], peak: Option<u64>) -> Result<Vec<ItemInfo>> {
         .unwrap_or(u64::MAX)
         .checked_mul(u64::try_from(std::mem::size_of::<ItemInfo>()).unwrap_or(u64::MAX))
         .ok_or_else(|| Error::resource("iloc item table size overflow"))?;
-    charge_peak(peak, item_bytes, "iloc item table")?;
+    budget.charge(item_bytes, "iloc item table")?;
     items
         .try_reserve_exact(entry_count)
         .map_err(|_| Error::resource("iloc item allocation failed"))?;
@@ -2297,7 +2395,7 @@ fn parse_iloc(payload: &[u8], peak: Option<u64>) -> Result<Vec<ItemInfo>> {
             .unwrap_or(u64::MAX)
             .checked_mul(u64::try_from(std::mem::size_of::<Extent>()).unwrap_or(u64::MAX))
             .ok_or_else(|| Error::resource("iloc extent table size overflow"))?;
-        charge_peak(peak, extent_bytes, "iloc extent table")?;
+        budget.charge(extent_bytes, "iloc extent table")?;
         extents
             .try_reserve_exact(extent_count)
             .map_err(|_| Error::resource("iloc extent allocation failed"))?;

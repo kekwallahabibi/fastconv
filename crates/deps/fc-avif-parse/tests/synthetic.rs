@@ -1005,6 +1005,23 @@ fn stz2_expansion_is_charged_against_peak() -> Result<()> {
 }
 
 #[test]
+fn combined_live_allocations_are_charged_cumulatively() -> Result<()> {
+    // Twenty iloc entries: each table fits a 1000-byte peak on its own, but
+    // the source bytes + item vector + lookup indexes do not.
+    let items: Vec<(u16, u64, u64)> = (1..=20).map(|id| (id, 0, 0)).collect();
+    let meta = meta_minimal(&iloc_v0(&items), &[]);
+    let mut bytes = ftyp(*b"avif");
+    bytes.extend_from_slice(&meta);
+    let tight = DecodeConfig::default().with_peak_memory_limit(1000);
+    let parser = AvifParser::from_bytes_with_config(&bytes, &tight)?;
+    assert!(parser.has_alpha_item().is_err());
+    let roomy = DecodeConfig::default().with_peak_memory_limit(64 * 1024);
+    let parser = AvifParser::from_bytes_with_config(&bytes, &roomy)?;
+    assert!(!parser.has_alpha_item()?);
+    Ok(())
+}
+
+#[test]
 fn frame_buffers_are_charged_against_peak() -> Result<()> {
     // The sample-size and duration tables fit a 20 KiB peak, but the range
     // and frame vectors for 1000 samples (16 + 40 bytes each) do not.
