@@ -1503,17 +1503,26 @@ impl AvifParser<'_> {
             let associations = parse_ipma(self.content_of(&raw_box.content), budget)?;
             let entry_count = u64::try_from(associations.len()).unwrap_or(u64::MAX);
             for (item_id, indexes) in associations {
-                if !index.associations.contains_key(&item_id)
-                    && index.associations.len() >= MAX_ITEMS
-                {
-                    return Err(Error::resource("ipma carries too many items"));
+                let is_new_key = !index.associations.contains_key(&item_id);
+                if is_new_key {
+                    if index.associations.len() >= MAX_ITEMS {
+                        return Err(Error::resource("ipma carries too many items"));
+                    }
+                    budget.charge(entry_bytes, "ipma item keys")?;
                 }
-                budget.charge(8, "ipma item keys")?;
-                index
-                    .associations
-                    .entry(item_id)
-                    .or_default()
-                    .extend(indexes);
+                // `parse_ipma` already charged the source payload; the copy
+                // into the retained map is charged here and the source
+                // charge is released once `extend` has consumed it.
+                let payload_bytes = u64::try_from(indexes.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(4);
+                budget.charge(payload_bytes, "ipma destinations")?;
+                let destination = index.associations.entry(item_id).or_default();
+                destination
+                    .try_reserve(indexes.len())
+                    .map_err(|_| Error::resource("ipma association allocation failed"))?;
+                destination.extend(indexes);
+                budget.release(payload_bytes);
             }
             // The outer entry vector is gone now; its payloads moved into
             // the association map and stay charged.
@@ -1528,20 +1537,22 @@ impl AvifParser<'_> {
         for raw in self.children(iref, 4)? {
             let raw_box = raw?;
             let mut cursor = Cursor::new(self.content_of(&raw_box.content));
-            let (from_id, target_width, count) = if version == 1 {
+            let (from_id, count) = if version == 1 {
                 // Version 1 widens the item ids only; the reference count
                 // stays 16-bit.
-                (cursor.u32()?, 4_u64, u64::from(cursor.u16()?))
+                (cursor.u32()?, u64::from(cursor.u16()?))
             } else {
-                (u32::from(cursor.u16()?), 2_u64, u64::from(cursor.u16()?))
+                (u32::from(cursor.u16()?), u64::from(cursor.u16()?))
             };
+            // Targets are stored as `u32` in both versions, even when the
+            // version-0 wire field is 16-bit.
             budget.charge(
                 u64::try_from(std::mem::size_of::<ItemRef>()).unwrap_or(u64::MAX),
                 "iref records",
             )?;
             budget.charge(
                 count
-                    .checked_mul(target_width)
+                    .checked_mul(4)
                     .ok_or_else(|| Error::resource("iref target table size overflow"))?,
                 "iref targets",
             )?;

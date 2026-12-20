@@ -1014,7 +1014,11 @@ fn combined_live_allocations_are_charged_cumulatively() -> Result<()> {
     bytes.extend_from_slice(&meta);
     let tight = DecodeConfig::default().with_peak_memory_limit(1000);
     let parser = AvifParser::from_bytes_with_config(&bytes, &tight)?;
-    assert!(parser.has_alpha_item().is_err());
+    let error = parser
+        .has_alpha_item()
+        .err()
+        .ok_or_else(|| Error::invalid("expected a peak-memory error"))?;
+    assert!(error.to_string().contains("peak memory limit"));
     let roomy = DecodeConfig::default().with_peak_memory_limit(64 * 1024);
     let parser = AvifParser::from_bytes_with_config(&bytes, &roomy)?;
     assert!(!parser.has_alpha_item()?);
