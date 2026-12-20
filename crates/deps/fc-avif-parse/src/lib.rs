@@ -1838,19 +1838,21 @@ fn select_main_track(tracks: &[TrackInfo]) -> Option<usize> {
 }
 
 /// Picks the aux track for `main`: a `tref/auxl` reference to the main track
-/// wins, then an auxiliary handler or an alpha URN inside the track bytes.
-/// A candidate whose `auxl` points at another track is never selected by the
-/// fallback, so it cannot shadow a correctly linked alpha track.
+/// whose bytes declare an alpha auxiliary type wins, then an auxiliary
+/// handler or an alpha URN inside the track bytes. A candidate whose `auxl`
+/// points at another track is never selected by the fallback, so it cannot
+/// shadow a correctly linked alpha track.
 fn select_aux_track(tracks: &[TrackInfo], main: usize, data: &[u8]) -> Option<usize> {
     let main_track = tracks.get(main)?;
     let linked = |track: &TrackInfo| {
         main_track.track_id != 0 && track.auxl_targets.contains(&main_track.track_id)
     };
-    if let Some((index, _)) = tracks
-        .iter()
-        .enumerate()
-        .find(|(index, track)| *index != main && linked(track) && track.handler == *b"auxv")
-    {
+    if let Some((index, _)) = tracks.iter().enumerate().find(|(index, track)| {
+        *index != main
+            && linked(track)
+            && track.handler == *b"auxv"
+            && contains_alpha_urn(data, track)
+    }) {
         return Some(index);
     }
     tracks
@@ -2054,7 +2056,10 @@ fn parse_property(
             let (_, _, rest) = full_box(payload)?;
             let mut cursor = Cursor::new(rest);
             let aux_type = cursor.cstring();
-            let alpha = aux_type.windows(5).any(|window| window == b"alpha");
+            // Exact match against the known alpha URNs: an auxC type that
+            // merely contains "alpha" (or names another auxiliary kind) is
+            // not proof of an alpha plane.
+            let alpha = ALPHA_AUX_URNS.contains(&aux_type);
             Property::AuxC { alpha }
         }
         // `pasp` and unrecognised properties are parsed and discarded.
