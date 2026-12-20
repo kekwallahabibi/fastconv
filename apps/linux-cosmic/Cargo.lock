@@ -377,39 +377,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "audio-codec-algorithms"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1254ebf6529f3763c491acfb5ab6e960809e3c75a38584cc664f8c5667fb7107"
-
-[[package]]
-name = "audioadapter"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1292ef9edf681b7426ed089004b021a42896492f58bd0c909ad44e5faec9ac4"
-
-[[package]]
-name = "audioadapter-buffers"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46289a81a3bfa26d0f8b2415f8ca9decde9a66308a150568af5c102381b3c8ce"
-dependencies = [
- "audioadapter",
- "audioadapter-sample",
- "num-traits",
-]
-
-[[package]]
-name = "audioadapter-sample"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5258faecf4edbe35ec483bda9b1f7438e6b391891819269c6b5461aeaa0e8d7d"
-dependencies = [
- "audio-codec-algorithms",
- "num-traits",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1189,6 +1156,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dab93c7205280c4785c44517fe84d99751b81f6deb8450cb196da6be88e332bb"
 
 [[package]]
+name = "fast_image_resize"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f056f6b866ac980e0ebf973c6579170fa03285cb79d448435bd4d8fa2a74b511"
+dependencies = [
+ "cfg-if",
+ "document-features",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fastconv-cosmic"
 version = "0.1.0"
 dependencies = [
@@ -1211,9 +1190,9 @@ version = "0.1.0"
 name = "fastconv-filters"
 version = "0.1.0"
 dependencies = [
+ "fast_image_resize",
  "fastconv-domain",
- "fc-resize",
- "rubato",
+ "fc-resample",
 ]
 
 [[package]]
@@ -1225,35 +1204,35 @@ dependencies = [
  "cudarc",
  "fastconv-domain",
  "fc-avif-mux",
- "fc-avif-parse",
  "fc-gif",
- "fc-ico",
- "fc-jpeg-dec",
- "fc-jpeg-enc",
  "fc-ogg",
  "fc-png",
- "fc-tiff",
+ "fc-resample",
  "fc-wav",
- "fc-yuv",
  "flacenc",
  "heifer",
+ "ico",
  "jixel",
+ "jpeg-encoder",
  "jxl",
  "jxl-encoder",
  "nvidia-video-codec-sdk",
  "opus-pure",
  "rav1d-safe 0.6.0",
  "rav1e",
- "rubato",
  "rusty_aac",
  "rusty_h264",
  "rusty_h265",
  "rusty_mp3",
  "rusty_vp9",
  "symphonia",
+ "tiff",
  "vorbis-enc",
+ "yuv",
  "zenavif",
+ "zenavif-parse",
  "zenwebp",
+ "zune-jpeg 0.5.16-rc3",
 ]
 
 [[package]]
@@ -1262,17 +1241,17 @@ version = "0.1.0"
 dependencies = [
  "containr",
  "fastconv-domain",
- "fc-avif-parse",
  "fc-gif",
- "fc-ico",
- "fc-jpeg-dec",
  "fc-png",
- "fc-tiff",
  "heifer",
+ "ico",
  "jxl",
  "opus-pure",
  "rusty_aac",
  "symphonia",
+ "tiff",
+ "zenavif-parse",
+ "zune-jpeg 0.5.16-rc3",
 ]
 
 [[package]]
@@ -1286,10 +1265,6 @@ name = "fc-avif-mux"
 version = "0.1.0"
 
 [[package]]
-name = "fc-avif-parse"
-version = "0.1.0"
-
-[[package]]
 name = "fc-deflate"
 version = "0.1.0"
 
@@ -1299,21 +1274,6 @@ version = "0.1.0"
 dependencies = [
  "fc-lzw",
 ]
-
-[[package]]
-name = "fc-ico"
-version = "0.1.0"
-dependencies = [
- "fc-png",
-]
-
-[[package]]
-name = "fc-jpeg-dec"
-version = "0.1.0"
-
-[[package]]
-name = "fc-jpeg-enc"
-version = "0.1.0"
 
 [[package]]
 name = "fc-lzw"
@@ -1331,23 +1291,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "fc-resize"
+name = "fc-resample"
 version = "0.1.0"
-
-[[package]]
-name = "fc-tiff"
-version = "0.1.0"
-dependencies = [
- "fc-deflate",
- "fc-lzw",
-]
 
 [[package]]
 name = "fc-wav"
-version = "0.1.0"
-
-[[package]]
-name = "fc-yuv"
 version = "0.1.0"
 
 [[package]]
@@ -2080,6 +2028,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ico"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d75e94d66081e4d8dcd098bd8dc5254800fea14a26389b298410158d834de167"
+dependencies = [
+ "byteorder",
+ "png 0.18.1",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2219,6 +2177,12 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
@@ -3423,6 +3387,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags 2.13.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
 name = "polling"
 version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3758,15 +3735,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "realfft"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
-dependencies = [
- "rustfft",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3836,7 +3804,7 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg",
+ "zune-jpeg 0.4.21",
 ]
 
 [[package]]
@@ -3886,22 +3854,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "rubato"
-version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b4da228e06632d025557f798114057cf27a4c6a71d40024c84d6db82fa5ef4a"
-dependencies = [
- "audioadapter",
- "audioadapter-buffers",
- "num-complex",
- "num-integer",
- "num-traits",
- "realfft",
- "visibility",
- "windowfunctions",
 ]
 
 [[package]]
@@ -4767,6 +4719,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+]
+
+[[package]]
 name = "tiny-skia"
 version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4777,7 +4741,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
- "png",
+ "png 0.17.16",
  "tiny-skia-path",
 ]
 
@@ -5074,17 +5038,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "visibility"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d674d135b4a8c1d7e813e2f8d1c9a58308aee4a680323066025e53132218bd91"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "vorbis-enc"
@@ -5535,15 +5488,6 @@ dependencies = [
  "clipboard_x11",
  "raw-window-handle",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "windowfunctions"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90628d739333b7c5d2ee0b70210b97b8cddc38440c682c96fd9e2c24c2db5f3a"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]
@@ -6343,12 +6287,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
 
 [[package]]
+name = "zune-core"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+
+[[package]]
 name = "zune-jpeg"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
 dependencies = [
- "zune-core",
+ "zune-core 0.4.12",
+]
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.16-rc3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df4c448e855250a3ffd70f393894383667d049c05eca66dcdb4d3f2f194e90c6"
+dependencies = [
+ "zune-core 0.5.4",
 ]
 
 [[package]]

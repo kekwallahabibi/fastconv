@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 fc-resize.workspace = true
 fastconv-domain.workspace = true
-rubato.workspace = true
+fc-resample.workspace = true
 
 [lints]
 workspace = true

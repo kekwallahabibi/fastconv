@@ -17,6 +17,8 @@ use fastconv_domain::{
     AudioRateControl, AudioSampleFormat, AudioStreamInfo, AudioTargetCodec, HardwareBackend,
     TrimRange, VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
 };
+use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
+use fc_resample::{Fft, FixedSync, Indexing, Resampler};
 use fc_wav::{SampleFormat, WavSpec, WavWriter};
 use flacenc::bitsink::ByteSink;
 use flacenc::component::{BitRepr, Stream};
@@ -26,8 +28,6 @@ use opus_pure::{
     Application, DEFAULT_WARMUP_MS, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
     OggOpusWriter, OpusEncoder, OpusHead, ParallelConfig, RateControl, Trim, encode_parallel,
 };
-use rubato::audioadapter_buffers::owned::InterleavedOwned;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::audio::sample::SampleFormat as SymphoniaSampleFormat;
 use symphonia::core::codecs::audio::{
     AudioDecoderOptions,

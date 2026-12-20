@@ -35,9 +35,9 @@ use fastconv_domain::{
     VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan, VideoTranscodeReport,
     aac_frame_capacity_bps,
 };
+use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
+use fc_resample::{Fft, FixedSync, Indexing, Resampler};
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
-use rubato::audioadapter_buffers::owned::InterleavedOwned;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::formats::FormatOptions;

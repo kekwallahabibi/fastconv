@@ -4,7 +4,7 @@
 //! periodic Hann window with 50 % overlap gives exact constant-overlap-add,
 //! while a coarse-to-fine normalized-cross-correlation search on a shared mono
 //! mixdown picks one lag that is applied identically to every channel.
-//! [`AudioSpeedMode::Resample`] chains `rubato`'s anti-aliased asynchronous
+//! [`AudioSpeedMode::Resample`] chains `fc-resample`'s anti-aliased asynchronous
 //! sinc resampler for a deliberate pitch shift.
 //!
 //! Both engines are bounded by an explicit byte cap and never emit non-finite
@@ -16,8 +16,8 @@ use std::fmt;
 
 pub use fastconv_domain::AudioSpeedMode;
 use fastconv_domain::{ResourceBudget, SpeedFactor};
-use rubato::audioadapter_buffers::owned::InterleavedOwned;
-use rubato::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
+use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
+use fc_resample::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
 
 /// Default byte cap for one processor, matching `MAX_PCM_BYTES_PER_FILE` and
 /// the scale workspace cap.
@@ -1195,19 +1195,24 @@ impl ResampleStage {
     }
 
     fn upper_bound(channels: usize) -> usize {
-        // rubato 5.1.0, `Async<f32>` with `FixedAsync::Input`, a max relative
-        // ratio of 1 and the default Cubic sinc (sinc_len 256, oversampling
-        // 128):
+        // fc-resample `Async<f32>` with `FixedAsync::Input`, a max relative
+        // ratio of 1 and the default sinc (sinc_len 256 taps):
         //   pending + in_storage: 2 * input_frames_next() = 2 * 4096 frames
         //   out_storage: output_frames_max() <= 2 * 4096 + 10 frames, the worst
         //     case being ratio 2.0 (speed 0.5)
-        //   Async::buffer: chunk_size + 2 * sinc_len = 4096 + 512 frames/ch
+        //   retained sinc history: chunk_size + 2 * kernel radius; the radius
+        //     is at most sinc_len at ratio >= 0.5, so <= 4096 + 512 frames/ch
         //   channel_mask: 1 byte/ch
-        //   sinc table: 128 * 256 * sizeof(f32), fixed per stage
-        // Using the 2x ratio for every stage is a documented overestimate that
-        // also absorbs small version-to-version changes in rubato's sizing.
+        //   engine tables/scratch per stage: fc-resample's polyphase table
+        //     is 257 phase rows x (2 * radius + 1) taps of f64; at the
+        //     widest stage ratio (0.5) the radius is sinc_len, so
+        //     257 * (2 * sinc_len + 1) * 8 bytes ~= 1.05 MiB, plus its
+        //     2049-entry Kaiser window table (~16 KiB) and a per-call
+        //     planar f64 snapshot of the retained history (<= chunk +
+        //     2 * radius frames/ch, inside the per-frame term above).
+        // Using the 2x ratio for every stage is a documented overestimate.
         const SINC_LEN: usize = 256;
-        const OVERSAMPLING: usize = 128;
+        const POLYPHASE_PHASES: usize = 256;
         const OUTPUT_HEADROOM: usize = 10;
         let frames = RESAMPLE_CHUNK_FRAMES
             .saturating_mul(5)
@@ -1218,9 +1223,9 @@ impl ResampleStage {
             .saturating_mul(std::mem::size_of::<f32>())
             .saturating_add(channels)
             .saturating_add(
-                SINC_LEN
-                    .saturating_mul(OVERSAMPLING)
-                    .saturating_mul(std::mem::size_of::<f32>()),
+                (POLYPHASE_PHASES + 1)
+                    .saturating_mul(2 * SINC_LEN + 1)
+                    .saturating_mul(std::mem::size_of::<f64>()),
             )
     }
 
