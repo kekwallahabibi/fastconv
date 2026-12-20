@@ -61,6 +61,8 @@ pub enum Error {
     InvalidSincLength,
     /// The explicit relative cutoff was outside `(0, 1]`.
     InvalidCutoff,
+    /// An FFT segment length had a prime factor above the supported radix.
+    UnsupportedFftLength,
     /// The kernel support implied by the ratio and cutoff exceeds the
     /// documented bound, so retained history and per-output work stay finite.
     KernelTooWide,
@@ -84,6 +86,7 @@ impl fmt::Display for Error {
             Self::InvalidMaxRatio => "maximum relative ratio must be finite and positive",
             Self::InvalidSincLength => "sinc length must be at least 2",
             Self::InvalidCutoff => "relative cutoff must be in (0, 1]",
+            Self::UnsupportedFftLength => "FFT segment length has an unsupported prime factor",
             Self::KernelTooWide => "resampling kernel exceeds the supported width",
             Self::OutputTooLarge => "resampler output block exceeds the supported size",
             Self::BufferLengthMismatch => "buffer length does not match channels * frames",
@@ -386,7 +389,7 @@ impl<T: Sample> Fft<T> {
         if let Some((n_len, m_len)) = fft::choose_sizes(from, to, chunk_size) {
             let hop_in = n_len / 2;
             let hop_out = m_len / 2;
-            let engine = fft::WolaEngine::new(nbr_channels, n_len, m_len);
+            let engine = fft::WolaEngine::new(nbr_channels, n_len, m_len)?;
             Ok(Self {
                 engine: FftEngine::Wola(Box::new(engine)),
                 chunk_in: hop_in,
@@ -411,6 +414,27 @@ impl<T: Sample> Fft<T> {
                 out_max: chunk_out,
                 delay: 0,
             })
+        }
+    }
+
+    /// Input frames of zero padding the engine may still need at end of
+    /// stream to push its kernel tail out. Callers use it to bound a drain
+    /// loop instead of guessing.
+    #[must_use]
+    pub fn tail_input_frames(&self) -> usize {
+        match &self.engine {
+            FftEngine::Wola(engine) => engine.tail_input_frames(),
+            FftEngine::Sinc(engine) => engine.tail_input_frames(),
+        }
+    }
+
+    /// Retained bytes of engine state and plans, for caller memory
+    /// admission alongside the staging buffers.
+    #[must_use]
+    pub fn working_set_bytes(&self) -> usize {
+        match &self.engine {
+            FftEngine::Wola(engine) => engine.working_set_bytes(),
+            FftEngine::Sinc(engine) => engine.working_set_bytes(),
         }
     }
 }
@@ -511,6 +535,15 @@ impl<T: Sample> Async<T> {
     }
 }
 
+impl<T: Sample> Async<T> {
+    /// Retained bytes of engine state and tables, for caller memory
+    /// admission alongside the staging buffers.
+    #[must_use]
+    pub fn working_set_bytes(&self) -> usize {
+        self.engine.working_set_bytes()
+    }
+}
+
 impl<T: Sample> Resampler<T> for Async<T> {
     fn process_into_buffer(
         &mut self,
@@ -597,13 +630,18 @@ pub(crate) fn kaiser_at(t: f64, beta: f64, i0_beta: f64) -> f64 {
     clippy::cast_precision_loss,
     reason = "Lengths are segment sizes in the low thousands, exactly representable in f64"
 )]
-pub(crate) fn kaiser_window(len: usize, beta: f64) -> Vec<f64> {
+pub(crate) fn kaiser_window(len: usize, beta: f64) -> Result<Vec<f64>, Error> {
     let i0_beta = bessel_i0(beta);
     let half = (len as f64 - 1.0) / 2.0;
     let scale = len as f64 / 2.0;
-    (0..len)
-        .map(|i| kaiser_at((i as f64 - half) / scale, beta, i0_beta))
-        .collect()
+    let mut window = Vec::new();
+    window
+        .try_reserve_exact(len)
+        .map_err(|_| Error::AllocationFailed)?;
+    for i in 0..len {
+        window.push(kaiser_at((i as f64 - half) / scale, beta, i0_beta));
+    }
+    Ok(window)
 }
 
 /// Appends one consumed input buffer to an engine's retained history:
@@ -1109,6 +1147,25 @@ mod tests {
             .map(|sample| sample.abs())
             .fold(0.0_f32, f32::max);
         assert_eq!(other, 0.0, "silent channel leaked {other}");
+    }
+
+    #[test]
+    fn async_chunk_independence_across_non_integer_radii() {
+        let signal: Vec<f32> = (0..12_000_usize)
+            .map(|i| ((i % 509) as f32) / 509.0 - 0.5)
+            .collect();
+        for ratio in [
+            48_000.0 / 44_100.0,
+            44_100.0 / 48_000.0,
+            0.886,
+            1.37,
+            0.5,
+            2.0,
+        ] {
+            let whole = collect_async_raw(&signal, 1, ratio, 4_096, 5_000);
+            let odd = collect_async_raw(&signal, 1, ratio, 137, 5_000);
+            assert_eq!(whole, odd, "ratio {ratio}");
+        }
     }
 
     #[test]

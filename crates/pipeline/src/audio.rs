@@ -2180,6 +2180,16 @@ pub(crate) fn resample_f32(
     })?;
     let chunk_in = resampler.input_frames_next();
     let chunk_out = resampler.output_frames_next().max(1);
+    let staging_bytes = chunk_in
+        .saturating_add(chunk_out)
+        .saturating_mul(channels)
+        .saturating_mul(std::mem::size_of::<f32>());
+    let working_set = resampler.working_set_bytes().saturating_add(staging_bytes);
+    if u64::try_from(working_set).unwrap_or(u64::MAX) > pcm_cap {
+        return Err(fail(format!(
+            "resampler working set of {working_set} bytes exceeds the {pcm_cap}-byte per-file limit"
+        )));
+    }
     let input_frames = input.len() / channels;
     let expected_u64 = (u64::try_from(input_frames).unwrap_or(u64::MAX))
         .saturating_mul(u64::from(to_rate))

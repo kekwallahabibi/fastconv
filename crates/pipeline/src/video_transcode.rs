@@ -379,6 +379,18 @@ impl StreamingResampler {
         })
     }
 
+    /// Retained bytes of engine state plus staging/work buffers, charged by
+    /// the caller against its scratch budget before the stream is admitted.
+    fn working_set_bytes(&self) -> usize {
+        let f32_bytes = std::mem::size_of::<f32>();
+        self.resampler
+            .as_ref()
+            .map_or(0, Fft::working_set_bytes)
+            .saturating_add(self.staging.capacity().saturating_mul(f32_bytes))
+            .saturating_add(self.in_storage.capacity().saturating_mul(f32_bytes))
+            .saturating_add(self.out_storage.capacity().saturating_mul(f32_bytes))
+    }
+
     /// Appends full output frames to `out`, dropping the leading startup delay
     /// and never exceeding `budget` total emitted frames.
     fn emit(&mut self, out: &mut Vec<f32>, raw: &[f32], budget: u64) {
@@ -493,8 +505,14 @@ impl StreamingResampler {
             self.staging.clear();
         }
         let chunk_out_u64 = u64::try_from(self.chunk_out.max(1)).unwrap_or(u64::MAX);
+        // The engine's own tail bound says how much zero input it may still
+        // need; converting that to output-sized iterations keeps the drain
+        // sufficient for the sinc fallback as well as the WOLA path.
+        let tail_input = self.resampler.as_ref().map_or(0, Fft::tail_input_frames);
+        let tail_calls = tail_input.div_ceil(self.chunk_in.max(1));
         let max_flush = usize::try_from(budget.div_ceil(chunk_out_u64))
             .unwrap_or(usize::MAX)
+            .saturating_add(tail_calls)
             .saturating_add(8);
         for _ in 0..max_flush {
             if self.emitted_out_frames >= budget {
@@ -502,6 +520,15 @@ impl StreamingResampler {
             }
             self.in_storage.fill(0.0);
             self.process_block(0, budget, &mut out)?;
+        }
+        if self.emitted_out_frames < budget {
+            return Err(encode_error(
+                Path::new("resampler"),
+                format!(
+                    "resampler drained {} frames, expected {budget}",
+                    self.emitted_out_frames
+                ),
+            ));
         }
         let allowed = usize::try_from(
             budget.saturating_mul(u64::try_from(self.channels).unwrap_or(u64::MAX)),
@@ -3092,17 +3119,24 @@ where
                 cancelled.store(true, Ordering::Release);
                 return Ok(());
             }
-            resampler = Some(StreamingResampler::new(
-                usize::from(channels),
-                rate,
-                to_rate,
-            )?);
+            let created = StreamingResampler::new(usize::from(channels), rate, to_rate)?;
+            let resampler_bytes = created.working_set_bytes();
+            if resampler_bytes > max_scratch_bytes {
+                return Err(PipelineError::AudioFilterFailed {
+                    reason: format!(
+                        "resampler working set of {resampler_bytes} bytes exceeds the {max_scratch_bytes}-byte budget"
+                    ),
+                });
+            }
+            resampler = Some(created);
             if run_filter {
-                let scratch = audio_filter.scratch_bytes_upper_bound(rate, channels);
+                let scratch = audio_filter
+                    .scratch_bytes_upper_bound(rate, channels)
+                    .saturating_add(resampler_bytes);
                 if scratch > max_scratch_bytes {
                     return Err(PipelineError::AudioFilterFailed {
                         reason: format!(
-                            "audio filter needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
+                            "audio filter plus resampler needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
                         ),
                     });
                 }

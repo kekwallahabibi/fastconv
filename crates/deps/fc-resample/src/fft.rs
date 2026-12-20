@@ -18,6 +18,9 @@ const KAISER_BETA: f64 = 9.0;
 const PRIME_FACTORS: [u64; 11] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
 /// Largest segment length the size search will select.
 const MAX_SEGMENT: usize = 32_768;
+/// Largest radix the butterfly stack buffer holds; plans reject any prime
+/// factor above it (the engine's sizes are 31-smooth by construction).
+const MAX_RADIX: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cx {
@@ -89,15 +92,22 @@ impl FftPlan {
         clippy::cast_precision_loss,
         reason = "Transform sizes are at most MAX_SEGMENT, exact in f64"
     )]
-    pub(crate) fn new(n: usize, inverse: bool) -> Self {
+    pub(crate) fn new(n: usize, inverse: bool) -> Result<Self, Error> {
         let sign = if inverse { 1.0 } else { -1.0 };
-        let factors = grouped_factors(n);
+        let factors = grouped_factors(n)?;
         // Suffix products for digit reversal: suffix[s] = prod_{t>s} f[t].
-        let mut suffix = vec![1_usize; factors.len()];
+        let mut suffix = Vec::new();
+        suffix
+            .try_reserve_exact(factors.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        suffix.resize(factors.len(), 1_usize);
         for s in (0..factors.len().saturating_sub(1)).rev() {
             suffix[s] = suffix[s + 1].saturating_mul(factors[s + 1]);
         }
-        let mut perm = vec![0_usize; n];
+        let mut perm = Vec::new();
+        perm.try_reserve_exact(n)
+            .map_err(|_| Error::AllocationFailed)?;
+        perm.resize(n, 0_usize);
         for (i, slot) in perm.iter_mut().enumerate() {
             let mut tmp = i;
             let mut rev = 0_usize;
@@ -107,13 +117,22 @@ impl FftPlan {
             }
             *slot = rev;
         }
-        let mut stages = Vec::with_capacity(factors.len());
+        let mut stages = Vec::new();
+        stages
+            .try_reserve_exact(factors.len())
+            .map_err(|_| Error::AllocationFailed)?;
         let mut sub = 1_usize;
         // Bottom-up: deepest recursion level (last factor) runs first;
         // the permutation above is built from the top-down order.
         for &radix in factors.iter().rev() {
+            if radix > MAX_RADIX {
+                return Err(Error::UnsupportedFftLength);
+            }
             let block = radix * sub;
-            let mut twiddles = Vec::with_capacity(block);
+            let mut twiddles = Vec::new();
+            twiddles
+                .try_reserve_exact(block)
+                .map_err(|_| Error::AllocationFailed)?;
             for r in 0..radix {
                 for k1 in 0..sub {
                     let angle = sign * 2.0 * PI * (r * k1) as f64 / block as f64;
@@ -124,7 +143,10 @@ impl FftPlan {
             let dft = if radix == 2 || radix == 4 {
                 Vec::new()
             } else {
-                let mut matrix = Vec::with_capacity(radix * radix);
+                let mut matrix = Vec::new();
+                matrix
+                    .try_reserve_exact(radix * radix)
+                    .map_err(|_| Error::AllocationFailed)?;
                 for r in 0..radix {
                     for k2 in 0..radix {
                         let angle = sign * 2.0 * PI * (r * k2) as f64 / radix as f64;
@@ -142,22 +164,39 @@ impl FftPlan {
             });
             sub = block;
         }
-        Self {
+        Ok(Self {
             n,
             inverse,
             perm,
             stages,
+        })
+    }
+
+    /// Retained bytes of the permutation and cached stage tables.
+    pub(crate) fn working_set_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let mut total = self
+            .perm
+            .capacity()
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(self.stages.capacity().saturating_mul(size_of::<Stage>()));
+        for stage in &self.stages {
+            total = total
+                .saturating_add(stage.twiddles.capacity().saturating_mul(size_of::<Cx>()))
+                .saturating_add(stage.dft.capacity().saturating_mul(size_of::<Cx>()));
         }
+        total
     }
 }
 
 /// Prime factorisation of `n` with small radices grouped (2·2 → 4,
 /// 3·3 → 9) for the specialised kernels. Stage order is ascending,
 /// matching the digit-reversal permutation in [`FftPlan::new`].
-fn grouped_factors(mut n: usize) -> Vec<usize> {
+fn grouped_factors(mut n: usize) -> Result<Vec<usize>, Error> {
     let mut primes = Vec::new();
     while n > 1 {
         let p = smallest_prime_factor(n);
+        primes.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
         primes.push(p);
         n /= p;
     }
@@ -173,18 +212,27 @@ fn grouped_factors(mut n: usize) -> Vec<usize> {
                 i += 1;
             }
             while count >= 2 {
+                factors
+                    .try_reserve(1)
+                    .map_err(|_| Error::AllocationFailed)?;
                 factors.push(grouped);
                 count -= 2;
             }
             if count == 1 {
+                factors
+                    .try_reserve(1)
+                    .map_err(|_| Error::AllocationFailed)?;
                 factors.push(p);
             }
         } else {
+            factors
+                .try_reserve(1)
+                .map_err(|_| Error::AllocationFailed)?;
             factors.push(p);
             i += 1;
         }
     }
-    factors
+    Ok(factors)
 }
 
 /// Forward DFT (negative exponent) or inverse (positive exponent, scaled
@@ -192,10 +240,14 @@ fn grouped_factors(mut n: usize) -> Vec<usize> {
 /// freshly built plan. The engine caches plans per size; this wrapper
 /// serves tests and one-off sizes.
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "Test-only helper: an invalid size or allocation failure is a test bug and must fail the test"
+)]
 fn fft_transform(input: &[Cx], inverse: bool) -> Vec<Cx> {
-    let plan = FftPlan::new(input.len(), inverse);
+    let plan = FftPlan::new(input.len(), inverse).expect("plan");
     let mut out = Vec::new();
-    fft_into(input, &plan, &mut out);
+    fft_into(input, &plan, &mut out).expect("fft");
     out
 }
 
@@ -205,10 +257,12 @@ fn fft_transform(input: &[Cx], inverse: bool) -> Vec<Cx> {
     clippy::cast_precision_loss,
     reason = "Transform sizes are at most MAX_SEGMENT, exact in f64"
 )]
-pub(crate) fn fft_into(input: &[Cx], plan: &FftPlan, out: &mut Vec<Cx>) {
+pub(crate) fn fft_into(input: &[Cx], plan: &FftPlan, out: &mut Vec<Cx>) -> Result<(), Error> {
+    out.try_reserve(plan.n)
+        .map_err(|_| Error::AllocationFailed)?;
     out.resize(plan.n, Cx::ZERO);
     if plan.n == 0 {
-        return;
+        return Ok(());
     }
     for (slot, &sample) in plan.perm.iter().zip(input.iter()) {
         out[*slot] = sample;
@@ -223,6 +277,7 @@ pub(crate) fn fft_into(input: &[Cx], plan: &FftPlan, out: &mut Vec<Cx>) {
             value.im *= scale;
         }
     }
+    Ok(())
 }
 
 /// One iterative butterfly stage: for each block, load the `radix`
@@ -238,48 +293,23 @@ fn run_stage(buf: &mut [Cx], stage: &Stage, inverse: bool) {
     let radix = stage.radix;
     let sub = stage.sub;
     let block = radix * sub;
-    let mut stack = [Cx::ZERO; 32];
-    let mut heap: Vec<Cx> = Vec::new();
-    if radix > 32 {
-        // Unreachable for the engine's 31-smooth sizes; keeps the stage
-        // correct for any length whose prime factors are all <= radix.
-        heap.resize(radix, Cx::ZERO);
-    }
+    debug_assert!(
+        radix <= MAX_RADIX,
+        "plan construction rejects larger radices"
+    );
+    let mut stack = [Cx::ZERO; MAX_RADIX];
     for base in (0..buf.len()).step_by(block) {
         for k1 in 0..sub {
-            if radix <= 32 {
-                for r in 0..radix {
-                    stack[r] = buf[base + r * sub + k1];
-                }
-            } else {
-                for r in 0..radix {
-                    heap[r] = buf[base + r * sub + k1];
-                }
+            for r in 0..radix {
+                stack[r] = buf[base + r * sub + k1];
             }
-            let parts: &[Cx] = if radix <= 32 { &stack[..radix] } else { &heap };
-            let mut twiddled = [Cx::ZERO; 32];
-            let mut twiddled_heap: Vec<Cx> = Vec::new();
-            if radix > 32 {
-                twiddled_heap.resize(radix, Cx::ZERO);
-            }
+            let parts = &stack[..radix];
+            let mut twiddled = [Cx::ZERO; MAX_RADIX];
             for r in 1..radix {
-                let value = parts[r] * stage.twiddles[r * sub + k1];
-                if radix <= 32 {
-                    twiddled[r] = value;
-                } else {
-                    twiddled_heap[r] = value;
-                }
+                twiddled[r] = parts[r] * stage.twiddles[r * sub + k1];
             }
-            if radix <= 32 {
-                twiddled[0] = parts[0];
-            } else {
-                twiddled_heap[0] = parts[0];
-            }
-            let vals: &[Cx] = if radix <= 32 {
-                &twiddled[..radix]
-            } else {
-                &twiddled_heap
-            };
+            twiddled[0] = parts[0];
+            let vals = &twiddled[..radix];
             match radix {
                 2 => {
                     buf[base + k1] = vals[0] + vals[1];
@@ -447,22 +477,41 @@ impl<T: Sample> WolaEngine<T> {
         clippy::cast_precision_loss,
         reason = "Segment lengths are at most MAX_SEGMENT, exact in f64"
     )]
-    pub(crate) fn new(channels: usize, n_len: usize, m_len: usize) -> Self {
+    pub(crate) fn new(channels: usize, n_len: usize, m_len: usize) -> Result<Self, Error> {
         let hop_in = i64::try_from(n_len / 2).unwrap_or(i64::MAX);
         let hop_out = i64::try_from(m_len / 2).unwrap_or(i64::MAX);
-        let window_in = kaiser_window(n_len, KAISER_BETA);
-        let window_out = kaiser_window(m_len, KAISER_BETA);
+        let window_in = kaiser_window(n_len, KAISER_BETA)?;
+        let window_out = kaiser_window(m_len, KAISER_BETA)?;
         let i0_beta = super::bessel_i0(KAISER_BETA);
         let half_in = (n_len as f64 - 1.0) / 2.0;
         let scale_in = n_len as f64 / 2.0;
         let ratio_nm = n_len as f64 / m_len as f64;
-        let den_weights: Vec<f64> = (0..m_len)
-            .map(|i| {
-                let t = (i as f64 * ratio_nm - half_in) / scale_in;
-                window_out[i] * kaiser_at(t, KAISER_BETA, i0_beta)
-            })
-            .collect();
-        Self {
+        let mut den_weights = Vec::new();
+        den_weights
+            .try_reserve_exact(m_len)
+            .map_err(|_| Error::AllocationFailed)?;
+        for (i, &window) in window_out.iter().enumerate() {
+            let t = (i as f64 * ratio_nm - half_in) / scale_in;
+            den_weights.push(window * kaiser_at(t, KAISER_BETA, i0_beta));
+        }
+        let mut numerator = Vec::new();
+        numerator
+            .try_reserve_exact(channels)
+            .map_err(|_| Error::AllocationFailed)?;
+        numerator.resize(channels, Vec::new());
+        let mut fft_out = Vec::new();
+        fft_out
+            .try_reserve_exact(n_len.max(m_len))
+            .map_err(|_| Error::AllocationFailed)?;
+        let mut spectrum_buf = Vec::new();
+        spectrum_buf
+            .try_reserve_exact(n_len)
+            .map_err(|_| Error::AllocationFailed)?;
+        let mut resized_buf = Vec::new();
+        resized_buf
+            .try_reserve_exact(m_len)
+            .map_err(|_| Error::AllocationFailed)?;
+        Ok(Self {
             channels,
             n_len,
             m_len,
@@ -470,8 +519,8 @@ impl<T: Sample> WolaEngine<T> {
             hop_out,
             window_in,
             window_out,
-            plan_fwd: FftPlan::new(n_len, false),
-            plan_inv: FftPlan::new(m_len, true),
+            plan_fwd: FftPlan::new(n_len, false)?,
+            plan_inv: FftPlan::new(m_len, true)?,
             den_weights,
             history: Vec::new(),
             hist_base: 0,
@@ -482,12 +531,45 @@ impl<T: Sample> WolaEngine<T> {
             ready_y: -hop_out,
             acc_start_y: -hop_out,
             acc_base: 0,
-            numerator: vec![Vec::new(); channels],
+            numerator,
             denominator: Vec::new(),
-            fft_out: Vec::new(),
-            spectrum_buf: Vec::new(),
-            resized_buf: Vec::new(),
+            fft_out,
+            spectrum_buf,
+            resized_buf,
+        })
+    }
+
+    /// Input frames of zero padding that may still be needed to flush the
+    /// overlap-add tail at end of stream.
+    pub(crate) fn tail_input_frames(&self) -> usize {
+        i64_to_usize(self.hop_in.saturating_mul(2).saturating_add(self.hop_out))
+    }
+
+    /// Retained bytes of plans, windows and reused work buffers.
+    pub(crate) fn working_set_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let f64_bytes = size_of::<f64>();
+        let cx_bytes = size_of::<Cx>();
+        let mut total = self.history.capacity().saturating_mul(size_of::<T>());
+        total = total
+            .saturating_add(self.window_in.capacity().saturating_mul(f64_bytes))
+            .saturating_add(self.window_out.capacity().saturating_mul(f64_bytes))
+            .saturating_add(self.den_weights.capacity().saturating_mul(f64_bytes))
+            .saturating_add(self.denominator.capacity().saturating_mul(f64_bytes))
+            .saturating_add(
+                self.numerator
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<f64>>()),
+            )
+            .saturating_add(self.fft_out.capacity().saturating_mul(cx_bytes))
+            .saturating_add(self.spectrum_buf.capacity().saturating_mul(cx_bytes))
+            .saturating_add(self.resized_buf.capacity().saturating_mul(cx_bytes));
+        for acc in &self.numerator {
+            total = total.saturating_add(acc.capacity().saturating_mul(f64_bytes));
         }
+        total
+            .saturating_add(self.plan_fwd.working_set_bytes())
+            .saturating_add(self.plan_inv.working_set_bytes())
     }
 
     pub(crate) fn process(
@@ -568,6 +650,9 @@ impl<T: Sample> WolaEngine<T> {
         self.extend_accumulators(y_end)?;
         let scale = self.m_len as f64 / self.n_len as f64;
         for channel in 0..self.channels {
+            self.spectrum_buf
+                .try_reserve(self.n_len)
+                .map_err(|_| Error::AllocationFailed)?;
             self.spectrum_buf.clear();
             self.spectrum_buf.resize(self.n_len, Cx::ZERO);
             for i in 0..self.n_len {
@@ -580,7 +665,10 @@ impl<T: Sample> WolaEngine<T> {
                     im: 0.0,
                 };
             }
-            fft_into(&self.spectrum_buf, &self.plan_fwd, &mut self.fft_out);
+            fft_into(&self.spectrum_buf, &self.plan_fwd, &mut self.fft_out)?;
+            self.resized_buf
+                .try_reserve(self.m_len)
+                .map_err(|_| Error::AllocationFailed)?;
             self.resized_buf.clear();
             self.resized_buf.resize(self.m_len, Cx::ZERO);
             let half = self.n_len.min(self.m_len) / 2;
@@ -611,7 +699,7 @@ impl<T: Sample> WolaEngine<T> {
                 value.re *= scale;
                 value.im *= scale;
             }
-            fft_into(&self.resized_buf, &self.plan_inv, &mut self.fft_out);
+            fft_into(&self.resized_buf, &self.plan_inv, &mut self.fft_out)?;
             for i in 0..self.m_len {
                 let pos_y = y_start.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
                 let index = i64_to_usize(pos_y.saturating_sub(self.acc_start_y))

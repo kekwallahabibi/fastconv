@@ -277,6 +277,31 @@ impl<T: Sample> SincEngine<T> {
         Ok(())
     }
 
+    /// Input frames of zero padding that may still be needed to emit the
+    /// kernel tail at end of stream.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "The radius is capped at MAX_KERNEL_RADIUS, so the cast is exact and small"
+    )]
+    pub(crate) fn tail_input_frames(&self) -> usize {
+        (self.radius.ceil() as usize)
+            .saturating_mul(2)
+            .saturating_add(2)
+    }
+
+    /// Retained bytes of history, planar snapshot, weights and tables.
+    pub(crate) fn working_set_bytes(&self) -> usize {
+        let f64_bytes = std::mem::size_of::<f64>();
+        self.history
+            .capacity()
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_add(self.planar.capacity().saturating_mul(f64_bytes))
+            .saturating_add(self.weights.capacity().saturating_mul(f64_bytes))
+            .saturating_add(self.table.capacity().saturating_mul(f64_bytes))
+            .saturating_add(self.window_table.capacity().saturating_mul(f64_bytes))
+    }
+
     /// Emits output `next_j` if its kernel support is fully consumed.
     /// Returns `None` when more input is needed first.
     #[allow(
@@ -379,7 +404,13 @@ impl<T: Sample> SincEngine<T> {
         for ti in 0..self.taps {
             let w0 = self.table.get(row0 + ti).copied().unwrap_or(0.0);
             let w1 = self.table.get(row1 + ti).copied().unwrap_or(0.0);
-            self.weights[ti] = w0 + alpha * (w1 - w0);
+            // The interpolated rows can weight a tap outside the true kernel
+            // support (`|tap - x| >= radius`) because the phase grid rounds.
+            // Such a tap may not have arrived yet, so a nonzero weight would
+            // make the output depend on the caller's chunk boundaries.
+            let offset = i0 - self.half as f64 + ti as f64;
+            let outside = (offset - x).abs() >= self.radius;
+            self.weights[ti] = if outside { 0.0 } else { w0 + alpha * (w1 - w0) };
         }
     }
 

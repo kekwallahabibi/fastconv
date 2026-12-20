@@ -26,8 +26,8 @@
 ## 1. Memory Budgets, Allocations & DoS Defense (`R-MEM-01`..`R-MEM-07`)
 
 ### `R-MEM-01`: Unified peak-coexisting & retained-capacity accounting
-- **Rule:** Charge every simultaneously live buffer—source, filter dest, deinterleave/resizer scratch, backup canvas (`Previous`), codec internals (`rav1e`/`rubato`/`fast_image_resize`), 2× `Vec::push` growth, and retained `.capacity()` (never `.len()`)—against one shared cap *before* allocating; release/shrink on `?` error and cross-item reset.
-- **Prevents:** Bypassing `PixelPool`/`ANIM_MEMORY_LIMIT` via `1×1`/compressed-byte estimates, unbudgeted `f32`+`i32` copies, TLS leaks across batches, or 96k-sample retained capacity failing small jobs.
+- **Rule:** Charge every simultaneously live buffer—source, filter dest, deinterleave/resizer scratch, backup canvas (`Previous`), codec internals (`rav1e`/`rubato`/`fast_image_resize`), 2× `Vec::push` growth, and retained `.capacity()` (never `.len()`)—against one shared cap *before* allocating; release/shrink on `?` error and cross-item reset. Charge a resampler/codec engine's retained working set (history, planar snapshots, tables, plans) next to the caller's staging buffers, using a sizing method exposed by the engine rather than guessing.
+- **Prevents:** Bypassing `PixelPool`/`ANIM_MEMORY_LIMIT` via `1×1`/compressed-byte estimates, unbudgeted `f32`+`i32` copies, TLS leaks across batches, 96k-sample retained capacity failing small jobs, or engine state sitting outside the admission cap.
 - **Provenance:** `[CR]` PR #6, #17–#18, #22, #26, #30, #32–#34, #36–#37, #41, #43–#44, #48, #51–#54, #56–#57, #68, #76, #87, #103–#104, #106, #108, #110; `[MS]` PR #76; `[OCR]` PR #52, #56, #76, `fc-resize`; `[Verifier]` `dep-tiff-f13`, `dep-zenavif-parse` (80+ items).
 
 ### `R-MEM-02`: Fallible allocations & step-bounded growth
@@ -128,8 +128,8 @@
 - **Provenance:** `[CR]` PR #13, #15, #33, #42, #52–#53, #112; `[OCR]` PR #13 (`avi.rs`, `mpegts.rs`), PR #76 (`ffi/lib.rs`).
 
 ### `R-MEDIA-03`: Speaker-layout remixing & resampler delay/tail discipline
-- **Rule:** Remap/fold *all* source channels by validated speaker mask/layout (never channel count alone or truncating channels `>= target`); flush Rubato with zero-padding guarded by `available > 0`, skip `output_delay()`, cap drained frames to remaining `expected`, reject `EmptyOutput` before opening writers, and split upsampled chunks to codec frame caps (`VORBIS_CHUNK_FRAMES`). For an in-tree resampler, prove chunk-boundary independence bit-exactly: the window is zero outside kernel support, the edge normalizer sums exactly the taps actually applied, and history pruning never drops a tap inside support (a ceil-rounded tap grid reaches past `floor(x - radius)`).
-- **Prevents:** Dropped LFE/center channels, 560-frame startup delay shift, `src[n..n]` flush panics, and output that changes with the caller's chunk size at the stream edges.
+- **Rule:** Remap/fold *all* source channels by validated speaker mask/layout (never channel count alone or truncating channels `>= target`); flush Rubato with zero-padding guarded by `available > 0`, skip `output_delay()`, cap drained frames to remaining `expected`, reject `EmptyOutput` before opening writers, and split upsampled chunks to codec frame caps (`VORBIS_CHUNK_FRAMES`). For an in-tree resampler, prove chunk-boundary independence bit-exactly: the window is zero outside kernel support, *interpolated* table weights are zeroed outside the true support too, the edge normalizer sums exactly the taps actually applied, and history pruning never drops a tap inside support (a ceil-rounded tap grid reaches past `floor(x - radius)`). Bound the drain loop with the engine's own tail bound and verify the emitted frame count against the exact target before reporting success.
+- **Prevents:** Dropped LFE/center channels, 560-frame startup delay shift, `src[n..n]` flush panics, output that changes with the caller's chunk size at the stream edges, and a silently shortened audio track muxed under a full-length video.
 - **Provenance:** `[CR]` PR #6–#7, #10–#11, #14, #26–#27, #31, #34; `[OCR]` PR #53–#54 (`audio_speed.rs`, `video_transcode.rs`), #115 (`fc-resample`).
 
 ### `R-MEDIA-04`: Domain-to-execution & path-vs-FD filter parity
