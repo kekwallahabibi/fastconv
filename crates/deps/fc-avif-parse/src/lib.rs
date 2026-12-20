@@ -564,32 +564,43 @@ impl MetaIndex {
     /// depth and other auxiliary types also use `auxl`/`auxC`.
     fn alpha_item_id(&self) -> Option<u32> {
         let primary = self.primary_id?;
-        let has_alpha_auxc = |item_id: u32| {
-            self.properties_for(item_id)
-                .iter()
-                .any(|property| matches!(property, Property::AuxC { alpha: true }))
-        };
+        // Classify every item once: association lists can be arbitrarily large
+        // (many `ipma` entries accumulate per item) and scanning them per
+        // reference would be quadratic. A failed reservation fails closed.
+        let mut alpha_items: HashSet<u32> = HashSet::new();
+        if alpha_items.try_reserve(self.items.len()).is_err() {
+            return None;
+        }
+        for item in &self.items {
+            if self.item_has_alpha_auxc(item.id) {
+                alpha_items.insert(item.id);
+            }
+        }
         for reference in &self.refs {
             if reference.kind == *b"auxl"
                 && reference.to_ids.contains(&primary)
-                && has_alpha_auxc(reference.from_id)
+                && alpha_items.contains(&reference.from_id)
             {
                 return Some(reference.from_id);
             }
         }
         for item in &self.items {
-            if item.id != primary && item.item_type != Some(*b"grid") && has_alpha_auxc(item.id) {
+            if item.id != primary
+                && item.item_type != Some(*b"grid")
+                && alpha_items.contains(&item.id)
+            {
                 return Some(item.id);
             }
         }
         None
     }
 
-    fn properties_for(&self, item_id: u32) -> Vec<&Property> {
+    /// Whether `item_id` has an alpha `auxC` association, without
+    /// materializing a temporary property vector.
+    fn item_has_alpha_auxc(&self, item_id: u32) -> bool {
         self.associations_for(item_id)
             .iter()
-            .filter_map(|index1| self.property(*index1))
-            .collect()
+            .any(|index1| matches!(self.property(*index1), Some(Property::AuxC { alpha: true })))
     }
 
     fn property(&self, index1: u32) -> Option<&Property> {
@@ -721,21 +732,20 @@ impl<'a> AvifParser<'a> {
             .as_ref()
     }
 
-    /// Whether the file carries a `moov` track at all, independent of whether
-    /// its timing table resolves. Callers use this to reject a malformed
-    /// sequence instead of silently treating its still primary as the whole
-    /// image.
+    /// Whether a main animation track exists or a track table fails to
+    /// resolve. Callers use this to reject a malformed sequence instead of
+    /// silently treating its still primary as the whole image; a still file
+    /// with only non-main tracks (e.g. audio) is not affected.
     #[must_use]
     pub fn has_animation_track(&self) -> bool {
-        let Some(moov) = &self.moov_range else {
+        if self.moov_range.is_none() {
             return false;
-        };
-        self.children(moov, 0).is_ok_and(|mut boxes| {
-            matches!(
-                boxes.find(|raw| matches!(raw, Ok(raw) if raw.kind == *b"trak")),
-                Some(Ok(_))
-            )
-        })
+        }
+        match self.resolve_tracks() {
+            Ok(tracks) => select_main_track(&tracks).is_some(),
+            // Surface the malformed table instead of falling back to still.
+            Err(_) => true,
+        }
     }
 
     /// Grid geometry when the primary item is a `grid` item.

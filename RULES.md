@@ -80,7 +80,7 @@
 - **Provenance:** `[CR]` PR #14, #43, #54, #57, #67–#68, #74, #84, #87, #99; `[MS]` PR #77; `[OCR]` 2026-12-03/05/09 progress/cancel audits.
 
 ### `R-CORE-04`: Non-destructive state transitions & error-latch integrity
-- **Rule:** Validate lengths, headers, and buffers *before* `Option::take()` or setting one-shot `wrote_*` latches; never overwrite or clear permanent format/limit errors with transient source I/O errors or `"already consumed"`, while keeping retryable source `io::Error`s distinct and non-fatal. Never silently substitute a readable still primary for a sequence whose track/timing table failed to resolve: if a main track exists, surface the malformed-table error instead of downgrading to a one-frame still.
+- **Rule:** Validate lengths, headers, and buffers *before* `Option::take()` or setting one-shot `wrote_*` latches; never overwrite or clear permanent format/limit errors with transient source I/O errors or `"already consumed"`, while keeping retryable source `io::Error`s distinct and non-fatal. Never silently substitute a readable still primary for a sequence whose track/timing table failed to resolve: if a main track exists (or any track table fails to resolve), surface the malformed-table error instead of downgrading to a one-frame still, while a still with only non-main tracks (e.g. audio) stays a still.
 - **Prevents:** Dropped frames on short output buffers, `fc-lzw`/`fc-jpeg-dec` masking root format failures, and an animation silently converting as its still cover image.
 - **Provenance:** `[CR]` PR #84 (`WorkspaceDraftStore.kt`), #101 (`fc-lzw`), #106 (`fc-tiff`), #109 (`fc-jpeg-dec`), #112 (`fc-avif-parse`); `[Verifier]` `dep-gif-fc-gif`.
 
