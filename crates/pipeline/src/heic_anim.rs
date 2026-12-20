@@ -15,15 +15,15 @@ use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-heic-enc")]
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoQuality};
 #[cfg(feature = "img-heic-enc")]
+use fc_yuv::{
+    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
+    rgb_to_yuv420, rgba_to_yuv420,
+};
+#[cfg(feature = "img-heic-enc")]
 use heifer::heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncoderConfig, Planes16, SequenceEncoder, SpeedPreset,
 };
 use heifer::heifer_isobmff::{HeifFile, boxes::Property};
-#[cfg(feature = "img-heic-enc")]
-use yuv::{
-    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
-    rgb_to_yuv420, rgba_to_yuv420,
-};
 
 use crate::PipelineError;
 use crate::isobmff_seq::primary_dimensions;

@@ -1234,6 +1234,7 @@ dependencies = [
  "fc-png",
  "fc-tiff",
  "fc-wav",
+ "fc-yuv",
  "flacenc",
  "heifer",
  "jixel",
@@ -1251,7 +1252,6 @@ dependencies = [
  "rusty_vp9",
  "symphonia",
  "vorbis-enc",
- "yuv",
  "zenavif",
  "zenwebp",
 ]
@@ -1344,6 +1344,10 @@ dependencies = [
 
 [[package]]
 name = "fc-wav"
+version = "0.1.0"
+
+[[package]]
+name = "fc-yuv"
 version = "0.1.0"
 
 [[package]]

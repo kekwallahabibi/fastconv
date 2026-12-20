@@ -21,6 +21,7 @@ members = [
     "crates/deps/fc-jpeg-dec",
     "crates/deps/fc-jpeg-enc",
     "crates/deps/fc-avif-parse",
+    "crates/deps/fc-yuv",
     "xtask",
 ]
 
@@ -46,6 +47,7 @@ fc-ico = { path = "crates/deps/fc-ico" }
 fc-resize = { path = "crates/deps/fc-resize" }
 fc-jpeg-dec = { path = "crates/deps/fc-jpeg-dec" }
 fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
+fc-yuv = { path = "crates/deps/fc-yuv" }
 flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
@@ -89,8 +91,6 @@ zenavif = "0.1.6"
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "flac", "vorbis", "mp3", "ogg", "aac", "isomp4", "id3v2"] }
 fc-tiff = { path = "crates/deps/fc-tiff" }
 vorbis-enc = "0.1.1"
-# SIMD RGB/RGBA -> YUV420/NV12 conversion (BSD-3-Clause OR Apache-2.0).
-yuv = "0.8.21"
 zenwebp = { version = "0.4.6", default-features = false, features = ["std"] }
 [profile.release]
 opt-level = 3
@@ -109,7 +109,7 @@ opt-level = "s"
 
 [profile.release-mobile.package.fc-resize]
 opt-level = 3
-[profile.release-mobile.package.yuv]
+[profile.release-mobile.package.fc-yuv]
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
@@ -273,7 +273,7 @@ opt-level = 3
 [profile.dev.package.zenavif]
 opt-level = 3
 
-[profile.dev.package.yuv]
+[profile.dev.package.fc-yuv]
 opt-level = 3
 
 [profile.dev.package.fc-lzw]

@@ -30,6 +30,7 @@ use fastconv_domain::{VideoCodec, VideoQuality};
 )]
 use fastconv_domain::{VideoEncodeMode, VideoRateControl};
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
+use fc_yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 #[cfg(feature = "video-cpu-av1-dec")]
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h264-dec")]
@@ -38,7 +39,6 @@ use rusty_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 use rusty_h265::Decoder as HevcDecoder;
 #[cfg(feature = "video-cpu-vp9-dec")]
 use rusty_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
-use yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 
 use crate::PipelineError;
 #[cfg(test)]
@@ -2647,7 +2647,7 @@ fn quality_to_av1_quantizer(quality: VideoQuality) -> usize {
     )
 }
 
-/// Maps the signalled source colour to the `yuv` converter inputs. An
+/// Maps the signalled source colour to the `fc-yuv` converter inputs. An
 /// unsupported matrix is rejected where RGB is produced, mirroring the
 /// streaming path instead of silently using a different matrix.
 fn mjpeg_color(

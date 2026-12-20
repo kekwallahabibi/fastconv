@@ -20,15 +20,16 @@ use fc_tiff::encoder::{
 };
 #[cfg(feature = "img-tiff")]
 use fc_tiff::tags::{ExtraSamples, Predictor, Tag};
+use fc_yuv::{
+    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
+    rgb_to_yuv444, rgba_to_yuv444,
+};
 #[cfg(feature = "img-jxl")]
 use jixel::{
     EncodeConfig, EncodeError as JixelEncodeError, Speed, distance_from_quality, encode_image,
     encode_image_gray, encode_image_gray_alpha, encode_image_with_alpha,
 };
-use yuv::{
-    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
-    rgb_to_yuv444, rgba_to_yuv444,
-};
+
 use zenwebp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
 
 use crate::PipelineError;
@@ -1362,7 +1363,7 @@ fn encode_webp_into(
 }
 
 /// `fc_jpeg_enc::ImageBuffer` adapter converting one RGB(A) row at a time with
-/// the SIMD yuv BT.601 full-range RGB→YCbCr path. Scratch planes are allocated
+/// the `fc-yuv` BT.601 full-range RGB→YCbCr path. Scratch planes are allocated
 /// once and reused; the encoder only needs the visible width per row.
 struct SimdJpegBuffer<'a> {
     pixels: &'a [u8],
@@ -1372,7 +1373,7 @@ struct SimdJpegBuffer<'a> {
     y: std::cell::RefCell<Vec<u8>>,
     u: std::cell::RefCell<Vec<u8>>,
     v: std::cell::RefCell<Vec<u8>>,
-    error: std::cell::RefCell<Option<yuv::YuvError>>,
+    error: std::cell::RefCell<Option<fc_yuv::YuvError>>,
 }
 
 impl SimdJpegBuffer<'_> {
@@ -1411,7 +1412,7 @@ impl ImageBuffer for &SimdJpegBuffer<'_> {
         let start = row * row_bytes;
         let line = &self.pixels[start..start + row_bytes];
         let plane_stride = u32::from(self.width);
-        // `yuv` strides are measured in source components, i.e. bytes here.
+        // Converter strides are measured in source components, i.e. bytes here.
         let src_stride = plane_stride * u32::try_from(self.bpp).unwrap_or(4);
         let mut y_plane = self.y.borrow_mut();
         let mut u_plane = self.u.borrow_mut();

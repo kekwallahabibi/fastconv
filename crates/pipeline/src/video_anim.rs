@@ -22,6 +22,10 @@ use fc_png::{
     DisposeOp as PngDisposeOp, Encoder as PngEncoder, Limits as PngLimits,
     Transformations as PngTransformations, Writer as PngWriter,
 };
+use fc_yuv::{
+    BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
+    YuvRange as SimdYuvRange, YuvStandardMatrix,
+};
 #[cfg(feature = "img-jxl")]
 use jxl::api::{
     Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
@@ -32,10 +36,6 @@ use jxl_encoder::{
     AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
     LosslessConfig as JxlLosslessConfig, LossyConfig as JxlLossyConfig,
     PixelLayout as JxlPixelLayout,
-};
-use yuv::{
-    BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
-    YuvRange as SimdYuvRange, YuvStandardMatrix,
 };
 
 use crate::PipelineError;
@@ -245,7 +245,7 @@ fn yuv420_simd_frame(
         height: info.height,
     };
     let converted = if channels == 4 {
-        yuv::rgba_to_yuv420(
+        fc_yuv::rgba_to_yuv420(
             &mut image,
             pixels,
             stride,
@@ -254,7 +254,7 @@ fn yuv420_simd_frame(
             SIMD_MODE,
         )
     } else {
-        yuv::rgb_to_yuv420(
+        fc_yuv::rgb_to_yuv420(
             &mut image,
             pixels,
             stride,
@@ -449,7 +449,7 @@ fn nv12_simd_write(
     };
     let stride = packed_stride(padded_w, channels, path)?;
     let converted = if channels == 4 {
-        yuv::rgba_to_yuv_nv12(
+        fc_yuv::rgba_to_yuv_nv12(
             &mut image,
             pixels,
             stride,
@@ -458,7 +458,7 @@ fn nv12_simd_write(
             SIMD_MODE,
         )
     } else {
-        yuv::rgb_to_yuv_nv12(
+        fc_yuv::rgb_to_yuv_nv12(
             &mut image,
             pixels,
             stride,
@@ -646,7 +646,7 @@ pub(crate) fn nv12_to_rgb8_into(
         width,
         height,
     };
-    yuv::yuv_nv12_to_rgb(
+    fc_yuv::yuv_nv12_to_rgb(
         &image,
         &mut dst[..rgb_len],
         rgb_stride,

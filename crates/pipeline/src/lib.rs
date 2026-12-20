@@ -1542,9 +1542,9 @@ mod tests {
         let pixels = make_rgb_gradient(64, 48);
         write_test_png(&src, 64, 48, fc_png::ColorType::Rgb, &pixels)?;
 
-        // `yuv`'s aarch64 NEON bilinear YUV420 chroma upsampling diverges badly
-        // on this high-frequency gradient; YUV444 exercises the same AVIF
-        // roundtrip without that upstream interpolation path. x86 keeps 4:2:0.
+        // aarch64 has historically diverged on this high-frequency gradient
+        // through the chroma upsampling path; YUV444 exercises the same AVIF
+        // roundtrip without it. x86 keeps 4:2:0.
         let chroma = if cfg!(target_arch = "aarch64") {
             ChromaSubsampling::Yuv444
         } else {
@@ -1582,8 +1582,8 @@ mod tests {
         );
         assert_eq!(decoded.pixels.len(), pixels.len());
         let mean_diff = mean_abs_channel_diff(&decoded.pixels, &pixels)?;
-        // rav1e's aarch64 asm and yuv's NEON/RDM full-range BT.601 conversion
-        // round slightly differently from x86 AVX2, so allow extra lossy margin.
+        // rav1e's aarch64 asm rounds slightly differently from x86 AVX2, so
+        // allow extra lossy margin.
         let limit = if cfg!(target_arch = "aarch64") {
             18.0
         } else {

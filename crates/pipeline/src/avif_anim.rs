@@ -17,6 +17,14 @@ use std::path::Path;
 use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-avif-enc")]
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoQuality};
+#[cfg(feature = "img-avif-enc")]
+use fc_yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, rgb_to_yuv420, rgba_to_yuv420};
+#[cfg(feature = "img-avif-dec")]
+use fc_yuv::{
+    YuvGrayImage, YuvPlanarImage, gbr_to_rgb, gbr_to_rgba, yuv400_to_rgb, yuv420_to_rgb,
+    yuv422_to_rgb, yuv444_to_rgb,
+};
+use fc_yuv::{YuvRange as SimdRange, YuvStandardMatrix};
 #[cfg(feature = "img-avif-dec")]
 use rav1d_safe::src::managed::{
     ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
@@ -31,14 +39,6 @@ use rav1e::color::{
 use rav1e::prelude::{
     ChromaSampling, Config, EncoderConfig, SceneDetectionSpeed, SpeedSettings, Tune,
 };
-#[cfg(feature = "img-avif-enc")]
-use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, rgb_to_yuv420, rgba_to_yuv420};
-#[cfg(feature = "img-avif-dec")]
-use yuv::{
-    YuvGrayImage, YuvPlanarImage, gbr_to_rgb, gbr_to_rgba, yuv400_to_rgb, yuv420_to_rgb,
-    yuv422_to_rgb, yuv444_to_rgb,
-};
-use yuv::{YuvRange as SimdRange, YuvStandardMatrix};
 
 use crate::PipelineError;
 #[cfg(feature = "img-avif-dec")]
@@ -191,10 +191,8 @@ impl PlaneScratch {
         channels: usize,
         external_bytes: u64,
     ) -> Result<usize, PipelineError> {
-        // The `yuv` SIMD converters require a minimum row stride; padding the
-        // scratch keeps small frames on the same fast path as large ones.
-        // The SIMD converters require a stride covering a full packed output
-        // row as well as a 64-byte floor for small frames.
+        // The stride must cover a full packed output row, and the 64-byte
+        // floor keeps small frames on the same aligned layout as large ones.
         let stride = width
             .checked_mul(channels)
             .ok_or_else(|| decode_error(Path::new("avif-decoder"), "AVIF stride overflow"))?
@@ -274,9 +272,8 @@ fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversio
         Rav1dRange::Full => SimdRange::Full,
         Rav1dRange::Limited => SimdRange::Limited,
     };
-    // Only matrices the `yuv` converters below can implement are mapped.
-    // BT.470BG shares the BT.601 matrix (H.273 table 4); `yuv`'s Bt470_6
-    // variant means a different matrix. Unspecified keeps the conventional
+    // Only matrices `fc-yuv` can implement are mapped. BT.470BG shares the
+    // BT.601 matrix (H.273 table 4). Unspecified keeps the conventional
     // BT.601 fallback used elsewhere in the pipeline.
     let matrix = match matrix {
         Rav1dMatrix::BT709 => YuvStandardMatrix::Bt709,
@@ -485,7 +482,7 @@ fn convert_frame(
                     height: out_height,
                 };
                 if channels == 4 {
-                    yuv::yuv400_to_rgba(
+                    fc_yuv::yuv400_to_rgba(
                         &gray,
                         &mut scratch.rgb[..rgb_len],
                         plane_stride,
@@ -514,7 +511,7 @@ fn convert_frame(
                     height: out_height,
                 };
                 if channels == 4 {
-                    yuv::yuv420_to_rgba(
+                    fc_yuv::yuv420_to_rgba(
                         &image,
                         &mut scratch.rgb[..rgb_len],
                         plane_stride,
@@ -543,7 +540,7 @@ fn convert_frame(
                     height: out_height,
                 };
                 if channels == 4 {
-                    yuv::yuv422_to_rgba(
+                    fc_yuv::yuv422_to_rgba(
                         &image,
                         &mut scratch.rgb[..rgb_len],
                         plane_stride,
@@ -572,7 +569,7 @@ fn convert_frame(
                     height: out_height,
                 };
                 if channels == 4 {
-                    yuv::yuv444_to_rgba(
+                    fc_yuv::yuv444_to_rgba(
                         &image,
                         &mut scratch.rgb[..rgb_len],
                         plane_stride,

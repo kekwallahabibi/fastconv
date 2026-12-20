@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
 
-use yuv::{rgb_to_bgr, rgba_to_bgra};
+use fc_yuv::{rgb_to_bgr, rgba_to_bgra};
 
 use crate::PipelineError;
 use crate::decode::{DecodeTargetHint, DecodedFrameMeta, DecodedPixelFormat};
@@ -135,7 +135,7 @@ fn swizzle_rgb24_to_bgr24(src_row: &[u8], dst_row: &mut [u8]) {
 }
 
 #[inline]
-fn swizzle_error(target: &Path, err: &yuv::YuvError) -> PipelineError {
+fn swizzle_error(target: &Path, err: &fc_yuv::YuvError) -> PipelineError {
     PipelineError::EncodeFailed {
         path: target.to_path_buf(),
         reason: format!("BMP channel swizzle failed: {err}"),
@@ -232,7 +232,7 @@ pub(crate) struct BmpInPlaceHeader {
     pub(crate) total_bytes: u64,
 }
 
-type RowSwizzle = fn(&[u8], u32, &mut [u8], u32, u32, u32) -> Result<(), yuv::YuvError>;
+type RowSwizzle = fn(&[u8], u32, &mut [u8], u32, u32, u32) -> Result<(), fc_yuv::YuvError>;
 
 fn build_in_place_header(
     bpp: usize,

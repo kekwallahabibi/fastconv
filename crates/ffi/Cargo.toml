@@ -92,7 +92,7 @@ opt-level = "s"
 
 [profile.release-mobile.package.fc-resize]
 opt-level = 3
-[profile.release-mobile.package.yuv]
+[profile.release-mobile.package.fc-yuv]
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
