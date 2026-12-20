@@ -1041,24 +1041,46 @@ pub fn convert_image(
     Ok(format!("{report:?}"))
 }
 
+/// Bundled [`convert_audio`] arguments.
+///
+/// All parameters travel in one record so the `JNA`/`libffi` call carries a
+/// single `RustBuffer` argument instead of one `ByValue` struct per
+/// parameter: `libffi` on ARM64 undercounts the spilled stack slots of
+/// many-argument calls, which corrupted trailing arguments and crashed
+/// `transcode_video` on Android. The observer stays a separate parameter
+/// because callback interfaces cannot be record fields.
+#[derive(Debug, uniffi::Record)]
+pub struct FfiConvertAudioRequest {
+    pub source: FfiMediaEndpoint,
+    pub target: FfiMediaEndpoint,
+    pub format: Option<String>,
+    pub codec: Option<String>,
+    pub quality: Option<u8>,
+    pub options: Option<FfiAudioOptions>,
+    pub audio_filter: Option<FfiAudioFilter>,
+    pub budget: FfiResourceBudget,
+}
+
 /// Converts one audio file, by path or by FD.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "one exported entry point owns option validation plus the path and FD execution branches"
 )]
 #[uniffi::export]
 pub fn convert_audio(
-    source: FfiMediaEndpoint,
-    target: FfiMediaEndpoint,
-    format: Option<String>,
-    codec: Option<String>,
-    quality: Option<u8>,
-    options: Option<FfiAudioOptions>,
-    audio_filter: Option<FfiAudioFilter>,
-    budget: FfiResourceBudget,
+    request: FfiConvertAudioRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
+    let FfiConvertAudioRequest {
+        source,
+        target,
+        format,
+        codec,
+        quality,
+        options,
+        audio_filter,
+        budget,
+    } = request;
     let budget = budget.validate()?;
     let output = audio_format(format.as_deref())?;
     let target_codec = match codec.as_deref() {
@@ -1229,30 +1251,53 @@ pub fn remux_video(
     Ok(format!("{report:?}"))
 }
 
+/// Bundled [`transcode_video`] arguments; see [`FfiConvertAudioRequest`] for
+/// why every parameter travels in one record instead of as separate
+/// `ByValue` arguments at the `JNA`/`libffi` boundary.
+#[derive(Debug, uniffi::Record)]
+pub struct FfiTranscodeVideoRequest {
+    pub source: FfiMediaEndpoint,
+    pub target: FfiMediaEndpoint,
+    pub format: Option<String>,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub quality: Option<u8>,
+    pub vbitrate: Option<u32>,
+    pub backend_name: String,
+    pub hwdecode: String,
+    pub video_options: Option<FfiVideoOptions>,
+    pub spatial_filter: Option<FfiSpatialFilter>,
+    pub temporal_filter: Option<FfiTemporalFilter>,
+    pub audio_filter: Option<FfiAudioFilter>,
+    pub budget: FfiResourceBudget,
+}
+
 /// Transcodes video/audio tracks between containers.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "one exported entry point reconciles every filter/option record before planning and execution"
 )]
 #[uniffi::export]
 pub fn transcode_video(
-    source: FfiMediaEndpoint,
-    target: FfiMediaEndpoint,
-    format: Option<String>,
-    vcodec: Option<String>,
-    acodec: Option<String>,
-    quality: Option<u8>,
-    vbitrate: Option<u32>,
-    backend_name: String,
-    hwdecode: String,
-    video_options: Option<FfiVideoOptions>,
-    spatial_filter: Option<FfiSpatialFilter>,
-    temporal_filter: Option<FfiTemporalFilter>,
-    audio_filter: Option<FfiAudioFilter>,
-    budget: FfiResourceBudget,
+    request: FfiTranscodeVideoRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
+    let FfiTranscodeVideoRequest {
+        source,
+        target,
+        format,
+        vcodec,
+        acodec,
+        quality,
+        vbitrate,
+        backend_name,
+        hwdecode,
+        video_options,
+        spatial_filter,
+        temporal_filter,
+        audio_filter,
+        budget,
+    } = request;
     let budget = budget.validate()?;
     let output = video_container(format.as_deref())?;
     let video_codec = match vcodec.as_deref() {
@@ -1462,22 +1507,41 @@ pub fn transcode_video(
     Ok(format!("{report:?}"))
 }
 
+/// Bundled [`extract_frames`] arguments; see [`FfiConvertAudioRequest`] for
+/// why every parameter travels in one record instead of as separate
+/// `ByValue` arguments at the `JNA`/`libffi` boundary.
+#[derive(Debug, uniffi::Record)]
+pub struct FfiExtractFramesRequest {
+    pub source: FfiMediaEndpoint,
+    pub output_dir: String,
+    pub format: Option<String>,
+    pub quality: Option<u8>,
+    pub every: Option<u32>,
+    pub fps: Option<f64>,
+    pub start: u64,
+    pub end: Option<u64>,
+    pub spatial_filter: Option<FfiSpatialFilter>,
+    pub budget: FfiResourceBudget,
+}
+
 /// Extracts still frames from a video or animated image.
-#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn extract_frames(
-    source: FfiMediaEndpoint,
-    output_dir: String,
-    format: Option<String>,
-    quality: Option<u8>,
-    every: Option<u32>,
-    fps: Option<f64>,
-    start: u64,
-    end: Option<u64>,
-    spatial_filter: Option<FfiSpatialFilter>,
-    budget: FfiResourceBudget,
+    request: FfiExtractFramesRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
+    let FfiExtractFramesRequest {
+        source,
+        output_dir,
+        format,
+        quality,
+        every,
+        fps,
+        start,
+        end,
+        spatial_filter,
+        budget,
+    } = request;
     let budget = budget.validate()?;
     let output = image_format(format.as_deref())?.unwrap_or(ImageOutputFormat::Png);
     let compression = compression(quality, false)?;
@@ -1553,26 +1617,45 @@ pub fn extract_frames(
     Ok(format!("{report:?}"))
 }
 
+/// Bundled [`stack_images`] arguments; see [`FfiConvertAudioRequest`] for
+/// why every parameter travels in one record instead of as separate
+/// `ByValue` arguments at the `JNA`/`libffi` boundary.
+#[derive(Debug, uniffi::Record)]
+pub struct FfiStackImagesRequest {
+    pub sources: Vec<String>,
+    pub target: String,
+    pub fps: f64,
+    pub format: Option<String>,
+    pub vcodec: Option<String>,
+    pub quality: Option<u8>,
+    pub loop_count: Option<u16>,
+    pub spatial_filter: Option<FfiSpatialFilter>,
+    pub backend_name: String,
+    pub budget: FfiResourceBudget,
+}
+
 /// Stacks still images into an animation or video container.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "one exported entry point resolves the stack scale twice and builds the fixed normalization filter"
 )]
 #[uniffi::export]
 pub fn stack_images(
-    sources: Vec<String>,
-    target: String,
-    fps: f64,
-    format: Option<String>,
-    vcodec: Option<String>,
-    quality: Option<u8>,
-    loop_count: Option<u16>,
-    spatial_filter: Option<FfiSpatialFilter>,
-    backend_name: String,
-    budget: FfiResourceBudget,
+    request: FfiStackImagesRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
 ) -> Result<String, FfiError> {
+    let FfiStackImagesRequest {
+        sources,
+        target,
+        fps,
+        format,
+        vcodec,
+        quality,
+        loop_count,
+        spatial_filter,
+        backend_name,
+        budget,
+    } = request;
     let budget = budget.validate()?;
     let fps = StackFps::new(fps)?;
     let target_format = video_container(format.as_deref())?;
@@ -2025,18 +2108,20 @@ mod tests {
         // rejection is observable without fixtures on both endpoint kinds.
         for codec in ["copy", "none", " Copy "] {
             let result = super::convert_audio(
-                super::FfiMediaEndpoint::Path {
-                    path: "/nonexistent/in.wav".to_owned(),
+                super::FfiConvertAudioRequest {
+                    source: super::FfiMediaEndpoint::Path {
+                        path: "/nonexistent/in.wav".to_owned(),
+                    },
+                    target: super::FfiMediaEndpoint::Path {
+                        path: "/nonexistent/out.wav".to_owned(),
+                    },
+                    format: Some("wav".to_owned()),
+                    codec: Some(codec.to_owned()),
+                    quality: None,
+                    options: None,
+                    audio_filter: None,
+                    budget: default_resource_budget(),
                 },
-                super::FfiMediaEndpoint::Path {
-                    path: "/nonexistent/out.wav".to_owned(),
-                },
-                Some("wav".to_owned()),
-                Some(codec.to_owned()),
-                None,
-                None,
-                None,
-                default_resource_budget(),
                 None,
             );
             assert!(
@@ -2047,18 +2132,20 @@ mod tests {
         // `alac` passes codec parsing and only fails later at the missing
         // source file — never with the copy rejection.
         let result = super::convert_audio(
-            super::FfiMediaEndpoint::Path {
-                path: "/nonexistent/in.wav".to_owned(),
+            super::FfiConvertAudioRequest {
+                source: super::FfiMediaEndpoint::Path {
+                    path: "/nonexistent/in.wav".to_owned(),
+                },
+                target: super::FfiMediaEndpoint::Path {
+                    path: "/nonexistent/out.alac".to_owned(),
+                },
+                format: Some("alac".to_owned()),
+                codec: Some("alac".to_owned()),
+                quality: None,
+                options: None,
+                audio_filter: None,
+                budget: default_resource_budget(),
             },
-            super::FfiMediaEndpoint::Path {
-                path: "/nonexistent/out.alac".to_owned(),
-            },
-            Some("alac".to_owned()),
-            Some("alac".to_owned()),
-            None,
-            None,
-            None,
-            default_resource_budget(),
             None,
         );
         assert!(

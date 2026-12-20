@@ -14,10 +14,10 @@
 | `crates/deps/fc-*` | `R-MEM-01..05,07`, `R-CORE-01,04`, `R-CODEC-01..04`, `R-IO-01`, `R-BUILD-01..02` |
 | `crates/filters` | `R-MEM-01..02,06..07`, `R-CORE-01`, `R-CODEC-04`, `R-MEDIA-01,04`, `R-BUILD-02,05` |
 | `crates/pipeline/src/gpu` | `R-MEM-01,03,06`, `R-CORE-02..03`, `R-CODEC-04`, `R-MEDIA-01`, `R-GPU-01..03`, `R-BUILD-02,05` |
-| `crates/ffi` | `R-MEM-01,06`, `R-CORE-01,03`, `R-MEDIA-04`, `R-IO-01,04`, `R-GPU-03..04`, `R-BUILD-01,05` |
+| `crates/ffi` | `R-MEM-01,06`, `R-CORE-01,03`, `R-MEDIA-04`, `R-IO-01,04`, `R-GPU-03..05`, `R-BUILD-01,05` |
 | `crates/cli`, `crates/fx-cli` | `R-MEM-06`, `R-MEDIA-04..05`, `R-IO-01..02,04`, `R-CLI-01..02`, `R-BUILD-02,05` |
 | `apps/linux-cosmic` | `R-MEM-03,07`, `R-CORE-03`, `R-IO-02`, `R-COSMIC-01..03`, `R-BUILD-01,03,05` |
-| `apps/android` | `R-CORE-01,03..04`, `R-CODEC-01`, `R-IO-03..04`, `R-GPU-04`, `R-ANDROID-01..06`, `R-BUILD-02..05` |
+| `apps/android` | `R-CORE-01,03..04`, `R-CODEC-01`, `R-IO-03..04`, `R-GPU-04..05`, `R-ANDROID-01..06`, `R-BUILD-02..05` |
 | `xtask`, `.github`, `**/Cargo.toml` | `R-MEM-07`, `R-IO-03`, `R-CLI-01`, `R-BUILD-01..05` |
 | *any path changed during `$babysit`* | `R-PROC-01` |
 
@@ -168,7 +168,7 @@
 
 ---
 
-## 6. GPU, FFI, Unsafe & Platform Portability (`R-GPU-01`..`R-GPU-04`)
+## 6. GPU, FFI, Unsafe & Platform Portability (`R-GPU-01`..`R-GPU-05`)
 
 ### `R-GPU-01`: CUDA / NVDEC / NVENC synchronization, drop order & quarantine lifecycles
 - **Rule:** Declare CUDA streams/contexts *before* NVENC sessions so drop order drains EOS first; keep pitch/stride identical across alloc/register/pack and unmap before overwrite; unregister on map failure; synchronize CUDA copies/events *before* unmapping frames (including error paths); use blocking `doNotWait=0` only on ready slots, `while`-drain when duplication exceeds ring slots, and no duplicate EOS in `Drop`; quarantine session+buffers+streams together on unconfirmed abort; query per-codec GPU caps; split Annex-B PES into single AUs; keep assertions out of `extern "C"` callbacks; zero raw/pinned memory via `*mut u8` before `&mut [u8]`; gate `/dev/dri` probing on `nvenc_compiled`.
@@ -189,6 +189,11 @@
 - **Rule:** Never leak raw Cargo rebuild hints or `/data/user/.../fastconv-staging` paths across FFI; preserve probed audio/video codec metadata in `FfiMediaInfo`; match CLI and FFI option semantics identically; reject contradictory `HardwareCapabilities` pairs; never report `Cpu` when `MediaCodec` ran.
 - **Prevents:** Internal sandbox paths in UI banners, runtime `FeatureDisabled` surprises, and `vcodec="copy"` re-encoding.
 - **Provenance:** `[CR]` PR #61, #84, #86–#87; `[OCR]` Android Stage 0–2 audits, `capabilities.rs`.
+
+### `R-GPU-05`: ARM64 JNA/`libffi` GP-argument budget at the UniFFI boundary
+- **Rule:** Count the *machine-level* arguments of every exported UniFFI function, not the Rust parameter count. Each record, data-carrying enum, `Option`, `String`, `Vec` or callback lowers to at least one GP register (a `RustBuffer` is a 24-byte by-value struct passed indirectly), and ARM64 `AAPCS64` provides only 8. Bundle related parameters into one `#[derive(uniffi::Record)]` request record when a signature approaches or exceeds that budget, keeping only the observer/callback separate, and re-count after adding parameters or bumping UniFFI/JNA. Device-verify any exported signature that stays a large flat argument list.
+- **Prevents:** `libffi` on ARM64 undercounting spilled stack slots, which corrupts trailing arguments and SIGSEGVs on device (HOTFIX-46 `transcode_video`).
+- **Provenance:** `[OCR]` PR #114 (HOTFIX-46); on-device repro + verification on a Pixel 9a via a SCHWARZ savant dispatch.
 
 ---
 
@@ -282,9 +287,9 @@
 - **Provenance:** `[CR]` PR #4–#7, #9, #15, #42, #45–#46, #53, #56, #62, #67, #75; `[OCR]` Android Benchmark audits.
 
 ### `R-BUILD-05`: Cross-crate / multi-workspace propagation & review hygiene
-- **Rule:** When fixing a shared invariant or UI guard, sweep all sibling workspaces (`Convert`/`Frames`/`Stack`) and sibling crates in one commit; run target/feature-gated `clippy` (`--target aarch64-linux-android --features all-codecs,mediacodec`, `--features nvenc`) and `cargo fmt --all -- --check`; commit local changes before `$open-code-review current branch` and push fix commits *before* resolving review threads; verify clean committed SHA before `STATE.md` benchmarks.
-- **Prevents:** Partial fixes leaving `Frames`/`Stack` broken, stale-HEAD re-reviews, and `BENCHMARK_DRIFT`.
-- **Provenance:** `[CR]` PR #7, #10, #18, #30, #80, #84, #87, #109; `[MS]` PR #83; `[OCR]` Babysit/OCR audits; `[Verifier]` `dep-gif-fc-gif`.
+- **Rule:** When fixing a shared invariant or UI guard, sweep all sibling workspaces (`Convert`/`Frames`/`Stack`) and sibling crates in one commit; run target/feature-gated `clippy` (`--target aarch64-linux-android --features all-codecs,mediacodec`, `--features nvenc`) and `cargo fmt --all -- --check`; repeat `cargo fmt --check` and `cargo clippy` inside every workspace-excluded member (`crates/ffi`, `apps/linux-cosmic`), because root `cargo xtask verify` only covers the main workspace; commit local changes before `$open-code-review current branch` and push fix commits *before* resolving review threads; verify clean committed SHA before `STATE.md` benchmarks.
+- **Prevents:** Partial fixes leaving `Frames`/`Stack` broken, ungated formatting/lints in excluded workspaces, stale-HEAD re-reviews, and `BENCHMARK_DRIFT`.
+- **Provenance:** `[CR]` PR #7, #10, #18, #30, #80, #84, #87, #109; `[MS]` PR #83; `[OCR]` Babysit/OCR audits, PR #114; `[Verifier]` `dep-gif-fc-gif`.
 
 ---
 
