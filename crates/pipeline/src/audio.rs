@@ -2166,6 +2166,22 @@ pub(crate) fn resample_f32(
         reason,
     };
 
+    let engine_peak = Fft::<f32>::peak_bytes(
+        usize_from(from_rate),
+        usize_from(to_rate),
+        RESAMPLE_CHUNK,
+        channels,
+    )
+    .map_err(|err| {
+        fail(format!(
+            "resampler from {from_rate} Hz to {to_rate} Hz cannot be sized: {err}"
+        ))
+    })?;
+    if u64::try_from(engine_peak).unwrap_or(u64::MAX) > pcm_cap {
+        return Err(fail(format!(
+            "resampler needs {engine_peak} bytes, exceeding the {pcm_cap}-byte per-file limit"
+        )));
+    }
     let mut resampler = Fft::<f32>::new(
         usize_from(from_rate),
         usize_from(to_rate),
@@ -2202,6 +2218,7 @@ pub(crate) fn resample_f32(
     let delay = resampler.output_delay();
     let needed = expected.saturating_add(delay);
     let max_calls = input_frames
+        .saturating_add(resampler.tail_input_frames())
         .div_ceil(chunk_in.max(1))
         .saturating_add(needed.div_ceil(chunk_out))
         .saturating_add(4);

@@ -55,6 +55,9 @@ pub(crate) struct SincEngine<T> {
     cutoff: f64,
     /// Kernel support in input frames: `(sinc_len / 2) / cutoff`.
     radius: f64,
+    /// Upper bound on retained bytes (history, planar snapshot, weights,
+    /// tables); see [`peak_bytes`].
+    peak_bytes: usize,
     history: Vec<T>,
     /// Physical element offset of logical frame 0 in `history` (dead
     /// prefix awaiting amortised compaction; see `prune_history`).
@@ -88,30 +91,11 @@ impl<T: Sample> SincEngine<T> {
         ratio: f64,
         max_rel_ratio: f64,
         parameters: &SincInterpolationParameters,
+        chunk: usize,
         channels: usize,
     ) -> Result<Self, Error> {
-        if parameters.sinc_len < 2 {
-            return Err(Error::InvalidSincLength);
-        }
-        let mut cutoff = (ratio / max_rel_ratio).min(1.0);
-        if let Some(explicit) = parameters.f_cutoff {
-            let explicit = f64::from(explicit);
-            if !explicit.is_finite() || explicit <= 0.0 || explicit > 1.0 {
-                return Err(Error::InvalidCutoff);
-            }
-            cutoff *= explicit;
-        }
-        if !cutoff.is_finite() || cutoff <= 0.0 {
-            return Err(Error::InvalidCutoff);
-        }
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "sinc_len is a small caller constant (256 by default), exact in f64"
-        )]
-        let radius = (parameters.sinc_len / 2) as f64 / cutoff;
-        if !radius.is_finite() || radius > MAX_KERNEL_RADIUS {
-            return Err(Error::KernelTooWide);
-        }
+        let (cutoff, radius) = kernel_layout(ratio, max_rel_ratio, parameters)?;
+        let peak_bytes = peak_bytes::<T>(radius, chunk, channels);
         let i0_beta = bessel_i0(KAISER_BETA);
         #[allow(
             clippy::cast_precision_loss,
@@ -131,6 +115,7 @@ impl<T: Sample> SincEngine<T> {
             ratio,
             cutoff,
             radius,
+            peak_bytes,
             history: Vec::new(),
             hist_base: 0,
             hist_start: 0,
@@ -170,19 +155,9 @@ impl<T: Sample> SincEngine<T> {
         reason = "Tap offsets are bounded by POLYPHASE_MAX_HALF frames around the output position, exactly representable in f64"
     )]
     fn build_polyphase(&mut self) -> Result<(), Error> {
-        let half_f = self.radius.ceil();
-        if !half_f.is_finite() || half_f > POLYPHASE_MAX_HALF {
+        let Some((phases, taps, half)) = table_shape(self.radius) else {
             return Ok(());
-        }
-        let half = half_f as i64;
-        let taps = i64_to_usize(half.saturating_mul(2).saturating_add(1));
-        if taps == 0 {
-            return Ok(());
-        }
-        let mut phases = POLYPHASE_PHASES;
-        while phases > 16 && phases.saturating_mul(taps) > POLYPHASE_MAX_ENTRIES {
-            phases /= 2;
-        }
+        };
         let mut table = Vec::new();
         table
             .try_reserve_exact((phases + 1).saturating_mul(taps))
@@ -290,16 +265,10 @@ impl<T: Sample> SincEngine<T> {
             .saturating_add(2)
     }
 
-    /// Retained bytes of history, planar snapshot, weights and tables.
+    /// Retained bytes of history, planar snapshot, weights and tables at
+    /// peak (an upper bound, not the current capacity).
     pub(crate) fn working_set_bytes(&self) -> usize {
-        let f64_bytes = std::mem::size_of::<f64>();
-        self.history
-            .capacity()
-            .saturating_mul(std::mem::size_of::<T>())
-            .saturating_add(self.planar.capacity().saturating_mul(f64_bytes))
-            .saturating_add(self.weights.capacity().saturating_mul(f64_bytes))
-            .saturating_add(self.table.capacity().saturating_mul(f64_bytes))
-            .saturating_add(self.window_table.capacity().saturating_mul(f64_bytes))
+        self.peak_bytes
     }
 
     /// Emits output `next_j` if its kernel support is fully consumed.
@@ -485,4 +454,105 @@ impl<T: Sample> SincEngine<T> {
             keep,
         );
     }
+}
+
+/// Validates the sinc parameters and returns `(cutoff, kernel radius)`.
+pub(crate) fn kernel_layout(
+    ratio: f64,
+    max_rel_ratio: f64,
+    parameters: &SincInterpolationParameters,
+) -> Result<(f64, f64), Error> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(Error::InvalidRatio);
+    }
+    if !max_rel_ratio.is_finite() || max_rel_ratio <= 0.0 {
+        return Err(Error::InvalidMaxRatio);
+    }
+    if parameters.sinc_len < 2 {
+        return Err(Error::InvalidSincLength);
+    }
+    let mut cutoff = (ratio / max_rel_ratio).min(1.0);
+    if let Some(explicit) = parameters.f_cutoff {
+        let explicit = f64::from(explicit);
+        if !explicit.is_finite() || explicit <= 0.0 || explicit > 1.0 {
+            return Err(Error::InvalidCutoff);
+        }
+        cutoff *= explicit;
+    }
+    if !cutoff.is_finite() || cutoff <= 0.0 {
+        return Err(Error::InvalidCutoff);
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "sinc_len is a small caller constant (256 by default), exact in f64"
+    )]
+    let radius = (parameters.sinc_len / 2) as f64 / cutoff;
+    if !radius.is_finite() || radius > MAX_KERNEL_RADIUS {
+        return Err(Error::KernelTooWide);
+    }
+    Ok((cutoff, radius))
+}
+
+/// Polyphase table shape `(phases, taps, half)` for a kernel radius, or
+/// `None` when the radius is too large for a table.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "The radius is capped at MAX_KERNEL_RADIUS, exactly representable and small"
+)]
+fn table_shape(radius: f64) -> Option<(usize, usize, i64)> {
+    let half_f = radius.ceil();
+    if !half_f.is_finite() || half_f > POLYPHASE_MAX_HALF {
+        return None;
+    }
+    let half = half_f as i64;
+    let taps = i64_to_usize(half.saturating_mul(2).saturating_add(1));
+    if taps == 0 {
+        return None;
+    }
+    let mut phases = POLYPHASE_PHASES;
+    while phases > 16 && phases.saturating_mul(taps) > POLYPHASE_MAX_ENTRIES {
+        phases /= 2;
+    }
+    Some((phases, taps, half))
+}
+
+/// Upper bound on the bytes a sinc engine retains at peak for `chunk`-frame
+/// input: interleaved history plus its compaction prefix, the planar `f64`
+/// snapshot, per-output weights, the polyphase table and the window table.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "The radius is capped at MAX_KERNEL_RADIUS, so the cast is exact and small"
+)]
+pub(crate) fn peak_bytes<T: Sample>(radius: f64, chunk: usize, channels: usize) -> usize {
+    let support = (radius.ceil() as usize).saturating_mul(2);
+    let (phases, taps) = table_shape(radius).map_or((0, 0), |(p, t, _)| (p, t));
+    let history_frames = chunk
+        .saturating_add(support)
+        .saturating_add(super::COMPACT_AFTER_ELEMENTS);
+    let planar_frames = chunk.saturating_add(support);
+    history_frames
+        .saturating_mul(channels)
+        .saturating_mul(std::mem::size_of::<T>())
+        .saturating_add(
+            planar_frames
+                .saturating_mul(channels)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+        .saturating_add(
+            support
+                .saturating_add(2)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+        .saturating_add(
+            phases
+                .saturating_add(1)
+                .saturating_mul(taps)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
+        .saturating_add(
+            WINDOW_TABLE_INTERVALS
+                .saturating_add(1)
+                .saturating_mul(std::mem::size_of::<f64>()),
+        )
 }

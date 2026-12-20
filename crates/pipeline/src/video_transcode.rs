@@ -306,7 +306,12 @@ struct StreamingResampler {
 }
 
 impl StreamingResampler {
-    fn new(channels: usize, from_rate: u32, to_rate: u32) -> Result<Self, PipelineError> {
+    fn new(
+        channels: usize,
+        from_rate: u32,
+        to_rate: u32,
+        max_scratch_bytes: usize,
+    ) -> Result<Self, PipelineError> {
         if channels == 0 || from_rate == 0 || to_rate == 0 {
             return Err(encode_error(
                 Path::new("resampler"),
@@ -329,24 +334,54 @@ impl StreamingResampler {
                 emitted_out_frames: 0,
             });
         }
-        let resampler = Fft::<f32>::new(
-            usize::try_from(from_rate).unwrap_or(usize::MAX),
-            usize::try_from(to_rate).unwrap_or(usize::MAX),
-            1024,
-            channels,
-            FixedSync::Both,
-        )
-        .map_err(|err| {
+        let from = usize::try_from(from_rate).unwrap_or(usize::MAX);
+        let to = usize::try_from(to_rate).unwrap_or(usize::MAX);
+        // Reject a configuration that cannot fit the budget before the engine
+        // allocates its tables, plans and work buffers.
+        let engine_peak = Fft::<f32>::peak_bytes(from, to, 1024, channels).map_err(|err| {
             encode_error(
                 Path::new("resampler"),
-                format!("failed to create resampler from {from_rate} Hz to {to_rate} Hz: {err}"),
+                format!("failed to size resampler from {from_rate} Hz to {to_rate} Hz: {err}"),
             )
         })?;
+        if engine_peak > max_scratch_bytes {
+            return Err(encode_error(
+                Path::new("resampler"),
+                format!(
+                    "resampler needs {engine_peak} bytes, exceeding the {max_scratch_bytes}-byte budget"
+                ),
+            ));
+        }
+        let resampler =
+            Fft::<f32>::new(from, to, 1024, channels, FixedSync::Both).map_err(|err| {
+                encode_error(
+                    Path::new("resampler"),
+                    format!(
+                        "failed to create resampler from {from_rate} Hz to {to_rate} Hz: {err}"
+                    ),
+                )
+            })?;
         let chunk_in = resampler.input_frames_next();
         let chunk_out = resampler.output_frames_next().max(1);
         let delay = resampler.output_delay();
         let in_len = chunk_in.saturating_mul(channels);
         let out_len = chunk_out.saturating_mul(channels);
+        // Peak caller-owned scratch: one staged input block plus the
+        // per-block output copy in `process_block`.
+        let caller_peak = in_len
+            .saturating_add(out_len)
+            .saturating_add(in_len)
+            .saturating_add(out_len)
+            .saturating_mul(std::mem::size_of::<f32>());
+        let total = engine_peak.saturating_add(caller_peak);
+        if total > max_scratch_bytes {
+            return Err(encode_error(
+                Path::new("resampler"),
+                format!(
+                    "resampler working set of {total} bytes exceeds the {max_scratch_bytes}-byte budget"
+                ),
+            ));
+        }
         let mut in_storage = Vec::new();
         in_storage.try_reserve_exact(in_len).map_err(|_| {
             encode_error(
@@ -383,12 +418,24 @@ impl StreamingResampler {
     /// the caller against its scratch budget before the stream is admitted.
     fn working_set_bytes(&self) -> usize {
         let f32_bytes = std::mem::size_of::<f32>();
+        // staging is bounded by one input block; the per-block output copy by
+        // one output block. Charge capacity plus those peaks.
         self.resampler
             .as_ref()
             .map_or(0, Fft::working_set_bytes)
-            .saturating_add(self.staging.capacity().saturating_mul(f32_bytes))
+            .saturating_add(
+                self.staging
+                    .capacity()
+                    .max(self.chunk_in.saturating_mul(self.channels))
+                    .saturating_mul(f32_bytes),
+            )
             .saturating_add(self.in_storage.capacity().saturating_mul(f32_bytes))
-            .saturating_add(self.out_storage.capacity().saturating_mul(f32_bytes))
+            .saturating_add(
+                self.out_storage
+                    .capacity()
+                    .saturating_mul(2)
+                    .saturating_mul(f32_bytes),
+            )
     }
 
     /// Appends full output frames to `out`, dropping the leading startup delay
@@ -452,7 +499,14 @@ impl StreamingResampler {
         let usable = written
             .saturating_mul(self.channels)
             .min(self.out_storage.len());
-        let raw = self.out_storage[..usable].to_vec();
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(usable).map_err(|_| {
+            encode_error(
+                Path::new("resampler"),
+                "cannot allocate resampler output copy",
+            )
+        })?;
+        raw.extend_from_slice(&self.out_storage[..usable]);
         self.emit(out, &raw, budget);
         Ok(())
     }
@@ -470,15 +524,26 @@ impl StreamingResampler {
                 "resampler requires a non-zero input block size",
             ));
         }
-        self.staging.extend_from_slice(samples);
         let block_samples = self.chunk_in.saturating_mul(self.channels);
         let mut out = Vec::new();
-        while self.staging.len() >= block_samples {
-            let rest = self.staging.split_off(block_samples);
-            let block = std::mem::replace(&mut self.staging, rest);
-            let copied = block_samples.min(self.in_storage.len());
-            self.in_storage[..copied].copy_from_slice(&block[..copied]);
-            self.process_block(self.chunk_in, u64::MAX, &mut out)?;
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let need = block_samples.saturating_sub(self.staging.len());
+            let take = need.min(rest.len());
+            self.staging.try_reserve(take).map_err(|_| {
+                encode_error(
+                    Path::new("resampler"),
+                    "cannot allocate resampler staging buffer",
+                )
+            })?;
+            self.staging.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.staging.len() == block_samples {
+                let copied = block_samples.min(self.in_storage.len());
+                self.in_storage[..copied].copy_from_slice(&self.staging[..copied]);
+                self.process_block(self.chunk_in, u64::MAX, &mut out)?;
+                self.staging.clear();
+            }
         }
         Ok(out)
     }
@@ -3119,15 +3184,9 @@ where
                 cancelled.store(true, Ordering::Release);
                 return Ok(());
             }
-            let created = StreamingResampler::new(usize::from(channels), rate, to_rate)?;
+            let created =
+                StreamingResampler::new(usize::from(channels), rate, to_rate, max_scratch_bytes)?;
             let resampler_bytes = created.working_set_bytes();
-            if resampler_bytes > max_scratch_bytes {
-                return Err(PipelineError::AudioFilterFailed {
-                    reason: format!(
-                        "resampler working set of {resampler_bytes} bytes exceeds the {max_scratch_bytes}-byte budget"
-                    ),
-                });
-            }
             resampler = Some(created);
             if run_filter {
                 let scratch = audio_filter
@@ -8133,7 +8192,7 @@ mod tests {
         // audio timeline beyond the whole-track resampler's exact frame count.
         let input_frames = 209_920_usize;
         let samples = vec![0.25_f32; input_frames.saturating_mul(2)];
-        let mut streaming = StreamingResampler::new(2, 44_100, 48_000)?;
+        let mut streaming = StreamingResampler::new(2, 44_100, 48_000, usize::MAX)?;
         let mut out = streaming.push(&samples)?;
         out.extend(streaming.finish()?);
         let expected = usize::try_from(
@@ -8180,7 +8239,7 @@ mod tests {
         to: u32,
         push_frames: &[usize],
     ) -> Result<Vec<f32>, PipelineError> {
-        let mut resampler = StreamingResampler::new(channels, from, to)?;
+        let mut resampler = StreamingResampler::new(channels, from, to, usize::MAX)?;
         let total_frames = samples.len() / channels.max(1);
         let mut out = Vec::new();
         let mut offset = 0_usize;
@@ -8204,7 +8263,7 @@ mod tests {
     fn resampling_same_rate_is_a_passthrough() -> Result<(), PipelineError> {
         let samples = ramp(2_000, 2);
         assert_eq!(resample_interleaved(&samples, 2, 48_000, 48_000)?, samples);
-        let mut streaming = StreamingResampler::new(2, 48_000, 48_000)?;
+        let mut streaming = StreamingResampler::new(2, 48_000, 48_000, usize::MAX)?;
         let mut out = streaming.push(&samples[..100])?;
         out.extend(streaming.push(&samples[100..])?);
         out.extend(streaming.finish()?);
@@ -8220,7 +8279,7 @@ mod tests {
                 Vec::<f32>::new(),
                 "empty whole-track input must stay empty"
             );
-            let mut streaming = StreamingResampler::new(channels, 44_100, 48_000)?;
+            let mut streaming = StreamingResampler::new(channels, 44_100, 48_000, usize::MAX)?;
             assert_eq!(streaming.push(&[])?, Vec::<f32>::new());
             assert_eq!(
                 streaming.finish()?,
@@ -8320,9 +8379,9 @@ mod tests {
         assert!(resample_interleaved(&[0.0], 0, 44_100, 48_000).is_err());
         assert!(resample_interleaved(&[0.0], 2, 0, 48_000).is_err());
         assert!(resample_interleaved(&[0.0], 2, 44_100, 0).is_err());
-        assert!(StreamingResampler::new(0, 44_100, 48_000).is_err());
-        assert!(StreamingResampler::new(2, 0, 48_000).is_err());
-        assert!(StreamingResampler::new(2, 44_100, 0).is_err());
+        assert!(StreamingResampler::new(0, 44_100, 48_000, usize::MAX).is_err());
+        assert!(StreamingResampler::new(2, 0, 48_000, usize::MAX).is_err());
+        assert!(StreamingResampler::new(2, 44_100, 0, usize::MAX).is_err());
     }
 
     #[test]

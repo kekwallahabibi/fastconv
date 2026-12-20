@@ -405,7 +405,7 @@ impl<T: Sample> Fft<T> {
             // caller-visible behaviour is unchanged apart from delay 0.
             let ratio = to as f64 / from as f64;
             let params = SincInterpolationParameters::default();
-            let engine = sinc::SincEngine::new(ratio, 1.0, &params, nbr_channels)?;
+            let engine = sinc::SincEngine::new(ratio, 1.0, &params, chunk_size, nbr_channels)?;
             let chunk_out = output_frames_for(chunk_size, ratio, 2)?;
             Ok(Self {
                 engine: FftEngine::Sinc(Box::new(engine)),
@@ -414,6 +414,44 @@ impl<T: Sample> Fft<T> {
                 out_max: chunk_out,
                 delay: 0,
             })
+        }
+    }
+
+    /// Upper bound on the bytes this resampler retains at peak for the given
+    /// parameters, computed without allocating so a caller can reject a
+    /// configuration before construction.
+    ///
+    /// # Errors
+    ///
+    /// Same zero/extreme-ratio validation as [`Self::new`].
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Audio sample rates are far below 2^53, where the f64 ratio conversion is exact for every practical rate pair"
+    )]
+    pub fn peak_bytes(
+        sample_rate_input: usize,
+        sample_rate_output: usize,
+        chunk_size: usize,
+        nbr_channels: usize,
+    ) -> Result<usize, Error> {
+        if sample_rate_input == 0 || sample_rate_output == 0 {
+            return Err(Error::InvalidSampleRate);
+        }
+        if nbr_channels == 0 || nbr_channels > MAX_CHANNELS {
+            return Err(Error::InvalidChannelCount);
+        }
+        if chunk_size == 0 {
+            return Err(Error::InvalidChunkSize);
+        }
+        let from = u64::try_from(sample_rate_input).map_err(|_| Error::InvalidSampleRate)?;
+        let to = u64::try_from(sample_rate_output).map_err(|_| Error::InvalidSampleRate)?;
+        if let Some((n_len, m_len)) = fft::choose_sizes(from, to, chunk_size) {
+            Ok(fft::wola_peak_bytes::<T>(n_len, m_len, nbr_channels))
+        } else {
+            let ratio = to as f64 / from as f64;
+            let params = SincInterpolationParameters::default();
+            let (_, radius) = sinc::kernel_layout(ratio, 1.0, &params)?;
+            Ok(sinc::peak_bytes::<T>(radius, chunk_size, nbr_channels))
         }
     }
 
@@ -524,6 +562,7 @@ impl<T: Sample> Async<T> {
             resample_ratio,
             max_resample_ratio_relative,
             parameters,
+            chunk_size,
             nbr_channels,
         )?;
         let out_max = output_frames_for(chunk_size, resample_ratio, 2)?;
@@ -536,7 +575,32 @@ impl<T: Sample> Async<T> {
 }
 
 impl<T: Sample> Async<T> {
-    /// Retained bytes of engine state and tables, for caller memory
+    /// Upper bound on the bytes this resampler retains at peak for the given
+    /// parameters, computed without allocating so a caller can reject a
+    /// configuration before construction.
+    ///
+    /// # Errors
+    ///
+    /// Same ratio/sinc validation as [`Self::new_sinc`].
+    pub fn peak_bytes(
+        resample_ratio: f64,
+        max_resample_ratio_relative: f64,
+        parameters: &SincInterpolationParameters,
+        chunk_size: usize,
+        nbr_channels: usize,
+    ) -> Result<usize, Error> {
+        if chunk_size == 0 {
+            return Err(Error::InvalidChunkSize);
+        }
+        if nbr_channels == 0 || nbr_channels > MAX_CHANNELS {
+            return Err(Error::InvalidChannelCount);
+        }
+        let (_, radius) =
+            sinc::kernel_layout(resample_ratio, max_resample_ratio_relative, parameters)?;
+        Ok(sinc::peak_bytes::<T>(radius, chunk_size, nbr_channels))
+    }
+
+    /// Retained bytes of engine state and tables at peak, for caller memory
     /// admission alongside the staging buffers.
     #[must_use]
     pub fn working_set_bytes(&self) -> usize {
@@ -683,6 +747,10 @@ pub(crate) fn append_input_frames<T: Sample>(
     Ok(())
 }
 
+/// Dead-prefix threshold before retained history is physically compacted.
+/// The prefix stays allocated until then, so memory bounds include it.
+pub(crate) const COMPACT_AFTER_ELEMENTS: usize = 1 << 16;
+
 /// Drops `frames` leading frames from retained interleaved history,
 /// advancing its absolute start position. Dropping advances a base
 /// offset into the retained buffer; the dead prefix is physically
@@ -697,7 +765,6 @@ pub(crate) fn prune_history<T: Sample>(
     channels: usize,
     keep_from: i64,
 ) {
-    const COMPACT_AFTER_ELEMENTS: usize = 1 << 16;
     if keep_from <= *hist_start {
         return;
     }

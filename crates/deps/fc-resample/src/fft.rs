@@ -21,6 +21,9 @@ const MAX_SEGMENT: usize = 32_768;
 /// Largest radix the butterfly stack buffer holds; plans reject any prime
 /// factor above it (the engine's sizes are 31-smooth by construction).
 const MAX_RADIX: usize = 32;
+/// Dead-prefix threshold before accumulator vectors are compacted. The prefix
+/// stays allocated until then, so memory bounds include it.
+const ACC_COMPACT_AFTER: usize = 16_384;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cx {
@@ -170,22 +173,6 @@ impl FftPlan {
             perm,
             stages,
         })
-    }
-
-    /// Retained bytes of the permutation and cached stage tables.
-    pub(crate) fn working_set_bytes(&self) -> usize {
-        use std::mem::size_of;
-        let mut total = self
-            .perm
-            .capacity()
-            .saturating_mul(size_of::<usize>())
-            .saturating_add(self.stages.capacity().saturating_mul(size_of::<Stage>()));
-        for stage in &self.stages {
-            total = total
-                .saturating_add(stage.twiddles.capacity().saturating_mul(size_of::<Cx>()))
-                .saturating_add(stage.dft.capacity().saturating_mul(size_of::<Cx>()));
-        }
-        total
     }
 }
 
@@ -470,6 +457,8 @@ pub(crate) struct WolaEngine<T> {
     fft_out: Vec<Cx>,
     spectrum_buf: Vec<Cx>,
     resized_buf: Vec<Cx>,
+    /// Upper bound on retained bytes at peak; see [`wola_peak_bytes`].
+    peak_bytes: usize,
 }
 
 impl<T: Sample> WolaEngine<T> {
@@ -536,6 +525,7 @@ impl<T: Sample> WolaEngine<T> {
             fft_out,
             spectrum_buf,
             resized_buf,
+            peak_bytes: wola_peak_bytes::<T>(n_len, m_len, channels),
         })
     }
 
@@ -545,31 +535,10 @@ impl<T: Sample> WolaEngine<T> {
         i64_to_usize(self.hop_in.saturating_mul(2).saturating_add(self.hop_out))
     }
 
-    /// Retained bytes of plans, windows and reused work buffers.
+    /// Retained bytes of plans, windows and reused work buffers at peak (an
+    /// upper bound, not the current capacity).
     pub(crate) fn working_set_bytes(&self) -> usize {
-        use std::mem::size_of;
-        let f64_bytes = size_of::<f64>();
-        let cx_bytes = size_of::<Cx>();
-        let mut total = self.history.capacity().saturating_mul(size_of::<T>());
-        total = total
-            .saturating_add(self.window_in.capacity().saturating_mul(f64_bytes))
-            .saturating_add(self.window_out.capacity().saturating_mul(f64_bytes))
-            .saturating_add(self.den_weights.capacity().saturating_mul(f64_bytes))
-            .saturating_add(self.denominator.capacity().saturating_mul(f64_bytes))
-            .saturating_add(
-                self.numerator
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<f64>>()),
-            )
-            .saturating_add(self.fft_out.capacity().saturating_mul(cx_bytes))
-            .saturating_add(self.spectrum_buf.capacity().saturating_mul(cx_bytes))
-            .saturating_add(self.resized_buf.capacity().saturating_mul(cx_bytes));
-        for acc in &self.numerator {
-            total = total.saturating_add(acc.capacity().saturating_mul(f64_bytes));
-        }
-        total
-            .saturating_add(self.plan_fwd.working_set_bytes())
-            .saturating_add(self.plan_inv.working_set_bytes())
+        self.peak_bytes
     }
 
     pub(crate) fn process(
@@ -650,10 +619,10 @@ impl<T: Sample> WolaEngine<T> {
         self.extend_accumulators(y_end)?;
         let scale = self.m_len as f64 / self.n_len as f64;
         for channel in 0..self.channels {
+            self.spectrum_buf.clear();
             self.spectrum_buf
                 .try_reserve(self.n_len)
                 .map_err(|_| Error::AllocationFailed)?;
-            self.spectrum_buf.clear();
             self.spectrum_buf.resize(self.n_len, Cx::ZERO);
             for i in 0..self.n_len {
                 let pos = centre_in
@@ -666,10 +635,10 @@ impl<T: Sample> WolaEngine<T> {
                 };
             }
             fft_into(&self.spectrum_buf, &self.plan_fwd, &mut self.fft_out)?;
+            self.resized_buf.clear();
             self.resized_buf
                 .try_reserve(self.m_len)
                 .map_err(|_| Error::AllocationFailed)?;
-            self.resized_buf.clear();
             self.resized_buf.resize(self.m_len, Cx::ZERO);
             let half = self.n_len.min(self.m_len) / 2;
             self.resized_buf[..half].copy_from_slice(&self.fft_out[..half]);
@@ -763,7 +732,6 @@ impl<T: Sample> WolaEngine<T> {
     }
 
     fn prune_accumulators(&mut self) {
-        const COMPACT_AFTER: usize = 16_384;
         let drop = i64_to_usize(self.emitted_y.saturating_sub(self.acc_start_y));
         if drop == 0 {
             return;
@@ -773,7 +741,7 @@ impl<T: Sample> WolaEngine<T> {
         // drain cost amortised linear in the emitted frames.
         self.acc_base = self.acc_base.saturating_add(drop);
         self.acc_start_y = self.emitted_y;
-        if self.acc_base < COMPACT_AFTER {
+        if self.acc_base < ACC_COMPACT_AFTER {
             return;
         }
         let mut count = self.acc_base.min(self.denominator.len());
@@ -808,6 +776,49 @@ impl<T: Sample> WolaEngine<T> {
             keep_from,
         );
     }
+}
+
+/// Upper bound on the bytes a WOLA engine retains at peak: interleaved
+/// history plus its compaction prefix, denominator and per-channel
+/// accumulators plus their compaction prefix, windows, FFT plans and reused
+/// transform scratch.
+pub(crate) fn wola_peak_bytes<T: Sample>(n_len: usize, m_len: usize, channels: usize) -> usize {
+    use std::mem::size_of;
+    let hop_in = n_len / 2;
+    let hop_out = m_len / 2;
+    // History retention is bounded by two hops plus the dead prefix; the
+    // accumulators by a few hops plus their own prefix.
+    let history_frames = hop_in
+        .saturating_mul(2)
+        .saturating_add(super::COMPACT_AFTER_ELEMENTS);
+    let acc_frames = hop_out.saturating_mul(4).saturating_add(ACC_COMPACT_AFTER);
+    // Per plan: permutation (n usize) + twiddles (at most 2n complex taps)
+    // + radix DFT matrices (radices are <= 32 and their squares sum to a
+    // small constant, bounded here by 16k taps).
+    let plan_bytes = |n: usize| {
+        n.saturating_mul(size_of::<usize>())
+            .saturating_add(n.saturating_mul(2).saturating_mul(size_of::<Cx>()))
+            .saturating_add(16_384_usize.saturating_mul(size_of::<Cx>()))
+    };
+    history_frames
+        .saturating_mul(channels)
+        .saturating_mul(size_of::<T>())
+        .saturating_add(
+            acc_frames
+                .saturating_mul(channels)
+                .saturating_add(channels)
+                .saturating_mul(size_of::<f64>()),
+        )
+        .saturating_add(channels.saturating_mul(size_of::<Vec<f64>>()))
+        .saturating_add(n_len.saturating_add(m_len).saturating_mul(size_of::<f64>()))
+        .saturating_add(plan_bytes(n_len))
+        .saturating_add(plan_bytes(m_len))
+        .saturating_add(
+            n_len
+                .saturating_add(m_len)
+                .saturating_mul(2)
+                .saturating_mul(size_of::<Cx>()),
+        )
 }
 
 #[cfg(test)]
