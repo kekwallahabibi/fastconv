@@ -19,6 +19,7 @@
 | `apps/linux-cosmic` | `R-MEM-03,07`, `R-CORE-03`, `R-IO-02`, `R-COSMIC-01..03`, `R-BUILD-01,03,05` |
 | `apps/android` | `R-CORE-01,03..04`, `R-CODEC-01`, `R-IO-03..04`, `R-GPU-04`, `R-ANDROID-01..06`, `R-BUILD-02..05` |
 | `xtask`, `.github`, `**/Cargo.toml` | `R-MEM-07`, `R-IO-03`, `R-CLI-01`, `R-BUILD-01..05` |
+| *any path changed during `$babysit`* | `R-PROC-01` |
 
 ---
 
@@ -284,3 +285,12 @@
 - **Rule:** When fixing a shared invariant or UI guard, sweep all sibling workspaces (`Convert`/`Frames`/`Stack`) and sibling crates in one commit; run target/feature-gated `clippy` (`--target aarch64-linux-android --features all-codecs,mediacodec`, `--features nvenc`) and `cargo fmt --all -- --check`; commit local changes before `$open-code-review current branch` and push fix commits *before* resolving review threads; verify clean committed SHA before `STATE.md` benchmarks.
 - **Prevents:** Partial fixes leaving `Frames`/`Stack` broken, stale-HEAD re-reviews, and `BENCHMARK_DRIFT`.
 - **Provenance:** `[CR]` PR #7, #10, #18, #30, #80, #84, #87, #109; `[MS]` PR #83; `[OCR]` Babysit/OCR audits; `[Verifier]` `dep-gif-fc-gif`.
+
+---
+
+## 11. Review-to-Rule Capture (`R-PROC-01`)
+
+### `R-PROC-01`: Every confirmed `$babysit` issue becomes a durable rule
+- **Rule:** Whenever an issue is confirmed at any stage of `$babysit` (self-review/OCR, CodeRabbit, CI, merge conflict, or a post-merge regression), fold it back into this file before handback: extend the matching `R-*` section with the failure mode and its concrete prevention, or add a new rule/section when none fits, and update the Quick Lookup table if the rule covers a new path or subsystem. Cite the PR in its **Provenance** line. Only genuinely non-generalizable style nits may be left out, and then they are listed as deliberately ignored in the PR report with a one-sentence reason.
+- **Prevents:** The same defect being re-litigated in every later PR because a reviewer caught it once but the lesson lived only in a closed thread.
+- **Provenance:** Operator directive (2026-12-20) after PR #112; complements `R-BUILD-05` review hygiene.
