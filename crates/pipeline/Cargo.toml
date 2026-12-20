@@ -107,7 +107,7 @@ zenavif = { workspace = true, optional = true }
 fc-avif-parse = { workspace = true, optional = true }
 zenwebp.workspace = true
 fc-jpeg-dec.workspace = true
-yuv.workspace = true
+fc-yuv.workspace = true
 
 [lints.rust]
 # Default builds enforce `#![forbid(unsafe_code)]` via `src/lib.rs`.

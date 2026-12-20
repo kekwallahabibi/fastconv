@@ -787,7 +787,7 @@ impl SerialCodec {
                 {
                     return Err(encode_error(path, "MJPEG source plane is too small"));
                 }
-                let image = yuv::YuvPlanarImage {
+                let image = fc_yuv::YuvPlanarImage {
                     y_plane: frame.y.as_slice(),
                     y_stride: u32::try_from(w)
                         .map_err(|_| encode_error(path, "MJPEG luma stride exceeds u32"))?,
@@ -802,7 +802,7 @@ impl SerialCodec {
                 };
                 rgb.fill(0_u8);
                 let (range, matrix) = mjpeg_color(path, frame.color)?;
-                yuv::yuv420_to_rgb(
+                fc_yuv::yuv420_to_rgb(
                     &image,
                     &mut rgb[..rgb_len],
                     u32::try_from(w.saturating_mul(3))

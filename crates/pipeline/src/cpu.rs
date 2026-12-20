@@ -20,15 +20,16 @@ use fc_tiff::encoder::{
 };
 #[cfg(feature = "img-tiff")]
 use fc_tiff::tags::{ExtraSamples, Predictor, Tag};
+use fc_yuv::{
+    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
+    rgb_to_yuv444, rgba_to_yuv444,
+};
 #[cfg(feature = "img-jxl")]
 use jixel::{
     EncodeConfig, EncodeError as JixelEncodeError, Speed, distance_from_quality, encode_image,
     encode_image_gray, encode_image_gray_alpha, encode_image_with_alpha,
 };
-use yuv::{
-    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
-    rgb_to_yuv444, rgba_to_yuv444,
-};
+
 use zenwebp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
 
 use crate::PipelineError;
@@ -1372,7 +1373,7 @@ struct SimdJpegBuffer<'a> {
     y: std::cell::RefCell<Vec<u8>>,
     u: std::cell::RefCell<Vec<u8>>,
     v: std::cell::RefCell<Vec<u8>>,
-    error: std::cell::RefCell<Option<yuv::YuvError>>,
+    error: std::cell::RefCell<Option<fc_yuv::YuvError>>,
 }
 
 impl SimdJpegBuffer<'_> {
