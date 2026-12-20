@@ -1371,12 +1371,20 @@ impl AvifParser<'_> {
         }
         let mut iloc_items = Vec::new();
         if let Some(iloc) = self.find_child(meta, 4, *b"iloc")? {
-            iloc_items = parse_iloc(self.content_of(&iloc.content))?;
+            iloc_items = parse_iloc(self.content_of(&iloc.content), self.peak_limit)?;
         }
-        // Merge: iloc order first (it carries the extents), then any
-        // infe-only items, enriching matches with infe type/hidden flags.
         // Index the infe records once so the merge stays linear instead of
-        // rescanning the list per iloc item.
+        // rescanning the list per iloc item. Charge both lookups before
+        // reserving them.
+        let lookup_entries = infe_items
+            .len()
+            .saturating_add(iloc_items.len())
+            .saturating_add(infe_items.len());
+        let lookup_bytes = u64::try_from(lookup_entries)
+            .unwrap_or(u64::MAX)
+            .checked_mul(16)
+            .ok_or_else(|| Error::resource("item lookup index size overflow"))?;
+        charge_peak(self.peak_limit, lookup_bytes, "item lookup indexes")?;
         let mut infe_by_id: HashMap<u32, &ItemInfo> = HashMap::new();
         infe_by_id
             .try_reserve(infe_items.len())
@@ -1416,10 +1424,19 @@ impl AvifParser<'_> {
                     .push(parse_property(self, &raw_box, self.peak_limit)?);
             }
         }
+        let mut association_entries: u64 = 0;
         for raw in self.children(iprp, 0)? {
             let raw_box = raw?;
             if raw_box.kind == *b"ipma" {
                 for (item_id, indexes) in parse_ipma(self.content_of(&raw_box.content))? {
+                    association_entries = association_entries
+                        .checked_add(u64::try_from(indexes.len()).unwrap_or(u64::MAX))
+                        .ok_or_else(|| Error::resource("ipma association count overflow"))?;
+                    charge_peak(
+                        self.peak_limit,
+                        association_entries.saturating_mul(4),
+                        "ipma associations",
+                    )?;
                     if !index.associations.contains_key(&item_id)
                         && index.associations.len() >= MAX_ITEMS
                     {
@@ -2222,7 +2239,7 @@ fn parse_ipma(payload: &[u8]) -> Result<Vec<(u32, Vec<u32>)>> {
 }
 
 /// Parses `iloc` versions 0, 1 and 2 into merged item records.
-fn parse_iloc(payload: &[u8]) -> Result<Vec<ItemInfo>> {
+fn parse_iloc(payload: &[u8], peak: Option<u64>) -> Result<Vec<ItemInfo>> {
     let (version, _, rest) = full_box(payload)?;
     if version > 2 {
         return Err(Error::unsupported("iloc version is not 0..=2"));
@@ -2250,6 +2267,11 @@ fn parse_iloc(payload: &[u8]) -> Result<Vec<ItemInfo>> {
         return Err(Error::resource("iloc declares too many items"));
     }
     let mut items = Vec::new();
+    let item_bytes = u64::try_from(entry_count)
+        .unwrap_or(u64::MAX)
+        .checked_mul(u64::try_from(std::mem::size_of::<ItemInfo>()).unwrap_or(u64::MAX))
+        .ok_or_else(|| Error::resource("iloc item table size overflow"))?;
+    charge_peak(peak, item_bytes, "iloc item table")?;
     items
         .try_reserve_exact(entry_count)
         .map_err(|_| Error::resource("iloc item allocation failed"))?;
@@ -2271,6 +2293,11 @@ fn parse_iloc(payload: &[u8]) -> Result<Vec<ItemInfo>> {
             return Err(Error::resource("iloc declares too many extents"));
         }
         let mut extents = Vec::new();
+        let extent_bytes = u64::try_from(extent_count)
+            .unwrap_or(u64::MAX)
+            .checked_mul(u64::try_from(std::mem::size_of::<Extent>()).unwrap_or(u64::MAX))
+            .ok_or_else(|| Error::resource("iloc extent table size overflow"))?;
+        charge_peak(peak, extent_bytes, "iloc extent table")?;
         extents
             .try_reserve_exact(extent_count)
             .map_err(|_| Error::resource("iloc extent allocation failed"))?;
