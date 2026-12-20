@@ -32,7 +32,7 @@
 
 ## Subsystem & Review-Prevention Rules
 
-Before editing any subsystem and again before PR handoff, read the matching `R-*` sections in [`RULES.md`](RULES.md) (via its Quick Lookup table). `RULES.md` distills recurring defects caught across CodeRabbit, Macroscope, agent OCR, and Phase-B Behavioral Verifiers across PRs #1–#110.
+Before editing any subsystem and again before PR handoff, read the matching `R-*` sections in [`RULES.md`](RULES.md) (via its Quick Lookup table). `RULES.md` distills recurring defects caught across CodeRabbit, Macroscope, agent OCR, and Phase-B Behavioral Verifiers across PRs #1–#110. Every issue confirmed during `$babysit` must also be folded back into `RULES.md` as a rule (or an extension of one) before handback, per `R-PROC-01`.
 
 ## Git workflow
 

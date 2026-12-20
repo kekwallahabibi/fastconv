@@ -92,8 +92,8 @@ fn encode_error(path: &Path, reason: impl Into<String>) -> PipelineError {
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn parse_config() -> zenavif_parse::DecodeConfig {
-    zenavif_parse::DecodeConfig::default()
+fn parse_config() -> fc_avif_parse::DecodeConfig {
+    fc_avif_parse::DecodeConfig::default()
         .lenient(true)
         .with_peak_memory_limit(ANIM_MEMORY_LIMIT)
         .with_total_megapixels_limit(128)
@@ -113,19 +113,16 @@ fn decoder_settings() -> Rav1dSettings {
 #[cfg(feature = "img-avif-dec")]
 pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, PipelineError> {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    let parser = zenavif_parse::AvifParser::from_bytes_with_config(
-        &bytes,
-        &parse_config(),
-        &zenavif_parse::Unstoppable,
-    )
-    .map_err(|err| decode_error(path, format!("invalid AVIF container: {err}")))?;
+    let parser = fc_avif_parse::AvifParser::from_bytes_with_config(&bytes, &parse_config())
+        .map_err(|err| decode_error(path, format!("invalid AVIF container: {err}")))?;
     let (width, height) = primary_dimensions(&bytes).unwrap_or_else(|| {
         if let Some(grid) = parser.grid_config() {
             (grid.output_width, grid.output_height)
         } else {
-            parser.primary_metadata().map_or((0, 0), |meta| {
-                (meta.max_frame_width.get(), meta.max_frame_height.get())
-            })
+            match parser.primary_metadata() {
+                Ok(meta) => (meta.max_frame_width.get(), meta.max_frame_height.get()),
+                Err(_) => (0, 0),
+            }
         }
     });
     if width == 0 || height == 0 {
@@ -155,12 +152,17 @@ pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
             }
             (durations, info.has_alpha)
         }
+        None if parser.has_animation_track() => {
+            return Err(decode_error(
+                path,
+                "animated AVIF timing table could not be resolved",
+            ));
+        }
         None => (
             vec![100_000_u64],
             parser
-                .alpha_metadata()
-                .transpose()
-                .is_ok_and(|alpha| alpha.is_some()),
+                .has_alpha_item()
+                .map_err(|err| decode_error(path, format!("invalid AVIF alpha item: {err}")))?,
         ),
     };
     Ok(animation_media(width, height, VideoCodec::Avif, &durations))
@@ -680,13 +682,15 @@ where
     F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
 {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    let parser = zenavif_parse::AvifParser::from_bytes_with_config(
-        &bytes,
-        &parse_config(),
-        &zenavif_parse::Unstoppable,
-    )
-    .map_err(|err| decode_error(path, format!("invalid AVIF container: {err}")))?;
+    let parser = fc_avif_parse::AvifParser::from_bytes_with_config(&bytes, &parse_config())
+        .map_err(|err| decode_error(path, format!("invalid AVIF container: {err}")))?;
     let animated = parser.animation_info().is_some();
+    if !animated && parser.has_animation_track() {
+        return Err(decode_error(
+            path,
+            "animated AVIF timing table could not be resolved",
+        ));
+    }
     let (width, height, has_alpha) = if animated {
         let info = parser
             .animation_info()
@@ -700,9 +704,8 @@ where
         let (width, height) = primary_dimensions(&bytes)
             .ok_or_else(|| decode_error(path, "still AVIF has no readable image dimensions"))?;
         let alpha = parser
-            .alpha_metadata()
-            .transpose()
-            .is_ok_and(|alpha| alpha.is_some());
+            .has_alpha_item()
+            .map_err(|err| decode_error(path, format!("invalid AVIF alpha item: {err}")))?;
         (width, height, alpha)
     };
     if width == 0 || height == 0 {
@@ -756,7 +759,7 @@ where
                 ));
             }
             let primary = color_decoder
-                .decode(&frame.data)
+                .decode(frame.data)
                 .map_err(|err| decode_error(path, format!("AV1 frame decode failed: {err}")))?
                 .or_else(|| next_frame(&mut color_decoder, path).ok().flatten())
                 .ok_or_else(|| decode_error(path, "AV1 decoder produced no frame"))?;
@@ -807,10 +810,9 @@ where
             .map_err(|err| decode_error(path, format!("invalid AVIF primary item: {err}")))?;
         let alpha_data = parser
             .alpha_data()
-            .transpose()
             .map_err(|err| decode_error(path, format!("invalid AVIF alpha item: {err}")))?;
         let primary = color_decoder
-            .decode(&data)
+            .decode(data)
             .map_err(|err| decode_error(path, format!("AV1 decode failed: {err}")))?
             .or_else(|| next_frame(&mut color_decoder, path).ok().flatten())
             .ok_or_else(|| decode_error(path, "AV1 decoder produced no still frame"))?;
@@ -854,7 +856,7 @@ where
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn info_frame_width(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, PipelineError> {
+fn info_frame_width(parser: &fc_avif_parse::AvifParser<'_>) -> Result<u32, PipelineError> {
     if let Some(grid) = parser.grid_config() {
         return Ok(grid.output_width);
     }
@@ -870,7 +872,7 @@ fn info_frame_width(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, Pipel
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn info_frame_height(parser: &zenavif_parse::AvifParser<'_>) -> Result<u32, PipelineError> {
+fn info_frame_height(parser: &fc_avif_parse::AvifParser<'_>) -> Result<u32, PipelineError> {
     if let Some(grid) = parser.grid_config() {
         return Ok(grid.output_height);
     }

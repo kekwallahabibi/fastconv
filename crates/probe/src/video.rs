@@ -2131,7 +2131,7 @@ const ALPHA_AUX_URNS: [&[u8]; 2] = [
 /// Reads the ISO/IEC 23008-12 §7.5.3.1 loop indicator and the alpha auxiliary
 /// track shared by animated AVIF and HEIC. A version-1 `elst` with a finite
 /// track duration means a finite repeat count; absent edit lists play once.
-/// `zenavif-parse` derives `loop_count == 0` from the repeat flag alone, so the
+/// `fc-avif-parse` derives `loop_count == 0` from the repeat flag alone, so the
 /// track/edit durations must be read before concluding that playback is
 /// infinite: a finite `--loop N` AVIF also sets that repeat flag.
 #[allow(
@@ -2563,7 +2563,7 @@ fn probe_jxl_video(
 /// AVIF dimensions come from the primary item, or from the derived grid when
 /// the image is tiled.
 #[cfg(feature = "img-avif")]
-fn avif_dimensions(parser: &zenavif_parse::AvifParser<'_>) -> Result<(u32, u32), String> {
+fn avif_dimensions(parser: &fc_avif_parse::AvifParser<'_>) -> Result<(u32, u32), String> {
     if let Some(grid) = parser.grid_config() {
         return Ok((grid.output_width, grid.output_height));
     }
@@ -2581,16 +2581,12 @@ fn probe_avif_video(
     file_len: u64,
 ) -> Result<Vec<VideoStreamInfo>, ProbeError> {
     let bytes = read_bounded_file(path, file, file_len, "AVIF")?;
-    let config = zenavif_parse::DecodeConfig::default()
+    let config = fc_avif_parse::DecodeConfig::default()
         .lenient(true)
         .with_peak_memory_limit(ANIMATION_PROBE_BYTE_LIMIT)
         .with_total_megapixels_limit(128);
-    let parser = zenavif_parse::AvifParser::from_bytes_with_config(
-        &bytes,
-        &config,
-        &zenavif_parse::Unstoppable,
-    )
-    .map_err(|err| invalid_video(path, format!("invalid AVIF container: {err}")))?;
+    let parser = fc_avif_parse::AvifParser::from_bytes_with_config(&bytes, &config)
+        .map_err(|err| invalid_video(path, format!("invalid AVIF container: {err}")))?;
 
     let (width, height) = avif_dimensions(&parser).map_err(|reason| invalid_video(path, reason))?;
     validate_animation_dimensions(path, "AVIF", width, height)?;
@@ -2609,10 +2605,14 @@ fn probe_avif_video(
         let (loop_count, aux_alpha) =
             isobmff_loop_and_alpha(&bytes, Some(animation.loop_count), None);
         (loop_count, total, animation.has_alpha || aux_alpha)
+    } else if parser.has_animation_track() {
+        return Err(invalid_video(
+            path,
+            "animated AVIF timing table could not be resolved",
+        ));
     } else {
         let alpha = parser
             .alpha_metadata()
-            .transpose()
             .map_err(|err| invalid_video(path, format!("invalid AVIF alpha item: {err}")))?
             .is_some();
         (AnimationLoop::Infinite, 100_u64, alpha)
@@ -4591,7 +4591,7 @@ mod tests {
     }
 
     /// A repeating `elst` with a finite `tkhd` duration, as fastconv writes for
-    /// `--loop 3`: the repeat flag alone makes `zenavif-parse` report loop 0.
+    /// `--loop 3`: the repeat flag alone makes `fc-avif-parse` report loop 0.
     fn repeating_edit_moov(track_duration: u32, media_duration: u32) -> Vec<u8> {
         // Full-box prefix (version + flags) is followed by creation,
         // modification, track id and reserved words; `tkhd` duration sits at

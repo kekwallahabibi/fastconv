@@ -126,7 +126,7 @@ fn avif_sequence_roundtrip() -> Result<(), PipelineError> {
         path: path.clone(),
         source,
     })?;
-    assert!(zenavif_parse::AvifParser::from_bytes(&bytes).is_ok());
+    assert!(fc_avif_parse::AvifParser::from_bytes(&bytes).is_ok());
     assert_eq!(
         crate::isobmff_seq::read_loop_count(&bytes),
         AnimationLoop::Times(NonZeroU16::new(2).unwrap_or(NonZeroU16::MIN))

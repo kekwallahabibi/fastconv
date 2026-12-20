@@ -1225,6 +1225,7 @@ dependencies = [
  "cudarc",
  "fastconv-domain",
  "fc-avif-mux",
+ "fc-avif-parse",
  "fc-gif",
  "fc-ico",
  "fc-jpeg-dec",
@@ -1252,7 +1253,6 @@ dependencies = [
  "vorbis-enc",
  "yuv",
  "zenavif",
- "zenavif-parse",
  "zenwebp",
 ]
 
@@ -1262,6 +1262,7 @@ version = "0.1.0"
 dependencies = [
  "containr",
  "fastconv-domain",
+ "fc-avif-parse",
  "fc-gif",
  "fc-ico",
  "fc-jpeg-dec",
@@ -1272,7 +1273,6 @@ dependencies = [
  "opus-pure",
  "rusty_aac",
  "symphonia",
- "zenavif-parse",
 ]
 
 [[package]]
@@ -1283,6 +1283,10 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fc-avif-mux"
+version = "0.1.0"
+
+[[package]]
+name = "fc-avif-parse"
 version = "0.1.0"
 
 [[package]]
