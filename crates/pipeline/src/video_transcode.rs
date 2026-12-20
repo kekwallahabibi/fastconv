@@ -417,7 +417,9 @@ impl StreamingResampler {
             out_storage,
             total_in_frames: 0,
             emitted_out_frames: 0,
-            max_output_samples: max_scratch_bytes.saturating_sub(total),
+            max_output_samples: max_scratch_bytes
+                .saturating_sub(total)
+                .saturating_div(std::mem::size_of::<f32>()),
         })
     }
 
@@ -443,6 +445,9 @@ impl StreamingResampler {
                     .saturating_mul(2)
                     .saturating_mul(f32_bytes),
             )
+            // One channel-remix output block; audio channel counts are
+            // validated to 1..=8 in the domain.
+            .saturating_add(self.chunk_out.saturating_mul(8).saturating_mul(f32_bytes))
     }
 
     /// Appends full output frames to `out`, dropping the leading startup delay
@@ -3343,10 +3348,13 @@ where
                 "filtered audio exceeds the 512 MiB per-file limit",
             ));
         }
-        let slice_samples = resampler
-            .chunk_in
-            .max(1)
-            .saturating_mul(usize::from(channels));
+        // Same-rate passthrough has no engine block; keep multi-frame pieces.
+        let slice_frames = if resampler.chunk_in == 0 {
+            AUDIO_PCM_CHUNK_FRAMES
+        } else {
+            resampler.chunk_in
+        };
+        let slice_samples = slice_frames.max(1).saturating_mul(usize::from(channels));
         for piece in input.chunks(slice_samples.max(1)) {
             let encoded_chunk = resampler.push(piece)?;
             if encoded_chunk.is_empty() {
@@ -3413,7 +3421,12 @@ where
                 let to_channels = target_channels.ok_or_else(|| {
                     encode_error(path, "audio channel layout was not initialized")
                 })?;
-                let slice_samples = resampler.chunk_in.max(1).saturating_mul(from_channels);
+                let slice_frames = if resampler.chunk_in == 0 {
+                    AUDIO_PCM_CHUNK_FRAMES
+                } else {
+                    resampler.chunk_in
+                };
+                let slice_samples = slice_frames.max(1).saturating_mul(from_channels);
                 for piece in filter_scratch.chunks(slice_samples.max(1)) {
                     let tail = resampler.push(piece)?;
                     if tail.is_empty() {
@@ -8245,6 +8258,25 @@ mod tests {
             .saturating_mul(2);
         assert_eq!(out.len(), usize::try_from(expected).unwrap_or(usize::MAX));
         assert!(out.iter().any(|sample| sample.abs() > 0.01));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_resampler_rejects_output_above_the_scratch_remainder() -> Result<(), PipelineError>
+    {
+        let channels = 2_usize;
+        // Size a budget just above the admitted working set, then push several
+        // blocks: the accumulated output must be rejected before reservation
+        // instead of overshooting the remaining byte budget.
+        let probe = StreamingResampler::new(channels, 44_100, 48_000, usize::MAX)?;
+        let block = probe.chunk_in.max(1);
+        let budget = probe
+            .working_set_bytes()
+            .saturating_add(block.saturating_mul(channels).saturating_mul(4));
+        drop(probe);
+        let mut streaming = StreamingResampler::new(channels, 44_100, 48_000, budget)?;
+        let samples = vec![0.25_f32; block.saturating_mul(4).saturating_mul(channels)];
+        assert!(streaming.push(&samples).is_err());
         Ok(())
     }
 

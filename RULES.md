@@ -56,9 +56,9 @@
 - **Provenance:** `[CR]` PR #6, #10, #13, #17, #44–#45, #57, #86 (`ffi/lib.rs`); `[OCR]` `cpu.rs`, `remux.rs`, `audio.rs` (2026-12-03/05 audits).
 
 ### `R-MEM-07`: No $O(N^2)$ loops, capacity-dropping clones, or `reserve`-vs-`len` bugs
-- **Rule:** Ban `Vec::drain(..n)` front pops, per-item linear scans (keys/boxes/packets/selection/paths), full `ContainerPacket` clones for timestamps, and `vec![Vec::with_capacity(n); k]`. Compute `vec.reserve(target.saturating_sub(vec.len()))`, truncate reusable scratch planes on resolution shrink, and check queue capacity before inserting into `seen`. Index ids in a budgeted `HashMap`/`HashSet` before merging two lists instead of rescanning the merged list per entry.
+- **Rule:** Ban `Vec::drain(..n)` front pops, per-item linear scans (keys/boxes/packets/selection/paths), full `ContainerPacket` clones for timestamps, and `vec![Vec::with_capacity(n); k]`. Compute `vec.reserve(target.saturating_sub(vec.len()))`, truncate reusable scratch planes on resolution shrink, and check queue capacity before inserting into `seen`. Index ids in a budgeted `HashMap`/`HashSet` before merging two lists instead of rescanning the merged list per entry. Keep byte and element/sample units explicit: never compare a byte remainder against a sample count, and convert once at the boundary.
 - **Prevents:** $O(N^2)$ MCP JSON key scans, stale trailing pixels on resolution shrink, capacity loss on planes `1..N`, and quadratic item/infe merges.
-- **Provenance:** `[CR]` PR #6–#7, #10, #13, #15, #29, #33–#34, #37, #42, #52, #68, #96 (`fc-ogg`), #98 (`xtask/json.rs`), #112 (`fc-avif-parse`); `[MS]` PR #83; `[OCR]` PR #52.
+- **Provenance:** `[CR]` PR #6–#7, #10, #13, #15, #29, #33–#34, #37, #42, #52, #68, #96 (`fc-ogg`), #98 (`xtask/json.rs`), #112 (`fc-avif-parse`), #115 (`video_transcode.rs`); `[MS]` PR #83; `[OCR]` PR #52.
 
 ---
 
