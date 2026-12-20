@@ -1509,20 +1509,27 @@ impl AvifParser<'_> {
                         return Err(Error::resource("ipma carries too many items"));
                     }
                     budget.charge(entry_bytes, "ipma item keys")?;
+                    index
+                        .associations
+                        .try_reserve(1)
+                        .map_err(|_| Error::resource("ipma item allocation failed"))?;
                 }
-                // `parse_ipma` already charged the source payload; the copy
-                // into the retained map is charged here and the source
-                // charge is released once `extend` has consumed it.
-                let payload_bytes = u64::try_from(indexes.len())
+                // `parse_ipma` already charged the source payload. Charge the
+                // retained destination capacity (reserved exactly below) and
+                // release the source charge once `extend` has consumed it.
+                let destination = index.associations.entry(item_id).or_default();
+                let needed = destination.len().saturating_add(indexes.len());
+                let growth = needed.saturating_sub(destination.capacity());
+                let growth_bytes = u64::try_from(growth).unwrap_or(u64::MAX).saturating_mul(4);
+                budget.charge(growth_bytes, "ipma destinations")?;
+                destination
+                    .try_reserve_exact(indexes.len())
+                    .map_err(|_| Error::resource("ipma association allocation failed"))?;
+                let source_bytes = u64::try_from(indexes.len())
                     .unwrap_or(u64::MAX)
                     .saturating_mul(4);
-                budget.charge(payload_bytes, "ipma destinations")?;
-                let destination = index.associations.entry(item_id).or_default();
-                destination
-                    .try_reserve(indexes.len())
-                    .map_err(|_| Error::resource("ipma association allocation failed"))?;
                 destination.extend(indexes);
-                budget.release(payload_bytes);
+                budget.release(source_bytes);
             }
             // The outer entry vector is gone now; its payloads moved into
             // the association map and stay charged.
