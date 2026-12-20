@@ -303,8 +303,10 @@ struct StreamingResampler {
     out_storage: Vec<f32>,
     total_in_frames: u64,
     emitted_out_frames: u64,
-    /// Hard cap on the output accumulated by one `push`, in samples, so the
-    /// transient output vector can never exceed the scratch budget.
+    /// Hard cap on the output accumulated by one `push`, in samples: the
+    /// scratch budget left after the engine and staging buffers are admitted.
+    /// `push` reserves exactly its predicted output and rejects anything above
+    /// this, so the transient output never pushes the stream past the budget.
     max_output_samples: usize,
 }
 
@@ -335,7 +337,7 @@ impl StreamingResampler {
                 out_storage: Vec::new(),
                 total_in_frames: 0,
                 emitted_out_frames: 0,
-                max_output_samples: usize::MAX,
+                max_output_samples: 0,
             });
         }
         let from = usize::try_from(from_rate).unwrap_or(usize::MAX);
@@ -415,7 +417,7 @@ impl StreamingResampler {
             out_storage,
             total_in_frames: 0,
             emitted_out_frames: 0,
-            max_output_samples: max_scratch_bytes / std::mem::size_of::<f32>(),
+            max_output_samples: max_scratch_bytes.saturating_sub(total),
         })
     }
 
@@ -445,7 +447,13 @@ impl StreamingResampler {
 
     /// Appends full output frames to `out`, dropping the leading startup delay
     /// and never exceeding `budget` total emitted frames.
-    fn emit(&mut self, out: &mut Vec<f32>, raw: &[f32], budget: u64) -> Result<(), PipelineError> {
+    fn emit(
+        &mut self,
+        out: &mut Vec<f32>,
+        raw: &[f32],
+        budget: u64,
+        limit: usize,
+    ) -> Result<(), PipelineError> {
         let channels = self.channels.max(1);
         for frame in raw.chunks(channels) {
             if self.skip_remaining > 0 {
@@ -455,7 +463,7 @@ impl StreamingResampler {
             if self.emitted_out_frames >= budget {
                 break;
             }
-            if out.len().saturating_add(frame.len()) > self.max_output_samples {
+            if out.len().saturating_add(frame.len()) > limit {
                 return Err(encode_error(
                     Path::new("resampler"),
                     "resampled audio chunk exceeds the scratch budget",
@@ -474,6 +482,7 @@ impl StreamingResampler {
         valid_frames: usize,
         budget: u64,
         out: &mut Vec<f32>,
+        limit: usize,
     ) -> Result<(), PipelineError> {
         let input = InterleavedOwned::new_from(
             std::mem::take(&mut self.in_storage),
@@ -519,7 +528,7 @@ impl StreamingResampler {
             )
         })?;
         raw.extend_from_slice(&self.out_storage[..usable]);
-        self.emit(out, &raw, budget)?;
+        self.emit(out, &raw, budget, limit)?;
         Ok(())
     }
 
@@ -546,6 +555,30 @@ impl StreamingResampler {
                 )
             })?;
         let mut out = Vec::new();
+        let frames_in = samples.len() / self.channels.max(1);
+        // Worst-case output for this input, so the output buffer's capacity is
+        // exact (no amortised doubling) and charged against the budget left
+        // after the engine and staging buffers.
+        // One extra block covers a partial block left in staging, and each
+        // block can emit at most `chunk_out` frames.
+        let predicted = frames_in
+            .div_ceil(self.chunk_in.max(1))
+            .saturating_add(1)
+            .saturating_mul(self.chunk_out)
+            .saturating_add(2)
+            .saturating_mul(self.channels);
+        if predicted > self.max_output_samples {
+            return Err(encode_error(
+                Path::new("resampler"),
+                "resampled audio chunk exceeds the remaining scratch budget",
+            ));
+        }
+        out.try_reserve_exact(predicted).map_err(|_| {
+            encode_error(
+                Path::new("resampler"),
+                "cannot allocate resampler output buffer",
+            )
+        })?;
         let mut rest = samples;
         while !rest.is_empty() {
             let need = block_samples.saturating_sub(self.staging.len());
@@ -555,7 +588,7 @@ impl StreamingResampler {
             if self.staging.len() == block_samples {
                 let copied = block_samples.min(self.in_storage.len());
                 self.in_storage[..copied].copy_from_slice(&self.staging[..copied]);
-                self.process_block(self.chunk_in, u64::MAX, &mut out)?;
+                self.process_block(self.chunk_in, u64::MAX, &mut out, predicted)?;
                 self.staging.clear();
             }
         }
@@ -572,17 +605,6 @@ impl StreamingResampler {
             / u64::from(self.from_rate.max(1));
         let budget = expected;
         let mut out = Vec::new();
-        let staged_frames = self.staging.len() / self.channels.max(1);
-        if staged_frames > 0 {
-            self.in_storage.fill(0.0);
-            let copied = staged_frames
-                .saturating_mul(self.channels)
-                .min(self.in_storage.len())
-                .min(self.staging.len());
-            self.in_storage[..copied].copy_from_slice(&self.staging[..copied]);
-            self.process_block(staged_frames, budget, &mut out)?;
-            self.staging.clear();
-        }
         let chunk_out_u64 = u64::try_from(self.chunk_out.max(1)).unwrap_or(u64::MAX);
         // The engine's own tail bound says how much zero input it may still
         // need; converting that to output-sized iterations keeps the drain
@@ -593,12 +615,29 @@ impl StreamingResampler {
             .unwrap_or(usize::MAX)
             .saturating_add(tail_calls)
             .saturating_add(8);
+        // Accumulated drain output: every flush iteration can add at most one
+        // output block, and the final partial block at most two.
+        let drain_limit = max_flush
+            .saturating_add(2)
+            .saturating_mul(self.chunk_out.max(1))
+            .saturating_mul(self.channels);
+        let staged_frames = self.staging.len() / self.channels.max(1);
+        if staged_frames > 0 {
+            self.in_storage.fill(0.0);
+            let copied = staged_frames
+                .saturating_mul(self.channels)
+                .min(self.in_storage.len())
+                .min(self.staging.len());
+            self.in_storage[..copied].copy_from_slice(&self.staging[..copied]);
+            self.process_block(staged_frames, budget, &mut out, drain_limit)?;
+            self.staging.clear();
+        }
         for _ in 0..max_flush {
             if self.emitted_out_frames >= budget {
                 break;
             }
             self.in_storage.fill(0.0);
-            self.process_block(0, budget, &mut out)?;
+            self.process_block(0, budget, &mut out, drain_limit)?;
         }
         if self.emitted_out_frames < budget {
             return Err(encode_error(
@@ -3304,23 +3343,29 @@ where
                 "filtered audio exceeds the 512 MiB per-file limit",
             ));
         }
-        let encoded_chunk = resampler.push(input)?;
-        if encoded_chunk.is_empty() {
-            return Ok(());
-        }
-        let encoder = encoder
-            .as_mut()
-            .ok_or_else(|| encode_error(path, "audio encoder was not initialized"))?;
-        let to_channels = target_channels
-            .ok_or_else(|| encode_error(path, "audio channel layout was not initialized"))?;
-        let remixed = mix_to_channels(
-            &encoded_chunk,
-            usize::from(channels),
-            usize::from(to_channels),
-        )?;
-        batch.extend(encoder.push(&remixed)?);
-        if batch.len() >= AUDIO_PACKET_BATCH_SIZE {
-            queue_batch(&mut batch);
+        let slice_samples = resampler
+            .chunk_in
+            .max(1)
+            .saturating_mul(usize::from(channels));
+        for piece in input.chunks(slice_samples.max(1)) {
+            let encoded_chunk = resampler.push(piece)?;
+            if encoded_chunk.is_empty() {
+                continue;
+            }
+            let encoder = encoder
+                .as_mut()
+                .ok_or_else(|| encode_error(path, "audio encoder was not initialized"))?;
+            let to_channels = target_channels
+                .ok_or_else(|| encode_error(path, "audio channel layout was not initialized"))?;
+            let remixed = mix_to_channels(
+                &encoded_chunk,
+                usize::from(channels),
+                usize::from(to_channels),
+            )?;
+            batch.extend(encoder.push(&remixed)?);
+            if batch.len() >= AUDIO_PACKET_BATCH_SIZE {
+                queue_batch(&mut batch);
+            }
         }
         Ok(())
     };
@@ -3363,14 +3408,17 @@ where
                 ));
             }
             if !filter_scratch.is_empty() {
-                let tail = resampler.push(&filter_scratch)?;
-                if !tail.is_empty() {
-                    let to_channels = target_channels.ok_or_else(|| {
-                        encode_error(path, "audio channel layout was not initialized")
-                    })?;
-                    let from_channels = source_channels.ok_or_else(|| {
-                        encode_error(path, "audio input layout was not initialized")
-                    })?;
+                let from_channels = source_channels
+                    .ok_or_else(|| encode_error(path, "audio input layout was not initialized"))?;
+                let to_channels = target_channels.ok_or_else(|| {
+                    encode_error(path, "audio channel layout was not initialized")
+                })?;
+                let slice_samples = resampler.chunk_in.max(1).saturating_mul(from_channels);
+                for piece in filter_scratch.chunks(slice_samples.max(1)) {
+                    let tail = resampler.push(piece)?;
+                    if tail.is_empty() {
+                        continue;
+                    }
                     let remixed = mix_to_channels(&tail, from_channels, usize::from(to_channels))?;
                     batch.extend(encoder.push(&remixed)?);
                 }
