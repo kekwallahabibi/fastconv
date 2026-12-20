@@ -562,37 +562,41 @@ impl MetaIndex {
     /// source item declares an alpha `auxC`, then any non-grid item with an
     /// alpha `auxC` association. The link alone (or any `auxC`) is not proof:
     /// depth and other auxiliary types also use `auxl`/`auxC`.
-    fn alpha_item_id(&self) -> Result<Option<u32>> {
+    fn alpha_item_id(&self, peak: Option<u64>) -> Result<Option<u32>> {
         let Some(primary) = self.primary_id else {
             return Ok(None);
         };
-        // Classify every item once: association lists can be arbitrarily large
-        // (many `ipma` entries accumulate per item) and scanning them per
-        // reference would be quadratic.
-        let mut alpha_items: HashSet<u32> = HashSet::new();
-        alpha_items
-            .try_reserve(self.associations.len())
+        // Classify every unique, existing item once: association lists can be
+        // arbitrarily large and `items` may repeat an id, so a per-reference or
+        // per-duplicate scan would be quadratic. Charge the index against the
+        // peak budget before reserving it.
+        let index_bytes = u64::try_from(self.items.len())
+            .unwrap_or(u64::MAX)
+            .checked_mul(16)
+            .ok_or_else(|| Error::resource("alpha item index size overflow"))?;
+        charge_peak(peak, index_bytes, "alpha item index")?;
+        let mut alpha_by_item: HashMap<u32, bool> = HashMap::new();
+        alpha_by_item
+            .try_reserve(self.items.len())
             .map_err(|_| Error::resource("alpha item index allocation failed"))?;
-        // Iterate unique association IDs (a map key), not `items`: duplicate
-        // `iloc` IDs would otherwise rescan the same list per duplicate.
-        for item_id in self.associations.keys() {
-            if self.item_has_alpha_auxc(*item_id) {
-                alpha_items.insert(*item_id);
+        for item in &self.items {
+            if alpha_by_item.contains_key(&item.id) {
+                continue;
             }
+            let alpha = self.item_has_alpha_auxc(item.id);
+            alpha_by_item.insert(item.id, alpha);
         }
+        let is_alpha = |id: u32| alpha_by_item.get(&id).is_some_and(|alpha| *alpha);
         for reference in &self.refs {
             if reference.kind == *b"auxl"
                 && reference.to_ids.contains(&primary)
-                && alpha_items.contains(&reference.from_id)
+                && is_alpha(reference.from_id)
             {
                 return Ok(Some(reference.from_id));
             }
         }
         for item in &self.items {
-            if item.id != primary
-                && item.item_type != Some(*b"grid")
-                && alpha_items.contains(&item.id)
-            {
+            if item.id != primary && item.item_type != Some(*b"grid") && is_alpha(item.id) {
                 return Ok(Some(item.id));
             }
         }
@@ -803,7 +807,7 @@ impl<'a> AvifParser<'a> {
     /// classification index cannot be allocated.
     pub fn has_alpha_item(&self) -> Result<bool> {
         let meta = self.resolve_meta()?;
-        Ok(meta.alpha_item_id()?.is_some())
+        Ok(meta.alpha_item_id(self.peak_limit)?.is_some())
     }
 
     /// Concatenated extents of the primary still item.
@@ -860,7 +864,7 @@ impl<'a> AvifParser<'a> {
     /// outside the input.
     pub fn alpha_data(&self) -> Result<Option<&[u8]>> {
         let meta = self.resolve_meta()?;
-        let Some(alpha_id) = meta.alpha_item_id()? else {
+        let Some(alpha_id) = meta.alpha_item_id(self.peak_limit)? else {
             return Ok(None);
         };
         let item = meta
@@ -1547,7 +1551,7 @@ impl AvifParser<'_> {
 
     fn resolve_alpha_metadata(&self) -> Result<Option<ImageMetadata>> {
         let meta = self.resolve_meta()?;
-        match meta.alpha_item_id()? {
+        match meta.alpha_item_id(self.peak_limit)? {
             Some(alpha_id) => Ok(Some(self.build_metadata(&meta, alpha_id)?)),
             None => Ok(None),
         }
