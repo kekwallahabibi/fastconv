@@ -1196,7 +1196,10 @@ fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
     let mut reader = BufReader::new(file);
     let parser = fc_avif_parse::AvifParser::from_reader_with_config(&mut reader, &config)
         .map_err(|err| invalid_image(path, format!("invalid AVIF container: {err}")))?;
-    if parser.major_brand() == *b"avis" || parser.animation_info().is_some() {
+    if parser.major_brand() == *b"avis"
+        || parser.animation_info().is_some()
+        || parser.has_animation_track()
+    {
         return Err(invalid_image(
             path,
             "animated AVIF is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",

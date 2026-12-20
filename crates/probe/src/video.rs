@@ -2605,6 +2605,11 @@ fn probe_avif_video(
         let (loop_count, aux_alpha) =
             isobmff_loop_and_alpha(&bytes, Some(animation.loop_count), None);
         (loop_count, total, animation.has_alpha || aux_alpha)
+    } else if parser.has_animation_track() {
+        return Err(invalid_video(
+            path,
+            "animated AVIF timing table could not be resolved",
+        ));
     } else {
         let alpha = parser
             .alpha_metadata()

@@ -544,8 +544,8 @@ struct MetaIndex {
     primary_id: Option<u32>,
     items: Vec<ItemInfo>,
     properties: Vec<Property>,
-    /// `(item_id, 1-based property indexes)` in `ipma` order.
-    associations: Vec<(u32, Vec<u32>)>,
+    /// `item_id -> 1-based property indexes` in `ipma` order.
+    associations: HashMap<u32, Vec<u32>>,
     refs: Vec<ItemRef>,
 }
 
@@ -555,10 +555,7 @@ impl MetaIndex {
     }
 
     fn associations_for(&self, id: u32) -> &[u32] {
-        self.associations
-            .iter()
-            .find(|(item_id, _)| *item_id == id)
-            .map_or(&[], |(_, indexes)| indexes.as_slice())
+        self.associations.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Alpha still identification: an `auxl` link targeting the primary whose
@@ -722,6 +719,23 @@ impl<'a> AvifParser<'a> {
         self.animation_cache
             .get_or_init(|| self.resolve_animation_info())
             .as_ref()
+    }
+
+    /// Whether the file carries a `moov` track at all, independent of whether
+    /// its timing table resolves. Callers use this to reject a malformed
+    /// sequence instead of silently treating its still primary as the whole
+    /// image.
+    #[must_use]
+    pub fn has_animation_track(&self) -> bool {
+        let Some(moov) = &self.moov_range else {
+            return false;
+        };
+        self.children(moov, 0).is_ok_and(|mut boxes| {
+            matches!(
+                boxes.find(|raw| matches!(raw, Ok(raw) if raw.kind == *b"trak")),
+                Some(Ok(_))
+            )
+        })
     }
 
     /// Grid geometry when the primary item is a `grid` item.
@@ -1380,14 +1394,23 @@ impl AvifParser<'_> {
                     .push(parse_property(self, &raw_box, self.peak_limit)?);
             }
         }
-        let mut associations = Vec::new();
         for raw in self.children(iprp, 0)? {
             let raw_box = raw?;
             if raw_box.kind == *b"ipma" {
-                associations.extend(parse_ipma(self.content_of(&raw_box.content))?);
+                for (item_id, indexes) in parse_ipma(self.content_of(&raw_box.content))? {
+                    if !index.associations.contains_key(&item_id)
+                        && index.associations.len() >= MAX_ITEMS
+                    {
+                        return Err(Error::resource("ipma carries too many items"));
+                    }
+                    index
+                        .associations
+                        .entry(item_id)
+                        .or_default()
+                        .extend(indexes);
+                }
             }
         }
-        index.associations = associations;
         Ok(())
     }
 

@@ -866,7 +866,10 @@ pub(crate) fn decode_avif_slice_into(
             path: source.to_path_buf(),
             reason: format!("invalid AVIF container: {err}"),
         })?;
-    if parser.major_brand() == *b"avis" || parser.animation_info().is_some() {
+    if parser.major_brand() == *b"avis"
+        || parser.animation_info().is_some()
+        || parser.has_animation_track()
+    {
         return Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: "animated AVIF is not supported by the still-image pipeline".to_owned(),

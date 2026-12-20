@@ -152,6 +152,12 @@ pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
             }
             (durations, info.has_alpha)
         }
+        None if parser.has_animation_track() => {
+            return Err(decode_error(
+                path,
+                "animated AVIF timing table could not be resolved",
+            ));
+        }
         None => (vec![100_000_u64], parser.has_alpha_item()),
     };
     Ok(animation_media(width, height, VideoCodec::Avif, &durations))
@@ -674,6 +680,12 @@ where
     let parser = fc_avif_parse::AvifParser::from_bytes_with_config(&bytes, &parse_config())
         .map_err(|err| decode_error(path, format!("invalid AVIF container: {err}")))?;
     let animated = parser.animation_info().is_some();
+    if !animated && parser.has_animation_track() {
+        return Err(decode_error(
+            path,
+            "animated AVIF timing table could not be resolved",
+        ));
+    }
     let (width, height, has_alpha) = if animated {
         let info = parser
             .animation_info()
