@@ -562,15 +562,17 @@ impl MetaIndex {
     /// source item declares an alpha `auxC`, then any non-grid item with an
     /// alpha `auxC` association. The link alone (or any `auxC`) is not proof:
     /// depth and other auxiliary types also use `auxl`/`auxC`.
-    fn alpha_item_id(&self) -> Option<u32> {
-        let primary = self.primary_id?;
+    fn alpha_item_id(&self) -> Result<Option<u32>> {
+        let Some(primary) = self.primary_id else {
+            return Ok(None);
+        };
         // Classify every item once: association lists can be arbitrarily large
         // (many `ipma` entries accumulate per item) and scanning them per
-        // reference would be quadratic. A failed reservation fails closed.
+        // reference would be quadratic.
         let mut alpha_items: HashSet<u32> = HashSet::new();
-        if alpha_items.try_reserve(self.items.len()).is_err() {
-            return None;
-        }
+        alpha_items
+            .try_reserve(self.items.len())
+            .map_err(|_| Error::resource("alpha item index allocation failed"))?;
         for item in &self.items {
             if self.item_has_alpha_auxc(item.id) {
                 alpha_items.insert(item.id);
@@ -581,7 +583,7 @@ impl MetaIndex {
                 && reference.to_ids.contains(&primary)
                 && alpha_items.contains(&reference.from_id)
             {
-                return Some(reference.from_id);
+                return Ok(Some(reference.from_id));
             }
         }
         for item in &self.items {
@@ -589,10 +591,10 @@ impl MetaIndex {
                 && item.item_type != Some(*b"grid")
                 && alpha_items.contains(&item.id)
             {
-                return Some(item.id);
+                return Ok(Some(item.id));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Whether `item_id` has an alpha `auxC` association, without
@@ -792,10 +794,14 @@ impl<'a> AvifParser<'a> {
     /// whether its metadata is usable. Callers that only need alpha presence
     /// (animation demux) use this instead of [`Self::alpha_metadata`], which
     /// errors when the alpha item has no `ispe`.
-    #[must_use]
-    pub fn has_alpha_item(&self) -> bool {
-        self.resolve_meta()
-            .is_ok_and(|meta| meta.alpha_item_id().is_some())
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the `meta` box is malformed or the alpha
+    /// classification index cannot be allocated.
+    pub fn has_alpha_item(&self) -> Result<bool> {
+        let meta = self.resolve_meta()?;
+        Ok(meta.alpha_item_id()?.is_some())
     }
 
     /// Concatenated extents of the primary still item.
@@ -852,7 +858,7 @@ impl<'a> AvifParser<'a> {
     /// outside the input.
     pub fn alpha_data(&self) -> Result<Option<&[u8]>> {
         let meta = self.resolve_meta()?;
-        let Some(alpha_id) = meta.alpha_item_id() else {
+        let Some(alpha_id) = meta.alpha_item_id()? else {
             return Ok(None);
         };
         let item = meta
@@ -1539,7 +1545,7 @@ impl AvifParser<'_> {
 
     fn resolve_alpha_metadata(&self) -> Result<Option<ImageMetadata>> {
         let meta = self.resolve_meta()?;
-        match meta.alpha_item_id() {
+        match meta.alpha_item_id()? {
             Some(alpha_id) => Ok(Some(self.build_metadata(&meta, alpha_id)?)),
             None => Ok(None),
         }

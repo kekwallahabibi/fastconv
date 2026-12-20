@@ -31,7 +31,7 @@
 - **Provenance:** `[CR]` PR #6, #17–#18, #22, #26, #30, #32–#34, #36–#37, #41, #43–#44, #48, #51–#54, #56–#57, #68, #76, #87, #103–#104, #106, #108, #110; `[MS]` PR #76; `[OCR]` PR #52, #56, #76, `fc-resize`; `[Verifier]` `dep-tiff-f13`, `dep-zenavif-parse` (80+ items).
 
 ### `R-MEM-02`: Fallible allocations & step-bounded growth
-- **Rule:** Always use `try_reserve`/`try_reserve_exact` on media/packet buffers; NEVER call infallible `Vec::resize`, `to_vec`, `vec![]`, or `shrink_to_fit()` on untrusted media. Grow variable packet `Vec`s in bounded steps (doubling `< 1 MiB`, fixed `1 MiB` steps above) and compact before retaining. Charge expanded tables and every simultaneously live vector (e.g. sample ranges + frames) against the peak cap *before* reserving.
+- **Rule:** Always use `try_reserve`/`try_reserve_exact` on media/packet buffers; NEVER call infallible `Vec::resize`, `to_vec`, `vec![]`, or `shrink_to_fit()` on untrusted media. Grow variable packet `Vec`s in bounded steps (doubling `< 1 MiB`, fixed `1 MiB` steps above) and compact before retaining. Charge expanded tables and every simultaneously live vector (e.g. sample ranges + frames) against the peak cap *before* reserving, and surface an index/table reservation failure as an error instead of reporting the indexed data as absent.
 - **Prevents:** Allocator `SIGABRT` on malformed streams, std `Vec` doubling overshooting `MJPEG_PACKET_CAP`, 600 tiny packets pinning 1 MiB each, and a declared-but-unexpanded table bypassing the peak cap.
 - **Provenance:** `[CR]` PR #5, #9, #104 (`fc-png`), #110 (`fc-jpeg-enc`, `video_streaming.rs`), #112 (`fc-avif-parse`); `[MS]` PR #76 (`audio.rs`); `[OCR]` PR #56 (`video_streaming.rs`), `fc-resize`.
 

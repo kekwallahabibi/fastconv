@@ -158,7 +158,12 @@ pub(crate) fn demux_avif_metadata(path: &Path) -> Result<ContainerMedia, Pipelin
                 "animated AVIF timing table could not be resolved",
             ));
         }
-        None => (vec![100_000_u64], parser.has_alpha_item()),
+        None => (
+            vec![100_000_u64],
+            parser
+                .has_alpha_item()
+                .map_err(|err| decode_error(path, format!("invalid AVIF alpha item: {err}")))?,
+        ),
     };
     Ok(animation_media(width, height, VideoCodec::Avif, &durations))
 }
@@ -698,7 +703,9 @@ where
     } else {
         let (width, height) = primary_dimensions(&bytes)
             .ok_or_else(|| decode_error(path, "still AVIF has no readable image dimensions"))?;
-        let alpha = parser.has_alpha_item();
+        let alpha = parser
+            .has_alpha_item()
+            .map_err(|err| decode_error(path, format!("invalid AVIF alpha item: {err}")))?;
         (width, height, alpha)
     };
     if width == 0 || height == 0 {

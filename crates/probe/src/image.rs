@@ -1226,7 +1226,9 @@ fn probe_avif(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
     }
     Ok((
         ImageDimensions::new(width, height)?,
-        parser.has_alpha_item(),
+        parser
+            .has_alpha_item()
+            .map_err(|err| invalid_image(path, format!("invalid AVIF alpha item: {err}")))?,
     ))
 }
 
