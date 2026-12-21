@@ -69,6 +69,7 @@ fun BenchmarkScreenContent(
     onFfmpegPathPicked: (String) -> Unit,
     onRefreshFfmpeg: () -> Unit,
     onRun: () -> Unit,
+    onRunSuite: () -> Unit,
     onCancel: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -94,6 +95,7 @@ fun BenchmarkScreenContent(
                     Text(stringResource(R.string.benchmark_back))
                 }
             }
+            SuiteSection(state, onRunSuite, onCancel)
             FixtureSection(state, onSelectFixture)
             PresetSection(state, onSelectPreset)
             TimingSection(state, onWarmupDelta, onRepeatsDelta)
@@ -102,6 +104,187 @@ fun BenchmarkScreenContent(
             ResultsSection(state)
             ReportSection(state, context)
         }
+    }
+}
+
+/**
+ * One-click suite card: runs every [BenchmarkSuite] row sequentially on
+ * device and renders per-row device median, stored ffmpeg reference, ratio
+ * and validation. No ffmpeg binary is involved; the reference note states
+ * the desktop workload sizes so the ratio is never read as same-work.
+ */
+@Composable
+private fun SuiteSection(
+    state: BenchmarkUiState,
+    onRunSuite: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val context = LocalContext.current
+    ExpressiveSectionCard(title = stringResource(R.string.benchmark_suite_title)) {
+        Text(
+            text = stringResource(R.string.benchmark_suite_intro),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = stringResource(R.string.benchmark_suite_note_no_ffmpeg),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = stringResource(R.string.benchmark_suite_note_reference),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (state.suiteRunning) {
+            val total = BenchmarkSuite.all.size
+            val currentLabel = state.suiteCurrentRowId
+                ?.let { BenchmarkSuite.byId(it) }
+                ?.let { stringResource(it.labelRes) }
+                ?: stringResource(R.string.benchmark_suite_running_row)
+            val currentIndex = (state.suiteCompletedRows + 1).coerceAtMost(total)
+            Text(stringResource(R.string.benchmark_suite_running, currentLabel, currentIndex, total))
+            LinearProgressIndicator(
+                progress = { state.suiteCompletedRows.toFloat() / total },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(onClick = onCancel, enabled = !state.cancelling) {
+                Text(stringResource(R.string.benchmark_cancel))
+            }
+            if (state.cancelling) {
+                Text(
+                    text = stringResource(R.string.benchmark_cancel_requested),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        } else {
+            Button(onClick = onRunSuite, enabled = !state.running) {
+                Text(stringResource(R.string.benchmark_suite_run))
+            }
+        }
+        if (state.suiteResults.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.benchmark_suite_results),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            state.suiteResults.forEach { result -> SuiteResultRow(result) }
+            val passedCount = state.suiteResults.count { it.passed }
+            Text(
+                text = stringResource(
+                    R.string.benchmark_suite_summary,
+                    passedCount,
+                    state.suiteResults.size - passedCount,
+                    state.suiteResults.size,
+                ),
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
+        state.suiteReportText?.let { report ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { copyReport(context, report) }) {
+                    Text(stringResource(R.string.benchmark_copy_report))
+                }
+                OutlinedButton(onClick = { shareReport(context, report) }) {
+                    Text(stringResource(R.string.benchmark_share_report))
+                }
+            }
+        }
+        state.suiteReportJson?.let { json ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        copyReport(
+                            context = context,
+                            report = json,
+                            label = "benchmark results JSON",
+                            copiedMessageRes = R.string.benchmark_suite_json_copied,
+                        )
+                    },
+                ) {
+                    Text(stringResource(R.string.benchmark_suite_copy_json))
+                }
+                OutlinedButton(
+                    onClick = {
+                        shareReport(
+                            context = context,
+                            report = json,
+                            mimeType = "application/json",
+                            chooserRes = R.string.benchmark_suite_share_chooser_json,
+                        )
+                    },
+                ) {
+                    Text(stringResource(R.string.benchmark_suite_share_json))
+                }
+            }
+        }
+        state.suiteReportPath?.let { path ->
+            Text(
+                text = stringResource(R.string.benchmark_report_saved, path),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        state.suiteJsonPath?.let { path ->
+            Text(
+                text = stringResource(R.string.benchmark_suite_saved_json, path),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        (state.error as? BenchmarkError.Failure)?.takeIf { state.suiteResults.isEmpty() }?.let { failure ->
+            Text(
+                text = stringResource(R.string.benchmark_error_generic, failure.message),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SuiteResultRow(result: SuiteRowResult) {
+    val row = BenchmarkSuite.byId(result.rowId)
+    val label = row?.let { stringResource(it.labelRes) } ?: result.rowId
+    val status = if (result.passed) {
+        stringResource(R.string.benchmark_validation_pass)
+    } else {
+        stringResource(R.string.benchmark_validation_fail)
+    }
+    Text(
+        text = "$label · $status",
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (result.passed) {
+            MaterialTheme.colorScheme.onSurface
+        } else {
+            MaterialTheme.colorScheme.error
+        },
+    )
+    val device = result.stats?.let { formatMs(it.medianMs) } ?: "n/a"
+    val reference = result.reference
+    val referenceText = reference?.let {
+        "${formatMs(it.ffmpegMedianMs)} (${it.desktopWorkload})"
+    } ?: stringResource(R.string.benchmark_suite_no_reference)
+    val ratio = formatSpeedup(result.ratioAgainst(reference))
+    Text(
+        text = "${stringResource(R.string.benchmark_suite_device)} $device · " +
+            "${stringResource(R.string.benchmark_suite_reference)} $referenceText · " +
+            "${stringResource(R.string.benchmark_suite_ratio)} $ratio",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    result.failure?.let { failure ->
+        Text(
+            text = failure,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    result.checks.filter { !it.passed }.forEach { check ->
+        Text(
+            text = "FAIL · ${check.label}" + if (check.detail.isEmpty()) "" else " (${check.detail})",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
     }
 }
 
@@ -520,6 +703,8 @@ private fun PhaseProgress(state: BenchmarkUiState) {
         }
 
         BenchmarkPhase.Validating -> Text(stringResource(R.string.benchmark_validating))
+        // The suite section owns its own per-row progress; this card stays quiet.
+        is BenchmarkPhase.RunningSuite -> Unit
         BenchmarkPhase.Finished -> Unit
     }
 }
@@ -631,20 +816,30 @@ private fun ReportSection(state: BenchmarkUiState, context: Context) {
     }
 }
 
-private fun copyReport(context: Context, report: String) {
+private fun copyReport(
+    context: Context,
+    report: String,
+    label: String = "benchmark report",
+    copiedMessageRes: Int = R.string.benchmark_report_copied,
+) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         ?: return
-    clipboard.setPrimaryClip(ClipData.newPlainText("benchmark report", report))
-    Toast.makeText(context, R.string.benchmark_report_copied, Toast.LENGTH_SHORT).show()
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, report))
+    Toast.makeText(context, copiedMessageRes, Toast.LENGTH_SHORT).show()
 }
 
-private fun shareReport(context: Context, report: String) {
+private fun shareReport(
+    context: Context,
+    report: String,
+    mimeType: String = "text/plain",
+    chooserRes: Int = R.string.benchmark_share_chooser,
+) {
     val send = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
+        type = mimeType
         putExtra(Intent.EXTRA_TEXT, report)
     }
     context.startActivity(
-        Intent.createChooser(send, context.getString(R.string.benchmark_share_chooser)),
+        Intent.createChooser(send, context.getString(chooserRes)),
     )
 }
 

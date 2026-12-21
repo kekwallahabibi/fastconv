@@ -173,81 +173,97 @@ class BenchmarkRunner(
         fixture: PreparedFixture,
         target: File,
         observer: ConversionObserver,
-    ) {
-        val source = FfiMediaEndpoint.Path(fixture.inputs.first().absolutePath)
-        val targetEndpoint = FfiMediaEndpoint.Path(target.absolutePath)
-        when (val plan = preset.fastconv) {
-            is FastconvPlan.Image -> engine.convertImage(
-                source = source,
-                target = targetEndpoint,
-                format = plan.format,
-                quality = plan.quality,
-                lossless = plan.lossless,
-                imageOptions = null,
-                spatialFilter = null,
-                budget = budget,
-                observer = observer,
-            )
+    ) = runFastconvPlan(engine, preset.fastconv, fixture.inputs, target, budget, observer)
+}
 
-            is FastconvPlan.Audio -> engine.convertAudio(
-                source = source,
-                target = targetEndpoint,
-                format = plan.format,
-                codec = null,
-                quality = null,
-                options = plan.bitrateKbps?.let { bitrate ->
-                    FfiAudioOptions(
-                        sampleRate = null,
-                        channels = null,
-                        bitDepth = null,
-                        bitrateKbps = bitrate,
-                        trackIndex = null,
-                    )
-                },
-                audioFilter = null,
-                budget = budget,
-                observer = observer,
-            )
+/**
+ * Executes one [FastconvPlan] through the injected engine. Shared by the
+ * preset runner above and the one-click suite runner, so both dispatch
+ * every plan kind through exactly the same FFI calls.
+ */
+suspend fun runFastconvPlan(
+    engine: FastconvEngine,
+    plan: FastconvPlan,
+    inputs: List<File>,
+    target: File,
+    budget: FfiResourceBudget,
+    observer: ConversionObserver,
+) {
+    val source = FfiMediaEndpoint.Path(inputs.first().absolutePath)
+    val targetEndpoint = FfiMediaEndpoint.Path(target.absolutePath)
+    when (plan) {
+        is FastconvPlan.Image -> engine.convertImage(
+            source = source,
+            target = targetEndpoint,
+            format = plan.format,
+            quality = plan.quality,
+            lossless = plan.lossless,
+            imageOptions = null,
+            spatialFilter = null,
+            budget = budget,
+            observer = observer,
+        )
 
-            is FastconvPlan.Remux -> engine.remuxVideo(
-                source = source,
-                target = targetEndpoint,
-                format = plan.format,
-                budget = budget,
-                observer = observer,
-            )
+        is FastconvPlan.Audio -> engine.convertAudio(
+            source = source,
+            target = targetEndpoint,
+            format = plan.format,
+            codec = null,
+            quality = null,
+            options = plan.bitrateKbps?.let { bitrate ->
+                FfiAudioOptions(
+                    sampleRate = null,
+                    channels = null,
+                    bitDepth = null,
+                    bitrateKbps = bitrate,
+                    trackIndex = null,
+                )
+            },
+            audioFilter = null,
+            budget = budget,
+            observer = observer,
+        )
 
-            is FastconvPlan.Video -> engine.transcodeVideo(
-                source = source,
-                target = targetEndpoint,
-                format = plan.format,
-                vcodec = plan.vcodec,
-                acodec = plan.acodec,
-                quality = plan.quality,
-                vbitrate = null,
-                backendName = "auto",
-                hwdecode = "auto",
-                videoOptions = null,
-                spatialFilter = null,
-                temporalFilter = null,
-                audioFilter = null,
-                budget = budget,
-                observer = observer,
-            )
+        is FastconvPlan.Remux -> engine.remuxVideo(
+            source = source,
+            target = targetEndpoint,
+            format = plan.format,
+            budget = budget,
+            observer = observer,
+        )
 
-            is FastconvPlan.Stack -> engine.stackImages(
-                sources = fixture.inputs.map { it.absolutePath },
-                target = target.absolutePath,
-                fps = plan.fps,
-                format = plan.format,
-                vcodec = null,
-                quality = plan.quality,
-                loopCount = plan.loopCount,
-                backendName = "cpu",
-                spatialFilter = null,
-                budget = budget,
-                observer = observer,
-            )
-        }
+        is FastconvPlan.Video -> engine.transcodeVideo(
+            source = source,
+            target = targetEndpoint,
+            format = plan.format,
+            vcodec = plan.vcodec,
+            acodec = plan.acodec,
+            quality = plan.quality,
+            vbitrate = null,
+            // The FFI transcodeVideo entry rejects "auto" (only stackImages
+            // maps it to CPU); explicit cpu/cpu keeps the timed path honest.
+            backendName = "cpu",
+            hwdecode = "cpu",
+            videoOptions = null,
+            spatialFilter = null,
+            temporalFilter = null,
+            audioFilter = null,
+            budget = budget,
+            observer = observer,
+        )
+
+        is FastconvPlan.Stack -> engine.stackImages(
+            sources = inputs.map { it.absolutePath },
+            target = target.absolutePath,
+            fps = plan.fps,
+            format = plan.format,
+            vcodec = null,
+            quality = plan.quality,
+            loopCount = plan.loopCount,
+            backendName = "cpu",
+            spatialFilter = null,
+            budget = budget,
+            observer = observer,
+        )
     }
 }

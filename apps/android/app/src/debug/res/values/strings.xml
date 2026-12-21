@@ -9,7 +9,7 @@
 
     <!-- Screen chrome -->
     <string name="benchmark_title">Benchmark</string>
-    <string name="benchmark_subtitle">fastconv vs ffmpeg on identical inputs. Debug builds only.</string>
+    <string name="benchmark_subtitle">On-device benchmarks. Debug builds only.</string>
     <string name="benchmark_back">Back</string>
 
     <!-- Fixtures -->
@@ -131,4 +131,35 @@
     <string name="benchmark_report_saved">Saved: %1$s</string>
     <string name="benchmark_share_chooser">Share benchmark report</string>
     <string name="benchmark_report_none">Run a benchmark to produce a report.</string>
+
+    <!-- One-click suite -->
+    <string name="benchmark_suite_title">All features — one-click suite</string>
+    <string name="benchmark_suite_intro">Runs every feature row one after another on this device and validates each output. Median of 3 timed runs per row.</string>
+    <string name="benchmark_suite_note_no_ffmpeg">No ffmpeg binary runs on the device. ffmpeg medians are stored references measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
+    <string name="benchmark_suite_note_reference">References are desktop times for the named desktop workload; the on-device fixtures are smaller, so ref/device is a scale indicator, not a same-work speedup. Rows without a canonical reference show “no reference”.</string>
+    <string name="benchmark_suite_run">Run full suite</string>
+    <string name="benchmark_suite_running_row">Preparing…</string>
+    <string name="benchmark_suite_running">%1$s (%2$d of %3$d)</string>
+    <string name="benchmark_suite_results">Suite results</string>
+    <string name="benchmark_suite_summary">%1$d passed · %2$d failed of %3$d rows</string>
+    <string name="benchmark_suite_device">device</string>
+    <string name="benchmark_suite_reference">ffmpeg ref (stored)</string>
+    <string name="benchmark_suite_ratio">ref/device</string>
+    <string name="benchmark_suite_no_reference">no reference</string>
+    <string name="benchmark_suite_copy_json">Copy JSON</string>
+    <string name="benchmark_suite_share_json">Share JSON</string>
+    <string name="benchmark_suite_json_copied">JSON copied to the clipboard.</string>
+    <string name="benchmark_suite_saved_json">JSON saved: %1$s</string>
+    <string name="benchmark_suite_share_chooser_json">Share benchmark JSON</string>
+    <string name="benchmark_suite_row_png_jpeg">PNG to JPEG, quality 80</string>
+    <string name="benchmark_suite_row_png_webp">PNG to WebP, quality 80</string>
+    <string name="benchmark_suite_row_png_avif">PNG to AVIF, quality 80</string>
+    <string name="benchmark_suite_row_png_gif">PNG to GIF</string>
+    <string name="benchmark_suite_row_jpeg_png">JPEG to PNG (decode)</string>
+    <string name="benchmark_suite_row_wav_flac">WAV to FLAC</string>
+    <string name="benchmark_suite_row_wav_aac">WAV to AAC, 128 kbit/s</string>
+    <string name="benchmark_suite_row_wav_opus">WAV to Opus, 128 kbit/s</string>
+    <string name="benchmark_suite_row_wav_mp3">WAV to MP3, 192 kbit/s</string>
+    <string name="benchmark_suite_row_video_remux">Video remux MP4 to MKV</string>
+    <string name="benchmark_suite_row_video_transcode">Video transcode to MP4 (H.264)</string>
 </resources>
