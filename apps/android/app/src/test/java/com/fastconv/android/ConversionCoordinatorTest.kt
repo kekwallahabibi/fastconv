@@ -2,9 +2,13 @@ package com.fastconv.android
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -149,6 +153,25 @@ class ConversionCoordinatorTest {
         val failure = (state as ConversionState.Failed).failure
         assertTrue(failure is FastconvFailure.Unexpected)
         assertEquals("boom", (failure as FastconvFailure.Unexpected).reason)
+    }
+
+    @Test
+    fun `an already-cancelled scope delivers exactly one terminal callback`() = runTest {
+        val terminals = mutableListOf<ConversionState>()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + Job())
+        scope.cancel()
+        val coordinator = ConversionCoordinator(
+            RecordingExecutor(),
+            ::testBudget,
+            scope,
+            onTerminal = { terminals += it },
+        )
+
+        assertFalse(coordinator.submit(request))
+        advanceUntilIdle()
+
+        assertEquals(1, terminals.size)
+        assertTrue(terminals.single() is ConversionState.Cancelled)
     }
 
     @Test

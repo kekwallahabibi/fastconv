@@ -153,18 +153,24 @@ class ConversionCoordinator(
     }
 
     /**
-     * Publishes a terminal [state]. The active slot is cleared BEFORE the state
-     * becomes visible, so the instant any observer sees Completed/Failed/
-     * Cancelled an immediate follow-up [submit] is guaranteed to be accepted.
-     * [onTerminal] runs after the publication, outside the lock, so a
-     * conflating collector can never lose the event.
+     * Publishes a terminal [state] for [job] exactly once. The active slot is
+     * cleared BEFORE the state becomes visible, so the instant any observer
+     * sees Completed/Failed/Cancelled an immediate follow-up [submit] is
+     * guaranteed to be accepted. A later duplicate report for the same job
+     * (the invokeOnCompletion safety net already published it) is ignored:
+     * [onTerminal] must fire once per submission. [onTerminal] runs after the
+     * publication, outside the lock, so a conflating collector cannot lose it.
      */
     private fun complete(job: Job, state: ConversionState) {
+        var published = false
         synchronized(lock) {
-            if (activeJob === job) activeJob = null
-            mutableState.value = state
+            if (activeJob === job) {
+                activeJob = null
+                mutableState.value = state
+                published = true
+            }
         }
-        onTerminal(state)
+        if (published) onTerminal(state)
     }
 
     private suspend fun runJob(request: ConversionRequest) {
