@@ -124,24 +124,22 @@ class BreadcrumbRingBuffer(private val capacity: Int = BreadcrumbStore.DEFAULT_C
     private val lock = Any()
     private val entries = ArrayDeque<Breadcrumb>()
 
-    fun add(breadcrumb: Breadcrumb) {
-        synchronized(lock) {
-            entries.addLast(breadcrumb)
-            while (entries.size > capacity) entries.removeFirst()
-        }
+    fun add(breadcrumb: Breadcrumb): Int = synchronized(lock) {
+        entries.addLast(breadcrumb)
+        while (entries.size > capacity) entries.removeFirst()
+        entries.size
     }
 
     /** Replaces the buffer with [recovered] followed by current entries, capped. */
-    fun restore(recovered: List<Breadcrumb>) {
-        synchronized(lock) {
-            val merged = (recovered + entries).takeLast(capacity)
-            entries.clear()
-            entries.addAll(merged)
-        }
+    fun restore(recovered: List<Breadcrumb>): Int = synchronized(lock) {
+        val merged = (recovered + entries).takeLast(capacity)
+        entries.clear()
+        entries.addAll(merged)
+        entries.size
     }
 
     /** Drops oldest entries until the encoded lines fit [maxBytes] (keeps at least one). */
-    fun trimToByteBudget(maxBytes: Int, encode: (Breadcrumb) -> String) {
+    fun trimToByteBudget(maxBytes: Int, encode: (Breadcrumb) -> String): Int {
         fun encodedBytes(breadcrumb: Breadcrumb): Int =
             encode(breadcrumb).toByteArray(Charsets.UTF_8).size + 1
         synchronized(lock) {
@@ -150,6 +148,7 @@ class BreadcrumbRingBuffer(private val capacity: Int = BreadcrumbStore.DEFAULT_C
                 val removed = entries.removeFirst()
                 bytes -= encodedBytes(removed)
             }
+            return entries.size
         }
     }
 
@@ -200,7 +199,9 @@ class BreadcrumbStore(
     }
 
     override fun record(category: BreadcrumbCategory, event: String, detail: String) {
-        ring.add(
+        // The size is read under the ring's lock, so a concurrent record()
+        // can never publish a stale count.
+        mutableCount.value = ring.add(
             Breadcrumb(
                 timestampEpochMs = clock(),
                 category = category,
@@ -208,13 +209,12 @@ class BreadcrumbStore(
                 detail = BreadcrumbText.sanitize(detail, MAX_DETAIL_CHARS),
             ),
         )
-        mutableCount.value = ring.size
         scope.launch { persistQuietly() }
     }
 
     /** Records and persists inline; for tests and callers already on IO. */
     suspend fun recordAndPersist(category: BreadcrumbCategory, event: String, detail: String) {
-        ring.add(
+        mutableCount.value = ring.add(
             Breadcrumb(
                 timestampEpochMs = clock(),
                 category = category,
@@ -222,7 +222,6 @@ class BreadcrumbStore(
                 detail = BreadcrumbText.sanitize(detail, MAX_DETAIL_CHARS),
             ),
         )
-        mutableCount.value = ring.size
         persistMutex.withLock { persistLocked() }
     }
 
@@ -254,8 +253,7 @@ class BreadcrumbStore(
 
     private fun persistLocked() {
         loadLocked()
-        ring.trimToByteBudget(maxBytes) { BreadcrumbText.encodeLine(it) }
-        mutableCount.value = ring.size
+        mutableCount.value = ring.trimToByteBudget(maxBytes) { BreadcrumbText.encodeLine(it) }
         if (!directory.isDirectory && !directory.mkdirs()) {
             throw IOException("cannot create breadcrumb directory: $directory")
         }
@@ -285,15 +283,15 @@ class BreadcrumbStore(
             return
         }
         val recovered = ArrayDeque<Breadcrumb>(capacity)
-        file.bufferedReader().useLines { lines ->
-            for (line in lines) {
-                val parsed = BreadcrumbText.decodeLine(line) ?: continue
-                recovered.addLast(parsed)
-                while (recovered.size > capacity) recovered.removeFirst()
-            }
+        // Read at most the byte budget: our own writes never exceed it, so a
+        // larger file is corrupt/foreign and a single newline-free line must
+        // not be materialized unbounded before the caps apply.
+        for (line in readCappedText(file, maxBytes).lineSequence()) {
+            val parsed = BreadcrumbText.decodeLine(line) ?: continue
+            recovered.addLast(parsed)
+            while (recovered.size > capacity) recovered.removeFirst()
         }
-        ring.restore(recovered.toList())
-        mutableCount.value = ring.size
+        mutableCount.value = ring.restore(recovered.toList())
         loaded = true
         // Stale temp files from a crashed write are still private bounded
         // litter; clear them so repeated crashes cannot accumulate files.
@@ -302,6 +300,20 @@ class BreadcrumbStore(
                 candidate.delete()
             }
         }
+    }
+
+    /** Reads at most [limit] bytes of [file] as UTF-8 (the tail is discarded). */
+    private fun readCappedText(file: File, limit: Int): String {
+        val buffer = ByteArray(limit)
+        var total = 0
+        file.inputStream().use { stream ->
+            while (total < buffer.size) {
+                val read = stream.read(buffer, total, buffer.size - total)
+                if (read <= 0) break
+                total += read
+            }
+        }
+        return String(buffer, 0, total, Charsets.UTF_8)
     }
 
     companion object {

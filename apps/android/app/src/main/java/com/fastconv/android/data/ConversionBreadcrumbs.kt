@@ -40,11 +40,23 @@ object ConversionBreadcrumbs {
             " sourceBytes=${outcome.sourceSizeBytes ?: -1}"
 
     fun failedDetail(request: ConversionRequest, failure: FastconvFailure): String =
-        // userMessage is already stripped of staging paths and build hints;
-        // the store sanitizes length/control characters on top of that.
+        // userMessage is already stripped of staging paths and build hints,
+        // but SAF errors embed the source content:// URI, whose percent-encoded
+        // document ID is the user's file/folder path. The store sanitizes
+        // length/control characters on top of this redaction.
         startedDetail(request) +
-            " error=${failure::class.simpleName}: ${failure.userMessage}"
+            " error=${failure::class.simpleName}: ${redactUris(failure.userMessage)}"
 
     fun cancelledDetail(request: ConversionRequest): String =
         startedDetail(request) + " cancelled=true"
+
+    /**
+     * Replaces every URI - the only place document IDs appear. One or two
+     * slashes: the frozen user message may already have had path segments
+     * collapsed (`content:/primary%3ADCIM...`), and a percent-encoded
+     * document ID is still the user's path.
+     */
+    private fun redactUris(message: String): String = URI_REGEX.replace(message, "<uri>")
+
+    private val URI_REGEX = Regex("""[A-Za-z][A-Za-z0-9+.\-]*:/{1,2}\S+""")
 }

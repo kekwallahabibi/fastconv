@@ -138,6 +138,24 @@ class BreadcrumbStoreTest {
     }
 
     @Test
+    fun `oversized corrupt log is read only up to the byte budget`() = runTest {
+        val directory = temporary.newFolder("crash-reports")
+        // One newline-free line far beyond the budget: a naive readLine would
+        // materialize the whole file before the caps apply.
+        File(directory, BreadcrumbStore.FILE_NAME).writeText("x".repeat(4 * 1024 * 1024))
+
+        val store = newStore(directory = directory, maxBytes = 1024)
+        store.load()
+
+        // The truncated line is not a valid breadcrumb; nothing was recovered
+        // and the store stays usable within its budget.
+        assertEquals(0, store.snapshot().size)
+        store.recordAndPersist(BreadcrumbCategory.APP, "app_launched", "sdk=35")
+        assertEquals(1, store.snapshot().size)
+        assertTrue(File(directory, BreadcrumbStore.FILE_NAME).length() <= 1024L)
+    }
+
+    @Test
     fun `async record persists through the injected scope`() = runTest {
         val directory = temporary.newFolder("crash-reports")
         val store = newStore(directory = directory)

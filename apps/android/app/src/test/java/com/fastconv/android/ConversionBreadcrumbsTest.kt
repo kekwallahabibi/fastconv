@@ -103,6 +103,22 @@ class ConversionBreadcrumbsTest {
     }
 
     @Test
+    fun `failed summary redacts content URIs and their document ids`() {
+        val detail = ConversionBreadcrumbs.failedDetail(
+            ConversionRequest.ConvertImage(source, target, format = "png"),
+            FastconvFailure.Io(
+                "cannot open 'rw' descriptor for " +
+                    "content://com.android.externalstorage.documents/tree/primary%3ADCIM/document/primary%3ADCIM%2Fphoto.jpg",
+            ),
+        )
+
+        assertTrue(detail.contains("error=Io:"))
+        assertFalse(detail.contains("content://"))
+        assertFalse(detail.contains("primary%3A"))
+        assertFalse(detail.contains("photo.jpg"))
+    }
+
+    @Test
     fun `cancelled summary is kind format and the flag`() {
         assertEquals(
             "kind=stack_images sources=2 target=gif cancelled=true",
