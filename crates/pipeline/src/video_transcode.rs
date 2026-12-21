@@ -701,12 +701,12 @@ impl StreamingResampler {
             .saturating_add(tail_calls)
             .saturating_add(8);
         // One bounded block at a time, handed downstream before the next
-        // block is produced. The block is reserved for exactly one output
-        // hop with `try_reserve_exact` and the reported capacity is checked
-        // against that bound, so the capacity live alongside the remix
-        // output never exceeds the admitted transient allowance (exact
-        // reservations report the requested capacity; the check keeps the
-        // bound enforceable rather than assumed).
+        // block is produced. The block is reserved for one output hop with
+        // `try_reserve_exact` and its reported capacity is checked against
+        // that bound, so the capacity live alongside the (likewise
+        // capacity-checked) remix output stays within the admitted
+        // transient allowance by construction, not by assumption about
+        // reservation reporting.
         let block_limit = self.chunk_out.saturating_mul(self.channels);
         let mut block = Vec::new();
         block.try_reserve_exact(block_limit).map_err(|_| {
@@ -2058,7 +2058,13 @@ fn mix_to_channels(pcm: &[f32], from: usize, to: usize) -> Result<Cow<'_, [f32]>
     }
     let frames = pcm.len() / from;
     let out_len = frames.checked_mul(to).ok_or_else(invalid)?;
-    let mut out = Vec::with_capacity(out_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(|_| {
+        encode_error(
+            Path::new("audio-mix"),
+            "cannot allocate channel remix buffer",
+        )
+    })?;
     let divisor = f32::from(u16::try_from(from).unwrap_or(u16::MAX));
     for frame in pcm.chunks_exact(from) {
         let left = frame.first().copied().unwrap_or(0.0);
@@ -2096,6 +2102,18 @@ fn mix_to_channels(pcm: &[f32], from: usize, to: usize) -> Result<Cow<'_, [f32]>
                 _ => right * 0.5,
             };
             out.push(frame.get(channel).copied().unwrap_or(mixed));
+        }
+    }
+    // The remix output coexists with the drain/passthrough block it was made
+    // from, so its reported capacity must stay within the admitted block
+    // bound (`out_len`); shrink once and fail closed if it still exceeds it.
+    if out.capacity() > out_len {
+        out.shrink_to_fit();
+        if out.capacity() > out_len {
+            return Err(encode_error(
+                Path::new("audio-mix"),
+                "channel remix buffer capacity exceeds the admitted block bound",
+            ));
         }
     }
     Ok(Cow::Owned(out))
