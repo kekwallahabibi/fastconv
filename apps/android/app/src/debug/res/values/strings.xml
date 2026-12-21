@@ -72,6 +72,7 @@
     <string name="benchmark_ffmpeg_state_not_executable">Not executable</string>
     <string name="benchmark_ffmpeg_state_wrong_abi">Wrong ABI</string>
     <string name="benchmark_ffmpeg_state_version_failed">Version check failed</string>
+    <string name="benchmark_ffmpeg_state_not_probed">Not checked yet (runs on Run)</string>
     <string name="benchmark_ffmpeg_candidate_line">%1$s: %2$s (%3$s)</string>
     <string name="benchmark_ffmpeg_inline_validation">%1$s: %2$s</string>
     <string name="benchmark_ffmpeg_path_label">ffmpeg path (optional)</string>

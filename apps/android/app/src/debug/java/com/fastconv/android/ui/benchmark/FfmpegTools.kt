@@ -163,6 +163,15 @@ sealed interface FfmpegSetupState {
         override val detail: String,
         override val versionLine: String? = null,
     ) : FfmpegSetupState
+
+    /**
+     * File, exec bit and ABI are fine, but the `-version` probe (an exec) was
+     * deferred to an explicit run action (R-ANDROID-06). Distinct from
+     * [VersionFailed] so the UI can offer Run instead of "unavailable".
+     */
+    data class NotProbed(override val detail: String) : FfmpegSetupState {
+        override val versionLine: String? get() = null
+    }
 }
 
 /** One searched candidate with its verdict; the UI can explain every rejected path. */
@@ -187,6 +196,13 @@ data class FfmpegLookup(
 ) {
     /** The accepted candidate, if any. */
     val validStatus: FfmpegCandidateStatus? get() = candidateStatuses.firstOrNull { it.valid }
+
+    /**
+     * A candidate whose cheap gates passed but whose version probe waits for
+     * an explicit run action; Run may still validate it (R-ANDROID-06).
+     */
+    val deferredStatus: FfmpegCandidateStatus?
+        get() = candidateStatuses.firstOrNull { it.state is FfmpegSetupState.NotProbed }
 
     /**
      * The state the setup card explains: the accepted tool, else the typed
@@ -316,7 +332,9 @@ object FfmpegDetection {
             }
         }
         return when (versionResult) {
-            null -> FfmpegSetupState.VersionFailed("ffmpeg -version was not probed")
+            // Gates passed but the probe was deferred: not a failure, and an
+            // explicit run may still validate this binary.
+            null -> FfmpegSetupState.NotProbed("ffmpeg -version not probed yet; it runs on an explicit run action")
             is FfmpegVersionProbe.Success -> {
                 val line = versionLine(versionResult.output)
                 if (line == null) {

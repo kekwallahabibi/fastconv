@@ -217,6 +217,7 @@ class BenchmarkSuiteFfmpegTest {
         source: SuiteSource,
         executor: SuiteFfmpegExecutor?,
         binaryPath: String? = "/data/local/tmp/ffmpeg",
+        identity: FfmpegBinaryIdentity? = null,
         unavailableReason: String? = null,
         onRowStartPersist: suspend (SuiteRow, Int, Int) -> Unit = { _, _, _ -> },
     ): BenchmarkSuiteRunner {
@@ -231,6 +232,7 @@ class BenchmarkSuiteFfmpegTest {
             ffmpegVersionLine = "ffmpeg version 6.1.1",
             ffmpegUnavailableReason = unavailableReason,
             ffmpegExecutor = executor,
+            ffmpegIdentity = identity,
             factoryCapabilities = capabilities(),
             onRowStartPersist = onRowStartPersist,
         )
@@ -546,5 +548,38 @@ class BenchmarkSuiteFfmpegTest {
         } catch (failure: AssertionError) {
             fail("hashCode must not throw: $failure")
         }
+    }
+
+    @Test
+    fun binaryReplacedBetweenRepeatsIsRefusedAndNeverExecutedAgain() = runTest {
+        val dir = tempDir()
+        val events = Events()
+        val binary = File(dir, "ffmpeg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val identity = FfmpegIdentity.of(binary)
+        val executor = FakeExecutor(events)
+        executor.handler = { _, _ ->
+            // Replace the binary after the first repeat, keeping length and mtime.
+            val mtime = binary.lastModified()
+            binary.writeBytes(byteArrayOf(9, 9, 9, 9))
+            binary.setLastModified(mtime)
+            FfmpegResult(exitCode = 0, output = "", timedOut = false)
+        }
+        val results = runner(
+            events,
+            SuiteSource.FFMPEG_ONLY,
+            executor,
+            binaryPath = binary.absolutePath,
+            identity = identity,
+        ).runAll(dir, events)
+
+        assertTrue(results.isNotEmpty())
+        assertTrue(
+            results.all { result ->
+                result.ffmpegFailure?.contains("changed since it was probed") == true
+            },
+        )
+        // Exactly one repeat ever executed: after the replacement every later
+        // repeat (same row and all following rows) is refused before exec.
+        assertEquals(1, executor.calls.size)
     }
 }

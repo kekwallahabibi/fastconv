@@ -72,6 +72,11 @@ class BenchmarkSuiteRunner(
     private val ffmpegUnavailableReason: String? = null,
     private val ffmpegExecutor: SuiteFfmpegExecutor? = null,
     private val ffmpegTimeoutMs: Long = FfmpegProcess.DEFAULT_TIMEOUT_MS,
+    /**
+     * Identity accepted at probe time. Re-verified before every repeat, OUTSIDE
+     * the timed section so the digest never inflates ffmpeg samples.
+     */
+    private val ffmpegIdentity: FfmpegBinaryIdentity? = null,
     /** Compiled capabilities for factory-dispatched rows; null fails those rows concretely. */
     private val factoryCapabilities: FfiCompiledCapabilities? = null,
     /**
@@ -425,6 +430,15 @@ class BenchmarkSuiteRunner(
             // the input/output paths from generated fixtures and this runner.
             val args = suiteFfmpegArgs(row, inputFiles, perRunDir, output)
             argv = args
+            // Verify the binary BEFORE the timer starts: the check hashes the
+            // whole file and must never count as conversion time. A replaced
+            // binary is refused, never executed. Production always supplies the
+            // identity with a valid tool (null only in tests without a binary).
+            if (ffmpegIdentity != null && !FfmpegIdentity.matches(File(binary), ffmpegIdentity)) {
+                failure = "ffmpeg binary changed since it was probed; refusing to execute it: $binary"
+                stderrTail = failure
+                break
+            }
             try {
                 val started = clock()
                 ranBinary = binary

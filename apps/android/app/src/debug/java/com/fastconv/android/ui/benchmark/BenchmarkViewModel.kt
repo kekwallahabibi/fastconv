@@ -104,7 +104,9 @@ data class BenchmarkUiState(
      */
     fun runBlockReason(): RunBlocker? {
         val selected = preset ?: return RunBlocker.NoPreset
-        val ffmpegReady = ffmpegTool != null
+        // A deferred candidate (gates passed, probe waits for Run) is not
+        // "unavailable": the explicit run action probes it before use.
+        val ffmpegReady = ffmpegTool != null || ffmpegLookup?.deferredStatus != null
         return when (mode) {
             BenchmarkMode.COMPARISON ->
                 if (ffmpegReady) null else RunBlocker.FfmpegUnavailable(ffmpegLookup?.primaryStatus?.state)
@@ -154,10 +156,14 @@ class BenchmarkViewModel(
             val restoredPath = restored?.takeIf { it.isNotBlank() }
             if (restoredPath != null && mutableState.value.ffmpegPathInput.isBlank()) {
                 mutableState.update { it.copy(ffmpegPathInput = restoredPath) }
+                // Only a path this initializer installed is "restored": a path
+                // the user selected meanwhile keeps its explicit provenance and
+                // its probe. A restored picker path is not exec-probed until the
+                // user acts (R-ANDROID-06).
+                refreshFfmpeg(restoredUserPath = true)
+            } else {
+                refreshFfmpeg()
             }
-            // A restored picker path was not chosen in this session: do not
-            // exec it until the user acts (R-ANDROID-06).
-            refreshFfmpeg(restoredUserPath = restoredPath != null)
         }
     }
 
@@ -666,9 +672,9 @@ class BenchmarkViewModel(
             ffmpegBinaryPath = ffmpegTool?.path,
             ffmpegVersionLine = ffmpegVersionLine,
             ffmpegUnavailableReason = ffmpegUnavailableReason,
-            // Re-checked before every repeat: a binary replaced after the run-start
-            // check is refused, never executed.
-            ffmpegExecutor = ffmpegTool?.let { IdentityBoundSuiteFfmpegExecutor(it.identity) },
+            // Re-checked before every repeat, outside the timed section: a binary
+            // replaced after the run-start check is refused, never executed.
+            ffmpegIdentity = ffmpegTool?.identity,
             factoryCapabilities = capabilities,
             onRowStartPersist = { row, index, total ->
                 // Inline-persisted BEFORE the row's native code runs: a crash

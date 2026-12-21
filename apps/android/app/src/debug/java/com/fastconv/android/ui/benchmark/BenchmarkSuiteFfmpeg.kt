@@ -60,25 +60,6 @@ object ProcessSuiteFfmpegExecutor : SuiteFfmpegExecutor {
         FfmpegProcess(binaryPath, timeoutMs).run(args)
 }
 
-/**
- * [SuiteFfmpegExecutor] that re-verifies the probed binary's identity before
- * EVERY repeat and refuses to execute a replaced binary with a concrete
- * error. Closes the window between the one-time check at run start and the
- * later repeats (TOCTOU); the digest is computed on the caller's IO context.
- */
-class IdentityBoundSuiteFfmpegExecutor(
-    private val expectedIdentity: FfmpegBinaryIdentity?,
-    private val delegate: SuiteFfmpegExecutor = ProcessSuiteFfmpegExecutor,
-) : SuiteFfmpegExecutor {
-    override suspend fun run(binaryPath: String, args: List<String>, timeoutMs: Long): FfmpegResult {
-        if (!FfmpegIdentity.matches(File(binaryPath), expectedIdentity)) {
-            throw BenchmarkToolException(
-                "ffmpeg binary changed since it was probed; refusing to execute it: $binaryPath",
-            )
-        }
-        return delegate.run(binaryPath, args, timeoutMs)
-    }
-}
 
 /**
  * Fair ffmpeg argv (codec arguments only, after [FfmpegPlan.base]) for one

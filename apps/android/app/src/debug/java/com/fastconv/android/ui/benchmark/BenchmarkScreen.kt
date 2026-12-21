@@ -585,6 +585,7 @@ private fun stateLabel(state: FfmpegSetupState): String = stringResource(
         is FfmpegSetupState.NotExecutable -> R.string.benchmark_ffmpeg_state_not_executable
         is FfmpegSetupState.WrongAbi -> R.string.benchmark_ffmpeg_state_wrong_abi
         is FfmpegSetupState.VersionFailed -> R.string.benchmark_ffmpeg_state_version_failed
+        is FfmpegSetupState.NotProbed -> R.string.benchmark_ffmpeg_state_not_probed
     },
 )
 

@@ -53,6 +53,15 @@ class BenchmarkGatingTest {
     }
 
     @Test
+    fun comparisonWithDeferredCandidateCanRunAndProbesOnRun() {
+        // Gates passed but the version probe waits for the explicit run action.
+        val deferred = FfmpegSetupState.NotProbed("ffmpeg -version not probed yet")
+        val ui = state(BenchmarkMode.COMPARISON, lookup = lookup(deferred))
+        assertNull(ui.runBlockReason())
+        assertTrue(ui.canRun)
+    }
+
+    @Test
     fun comparisonWithValidFfmpegCanRun() {
         val ui = state(BenchmarkMode.COMPARISON, lookup = lookup(FfmpegSetupState.Valid("ffmpeg version 6.1")))
         assertNull(ui.runBlockReason())

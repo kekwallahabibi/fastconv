@@ -76,33 +76,6 @@ class FfmpegIdentityTest {
     }
 
     @Test
-    fun identityBoundExecutorRefusesReplacementBetweenRepeats() = runTest {
-        val file = binary("ffmpeg", byteArrayOf(1, 2, 3, 4))
-        val delegate = RecordingSuiteFfmpegExecutor()
-        val executor = IdentityBoundSuiteFfmpegExecutor(FfmpegIdentity.of(file), delegate)
-        executor.run(file.absolutePath, listOf("-version"), 1_000)
-        assertEquals(1, delegate.calls)
-        // Same length and mtime, different payload: only the digest detects it.
-        val mtime = file.lastModified()
-        file.writeBytes(byteArrayOf(9, 9, 9, 9))
-        file.setLastModified(mtime)
-        val failure = runCatching {
-            executor.run(file.absolutePath, listOf("-version"), 1_000)
-        }.exceptionOrNull()
-        assertTrue(failure is BenchmarkToolException)
-        assertEquals(1, delegate.calls)
-    }
-
-    private class RecordingSuiteFfmpegExecutor : SuiteFfmpegExecutor {
-        var calls: Int = 0
-
-        override suspend fun run(binaryPath: String, args: List<String>, timeoutMs: Long): FfmpegResult {
-            calls += 1
-            return FfmpegResult(exitCode = 0, output = "", timedOut = false)
-        }
-    }
-
-    @Test
     fun probePolicyGatesAppDataAndRestoredPaths() {
         // Explicitly typed/picked in this session: probed immediately.
         assertTrue(FfmpegSource.USER_INPUT.mayProbeBeforeExplicitRun(restoredUserPath = false))
