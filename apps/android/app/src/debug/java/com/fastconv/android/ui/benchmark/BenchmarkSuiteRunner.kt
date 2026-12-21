@@ -441,8 +441,11 @@ class BenchmarkSuiteRunner(
             }
             try {
                 val started = clock()
-                ranBinary = binary
                 val result = executor.run(binary, args, ffmpegTimeoutMs)
+                // Only after the child actually launched: a refused/failed
+                // start must not export a binary path that never ran. Timeouts
+                // return normally (timedOut result), so they keep the metadata.
+                ranBinary = binary
                 val elapsedMs = (clock() - started) / 1_000_000.0
                 when {
                     result.timedOut -> {

@@ -26,6 +26,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.fastconv_ffi.FfiMediaEndpoint
 
+/** What the benchmark initializer does after restoring a persisted ffmpeg path. */
+enum class InitDiscovery {
+    /** Install the saved path and discover it without exec-probing (restored, R-ANDROID-06). */
+    PROBE_RESTORED,
+
+    /** No path anywhere yet: run the documented search immediately. */
+    LOOKUP_BLANK,
+
+    /** The user already selected a path: its lookup owns discovery and must not be superseded. */
+    SKIP_USER_SELECTION,
+}
+
+/**
+ * Decides the initializer's discovery step after the (IO) preference read:
+ * a selection made meanwhile keeps its explicit provenance and its lookup
+ * instead of being discarded by the older initializer generation.
+ */
+fun initDiscoveryDecision(restoredPath: String?, currentInput: String): InitDiscovery = when {
+    currentInput.isNotBlank() -> InitDiscovery.SKIP_USER_SELECTION
+    restoredPath != null -> InitDiscovery.PROBE_RESTORED
+    else -> InitDiscovery.LOOKUP_BLANK
+}
+
 /** What the run is doing right now; the screen renders it localized. */
 sealed interface BenchmarkPhase {
     data object Idle : BenchmarkPhase
@@ -154,15 +177,20 @@ class BenchmarkViewModel(
         scope.launch {
             val restored = withContext(Dispatchers.IO) { restoredPickedFfmpegPath() }
             val restoredPath = restored?.takeIf { it.isNotBlank() }
-            if (restoredPath != null && mutableState.value.ffmpegPathInput.isBlank()) {
-                mutableState.update { it.copy(ffmpegPathInput = restoredPath) }
-                // Only a path this initializer installed is "restored": a path
-                // the user selected meanwhile keeps its explicit provenance and
-                // its probe. A restored picker path is not exec-probed until the
-                // user acts (R-ANDROID-06).
-                refreshFfmpeg(restoredUserPath = true)
-            } else {
-                refreshFfmpeg()
+            val currentInput = mutableState.value.ffmpegPathInput
+            when (initDiscoveryDecision(restoredPath, currentInput)) {
+                InitDiscovery.PROBE_RESTORED -> {
+                    val path = restoredPath ?: return@launch
+                    mutableState.update { it.copy(ffmpegPathInput = path) }
+                    // A restored picker path was not chosen in this session: do
+                    // not exec it until the user acts (R-ANDROID-06).
+                    refreshFfmpeg(restoredUserPath = true)
+                }
+                // Nothing else could own discovery: run the documented search.
+                InitDiscovery.LOOKUP_BLANK -> refreshFfmpeg()
+                // A selection started meanwhile: its lookup must not be
+                // superseded (and discarded) by this initializer.
+                InitDiscovery.SKIP_USER_SELECTION -> Unit
             }
         }
     }

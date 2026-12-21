@@ -582,4 +582,26 @@ class BenchmarkSuiteFfmpegTest {
         // repeat (same row and all following rows) is refused before exec.
         assertEquals(1, executor.calls.size)
     }
+
+    @Test
+    fun firstRepeatLaunchFailureExportsNoBinaryMetadata() = runTest {
+        val dir = tempDir()
+        val events = Events()
+        val binary = File(dir, "ffmpeg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val executor = FakeExecutor(events)
+        executor.handler = { _, _ -> throw BenchmarkToolException("exec format error") }
+        val results = runner(
+            events,
+            SuiteSource.FFMPEG_ONLY,
+            executor,
+            binaryPath = binary.absolutePath,
+            identity = FfmpegIdentity.of(binary),
+        ).runAll(dir, events)
+
+        assertTrue(results.isNotEmpty())
+        assertTrue(results.all { it.ffmpegFailure != null })
+        // No child ever launched: the path/version must not be exported.
+        assertTrue(results.all { it.ffmpegBinaryPath == null })
+        assertTrue(results.all { it.ffmpegVersionLine == null })
+    }
 }

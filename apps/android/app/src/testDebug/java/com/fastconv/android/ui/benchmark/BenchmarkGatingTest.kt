@@ -122,4 +122,21 @@ class BenchmarkGatingTest {
             state(BenchmarkMode.COMPARISON, lookup = null).runBlockReason(),
         )
     }
+
+    @Test
+    fun initDiscoveryNeverSupersedesAConcurrentSelection() {
+        // The preference read is IO: a picker selection may land first.
+        assertEquals(
+            InitDiscovery.SKIP_USER_SELECTION,
+            initDiscoveryDecision(restoredPath = "/saved/ffmpeg", currentInput = "/picked/ffmpeg"),
+        )
+        assertEquals(
+            InitDiscovery.PROBE_RESTORED,
+            initDiscoveryDecision(restoredPath = "/saved/ffmpeg", currentInput = ""),
+        )
+        assertEquals(
+            InitDiscovery.LOOKUP_BLANK,
+            initDiscoveryDecision(restoredPath = null, currentInput = ""),
+        )
+    }
 }
