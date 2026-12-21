@@ -141,8 +141,9 @@ class BenchmarkSuiteRunner(
                 } else {
                     null
                 },
-                ffmpegBinaryPath = if (source.includesFfmpeg) ffmpegBinaryPath else null,
-                ffmpegVersionLine = if (source.includesFfmpeg) ffmpegVersionLine else null,
+                // No live invocation happened in these setup-failure paths.
+                ffmpegBinaryPath = null,
+                ffmpegVersionLine = null,
             )
         }
         if (!rowDir.exists() && !rowDir.mkdirs()) {
@@ -155,8 +156,9 @@ class BenchmarkSuiteRunner(
                 source = source,
                 ffmpegChecks = ffmpegUnavailableChecks(detail),
                 ffmpegFailure = if (source.includesFfmpeg) detail else null,
-                ffmpegBinaryPath = if (source.includesFfmpeg) ffmpegBinaryPath else null,
-                ffmpegVersionLine = if (source.includesFfmpeg) ffmpegVersionLine else null,
+                // No live invocation happened in these setup-failure paths.
+                ffmpegBinaryPath = null,
+                ffmpegVersionLine = null,
             )
         }
 
@@ -183,8 +185,8 @@ class BenchmarkSuiteRunner(
             ffmpegChecks = ffmpeg.checks,
             ffmpegFailure = ffmpeg.failure,
             ffmpegStderrTail = ffmpeg.stderrTail,
-            ffmpegBinaryPath = if (source.includesFfmpeg) ffmpegBinaryPath else null,
-            ffmpegVersionLine = if (source.includesFfmpeg) ffmpegVersionLine else null,
+            ffmpegBinaryPath = ffmpeg.binaryPath,
+            ffmpegVersionLine = if (ffmpeg.binaryPath != null) ffmpegVersionLine else null,
             ffmpegArgv = ffmpeg.argv,
             dispatchKind = fastconv.dispatchKind,
         )
@@ -205,6 +207,8 @@ class BenchmarkSuiteRunner(
         val stderrTail: String?,
         val outputBytes: Long?,
         val argv: List<String>,
+        /** Binary that actually started a live run; null when no invocation happened. */
+        val binaryPath: String? = null,
     )
 
     private suspend fun runFastconvSide(
@@ -404,6 +408,7 @@ class BenchmarkSuiteRunner(
         var stderrTail: String? = null
         var lastOutput: File? = null
         var argv: List<String> = emptyList()
+        var ranBinary: String? = null
         for (repeat in 0 until BenchmarkSuite.REPEATS) {
             if (isCancelled()) throw CancellationException("suite cancelled")
             val perRunDir = File(rowDir, "ffmpeg-repeat-$repeat")
@@ -422,6 +427,7 @@ class BenchmarkSuiteRunner(
             argv = args
             try {
                 val started = clock()
+                ranBinary = binary
                 val result = executor.run(binary, args, ffmpegTimeoutMs)
                 val elapsedMs = (clock() - started) / 1_000_000.0
                 when {
@@ -487,6 +493,7 @@ class BenchmarkSuiteRunner(
             }
         }
         return FfmpegSide(
+            binaryPath = ranBinary,
             samplesMs = samples,
             checks = checks,
             failure = failure,

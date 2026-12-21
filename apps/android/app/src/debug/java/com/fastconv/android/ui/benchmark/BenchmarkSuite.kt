@@ -103,7 +103,12 @@ data class SuiteRowResult(
     val ffmpegStderrTail: String? = null,
     /** User-supplied binary that ran live; null when no live ffmpeg ran. */
     val ffmpegBinaryPath: String? = null,
-    /** First `ffmpeg version ...` line captured when the binary ran. */
+    /**
+     * First `ffmpeg version ...` line from the discovery probe of the binary
+     * that then ran live; null when no live ffmpeg invocation happened. This
+     * is discovery-time metadata (identity of the executed binary), not
+     * per-run process output - the run's own output tail is [ffmpegStderrTail].
+     */
     val ffmpegVersionLine: String? = null,
     /** Exact argv after the binary for the live runs (empty when ffmpeg did not run). */
     val ffmpegArgv: List<String> = emptyList(),
@@ -702,12 +707,6 @@ object BenchmarkSuiteReport {
                         "- ratio reference/device: ${formatSpeedup(result.ratioAgainst(entry))} " +
                             "(stored desktop median / on-device median; different input sizes, see provenance note; " +
                             "stored-reference ratio because no live ffmpeg median is available)",
-                    )
-                } else {
-                    appendLine(
-                        "- ratio reference/device: ${formatSpeedup(result.ratioAgainst(entry))} " +
-                            "(stored desktop median / on-device median; shown for scale only, the live speedup above " +
-                            "is the same-input comparison)",
                     )
                 }
             }

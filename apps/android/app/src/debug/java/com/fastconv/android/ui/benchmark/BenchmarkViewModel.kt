@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -138,6 +139,8 @@ class BenchmarkViewModel(
     // during a benchmark run is diagnosable from the exported report too.
     private val breadcrumbs = com.fastconv.android.data.BreadcrumbStore.get(context.applicationContext)
     private val cancelRequested = AtomicBoolean(false)
+    /** Monotonic ffmpeg-discovery request id; stale completions are discarded. */
+    private val discoveryGeneration = AtomicLong(0)
     private var runJob: Job? = null
 
     private val mutableState = MutableStateFlow(BenchmarkUiState())
@@ -279,11 +282,18 @@ class BenchmarkViewModel(
     /** Re-runs the documented ffmpeg search with the currently typed path. */
     fun refreshFfmpeg() {
         val userPath = mutableState.value.ffmpegPathInput
+        // Only the newest lookup may publish: an older, slower discovery must
+        // never overwrite the state of a newer path (it could flip the source
+        // back to fastconv-only while the field holds a valid newer binary).
+        val generation = discoveryGeneration.incrementAndGet()
         scope.launch {
             val lookup = withContext(Dispatchers.IO) {
                 FfmpegLocator(context).locate(userPath)
             }
             mutableState.update { current ->
+                if (generation != discoveryGeneration.get()) {
+                    return@update current
+                }
                 // Default Both when a binary is found (and fastconv-only when
                 // none is) only until the user chooses a source explicitly.
                 // A running suite keeps the source it started with, and a
@@ -445,7 +455,11 @@ class BenchmarkViewModel(
     private suspend fun execute(preset: BenchmarkPreset) {
         val snapshot = mutableState.value
         val mode = snapshot.mode
-        val lookup = FfmpegLocator(context).locate(snapshot.ffmpegPathInput)
+        discoveryGeneration.incrementAndGet()
+        val lookup = FfmpegLocator(context).locate(
+            snapshot.ffmpegPathInput,
+            probeUnverifiedSources = true,
+        )
         mutableState.update { it.copy(ffmpegLookup = lookup) }
         val ffmpeg = lookup.tool
         // Comparison always needs ffmpeg; fastconv-only still needs it to
@@ -568,7 +582,13 @@ class BenchmarkViewModel(
     /** Suite implementation: fixtures, sequential run, validation, text+JSON exports. */
     private suspend fun executeSuite() {
         val suiteSource = mutableState.value.suiteSource
-        val ffmpegLookup = FfmpegLocator(context).locate(mutableState.value.ffmpegPathInput)
+        // Explicit Run action: the app-data/PATH candidates may now be probed
+        // (R-ANDROID-06); passive discovery only listed them.
+        discoveryGeneration.incrementAndGet()
+        val ffmpegLookup = FfmpegLocator(context).locate(
+            mutableState.value.ffmpegPathInput,
+            probeUnverifiedSources = true,
+        )
         mutableState.update { it.copy(ffmpegLookup = ffmpegLookup) }
         val ffmpegTool = ffmpegLookup.tool
         val ffmpegVersionLine = ffmpegLookup.validStatus?.versionLine
@@ -633,7 +653,7 @@ class BenchmarkViewModel(
         recordBenchmarkBreadcrumb(
             "suite_started",
             "source=${suiteSource.name.lowercase(Locale.ROOT)} rows=${BenchmarkSuite.all.size} " +
-                "ffmpeg=${ffmpegTool?.path ?: "none"}",
+                "ffmpeg_source=${ffmpegTool?.source?.name ?: "none"}",
         )
         val results = runner.runSuite(
             inputs = prepared.inputs,
@@ -888,7 +908,7 @@ class BenchmarkViewModel(
                         "-i", "sine=frequency=440:sample_rate=${BenchmarkFixtures.AUDIO_SAMPLE_RATE}:duration=2",
                         "-map", "0:v", "-map", "1:a",
                         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-b:a", "128k",
+                        "-c:a", "aac", "-b:a", "128k", "-ac", BenchmarkFixtures.AUDIO_CHANNELS.toString(),
                         "-shortest",
                         clip.absolutePath,
                     ),

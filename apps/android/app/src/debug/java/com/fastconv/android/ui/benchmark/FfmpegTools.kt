@@ -18,6 +18,14 @@ enum class FfmpegSource { USER_INPUT, EXTERNAL_FILES, BUNDLED_LIB, TMP, PATH_LOO
 data class FfmpegTool(val path: String, val source: FfmpegSource)
 
 /**
+ * True for locations whose contents the app does not exclusively control
+ * (app external files, process PATH): the `-version` probe executes whatever
+ * binary sits there, so it waits for an explicit run action (R-ANDROID-06).
+ */
+val FfmpegSource.probeNeedsExplicitRun: Boolean
+    get() = this == FfmpegSource.EXTERNAL_FILES || this == FfmpegSource.PATH_LOOKUP
+
+/**
  * Why one candidate path is or is not usable. Sealed so the setup card and the
  * run gating have to handle every state instead of a nullable tool; the data
  * variants keep the offending detail (and version line when one was read) for
@@ -326,8 +334,15 @@ class FfmpegLocator(private val context: Context) {
     /**
      * Locates a usable ffmpeg. Suspend so the `-version` probe stays in the
      * caller's cancellation context; callers run it on Dispatchers.IO.
+     *
+     * [probeUnverifiedSources] gates the `-version` probe of candidates in
+     * locations the app does not control (app external files, process PATH):
+     * passive discovery (screen load / restored path) only lists them with
+     * their file/exec-bit/ABI verdict, and the probe - which executes the
+     * binary - runs only when the user explicitly starts a run
+     * (R-ANDROID-06: no passive exec of app-data binaries).
      */
-    suspend fun locate(userPath: String?): FfmpegLookup {
+    suspend fun locate(userPath: String?, probeUnverifiedSources: Boolean = false): FfmpegLookup {
         val notes = mutableListOf<String>()
         val candidates = FfmpegSearchOrder.candidates(
             userPath = userPath,
@@ -339,7 +354,8 @@ class FfmpegLocator(private val context: Context) {
         // locate() costs at most one version probe. Rejected entries stay recorded.
         val statuses = buildList {
             for (candidate in candidates) {
-                val status = FfmpegCandidateStatus(candidate, inspect(candidate.path))
+                val mayProbe = probeUnverifiedSources || !candidate.source.probeNeedsExplicitRun
+                val status = FfmpegCandidateStatus(candidate, inspect(candidate.path, mayProbe))
                 add(status)
                 if (status.valid) break
             }
@@ -358,13 +374,13 @@ class FfmpegLocator(private val context: Context) {
      * The version probe only runs once the cheap gates (file, exec bit, ABI)
      * passed - spawning a binary the kernel would reject is pointless.
      */
-    private suspend fun inspect(path: String): FfmpegSetupState {
+    private suspend fun inspect(path: String, mayProbeVersion: Boolean): FfmpegSetupState {
         val file = File(path)
         val exists = file.isFile
         val executable = exists && file.canExecute()
         val elf = if (exists) readElf(file) else null
         val abis = supportedAbis()
-        val probe = if (executable && elf is ElfAbiResult.Known && elf.abi in abis) {
+        val probe = if (mayProbeVersion && executable && elf is ElfAbiResult.Known && elf.abi in abis) {
             probeVersion(path)
         } else {
             null

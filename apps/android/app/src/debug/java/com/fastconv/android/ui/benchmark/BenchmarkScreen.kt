@@ -324,6 +324,19 @@ private fun SuiteResultRow(result: SuiteRowResult) {
             color = MaterialTheme.colorScheme.error,
         )
     }
+    // Failed ffmpeg validation checks (not execution errors) carry their own
+    // concrete reason; without this the row only showed a bare FAIL in
+    // ffmpeg-only mode. Execution failures are already shown above.
+    if (result.ffmpegFailure == null) {
+        result.ffmpegChecks.filter { !it.passed }.forEach { check ->
+            Text(
+                text = "FAIL · ffmpeg: ${check.label}" +
+                    if (check.detail.isEmpty()) "" else " (${check.detail})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
     result.checks.filter { !it.passed }.forEach { check ->
         Text(
             text = "FAIL · ${check.label}" + if (check.detail.isEmpty()) "" else " (${check.detail})",
