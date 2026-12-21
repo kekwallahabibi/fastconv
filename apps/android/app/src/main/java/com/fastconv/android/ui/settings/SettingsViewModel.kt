@@ -6,8 +6,14 @@ import androidx.lifecycle.ViewModelProvider
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.FastconvFailure
 import com.fastconv.android.data.AppPreferences
+import com.fastconv.android.data.BreadcrumbCategory
+import com.fastconv.android.data.BreadcrumbStore
 import com.fastconv.android.data.CollisionStrategy
+import com.fastconv.android.data.CrashReportFormatter
 import com.fastconv.android.data.DarkThemePreference
+import com.fastconv.android.data.DeviceBuildInfo
+import com.fastconv.android.data.HistoricalExitSource
+import com.fastconv.android.data.LastExitInfo
 import com.fastconv.android.data.MemoryBudget
 import com.fastconv.android.data.MemoryPreset
 import com.fastconv.android.data.OutputSettings
@@ -15,9 +21,11 @@ import com.fastconv.android.data.SaveLocationMode
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemePreferences
 import com.fastconv.android.data.ThemeSettings
+import com.fastconv.android.data.androidDeviceInfo
 import com.fastconv.android.data.appPreferencesDataStore
 import com.fastconv.android.data.themePreferencesDataStore
 import java.io.IOException
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -106,6 +114,10 @@ data class SettingsUiState(
     /** Card preview of the budget the current preset resolves to. */
     val budgetPreview: FfiResourceBudget? = null,
     val hardware: HardwareInspectorState = HardwareInspectorState.Idle,
+    /** Previous process exit, loaded once off the main thread; null = none recorded. */
+    val lastExit: LastExitInfo? = null,
+    /** Breadcrumbs currently held by the crash-report store. */
+    val breadcrumbCount: Int = 0,
 )
 
 /**
@@ -125,6 +137,13 @@ class SettingsViewModel(
     private val ownsScope: Boolean = false,
     /** Dispatcher for the budget preview; tests inject their scheduler. */
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Crash-report breadcrumb store; null in tests that do not exercise it. */
+    private val breadcrumbs: BreadcrumbStore? = null,
+    /** Blocking previous-exit reader, always invoked on [ioDispatcher]. */
+    private val lastExitReader: HistoricalExitSource = HistoricalExitSource { null },
+    /** Blocking device/build facts, always resolved on [ioDispatcher] once. */
+    private val deviceInfoProvider: () -> DeviceBuildInfo = { DeviceBuildInfo.unknown() },
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
     private val hardwareRefreshes = MutableStateFlow<Int?>(null)
@@ -162,7 +181,11 @@ class SettingsViewModel(
         initialValue = OutputSettings(),
     )
 
-    val uiState: StateFlow<SettingsUiState> = combine(
+    private val lastExitState = MutableStateFlow<LastExitInfo?>(null)
+    private val deviceInfoState = MutableStateFlow(DeviceBuildInfo.unknown())
+    private val breadcrumbCountFlow: Flow<Int> = breadcrumbs?.count ?: flowOf(0)
+
+    private val baseState: Flow<SettingsUiState> = combine(
         themePreferences.settings,
         appPreferences.settings,
         hardwareState,
@@ -175,11 +198,85 @@ class SettingsViewModel(
             budgetPreview = budget,
             hardware = hardware,
         )
+    }
+
+    val uiState: StateFlow<SettingsUiState> = combine(
+        baseState,
+        lastExitState,
+        breadcrumbCountFlow,
+    ) { base, lastExit, breadcrumbCount ->
+        base.copy(lastExit = lastExit, breadcrumbCount = breadcrumbCount)
     }.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
         initialValue = SettingsUiState(),
     )
+
+    init {
+        // Previous-exit detection and the persisted breadcrumb load are
+        // binder/disk work: resolve them once on IO, never on the main
+        // thread, and record what the platform reported as evidence.
+        scope.launch {
+            val loaded = withContext(ioDispatcher) {
+                try {
+                    breadcrumbs?.load()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // An unreadable log must not block Settings; the store
+                    // counts the failure for the next export.
+                }
+                val exit = try {
+                    lastExitReader.readLastExit()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    null
+                }
+                val device = try {
+                    deviceInfoProvider()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    DeviceBuildInfo.unknown()
+                }
+                exit to device
+            }
+            deviceInfoState.value = loaded.second
+            val exit = loaded.first
+            lastExitState.value = exit
+            if (exit != null) {
+                breadcrumbs?.record(
+                    BreadcrumbCategory.APP,
+                    if (exit.isAbnormal) "previous_exit_abnormal" else "previous_exit",
+                    "reason=${exit.kind.name.lowercase(Locale.ROOT)}" +
+                        " code=${exit.reasonCode} pid=${exit.pid} importance=${exit.importance}",
+                )
+            }
+        }
+    }
+
+    /**
+     * Builds the plain-text crash report from the in-memory snapshot. Cheap
+     * and bounded (the ring caps at [BreadcrumbStore.DEFAULT_CAPACITY]), so
+     * the UI may call it from a click handler; the export itself is recorded
+     * as a breadcrumb after the snapshot is taken.
+     */
+    fun crashReport(): String {
+        val report = CrashReportFormatter.format(
+            breadcrumbs = breadcrumbs?.snapshot().orEmpty(),
+            lastExit = lastExitState.value,
+            device = deviceInfoState.value,
+            generatedAtEpochMs = clock(),
+            persistFailureCount = breadcrumbs?.persistFailureCount ?: 0L,
+        )
+        breadcrumbs?.record(
+            BreadcrumbCategory.DIAGNOSTICS,
+            "crash_report_exported",
+            "breadcrumbs=${breadcrumbs?.snapshot()?.size ?: 0}",
+        )
+        return report
+    }
 
     /** Budget the current preset resolves to right now, read at conversion time. */
     fun currentBudget(): FfiResourceBudget =
@@ -187,35 +284,48 @@ class SettingsViewModel(
 
     fun currentCollisionStrategy(): CollisionStrategy = outputSettings.value.collisionStrategy
 
-    fun setThemeMode(mode: ThemeMode) = persist { themePreferences.setThemeMode(mode) }
+    fun setThemeMode(mode: ThemeMode) = persist("theme_mode_changed", "mode=${mode.name.lowercase(Locale.ROOT)}") {
+        themePreferences.setThemeMode(mode)
+    }
 
     fun setDarkPreference(preference: DarkThemePreference) =
-        persist { themePreferences.setDarkThemePreference(preference) }
+        persist("dark_preference_changed", "preference=${preference.name.lowercase(Locale.ROOT)}") {
+            themePreferences.setDarkThemePreference(preference)
+        }
 
-    fun setSaveLocationMode(mode: SaveLocationMode) = persist { appPreferences.setSaveLocationMode(mode) }
+    fun setSaveLocationMode(mode: SaveLocationMode) =
+        persist("save_location_changed", "mode=${mode.storageKey}") { appPreferences.setSaveLocationMode(mode) }
 
     fun setCustomFolder(uri: String, name: String?) =
-        persist { appPreferences.setCustomFolder(uri, name) }
+        // The folder URI/name never reach the breadcrumb: only that a folder
+        // was picked. The report stays free of user paths.
+        persist("custom_folder_changed", "folder_picked=true") { appPreferences.setCustomFolder(uri, name) }
 
-    fun resetCustomFolder() = persist { appPreferences.clearCustomFolder() }
+    fun resetCustomFolder() =
+        persist("custom_folder_changed", "folder_picked=false") { appPreferences.clearCustomFolder() }
 
     fun setCollisionStrategy(strategy: CollisionStrategy) =
-        persist { appPreferences.setCollisionStrategy(strategy) }
+        persist("collision_strategy_changed", "strategy=${strategy.storageKey}") {
+            appPreferences.setCollisionStrategy(strategy)
+        }
 
     fun setKeepScreenAwake(enabled: Boolean) =
-        persist { appPreferences.setKeepScreenAwake(enabled) }
+        persist("keep_screen_awake_changed", "enabled=$enabled") { appPreferences.setKeepScreenAwake(enabled) }
 
-    fun setMemoryPreset(preset: MemoryPreset) = persist { appPreferences.setMemoryPreset(preset) }
+    fun setMemoryPreset(preset: MemoryPreset) =
+        persist("memory_preset_changed", "preset=${preset.storageKey}") { appPreferences.setMemoryPreset(preset) }
 
     /**
      * Runs one preference write without letting a storage I/O failure crash
      * the process (the scope has no exception handler). The in-memory flow
      * keeps its previous value, which is the honest state after a failed write.
+     * A successful write leaves a path-free breadcrumb summary.
      */
-    private fun persist(block: suspend () -> Unit) {
+    private fun persist(event: String, detail: String, block: suspend () -> Unit) {
         scope.launch {
             try {
                 block()
+                breadcrumbs?.record(BreadcrumbCategory.SETTINGS, event, detail)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: IOException) {
@@ -252,6 +362,9 @@ class SettingsViewModel(
                         hardwareInspector = HardwareInspector(engine),
                         scope = scope,
                         ownsScope = true,
+                        breadcrumbs = BreadcrumbStore.get(appContext),
+                        lastExitReader = com.fastconv.android.data.AndroidHistoricalExitReader(appContext),
+                        deviceInfoProvider = { androidDeviceInfo(appContext) },
                     ) as T
                 }
             }

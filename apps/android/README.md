@@ -15,6 +15,7 @@ The app is a thin Kotlin/Compose shell around the UniFFI bridge in
 | Workspaces | `ui/convert`, `ui/frames`, `ui/stack` | Queue, frame extraction and image stacking ViewModels + screens |
 | Settings | `ui/settings`, `data/` | DataStore-backed preferences, memory budget, hardware snapshot |
 | History | `data/HistoryRepository.kt`, `ui/history` | Recent conversions with Open/Share/delete |
+| Diagnostics | `data/BreadcrumbStore.kt`, `data/CrashReport.kt`, `ui/settings/DiagnosticsSection.kt` | Bounded breadcrumb log + previous-exit detection + plain-text crash report export |
 
 The generated UniFFI bindings live in `app/src/main/java/uniffi/` and are
 produced by `scripts/build-native.sh`; they are not committed.
@@ -125,6 +126,29 @@ settings/hardware state machines.
 ```bash
 cd apps/android && ./gradlew testDebugUnitTest --no-daemon
 ```
+
+## Crash reports
+
+Settings → **Diagnostics & crash reports** exports a plain-text report
+(**Copy** or **Share**) built from three bounded sources:
+
+- a breadcrumb ring buffer (200 entries / 64 KiB max, oldest dropped first)
+  persisted to app-private internal storage (`crash-reports/breadcrumbs.log`).
+  Conversions (start/complete/fail/cancel), settings changes, app launches,
+  benchmark runs and previous-exit detections are recorded as timestamped
+  summaries: operation kind, parameter summary and result/error only - no file
+  contents, no URIs, no display names;
+- the previous process exit from `ActivityManager.getHistoricalProcessExitReasons`
+  (API 30+), shown once per abnormal exit as a non-blocking banner
+  (crash / crash-native / signaled / ANR / low-memory / initialization failure);
+- device and build facts: model, Android version/SDK, app version, ABIs.
+
+Honest limits, stated in the report and on the card: full logcat and native
+tombstones are not readable by the app on modern Android (`READ_LOGS` is not
+available to regular apps), and no native signal handler is installed - the
+system handles native crashes itself, so the exit reason plus breadcrumbs are
+the evidence available. Writes run on IO dispatchers; the main thread only
+touches the in-memory ring.
 
 ## Debug benchmark menu
 

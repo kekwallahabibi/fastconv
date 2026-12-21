@@ -111,6 +111,7 @@ fun SettingsScreen(
     onMemoryPresetSelected: (MemoryPreset) -> Unit,
     onRefreshHardware: () -> Unit,
     onOpenHistory: () -> Unit,
+    crashReportProvider: () -> String = { "" },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -186,6 +187,11 @@ fun SettingsScreen(
             HardwareSection(
                 hardware = state.hardware,
                 onRefreshHardware = onRefreshHardware,
+            )
+            DiagnosticsSection(
+                lastExit = state.lastExit,
+                breadcrumbCount = state.breadcrumbCount,
+                crashReportProvider = crashReportProvider,
             )
             HistoryEntry(count = historyCount, onOpenHistory = onOpenHistory)
         }

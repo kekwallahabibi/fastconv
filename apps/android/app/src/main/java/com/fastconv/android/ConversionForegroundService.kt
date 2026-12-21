@@ -11,6 +11,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.fastconv.android.data.BreadcrumbCategory
+import com.fastconv.android.data.BreadcrumbStore
+import com.fastconv.android.data.ConversionBreadcrumbs
 import com.fastconv.android.data.HistoryRecorder
 import com.fastconv.android.data.HistoryRepository
 import com.fastconv.android.data.historyPreferencesDataStore
@@ -35,6 +38,7 @@ class ConversionForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var engine: NativeFastconvEngine
     private lateinit var coordinator: ConversionCoordinator
+    private lateinit var breadcrumbs: BreadcrumbStore
 
     /**
      * Settings of the latest start intent. The coordinator and the bridge read
@@ -60,9 +64,11 @@ class ConversionForegroundService : Service() {
         // History is recorded here, not in the Activity: the service outlives
         // its ViewModel, so a finished conversion still leaves one entry even
         // when the user navigates away mid-run.
+        breadcrumbs = BreadcrumbStore.get(applicationContext)
         val historyRecorder = HistoryRecorder(
             repository = HistoryRepository(applicationContext.historyPreferencesDataStore),
             scope = serviceScope,
+            breadcrumbs = breadcrumbs,
         )
         coordinator = ConversionCoordinator(
             executor = bridge,
@@ -78,9 +84,26 @@ class ConversionForegroundService : Service() {
         serviceScope.launch {
             coordinator.state.collect { state ->
                 when (state) {
-                    is ConversionState.Completed,
-                    is ConversionState.Cancelled,
-                    is ConversionState.Failed -> stopForTerminal(state)
+                    is ConversionState.Completed -> stopForTerminal(state)
+                    is ConversionState.Cancelled -> {
+                        // Completed conversions are breadcrumbed by the
+                        // history recorder; failures/cancels have no history
+                        // entry, so record them here (kind/format/error only).
+                        breadcrumbs.record(
+                            BreadcrumbCategory.CONVERSION,
+                            "conversion_cancelled",
+                            ConversionBreadcrumbs.cancelledDetail(state.request),
+                        )
+                        stopForTerminal(state)
+                    }
+                    is ConversionState.Failed -> {
+                        breadcrumbs.record(
+                            BreadcrumbCategory.CONVERSION,
+                            "conversion_failed",
+                            ConversionBreadcrumbs.failedDetail(state.request, state.failure),
+                        )
+                        stopForTerminal(state)
+                    }
                     is ConversionState.Idle -> Unit
                     else -> updateNotification(state)
                 }
@@ -188,7 +211,15 @@ class ConversionForegroundService : Service() {
             // strategy at commit time.
             executionSettings = settings
             startForegroundWithType(buildNotification(ConversionState.Staging(request)))
-            if (!coordinator.submit(request)) {
+            val accepted = coordinator.submit(request)
+            if (accepted) {
+                breadcrumbs.record(
+                    BreadcrumbCategory.CONVERSION,
+                    "conversion_started",
+                    ConversionBreadcrumbs.startedDetail(request),
+                )
+            }
+            if (!accepted) {
                 // Another job won the submit race and owns the foreground
                 // notification: restore its state instead of tearing it down.
                 // Only stop when nothing active owns the foreground.

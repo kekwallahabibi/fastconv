@@ -10,6 +10,11 @@ import com.fastconv.android.data.MemoryPreset
 import com.fastconv.android.data.SaveLocationMode
 import com.fastconv.android.data.ThemeMode
 import com.fastconv.android.data.ThemePreferences
+import com.fastconv.android.data.BreadcrumbCategory
+import com.fastconv.android.data.BreadcrumbStore
+import com.fastconv.android.data.ExitKind
+import com.fastconv.android.data.HistoricalExitSource
+import com.fastconv.android.data.LastExitInfo
 import com.fastconv.android.data.ThemeSettings
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -21,16 +26,23 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SettingsViewModelTest {
+
+    @get:Rule
+    val temporary = TemporaryFolder()
 
     private fun CoroutineScope.newViewModel(
         engine: FakeFastconvEngine = FakeFastconvEngine(),
         themeStore: InMemoryPreferencesDataStore = InMemoryPreferencesDataStore(),
         appStore: InMemoryPreferencesDataStore = InMemoryPreferencesDataStore(),
         dispatcher: CoroutineDispatcher,
+        breadcrumbs: BreadcrumbStore? = null,
+        lastExit: LastExitInfo? = null,
     ): SettingsViewModel = SettingsViewModel(
         themePreferences = ThemePreferences(themeStore),
         appPreferences = AppPreferences(appStore),
@@ -38,6 +50,8 @@ class SettingsViewModelTest {
         hardwareInspector = HardwareInspector(engine, dispatcher),
         scope = this,
         ioDispatcher = dispatcher,
+        breadcrumbs = breadcrumbs,
+        lastExitReader = HistoricalExitSource { lastExit },
     )
 
     @Test
@@ -158,5 +172,66 @@ class SettingsViewModelTest {
         viewModel.resetCustomFolder()
         runCurrent()
         assertEquals(SaveLocationMode.MEDIA_STORE, viewModel.outputSettings.value.saveLocation)
+    }
+
+    @Test
+    fun `settings writes leave path-free breadcrumbs`() = runTest {
+        val store = BreadcrumbStore(
+            directory = temporary.newFolder("crash-reports"),
+            scope = backgroundScope,
+        )
+        val viewModel = backgroundScope.newViewModel(
+            dispatcher = UnconfinedTestDispatcher(testScheduler),
+            breadcrumbs = store,
+        )
+        runCurrent()
+
+        viewModel.setMemoryPreset(MemoryPreset.LOW_RAM)
+        viewModel.setCustomFolder("content://tree/secret-folder", "Secret Folder")
+        runCurrent()
+
+        val recorded = store.snapshot()
+        assertTrue(
+            recorded.any {
+                it.category == BreadcrumbCategory.SETTINGS &&
+                    it.event == "memory_preset_changed" &&
+                    it.detail == "preset=low_ram"
+            },
+        )
+        assertTrue(
+            recorded.any {
+                it.event == "custom_folder_changed" && it.detail == "folder_picked=true"
+            },
+        )
+        assertFalse(recorded.any { it.detail.contains("secret-folder") || it.detail.contains("Secret") })
+    }
+
+    @Test
+    fun `abnormal previous exit loads into state and leaves a breadcrumb`() = runTest {
+        val store = BreadcrumbStore(
+            directory = temporary.newFolder("crash-reports"),
+            scope = backgroundScope,
+        )
+        val crash = LastExitInfo(
+            kind = ExitKind.CRASH_NATIVE,
+            reasonCode = ExitKind.CRASH_NATIVE.reasonCode,
+            timestampEpochMs = 1_700_000_000_000L,
+            pid = 4242,
+            importance = 100,
+        )
+        val viewModel = backgroundScope.newViewModel(
+            dispatcher = UnconfinedTestDispatcher(testScheduler),
+            breadcrumbs = store,
+            lastExit = crash,
+        )
+        runCurrent()
+
+        assertEquals(crash, viewModel.uiState.value.lastExit)
+        assertTrue(
+            store.snapshot().any {
+                it.event == "previous_exit_abnormal" && it.detail.contains("pid=4242")
+            },
+        )
+        assertTrue(viewModel.crashReport().contains("reason: CRASH_NATIVE (5)"))
     }
 }

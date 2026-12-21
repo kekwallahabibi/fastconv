@@ -103,6 +103,19 @@
     <string name="settings_hardware_codecs">%1$s: %2$s</string>
     <string name="settings_hardware_codecs_empty">%1$s: none</string>
 
+    <!-- Diagnostics & crash reports -->
+    <string name="settings_diagnostics">Diagnostics &amp; crash reports</string>
+    <string name="settings_diagnostics_subtitle">Recent activity and the previous exit, exportable as plain text</string>
+    <string name="settings_diagnostics_no_exit">No previous exit recorded</string>
+    <string name="settings_diagnostics_last_exit">Last exit: %1$s · %2$s</string>
+    <string name="settings_diagnostics_copy">Copy crash report</string>
+    <string name="settings_diagnostics_share">Share crash report</string>
+    <string name="settings_diagnostics_share_subject">fastconv crash report</string>
+    <string name="settings_diagnostics_copied">Crash report copied</string>
+    <string name="settings_diagnostics_limits">The report holds recent operations and the previous exit reason only: no file contents and no paths. Full logcat and native tombstones cannot be read by the app on modern Android, so they are not included; there is no native signal handler either.</string>
+    <string name="crash_banner_title">The previous run ended unexpectedly</string>
+    <string name="crash_banner_body">Exit %1$s at %2$s. You can share a crash report with recent activity to help diagnose this.</string>
+
     <!-- Recent conversions -->
     <string name="settings_history">Recent conversions</string>
     <string name="settings_history_open">Open history</string>
@@ -325,5 +338,9 @@
     <plurals name="settings_history_detail">
         <item quantity="one">%1$d entry kept on this device</item>
         <item quantity="other">%1$d entries kept on this device</item>
+    </plurals>
+    <plurals name="settings_diagnostics_breadcrumbs">
+        <item quantity="one">%1$d operation kept on this device</item>
+        <item quantity="other">%1$d operations kept on this device</item>
     </plurals>
 </resources>
