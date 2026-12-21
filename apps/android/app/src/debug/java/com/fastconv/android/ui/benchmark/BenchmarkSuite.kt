@@ -122,9 +122,17 @@ data class SuiteRowResult(
      */
     val stats: TimingStats? get() = if (samplesMs.size == BenchmarkSuite.REPEATS) TimingStats.of(samplesMs) else null
 
-    /** Live ffmpeg statistics, under the same complete-set rule as [stats]. */
+    /**
+     * Live ffmpeg statistics, under the same complete-set rule as [stats]
+     * and never from a failed side (earlier samples must not become a median
+     * or speedup after a later repeat was refused).
+     */
     val ffmpegStats: TimingStats? get() =
-        if (ffmpegSamplesMs.size == BenchmarkSuite.REPEATS) TimingStats.of(ffmpegSamplesMs) else null
+        if (ffmpegFailure == null && ffmpegSamplesMs.size == BenchmarkSuite.REPEATS) {
+            TimingStats.of(ffmpegSamplesMs)
+        } else {
+            null
+        }
 
     private val fastconvPassed: Boolean
         get() = failure == null &&

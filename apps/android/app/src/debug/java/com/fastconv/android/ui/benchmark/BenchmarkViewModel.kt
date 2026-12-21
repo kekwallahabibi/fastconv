@@ -122,6 +122,16 @@ data class BenchmarkUiState(
     val ffmpegTool: FfmpegTool? get() = ffmpegLookup?.tool
 
     /**
+     * The accepted executable that can govern a run: a USER_INPUT tool must
+     * still describe the path currently in the field, otherwise a newer
+     * selection owns discovery.
+     */
+    val acceptedFfmpegTool: FfmpegTool?
+        get() = ffmpegTool?.takeIf { tool ->
+            tool.source != FfmpegSource.USER_INPUT || tool.path == ffmpegPathInput.trim()
+        }
+
+    /**
      * Why Run is disabled right now, or null when it can start. Pure (no
      * coroutines, no Android) so the gating matrix is unit-tested directly.
      */
@@ -497,11 +507,19 @@ class BenchmarkViewModel(
     private suspend fun execute(preset: BenchmarkPreset) {
         val snapshot = mutableState.value
         val mode = snapshot.mode
-        discoveryGeneration.incrementAndGet()
-        val lookup = FfmpegLocator(context).locate(
-            snapshot.ffmpegPathInput,
-            probeUnverifiedSources = true,
-        )
+        // The executable accepted in the setup card governs this run: only a
+        // path changed since that lookup (or a deferred candidate with no
+        // accepted tool yet) re-runs discovery - with the explicit-run probe.
+        val accepted = snapshot.acceptedFfmpegTool
+        val lookup = if (accepted != null) {
+            snapshot.ffmpegLookup ?: FfmpegLocator(context).locate(snapshot.ffmpegPathInput)
+        } else {
+            discoveryGeneration.incrementAndGet()
+            FfmpegLocator(context).locate(
+                snapshot.ffmpegPathInput,
+                probeUnverifiedSources = true,
+            )
+        }
         mutableState.update { it.copy(ffmpegLookup = lookup) }
         val discovered = lookup.tool
         if (discovered != null && !FfmpegIdentity.matches(File(discovered.path), discovered.identity)) {
@@ -578,8 +596,10 @@ class BenchmarkViewModel(
             probe = probe,
             decoder = OutputImageDecoder(ffmpeg, runDir),
         )
-        val fastconvStats = TimingStats.of(fastconvRun.samplesMs)
-        val ffmpegStats = ffmpegRun?.let { TimingStats.of(it.samplesMs) }
+        // A failed run keeps its earlier samples: never present them as a
+        // median or speedup (the failure is shown instead).
+        val fastconvStats = fastconvRun.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) }
+        val ffmpegStats = ffmpegRun?.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) }
         val ratio = speedup(fastconvStats, ffmpegStats)
         val ffmpegVersion = lookup.validStatus?.versionLine
         val report = BenchmarkReport.format(
@@ -635,14 +655,21 @@ class BenchmarkViewModel(
 
     /** Suite implementation: fixtures, sequential run, validation, text+JSON exports. */
     private suspend fun executeSuite() {
-        val suiteSource = mutableState.value.suiteSource
-        // Explicit Run action: the app-data/PATH candidates may now be probed
-        // (R-ANDROID-06); passive discovery only listed them.
-        discoveryGeneration.incrementAndGet()
-        val ffmpegLookup = FfmpegLocator(context).locate(
-            mutableState.value.ffmpegPathInput,
-            probeUnverifiedSources = true,
-        )
+        val suiteSnapshot = mutableState.value
+        val suiteSource = suiteSnapshot.suiteSource
+        // Pin the accepted executable when there is one; otherwise (deferred
+        // candidate) this explicit Run action may probe app-data/PATH
+        // candidates (R-ANDROID-06).
+        val acceptedSuiteTool = suiteSnapshot.acceptedFfmpegTool
+        val ffmpegLookup = if (acceptedSuiteTool != null) {
+            suiteSnapshot.ffmpegLookup ?: FfmpegLocator(context).locate(suiteSnapshot.ffmpegPathInput)
+        } else {
+            discoveryGeneration.incrementAndGet()
+            FfmpegLocator(context).locate(
+                suiteSnapshot.ffmpegPathInput,
+                probeUnverifiedSources = true,
+            )
+        }
         mutableState.update { it.copy(ffmpegLookup = ffmpegLookup) }
         // Bind execution to the identity accepted at probe time: a binary
         // replaced between discovery and this run is refused, not executed.
