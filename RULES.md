@@ -17,7 +17,7 @@
 | `crates/ffi` | `R-MEM-01,06`, `R-CORE-01,03`, `R-MEDIA-04`, `R-IO-01,04`, `R-GPU-03..05`, `R-BUILD-01,05` |
 | `crates/cli`, `crates/fx-cli` | `R-MEM-06`, `R-MEDIA-04..05`, `R-IO-01..02,04`, `R-CLI-01..02`, `R-BUILD-02,05` |
 | `apps/linux-cosmic` | `R-MEM-03,07`, `R-CORE-03`, `R-IO-02`, `R-COSMIC-01..03`, `R-BUILD-01,03,05` |
-| `apps/android` | `R-CORE-01,03..04`, `R-CODEC-01`, `R-IO-03..04`, `R-GPU-04..05`, `R-ANDROID-01..06`, `R-BUILD-02..05` |
+| `apps/android` | `R-CORE-01,03..04`, `R-CODEC-01`, `R-IO-03..04`, `R-GPU-04..05`, `R-ANDROID-01..07`, `R-BUILD-02..05` |
 | `xtask`, `.github`, `**/Cargo.toml` | `R-MEM-07`, `R-IO-03`, `R-CLI-01`, `R-BUILD-01..05` |
 | *any path changed during `$babysit`* | `R-PROC-01` |
 
@@ -230,7 +230,7 @@
 
 ---
 
-## 9. Android GUI, Compose & SAF/Kotlin Bridge (`R-ANDROID-01`..`R-ANDROID-06`)
+## 9. Android GUI, Compose & SAF/Kotlin Bridge (`R-ANDROID-01`..`R-ANDROID-07`)
 
 ### `R-ANDROID-01`: SAF identity, returned `DocumentFile` handles & safe overwrite/MediaStore routing
 - **Rule:** Compare `DocumentsContract` authority + document ID (never raw URI strings); distinguish tree-only vs `/tree/.../document/...` via `SafRoutingPolicy`; operate on returned `DocumentFile` handles (never `findFile` post-create or `ContentResolver.delete` on tree children); stage `OVERWRITE` via unique nonce temp inside one rollback guard checking every boolean return; route MediaStore inserts by *output* MIME type, match `DISPLAY_NAME` case-insensitively with `Locale.ROOT`, preserve extensions across truncation & IPC, and stage non-seekable pipes with bounded copy.
@@ -261,6 +261,13 @@
 - **Rule:** Never `execve` binaries from `filesDir` on SDK ≥29—ship debug executables in `jniLibs/<abi>/lib*.so` with debug `extractNativeLibs="true"`; match `abiFilters` to built `.so` ABIs and prune stale ABIs; catch both `UnsatisfiedLinkError` and follow-on `NoClassDefFoundError`; never passively probe/execute untrusted SAF/app-data binaries without explicit Run action and version/identity binding; put debug-only unit tests in `src/testDebug`, never `src/test`.
 - **Prevents:** SELinux/W^X `execve` failures, ARM64-vs-x86_64 APK crashes, and broken `testReleaseUnitTest`.
 - **Provenance:** `[CR]` PR #77, #92–#93; `[OCR]` Android Benchmark/Scaffold audits; `[Verifier]` `android-tab-titles-8`.
+
+---
+
+### `R-ANDROID-07`: Diagnostics & crash-report exports (bounded, path-free, honest limits)
+- **Rule:** Bound a diagnostic breadcrumb/export store on both write *and* read (ring capacity + byte budget, and cap the bytes read back so a corrupt newline-free line is never materialized), persist it atomically (unique temp in the same directory + rename, cleanup on failure) and keep all disk/binder work off the main thread (the main thread may touch only the in-memory ring). Never put content URIs, percent-encoded document IDs, display names, file contents or staging paths into a breadcrumb or exported report - export the failure class, not arbitrary user-facing error text (it can retain bare file names), and record a picked folder as a boolean rather than its URI/name. Publish a derived count inside the same critical section as its mutation, capture the persisted snapshot under that same lock, and record terminal events from the state-publication callback rather than a conflating flow collector, exactly once per job (ignore duplicate terminal reports for the same job). Derive exit reasons from the platform's historical exit records (API 30+) as pure JVM logic with fakes in unit tests, show an abnormal-exit banner once per exit, gate exports on an explicit ready state, and state the report's honest limits (no logcat, tombstones or native signal handler).
+- **Prevents:** User-path leakage in shared crash reports, OOM from a corrupt persisted log, stale counters and lost terminal events, main-thread ANRs in diagnostics code, and fabricated crash evidence.
+- **Provenance:** `[OCR]` Android crash-report audit, PR #117; `[CR]` PR #117.
 
 ---
 

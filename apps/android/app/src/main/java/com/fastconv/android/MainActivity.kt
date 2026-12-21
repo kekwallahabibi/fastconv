@@ -87,6 +87,15 @@ class MainActivity : ComponentActivity() {
         // removed from the queue would silently reappear after a rotation.
         if (savedInstanceState == null) {
             publishShareIntent(intent)
+            // First creation of a fresh process/task: leave the launch
+            // breadcrumb the crash report uses to bracket a previous exit.
+            // record() is memory-only inline; disk I/O runs on the store's IO
+            // scope, never on this main thread.
+            com.fastconv.android.data.BreadcrumbStore.get(applicationContext).record(
+                com.fastconv.android.data.BreadcrumbCategory.APP,
+                "app_launched",
+                "sdk=${Build.VERSION.SDK_INT}",
+            )
         }
         val engine = NativeFastconvEngine(applicationContext)
         val themePreferences = ThemePreferences(applicationContext.themePreferencesDataStore)

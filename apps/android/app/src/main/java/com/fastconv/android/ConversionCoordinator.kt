@@ -63,6 +63,13 @@ class ConversionCoordinator(
     initialState: MutableStateFlow<ConversionState> = MutableStateFlow(ConversionState.Idle),
     /** Called once per successful run, after the terminal state is visible. */
     private val onCompleted: (ConversionRequest, ConversionOutcome) -> Unit = { _, _ -> },
+    /**
+     * Called exactly once for every terminal state (Completed/Cancelled/
+     * Failed) at the moment it is published. Terminal-state observers that
+     * must not miss an event (diagnostics) use this instead of collecting the
+     * conflating [state] flow.
+     */
+    private val onTerminal: (ConversionState) -> Unit = {},
 ) {
     private val mutableState: MutableStateFlow<ConversionState> = initialState
 
@@ -86,6 +93,7 @@ class ConversionCoordinator(
             // Safety net only: runJob clears the slot through complete() before
             // publishing a terminal state. This covers abnormal cancellation.
             job.invokeOnCompletion {
+                var published: ConversionState? = null
                 synchronized(lock) {
                     if (activeJob === job) {
                         activeJob = null
@@ -97,11 +105,15 @@ class ConversionCoordinator(
                             is ConversionState.Staging,
                             is ConversionState.Running,
                             is ConversionState.Committing ->
-                                mutableState.value = ConversionState.Cancelled(request)
+                                ConversionState.Cancelled(request).also {
+                                    mutableState.value = it
+                                    published = it
+                                }
                             else -> Unit
                         }
                     }
                 }
+                published?.let(onTerminal)
             }
             if (!job.start()) {
                 // The scope was already cancelled: the body never runs, so the
@@ -141,15 +153,24 @@ class ConversionCoordinator(
     }
 
     /**
-     * Publishes a terminal [state]. The active slot is cleared BEFORE the state
-     * becomes visible, so the instant any observer sees Completed/Failed/
-     * Cancelled an immediate follow-up [submit] is guaranteed to be accepted.
+     * Publishes a terminal [state] for [job] exactly once. The active slot is
+     * cleared BEFORE the state becomes visible, so the instant any observer
+     * sees Completed/Failed/Cancelled an immediate follow-up [submit] is
+     * guaranteed to be accepted. A later duplicate report for the same job
+     * (the invokeOnCompletion safety net already published it) is ignored:
+     * [onTerminal] must fire once per submission. [onTerminal] runs after the
+     * publication, outside the lock, so a conflating collector cannot lose it.
      */
     private fun complete(job: Job, state: ConversionState) {
+        var published = false
         synchronized(lock) {
-            if (activeJob === job) activeJob = null
-            mutableState.value = state
+            if (activeJob === job) {
+                activeJob = null
+                mutableState.value = state
+                published = true
+            }
         }
+        if (published) onTerminal(state)
     }
 
     private suspend fun runJob(request: ConversionRequest) {
@@ -210,18 +231,23 @@ class ConversionCoordinator(
                 ),
             )
         } finally {
+            var published: ConversionState? = null
             synchronized(lock) {
                 // Only an Error (e.g. OutOfMemoryError) can leave the slot
                 // active here: every handled path calls complete(). Publish a
                 // terminal state so an awaitTerminal observer never hangs.
                 if (activeJob === job) {
                     activeJob = null
-                    mutableState.value = ConversionState.Failed(
+                    ConversionState.Failed(
                         request,
                         FastconvFailure.Unexpected("conversion ended without a terminal state"),
-                    )
+                    ).also {
+                        mutableState.value = it
+                        published = it
+                    }
                 }
             }
+            published?.let(onTerminal)
         }
         // Outside the conversion try/catch: a history-write failure must never
         // turn an already published Completed state into Failed.

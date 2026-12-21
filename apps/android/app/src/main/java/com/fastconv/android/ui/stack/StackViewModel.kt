@@ -574,7 +574,11 @@ class StackViewModel(
                         )
                     },
                     historyRecorder = historyRepository?.let { repository ->
-                        HistoryRecorder(repository, scope)
+                        HistoryRecorder(
+                            repository,
+                            scope,
+                            com.fastconv.android.data.BreadcrumbStore.get(appContext),
+                        )
                     },
                     driver = com.fastconv.android.ui.convert.ForegroundServiceDriver(appContext) {
                         com.fastconv.android.ConversionExecutionSettings(

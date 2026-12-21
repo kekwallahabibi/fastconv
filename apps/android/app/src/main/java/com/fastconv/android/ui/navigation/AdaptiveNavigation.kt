@@ -52,7 +52,9 @@ import com.fastconv.android.BuildConfig
 import com.fastconv.android.FastconvEngine
 import com.fastconv.android.R
 import com.fastconv.android.data.HistoryRepository
+import com.fastconv.android.data.PreviousExitBannerGate
 import com.fastconv.android.data.historyPreferencesDataStore
+import com.fastconv.android.data.shouldShowExitBanner
 import com.fastconv.android.ui.benchmark.BenchmarkFeatureRegistry
 import com.fastconv.android.ui.convert.ConvertRoute
 import com.fastconv.android.ui.convert.ConvertViewModel
@@ -61,6 +63,7 @@ import com.fastconv.android.ui.frames.FramesRoute
 import com.fastconv.android.ui.frames.FramesViewModel
 import com.fastconv.android.ui.history.HistorySheet
 import com.fastconv.android.ui.icons.FastconvIcons
+import com.fastconv.android.ui.settings.PreviousExitBanner
 import com.fastconv.android.ui.settings.SettingsScreen
 import com.fastconv.android.ui.settings.SettingsViewModel
 import com.fastconv.android.ui.stack.StackRoute
@@ -165,6 +168,24 @@ fun AdaptiveNavigationShell(
     )
     val settings by settingsViewModel.uiState.collectAsStateWithLifecycle()
     val outputSettings = settingsViewModel.outputSettings
+
+    // Previous-exit banner: shown once per abnormal exit. The gate persists
+    // the acknowledged exit key, so dismissing or sharing hides it for good
+    // (until a later exit happens). The preferences read runs on IO behind a
+    // loaded flag, so a seen banner never flashes before the read lands.
+    val previousExit = settings.lastExit
+    val bannerGate = remember(appContext) { PreviousExitBannerGate(appContext) }
+    var acknowledgedBannerKey by remember { mutableStateOf<String?>(null) }
+    var seenBannerKey by remember { mutableStateOf<String?>(null) }
+    var bannerGateLoaded by remember { mutableStateOf(false) }
+    LaunchedEffect(bannerGate) {
+        seenBannerKey = withContext(Dispatchers.IO) { bannerGate.seenKey() }
+        bannerGateLoaded = true
+    }
+    val showPreviousExitBanner =
+        bannerGateLoaded &&
+            shouldShowExitBanner(previousExit, seenBannerKey) &&
+            acknowledgedBannerKey != previousExit?.bannerKey()
 
     val historyRepository = remember(appContext) {
         HistoryRepository(appContext.historyPreferencesDataStore)
@@ -292,6 +313,18 @@ fun AdaptiveNavigationShell(
             }
         }
         Scaffold(
+            topBar = {
+                if (showPreviousExitBanner && previousExit != null) {
+                    PreviousExitBanner(
+                        info = previousExit,
+                        crashReportProvider = settingsViewModel::crashReport,
+                        onAcknowledge = {
+                            bannerGate.markSeen(previousExit)
+                            acknowledgedBannerKey = previousExit.bannerKey()
+                        },
+                    )
+                }
+            },
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (!widthClass.usesNavigationRail) {
@@ -418,6 +451,7 @@ fun AdaptiveNavigationShell(
                             onMemoryPresetSelected = settingsViewModel::setMemoryPreset,
                             onRefreshHardware = settingsViewModel::refreshHardware,
                             onOpenHistory = { showHistory = true },
+                            crashReportProvider = settingsViewModel::crashReport,
                         )
                     }
                     // Registered even when the feature is absent so the route

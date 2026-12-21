@@ -9,6 +9,7 @@ import com.fastconv.android.FastconvEngine
 import com.fastconv.android.R
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -130,6 +131,9 @@ class BenchmarkViewModel(
 ) : ViewModel() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // Benchmark runs join the same breadcrumb log as conversions so a crash
+    // during a benchmark run is diagnosable from the exported report too.
+    private val breadcrumbs = com.fastconv.android.data.BreadcrumbStore.get(context.applicationContext)
     private val cancelRequested = AtomicBoolean(false)
     private var runJob: Job? = null
 
@@ -250,15 +254,40 @@ class BenchmarkViewModel(
                     phase = BenchmarkPhase.PreparingFixtures,
                 )
             }
+            breadcrumbs.record(
+                com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                "benchmark_started",
+                "preset=${preset.id} fixture=${preset.fixture.name.lowercase(Locale.ROOT)} " +
+                    "mode=${mutableState.value.mode.name.lowercase(Locale.ROOT)}",
+            )
             try {
                 withContext(Dispatchers.IO) { execute(preset) }
             } catch (cancelled: CancellationException) {
+                breadcrumbs.record(
+                    com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                    "benchmark_cancelled",
+                    "preset=${preset.id}",
+                )
                 throw cancelled
             } catch (failure: Exception) {
+                breadcrumbs.record(
+                    com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                    "benchmark_failed",
+                    // Simple class name only: exception messages can carry
+                    // cache paths that must not enter the exported report.
+                    "preset=${preset.id} error=${failure::class.simpleName}",
+                )
                 mutableState.update {
                     it.copy(error = BenchmarkError.Failure(failure.message ?: failure.toString()))
                 }
             } finally {
+                if (mutableState.value.phase == BenchmarkPhase.Finished) {
+                    breadcrumbs.record(
+                        com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                        "benchmark_completed",
+                        "preset=${preset.id} repeats=${mutableState.value.repeats}",
+                    )
+                }
                 mutableState.update { current ->
                     // A cancelled or failed run must not leave "preparing",
                     // "running" or "validating" on screen; a finished run keeps

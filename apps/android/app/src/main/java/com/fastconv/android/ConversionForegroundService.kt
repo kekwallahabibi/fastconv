@@ -11,6 +11,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.fastconv.android.data.BreadcrumbCategory
+import com.fastconv.android.data.BreadcrumbStore
+import com.fastconv.android.data.ConversionBreadcrumbs
 import com.fastconv.android.data.HistoryRecorder
 import com.fastconv.android.data.HistoryRepository
 import com.fastconv.android.data.historyPreferencesDataStore
@@ -35,6 +38,7 @@ class ConversionForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var engine: NativeFastconvEngine
     private lateinit var coordinator: ConversionCoordinator
+    private lateinit var breadcrumbs: BreadcrumbStore
 
     /**
      * Settings of the latest start intent. The coordinator and the bridge read
@@ -60,9 +64,11 @@ class ConversionForegroundService : Service() {
         // History is recorded here, not in the Activity: the service outlives
         // its ViewModel, so a finished conversion still leaves one entry even
         // when the user navigates away mid-run.
+        breadcrumbs = BreadcrumbStore.get(applicationContext)
         val historyRecorder = HistoryRecorder(
             repository = HistoryRepository(applicationContext.historyPreferencesDataStore),
             scope = serviceScope,
+            breadcrumbs = breadcrumbs,
         )
         coordinator = ConversionCoordinator(
             executor = bridge,
@@ -70,6 +76,10 @@ class ConversionForegroundService : Service() {
             scope = serviceScope,
             initialState = runtimeState,
             onCompleted = { request, outcome -> historyRecorder.record(request, outcome) },
+            // Terminal breadcrumbs hang off the publication itself, not the
+            // StateFlow collector: the flow conflates and a fast next start
+            // could otherwise replace a terminal value before it is read.
+            onTerminal = ::recordTerminalBreadcrumb,
         )
         // A previous foreground session may have left a terminal state behind;
         // the coordinator clears it (never an active job) so the collector does
@@ -85,6 +95,28 @@ class ConversionForegroundService : Service() {
                     else -> updateNotification(state)
                 }
             }
+        }
+    }
+
+    /**
+     * Records the terminal conversion summary for the crash report. Completed
+     * conversions are breadcrumbed by the history recorder; failures and
+     * cancels have no history entry, so they are recorded here
+     * (kind/format/error class only, never names or paths).
+     */
+    private fun recordTerminalBreadcrumb(state: ConversionState) {
+        when (state) {
+            is ConversionState.Cancelled -> breadcrumbs.record(
+                BreadcrumbCategory.CONVERSION,
+                "conversion_cancelled",
+                ConversionBreadcrumbs.cancelledDetail(state.request),
+            )
+            is ConversionState.Failed -> breadcrumbs.record(
+                BreadcrumbCategory.CONVERSION,
+                "conversion_failed",
+                ConversionBreadcrumbs.failedDetail(state.request, state.failure),
+            )
+            else -> Unit
         }
     }
 
@@ -169,7 +201,10 @@ class ConversionForegroundService : Service() {
             foregroundStartId = startId
             if (isActive(coordinator.state.value)) return
             startForegroundWithType(buildNotification(failed ?: ConversionState.Idle))
-            if (failed != null) runtimeState.value = failed
+            if (failed != null) {
+                runtimeState.value = failed
+                recordTerminalBreadcrumb(failed)
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
         }
@@ -188,7 +223,15 @@ class ConversionForegroundService : Service() {
             // strategy at commit time.
             executionSettings = settings
             startForegroundWithType(buildNotification(ConversionState.Staging(request)))
-            if (!coordinator.submit(request)) {
+            val accepted = coordinator.submit(request)
+            if (accepted) {
+                breadcrumbs.record(
+                    BreadcrumbCategory.CONVERSION,
+                    "conversion_started",
+                    ConversionBreadcrumbs.startedDetail(request),
+                )
+            }
+            if (!accepted) {
                 // Another job won the submit race and owns the foreground
                 // notification: restore its state instead of tearing it down.
                 // Only stop when nothing active owns the foreground.
@@ -201,7 +244,7 @@ class ConversionForegroundService : Service() {
                     runtimeState.value = ConversionState.Failed(
                         request,
                         FastconvFailure.Pipeline("Conversion service could not accept request"),
-                    )
+                    ).also(::recordTerminalBreadcrumb)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }

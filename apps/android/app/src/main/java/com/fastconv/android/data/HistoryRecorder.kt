@@ -23,6 +23,8 @@ import kotlinx.coroutines.launch
 class HistoryRecorder(
     private val repository: HistoryRepository,
     private val scope: CoroutineScope,
+    /** Optional crash-report breadcrumb sink for completed conversions. */
+    private val breadcrumbs: BreadcrumbSink? = null,
 ) {
 
     /** Records [outcome] if it wrote at least one document. */
@@ -32,6 +34,15 @@ class HistoryRecorder(
         sourceFormat: String? = null,
         targetFormat: String? = request.requestedFormat,
     ) {
+        // Recorded for every completed operation, even one that wrote no
+        // document (cancelled write-back): the crash report needs the
+        // operation trail, not only the history-worthy outcomes. The summary
+        // is kind/format/sizes only - never names, URIs or file contents.
+        breadcrumbs?.record(
+            BreadcrumbCategory.CONVERSION,
+            "conversion_completed",
+            ConversionBreadcrumbs.completedDetail(request, outcome),
+        )
         val entry = buildEntry(request, outcome, sourceFormat, targetFormat) ?: return
         // NonCancellable: a completed conversion's history write must not be
         // dropped because the ViewModel scope is torn down right after.
