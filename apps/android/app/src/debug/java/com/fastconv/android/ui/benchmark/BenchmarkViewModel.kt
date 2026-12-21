@@ -666,6 +666,9 @@ class BenchmarkViewModel(
             ffmpegBinaryPath = ffmpegTool?.path,
             ffmpegVersionLine = ffmpegVersionLine,
             ffmpegUnavailableReason = ffmpegUnavailableReason,
+            // Re-checked before every repeat: a binary replaced after the run-start
+            // check is refused, never executed.
+            ffmpegExecutor = ffmpegTool?.let { IdentityBoundSuiteFfmpegExecutor(it.identity) },
             factoryCapabilities = capabilities,
             onRowStartPersist = { row, index, total ->
                 // Inline-persisted BEFORE the row's native code runs: a crash

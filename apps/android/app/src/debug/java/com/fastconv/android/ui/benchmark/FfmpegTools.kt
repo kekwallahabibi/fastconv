@@ -98,6 +98,31 @@ object FfmpegIdentity {
         if (file.lastModified() != identity.lastModifiedMs) return false
         return of(file)?.sha256 == identity.sha256
     }
+
+    /** A probe result plus the identity it is valid for; null probe means "changed during probe". */
+    data class StableProbe(val probe: FfmpegVersionProbe?, val identity: FfmpegBinaryIdentity?)
+
+    /**
+     * Runs [probe] between two identity captures of [file]: the result is
+     * accepted only when the binary did not change, so a replacement during
+     * the probe can never acquire the accepted identity.
+     */
+    suspend fun stableProbe(
+        file: File,
+        probe: suspend () -> FfmpegVersionProbe,
+    ): StableProbe {
+        val before = of(file)
+        val result = probe()
+        val unchanged = before != null && matches(file, before)
+        return if (unchanged) {
+            StableProbe(result, before)
+        } else {
+            StableProbe(
+                FfmpegVersionProbe.Threw("ffmpeg binary changed during the version probe"),
+                null,
+            )
+        }
+    }
 }
 
 /**
@@ -432,19 +457,23 @@ class FfmpegLocator(private val context: Context) {
         )
         // Search order is authoritative: stop after the first VALID candidate so
         // locate() costs at most one version probe. Rejected entries stay recorded.
+        var acceptedIdentity: FfmpegBinaryIdentity? = null
         val statuses = buildList {
             for (candidate in candidates) {
                 val mayProbe = probeUnverifiedSources ||
                     candidate.source.mayProbeBeforeExplicitRun(restoredUserPath)
-                val status = FfmpegCandidateStatus(candidate, inspect(candidate.path, mayProbe))
+                val inspection = inspect(candidate.path, mayProbe)
+                val status = FfmpegCandidateStatus(candidate, inspection.state)
                 add(status)
-                if (status.valid) break
+                if (status.valid) {
+                    acceptedIdentity = inspection.identity
+                    break
+                }
             }
         }
-        // Bind the accepted binary's identity so execution can refuse a
-        // replacement between this probe and the run (TOCTOU).
-        val tool = FfmpegDetection.firstValid(statuses)
-            ?.let { found -> found.copy(identity = FfmpegIdentity.of(File(found.path))) }
+        // Bind the identity captured AROUND the probe (not after it) so
+        // execution can refuse a replacement between probe and run (TOCTOU).
+        val tool = FfmpegDetection.firstValid(statuses)?.copy(identity = acceptedIdentity)
         val ffprobe = tool?.let { probeBeside(it) }
         if (tool == null) {
             notes += "no usable ffmpeg found in: ${candidates.joinToString(", ") { it.path }}"
@@ -453,28 +482,44 @@ class FfmpegLocator(private val context: Context) {
         return FfmpegLookup(tool = tool, ffprobe = ffprobe, notes = notes, candidateStatuses = statuses)
     }
 
+    /** One candidate's verdict plus the identity it is valid for (null when not probed). */
+    private data class Inspection(val state: FfmpegSetupState, val identity: FfmpegBinaryIdentity?)
+
     /**
      * I/O for one candidate; the verdict itself is [FfmpegDetection.classify].
      * The version probe only runs once the cheap gates (file, exec bit, ABI)
-     * passed - spawning a binary the kernel would reject is pointless.
+     * passed - spawning a binary the kernel would reject is pointless - and it
+     * is bracketed by identity captures so a binary replaced during the probe
+     * is rejected instead of being accepted with the new file's identity.
      */
-    private suspend fun inspect(path: String, mayProbeVersion: Boolean): FfmpegSetupState {
+    private suspend fun inspect(path: String, mayProbeVersion: Boolean): Inspection {
         val file = File(path)
         val exists = file.isFile
         val executable = exists && file.canExecute()
         val elf = if (exists) readElf(file) else null
         val abis = supportedAbis()
-        val probe = if (mayProbeVersion && executable && elf is ElfAbiResult.Known && elf.abi in abis) {
-            probeVersion(path)
-        } else {
-            null
+        if (!mayProbeVersion || !executable || elf !is ElfAbiResult.Known || elf.abi !in abis) {
+            return Inspection(
+                state = FfmpegDetection.classify(
+                    exists = exists,
+                    executable = executable,
+                    elfAbi = elf,
+                    versionResult = null,
+                    supportedAbis = abis,
+                ),
+                identity = null,
+            )
         }
-        return FfmpegDetection.classify(
-            exists = exists,
-            executable = executable,
-            elfAbi = elf,
-            versionResult = probe,
-            supportedAbis = abis,
+        val stable = FfmpegIdentity.stableProbe(file) { probeVersion(path) }
+        return Inspection(
+            state = FfmpegDetection.classify(
+                exists = exists,
+                executable = executable,
+                elfAbi = elf,
+                versionResult = stable.probe,
+                supportedAbis = abis,
+            ),
+            identity = stable.identity,
         )
     }
 
