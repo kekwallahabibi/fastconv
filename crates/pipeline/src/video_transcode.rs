@@ -324,6 +324,22 @@ impl StreamingResampler {
             ));
         }
         if from_rate == to_rate {
+            // No engine, but the passthrough copy and the channel-remix
+            // block allocated from it coexist, so charge the same transient
+            // allowance the rate-change path charges in `admit` (one output
+            // block plus one remix block, sized at the production slice)
+            // before handing the remainder to the passthrough copy.
+            let f32_bytes = std::mem::size_of::<f32>();
+            let transient_samples = AUDIO_PCM_CHUNK_FRAMES.saturating_mul(8).saturating_mul(2);
+            let transient_bytes = transient_samples.saturating_mul(f32_bytes);
+            if transient_bytes > max_scratch_bytes {
+                return Err(encode_error(
+                    Path::new("resampler"),
+                    format!(
+                        "resampler working set of {transient_bytes} bytes exceeds the {max_scratch_bytes}-byte budget"
+                    ),
+                ));
+            }
             return Ok(Self {
                 resampler: None,
                 channels,
@@ -337,9 +353,7 @@ impl StreamingResampler {
                 out_storage: Vec::new(),
                 total_in_frames: 0,
                 emitted_out_frames: 0,
-                // No engine: the whole budget is available to the passthrough
-                // copy, which callers keep at one AUDIO_PCM_CHUNK_FRAMES slice.
-                max_output_samples: max_scratch_bytes / std::mem::size_of::<f32>(),
+                max_output_samples: max_scratch_bytes.saturating_sub(transient_bytes) / f32_bytes,
             });
         }
         let from = usize::try_from(from_rate).unwrap_or(usize::MAX);
@@ -425,8 +439,11 @@ impl StreamingResampler {
             .saturating_add(in_len)
             .saturating_add(out_len)
             .saturating_mul(f32_bytes);
-        // One remix output block (target channels capped at 8 in the domain)
-        // plus the same-rate passthrough copy coexist with the above.
+        // One output block (the exact-reserve drain block or the passthrough
+        // copy, capped at one output hop) plus one remix output block
+        // (target channels capped at 8 in the domain) coexist with the
+        // above; the drain block's capacity is reserved exactly so it never
+        // exceeds its length bound while the remix is allocated.
         let transient = chunk_out
             .max(AUDIO_PCM_CHUNK_FRAMES)
             .saturating_mul(8)
@@ -683,9 +700,18 @@ impl StreamingResampler {
             .unwrap_or(usize::MAX)
             .saturating_add(tail_calls)
             .saturating_add(8);
-        // One block at a time: a fresh buffer per drain block, capped at one
-        // output hop, handed downstream before the next block is produced.
+        // One bounded block at a time, reserved exactly at one output hop
+        // so its capacity never exceeds its length bound while the remix
+        // output is allocated from it downstream, handed downstream before
+        // the next block is produced.
         let block_limit = self.chunk_out.saturating_mul(self.channels);
+        let mut block = Vec::new();
+        block.try_reserve_exact(block_limit).map_err(|_| {
+            encode_error(
+                Path::new("resampler"),
+                "cannot allocate resampler drain buffer",
+            )
+        })?;
         let staged_frames = self.staging.len() / self.channels.max(1);
         if staged_frames > 0 {
             self.in_storage.fill(0.0);
@@ -694,7 +720,7 @@ impl StreamingResampler {
                 .min(self.in_storage.len())
                 .min(self.staging.len());
             self.in_storage[..copied].copy_from_slice(&self.staging[..copied]);
-            let mut block = Vec::new();
+            block.clear();
             self.process_block(staged_frames, budget, &mut block, block_limit)?;
             self.staging.clear();
             if !block.is_empty() {
@@ -706,7 +732,7 @@ impl StreamingResampler {
                 break;
             }
             self.in_storage.fill(0.0);
-            let mut block = Vec::new();
+            block.clear();
             self.process_block(0, budget, &mut block, block_limit)?;
             if !block.is_empty() {
                 emit(&block)?;
@@ -8681,6 +8707,9 @@ mod tests {
         let samples = ramp(2_000, 2);
         assert_eq!(resample_interleaved(&samples, 2, 48_000, 48_000)?, samples);
         let mut streaming = StreamingResampler::new(2, 48_000, 48_000, usize::MAX)?;
+        // The same-rate path charges its passthrough + remix transient up
+        // front, so a budget below that allowance is rejected at admission.
+        assert!(StreamingResampler::new(2, 48_000, 48_000, 1024).is_err());
         let mut out = streaming.push(&samples[..100])?;
         out.extend(streaming.push(&samples[100..])?);
         out.extend(finish_collected(&mut streaming)?);
