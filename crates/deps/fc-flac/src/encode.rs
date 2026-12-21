@@ -5,7 +5,7 @@ use crate::bitsink::ByteSink;
 use crate::component::{Frame, Stream, StreamInfo};
 use crate::config::Encoder;
 use crate::crc::{crc8, crc16};
-use crate::error::{Error, Verified};
+use crate::error::{Error, SourceError, Verified};
 use crate::lpc::{CANDIDATE_ORDERS, analyze};
 use crate::md5::Md5;
 use crate::predict::{fixed_residuals, lpc_residuals};
@@ -14,6 +14,10 @@ use crate::source::{FrameBuf, Source};
 
 /// Largest block size a frame header can express.
 const MAX_BLOCK_SIZE: usize = 65_535;
+
+/// Smallest block size allowed for a non-final frame (RFC 9639 streamable
+/// subset; the final frame may be shorter).
+const MIN_BLOCK_SIZE: usize = 16;
 
 /// Encoded subframe candidate with its exact bit cost.
 struct EncodedSubframe {
@@ -280,6 +284,11 @@ fn blocksize_code(block_size: usize) -> (u32, Option<(u32, u32)>) {
     reason = "payload fields are masked to their byte widths below"
 )]
 fn write_coded_number(sink: &mut ByteSink, frame_number: usize) -> Result<(), Error> {
+    // Fixed-blocking streams carry a frame number, which RFC 9639 §9.1.5
+    // limits to 31 bits (the longer shapes belong to sample numbers).
+    if frame_number > 0x7FFF_FFFF {
+        return Err(Error::FrameNumberTooLarge(frame_number));
+    }
     let value = u64::try_from(frame_number).unwrap_or(u64::MAX);
     // (total bytes, payload bits in the first byte).
     let shapes: [(usize, u32); 7] = [(1, 7), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1), (7, 0)];
@@ -466,7 +475,7 @@ pub fn encode_with_fixed_block_size<S: Source>(
     source: S,
     block_size: usize,
 ) -> Result<Stream, Error> {
-    if block_size == 0 || block_size > MAX_BLOCK_SIZE {
+    if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) {
         return Err(Error::InvalidBlockSize(block_size));
     }
     #[cfg(feature = "par")]
@@ -474,6 +483,32 @@ pub fn encode_with_fixed_block_size<S: Source>(
         return encode_parallel(config, source, block_size);
     }
     encode_sequential(config, source, block_size)
+}
+
+/// Assembles one block of up to `block_size` whole frames into `block`,
+/// accumulating across short source reads: `Source::read_samples` may return
+/// fewer frames than requested before EOF, but every frame except the final
+/// one must have the nominal block size because the stream uses a
+/// fixed-blocking header. Returns the assembled frame count.
+fn assemble_block<S: Source>(
+    source: &mut S,
+    buffer: &mut FrameBuf,
+    block: &mut Vec<i32>,
+    block_size: usize,
+) -> Result<usize, SourceError> {
+    let channels = source.channels().max(1);
+    let target = block_size.saturating_mul(channels);
+    block.clear();
+    while block.len() < target {
+        let wanted = block_size - block.len() / channels;
+        let returned = source.read_samples(wanted, buffer)?;
+        let filled = buffer.filled_frame_count();
+        if returned == 0 || filled == 0 {
+            break;
+        }
+        block.extend_from_slice(buffer.filled_samples());
+    }
+    Ok(block.len() / channels)
 }
 
 /// Sequential streaming encode: read one block, encode it, repeat.
@@ -490,14 +525,13 @@ fn encode_sequential<S: Source>(
     let mut stream = Stream::new(info);
     let mut md5 = Md5::new();
     let mut frame_number = 0_usize;
+    let mut buffer = FrameBuf::with_capacity_unchecked(channels, block_size);
+    let mut samples: Vec<i32> = Vec::with_capacity(block_size.saturating_mul(channels));
     loop {
-        let mut buffer = FrameBuf::with_capacity_unchecked(channels, block_size);
-        let returned = source.read_samples(block_size, &mut buffer)?;
-        let filled = buffer.filled_frame_count();
-        if returned == 0 || filled == 0 {
+        let filled = assemble_block(&mut source, &mut buffer, &mut samples, block_size)?;
+        if filled == 0 {
             break;
         }
-        let samples = buffer.filled_samples().to_vec();
         validate_samples(&samples, bits_per_sample)?;
         update_md5(&mut md5, &samples, bits_per_sample);
         let bytes = encode_frame_bytes(&samples, channels, bits_per_sample, frame_number, use_lpc)?;
@@ -505,6 +539,11 @@ fn encode_sequential<S: Source>(
         stream.push_frame(Frame::new(filled, bytes));
         frame_number = frame_number.saturating_add(1);
     }
+    // Fixed-block streams declare the nominal block size for both bounds:
+    // the final short block is excluded from the minimum (RFC 9639 §8.2).
+    stream
+        .stream_info_mut()
+        .set_block_sizes(block_size, block_size)?;
     stream.stream_info_mut().set_md5(md5.finalize());
     Ok(stream)
 }
@@ -531,20 +570,22 @@ fn feed_blocks<S: Source>(
     md5: &mut Md5,
 ) -> Option<Error> {
     let mut frame_number = 0_usize;
+    let mut buffer = FrameBuf::with_capacity_unchecked(channels, block_size);
+    let mut samples: Vec<i32> = Vec::with_capacity(block_size.saturating_mul(channels));
     loop {
-        let mut buffer = FrameBuf::with_capacity_unchecked(channels, block_size);
-        match source.read_samples(block_size, &mut buffer) {
-            Ok(returned) => {
-                let filled = buffer.filled_frame_count();
-                if returned == 0 || filled == 0 {
+        match assemble_block(source, &mut buffer, &mut samples, block_size) {
+            Ok(filled) => {
+                if filled == 0 {
                     return None;
                 }
-                let samples = buffer.filled_samples().to_vec();
                 if let Err(error) = validate_samples(&samples, bits_per_sample) {
                     return Some(error);
                 }
                 update_md5(md5, &samples, bits_per_sample);
-                if job_sender.send((frame_number, samples, filled)).is_err() {
+                if job_sender
+                    .send((frame_number, samples.clone(), filled))
+                    .is_err()
+                {
                     return Some(Error::Source(crate::error::SourceError::InvalidData(
                         "encoder workers stopped accepting blocks",
                     )));
@@ -694,6 +735,12 @@ fn encode_parallel<S: Source>(
                 stream.push_frame(Frame::new(frames, bytes));
             }
         }
+        // Fixed-block streams declare the nominal block size for both
+        // bounds; the final short block is excluded from the minimum
+        // (RFC 9639 §8.2).
+        stream
+            .stream_info_mut()
+            .set_block_sizes(block_size, block_size)?;
         stream.stream_info_mut().set_md5(md5.finalize());
         Ok(stream)
     })

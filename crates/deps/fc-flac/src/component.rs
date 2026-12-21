@@ -36,7 +36,7 @@ impl StreamInfo {
     ///
     /// Returns [`VerifyError`] when `channels` is outside 1..=8,
     /// `bits_per_sample` is outside 8..=25, or `sample_rate` exceeds
-    /// 96000 (zero is allowed and means unknown).
+    /// 655350 Hz (the frame-header limit; zero is allowed and means unknown).
     pub fn new(
         sample_rate: usize,
         channels: usize,
@@ -54,10 +54,10 @@ impl StreamInfo {
                 format!("must be in range 8..=25, got {bits_per_sample}"),
             ));
         }
-        if sample_rate > 96_000 {
+        if sample_rate > 655_350 {
             return Err(VerifyError::new(
                 "sample_rate",
-                format!("must be at most 96000, got {sample_rate}"),
+                format!("must be at most 655350, got {sample_rate}"),
             ));
         }
         Ok(Self {

@@ -1958,7 +1958,7 @@ fn write_native_flac(
     let max_sink_bytes = usize::try_from(MAX_PCM_BYTES_PER_FILE).unwrap_or(usize::MAX);
     let estimated_bytes =
         ((pcm_bytes / 10).saturating_mul(6).saturating_add(65_536)).min(max_sink_bytes);
-    let mut sink = ByteSink::with_capacity(estimated_bytes.saturating_mul(8).max(4096));
+    let mut sink = ByteSink::with_capacity(estimated_bytes.max(4096));
     stream
         .write(&mut sink)
         .map_err(|err| PipelineError::EncodeFailed {

@@ -760,6 +760,40 @@ impl Source for MemSource {
     }
 }
 
+/// In-memory source that returns at most `chunk` frames per read, modelling a
+/// source whose reads are shorter than the requested block before EOF.
+struct ShortReadSource {
+    inner: MemSource,
+    chunk: usize,
+}
+
+impl Source for ShortReadSource {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+
+    fn bits_per_sample(&self) -> usize {
+        self.inner.bits_per_sample()
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.inner.sample_rate()
+    }
+
+    fn len_hint(&self) -> Option<usize> {
+        self.inner.len_hint()
+    }
+
+    fn read_samples<F: Fill>(
+        &mut self,
+        block_size: usize,
+        dest: &mut F,
+    ) -> Result<usize, fc_flac::error::SourceError> {
+        self.inner
+            .read_samples(block_size.min(self.chunk).max(1), dest)
+    }
+}
+
 fn bps_bounds(bits_per_sample: usize) -> (i32, i32) {
     (
         -(1_i32 << (bits_per_sample - 1)),
@@ -886,18 +920,14 @@ fn roundtrip(
     assert_eq!(decoded.info.sample_rate, sample_rate);
     let frames = (samples.len() / channels) as u64;
     assert_eq!(decoded.info.total_samples, frames);
-    if let (Some(minimum_block), Some(maximum_block), Some(minimum_frame), Some(maximum_frame)) = (
-        decoded.block_sizes.iter().min(),
-        decoded.block_sizes.iter().max(),
+    // Fixed-block streams declare the nominal block size for both bounds;
+    // the final short block is excluded from the minimum.
+    assert_eq!(decoded.info.min_blocksize, encode_block);
+    assert_eq!(decoded.info.max_blocksize, encode_block);
+    if let (Some(minimum_frame), Some(maximum_frame)) = (
         decoded.frame_sizes.iter().min(),
         decoded.frame_sizes.iter().max(),
     ) {
-        // STREAMINFO is sanitized on write: block sizes are clamped to the
-        // RFC minimum of 16 and the maximum is never below the minimum.
-        let min_block = (*minimum_block).clamp(16, 65_535);
-        let max_block = (*maximum_block).clamp(min_block, 65_535);
-        assert_eq!(decoded.info.min_blocksize, min_block);
-        assert_eq!(decoded.info.max_blocksize, max_block);
         assert_eq!(decoded.info.min_framesize, *minimum_frame);
         assert_eq!(decoded.info.max_framesize, *maximum_frame);
     }
@@ -945,9 +975,57 @@ fn block_boundaries_and_small_blocks() -> TestResult<()> {
     roundtrip(&noise_samples(4_100, 1, 16, 7), 1, 16, 44_100, 4096, false)?;
     // Short final frames and tiny fixed blocks through the streaming path.
     roundtrip(&ramp_samples(100, 1, 16), 1, 16, 44_100, 16, false)?;
-    roundtrip(&ramp_samples(20, 1, 16), 1, 16, 44_100, 1, false)?;
+    roundtrip(&ramp_samples(20, 1, 16), 1, 16, 44_100, 16, false)?;
     roundtrip(&ramp_samples(600, 2, 16), 2, 16, 44_100, 256, false)?;
     Ok(())
+}
+
+#[test]
+fn short_source_reads_are_assembled_into_full_blocks() -> TestResult<()> {
+    let samples = noise_samples(5_000, 2, 16, 77);
+    for multithread in [false, true] {
+        let source = ShortReadSource {
+            inner: MemSource::new(&samples, 2, 16, 48_000),
+            chunk: 7,
+        };
+        let config = Encoder {
+            multithread,
+            ..Encoder::default()
+        }
+        .into_verified()
+        .map_err(|(_, error)| error)?;
+        let stream = encode_with_fixed_block_size(&config, source, 1_024)?;
+        let mut sink = ByteSink::new();
+        BitRepr::write(&stream, &mut sink)?;
+        let decoded = decode_stream(&sink.into_inner())?;
+        assert_eq!(decoded.samples, samples);
+        let last = decoded.block_sizes.len() - 1;
+        assert!(
+            decoded.block_sizes[..last]
+                .iter()
+                .all(|&block| block == 1_024),
+            "short reads must not produce mid-stream short frames (multithread={multithread})"
+        );
+        assert_eq!(decoded.block_sizes[last], 5_000 - last * 1_024);
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_block_size_below_sixteen_is_rejected() {
+    let samples = ramp_samples(20, 1, 16);
+    let params = |block_size: usize| EncodeParams {
+        channels: 1,
+        bits_per_sample: 16,
+        sample_rate: 44_100,
+        block_size,
+        use_lpc: false,
+        multithread: false,
+        workers: None,
+    };
+    assert!(encode_stream_bytes(&samples, &params(1)).is_err());
+    assert!(encode_stream_bytes(&samples, &params(15)).is_err());
+    assert!(encode_stream_bytes(&samples, &params(16)).is_ok());
 }
 
 #[test]
@@ -1096,7 +1174,8 @@ fn validation_errors_carry_components() {
     assert!(StreamInfo::new(48_000, 9, 16).is_err());
     assert!(StreamInfo::new(48_000, 2, 7).is_err());
     assert!(StreamInfo::new(48_000, 2, 26).is_err());
-    assert!(StreamInfo::new(96_001, 2, 16).is_err());
+    assert!(StreamInfo::new(655_351, 2, 16).is_err());
+    assert!(StreamInfo::new(192_000, 2, 16).is_ok());
     assert!(StreamInfo::new(0, 2, 16).is_ok());
 
     let zero_channels = FrameBuf::with_size(0, 4096);
@@ -1154,6 +1233,9 @@ fn fixed_frame_api_paths() -> TestResult<()> {
     buffer.fill_interleaved(&first_block)?;
     let frame = encode_fixed_size_frame(&verified, &buffer, 0, &info)?;
     assert_eq!(frame.header().block_size(), 4096);
+    // Fixed-blocking frame numbers are 31-bit (RFC 9639 §9.1.5).
+    let too_large = encode_fixed_size_frame(&verified, &buffer, 0x8000_0000, &info);
+    assert!(matches!(too_large, Err(FlacError::FrameNumberTooLarge(_))));
     let mut frame_sink = ByteSink::new();
     BitRepr::write(&frame, &mut frame_sink)?;
     stream_bytes.extend_from_slice(frame_sink.as_slice());
@@ -1219,16 +1301,15 @@ fn out_of_range_samples_are_rejected() -> TestResult<()> {
     );
     assert!(streaming.is_err(), "out-of-range sample must be rejected");
     if let Err(error) = streaming {
-        let downcast = error.downcast_ref::<FlacError>();
-        assert!(downcast.is_some());
-        if let Some(FlacError::SampleOutOfRange {
+        let Some(FlacError::SampleOutOfRange {
             value,
             bits_per_sample,
-        }) = downcast
-        {
-            assert_eq!(*value, 32_768);
-            assert_eq!(*bits_per_sample, 16);
-        }
+        }) = error.downcast_ref::<FlacError>()
+        else {
+            return Err(format!("unexpected streaming error variant: {error}").into());
+        };
+        assert_eq!(*value, 32_768);
+        assert_eq!(*bits_per_sample, 16);
     }
 
     let info = StreamInfo::new(44_100, 1, 16)?;

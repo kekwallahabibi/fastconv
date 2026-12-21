@@ -110,7 +110,7 @@ fn write_frames<W: Write>(
     stream: &Stream,
 ) -> Result<(), PipelineError> {
     let frame_count = stream.frame_count();
-    let mut sink = ByteSink::with_capacity(4096 * 8);
+    let mut sink = ByteSink::with_capacity(4096);
     let mut granule = 0_u64;
     for index in 0..frame_count {
         let frame = stream.frame(index).ok_or_else(|| {

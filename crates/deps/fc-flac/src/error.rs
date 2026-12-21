@@ -188,7 +188,7 @@ impl fmt::Display for Error {
                 "sample {value} is outside the signed {bits_per_sample}-bit range"
             ),
             Self::InvalidBlockSize(size) => {
-                write!(formatter, "block size {size} is outside 1..=65535")
+                write!(formatter, "block size {size} is outside 16..=65535")
             }
             Self::EmptyFrame => formatter.write_str("frame buffer holds no frames"),
             Self::ChannelMismatch { expected, actual } => write!(
