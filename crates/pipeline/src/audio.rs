@@ -1,4 +1,4 @@
-//! Native audio backends. FLAC uses `flacenc` and WAV uses `fc-wav`; the lossy encoder is
+//! Native audio backends. FLAC uses `fc-flac` and WAV uses `fc-wav`; the lossy encoder is
 //! `opus-pure`, a dependency-free pure-Rust RFC 6716/Ogg Opus implementation. C-backed crates
 //! such as `libopus`/`vorbis_rs` are deliberately avoided so CI needs no system audio libraries.
 
@@ -17,13 +17,13 @@ use fastconv_domain::{
     AudioRateControl, AudioSampleFormat, AudioStreamInfo, AudioTargetCodec, HardwareBackend,
     TrimRange, VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
 };
+use fc_flac::bitsink::ByteSink;
+use fc_flac::component::{BitRepr, Stream};
+use fc_flac::error::{SourceError, Verify};
+use fc_flac::source::{Fill, Source};
 use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
 use fc_resample::{Fft, FixedSync, Indexing, Resampler};
 use fc_wav::{SampleFormat, WavSpec, WavWriter};
-use flacenc::bitsink::ByteSink;
-use flacenc::component::{BitRepr, Stream};
-use flacenc::error::{SourceError, Verify};
-use flacenc::source::{Fill, Source};
 use opus_pure::{
     Application, DEFAULT_WARMUP_MS, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
     OggOpusWriter, OpusEncoder, OpusHead, ParallelConfig, RateControl, Trim, encode_parallel,
@@ -1620,7 +1620,7 @@ fn try_open_pcm_wav(item: &AudioBatchItem) -> Result<Option<PcmWavStream>, Pipel
     }))
 }
 
-/// Streams little-endian PCM bytes straight into flacenc's `Fill` target.
+/// Streams little-endian PCM bytes straight into fc-flac's `Fill` target.
 struct LeBytesFlacSource {
     reader: BufReader<File>,
     read_buf: Vec<u8>,
@@ -1709,7 +1709,7 @@ impl Source for BorrowedI32FlacSource<'_> {
         self.rate
     }
 
-    // flacenc calls `len_hint` both before and after consuming the source, so
+    // fc-flac calls `len_hint` both before and after consuming the source, so
     // the declared length stays fixed while only `read_head` advances.
     fn len_hint(&self) -> Option<usize> {
         Some(self.samples.len() / self.channels.max(1))
@@ -1782,7 +1782,7 @@ impl Source for BorrowedI16FlacSource<'_> {
     }
 }
 
-/// Keeps flacenc's parallel feeder running after a source read failure so its
+/// Keeps fc-flac's parallel feeder running after a source read failure so its
 /// workers are always stopped and joined; the failure is reported afterwards.
 struct EofTolerantFlacSource<S> {
     inner: S,
@@ -1827,7 +1827,7 @@ impl<S: Source> Source for EofTolerantFlacSource<S> {
             self.remaining = self.remaining.saturating_sub(frames);
             Ok(frames)
         } else {
-            // Never propagate the error into flacenc's feeder: it would skip
+            // Never propagate the error into fc-flac's feeder: it would skip
             // request_stop() and leave all encoder workers blocked forever.
             self.failed.store(true, Ordering::Relaxed);
             let frames = self.remaining.min(block_size);
@@ -1905,20 +1905,17 @@ fn build_flac_stream<S: Source>(
     source: S,
     batch_workers: usize,
 ) -> Result<Stream, PipelineError> {
-    let mut config = flacenc::config::Encoder::default();
-    config.block_size = FLAC_BLOCK_SIZE;
-    // The quantized LPC search dominates runtime for only a small compression gain.
-    config.subframe_coding.use_lpc = false;
     let available = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(8);
     // A batch already saturates the host; only spend idle capacity on inner workers.
     let inner_threads = (available / batch_workers.max(1)).max(1);
-    config.multithread = inner_threads > 1;
-    config.workers = if config.multithread {
-        NonZeroUsize::new(inner_threads)
-    } else {
-        None
+    let config = fc_flac::config::Encoder {
+        block_size: FLAC_BLOCK_SIZE,
+        // The quantized LPC search dominates runtime for only a small compression gain.
+        subframe_coding: fc_flac::config::SubframeCoding { use_lpc: false },
+        multithread: inner_threads > 1,
+        workers: NonZeroUsize::new(inner_threads).filter(|_| inner_threads > 1),
     };
     let config = config
         .into_verified()
@@ -1926,7 +1923,7 @@ fn build_flac_stream<S: Source>(
             path: path.to_path_buf(),
             reason: format!("FLAC config invalid: {err}"),
         })?;
-    let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+    let mut stream = fc_flac::encode_with_fixed_block_size(&config, source, config.block_size)
         .map_err(|err| PipelineError::EncodeFailed {
             path: path.to_path_buf(),
             reason: format!("FLAC encoding failed: {err}"),

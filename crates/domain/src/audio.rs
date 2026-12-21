@@ -807,7 +807,7 @@ impl AudioEncodingOptions {
 
     /// Checks an explicit PCM depth against what the target encoder can actually store.
     ///
-    /// The limits come from the native encoders: `flacenc` caps samples at 24-bit
+    /// The limits come from the native encoders: `fc-flac` caps samples at 24-bit
     /// integers, ALAC in this pipeline is wired for 16-bit integer samples, and the
     /// lossy encoders only accept normalized `f32` input.
     fn validate_bit_depth(

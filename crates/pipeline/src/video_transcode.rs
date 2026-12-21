@@ -22,10 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use flacenc::bitsink::ByteSink;
-use flacenc::component::{BitRepr, StreamInfo as FlacStreamInfo};
-use flacenc::error::Verify;
-use flacenc::source::{Fill, FrameBuf};
+use fc_flac::bitsink::ByteSink;
+use fc_flac::component::{BitRepr, StreamInfo as FlacStreamInfo};
+use fc_flac::error::Verify;
+use fc_flac::source::{Fill, FrameBuf};
 
 use fastconv_domain::video::VideoDecodePaths;
 use fastconv_domain::{
@@ -1574,7 +1574,7 @@ fn encode_mp3_track(
     ))
 }
 
-/// Quantizes one `f32` sample to the signed 16-bit range flacenc expects.
+/// Quantizes one `f32` sample to the signed 16-bit range fc-flac expects.
 // Rounding/clamping is deliberate: the f32 decoder output is normalized.
 #[allow(
     clippy::cast_possible_truncation,
@@ -1599,12 +1599,14 @@ fn pcm_to_s16le(samples: &[f32]) -> Vec<u8> {
 }
 
 /// Validated, single-threaded FLAC encoder settings for in-container audio.
-fn flac_encoder_config() -> Result<flacenc::error::Verified<flacenc::config::Encoder>, PipelineError>
+fn flac_encoder_config() -> Result<fc_flac::error::Verified<fc_flac::config::Encoder>, PipelineError>
 {
-    let mut config = flacenc::config::Encoder::default();
-    config.block_size = FLAC_CHUNK_FRAMES;
-    config.multithread = false;
-    config.subframe_coding.use_lpc = false;
+    let config = fc_flac::config::Encoder {
+        block_size: FLAC_CHUNK_FRAMES,
+        multithread: false,
+        subframe_coding: fc_flac::config::SubframeCoding { use_lpc: false },
+        ..fc_flac::config::Encoder::default()
+    };
     config.into_verified().map_err(|(_, err)| {
         encode_error(
             Path::new("flac"),
@@ -1654,7 +1656,7 @@ fn flac_streaminfo_bytes(info: &FlacStreamInfo) -> Result<[u8; 34], PipelineErro
     })
 }
 
-/// Minimum FLAC block size accepted by RFC 9639 / `flacenc`.
+/// Minimum FLAC block size accepted by RFC 9639 / `fc-flac`.
 const FLAC_MIN_BLOCK_FRAMES: usize = 16;
 
 /// Encodes complete FLAC frames from interleaved `f32` PCM into packets.
@@ -1668,7 +1670,7 @@ fn encode_flac_frames(
     rate: u32,
     start_frame_number: usize,
     start_sample_offset: u64,
-    config: &flacenc::error::Verified<flacenc::config::Encoder>,
+    config: &fc_flac::error::Verified<fc_flac::config::Encoder>,
     info: &FlacStreamInfo,
 ) -> Result<(Vec<ContainerPacket>, usize, u64), PipelineError> {
     let ch = usize::from(channels);
@@ -1702,7 +1704,7 @@ fn encode_flac_frames(
             full_framebuf.fill_interleaved(&samples).map_err(|err| {
                 encode_error(Path::new("flac"), format!("FLAC fill failed: {err}"))
             })?;
-            flacenc::encode_fixed_size_frame(config, &full_framebuf, frame_index, info).map_err(
+            fc_flac::encode_fixed_size_frame(config, &full_framebuf, frame_index, info).map_err(
                 |err| encode_error(Path::new("flac"), format!("FLAC encoding failed: {err}")),
             )?
         } else {
@@ -1715,7 +1717,7 @@ fn encode_flac_frames(
             tail_buf.fill_interleaved(&samples).map_err(|err| {
                 encode_error(Path::new("flac"), format!("FLAC fill failed: {err}"))
             })?;
-            flacenc::encode_fixed_size_frame(config, &tail_buf, frame_index, info).map_err(
+            fc_flac::encode_fixed_size_frame(config, &tail_buf, frame_index, info).map_err(
                 |err| encode_error(Path::new("flac"), format!("FLAC encoding failed: {err}")),
             )?
         };
@@ -2521,7 +2523,7 @@ enum StreamingAudioEncoder {
     Flac {
         channels: u16,
         rate: u32,
-        config: flacenc::error::Verified<flacenc::config::Encoder>,
+        config: fc_flac::error::Verified<fc_flac::config::Encoder>,
         info: FlacStreamInfo,
         frame_number: usize,
         sample_offset: u64,

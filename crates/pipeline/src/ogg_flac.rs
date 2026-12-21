@@ -1,4 +1,4 @@
-//! Xiph Ogg-FLAC v1.0 mapping for FLAC frames produced by `flacenc`.
+//! Xiph Ogg-FLAC v1.0 mapping for FLAC frames produced by `fc-flac`.
 //!
 //! The identification packet carries the native FLAC `STREAMINFO` block, the
 //! second packet carries an empty Vorbis comment, and each following Ogg packet
@@ -9,9 +9,9 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use fc_flac::bitsink::ByteSink;
+use fc_flac::component::{BitRepr, Stream};
 use fc_ogg::{PacketWriteEndInfo, PacketWriter};
-use flacenc::bitsink::ByteSink;
-use flacenc::component::{BitRepr, Stream};
 
 use crate::PipelineError;
 
