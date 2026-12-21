@@ -337,7 +337,9 @@ impl StreamingResampler {
                 out_storage: Vec::new(),
                 total_in_frames: 0,
                 emitted_out_frames: 0,
-                max_output_samples: 0,
+                // No engine: the whole budget is available to the passthrough
+                // copy, which callers keep at one AUDIO_PCM_CHUNK_FRAMES slice.
+                max_output_samples: max_scratch_bytes / std::mem::size_of::<f32>(),
             });
         }
         let from = usize::try_from(from_rate).unwrap_or(usize::MAX);
@@ -372,22 +374,8 @@ impl StreamingResampler {
         let delay = resampler.output_delay();
         let in_len = chunk_in.saturating_mul(channels);
         let out_len = chunk_out.saturating_mul(channels);
-        // Peak caller-owned scratch: one staged input block plus the
-        // per-block output copy in `process_block`.
-        let caller_peak = in_len
-            .saturating_add(out_len)
-            .saturating_add(in_len)
-            .saturating_add(out_len)
-            .saturating_mul(std::mem::size_of::<f32>());
-        let total = engine_peak.saturating_add(caller_peak);
-        if total > max_scratch_bytes {
-            return Err(encode_error(
-                Path::new("resampler"),
-                format!(
-                    "resampler working set of {total} bytes exceeds the {max_scratch_bytes}-byte budget"
-                ),
-            ));
-        }
+        let max_output_samples =
+            Self::admit(engine_peak, in_len, out_len, chunk_out, max_scratch_bytes)?;
         let mut in_storage = Vec::new();
         in_storage.try_reserve_exact(in_len).map_err(|_| {
             encode_error(
@@ -417,10 +405,45 @@ impl StreamingResampler {
             out_storage,
             total_in_frames: 0,
             emitted_out_frames: 0,
-            max_output_samples: max_scratch_bytes
-                .saturating_sub(total)
-                .saturating_div(std::mem::size_of::<f32>()),
+            max_output_samples,
         })
+    }
+
+    /// Checks the coexisting engine, staging and transient buffers against the
+    /// scratch budget and returns the sample allowance left for output.
+    fn admit(
+        engine_peak: usize,
+        in_len: usize,
+        out_len: usize,
+        chunk_out: usize,
+        max_scratch_bytes: usize,
+    ) -> Result<usize, PipelineError> {
+        let f32_bytes = std::mem::size_of::<f32>();
+        // One staged input block plus the per-block output copy.
+        let caller_peak = in_len
+            .saturating_add(out_len)
+            .saturating_add(in_len)
+            .saturating_add(out_len)
+            .saturating_mul(f32_bytes);
+        // One remix output block (target channels capped at 8 in the domain)
+        // plus the same-rate passthrough copy coexist with the above.
+        let transient = chunk_out
+            .max(AUDIO_PCM_CHUNK_FRAMES)
+            .saturating_mul(8)
+            .saturating_mul(2)
+            .saturating_mul(f32_bytes);
+        let total = engine_peak
+            .saturating_add(caller_peak)
+            .saturating_add(transient);
+        if total > max_scratch_bytes {
+            return Err(encode_error(
+                Path::new("resampler"),
+                format!(
+                    "resampler working set of {total} bytes exceeds the {max_scratch_bytes}-byte budget"
+                ),
+            ));
+        }
+        Ok(max_scratch_bytes.saturating_sub(total) / f32_bytes)
     }
 
     /// Peak bytes of engine state plus staging/work buffers, for the
@@ -447,9 +470,15 @@ impl StreamingResampler {
                     .saturating_mul(2)
                     .saturating_mul(f32_bytes),
             )
-            // One channel-remix output block; audio channel counts are
-            // validated to 1..=8 in the domain.
-            .saturating_add(self.chunk_out.saturating_mul(8).saturating_mul(f32_bytes))
+            // One channel-remix output block plus the passthrough copy;
+            // audio channel counts are validated to 1..=8 in the domain.
+            .saturating_add(
+                self.chunk_out
+                    .max(AUDIO_PCM_CHUNK_FRAMES)
+                    .saturating_mul(8)
+                    .saturating_mul(2)
+                    .saturating_mul(f32_bytes),
+            )
     }
 
     /// Appends full output frames to `out`, dropping the leading startup delay
@@ -476,6 +505,12 @@ impl StreamingResampler {
                     "resampled audio chunk exceeds the scratch budget",
                 ));
             }
+            out.try_reserve(frame.len()).map_err(|_| {
+                encode_error(
+                    Path::new("resampler"),
+                    "cannot allocate resampler output buffer",
+                )
+            })?;
             out.extend_from_slice(frame);
             self.emitted_out_frames = self.emitted_out_frames.saturating_add(1);
         }
@@ -544,7 +579,21 @@ impl StreamingResampler {
             u64::try_from(samples.len() / self.channels.max(1)).unwrap_or(u64::MAX),
         );
         if self.resampler.is_none() {
-            return Ok(samples.to_vec());
+            if samples.len() > self.max_output_samples {
+                return Err(encode_error(
+                    Path::new("resampler"),
+                    "resampled audio chunk exceeds the remaining scratch budget",
+                ));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(samples.len()).map_err(|_| {
+                encode_error(
+                    Path::new("resampler"),
+                    "cannot allocate resampler output buffer",
+                )
+            })?;
+            out.extend_from_slice(samples);
+            return Ok(out);
         }
         if self.chunk_in == 0 {
             return Err(encode_error(
@@ -622,12 +671,8 @@ impl StreamingResampler {
             .unwrap_or(usize::MAX)
             .saturating_add(tail_calls)
             .saturating_add(8);
-        // Accumulated drain output: every flush iteration can add at most one
-        // output block, and the final partial block at most two.
-        let drain_limit = max_flush
-            .saturating_add(2)
-            .saturating_mul(self.chunk_out.max(1))
-            .saturating_mul(self.channels);
+        // The drain output shares the same remaining byte allowance as a push.
+        let drain_limit = self.max_output_samples;
         let staged_frames = self.staging.len() / self.channels.max(1);
         if staged_frames > 0 {
             self.in_storage.fill(0.0);
