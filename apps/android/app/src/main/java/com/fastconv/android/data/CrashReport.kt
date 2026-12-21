@@ -245,11 +245,13 @@ object CrashReportFormatter {
             appendLine("android: ${sanitize(device.androidRelease)} (SDK ${device.sdkInt})")
             appendLine("app: ${sanitize(device.appVersionName)} (versionCode ${device.appVersionCode})")
             appendLine(
-                "abis: " + device.supportedAbis
-                    .map { sanitize(it) }
-                    .takeIf { it.isNotEmpty() }
-                    ?.joinToString(", ")
-                    ?: "unknown",
+                "abis: " + (
+                    device.supportedAbis
+                        .map { sanitize(it) }
+                        .takeIf { it.isNotEmpty() }
+                        ?.joinToString(", ")
+                        ?: "unknown"
+                    ),
             )
             appendLine()
             appendLine("Last process exit")

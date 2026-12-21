@@ -124,22 +124,39 @@ class BreadcrumbRingBuffer(private val capacity: Int = BreadcrumbStore.DEFAULT_C
     private val lock = Any()
     private val entries = ArrayDeque<Breadcrumb>()
 
-    fun add(breadcrumb: Breadcrumb): Int = synchronized(lock) {
-        entries.addLast(breadcrumb)
-        while (entries.size > capacity) entries.removeFirst()
-        entries.size
+    // Size is published from inside the same critical section as every
+    // mutation: reading it after releasing the lock would let two callers
+    // assign 1 and 2 in the wrong order and leave a stale count visible.
+    private val mutableSize = MutableStateFlow(0)
+
+    /** Number of entries currently held, updated under [lock]. */
+    val size: StateFlow<Int> = mutableSize.asStateFlow()
+
+    fun add(breadcrumb: Breadcrumb) {
+        synchronized(lock) {
+            entries.addLast(breadcrumb)
+            while (entries.size > capacity) entries.removeFirst()
+            mutableSize.value = entries.size
+        }
     }
 
     /** Replaces the buffer with [recovered] followed by current entries, capped. */
-    fun restore(recovered: List<Breadcrumb>): Int = synchronized(lock) {
-        val merged = (recovered + entries).takeLast(capacity)
-        entries.clear()
-        entries.addAll(merged)
-        entries.size
+    fun restore(recovered: List<Breadcrumb>) {
+        synchronized(lock) {
+            val merged = (recovered + entries).takeLast(capacity)
+            entries.clear()
+            entries.addAll(merged)
+            mutableSize.value = entries.size
+        }
     }
 
-    /** Drops oldest entries until the encoded lines fit [maxBytes] (keeps at least one). */
-    fun trimToByteBudget(maxBytes: Int, encode: (Breadcrumb) -> String): Int {
+    /**
+     * Drops oldest entries until the encoded lines fit [maxBytes] (keeps at
+     * least one) and returns that exact byte-trimmed snapshot. Trimming and
+     * capturing happen under one lock so a concurrent [add] can never slip an
+     * untrimmed entry into the persisted snapshot.
+     */
+    fun trimmedSnapshot(maxBytes: Int, encode: (Breadcrumb) -> String): List<Breadcrumb> {
         fun encodedBytes(breadcrumb: Breadcrumb): Int =
             encode(breadcrumb).toByteArray(Charsets.UTF_8).size + 1
         synchronized(lock) {
@@ -148,13 +165,12 @@ class BreadcrumbRingBuffer(private val capacity: Int = BreadcrumbStore.DEFAULT_C
                 val removed = entries.removeFirst()
                 bytes -= encodedBytes(removed)
             }
-            return entries.size
+            mutableSize.value = entries.size
+            return entries.toList()
         }
     }
 
     fun snapshot(): List<Breadcrumb> = synchronized(lock) { entries.toList() }
-
-    val size: Int get() = synchronized(lock) { entries.size }
 }
 
 /**
@@ -185,10 +201,8 @@ class BreadcrumbStore(
     private val tempSequence = AtomicLong(0)
     private val failures = AtomicLong(0)
 
-    private val mutableCount = MutableStateFlow(0)
-
     /** Number of breadcrumbs currently held, for the diagnostics card. */
-    val count: StateFlow<Int> = mutableCount.asStateFlow()
+    val count: StateFlow<Int> = ring.size
 
     /** Failed persisted writes; surfaced in the exported report, never silent. */
     val persistFailureCount: Long get() = failures.get()
@@ -199,9 +213,7 @@ class BreadcrumbStore(
     }
 
     override fun record(category: BreadcrumbCategory, event: String, detail: String) {
-        // The size is read under the ring's lock, so a concurrent record()
-        // can never publish a stale count.
-        mutableCount.value = ring.add(
+        ring.add(
             Breadcrumb(
                 timestampEpochMs = clock(),
                 category = category,
@@ -214,7 +226,7 @@ class BreadcrumbStore(
 
     /** Records and persists inline; for tests and callers already on IO. */
     suspend fun recordAndPersist(category: BreadcrumbCategory, event: String, detail: String) {
-        mutableCount.value = ring.add(
+        ring.add(
             Breadcrumb(
                 timestampEpochMs = clock(),
                 category = category,
@@ -253,11 +265,13 @@ class BreadcrumbStore(
 
     private fun persistLocked() {
         loadLocked()
-        mutableCount.value = ring.trimToByteBudget(maxBytes) { BreadcrumbText.encodeLine(it) }
+        // One ring operation: the snapshot written is exactly the byte-trimmed
+        // one, so a concurrent record() cannot enter the file untrimmed.
+        val snapshot = ring.trimmedSnapshot(maxBytes) { BreadcrumbText.encodeLine(it) }
         if (!directory.isDirectory && !directory.mkdirs()) {
             throw IOException("cannot create breadcrumb directory: $directory")
         }
-        val text = ring.snapshot().joinToString(separator = "\n", postfix = "\n") {
+        val text = snapshot.joinToString(separator = "\n", postfix = "\n") {
             BreadcrumbText.encodeLine(it)
         }
         // Unique temp inside the same directory: rename within one filesystem
@@ -291,7 +305,7 @@ class BreadcrumbStore(
             recovered.addLast(parsed)
             while (recovered.size > capacity) recovered.removeFirst()
         }
-        mutableCount.value = ring.restore(recovered.toList())
+        ring.restore(recovered.toList())
         loaded = true
         // Stale temp files from a crashed write are still private bounded
         // litter; clear them so repeated crashes cannot accumulate files.

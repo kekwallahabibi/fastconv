@@ -76,6 +76,10 @@ class ConversionForegroundService : Service() {
             scope = serviceScope,
             initialState = runtimeState,
             onCompleted = { request, outcome -> historyRecorder.record(request, outcome) },
+            // Terminal breadcrumbs hang off the publication itself, not the
+            // StateFlow collector: the flow conflates and a fast next start
+            // could otherwise replace a terminal value before it is read.
+            onTerminal = ::recordTerminalBreadcrumb,
         )
         // A previous foreground session may have left a terminal state behind;
         // the coordinator clears it (never an active job) so the collector does
@@ -84,30 +88,35 @@ class ConversionForegroundService : Service() {
         serviceScope.launch {
             coordinator.state.collect { state ->
                 when (state) {
-                    is ConversionState.Completed -> stopForTerminal(state)
-                    is ConversionState.Cancelled -> {
-                        // Completed conversions are breadcrumbed by the
-                        // history recorder; failures/cancels have no history
-                        // entry, so record them here (kind/format/error only).
-                        breadcrumbs.record(
-                            BreadcrumbCategory.CONVERSION,
-                            "conversion_cancelled",
-                            ConversionBreadcrumbs.cancelledDetail(state.request),
-                        )
-                        stopForTerminal(state)
-                    }
-                    is ConversionState.Failed -> {
-                        breadcrumbs.record(
-                            BreadcrumbCategory.CONVERSION,
-                            "conversion_failed",
-                            ConversionBreadcrumbs.failedDetail(state.request, state.failure),
-                        )
-                        stopForTerminal(state)
-                    }
+                    is ConversionState.Completed,
+                    is ConversionState.Cancelled,
+                    is ConversionState.Failed -> stopForTerminal(state)
                     is ConversionState.Idle -> Unit
                     else -> updateNotification(state)
                 }
             }
+        }
+    }
+
+    /**
+     * Records the terminal conversion summary for the crash report. Completed
+     * conversions are breadcrumbed by the history recorder; failures and
+     * cancels have no history entry, so they are recorded here
+     * (kind/format/error class only, never names or paths).
+     */
+    private fun recordTerminalBreadcrumb(state: ConversionState) {
+        when (state) {
+            is ConversionState.Cancelled -> breadcrumbs.record(
+                BreadcrumbCategory.CONVERSION,
+                "conversion_cancelled",
+                ConversionBreadcrumbs.cancelledDetail(state.request),
+            )
+            is ConversionState.Failed -> breadcrumbs.record(
+                BreadcrumbCategory.CONVERSION,
+                "conversion_failed",
+                ConversionBreadcrumbs.failedDetail(state.request, state.failure),
+            )
+            else -> Unit
         }
     }
 
@@ -192,7 +201,10 @@ class ConversionForegroundService : Service() {
             foregroundStartId = startId
             if (isActive(coordinator.state.value)) return
             startForegroundWithType(buildNotification(failed ?: ConversionState.Idle))
-            if (failed != null) runtimeState.value = failed
+            if (failed != null) {
+                runtimeState.value = failed
+                recordTerminalBreadcrumb(failed)
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
         }
@@ -232,7 +244,7 @@ class ConversionForegroundService : Service() {
                     runtimeState.value = ConversionState.Failed(
                         request,
                         FastconvFailure.Pipeline("Conversion service could not accept request"),
-                    )
+                    ).also(::recordTerminalBreadcrumb)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }

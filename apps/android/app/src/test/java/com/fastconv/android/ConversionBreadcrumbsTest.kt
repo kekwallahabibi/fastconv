@@ -98,8 +98,24 @@ class ConversionBreadcrumbsTest {
         )
 
         assertTrue(detail.contains("kind=convert_audio sources=1 target=flac"))
-        assertTrue(detail.contains("error=Io:"))
+        assertTrue(detail.contains("error=Io"))
         assertFalse(detail.contains("/cache/stage/"))
+    }
+
+    @Test
+    fun `failed summary never exports the user-facing message`() {
+        val detail = ConversionBreadcrumbs.failedDetail(
+            ConversionRequest.ConvertImage(source, target, format = "png"),
+            FastconvFailure.Io(
+                "cannot create PrivateHoliday.png in " +
+                    "content://com.android.externalstorage.documents/tree/primary%3ADCIM",
+            ),
+        )
+
+        assertTrue(detail.contains("error=Io"))
+        assertFalse(detail.contains("PrivateHoliday"))
+        assertFalse(detail.contains("content://"))
+        assertFalse(detail.contains("primary%3A"))
     }
 
     @Test
@@ -112,7 +128,7 @@ class ConversionBreadcrumbsTest {
             ),
         )
 
-        assertTrue(detail.contains("error=Io:"))
+        assertTrue(detail.contains("error=Io"))
         assertFalse(detail.contains("content://"))
         assertFalse(detail.contains("primary%3A"))
         assertFalse(detail.contains("photo.jpg"))

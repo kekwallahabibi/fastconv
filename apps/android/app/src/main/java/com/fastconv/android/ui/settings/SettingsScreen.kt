@@ -192,6 +192,7 @@ fun SettingsScreen(
                 lastExit = state.lastExit,
                 breadcrumbCount = state.breadcrumbCount,
                 crashReportProvider = crashReportProvider,
+                exportEnabled = state.diagnosticsReady,
             )
             HistoryEntry(count = historyCount, onOpenHistory = onOpenHistory)
         }

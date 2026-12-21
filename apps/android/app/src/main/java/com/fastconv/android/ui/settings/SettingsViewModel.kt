@@ -118,6 +118,12 @@ data class SettingsUiState(
     val lastExit: LastExitInfo? = null,
     /** Breadcrumbs currently held by the crash-report store. */
     val breadcrumbCount: Int = 0,
+    /**
+     * True once the previous-exit, device-info and breadcrumb reads finished.
+     * The export buttons stay disabled until then so a slow binder read is
+     * never reported as "none recorded".
+     */
+    val diagnosticsReady: Boolean = false,
 )
 
 /**
@@ -183,6 +189,7 @@ class SettingsViewModel(
 
     private val lastExitState = MutableStateFlow<LastExitInfo?>(null)
     private val deviceInfoState = MutableStateFlow(DeviceBuildInfo.unknown())
+    private val diagnosticsReadyState = MutableStateFlow(false)
     private val breadcrumbCountFlow: Flow<Int> = breadcrumbs?.count ?: flowOf(0)
 
     private val baseState: Flow<SettingsUiState> = combine(
@@ -204,8 +211,13 @@ class SettingsViewModel(
         baseState,
         lastExitState,
         breadcrumbCountFlow,
-    ) { base, lastExit, breadcrumbCount ->
-        base.copy(lastExit = lastExit, breadcrumbCount = breadcrumbCount)
+        diagnosticsReadyState,
+    ) { base, lastExit, breadcrumbCount, diagnosticsReady ->
+        base.copy(
+            lastExit = lastExit,
+            breadcrumbCount = breadcrumbCount,
+            diagnosticsReady = diagnosticsReady,
+        )
     }.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
@@ -253,6 +265,9 @@ class SettingsViewModel(
                         " code=${exit.reasonCode} pid=${exit.pid} importance=${exit.importance}",
                 )
             }
+            // Both reads finished (successfully or not): the export may now
+            // report their results instead of a not-yet-loaded default.
+            diagnosticsReadyState.value = true
         }
     }
 

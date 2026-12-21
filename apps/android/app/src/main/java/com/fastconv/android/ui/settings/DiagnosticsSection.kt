@@ -51,6 +51,7 @@ fun DiagnosticsSection(
     lastExit: LastExitInfo?,
     breadcrumbCount: Int,
     crashReportProvider: () -> String,
+    exportEnabled: Boolean = true,
 ) {
     val context = LocalContext.current
     val copiedMessage = stringResource(R.string.settings_diagnostics_copied)
@@ -91,6 +92,7 @@ fun DiagnosticsSection(
                     copyCrashReport(context, crashReportProvider())
                     Toast.makeText(context, copiedMessage, Toast.LENGTH_SHORT).show()
                 },
+                enabled = exportEnabled,
                 modifier = Modifier.weight(1f, fill = false),
             ) {
                 Text(stringResource(R.string.settings_diagnostics_copy))
@@ -99,6 +101,7 @@ fun DiagnosticsSection(
                 onClick = {
                     shareCrashReport(context, crashReportProvider(), shareSubject, shareChooser, noAppMessage)
                 },
+                enabled = exportEnabled,
                 modifier = Modifier.weight(1f, fill = false),
             ) {
                 Text(stringResource(R.string.settings_diagnostics_share))
