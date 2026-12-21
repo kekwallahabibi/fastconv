@@ -572,15 +572,28 @@ class BenchmarkViewModel(
             references = references,
         )
         val reportFile = File(suiteDir, "suite-report.txt")
-        if (!reportFile.createNewFile()) {
-            throw IOException("suite report file already exists (exclusive staging): $reportFile")
-        }
-        reportFile.writeText(reportText)
         val jsonFile = File(suiteDir, "suite-results.json")
-        if (!jsonFile.createNewFile()) {
-            throw IOException("suite JSON file already exists (exclusive staging): $jsonFile")
+        // Each export is written and published independently: a failed JSON
+        // write must never withhold an already saved text report (or vice
+        // versa) from the copy/share actions.
+        fun writeExport(file: File, content: String): String? = try {
+            if (!file.createNewFile()) {
+                throw IOException("export file already exists (exclusive staging): $file")
+            }
+            file.writeText(content)
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            failure.message ?: failure.toString()
         }
-        jsonFile.writeText(reportJson)
+
+        val textFailure = writeExport(reportFile, reportText)
+        val jsonFailure = writeExport(jsonFile, reportJson)
+        val firstExportFailure = textFailure ?: jsonFailure
+        if (textFailure != null && jsonFailure != null) {
+            throw IOException("both suite exports failed: text=$textFailure json=$jsonFailure")
+        }
         mutableState.update {
             it.copy(
                 suiteResults = results.map { result ->
@@ -591,10 +604,11 @@ class BenchmarkViewModel(
                     )
                 },
                 suiteCompletedRows = results.size,
-                suiteReportText = reportText,
-                suiteReportJson = reportJson,
-                suiteReportPath = reportFile.absolutePath,
-                suiteJsonPath = jsonFile.absolutePath,
+                suiteReportText = reportText.takeIf { textFailure == null },
+                suiteReportJson = reportJson.takeIf { jsonFailure == null },
+                suiteReportPath = reportFile.absolutePath.takeIf { textFailure == null },
+                suiteJsonPath = jsonFile.absolutePath.takeIf { jsonFailure == null },
+                error = firstExportFailure?.let { BenchmarkError.Failure("export failed: $it") } ?: it.error,
                 phase = BenchmarkPhase.Finished,
             )
         }

@@ -54,7 +54,12 @@ data class SuiteRowResult(
     /** Stored reference snapshot attached by the ViewModel for display; null means no reference. */
     val reference: BenchmarkReferenceEntry? = null,
 ) {
-    val stats: TimingStats? get() = TimingStats.of(samplesMs)
+    /**
+     * Statistics only for a complete median-of-[BenchmarkSuite.REPEATS] set:
+     * an incomplete row keeps its raw [samplesMs] for diagnostics but exposes
+     * no median to the screen, text report or JSON export.
+     */
+    val stats: TimingStats? get() = if (samplesMs.size == BenchmarkSuite.REPEATS) TimingStats.of(samplesMs) else null
 
     val passed: Boolean
         get() = failure == null &&
@@ -62,13 +67,9 @@ data class SuiteRowResult(
             checks.isNotEmpty() &&
             checks.all { it.passed }
 
-    /**
-     * Reference/device ratio only for a complete median-of-[BenchmarkSuite.REPEATS]
-     * sample set: a row that failed on its 2nd or 3rd repeat must not print a
-     * normal-looking ratio computed from a single sample.
-     */
+    /** Reference/device ratio; null without complete stats or without a stored reference. */
     fun ratioAgainst(entry: BenchmarkReferenceEntry?): Double? =
-        if (samplesMs.size == BenchmarkSuite.REPEATS) referenceRatio(stats?.medianMs, entry) else null
+        referenceRatio(stats?.medianMs, entry)
 }
 
 /** The one-click suite catalog: image, audio and video rows in execution order. */
@@ -428,7 +429,7 @@ object BenchmarkSuiteReport {
             appendLine("      \"minMs\": ${number(stats?.minMs)},")
             appendLine("      \"maxMs\": ${number(stats?.maxMs)},")
             appendLine("      \"meanMs\": ${number(stats?.meanMs)},")
-            appendLine("      \"runs\": ${stats?.runs ?: 0},")
+            appendLine("      \"runs\": ${result.samplesMs.size},")
             appendLine("      \"outputBytes\": ${result.outputBytes?.toString() ?: "null"},")
             if (entry == null) {
                 appendLine("      \"reference\": null,")

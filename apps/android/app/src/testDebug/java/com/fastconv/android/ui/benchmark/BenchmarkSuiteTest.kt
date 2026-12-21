@@ -65,6 +65,8 @@ class BenchmarkSuiteTest {
         // A ratio is only meaningful for a complete median-of-3 sample set.
         val entry = BenchmarkReferenceEntry("png_to_jpeg", 100.0, "ffmpeg", "desktop")
         assertNull(SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0), checks = green).ratioAgainst(entry))
+        assertNull("incomplete repeat sets expose no median", SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0), checks = green).stats)
+        assertNotNull(SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0, 3.0), checks = green).stats)
         assertEquals(
             50.0,
             SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0, 3.0), checks = green).ratioAgainst(entry)!!,

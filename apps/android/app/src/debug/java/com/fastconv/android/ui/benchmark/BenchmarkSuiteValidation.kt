@@ -262,6 +262,8 @@ class FastconvSuiteValidator(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (cancelled: FastconvFailure.Cancelled) {
+            throw CancellationException("suite cancelled")
         } catch (failure: Exception) {
             val detail = if (failure is FastconvFailure) {
                 FastconvFailure.userMessageOf(failure)

@@ -116,6 +116,11 @@ class BenchmarkSuiteRunner(
                 lastOutput = output
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (cancelled: FastconvFailure.Cancelled) {
+                // A native cancel is a cancellation, not a failed row: rethrow
+                // it as CancellationException so the suite unwinds instead of
+                // publishing a FAIL row.
+                throw CancellationException("suite cancelled")
             } catch (failureCause: FastconvFailure) {
                 failure = FastconvFailure.userMessageOf(failureCause)
                 break

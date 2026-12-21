@@ -2,8 +2,8 @@ package com.fastconv.android.ui.benchmark
 
 import com.fastconv.android.ConversionObserver
 import com.fastconv.android.FastconvEngine
+import com.fastconv.android.FastconvFailure
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
@@ -11,7 +11,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import uniffi.fastconv_ffi.FfiAudioFilter
 import uniffi.fastconv_ffi.FfiAudioOptions
 import uniffi.fastconv_ffi.FfiCompiledCapabilities
@@ -40,11 +42,15 @@ class BenchmarkSuiteRunnerTest {
     /** Fake engine that records calls in order and writes a real output file per call. */
     private class StubEngine(
         var failOnFormat: String? = null,
+        var cancelOnFormat: String? = null,
     ) : FastconvEngine {
         val calls = mutableListOf<String>()
 
         private fun record(kind: String, format: String?, target: FfiMediaEndpoint) {
             calls += "$kind:${format ?: "?"}"
+            if (format != null && format == cancelOnFormat) {
+                throw FastconvFailure.Cancelled
+            }
             if (format != null && format == failOnFormat) {
                 throw IllegalStateException("stub failure for $format")
             }
@@ -224,7 +230,10 @@ class BenchmarkSuiteRunnerTest {
         }
     }
 
-    private fun tempDir(): File = Files.createTempDirectory("suite-test").toFile()
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun tempDir(): File = tempFolder.newFolder()
 
     private fun inputFile(dir: File, name: String): File =
         File(dir, name).apply { writeBytes(byteArrayOf(9, 9, 9)) }
@@ -316,6 +325,24 @@ class BenchmarkSuiteRunnerTest {
             List(BenchmarkSuite.REPEATS) { "image:jpeg" },
             engine.calls,
         )
+    }
+
+    @Test
+    fun nativeCancellationUnwindsInsteadOfRecordingAFailedRow() = runTest {
+        val dir = tempDir()
+        val engine = StubEngine(cancelOnFormat = "jpeg")
+        try {
+            runner(engine, RecordingValidator()).runSuite(
+                inputs = allInputs(dir),
+                setupFailures = emptyMap(),
+                outputDir = File(dir, "rows"),
+                isCancelled = { false },
+            )
+            fail("expected CancellationException")
+        } catch (expected: CancellationException) {
+            // Expected: a native cancel is a cancellation, never a FAIL row.
+        }
+        assertEquals(listOf("image:jpeg"), engine.calls)
     }
 
     @Test
