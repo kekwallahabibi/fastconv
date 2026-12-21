@@ -78,7 +78,7 @@ class FastconvSuiteValidator(
         isCancelled: () -> Boolean,
     ): List<ValidationCheck> {
         val decoded = File(workDir, "${row.id}-decode-back.png")
-        decodeBack(
+        val outcome = decodeBack(
             row = row,
             output = output,
             target = decoded,
@@ -96,17 +96,18 @@ class FastconvSuiteValidator(
                 observer = it,
             )
             Unit
-        } ?: return listOf(
-            ValidationCheck("decode-back via fastconv (png)", passed = false, detail = "conversion failed"),
+        }
+        val decodedFile = outcome.file ?: return listOf(
+            ValidationCheck("decode-back via fastconv (png)", passed = false, detail = outcome.failure ?: "conversion failed"),
         )
         val checks = mutableListOf(
             ValidationCheck(
                 "decode-back via fastconv (png)",
                 passed = true,
-                detail = decoded.absolutePath,
+                detail = decodedFile.absolutePath,
             ),
         )
-        val bounds = decoder.bounds(decoded)
+        val bounds = decoder.bounds(decodedFile)
         checks += ValidationCheck(
             "decoded dimensions",
             bounds != null && bounds.width == BenchmarkFixtures.IMAGE_WIDTH && bounds.height == BenchmarkFixtures.IMAGE_HEIGHT,
@@ -123,7 +124,7 @@ class FastconvSuiteValidator(
         isCancelled: () -> Boolean,
     ): List<ValidationCheck> {
         val decoded = File(workDir, "${row.id}-decode-back.wav")
-        decodeBack(row = row, output = output, target = decoded, isCancelled = isCancelled) {
+        val outcome = decodeBack(row = row, output = output, target = decoded, isCancelled = isCancelled) {
             engine.convertAudio(
                 source = FfiMediaEndpoint.Path(output.absolutePath),
                 target = FfiMediaEndpoint.Path(decoded.absolutePath),
@@ -136,19 +137,20 @@ class FastconvSuiteValidator(
                 observer = it,
             )
             Unit
-        } ?: return listOf(
-            ValidationCheck("decode-back via fastconv (wav)", passed = false, detail = "conversion failed"),
+        }
+        val decodedFile = outcome.file ?: return listOf(
+            ValidationCheck("decode-back via fastconv (wav)", passed = false, detail = outcome.failure ?: "conversion failed"),
         )
         val checks = mutableListOf(
             ValidationCheck(
                 "decode-back via fastconv (wav)",
                 passed = true,
-                detail = decoded.absolutePath,
+                detail = decodedFile.absolutePath,
             ),
         )
-        val wav = parseWavHeader(readLeadingBytes(decoded, WAV_HEADER_BYTES))
+        val wav = parseWavHeader(readLeadingBytes(decodedFile, WAV_HEADER_BYTES))
         if (wav == null) {
-            checks += ValidationCheck("decode-back WAV header parseable", passed = false, detail = decoded.absolutePath)
+            checks += ValidationCheck("decode-back WAV header parseable", passed = false, detail = decodedFile.absolutePath)
             return checks
         }
         // Opus is a 48 kHz-native codec: the encoder resamples the 44.1 kHz
@@ -234,9 +236,9 @@ class FastconvSuiteValidator(
     }
 
     /**
-     * Runs one decode-back conversion, returning the target file on success
-     * and null on failure (the caller records the failed check). The
-     * boolean result of the lambda is unused; conversion errors throw.
+     * Runs one decode-back conversion. [DecodeBackOutcome.file] is the target
+     * on success; on failure it is null and [DecodeBackOutcome.failure] keeps
+     * the concrete reason for the failed check instead of a generic string.
      */
     private suspend fun decodeBack(
         row: SuiteRow,
@@ -244,7 +246,7 @@ class FastconvSuiteValidator(
         target: File,
         isCancelled: () -> Boolean,
         convert: suspend (ConversionObserver) -> Unit,
-    ): File? {
+    ): DecodeBackOutcome {
         if (isCancelled()) throw CancellationException("suite cancelled")
         val observer = object : ConversionObserver {
             override fun onProgress(completed: ULong, total: ULong?) = Unit
@@ -253,14 +255,25 @@ class FastconvSuiteValidator(
         }
         return try {
             convert(observer)
-            if (target.isFile && target.length() > 0L) target else null
+            if (target.isFile && target.length() > 0L) {
+                DecodeBackOutcome(target, null)
+            } else {
+                DecodeBackOutcome(null, "conversion produced no output at ${target.absolutePath}")
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            // Recorded by the caller as a failed decode-back check.
-            null
+            val detail = if (failure is FastconvFailure) {
+                FastconvFailure.userMessageOf(failure)
+            } else {
+                failure.message ?: failure.toString()
+            }
+            DecodeBackOutcome(null, detail)
         }
     }
+
+    /** Success carries [file]; failure carries [failure] and no file. */
+    private data class DecodeBackOutcome(val file: File?, val failure: String?)
 
     companion object {
         private const val HEADER_BYTES = 16

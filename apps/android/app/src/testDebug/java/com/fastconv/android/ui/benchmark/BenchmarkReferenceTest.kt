@@ -75,7 +75,7 @@ class BenchmarkReferenceTest {
     }
 
     @Test
-    fun shippedAssetMatchesStateMdCanonicalValues() {
+    fun shippedAssetMatchesPinnedReferenceValues() {
         val asset = listOf(
             "src/debug/assets/benchmark_reference.json",
             "app/src/debug/assets/benchmark_reference.json",

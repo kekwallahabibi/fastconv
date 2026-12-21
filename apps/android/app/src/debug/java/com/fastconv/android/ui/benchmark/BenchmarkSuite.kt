@@ -62,8 +62,13 @@ data class SuiteRowResult(
             checks.isNotEmpty() &&
             checks.all { it.passed }
 
+    /**
+     * Reference/device ratio only for a complete median-of-[BenchmarkSuite.REPEATS]
+     * sample set: a row that failed on its 2nd or 3rd repeat must not print a
+     * normal-looking ratio computed from a single sample.
+     */
     fun ratioAgainst(entry: BenchmarkReferenceEntry?): Double? =
-        referenceRatio(stats?.medianMs, entry)
+        if (samplesMs.size == BenchmarkSuite.REPEATS) referenceRatio(stats?.medianMs, entry) else null
 }
 
 /** The one-click suite catalog: image, audio and video rows in execution order. */

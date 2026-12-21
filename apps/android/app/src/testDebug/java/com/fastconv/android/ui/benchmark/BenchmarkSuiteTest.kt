@@ -62,6 +62,14 @@ class BenchmarkSuiteTest {
         assertFalse(
             SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0, 3.0), checks = green, failure = "boom").passed,
         )
+        // A ratio is only meaningful for a complete median-of-3 sample set.
+        val entry = BenchmarkReferenceEntry("png_to_jpeg", 100.0, "ffmpeg", "desktop")
+        assertNull(SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0), checks = green).ratioAgainst(entry))
+        assertEquals(
+            50.0,
+            SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0, 3.0), checks = green).ratioAgainst(entry)!!,
+            0.000_1,
+        )
     }
 
     @Test

@@ -462,7 +462,7 @@ class BenchmarkViewModel(
 
     /** Suite implementation: fixtures, sequential run, validation, text+JSON exports. */
     private suspend fun executeSuite() {
-        val references = loadReferenceTable()
+        val (references, referenceError) = loadReferenceTable()
         val suiteDir = createSuiteDirectory()
         val prepared = prepareSuiteInputs(suiteDir)
         ensureNotCancelled()
@@ -552,7 +552,11 @@ class BenchmarkViewModel(
                 add("Fixture setup failures: ${prepared.failures.entries.joinToString(", ") { "${it.key}: ${it.value}" }}")
             }
             if (references.provenance == null) {
-                add("The stored reference asset was unavailable, so every row shows no reference.")
+                add(
+                    "The stored reference asset was unavailable" +
+                        (referenceError?.let { " ($it)" } ?: "") +
+                        ", so every row shows no reference.",
+                )
             }
         }
         val reportText = BenchmarkSuiteReport.formatText(
@@ -679,7 +683,9 @@ class BenchmarkViewModel(
                 clip
             }
         } else {
-            failures[SuiteInput.VIDEO_CLIP] = "frame fixture unavailable"
+            // Keep the concrete cause prepareFrames recorded instead of
+            // overwriting it with a generic message.
+            failures.getOrPut(SuiteInput.VIDEO_CLIP) { "frame fixture unavailable" }
         }
         return PreparedSuiteInputs(inputs = inputs, failures = failures)
     }
@@ -704,15 +710,15 @@ class BenchmarkViewModel(
         override fun isCancelled(): Boolean = cancelRequested.get()
     }
 
-    /** Loads the stored reference asset; any failure degrades to [BenchmarkReferenceTable.EMPTY]. */
-    private fun loadReferenceTable(): BenchmarkReferenceTable {
+    /** Loads the stored reference asset; any failure degrades to [BenchmarkReferenceTable.EMPTY] with the reason kept. */
+    private fun loadReferenceTable(): Pair<BenchmarkReferenceTable, String?> {
         return try {
             val json = context.assets.open(REFERENCE_ASSET).bufferedReader().use { it.readText() }
-            BenchmarkReferenceTable.parse(json)
+            BenchmarkReferenceTable.parse(json) to null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            BenchmarkReferenceTable.EMPTY
+            BenchmarkReferenceTable.EMPTY to (failure.message ?: failure.toString())
         }
     }
 
