@@ -1,0 +1,60 @@
+{
+  "provenance": {
+    "host": "SCHWARZBAER2: Intel Core i7-6700 (4C/8T AVX2/FMA, 32023 MiB) + NVIDIA GeForce RTX 2060 (6 GB, driver 620.85.02)",
+    "ffmpegVersion": "ffmpeg n9.1 (ffmpeg version n9.1)",
+    "source": "STATE.md Benchmarks - 2026-12-09 (origin/main @ 5ddcf9c), canonical xtask bench tables (Image / Audio / Remux)",
+    "sourceSha": "5ddcf9ca84458c578c6fbac1eaa4853a29b48b85",
+    "measured": "2026-12-09",
+    "note": "Stored ffmpeg medians are DESKTOP times for the named desktop workload (20x 4K stills, 60 s audio, 1080p60 clip), measured with ffmpeg n9.1 on SCHWARZBAER2. No ffmpeg binary runs on the device. The on-device suite fixtures are much smaller, so reference/device is a rough scale indicator across different workload sizes, NOT a same-work head-to-head speedup. Rows with no canonical desktop row show no reference instead of an invented ratio. Transcribed from STATE.md by hand; BenchmarkReferenceTest pins every value."
+  },
+  "entries": [
+    {
+      "workloadId": "png_to_jpeg",
+      "ffmpegMedianMs": 845.3,
+      "ffmpegTool": "ffmpeg (mjpeg qv=3)",
+      "desktopWorkload": "20x 3840x2160 PNG"
+    },
+    {
+      "workloadId": "png_to_webp",
+      "ffmpegMedianMs": 12609.1,
+      "ffmpegTool": "ffmpeg (libwebp q=80)",
+      "desktopWorkload": "20x 3840x2160 PNG"
+    },
+    {
+      "workloadId": "png_to_avif",
+      "ffmpegMedianMs": 3533.9,
+      "ffmpegTool": "ffmpeg (libsvtav1 preset 8)",
+      "desktopWorkload": "20x 3840x2160 PNG"
+    },
+    {
+      "workloadId": "audio_60s_wav_to_flac",
+      "ffmpegMedianMs": 189.2,
+      "ffmpegTool": "ffmpeg (-c:a flac -compression_level 5)",
+      "desktopWorkload": "60 s stereo 48 kHz WAV"
+    },
+    {
+      "workloadId": "audio_60s_wav_to_aac",
+      "ffmpegMedianMs": 1578.8,
+      "ffmpegTool": "ffmpeg (-c:a aac -b:a 128k)",
+      "desktopWorkload": "60 s stereo 48 kHz WAV"
+    },
+    {
+      "workloadId": "audio_60s_wav_to_opus",
+      "ffmpegMedianMs": 568.9,
+      "ffmpegTool": "ffmpeg (-c:a libopus -b:a 128k)",
+      "desktopWorkload": "60 s stereo 48 kHz WAV"
+    },
+    {
+      "workloadId": "audio_60s_wav_to_mp3",
+      "ffmpegMedianMs": 985.9,
+      "ffmpegTool": "ffmpeg (-c:a libmp3lame -b:a 192k)",
+      "desktopWorkload": "60 s stereo 48 kHz WAV"
+    },
+    {
+      "workloadId": "remux_mp4_to_mkv",
+      "ffmpegMedianMs": 85.8,
+      "ffmpegTool": "ffmpeg (-c copy)",
+      "desktopWorkload": "1080p60 clip, 600 frames, 19.15 MB"
+    }
+  ]
+}

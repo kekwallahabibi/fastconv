@@ -35,6 +35,7 @@ class DebugBenchmarkFeature : BenchmarkFeature {
             onFfmpegPathPicked = viewModel::setFfmpegPathFromPicker,
             onRefreshFfmpeg = viewModel::refreshFfmpeg,
             onRun = viewModel::run,
+            onRunSuite = viewModel::runSuite,
             onCancel = viewModel::cancel,
             onBack = onBack,
         )

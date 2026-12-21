@@ -134,11 +134,33 @@ warm-up + N repeats per engine, median/min/max wall time, output size, an
 objective validation (dimensions, duration, PSNR/exact pixels), a speedup row
 and a copy/share/export plain-text report.
 
+The same tab also has a **one-click suite** ("Run full suite"): every feature
+row runs sequentially on device through fastconv only, median-of-3 timed
+repeats per row, with untimed decode-back validation per row (image to PNG
+dimensions via the fastconv decode-back, audio to WAV sample-rate/channels/
+duration from the WAV header, video via the fastconv probe plus the platform
+retriever when it can read the container). Fixtures are generated in-app:
+512x384 PNG, 2 s WAV, 3 x 320x240 frames; the JPEG still and the MP4 clip are
+derived with fastconv itself (`stackImages` to MP4), so the suite needs no
+user files and no ffmpeg binary. **No ffmpeg runs on device in suite mode:**
+the ffmpeg column shows stored medians from the canonical STATE.md `xtask
+bench` tables (SCHWARZBAER2, i7-6700 + RTX 2060, ffmpeg n9.1, 2026-12-09 @
+`5ddcf9c`), shipped as `app/src/debug/assets/benchmark_reference.json` with
+the provenance inside the file. Those desktop times measure much larger
+workloads (20x 4K stills, 60 s audio, a 1080p60 clip), so `ref/device` is a
+cross-workload scale indicator, explicitly not a same-work speedup. Rows with
+no canonical desktop row (still PNG->GIF, JPEG->PNG decode, CPU video
+transcode) show "no reference" instead of an invented ratio. Results export
+as text and JSON (copy/share, plus `suite-report.txt`/`suite-results.json`
+in the suite run directory). A failed row never aborts the suite.
+
 | Piece | Location |
 | :--- | :--- |
 | Release-safe seam (interface + `ServiceLoader` registry, cached) | `app/src/main/java/com/fastconv/android/ui/benchmark/BenchmarkFeature.kt` |
 | Debug implementation, screen wiring | `app/src/debug/java/com/fastconv/android/ui/benchmark/` |
 | Pure logic (stats, presets, report, PSNR, ffmpeg argv) + tests | same tree, `app/src/testDebug/java/com/fastconv/android/ui/benchmark/` |
+| One-click suite (rows, runner, validation, reference table) | `BenchmarkSuite.kt`, `BenchmarkSuiteRunner.kt`, `BenchmarkSuiteValidation.kt`, `BenchmarkReference.kt` (same debug tree) |
+| Stored ffmpeg reference asset (provenance + STATE.md medians) | `app/src/debug/assets/benchmark_reference.json` |
 | Debug strings | `app/src/debug/res/values/strings.xml` |
 | Service registration | `app/src/debug/resources/META-INF/services/com.fastconv.android.ui.benchmark.BenchmarkFeature` |
 | Optional ffmpeg binary (never committed) | `app/src/debug/jniLibs/<abi>/libffmpeg.so` |
@@ -214,6 +236,12 @@ sequences instead of 4K batches). Presets mirror the head-to-head suite in
 | MOV to MKV remux | stream copy, no desktop equivalent (container write only) |
 | Frames to animated GIF | `stackImages` animation class |
 | Frames to animated WebP | `stackImages` animation class |
+
+Suite rows map to the same canonical tables by workload id
+(`png_to_jpeg`, `png_to_webp`, `png_to_avif`, `audio_60s_wav_to_flac`,
+`audio_60s_wav_to_aac`, `audio_60s_wav_to_opus`, `audio_60s_wav_to_mp3`,
+`remux_mp4_to_mkv` in `benchmark_reference.json`); the three rows without a
+canonical counterpart deliberately carry no reference.
 
 ### On the emulator
 

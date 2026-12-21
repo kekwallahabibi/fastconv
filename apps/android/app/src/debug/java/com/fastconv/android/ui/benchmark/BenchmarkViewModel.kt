@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.fastconv_ffi.FfiMediaEndpoint
 
 /** What the run is doing right now; the screen renders it localized. */
 sealed interface BenchmarkPhase {
@@ -36,6 +37,10 @@ sealed interface BenchmarkPhase {
     ) : BenchmarkPhase
 
     data object Validating : BenchmarkPhase
+
+    /** One-click suite: [completedRows] rows finished before [rowId]. */
+    data class RunningSuite(val rowId: String, val completedRows: Int, val totalRows: Int) : BenchmarkPhase
+
     data object Finished : BenchmarkPhase
 }
 
@@ -76,6 +81,15 @@ data class BenchmarkUiState(
     val report: String? = null,
     val reportPath: String? = null,
     val error: BenchmarkError? = null,
+    /** One-click suite state; [running] is the shared lock against single runs. */
+    val suiteRunning: Boolean = false,
+    val suiteCurrentRowId: String? = null,
+    val suiteCompletedRows: Int = 0,
+    val suiteResults: List<SuiteRowResult> = emptyList(),
+    val suiteReportText: String? = null,
+    val suiteReportJson: String? = null,
+    val suiteReportPath: String? = null,
+    val suiteJsonPath: String? = null,
 ) {
     val ffmpegTool: FfmpegTool? get() = ffmpegLookup?.tool
 
@@ -267,6 +281,61 @@ class BenchmarkViewModel(
         runJob?.cancel()
     }
 
+    /**
+     * One-click suite: generates every fixture on device, then runs all
+     * [BenchmarkSuite] rows sequentially through fastconv only. No ffmpeg
+     * binary and no ffprobe are invoked anywhere in this path; ffmpeg
+     * medians come from the stored reference asset. Shares the [running]
+     * lock and the cancel flag with the single-preset run, so the two can
+     * never overlap.
+     */
+    fun runSuite() {
+        if (mutableState.value.running) return
+        cancelRequested.set(false)
+        runJob = scope.launch {
+            mutableState.update {
+                it.copy(
+                    running = true,
+                    suiteRunning = true,
+                    cancelling = false,
+                    suiteCurrentRowId = null,
+                    suiteCompletedRows = 0,
+                    suiteResults = emptyList(),
+                    suiteReportText = null,
+                    suiteReportJson = null,
+                    suiteReportPath = null,
+                    suiteJsonPath = null,
+                    error = null,
+                    phase = BenchmarkPhase.PreparingFixtures,
+                )
+            }
+            try {
+                withContext(Dispatchers.IO) { executeSuite() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                mutableState.update {
+                    it.copy(error = BenchmarkError.Failure(failure.message ?: failure.toString()))
+                }
+            } finally {
+                mutableState.update { current ->
+                    val phase = if (current.phase == BenchmarkPhase.Finished) {
+                        current.phase
+                    } else {
+                        BenchmarkPhase.Idle
+                    }
+                    current.copy(
+                        running = false,
+                        suiteRunning = false,
+                        cancelling = false,
+                        suiteCurrentRowId = null,
+                        phase = phase,
+                    )
+                }
+            }
+        }
+    }
+
     /** Runs the selected mode (interleaved comparison or fastconv-only), then validation and report. */
     private suspend fun execute(preset: BenchmarkPreset) {
         val snapshot = mutableState.value
@@ -391,6 +460,293 @@ class BenchmarkViewModel(
         }
     }
 
+    /** Suite implementation: fixtures, sequential run, validation, text+JSON exports. */
+    private suspend fun executeSuite() {
+        val (references, referenceError) = loadReferenceTable()
+        val suiteDir = createSuiteDirectory()
+        val prepared = prepareSuiteInputs(suiteDir)
+        ensureNotCancelled()
+
+        val capabilities = try {
+            engine.compiledCapabilities()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            null
+        }
+        val supported: (FastconvPlan) -> Boolean = { plan ->
+            capabilities == null || suitePlanSupported(
+                plan = plan,
+                imageOutputs = capabilities.imageOutputs.toSet(),
+                audioOutputs = capabilities.audioOutputs.toSet(),
+                videoContainers = capabilities.videoContainers.toSet(),
+                videoEncodeCodecs = capabilities.videoEncodeCodecs.toSet(),
+            )
+        }
+        val budget = engine.deviceResourceBudget()
+        val runner = BenchmarkSuiteRunner(
+            engine = engine,
+            budget = budget,
+            validator = FastconvSuiteValidator(
+                engine = engine,
+                budget = budget,
+                decoder = OutputImageDecoder(ffmpeg = null, scratchDir = suiteDir),
+                probe = MediaProbe(ffprobe = null),
+            ),
+            supported = supported,
+        )
+        val results = runner.runSuite(
+            inputs = prepared.inputs,
+            setupFailures = prepared.failures,
+            outputDir = File(suiteDir, "rows"),
+            isCancelled = { cancelRequested.get() },
+            onRowStarted = { row, index, total ->
+                mutableState.update {
+                    it.copy(
+                        suiteCurrentRowId = row.id,
+                        phase = BenchmarkPhase.RunningSuite(row.id, index, total),
+                    )
+                }
+            },
+            onRowFinished = { result ->
+                val enriched = result.copy(
+                    reference = references.forWorkload(BenchmarkSuite.byId(result.rowId)?.referenceWorkloadId),
+                )
+                mutableState.update { current ->
+                    val updated = current.suiteResults + enriched
+                    current.copy(suiteResults = updated, suiteCompletedRows = updated.size)
+                }
+            },
+        )
+        ensureNotCancelled()
+
+        val passedCount = results.count { it.passed }
+        val summaryLine = "summary      : $passedCount passed, ${results.size - passedCount} failed " +
+            "of ${results.size} rows"
+        val headerLines = listOf(
+            "device   : ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"})",
+            "app      : ${context.packageName} ${BuildConfig.VERSION_NAME} (debug)",
+            "run dir  : ${suiteDir.absolutePath}",
+            "mode     : one-click suite (fastconv-only on device; no ffmpeg binary runs; ffmpeg medians are stored references)",
+            "fixtures : generated on device in ${File(suiteDir, "fixtures").absolutePath} " +
+                "(${BenchmarkFixtures.IMAGE_WIDTH}x${BenchmarkFixtures.IMAGE_HEIGHT} PNG, " +
+                "${BenchmarkFixtures.AUDIO_SECONDS} s ${BenchmarkFixtures.AUDIO_SAMPLE_RATE} Hz WAV, " +
+                "${BenchmarkFixtures.FRAME_COUNT} ${BenchmarkFixtures.FRAME_WIDTH}x${BenchmarkFixtures.FRAME_HEIGHT} frames; " +
+                "JPEG still and MP4 clip derived with fastconv itself)",
+        )
+        val notes = buildList {
+            add(
+                "Stored ffmpeg medians are desktop times for the named desktop workload on SCHWARZBAER2 " +
+                    "(ffmpeg n9.1); the on-device fixtures are much smaller, so ref/device is a cross-workload " +
+                    "scale indicator, not a same-work speedup.",
+            )
+            add("Decode-back validation runs through fastconv FFI after the timed repeats and is not timed.")
+            add(
+                "Video duration is checked only when MediaMetadataRetriever can read the container; " +
+                    "dimensions and codec come from the fastconv probe.",
+            )
+            if (capabilities == null) {
+                add("Compiled capabilities were unavailable; rows relied on native per-row errors instead of capability gating.")
+            }
+            if (prepared.failures.isNotEmpty()) {
+                add("Fixture setup failures: ${prepared.failures.entries.joinToString(", ") { "${it.key}: ${it.value}" }}")
+            }
+            if (references.provenance == null) {
+                add(
+                    "The stored reference asset was unavailable" +
+                        (referenceError?.let { " ($it)" } ?: "") +
+                        ", so every row shows no reference.",
+                )
+            }
+        }
+        val reportText = BenchmarkSuiteReport.formatText(
+            headerLines = headerLines,
+            results = results,
+            references = references,
+            summaryLine = summaryLine,
+            notes = notes,
+        )
+        val reportJson = BenchmarkSuiteReport.formatJson(
+            headerLines = headerLines,
+            results = results,
+            references = references,
+        )
+        val reportFile = File(suiteDir, "suite-report.txt")
+        val jsonFile = File(suiteDir, "suite-results.json")
+        // Each export is written and published independently: a failed JSON
+        // write must never withhold an already saved text report (or vice
+        // versa) from the copy/share actions.
+        fun writeExport(file: File, content: String): String? = try {
+            if (!file.createNewFile()) {
+                throw IOException("export file already exists (exclusive staging): $file")
+            }
+            file.writeText(content)
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            failure.message ?: failure.toString()
+        }
+
+        val textFailure = writeExport(reportFile, reportText)
+        val jsonFailure = writeExport(jsonFile, reportJson)
+        val firstExportFailure = textFailure ?: jsonFailure
+        if (textFailure != null && jsonFailure != null) {
+            throw IOException("both suite exports failed: text=$textFailure json=$jsonFailure")
+        }
+        mutableState.update {
+            it.copy(
+                suiteResults = results.map { result ->
+                    result.copy(
+                        reference = references.forWorkload(
+                            BenchmarkSuite.byId(result.rowId)?.referenceWorkloadId,
+                        ),
+                    )
+                },
+                suiteCompletedRows = results.size,
+                suiteReportText = reportText.takeIf { textFailure == null },
+                suiteReportJson = reportJson.takeIf { jsonFailure == null },
+                suiteReportPath = reportFile.absolutePath.takeIf { textFailure == null },
+                suiteJsonPath = jsonFile.absolutePath.takeIf { jsonFailure == null },
+                error = firstExportFailure?.let { BenchmarkError.Failure("export failed: $it") } ?: it.error,
+                phase = BenchmarkPhase.Finished,
+            )
+        }
+    }
+
+    private data class PreparedSuiteInputs(
+        val inputs: Map<SuiteInput, File>,
+        val failures: Map<SuiteInput, String>,
+    )
+
+    /**
+     * Generates every suite fixture on device. Each input is prepared
+     * independently: a failure (for example the derived MP4 clip) is
+     * recorded per input and fails only the rows that need it, while the
+     * rest of the suite still runs.
+     */
+    private suspend fun prepareSuiteInputs(suiteDir: File): PreparedSuiteInputs {
+        val fixturesDir = File(suiteDir, "fixtures")
+        val inputs = mutableMapOf<SuiteInput, File>()
+        val failures = mutableMapOf<SuiteInput, String>()
+
+        suspend fun prepare(key: SuiteInput, block: suspend () -> File) {
+            try {
+                inputs[key] = block()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val detail = if (failure is com.fastconv.android.FastconvFailure) {
+                    com.fastconv.android.FastconvFailure.userMessageOf(failure)
+                } else {
+                    failure.message ?: failure.toString()
+                }
+                failures[key] = detail
+            }
+        }
+
+        prepare(SuiteInput.PNG_IMAGE) {
+            BenchmarkFixtures.prepare(FixtureKind.IMAGE, File(fixturesDir, "image"), ffmpeg = null)
+                .inputs.first()
+        }
+        prepare(SuiteInput.WAV_AUDIO) {
+            BenchmarkFixtures.prepare(FixtureKind.AUDIO, File(fixturesDir, "audio"), ffmpeg = null)
+                .inputs.first()
+        }
+        val frames = prepareFrames(fixturesDir, failures)
+
+        val png = inputs[SuiteInput.PNG_IMAGE]
+        if (png != null) {
+            prepare(SuiteInput.JPEG_IMAGE) {
+                val budget = engine.deviceResourceBudget()
+                val jpeg = File(fixturesDir, "image.jpg")
+                engine.convertImage(
+                    source = FfiMediaEndpoint.Path(png.absolutePath),
+                    target = FfiMediaEndpoint.Path(jpeg.absolutePath),
+                    format = "jpeg",
+                    quality = 80u,
+                    lossless = false,
+                    imageOptions = null,
+                    spatialFilter = null,
+                    budget = budget,
+                    observer = suiteObserver(),
+                )
+                jpeg
+            }
+        } else {
+            failures[SuiteInput.JPEG_IMAGE] = "PNG fixture unavailable"
+        }
+
+        if (frames != null) {
+            prepare(SuiteInput.VIDEO_CLIP) {
+                val budget = engine.deviceResourceBudget()
+                val clip = File(fixturesDir, "clip.mp4")
+                engine.stackImages(
+                    sources = frames.map { it.absolutePath },
+                    target = clip.absolutePath,
+                    fps = BenchmarkFixtures.FRAME_FPS,
+                    format = "mp4",
+                    vcodec = "h264",
+                    quality = 80u,
+                    loopCount = null,
+                    backendName = "cpu",
+                    spatialFilter = null,
+                    budget = budget,
+                    observer = suiteObserver(),
+                )
+                clip
+            }
+        } else {
+            // Keep the concrete cause prepareFrames recorded instead of
+            // overwriting it with a generic message.
+            failures.getOrPut(SuiteInput.VIDEO_CLIP) { "frame fixture unavailable" }
+        }
+        return PreparedSuiteInputs(inputs = inputs, failures = failures)
+    }
+
+    private suspend fun prepareFrames(
+        fixturesDir: File,
+        failures: MutableMap<SuiteInput, String>,
+    ): List<File>? {
+        return try {
+            BenchmarkFixtures.prepare(FixtureKind.STACK, File(fixturesDir, "frames"), ffmpeg = null).inputs
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            failures[SuiteInput.VIDEO_CLIP] = failure.message ?: failure.toString()
+            null
+        }
+    }
+
+    private fun suiteObserver() = object : com.fastconv.android.ConversionObserver {
+        override fun onProgress(completed: ULong, total: ULong?) = Unit
+
+        override fun isCancelled(): Boolean = cancelRequested.get()
+    }
+
+    /** Loads the stored reference asset; any failure degrades to [BenchmarkReferenceTable.EMPTY] with the reason kept. */
+    private fun loadReferenceTable(): Pair<BenchmarkReferenceTable, String?> {
+        return try {
+            val json = context.assets.open(REFERENCE_ASSET).bufferedReader().use { it.readText() }
+            BenchmarkReferenceTable.parse(json) to null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            BenchmarkReferenceTable.EMPTY to (failure.message ?: failure.toString())
+        }
+    }
+
+    private fun createSuiteDirectory(): File {
+        val root = File(context.cacheDir, "benchmark")
+        if (!root.isDirectory && !root.mkdirs()) {
+            throw IOException("cannot create benchmark cache directory: $root")
+        }
+        val suiteDir = File(root, "suite-${System.currentTimeMillis()}")
+        if (suiteDir.exists()) throw IOException("suite directory already exists (exclusive staging): $suiteDir")
+        if (!suiteDir.mkdirs()) throw IOException("cannot create suite directory: $suiteDir")
+        return suiteDir
+    }
+
     private fun row(engine: EngineKind, toolLabel: String, run: EngineRun, checks: List<ValidationCheck>): EngineReportRow =
         EngineReportRow(
             engineLabel = engine.checkName(),
@@ -505,6 +861,8 @@ class BenchmarkViewModel(
     }
 
     companion object {
+        const val REFERENCE_ASSET = "benchmark_reference.json"
+
         const val MIN_WARMUP = 0
         const val MAX_WARMUP = 3
         const val MIN_REPEATS = 1
