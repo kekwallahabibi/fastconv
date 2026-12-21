@@ -203,14 +203,15 @@ class BenchmarkViewModel(
     }
 
     private fun persistPickedFfmpegPath(path: String) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                context.getSharedPreferences(PICKED_FFMPEG_PREFS, Context.MODE_PRIVATE)
-                    .edit().putString(PICKED_FFMPEG_KEY, path).apply()
-            } catch (failure: RuntimeException) {
-                // Persistence is a convenience: the in-memory pick still
-                // drives this session's discovery and runs.
-            }
+        try {
+            // apply() updates the in-memory prefs synchronously and queues the
+            // disk write in call order; independent IO launches could persist
+            // an older pick after a newer one.
+            context.getSharedPreferences(PICKED_FFMPEG_PREFS, Context.MODE_PRIVATE)
+                .edit().putString(PICKED_FFMPEG_KEY, path).apply()
+        } catch (failure: RuntimeException) {
+            // Persistence is a convenience: the in-memory pick still
+            // drives this session's discovery and runs.
         }
     }
 
@@ -963,6 +964,13 @@ class BenchmarkViewModel(
         if (ffmpegTool != null) {
             prepare(SuiteInput.AV_CLIP) {
                 val clip = File(fixturesDir, "av-clip.mp4")
+                // Re-check the accepted identity right before this launch: a
+                // binary replaced after the run-start check is refused.
+                if (!FfmpegIdentity.matches(File(ffmpegTool.path), ffmpegTool.identity)) {
+                    throw BenchmarkToolException(
+                        "ffmpeg binary changed since it was probed; refusing to execute it: ${ffmpegTool.path}",
+                    )
+                }
                 val result = FfmpegProcess(ffmpegTool.path).run(
                     listOf(
                         "-nostdin",

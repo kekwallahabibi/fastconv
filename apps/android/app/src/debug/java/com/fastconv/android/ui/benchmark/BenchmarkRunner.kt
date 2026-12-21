@@ -123,6 +123,14 @@ class BenchmarkRunner(
 
                 EngineKind.FFMPEG -> {
                     val active = process ?: continue
+                    val tool = requireNotNull(ffmpeg)
+                    // Re-verify before every repeat, outside the timer: a binary
+                    // replaced since discovery is refused, never executed.
+                    if (!FfmpegIdentity.matches(File(tool.path), tool.identity)) {
+                        ffmpegFailure = "ffmpeg binary changed since it was probed; refusing to execute it: ${tool.path}"
+                        ffmpegTail = ffmpegFailure
+                        continue
+                    }
                     val args = preset.ffmpeg.args(ffmpegInputs, output.absolutePath)
                     try {
                         val started = System.nanoTime()
