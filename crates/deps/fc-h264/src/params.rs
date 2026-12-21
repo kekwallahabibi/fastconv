@@ -2,20 +2,26 @@
 //! parsing with scaling-list resolution, and writing for the encoder.
 
 use crate::DecodeError;
-use crate::bitstream::{BitReader, BitWriter};
+#[cfg(feature = "decoder")]
+use crate::bitstream::BitReader;
+#[cfg(feature = "encoder")]
+use crate::bitstream::BitWriter;
 use crate::tables::{DEFAULT_SCALE4, DEFAULT_SCALE8, ZIGZAG4, ZIGZAG8_FRAME};
 
 /// Hard caps guarding every allocation derived from signalled geometry
 /// (R-MEM-01/02): coded pictures at most 8192x8192 luma samples.
+#[cfg(feature = "decoder")]
 pub(crate) const MAX_MBS: u32 = 8192;
+#[cfg(feature = "decoder")]
 pub(crate) const MAX_PICTURE_SAMPLES: usize = 1 << 26;
 
-/// Effective (post-prediction) scaling lists, stored in raster order.
+/// Effective (post-prediction) scaling lists, stored in raster order and
+/// indexed in signalling (transmission) order: list4 = [`I_Y`, `P_Y`,
+/// `I_Cb`, `P_Cb`, `I_Cr`, `P_Cr`], list8 = [`I_Y`, `P_Y`]
+/// (spec §7.3.2.1.1.2 / §8.5.9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScalingLists {
-    /// 4x4 lists: [I_Y, I_Cb, I_Cr, P_Y, P_Cb, P_Cr].
     pub list4: [[u8; 16]; 6],
-    /// 8x8 lists: [I_Y, P_Y].
     pub list8: [[u8; 64]; 2],
 }
 
@@ -30,72 +36,59 @@ impl Default for ScalingLists {
     }
 }
 
-/// Preset default scaling lists (spec Tables 7-6/7-7), rasterized; used
-/// only as fallbacks inside scaling-list parsing.
-fn preset_scaling_lists() -> ScalingLists {
-    let mut list4 = [[16_u8; 16]; 6];
-    for (dst, src) in list4.iter_mut().zip(DEFAULT_SCALE4.chunks_exact(16)) {
-        for i in 0..16 {
-            dst[usize::from(ZIGZAG4[i])] = src[i];
-        }
-    }
-    let mut list8 = [[16_u8; 64]; 2];
-    for (dst, src) in list8.iter_mut().zip(DEFAULT_SCALE8.chunks_exact(64)) {
-        for i in 0..64 {
-            dst[usize::from(ZIGZAG8_FRAME[i])] = src[i];
-        }
-    }
-    ScalingLists { list4, list8 }
+/// Default 4x4 scaling list in raster order (spec Table 7-6):
+/// `intra` selects the first table list, otherwise the second.
+#[cfg(feature = "decoder")]
+fn default4_raster(intra: bool) -> [u8; 16] {
+    let base = if intra { 0 } else { 16 };
+    let mut out = [0_u8; 16];
+    out.copy_from_slice(&DEFAULT_SCALE4[base..base + 16]);
+    out
 }
 
-/// One scaling list from the bitstream; `present=false` keeps the
-/// predicted/fallback list chosen by the caller (spec Table 7-2/7-3 rules).
-fn read_scaling_list(
-    r: &mut BitReader<'_>,
-    size: usize,
-    fallback: &[u8],
-    default: &[u8],
-) -> Result<Vec<u8>, DecodeError> {
-    let present = r.read_bit()? == 1;
-    if !present {
-        return Ok(fallback.to_vec());
-    }
+/// Default 8x8 scaling list in raster order (spec Table 7-7).
+#[cfg(feature = "decoder")]
+fn default8_raster(intra: bool) -> [u8; 64] {
+    let base = if intra { 0 } else { 64 };
+    let mut out = [0_u8; 64];
+    out.copy_from_slice(&DEFAULT_SCALE8[base..base + 64]);
+    out
+}
+
+/// Parse one signalled scaling list (spec §7.3.2.1.1.1) in scan order.
+/// Returns the coefficients and whether the use-default flag fired at
+/// position 0 (the caller then substitutes the Table 7-6/7-7 default).
+#[cfg(feature = "decoder")]
+fn parse_scaling_list(r: &mut BitReader<'_>, size: usize) -> Result<(Vec<u8>, bool), DecodeError> {
     let mut list = vec![16_u8; size];
     let mut last_scale: i32 = 8;
     let mut next_scale: i32 = 8;
+    let mut use_default = false;
     for (j, slot) in list.iter_mut().enumerate() {
         if next_scale != 0 {
             let delta = r.se()?;
             next_scale = (last_scale + delta + 256) % 256;
+            if j == 0 && next_scale == 0 {
+                use_default = true;
+            }
         }
-        let use_default = j == 0 && next_scale == 0;
-        let value = if use_default {
-            default[j]
-        } else if next_scale == 0 {
-            u8::try_from(last_scale).map_err(|_| DecodeError::Invalid("scaling list"))?
+        let value = if next_scale == 0 {
+            last_scale
         } else {
-            u8::try_from(next_scale).map_err(|_| DecodeError::Invalid("scaling list"))?
+            next_scale
         };
-        *slot = value;
-        last_scale = i32::from(value);
+        *slot = u8::try_from(value).map_err(|_| DecodeError::Invalid("scaling list"))?;
+        last_scale = value;
     }
-    Ok(list)
-}
-
-/// Fallback chain from spec §7.3.2.1.1.2 for the 4x4 lists.
-fn fallback4(idx: usize, lists: &ScalingLists) -> [u8; 16] {
-    match idx {
-        0 => preset_scaling_lists().list4[0],
-        1 => lists.list4[0],
-        2 => lists.list4[1],
-        3 => preset_scaling_lists().list4[3],
-        4 => lists.list4[3],
-        _ => lists.list4[4],
-    }
+    Ok((list, use_default))
 }
 
 /// Decoded SPS subset supporting 8-bit 4:2:0 progressive streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "fields mirror SPS/PPS syntax elements in spec order"
+)]
 pub(crate) struct SeqParams {
     pub profile_idc: u32,
     pub level_idc: u32,
@@ -121,9 +114,17 @@ pub(crate) struct SeqParams {
     pub crop_top: u32,
     pub crop_bottom: u32,
     pub scaling: ScalingLists,
+    /// `seq_scaling_matrix_present_flag` was set (SPS lists are signalled,
+    /// not the flat-16 defaults) — PPS fallback rule B distinguishes them.
+    pub has_scaling: bool,
 }
 
 impl SeqParams {
+    #[cfg(feature = "decoder")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+    )]
     pub(crate) fn parse(r: &mut BitReader<'_>) -> Result<Self, DecodeError> {
         let profile_idc = r.read_bits(8)?;
         let _constraint_flags = r.read_bits(8)?;
@@ -134,7 +135,10 @@ impl SeqParams {
         let mut bit_depth_luma = 0_u32;
         let mut bit_depth_chroma = 0_u32;
         let mut seq_scaling_present = false;
-        let high_profile = matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135);
+        let high_profile = matches!(
+            profile_idc,
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+        );
         if high_profile {
             chroma_format_idc = r.ue()?;
             if chroma_format_idc == 3 {
@@ -156,26 +160,46 @@ impl SeqParams {
         }
         let mut scaling = ScalingLists::default();
         if seq_scaling_present {
-            let defaults = preset_scaling_lists();
-            for idx in 0..6 {
-                let fb = fallback4(idx, &scaling);
-                let default_scan: Vec<u8> = (0..16).map(|i| defaults.list4[idx][usize::from(ZIGZAG4[i])]).collect();
-                let fb_scan: Vec<u8> = (0..16).map(|i| fb[usize::from(ZIGZAG4[i])]).collect();
-                let list = read_scaling_list(r, 16, &fb_scan, &default_scan)?;
-                for (i, &v) in list.iter().enumerate() {
-                    // Stored back in raster order.
-                    let fb_raster = fb;
-                    let _ = fb_raster;
-                    scaling.list4[idx][usize::from(ZIGZAG4[i])] = v;
+            // Transmission order: 0=I_Y, 1=P_Y, 2=I_Cb, 3=P_Cb, 4=I_Cr,
+            // 5=P_Cr (4x4), then I_Y/P_Y (8x8). Absent lists fall back per
+            // spec §7.3.2.1.1.2; use-default lists take Table 7-6/7-7.
+            for idx in 0..6_usize {
+                if r.read_bit()? == 1 {
+                    let (scan, use_default) = parse_scaling_list(r, 16)?;
+                    scaling.list4[idx] = if use_default {
+                        default4_raster(idx % 2 == 0)
+                    } else {
+                        let mut raster = [0_u8; 16];
+                        for (i, &v) in scan.iter().enumerate() {
+                            raster[usize::from(ZIGZAG4[i])] = v;
+                        }
+                        raster
+                    };
+                } else {
+                    // Fallback rule A (spec §7.3.2.1.1.2): list 0/1 take the
+                    // Table 7-6 defaults; later lists take the list two
+                    // transmission slots back (the previous same-kind list).
+                    scaling.list4[idx] = match idx {
+                        0 => default4_raster(true),
+                        1 => default4_raster(false),
+                        _ => scaling.list4[idx - 2],
+                    };
                 }
             }
-            for idx in 0..2 {
-                let fb = scaling.list8[idx];
-                let default_scan: Vec<u8> = (0..64).map(|i| defaults.list8[idx][usize::from(ZIGZAG8_FRAME[i])]).collect();
-                let fb_scan: Vec<u8> = (0..64).map(|i| fb[usize::from(ZIGZAG8_FRAME[i])]).collect();
-                let list = read_scaling_list(r, 64, &fb_scan, &default_scan)?;
-                for (i, &v) in list.iter().enumerate() {
-                    scaling.list8[idx][usize::from(ZIGZAG8_FRAME[i])] = v;
+            for (idx, slot) in scaling.list8.iter_mut().enumerate() {
+                if r.read_bit()? == 1 {
+                    let (scan, use_default) = parse_scaling_list(r, 64)?;
+                    *slot = if use_default {
+                        default8_raster(idx == 0)
+                    } else {
+                        let mut raster = [0_u8; 64];
+                        for (i, &v) in scan.iter().enumerate() {
+                            raster[usize::from(ZIGZAG8_FRAME[i])] = v;
+                        }
+                        raster
+                    };
+                } else {
+                    *slot = default8_raster(idx == 0);
                 }
             }
         }
@@ -232,7 +256,11 @@ impl SeqParams {
         } else {
             (0, 0, 0, 0)
         };
-        let mb_height = if frame_mbs_only { mb_height_map } else { mb_height_map / 2 };
+        let mb_height = if frame_mbs_only {
+            mb_height_map
+        } else {
+            mb_height_map / 2
+        };
         let coded_w = mb_width.saturating_mul(16);
         let coded_h = mb_height.saturating_mul(16);
         // 4:2:0 crop units: X = 2, Y = 2 * (2 - frame_mbs_only).
@@ -276,11 +304,19 @@ impl SeqParams {
             crop_top: crop_t,
             crop_bottom: crop_b,
             scaling,
+            has_scaling: seq_scaling_present,
         })
     }
 
     /// Write an SPS for the encoder: Constrained Baseline, POC type 2.
-    pub(crate) fn write_encoder_sps(w: &mut BitWriter, width: usize, height: usize) {
+    #[cfg(feature = "encoder")]
+    pub(crate) fn write_encoder_sps(
+        w: &mut BitWriter,
+        width: usize,
+        height: usize,
+        display_width: usize,
+        display_height: usize,
+    ) {
         w.write_bits(66, 8); // profile_idc = Baseline
         w.write_bits(0xC0, 8); // constraint_set0/1 (CAVLC, no B slices)
         w.write_bits(30, 8); // level 3.0
@@ -293,13 +329,30 @@ impl SeqParams {
         w.ue(u32::try_from(height / 16).unwrap_or(0).saturating_sub(1));
         w.write_bit(1); // frame_mbs_only_flag
         w.write_bit(1); // direct_8x8_inference_flag
-        w.write_bit(0); // frame_cropping_flag
+        // frame_cropping_flag: signal when the display size is smaller
+        // than the coded size (crop units: X=2, Y=2 for 4:2:0 frames).
+        let crop_right = u32::try_from(width.saturating_sub(display_width) / 2).unwrap_or(u32::MAX);
+        let crop_bottom =
+            u32::try_from(height.saturating_sub(display_height) / 2).unwrap_or(u32::MAX);
+        if crop_right > 0 || crop_bottom > 0 {
+            w.write_bit(1);
+            w.ue(0); // frame_crop_left_offset
+            w.ue(crop_right);
+            w.ue(0); // frame_crop_top_offset
+            w.ue(crop_bottom);
+        } else {
+            w.write_bit(0);
+        }
         w.write_bit(0); // vui_parameters_present_flag
     }
 }
 
 /// Decoded PPS subset.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "fields mirror SPS/PPS syntax elements in spec order"
+)]
 pub(crate) struct PicParams {
     pub pps_id: u32,
     pub sps_id: u32,
@@ -320,6 +373,7 @@ pub(crate) struct PicParams {
 }
 
 impl PicParams {
+    #[cfg(feature = "decoder")]
     pub(crate) fn parse(r: &mut BitReader<'_>, sps: &SeqParams) -> Result<Self, DecodeError> {
         let pps_id = r.ue()?;
         let sps_id = r.ue()?;
@@ -351,28 +405,53 @@ impl PicParams {
         if more_rbsp_data(r) {
             transform_8x8 = r.read_bit()? == 1;
             if r.read_bit()? == 1 {
-                // pic_scaling_matrix_present_flag: 6 (+2) lists, predicted
-                // from SPS lists by the spec fallback chain.
-                let defaults = preset_scaling_lists();
-                for idx in 0..6 {
-                    let fb = fallback4(idx, &scaling);
-                    let default_scan: Vec<u8> =
-                        (0..16).map(|i| defaults.list4[idx][usize::from(ZIGZAG4[i])]).collect();
-                    let fb_scan: Vec<u8> = (0..16).map(|i| fb[usize::from(ZIGZAG4[i])]).collect();
-                    let list = read_scaling_list(r, 16, &fb_scan, &default_scan)?;
-                    for (i, &v) in list.iter().enumerate() {
-                        scaling.list4[idx][usize::from(ZIGZAG4[i])] = v;
+                // pic_scaling_matrix_present_flag: 6 (+2) lists in
+                // transmission order. Absent lists resolve by fallback
+                // rule B against the SPS lists (spec §8.5.9): list 0/3
+                // take the SPS list when SPS scaling is signalled, else
+                // the Table 7-6 default; other lists take the previous
+                // effective list.
+                for idx in 0..6_usize {
+                    if r.read_bit()? == 1 {
+                        let (scan, use_default) = parse_scaling_list(r, 16)?;
+                        scaling.list4[idx] = if use_default {
+                            default4_raster(idx % 2 == 0)
+                        } else {
+                            let mut raster = [0_u8; 16];
+                            for (i, &v) in scan.iter().enumerate() {
+                                raster[usize::from(ZIGZAG4[i])] = v;
+                            }
+                            raster
+                        };
+                    } else {
+                        // Fallback rule B: first two lists take the SPS list
+                        // (or the Table 7-6 default when SPS scaling is
+                        // absent); later lists take the previous effective
+                        // same-kind list.
+                        scaling.list4[idx] = match idx {
+                            0 if sps.has_scaling => scaling.list4[0],
+                            0 => default4_raster(true),
+                            1 if sps.has_scaling => scaling.list4[1],
+                            1 => default4_raster(false),
+                            _ => scaling.list4[idx - 2],
+                        };
                     }
                 }
                 if transform_8x8 {
-                    for idx in 0..2 {
-                        let fb = scaling.list8[idx];
-                        let default_scan: Vec<u8> =
-                            (0..64).map(|i| defaults.list8[idx][usize::from(ZIGZAG8_FRAME[i])]).collect();
-                        let fb_scan: Vec<u8> = (0..64).map(|i| fb[usize::from(ZIGZAG8_FRAME[i])]).collect();
-                        let list = read_scaling_list(r, 64, &fb_scan, &default_scan)?;
-                        for (i, &v) in list.iter().enumerate() {
-                            scaling.list8[idx][usize::from(ZIGZAG8_FRAME[i])] = v;
+                    for (idx, slot) in scaling.list8.iter_mut().enumerate() {
+                        if r.read_bit()? == 1 {
+                            let (scan, use_default) = parse_scaling_list(r, 64)?;
+                            *slot = if use_default {
+                                default8_raster(idx == 0)
+                            } else {
+                                let mut raster = [0_u8; 64];
+                                for (i, &v) in scan.iter().enumerate() {
+                                    raster[usize::from(ZIGZAG8_FRAME[i])] = v;
+                                }
+                                raster
+                            };
+                        } else if !sps.has_scaling {
+                            *slot = default8_raster(idx == 0);
                         }
                     }
                 }
@@ -402,6 +481,7 @@ impl PicParams {
     }
 
     /// Write a PPS for the encoder (CAVLC, no weighted prediction).
+    #[cfg(feature = "encoder")]
     pub(crate) fn write_encoder_pps(w: &mut BitWriter) {
         w.ue(0); // pps_id
         w.ue(0); // sps_id
@@ -426,6 +506,7 @@ impl PicParams {
 
 /// `more_rbsp_data()` (spec §7.3.2.2): true when bits remain beyond the
 /// RBSP trailing stop bit and zero alignment.
+#[cfg(feature = "decoder")]
 fn more_rbsp_data(r: &BitReader<'_>) -> bool {
     let left = r.bits_left();
     if left > 8 {
@@ -434,7 +515,11 @@ fn more_rbsp_data(r: &BitReader<'_>) -> bool {
     if left == 0 {
         return false;
     }
-    let shown = r.peek_bits(left as u32);
-    let mask: u32 = if left >= 32 { u32::MAX } else { (1_u32 << (left - 1)) - 1 };
+    let shown = r.peek_bits(u32::try_from(left).unwrap_or(0));
+    let mask: u32 = if left >= 32 {
+        u32::MAX
+    } else {
+        (1_u32 << (left - 1)) - 1
+    };
     shown & mask != 0
 }

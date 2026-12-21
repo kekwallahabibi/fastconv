@@ -4,19 +4,17 @@
 use crate::DecodeError;
 
 /// MSB-first bit reader over an RBSP byte slice.
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     /// Absolute bit position.
     pos: usize,
 }
 
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 impl<'a> BitReader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
-    }
-
-    pub(crate) fn bit_pos(&self) -> usize {
-        self.pos
     }
 
     /// Underlying RBSP bytes (for the CABAC engine sharing the stream).
@@ -30,7 +28,11 @@ impl<'a> BitReader<'a> {
 
     pub(crate) fn read_bit(&mut self) -> Result<u32, DecodeError> {
         let byte_idx = self.pos / 8;
-        let byte = self.data.get(byte_idx).copied().ok_or(DecodeError::Truncated)?;
+        let byte = self
+            .data
+            .get(byte_idx)
+            .copied()
+            .ok_or(DecodeError::Truncated)?;
         let shift = 7 - (self.pos % 8);
         self.pos = self.pos.saturating_add(1);
         Ok(u32::from((byte >> shift) & 1))
@@ -51,7 +53,9 @@ impl<'a> BitReader<'a> {
             if self.read_bit()? == 1 {
                 break;
             }
-            zeros = zeros.checked_add(1).ok_or(DecodeError::Invalid("ue prefix"))?;
+            zeros = zeros
+                .checked_add(1)
+                .ok_or(DecodeError::Invalid("ue prefix"))?;
             if zeros > 31 {
                 return Err(DecodeError::Invalid("ue prefix too long"));
             }
@@ -60,13 +64,17 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         let suffix = self.read_bits(zeros)?;
-        Ok(((1_u64 << zeros) - 1 + u64::from(suffix)).try_into().map_err(|_| DecodeError::Invalid("ue overflow"))?)
+        ((1_u64 << zeros) - 1 + u64::from(suffix))
+            .try_into()
+            .map_err(|_| DecodeError::Invalid("ue overflow"))
     }
 
     /// Signed Exp-Golomb (`se(v)`).
     pub(crate) fn se(&mut self) -> Result<i32, DecodeError> {
         let code = self.ue()?;
-        let mag = (code / 2).checked_add(code % 2).ok_or(DecodeError::Invalid("se"))?;
+        let mag = (code / 2)
+            .checked_add(code % 2)
+            .ok_or(DecodeError::Invalid("se"))?;
         let mag = i32::try_from(mag).map_err(|_| DecodeError::Invalid("se overflow"))?;
         Ok(if code % 2 == 1 { mag } else { -mag })
     }
@@ -86,7 +94,7 @@ impl<'a> BitReader<'a> {
 
     /// Byte index of the next aligned byte; caller reads raw bytes there.
     pub(crate) fn skip_to_byte(&mut self) {
-        if self.pos % 8 != 0 {
+        if !self.pos.is_multiple_of(8) {
             self.pos = self.pos.saturating_add(8 - (self.pos % 8));
         }
     }
@@ -112,7 +120,11 @@ impl<'a> BitReader<'a> {
     /// Whole-byte read at the current (aligned) position.
     pub(crate) fn read_byte_aligned(&mut self) -> Result<u8, DecodeError> {
         debug_assert_eq!(self.pos % 8, 0);
-        let byte = self.data.get(self.pos / 8).copied().ok_or(DecodeError::Truncated)?;
+        let byte = self
+            .data
+            .get(self.pos / 8)
+            .copied()
+            .ok_or(DecodeError::Truncated)?;
         self.pos = self.pos.saturating_add(8);
         Ok(byte)
     }
@@ -120,6 +132,7 @@ impl<'a> BitReader<'a> {
 
 /// MSB-first bit writer with Annex-B emulation-prevention insertion.
 #[derive(Default)]
+#[cfg(feature = "encoder")]
 pub(crate) struct BitWriter {
     buf: Vec<u8>,
     zeros: u32,
@@ -127,6 +140,7 @@ pub(crate) struct BitWriter {
     cur_bits: u32,
 }
 
+#[cfg(feature = "encoder")]
 impl BitWriter {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -177,7 +191,10 @@ impl BitWriter {
     /// Signed Exp-Golomb.
     pub(crate) fn se(&mut self, value: i32) {
         let code_num: u32 = if value > 0 {
-            u32::try_from(value).unwrap_or(u32::MAX).saturating_mul(2).saturating_sub(1)
+            u32::try_from(value)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(2)
+                .saturating_sub(1)
         } else {
             value.unsigned_abs().saturating_mul(2)
         };
@@ -192,29 +209,15 @@ impl BitWriter {
         }
     }
 
-    /// Total bits written (completed bytes + partial byte).
-    pub(crate) fn bit_len(&self) -> usize {
-        self.buf.len() * 8 + self.cur_bits as usize
-    }
-
-    /// Current byte count (completed bytes only).
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len()
-    }
-
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.buf
-    }
-
-    /// Borrow the completed prefix (used by the encoder to extend a NAL).
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.buf
     }
 }
 
 /// Strip emulation-prevention bytes from a NAL payload (after the header
 /// byte), returning the RBSP. Allocation is fallible-bounded by the caller
 /// through the input slice length (already capped upstream).
+#[cfg(feature = "decoder")]
 pub(crate) fn rbsp_from_nal(payload_after_header: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload_after_header.len());
     let mut zeros = 0_u32;
@@ -224,32 +227,28 @@ pub(crate) fn rbsp_from_nal(payload_after_header: &[u8]) -> Vec<u8> {
             continue;
         }
         out.push(byte);
-        zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+        zeros = if byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
     }
     out
 }
 
 /// One Annex-B NAL unit view (header byte plus payload).
+#[cfg(feature = "decoder")]
 pub(crate) struct Nal<'a> {
     pub header: u8,
     /// Payload after the header byte (still emulation-prevented).
     pub payload: &'a [u8],
 }
 
-impl Nal<'_> {
-    pub(crate) fn kind(&self) -> u32 {
-        u32::from(self.header & 0x1F)
-    }
-
-    pub(crate) fn ref_idc(&self) -> u32 {
-        u32::from((self.header >> 5) & 0x3)
-    }
-}
-
 /// Split an Annex-B byte stream into NAL units. Trailing zero bytes before
 /// a start code are not part of the previous payload beyond RBSP trailing
 /// zeros (they are dropped: payload ends right before the 0x000001 prefix,
 /// which matches how encoders frame units).
+#[cfg(feature = "decoder")]
 pub(crate) fn split_annex_b(data: &[u8]) -> Vec<Nal<'_>> {
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_code_pos, header_pos)
     let mut i = 0_usize;
@@ -288,6 +287,7 @@ pub(crate) fn split_annex_b(data: &[u8]) -> Vec<Nal<'_>> {
 
 /// Append a NAL unit (header + payload-with-emulation-prevention already
 /// applied by the writer) to an Annex-B buffer.
+#[cfg(feature = "encoder")]
 pub(crate) fn push_nal(out: &mut Vec<u8>, header: u8, payload: &[u8]) {
     out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, header]);
     out.extend_from_slice(payload);

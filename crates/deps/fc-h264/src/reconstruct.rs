@@ -3,10 +3,9 @@
 
 use crate::mb::{
     List, MbState, Picture, SliceCtx, apply_weight_chroma, apply_weight_luma, average_blocks,
-    clip1, gather_neighbours, idct4, idct8, level_scale4, level_scale8, mc_chroma_block,
-    mc_luma_block, predict_chroma, predict_intra16x16, predict_intra4x4, predict_intra8x8,
+    clip1, gather_neighbours, idct4, level_scale4, level_scale8, mc_chroma_block, mc_luma_block,
+    predict_chroma, predict_intra4x4, predict_intra8x8, predict_intra16x16,
 };
-use crate::params::ScalingLists;
 
 /// Prediction buffers for one macroblock.
 #[derive(Debug, Clone)]
@@ -28,6 +27,10 @@ impl Default for MbPrediction {
 
 /// Fill inter prediction for the whole MB from per-4x4-block MV/ref fields
 /// already stored in `st` (partitions are uniform per reference block).
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+)]
 pub(crate) fn predict_inter_mb(
     st: &MbState,
     dpb: &[Picture],
@@ -36,8 +39,8 @@ pub(crate) fn predict_inter_mb(
     mb_y: i32,
     pred: &mut MbPrediction,
 ) {
-    let base_bx = mb_x * 4;
-    let base_by = mb_y * 4;
+    let block_col = mb_x * 4;
+    let block_row = mb_y * 4;
     // Luma: process per 4x4 block (MV uniform within partitions).
     let mut luma_l0 = [0_u8; 256];
     let mut luma_l1 = [0_u8; 256];
@@ -48,67 +51,85 @@ pub(crate) fn predict_inter_mb(
     let has_l1 = ctx.kind == crate::mb::SliceKind::B;
     for by in 0..4_i32 {
         for bx in 0..4_i32 {
-            let blk = st.w4() * (base_by + by) as usize + (base_bx + bx) as usize;
+            let blk = st.w4() * (block_row + by).cast_unsigned() as usize
+                + (block_col + bx).cast_unsigned() as usize;
             let ox = mb_x * 16 + bx * 4;
             let oy = mb_y * 16 + by * 4;
             // L0
             if st.ref_l0[blk] >= 0 {
-                let ridx = st.ref_l0[blk] as usize;
-                if let Some(entry) = ctx.refs0.get(ridx) {
-                    if let Some(pic) = dpb.get(entry.dpb_index) {
-                        let (mvx, mvy) = st.mv_l0[blk];
-                        let mut tmp = [0_u8; 16];
-                        mc_luma_block(pic, ox, oy, mvx, mvy, 4, 4, &mut tmp);
-                        // Explicit weights: P via weighted_pred, B via
-                        // weighted_bipred_idc == 1 (idc 2 is implicit, applied
-                        // at the blend below).
-                        let apply_w0 = (ctx.weighted_pred && !has_l1) || (has_l1 && ctx.weighted_bipred == 1);
-                        if apply_w0 {
-                            if let Some(ws) = ctx.pred_weight0.get(ridx) {
-                                apply_weight_luma(&mut tmp, ws);
-                            }
-                        }
-                        copy_block4(&mut luma_l0, bx, by, &tmp);
-                        // Chroma per 4x4 luma block = 2x2 chroma samples.
-                        let (cmvx, cmvy) = (mvx, mvy);
-                        let mut cu = [0_u8; 4];
-                        let mut cv = [0_u8; 4];
-                        mc_chroma_block(pic, ox / 2, oy / 2, cmvx, cmvy, 2, 2, &mut cu, &mut cv);
-                        if apply_w0 {
-                            if let Some(ws) = ctx.pred_weight0.get(ridx) {
-                                apply_weight_chroma(&mut cu, &mut cv, ws);
-                            }
-                        }
-                        copy_block2(&mut chroma_l0_u, bx, by, &cu);
-                        copy_block2(&mut chroma_l0_v, bx, by, &cv);
+                let ridx = (st.ref_l0[blk]).cast_unsigned() as usize;
+                if let Some(entry) = ctx.refs0.get(ridx)
+                    && let Some(pic) = dpb.get(entry.dpb_index)
+                {
+                    let (mvx, mvy) = st.mv_l0[blk];
+                    let mut tmp = [0_u8; 16];
+                    mc_luma_block(pic, ox, oy, mvx, mvy, 4, 4, &mut tmp);
+                    // Explicit weights: P via weighted_pred, B via
+                    // weighted_bipred_idc == 1 (idc 2 is implicit, applied
+                    // at the blend below).
+                    let apply_w0 =
+                        (ctx.weighted_pred && !has_l1) || (has_l1 && ctx.weighted_bipred == 1);
+                    if apply_w0 && let Some(ws) = ctx.pred_weight0.get(ridx) {
+                        apply_weight_luma(&mut tmp, ws);
                     }
+                    copy_block4(&mut luma_l0, bx, by, &tmp);
+                    // Chroma per 4x4 luma block = 2x2 chroma samples.
+                    let (chroma_mv_x, chroma_mv_y) = (mvx, mvy);
+                    let mut cu = [0_u8; 4];
+                    let mut cv = [0_u8; 4];
+                    mc_chroma_block(
+                        pic,
+                        ox / 2,
+                        oy / 2,
+                        chroma_mv_x,
+                        chroma_mv_y,
+                        2,
+                        2,
+                        &mut cu,
+                        &mut cv,
+                    );
+                    if apply_w0 && let Some(ws) = ctx.pred_weight0.get(ridx) {
+                        apply_weight_chroma(&mut cu, &mut cv, ws);
+                    }
+                    copy_block2(&mut chroma_l0_u, bx, by, cu);
+                    copy_block2(&mut chroma_l0_v, bx, by, cv);
                 }
             }
             if has_l1 && st.ref_l1[blk] >= 0 {
-                let ridx = st.ref_l1[blk] as usize;
-                if let Some(entry) = ctx.refs1.get(ridx) {
-                    if let Some(pic) = dpb.get(entry.dpb_index) {
-                        let (mvx, mvy) = st.mv_l1[blk];
-                        let mut tmp = [0_u8; 16];
-                        mc_luma_block(pic, ox, oy, mvx, mvy, 4, 4, &mut tmp);
-                        if ctx.weighted_bipred == 1 {
-                            if let Some(ws) = ctx.pred_weight1.get(ridx) {
-                                apply_weight_luma(&mut tmp, ws);
-                            }
-                        }
-                        copy_block4(&mut luma_l1, bx, by, &tmp);
-                        let (cmvx, cmvy) = (mvx, mvy);
-                        let mut cu = [0_u8; 4];
-                        let mut cv = [0_u8; 4];
-                        mc_chroma_block(pic, ox / 2, oy / 2, cmvx, cmvy, 2, 2, &mut cu, &mut cv);
-                        if ctx.weighted_bipred == 1 {
-                            if let Some(ws) = ctx.pred_weight1.get(ridx) {
-                                apply_weight_chroma(&mut cu, &mut cv, ws);
-                            }
-                        }
-                        copy_block2(&mut chroma_l1_u, bx, by, &cu);
-                        copy_block2(&mut chroma_l1_v, bx, by, &cv);
+                let ridx = (st.ref_l1[blk]).cast_unsigned() as usize;
+                if let Some(entry) = ctx.refs1.get(ridx)
+                    && let Some(pic) = dpb.get(entry.dpb_index)
+                {
+                    let (mvx, mvy) = st.mv_l1[blk];
+                    let mut tmp = [0_u8; 16];
+                    mc_luma_block(pic, ox, oy, mvx, mvy, 4, 4, &mut tmp);
+                    if ctx.weighted_bipred == 1
+                        && let Some(ws) = ctx.pred_weight1.get(ridx)
+                    {
+                        apply_weight_luma(&mut tmp, ws);
                     }
+                    copy_block4(&mut luma_l1, bx, by, &tmp);
+                    let (chroma_mv_x, chroma_mv_y) = (mvx, mvy);
+                    let mut cu = [0_u8; 4];
+                    let mut cv = [0_u8; 4];
+                    mc_chroma_block(
+                        pic,
+                        ox / 2,
+                        oy / 2,
+                        chroma_mv_x,
+                        chroma_mv_y,
+                        2,
+                        2,
+                        &mut cu,
+                        &mut cv,
+                    );
+                    if ctx.weighted_bipred == 1
+                        && let Some(ws) = ctx.pred_weight1.get(ridx)
+                    {
+                        apply_weight_chroma(&mut cu, &mut cv, ws);
+                    }
+                    copy_block2(&mut chroma_l1_u, bx, by, cu);
+                    copy_block2(&mut chroma_l1_v, bx, by, cv);
                 }
             }
         }
@@ -118,7 +139,8 @@ pub(crate) fn predict_inter_mb(
         // Per-block list usage: average where both lists contribute.
         for by in 0..4_i32 {
             for bx in 0..4_i32 {
-                let blk = st.w4() * (base_by + by) as usize + (base_bx + bx) as usize;
+                let blk = st.w4() * (block_row + by).cast_unsigned() as usize
+                    + (block_col + bx).cast_unsigned() as usize;
                 let use0 = st.ref_l0[blk] >= 0;
                 let use1 = st.ref_l1[blk] >= 0;
                 let mut a = [0_u8; 16];
@@ -140,7 +162,9 @@ pub(crate) fn predict_inter_mb(
                     (false, false) => {}
                 }
                 copy_block4(&mut pred.luma, bx, by, &out);
-                let (mut ou, mut ov, mut au, mut av, mut bu, mut bv) = ([0_u8; 4], [0_u8; 4], [0_u8; 4], [0_u8; 4], [0_u8; 4], [0_u8; 4]);
+                let (mut ou, mut ov, mut au, mut av, mut bu, mut bv) = (
+                    [0_u8; 4], [0_u8; 4], [0_u8; 4], [0_u8; 4], [0_u8; 4], [0_u8; 4],
+                );
                 extract_block2(&chroma_l0_u, bx, by, &mut au);
                 extract_block2(&chroma_l0_v, bx, by, &mut av);
                 extract_block2(&chroma_l1_u, bx, by, &mut bu);
@@ -150,12 +174,18 @@ pub(crate) fn predict_inter_mb(
                         blend_blocks(&mut ou, &au, &bu, imp_w);
                         blend_blocks(&mut ov, &av, &bv, imp_w);
                     }
-                    (true, false) => { ou = au; ov = av; }
-                    (false, true) => { ou = bu; ov = bv; }
+                    (true, false) => {
+                        ou = au;
+                        ov = av;
+                    }
+                    (false, true) => {
+                        ou = bu;
+                        ov = bv;
+                    }
                     (false, false) => {}
                 }
-                copy_block2(&mut pred.u, bx, by, &ou);
-                copy_block2(&mut pred.v, bx, by, &ov);
+                copy_block2(&mut pred.u, bx, by, ou);
+                copy_block2(&mut pred.v, bx, by, ov);
             }
         }
         let _ = List::L0;
@@ -170,8 +200,8 @@ pub(crate) fn predict_inter_mb(
 /// whose list-0/1 references are `ref0`/`ref1`; `None` falls back to the
 /// plain average (equidistant/out-of-range/long-term cases).
 fn implicit_bipred_weights(ctx: &SliceCtx, ref0: i8, ref1: i8) -> Option<(i32, i32)> {
-    let e0 = ctx.refs0.get(ref0.max(0) as usize)?;
-    let e1 = ctx.refs1.get(ref1.max(0) as usize)?;
+    let e0 = ctx.refs0.get((ref0.max(0)).cast_unsigned() as usize)?;
+    let e1 = ctx.refs1.get((ref1.max(0)).cast_unsigned() as usize)?;
     if e0.is_long_term || e1.is_long_term {
         return None;
     }
@@ -192,10 +222,10 @@ fn implicit_bipred_weights(ctx: &SliceCtx, ref0: i8, ref1: i8) -> Option<(i32, i
 fn blend_blocks(dst: &mut [u8], a: &[u8], b: &[u8], imp_w: Option<(i32, i32)>) {
     match imp_w {
         Some((w0, w1)) => {
-            for i in 0..dst.len() {
+            for (i, d) in dst.iter_mut().enumerate() {
                 let av = i32::from(a.get(i).copied().unwrap_or(0));
                 let bv = i32::from(b.get(i).copied().unwrap_or(0));
-                dst[i] = ((w0 * av + w1 * bv + 32) >> 6).clamp(0, 255) as u8;
+                *d = u8::try_from(((w0 * av + w1 * bv + 32) >> 6).clamp(0, 255)).unwrap_or(0);
             }
         }
         None => average_blocks(dst, a, b),
@@ -205,7 +235,8 @@ fn blend_blocks(dst: &mut [u8], a: &[u8], b: &[u8], imp_w: Option<(i32, i32)>) {
 fn copy_block4(dst: &mut [u8; 256], bx: i32, by: i32, src: &[u8; 16]) {
     for y in 0..4_usize {
         for x in 0..4_usize {
-            dst[(by as usize * 4 + y) * 16 + (bx as usize * 4 + x)] = src[y * 4 + x];
+            dst[((by).cast_unsigned() as usize * 4 + y) * 16
+                + ((bx).cast_unsigned() as usize * 4 + x)] = src[y * 4 + x];
         }
     }
 }
@@ -213,15 +244,17 @@ fn copy_block4(dst: &mut [u8; 256], bx: i32, by: i32, src: &[u8; 16]) {
 fn extract_block4(src: &[u8; 256], bx: i32, by: i32, dst: &mut [u8; 16]) {
     for y in 0..4_usize {
         for x in 0..4_usize {
-            dst[y * 4 + x] = src[(by as usize * 4 + y) * 16 + (bx as usize * 4 + x)];
+            dst[y * 4 + x] = src[((by).cast_unsigned() as usize * 4 + y) * 16
+                + ((bx).cast_unsigned() as usize * 4 + x)];
         }
     }
 }
 
-fn copy_block2(dst: &mut [u8; 64], bx: i32, by: i32, src: &[u8; 4]) {
+fn copy_block2(dst: &mut [u8; 64], bx: i32, by: i32, src: [u8; 4]) {
     for y in 0..2_usize {
         for x in 0..2_usize {
-            dst[(by as usize * 2 + y) * 8 + (bx as usize * 2 + x)] = src[y * 2 + x];
+            dst[((by).cast_unsigned() as usize * 2 + y) * 8
+                + ((bx).cast_unsigned() as usize * 2 + x)] = src[y * 2 + x];
         }
     }
 }
@@ -229,7 +262,8 @@ fn copy_block2(dst: &mut [u8; 64], bx: i32, by: i32, src: &[u8; 4]) {
 fn extract_block2(src: &[u8; 64], bx: i32, by: i32, dst: &mut [u8; 4]) {
     for y in 0..2_usize {
         for x in 0..2_usize {
-            dst[y * 2 + x] = src[(by as usize * 2 + y) * 8 + (bx as usize * 2 + x)];
+            dst[y * 2 + x] = src[((by).cast_unsigned() as usize * 2 + y) * 8
+                + ((bx).cast_unsigned() as usize * 2 + x)];
         }
     }
 }
@@ -254,7 +288,18 @@ pub(crate) fn predict_intra_block4(
     out: &mut [u8; 16],
 ) {
     let mode = i32::from(st.intra4[st.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0)]);
-    let nb = gather_neighbours(pic, st, slice_id, mb_x, mb_y, mb_x * 16 + bx * 4, mb_y * 16 + by * 4, 4, 4, 0);
+    let nb = gather_neighbours(
+        pic,
+        st,
+        slice_id,
+        mb_x,
+        mb_y,
+        mb_x * 16 + bx * 4,
+        mb_y * 16 + by * 4,
+        4,
+        4,
+        0,
+    );
     let (top_avail, left_avail) = intra_avail(st, slice_id, mb_x, mb_y);
     // Within-MB neighbours count as available for DC when the block above /
     // left inside this MB exists (by > 0 / bx > 0).
@@ -263,7 +308,7 @@ pub(crate) fn predict_intra_block4(
     predict_intra4x4(&nb, mode, top_avail, left_avail, out);
 }
 
-/// Predict one 8x8 luma block (intra, transform_8x8).
+/// Predict one 8x8 luma block (intra, `transform_8x8`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict_intra_block8(
     pic: &Picture,
@@ -276,8 +321,23 @@ pub(crate) fn predict_intra_block8(
     out: &mut [u8; 64],
 ) {
     // Mode stored in the top-left 4x4 cell of the quadrant.
-    let mode = i32::from(st.intra4[st.block4_index(mb_x * 4 + qx * 2, mb_y * 4 + qy * 2).unwrap_or(0)]);
-    let nb = gather_neighbours(pic, st, slice_id, mb_x, mb_y, mb_x * 16 + qx * 8, mb_y * 16 + qy * 8, 8, 8, 0);
+    let mode = i32::from(
+        st.intra4[st
+            .block4_index(mb_x * 4 + qx * 2, mb_y * 4 + qy * 2)
+            .unwrap_or(0)],
+    );
+    let nb = gather_neighbours(
+        pic,
+        st,
+        slice_id,
+        mb_x,
+        mb_y,
+        mb_x * 16 + qx * 8,
+        mb_y * 16 + qy * 8,
+        8,
+        8,
+        0,
+    );
     let (top_avail, left_avail) = intra_avail(st, slice_id, mb_x, mb_y);
     let top_avail = top_avail || qy > 0;
     let left_avail = left_avail || qx > 0;
@@ -295,9 +355,20 @@ pub(crate) fn predict_intra16_mb(
     mb_y: i32,
     out: &mut [u8; 256],
 ) {
-    let mb_idx = (mb_y as usize) * st.mb_w + mb_x as usize;
+    let mb_idx = (mb_y).cast_unsigned() as usize * st.mb_w + (mb_x).cast_unsigned() as usize;
     let mode = i32::from(st.intra16[mb_idx]);
-    let nb = gather_neighbours(pic, st, slice_id, mb_x, mb_y, mb_x * 16, mb_y * 16, 16, 16, 0);
+    let nb = gather_neighbours(
+        pic,
+        st,
+        slice_id,
+        mb_x,
+        mb_y,
+        mb_x * 16,
+        mb_y * 16,
+        16,
+        16,
+        0,
+    );
     let (top_avail, left_avail) = intra_avail(st, slice_id, mb_x, mb_y);
     predict_intra16x16(&nb, mode, top_avail, left_avail, out);
 }
@@ -313,9 +384,20 @@ pub(crate) fn predict_chroma_mb(
     plane: u8,
     out: &mut [u8; 64],
 ) {
-    let mb_idx = (mb_y as usize) * st.mb_w + mb_x as usize;
+    let mb_idx = (mb_y).cast_unsigned() as usize * st.mb_w + (mb_x).cast_unsigned() as usize;
     let mode = i32::from(st.chroma_mode[mb_idx]);
-    let nb = gather_neighbours(pic, st, slice_id, mb_x, mb_y, mb_x * 8, mb_y * 8, 8, 8, plane);
+    let nb = gather_neighbours(
+        pic,
+        st,
+        slice_id,
+        mb_x,
+        mb_y,
+        mb_x * 8,
+        mb_y * 8,
+        8,
+        8,
+        plane,
+    );
     let (top_avail, left_avail) = intra_avail(st, slice_id, mb_x, mb_y);
     predict_chroma(&nb, mode, top_avail, left_avail, out);
 }
@@ -331,8 +413,9 @@ pub(crate) fn dequant4(levels: &[i32; 16], qp: i32, scaling: &[u8; 16]) -> [i32;
     let shift = qp.div_euclid(6) + 2;
     let mut out = [0_i32; 16];
     for i in 0..16 {
-        let v = i64::from(levels[i]) * i64::from(level_scale4(qp, i)) * i64::from(scaling[i]) << shift;
-        out[i] = ((v + 32) >> 6) as i32;
+        let v = (i64::from(levels[i]) * i64::from(level_scale4(qp, i)) * i64::from(scaling[i]))
+            << shift;
+        out[i] = i32::try_from((v + 32) >> 6).unwrap_or(0);
     }
     out
 }
@@ -342,8 +425,9 @@ pub(crate) fn dequant8(levels: &[i32; 64], qp: i32, scaling: &[u8; 64]) -> [i32;
     let shift = qp.div_euclid(6);
     let mut out = [0_i32; 64];
     for i in 0..64 {
-        let v = i64::from(levels[i]) * i64::from(level_scale8(qp, i)) * i64::from(scaling[i]) << shift;
-        out[i] = ((v + 32) >> 6) as i32;
+        let v = (i64::from(levels[i]) * i64::from(level_scale8(qp, i)) * i64::from(scaling[i]))
+            << shift;
+        out[i] = i32::try_from((v + 32) >> 6).unwrap_or(0);
     }
     out
 }
@@ -378,9 +462,6 @@ pub(crate) fn add_residual4_to_pic(
 
 /// Scaling-list selection indices.
 pub(crate) fn scaling_list4_index(intra: bool, comp: usize) -> usize {
-    if intra {
-        comp
-    } else {
-        3 + comp
-    }
+    // Transmission order: [I_Y, P_Y, I_Cb, P_Cb, I_Cr, P_Cr].
+    comp * 2 + usize::from(!intra)
 }

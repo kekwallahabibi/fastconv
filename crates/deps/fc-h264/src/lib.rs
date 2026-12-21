@@ -14,27 +14,28 @@
 
 use std::fmt;
 
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod bitstream;
 #[cfg(feature = "decoder")]
 mod cabac;
-#[cfg(feature = "decoder")]
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod cavlc_dec;
-mod params;
 #[cfg(feature = "encoder")]
 mod cavlc_enc;
 #[cfg(feature = "decoder")]
 mod decoder;
-#[cfg(feature = "decoder")]
-mod mb;
-#[cfg(feature = "decoder")]
-mod pic;
-#[cfg(feature = "decoder")]
-mod reconstruct;
 #[cfg(feature = "encoder")]
 mod encoder;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+mod mb;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+mod params;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+mod pic;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+mod reconstruct;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 pub(crate) mod tables;
-
-pub(crate) use params::{PicParams, SeqParams};
 
 /// One decoded picture: tightly packed planar YUV 4:2:0 samples.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,15 +100,19 @@ impl<'a> YuvPlanes<'a> {
         stride_y: usize,
         stride_c: usize,
     ) -> Option<Self> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return None;
         }
         let (cw, ch) = (width / 2, height / 2);
         if stride_y < width || stride_c < cw {
             return None;
         }
-        let need_y = stride_y.checked_mul(height.saturating_sub(1))?.checked_add(width)?;
-        let need_c = stride_c.checked_mul(ch.saturating_sub(1))?.checked_add(cw)?;
+        let need_y = stride_y
+            .checked_mul(height.saturating_sub(1))?
+            .checked_add(width)?;
+        let need_c = stride_c
+            .checked_mul(ch.saturating_sub(1))?
+            .checked_add(cw)?;
         if y.len() < need_y || u.len() < need_c || v.len() < need_c {
             return None;
         }

@@ -37,16 +37,23 @@ impl Picture {
     pub(crate) fn new(coded_w: usize, coded_h: usize) -> Result<Self, DecodeError> {
         let stride = coded_w;
         let stride_c = coded_w / 2;
-        let y_len = coded_w.checked_mul(coded_h).ok_or(DecodeError::Invalid("picture size"))?;
-        let c_len = stride_c.checked_mul(coded_h / 2).ok_or(DecodeError::Invalid("picture size"))?;
+        let y_len = coded_w
+            .checked_mul(coded_h)
+            .ok_or(DecodeError::Invalid("picture size"))?;
+        let c_len = stride_c
+            .checked_mul(coded_h / 2)
+            .ok_or(DecodeError::Invalid("picture size"))?;
         let mut y = Vec::new();
-        y.try_reserve_exact(y_len).map_err(|_| DecodeError::Invalid("allocation"))?;
+        y.try_reserve_exact(y_len)
+            .map_err(|_| DecodeError::Invalid("allocation"))?;
         y.resize(y_len, 0);
         let mut u = Vec::new();
-        u.try_reserve_exact(c_len).map_err(|_| DecodeError::Invalid("allocation"))?;
+        u.try_reserve_exact(c_len)
+            .map_err(|_| DecodeError::Invalid("allocation"))?;
         u.resize(c_len, 128);
         let mut v = Vec::new();
-        v.try_reserve_exact(c_len).map_err(|_| DecodeError::Invalid("allocation"))?;
+        v.try_reserve_exact(c_len)
+            .map_err(|_| DecodeError::Invalid("allocation"))?;
         v.resize(c_len, 128);
         Ok(Self {
             y,
@@ -92,7 +99,12 @@ impl Picture {
 }
 
 /// POC state across pictures (spec §8.2.1.1/8.2.1.2).
+#[cfg(feature = "decoder")]
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "field names follow the spec prevPicOrderCnt* variables"
+)]
 pub(crate) struct PocState {
     pub prev_poc_lsb: i32,
     pub prev_poc_msb: i32,
@@ -101,6 +113,7 @@ pub(crate) struct PocState {
     pub prev_poc: i32,
 }
 
+#[cfg(feature = "decoder")]
 impl PocState {
     /// Reset at IDR.
     pub(crate) fn reset_idr(&mut self) {
@@ -129,6 +142,10 @@ impl PocState {
 
     /// POC type 1, frame pictures (spec §8.2.1.2). `delta0` is the
     /// signalled `delta_pic_order_cnt[0]`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+    )]
     pub(crate) fn poc_type1(
         &mut self,
         frame_num: u32,
@@ -153,12 +170,14 @@ impl PocState {
         let expected_poc = if self.prev_frame_num == 0 && self.prev_frame_num_offset == 0 {
             0
         } else {
-            2_i32.saturating_mul(
-                i32::try_from(self.prev_frame_num_offset).unwrap_or(i32::MAX)
-                    .saturating_add(i32::try_from(self.prev_frame_num).unwrap_or(i32::MAX)),
-            )
-            .saturating_sub(2)
-            .saturating_sub(expected_delta)
+            2_i32
+                .saturating_mul(
+                    i32::try_from(self.prev_frame_num_offset)
+                        .unwrap_or(i32::MAX)
+                        .saturating_add(i32::try_from(self.prev_frame_num).unwrap_or(i32::MAX)),
+                )
+                .saturating_sub(2)
+                .saturating_sub(expected_delta)
         };
         let poc = if delta_always_zero {
             0
@@ -203,6 +222,7 @@ pub(crate) struct RefEntry {
     pub poc: i32,
     pub frame_num: u32,
     pub is_long_term: bool,
+    pub long_term_idx: u32,
 }
 
 /// Build default reference lists (spec §8.4.1.1/8.4.1.2) before any
@@ -210,9 +230,11 @@ pub(crate) struct RefEntry {
 pub(crate) fn default_ref_lists(
     dpb: &[Picture],
     cur_poc: i32,
+    cur_frame_num: u32,
+    max_frame_num: u32,
     slice_is_b: bool,
 ) -> (Vec<RefEntry>, Vec<RefEntry>) {
-    let mut refs: Vec<RefEntry> = dpb
+    let refs: Vec<RefEntry> = dpb
         .iter()
         .enumerate()
         .filter(|(_, p)| p.used_for_ref)
@@ -221,46 +243,51 @@ pub(crate) fn default_ref_lists(
             poc: p.poc,
             frame_num: p.frame_num,
             is_long_term: p.is_long_term,
+            long_term_idx: p.long_term_idx,
         })
         .collect();
     let short: Vec<RefEntry> = refs.iter().copied().filter(|r| !r.is_long_term).collect();
-    let long: Vec<RefEntry> = refs.iter().copied().filter(|r| r.is_long_term).collect();
-    let _ = &mut refs;
+    let mut long: Vec<RefEntry> = refs.iter().copied().filter(|r| r.is_long_term).collect();
+    long.sort_by_key(|r| r.long_term_idx);
 
     let mut l0: Vec<RefEntry> = Vec::new();
     let mut l1: Vec<RefEntry> = Vec::new();
-    if !slice_is_b {
-        // P/SI/SP, I: short-term by frame_num descending, then long-term
-        // by POC descending.
-        let mut s = short;
-        s.sort_by_key(|r| std::cmp::Reverse(r.frame_num));
-        l0.extend(s);
-        let mut l = long;
-        l.sort_by_key(|r| std::cmp::Reverse(r.poc));
-        l0.extend(l);
+    if slice_is_b {
+        // B (spec §8.4.1.1): short-term ordered by POC relative to the
+        // current picture — List0 leads with nearer past, List1 with
+        // nearer future — then long-term by LongTermFrameIdx ascending.
+        // Frame_num order differs from POC order under B-pyramid and
+        // must not be used here.
+        let mut less: Vec<RefEntry> = short.iter().copied().filter(|r| r.poc < cur_poc).collect();
+        less.sort_by_key(|r| std::cmp::Reverse(r.poc));
+        let mut greater: Vec<RefEntry> =
+            short.iter().copied().filter(|r| r.poc > cur_poc).collect();
+        greater.sort_by_key(|r| r.poc);
+        l0.extend(less.iter().copied());
+        l0.extend(greater.iter().copied());
+        l0.extend(long.iter().copied());
+        l1.extend(greater.iter().copied());
+        l1.extend(less.iter().copied());
+        l1.extend(long.iter().copied());
+        // When all short-term refs lie on one side, both lists coincide;
+        // List1 then swaps its first two entries (checked on the full
+        // lists, before modification/truncation by the caller).
+        if (less.is_empty() || greater.is_empty()) && l1.len() >= 2 {
+            l1.swap(0, 1);
+        }
     } else {
-        // B: list0 prefers past, list1 prefers future.
-        let mut past0: Vec<RefEntry> = short.iter().copied().filter(|r| r.poc < cur_poc).collect();
-        past0.sort_by_key(|r| std::cmp::Reverse(r.frame_num));
-        let mut fut0: Vec<RefEntry> = short.iter().copied().filter(|r| r.poc > cur_poc).collect();
-        fut0.sort_by_key(|r| r.frame_num);
-        let mut fut1: Vec<RefEntry> = short.iter().copied().filter(|r| r.poc > cur_poc).collect();
-        fut1.sort_by_key(|r| r.frame_num);
-        let mut past1: Vec<RefEntry> = short.iter().copied().filter(|r| r.poc < cur_poc).collect();
-        past1.sort_by_key(|r| std::cmp::Reverse(r.frame_num));
-        l0.extend(past0);
-        l0.extend(fut0);
-        let mut ll0 = long;
-        ll0.sort_by_key(|r| std::cmp::Reverse(r.poc));
-        l0.extend(ll0.iter().copied().filter(|r| r.poc < cur_poc));
-        l0.extend(ll0.iter().copied().filter(|r| r.poc >= cur_poc));
-        l1.extend(fut1);
-        l1.extend(past1);
-        l1.extend(ll0.iter().copied().filter(|r| r.poc > cur_poc));
-        l1.extend(ll0.iter().copied().filter(|r| r.poc <= cur_poc));
+        // P/SI/SP, I: short-term by PicNum descending (wrapped against
+        // the current frame_num), then long-term ascending.
+        let pic_num = |fnum: u32| -> i64 {
+            let f = i64::from(fnum);
+            let curr = i64::from(cur_frame_num);
+            let max = i64::from(max_frame_num.max(1));
+            if f > curr { f - max } else { f }
+        };
+        let mut s = short;
+        s.sort_by_key(|r| std::cmp::Reverse(pic_num(r.frame_num)));
+        l0.extend(s);
+        l0.extend(long);
     }
     (l0, l1)
 }
-
-/// Errors for reference-list construction.
-pub(crate) type RefResult<T> = Result<T, DecodeError>;

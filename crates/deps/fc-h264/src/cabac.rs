@@ -7,17 +7,13 @@
 
 use crate::DecodeError;
 use crate::bitstream::BitReader;
-use crate::mb::{List, MbState, SliceCtx, SliceKind, direct_scale_factor, pred_motion, scale_mv_col};
-use crate::params::{PicParams, ScalingLists, SeqParams};
 use crate::cavlc_dec::Partition;
+use crate::mb::{List, MbState, SliceCtx, SliceKind, pred_motion};
+use crate::params::{PicParams, ScalingLists, SeqParams};
 use crate::pic::Picture;
-use crate::reconstruct::{
-    MbPrediction, add_residual4_to_pic, dequant4, dequant8, predict_intra16_mb, predict_intra_block4,
-    predict_intra_block8, predict_inter_mb, scaling_list4_index,
-};
 use crate::tables::{
-    CABAC_INIT_I1024, CABAC_INIT_PB01024, CABAC_INIT_PB11024, CABAC_INIT_PB21024, CABAC_LAST_COEFF_OFF8, CABAC_NORM_SHIFT,
-    CABAC_LPS_RANGE, CABAC_NEXT_STATE, ZIGZAG4, ZIGZAG8_CAVLC, ZIGZAG8_FRAME,
+    CABAC_INIT_I1024, CABAC_INIT_PB01024, CABAC_INIT_PB11024, CABAC_INIT_PB21024,
+    CABAC_LAST_COEFF_OFF8, CABAC_LPS_RANGE, CABAC_NEXT_STATE, ZIGZAG4, ZIGZAG8_FRAME,
 };
 
 type Res<T> = Result<T, DecodeError>;
@@ -68,7 +64,7 @@ impl CabacState {
             if pre > 124 {
                 pre = 124 + (pre & 1);
             }
-            ctx[i] = pre as u8;
+            ctx[i] = u8::try_from(pre).unwrap_or(0);
         }
         Self {
             ctx,
@@ -83,7 +79,10 @@ impl CabacState {
     fn refill(&mut self, data: &[u8]) {
         let b0 = u32::from(data.get(self.bytestream).copied().unwrap_or(0));
         let b1 = u32::from(data.get(self.bytestream + 1).copied().unwrap_or(0));
-        self.low = self.low.wrapping_add((b0 << 9) + (b1 << 1)).wrapping_sub(0xFFFF);
+        self.low = self
+            .low
+            .wrapping_add((b0 << 9) + (b1 << 1))
+            .wrapping_sub(0xFFFF);
         self.bytestream += 2;
         self.bits_in_low += 16;
     }
@@ -96,7 +95,7 @@ impl CabacState {
         let b0 = i32::from(data.get(self.bytestream).copied().unwrap_or(0));
         let b1 = i32::from(data.get(self.bytestream + 1).copied().unwrap_or(0));
         let add = (-0xFFFF_i32).wrapping_add((b0 << 9) + (b1 << 1));
-        self.low = self.low.wrapping_add((add << i) as u32);
+        self.low = self.low.wrapping_add((add << i).cast_unsigned());
         self.bytestream += 2;
         self.bits_in_low += 16;
     }
@@ -116,7 +115,7 @@ impl CabacState {
 
     /// Byte offset of the next unread stream byte (for PCM alignment).
     pub(crate) fn pcm_byte_offset(&self) -> usize {
-        let fetched = (self.bytestream - self.start_byte) as u32 * 8;
+        let fetched = u32::try_from(self.bytestream - self.start_byte).unwrap_or(0) * 8;
         let consumed = fetched.saturating_sub(self.bits_in_low);
         self.start_byte + (consumed.div_ceil(8) as usize)
     }
@@ -126,7 +125,7 @@ impl CabacState {
         self.range <<= shift;
         self.low <<= shift;
         self.bits_in_low = self.bits_in_low.saturating_sub(shift);
-        if self.low & 0xFFFF == 0 {
+        if self.low.trailing_zeros() >= 16 {
             self.refill2(data);
         }
     }
@@ -134,19 +133,25 @@ impl CabacState {
     /// Decode one bin with context `ctx_idx`; returns the bin value.
     pub(crate) fn decode(&mut self, data: &[u8], ctx_idx: usize) -> u32 {
         let s = i32::from(self.ctx[ctx_idx]);
-        let range_lps = i32::from(CABAC_LPS_RANGE[2 * (self.range & 0xC0) as usize + s as usize]);
-        self.range -= range_lps as u32;
-        let lps_mask = ((self.range << 17) as i32 - self.low as i32) >> 31;
-        self.low = self.low.wrapping_sub(((self.range << 17) as i32 & lps_mask) as u32);
-        self.range = (self.range as i32 + ((range_lps - self.range as i32) & lps_mask)) as u32;
+        let range_lps = i32::from(
+            CABAC_LPS_RANGE[2 * (self.range & 0xC0) as usize + (s).cast_unsigned() as usize],
+        );
+        self.range -= range_lps.cast_unsigned();
+        let lps_mask = ((self.range << 17).cast_signed() - self.low.cast_signed()) >> 31;
+        self.low = self
+            .low
+            .wrapping_sub(((self.range << 17).cast_signed() & lps_mask).cast_unsigned());
+        self.range = (self.range.cast_signed()
+            + ((range_lps - self.range.cast_signed()) & lps_mask))
+            .cast_unsigned();
         let s2 = s ^ lps_mask;
-        self.ctx[ctx_idx] = CABAC_NEXT_STATE[(128 + s2) as usize];
-        let bit = (s2 & 1) as u32;
+        self.ctx[ctx_idx] = CABAC_NEXT_STATE[(128 + s2).cast_unsigned() as usize];
+        let bit = (s2 & 1).cast_unsigned();
         let shift = u32::from(crate::tables::CABAC_NORM_SHIFT[self.range as usize]);
         self.range <<= shift;
         self.low <<= shift;
         self.bits_in_low = self.bits_in_low.saturating_sub(shift);
-        if self.low & 0xFFFF == 0 {
+        if self.low.trailing_zeros() >= 16 {
             self.refill2(data);
         }
         bit
@@ -156,36 +161,36 @@ impl CabacState {
     pub(crate) fn bypass(&mut self, data: &[u8]) -> u32 {
         self.low = self.low.wrapping_add(self.low);
         self.bits_in_low = self.bits_in_low.saturating_sub(1);
-        if self.low & 0xFFFF == 0 {
+        if self.low.trailing_zeros() >= 16 {
             self.refill(data);
         }
         let range = self.range << 17;
-        let r = if self.low < range {
+
+        if self.low < range {
             0
         } else {
             self.low -= range;
             1
-        };
-        r
+        }
     }
 
     /// Decode a bypass sign for an absolute value (bit 1 → negative).
     pub(crate) fn bypass_sign(&mut self, data: &[u8], abs_val: i32) -> i32 {
         self.low = self.low.wrapping_add(self.low);
         self.bits_in_low = self.bits_in_low.saturating_sub(1);
-        if self.low & 0xFFFF == 0 {
+        if self.low.trailing_zeros() >= 16 {
             self.refill(data);
         }
-        let range = (self.range << 17) as i32;
-        self.low = self.low.wrapping_sub(range as u32);
-        let mask = (self.low as i32) >> 31;
-        self.low = self.low.wrapping_add((range & mask) as u32);
+        let range = (self.range << 17).cast_signed();
+        self.low = self.low.wrapping_sub(range.cast_unsigned());
+        let mask = self.low.cast_signed() >> 31;
+        self.low = self.low.wrapping_add((range & mask).cast_unsigned());
         // Reference form passes negated magnitude so bit 0 → positive.
-        let r = ((-abs_val) ^ mask) - mask;
-        r
+
+        ((-abs_val) ^ mask) - mask
     }
 
-    /// Decode the terminating bin (end_of_slice_flag).
+    /// Decode the terminating bin (`end_of_slice_flag`).
     pub(crate) fn terminate(&mut self, data: &[u8]) -> u32 {
         self.range = self.range.saturating_sub(2);
         if self.low < (self.range << 17) {
@@ -254,8 +259,12 @@ fn neighbour_is_skip(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32) -> bool 
     }
 }
 
-/// Decode CABAC intra mb_type; returns the CAVLC-style mb_type value
-/// (0 = I_NxN, 1..=24 = I_16x16, 25 = I_PCM).
+/// Decode CABAC intra `mb_type`; returns the CAVLC-style `mb_type` value
+/// (0 = `I_NxN`, 1..=24 = `I_16x16`, 25 = `I_PCM`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+)]
 fn decode_intra_mb_type_cabac(
     cab: &mut CabacState,
     data: &[u8],
@@ -265,7 +274,7 @@ fn decode_intra_mb_type_cabac(
     mb_y: i32,
     ctx_base: usize,
     intra_slice: bool,
-) -> Res<u32> {
+) -> u32 {
     let mut base = ctx_base;
     if intra_slice {
         let mut ctx = 0_usize;
@@ -290,14 +299,14 @@ fn decode_intra_mb_type_cabac(
             ctx += 1;
         }
         if bin(cab, data, base + ctx) == 0 {
-            return Ok(0);
+            return 0;
         }
         base += 2;
     } else if bin(cab, data, base) == 0 {
-        return Ok(0);
+        return 0;
     }
     if cab.terminate(data) == 1 {
-        return Ok(25);
+        return 25;
     }
     let mut mb_type: u32 = 1;
     let cbp_luma_nz = bin(cab, data, base + 1);
@@ -307,9 +316,13 @@ fn decode_intra_mb_type_cabac(
     }
     mb_type += 2 * bin(cab, data, base + 3 + usize::from(intra_slice));
     mb_type += bin(cab, data, base + 3 + 2 * usize::from(intra_slice));
-    Ok(mb_type)
+    mb_type
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+)]
 fn decode_ref_cabac(
     cab: &mut CabacState,
     data: &[u8],
@@ -344,13 +357,13 @@ fn decode_ref_cabac(
         };
         i32::from(r)
     };
-    let refa = get_ref(mb_x * 4 + bx - 1, mb_y * 4 + by, st);
-    let refb = get_ref(mb_x * 4 + bx, mb_y * 4 + by - 1, st);
+    let ref_left = get_ref(mb_x * 4 + bx - 1, mb_y * 4 + by, st);
+    let ref_top = get_ref(mb_x * 4 + bx, mb_y * 4 + by - 1, st);
     let mut ctx_idx = 0_usize;
-    if refa > 0 {
+    if ref_left > 0 {
         ctx_idx += 1;
     }
-    if refb > 0 {
+    if ref_top > 0 {
         ctx_idx += 2;
     }
     let mut reference = 0_i32;
@@ -367,7 +380,12 @@ fn decode_ref_cabac(
     Ok(reference)
 }
 
-fn decode_mvd_cabac(cab: &mut CabacState, data: &[u8], ctxbase: usize, amvd: i32) -> Res<(i32, u16)> {
+fn decode_mvd_cabac(
+    cab: &mut CabacState,
+    data: &[u8],
+    ctxbase: usize,
+    amvd: i32,
+) -> Res<(i32, u16)> {
     let ctx_inc = usize::from(amvd > 2) + usize::from(amvd > 32);
     if bin(cab, data, ctxbase + ctx_inc) == 0 {
         return Ok((0, 0));
@@ -398,7 +416,7 @@ fn decode_mvd_cabac(cab: &mut CabacState, data: &[u8], ctxbase: usize, amvd: i32
         }
         while k > 0 {
             k -= 1;
-            v += (cab.bypass(data) as i32) << k;
+            v += cab.bypass(data).cast_signed() << k;
         }
         v
     } else {
@@ -478,7 +496,7 @@ fn decode_residual_block_cabac(
                 let mut v: i32 = 1;
                 while j > 0 {
                     j -= 1;
-                    v = (v << 1) | cab.bypass(data) as i32;
+                    v = (v << 1) | cab.bypass(data).cast_signed();
                 }
                 coeff_abs = v + 14;
             }
@@ -493,6 +511,10 @@ fn cbf_ctx_for(cat: usize, nza: bool, nzb: bool) -> usize {
     CBF_BASE[cat] + usize::from(nza) + 2 * usize::from(nzb)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+)]
 fn set_partition_mv_ref(
     st: &mut MbState,
     mb_x: i32,
@@ -505,7 +527,8 @@ fn set_partition_mv_ref(
 ) {
     for yy in part.by..part.by + part.bh {
         for xx in part.bx..part.bx + part.bw {
-            let idx = st.w4() * (mb_y * 4 + yy) as usize + (mb_x * 4 + xx) as usize;
+            let idx = st.w4() * (mb_y * 4 + yy).cast_unsigned() as usize
+                + (mb_x * 4 + xx).cast_unsigned() as usize;
             st.coded4[idx] = true;
             match list {
                 List::L0 => {
@@ -523,10 +546,18 @@ fn set_partition_mv_ref(
     }
 }
 
-fn set_partition_ref_only(st: &mut MbState, mb_x: i32, mb_y: i32, part: &Partition, list: List, ref_idx: i32) {
+fn set_partition_ref_only(
+    st: &mut MbState,
+    mb_x: i32,
+    mb_y: i32,
+    part: &Partition,
+    list: List,
+    ref_idx: i32,
+) {
     for yy in part.by..part.by + part.bh {
         for xx in part.bx..part.bx + part.bw {
-            let idx = st.w4() * (mb_y * 4 + yy) as usize + (mb_x * 4 + xx) as usize;
+            let idx = st.w4() * (mb_y * 4 + yy).cast_unsigned() as usize
+                + (mb_x * 4 + xx).cast_unsigned() as usize;
             match list {
                 List::L0 => st.ref_l0[idx] = i8::try_from(ref_idx).unwrap_or(-1),
                 List::L1 => st.ref_l1[idx] = i8::try_from(ref_idx).unwrap_or(-1),
@@ -543,7 +574,7 @@ fn partition_groups_cabac(
     mb_type_val: u32,
     mb_x: i32,
     mb_y: i32,
-) -> Res<(Vec<Vec<Partition>>, Vec<MbShape>)> {
+) -> (Vec<Vec<Partition>>, Vec<MbShape>) {
     let mut groups = Vec::new();
     let mut sub_shapes = Vec::new();
     if shape == MbShape::Inter8x8 {
@@ -563,9 +594,9 @@ fn partition_groups_cabac(
             }
         }
         let _ = (mb_type_val, mb_x, mb_y);
-        return Ok((groups, sub_shapes));
+        return (groups, sub_shapes);
     }
-    Ok((groups, sub_shapes))
+    (groups, sub_shapes)
 }
 
 fn decode_p_sub_type_cabac(cab: &mut CabacState, data: &[u8]) -> MbShape {
@@ -581,7 +612,7 @@ fn decode_p_sub_type_cabac(cab: &mut CabacState, data: &[u8]) -> MbShape {
     MbShape::Inter8x8
 }
 
-/// Returns B sub_mb_type value 0..=12 using the spec prefix code.
+/// Returns B `sub_mb_type` value 0..=12 using the spec prefix code.
 fn decode_b_sub_type_value(cab: &mut CabacState, data: &[u8]) -> u32 {
     if bin(cab, data, 36) == 0 {
         return 0;
@@ -602,29 +633,61 @@ fn decode_b_sub_type_value(cab: &mut CabacState, data: &[u8]) -> u32 {
 }
 
 fn b_sub_partitions_full(stype: u32, px: i32, py: i32) -> Vec<Partition> {
-    let p = |bx: i32, by: i32, bw: i32, bh: i32, l0: bool, l1: bool, d: bool| Partition { bx, by, bw, bh, use_l0: l0, use_l1: l1, direct: d };
+    let p = |bx: i32, by: i32, bw: i32, bh: i32, l0: bool, l1: bool, d: bool| Partition {
+        bx,
+        by,
+        bw,
+        bh,
+        use_l0: l0,
+        use_l1: l1,
+        direct: d,
+    };
     match stype {
         0 => vec![p(px, py, 2, 2, true, true, true)],
         1 => vec![p(px, py, 2, 2, true, false, false)],
         2 => vec![p(px, py, 2, 2, false, true, false)],
         3 => vec![p(px, py, 2, 2, true, true, false)],
-        4 => vec![p(px, py, 2, 1, true, false, false), p(px, py + 1, 2, 1, true, false, false)],
-        5 => vec![p(px, py, 1, 2, true, false, false), p(px + 1, py, 1, 2, true, false, false)],
-        6 => vec![p(px, py, 2, 1, false, true, false), p(px, py + 1, 2, 1, false, true, false)],
-        7 => vec![p(px, py, 1, 2, false, true, false), p(px + 1, py, 1, 2, false, true, false)],
-        8 => vec![p(px, py, 2, 1, true, true, false), p(px, py + 1, 2, 1, true, true, false)],
-        9 => vec![p(px, py, 1, 2, true, true, false), p(px + 1, py, 1, 2, true, true, false)],
+        4 => vec![
+            p(px, py, 2, 1, true, false, false),
+            p(px, py + 1, 2, 1, true, false, false),
+        ],
+        5 => vec![
+            p(px, py, 1, 2, true, false, false),
+            p(px + 1, py, 1, 2, true, false, false),
+        ],
+        6 => vec![
+            p(px, py, 2, 1, false, true, false),
+            p(px, py + 1, 2, 1, false, true, false),
+        ],
+        7 => vec![
+            p(px, py, 1, 2, false, true, false),
+            p(px + 1, py, 1, 2, false, true, false),
+        ],
+        8 => vec![
+            p(px, py, 2, 1, true, true, false),
+            p(px, py + 1, 2, 1, true, true, false),
+        ],
+        9 => vec![
+            p(px, py, 1, 2, true, true, false),
+            p(px + 1, py, 1, 2, true, true, false),
+        ],
         10 => vec![
-            p(px, py, 1, 1, true, false, false), p(px + 1, py, 1, 1, true, false, false),
-            p(px, py + 1, 1, 1, true, false, false), p(px + 1, py + 1, 1, 1, true, false, false),
+            p(px, py, 1, 1, true, false, false),
+            p(px + 1, py, 1, 1, true, false, false),
+            p(px, py + 1, 1, 1, true, false, false),
+            p(px + 1, py + 1, 1, 1, true, false, false),
         ],
         11 => vec![
-            p(px, py, 1, 1, false, true, false), p(px + 1, py, 1, 1, false, true, false),
-            p(px, py + 1, 1, 1, false, true, false), p(px + 1, py + 1, 1, 1, false, true, false),
+            p(px, py, 1, 1, false, true, false),
+            p(px + 1, py, 1, 1, false, true, false),
+            p(px, py + 1, 1, 1, false, true, false),
+            p(px + 1, py + 1, 1, 1, false, true, false),
         ],
         _ => vec![
-            p(px, py, 1, 1, true, true, false), p(px + 1, py, 1, 1, true, true, false),
-            p(px, py + 1, 1, 1, true, true, false), p(px + 1, py + 1, 1, 1, true, true, false),
+            p(px, py, 1, 1, true, true, false),
+            p(px + 1, py, 1, 1, true, true, false),
+            p(px, py + 1, 1, 1, true, true, false),
+            p(px + 1, py + 1, 1, 1, true, true, false),
         ],
     }
 }
@@ -640,7 +703,15 @@ fn shape_of_b_sub(stype: u32) -> MbShape {
 }
 
 fn push_sub_p(out: &mut Vec<Partition>, shape: MbShape, px: i32, py: i32, is_b: bool) {
-    let p = |bx: i32, by: i32, bw: i32, bh: i32| Partition { bx, by, bw, bh, use_l0: true, use_l1: is_b, direct: false };
+    let p = |bx: i32, by: i32, bw: i32, bh: i32| Partition {
+        bx,
+        by,
+        bw,
+        bh,
+        use_l0: true,
+        use_l1: is_b,
+        direct: false,
+    };
     match shape {
         MbShape::Inter16 => out.push(p(px, py, 2, 2)),
         MbShape::Inter16x8 => {
@@ -662,7 +733,6 @@ fn push_sub_p(out: &mut Vec<Partition>, shape: MbShape, px: i32, py: i32, is_b: 
     }
 }
 
-
 fn neighbour_cb(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, is_intra: bool) -> u32 {
     match st.mb_available(mb_x, mb_y, slice_id) {
         Some(idx) => u32::from(st.cbp_luma[idx]) | (u32::from(st.cbp_chroma[idx]) << 4),
@@ -680,15 +750,15 @@ fn neighbour_cb(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, is_intra: boo
 
 fn neighbour_transform8(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32) -> usize {
     let mut n = 0_usize;
-    if let Some(idx) = st.mb_available(mb_x - 1, mb_y, slice_id) {
-        if st.transform8[idx] {
-            n += 1;
-        }
+    if let Some(idx) = st.mb_available(mb_x - 1, mb_y, slice_id)
+        && st.transform8[idx]
+    {
+        n += 1;
     }
-    if let Some(idx) = st.mb_available(mb_x, mb_y - 1, slice_id) {
-        if st.transform8[idx] {
-            n += 1;
-        }
+    if let Some(idx) = st.mb_available(mb_x, mb_y - 1, slice_id)
+        && st.transform8[idx]
+    {
+        n += 1;
     }
     n
 }
@@ -716,9 +786,24 @@ pub(crate) fn decode_slice_cabac(
     let mut state = CabacSliceState::new(ctx.qp);
     let mut mb_idx = start_mb;
     while mb_idx < mb_total {
-        let mb_x = (mb_idx % mb_w) as i32;
-        let mb_y = (mb_idx / mb_w) as i32;
-        decode_mb_cabac(&mut CabacWrap { cab, data: &data }, pic, dpb, st, ctx, sps, pps, scaling, &mut state, slice_id, mb_x, mb_y, poc_curr)?;
+        let mb_x = i32::try_from(mb_idx % mb_w).unwrap_or(0);
+        let mb_y = i32::try_from(mb_idx / mb_w).unwrap_or(0);
+        decode_mb_cabac(
+            &mut CabacWrap { cab, data: &data },
+            pic,
+            dpb,
+            st,
+            ctx,
+            sps,
+            pps,
+            scaling,
+            &mut state,
+            slice_id,
+            mb_x,
+            mb_y,
+            poc_curr,
+        )?;
+        st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
         mb_idx += 1;
         if cab.terminate(&data) == 1 {
             break;
@@ -736,15 +821,27 @@ impl CabacWrap<'_> {
     fn bin(&mut self, ctx: usize) -> u32 {
         self.cab.decode(self.data, ctx)
     }
-    fn bypass(&mut self) -> u32 {
-        self.cab.bypass(self.data)
-    }
-    fn bypass_sign(&mut self, v: i32) -> i32 {
-        self.cab.bypass_sign(self.data, v)
-    }
 }
 
+fn nz4(st: &MbState, slice_id: u32, gx: i32, gy: i32, unavail_nz: bool) -> bool {
+    // Unavailable neighbours count as non-zero (64) only for intra
+    // macroblocks in CABAC; inter macroblocks treat them as zero.
+    let Some(mb) = st.mb_index(gx.div_euclid(4), gy.div_euclid(4)) else {
+        return unavail_nz;
+    };
+    if st.mb_slice[mb] != slice_id {
+        return unavail_nz;
+    }
+    match st.block4_index(gx, gy) {
+        Some(idx) => st.nz_luma4[idx] > 0,
+        None => unavail_nz,
+    }
+}
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+)]
 fn decode_mb_cabac(
     w: &mut CabacWrap<'_>,
     pic: &mut Picture,
@@ -761,7 +858,7 @@ fn decode_mb_cabac(
     poc_curr: i32,
 ) -> Res<()> {
     let data = w.data;
-    let mb_idx = mb_y as usize * st.mb_w + mb_x as usize;
+    let mb_idx = (mb_y).cast_unsigned() as usize * st.mb_w + (mb_x).cast_unsigned() as usize;
     st.mb_slice[mb_idx] = slice_id;
     // Non-zero counts are per-picture: uncoded blocks count as 0.
     for by4 in 0..4_i32 {
@@ -805,24 +902,38 @@ fn decode_mb_cabac(
         }
         if w.bin(11 + sctx) == 1 {
             let qp_skip = state.qscale;
-            let qp_c_skip = (i32::from(crate::tables::CHROMA_QP8[qp_skip.clamp(0, 51) as usize]) + pps.chroma_qp_offset).clamp(0, 51);
-            let qp_c1_skip = (i32::from(crate::tables::CHROMA_QP8[qp_skip.clamp(0, 51) as usize]) + pps.second_chroma_qp_offset).clamp(0, 51);
-            crate::cavlc_dec::decode_skip_mb(pic, st, ctx, dpb, pps, scaling, slice_id, mb_x, mb_y, poc_curr, qp_skip, qp_c_skip, qp_c1_skip);
+            let qp_chroma_b_skip = crate::mb::chroma_qp(qp_skip, pps.chroma_qp_offset);
+            let qp_second_skip = crate::mb::chroma_qp(qp_skip, pps.second_chroma_qp_offset);
+            crate::cavlc_dec::decode_skip_mb(
+                pic,
+                st,
+                ctx,
+                dpb,
+                pps,
+                scaling,
+                slice_id,
+                mb_x,
+                mb_y,
+                poc_curr,
+                qp_skip,
+                qp_chroma_b_skip,
+                qp_second_skip,
+            );
             st.mb_skipped[mb_idx] = true;
             state.last_qscale_diff = 0;
             return Ok(());
         }
     }
     // mb_type.
-    let mut shape: MbShape;
+    let shape: MbShape;
     let mut partitions: Vec<Partition> = Vec::new();
     let mut intra16_mode: i32 = -1;
     let mut cbp_from_type: u8 = 0;
     let mut is_intra = false;
-    let mut mb_type_val: u32 = 0;
+    let mb_type_val: u32;
     match ctx.kind {
         SliceKind::I | SliceKind::Si => {
-            let mt = decode_intra_mb_type_cabac(w.cab, data, st, slice_id, mb_x, mb_y, 3, true)?;
+            let mt = decode_intra_mb_type_cabac(w.cab, data, st, slice_id, mb_x, mb_y, 3, true);
             mb_type_val = mt;
             apply_intra_type(mt, &mut intra16_mode, &mut cbp_from_type);
             shape = intra_shape(mt);
@@ -844,7 +955,8 @@ fn decode_mb_cabac(
                 };
                 partitions = inter_partitions(shape, mb_type_val);
             } else {
-                let mt = decode_intra_mb_type_cabac(w.cab, data, st, slice_id, mb_x, mb_y, 17, false)?;
+                let mt =
+                    decode_intra_mb_type_cabac(w.cab, data, st, slice_id, mb_x, mb_y, 17, false);
                 mb_type_val = mt;
                 apply_intra_type(mt, &mut intra16_mode, &mut cbp_from_type);
                 shape = intra_shape(mt);
@@ -862,7 +974,15 @@ fn decode_mb_cabac(
             if w.bin(27 + dctx) == 0 {
                 shape = MbShape::Direct;
                 mb_type_val = 0;
-                partitions.push(Partition { bx: 0, by: 0, bw: 4, bh: 4, use_l0: true, use_l1: true, direct: true });
+                partitions.push(Partition {
+                    bx: 0,
+                    by: 0,
+                    bw: 4,
+                    bh: 4,
+                    use_l0: true,
+                    use_l1: true,
+                    direct: true,
+                });
             } else if w.bin(30) == 0 {
                 let mt = 1 + w.bin(32);
                 mb_type_val = mt;
@@ -875,7 +995,9 @@ fn decode_mb_cabac(
                     shape = b_shape_of(mb_type_val);
                     partitions = b_partitions_of(mb_type_val);
                 } else if bits == 13 {
-                    let mt = decode_intra_mb_type_cabac(w.cab, data, st, slice_id, mb_x, mb_y, 32, false)?;
+                    let mt = decode_intra_mb_type_cabac(
+                        w.cab, data, st, slice_id, mb_x, mb_y, 32, false,
+                    );
                     mb_type_val = mt;
                     apply_intra_type(mt, &mut intra16_mode, &mut cbp_from_type);
                     shape = intra_shape(mt);
@@ -902,24 +1024,29 @@ fn decode_mb_cabac(
     if shape == MbShape::Pcm {
         // PCM samples follow flush in the byte stream.
         let start = w.cab.pcm_byte_offset();
-        let oy = mb_y as usize * 16;
-        let ox = mb_x as usize * 16;
+        let oy = (mb_y).cast_unsigned() as usize * 16;
+        let ox = (mb_x).cast_unsigned() as usize * 16;
         let mut pos = start;
         for y in 0..16_usize {
             for x in 0..16_usize {
-                pic.y[(oy + y) * pic.stride + ox + x] = *data.get(pos).ok_or(DecodeError::Truncated)?;
+                pic.y[(oy + y) * pic.stride + ox + x] =
+                    *data.get(pos).ok_or(DecodeError::Truncated)?;
                 pos += 1;
             }
         }
         for y in 0..8_usize {
             for x in 0..8_usize {
-                pic.u[(mb_y as usize * 8 + y) * pic.stride_c + mb_x as usize * 8 + x] = *data.get(pos).ok_or(DecodeError::Truncated)?;
+                pic.u[((mb_y).cast_unsigned() as usize * 8 + y) * pic.stride_c
+                    + (mb_x).cast_unsigned() as usize * 8
+                    + x] = *data.get(pos).ok_or(DecodeError::Truncated)?;
                 pos += 1;
             }
         }
         for y in 0..8_usize {
             for x in 0..8_usize {
-                pic.v[(mb_y as usize * 8 + y) * pic.stride_c + mb_x as usize * 8 + x] = *data.get(pos).ok_or(DecodeError::Truncated)?;
+                pic.v[((mb_y).cast_unsigned() as usize * 8 + y) * pic.stride_c
+                    + (mb_x).cast_unsigned() as usize * 8
+                    + x] = *data.get(pos).ok_or(DecodeError::Truncated)?;
                 pos += 1;
             }
         }
@@ -940,11 +1067,21 @@ fn decode_mb_cabac(
         if transform8_mb {
             for qy in 0..2_i32 {
                 for qx in 0..2_i32 {
-                    let pred = crate::cavlc_dec::most_probable_intra_mode(st, slice_id, mb_x, mb_y, qx * 2, qy * 2, pps.constrained_intra_pred);
+                    let pred = crate::cavlc_dec::most_probable_intra_mode(
+                        st,
+                        slice_id,
+                        mb_x,
+                        mb_y,
+                        qx * 2,
+                        qy * 2,
+                        pps.constrained_intra_pred,
+                    );
                     let mode = decode_intra4_mode_cabac(w, pred);
                     for sub_y in 0..2 {
                         for sub_x in 0..2 {
-                            let idx = st.block4_index(mb_x * 4 + qx * 2 + sub_x, mb_y * 4 + qy * 2 + sub_y).unwrap_or(0);
+                            let idx = st
+                                .block4_index(mb_x * 4 + qx * 2 + sub_x, mb_y * 4 + qy * 2 + sub_y)
+                                .unwrap_or(0);
                             st.intra4[idx] = i8::try_from(mode).unwrap_or(-1);
                         }
                     }
@@ -952,7 +1089,15 @@ fn decode_mb_cabac(
             }
         } else {
             for &(bx, by) in &crate::mb::BLOCK4_ORDER {
-                let pred = crate::cavlc_dec::most_probable_intra_mode(st, slice_id, mb_x, mb_y, bx, by, pps.constrained_intra_pred);
+                let pred = crate::cavlc_dec::most_probable_intra_mode(
+                    st,
+                    slice_id,
+                    mb_x,
+                    mb_y,
+                    bx,
+                    by,
+                    pps.constrained_intra_pred,
+                );
                 let mode = decode_intra4_mode_cabac(w, pred);
                 let idx = st.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0);
                 st.intra4[idx] = i8::try_from(mode).unwrap_or(-1);
@@ -969,22 +1114,37 @@ fn decode_mb_cabac(
     // Inter syntax.
     if !is_intra && shape != MbShape::Direct {
         let (groups, sub_shapes) = if shape == MbShape::Inter8x8 {
-            partition_groups_cabac(w.cab, data, ctx, shape, mb_type_val, mb_x, mb_y)?
+            partition_groups_cabac(w.cab, data, ctx, shape, mb_type_val, mb_x, mb_y)
         } else {
             (partitions.iter().map(|p| vec![*p]).collect(), Vec::new())
         };
         if shape == MbShape::Inter8x8 {
             transform8_allowed = pps.transform_8x8
                 && if sps.direct_8x8_inference {
-                    !sub_shapes.iter().any(|sh| matches!(sh, MbShape::Inter16x8 | MbShape::Inter8x16 | MbShape::Inter8x8))
+                    !sub_shapes.iter().any(|sh| {
+                        matches!(
+                            sh,
+                            MbShape::Inter16x8 | MbShape::Inter8x16 | MbShape::Inter8x8
+                        )
+                    })
                 } else {
-                    !sub_shapes.iter().any(|sh| matches!(sh, MbShape::Direct | MbShape::Inter16x8 | MbShape::Inter8x16 | MbShape::Inter8x8))
+                    !sub_shapes.iter().any(|sh| {
+                        matches!(
+                            sh,
+                            MbShape::Direct
+                                | MbShape::Inter16x8
+                                | MbShape::Inter8x16
+                                | MbShape::Inter8x8
+                        )
+                    })
                 };
             // Direct sub-partitions first (no syntax).
             for g in &groups {
                 for part in g {
                     if part.direct {
-                        decode_direct_partition_cabac(st, ctx, dpb, slice_id, mb_x, mb_y, part, poc_curr);
+                        decode_direct_partition_cabac(
+                            st, ctx, dpb, slice_id, mb_x, mb_y, part, poc_curr,
+                        );
                     }
                 }
             }
@@ -1000,15 +1160,29 @@ fn decode_mb_cabac(
             }
             // Group-wise ref reading (once per group).
             for g in &groups {
-                let uses = g.iter().any(|p| !p.direct && (match list {
-                    List::L0 => p.use_l0,
-                    List::L1 => p.use_l1,
-                }));
+                let uses = g.iter().any(|p| {
+                    !p.direct
+                        && (match list {
+                            List::L0 => p.use_l0,
+                            List::L1 => p.use_l1,
+                        })
+                });
                 if !uses {
                     continue;
                 }
                 let ridx = if count > 1 {
-                    decode_ref_cabac(w.cab, data, st, slice_id, mb_x, mb_y, g[0].bx, g[0].by, list, ctx.kind == SliceKind::B)?
+                    decode_ref_cabac(
+                        w.cab,
+                        data,
+                        st,
+                        slice_id,
+                        mb_x,
+                        mb_y,
+                        g[0].bx,
+                        g[0].by,
+                        list,
+                        ctx.kind == SliceKind::B,
+                    )?
                 } else {
                     0
                 };
@@ -1016,10 +1190,12 @@ fn decode_mb_cabac(
                     return Err(DecodeError::Invalid("ref idx"));
                 }
                 for part in g {
-                    if !part.direct && (match list {
-                        List::L0 => part.use_l0,
-                        List::L1 => part.use_l1,
-                    }) {
+                    if !part.direct
+                        && (match list {
+                            List::L0 => part.use_l0,
+                            List::L1 => part.use_l1,
+                        })
+                    {
                         set_partition_ref_only(st, mb_x, mb_y, part, list, ridx);
                     }
                 }
@@ -1031,6 +1207,23 @@ fn decode_mb_cabac(
                 continue;
             }
             for g in &groups {
+                if list == List::L0 {
+                    // This group's blocks become positionally coded at its
+                    // L0 turn: MVP availability (C-to-D substitution, B/C
+                    // copy-from-A) follows partition order, so an earlier
+                    // group counts as available even when it has no L0 MV
+                    // (reads (0,0)/ref-1), while later groups stay
+                    // unavailable until their turn.
+                    for part in g {
+                        for yy in part.by..part.by + part.bh {
+                            for xx in part.bx..part.bx + part.bw {
+                                let idx = st.w4() * (mb_y * 4 + yy).cast_unsigned() as usize
+                                    + (mb_x * 4 + xx).cast_unsigned() as usize;
+                                st.coded4[idx] = true;
+                            }
+                        }
+                    }
+                }
                 for part in g {
                     if part.direct {
                         continue;
@@ -1050,11 +1243,33 @@ fn decode_mb_cabac(
                     } else {
                         0
                     };
-                    let pred = pred_motion(st, slice_id, mb_x, mb_y, mb_x * 4 + part.bx, mb_y * 4 + part.by, part.bw, part.bh, list, cur_ref, dir);
-                    let (amvd_x, amvd_y) = amvd_of(st, slice_id, mb_x, mb_y, part.bx, part.by, list);
-                    let (dx, absx) = decode_mvd_cabac(w.cab, data, 40, amvd_x)?;
-                    let (dy, absy) = decode_mvd_cabac(w.cab, data, 47, amvd_y)?;
-                    set_partition_mv_ref(st, mb_x, mb_y, part, list, (pred.0 + dx, pred.1 + dy), (absx, absy), cur_ref);
+                    let pred = pred_motion(
+                        st,
+                        slice_id,
+                        mb_x,
+                        mb_y,
+                        mb_x * 4 + part.bx,
+                        mb_y * 4 + part.by,
+                        part.bw,
+                        part.bh,
+                        list,
+                        cur_ref,
+                        dir,
+                    );
+                    let (amvd_x, amvd_y) =
+                        amvd_of(st, slice_id, mb_x, mb_y, part.bx, part.by, list);
+                    let (dmv_x, abs_mv_x) = decode_mvd_cabac(w.cab, data, 40, amvd_x)?;
+                    let (dmv_y, abs_mv_y) = decode_mvd_cabac(w.cab, data, 47, amvd_y)?;
+                    set_partition_mv_ref(
+                        st,
+                        mb_x,
+                        mb_y,
+                        part,
+                        list,
+                        (pred.0 + dmv_x, pred.1 + dmv_y),
+                        (abs_mv_x, abs_mv_y),
+                        cur_ref,
+                    );
                 }
             }
         }
@@ -1063,7 +1278,15 @@ fn decode_mb_cabac(
         }
     }
     if shape == MbShape::Direct {
-        let part = Partition { bx: 0, by: 0, bw: 4, bh: 4, use_l0: true, use_l1: true, direct: true };
+        let part = Partition {
+            bx: 0,
+            by: 0,
+            bw: 4,
+            bh: 4,
+            use_l0: true,
+            use_l1: true,
+            direct: true,
+        };
         decode_direct_partition_cabac(st, ctx, dpb, slice_id, mb_x, mb_y, &part, poc_curr);
         st.mb_direct[mb_idx] = true;
         transform8_allowed = pps.transform_8x8 && sps.direct_8x8_inference;
@@ -1108,7 +1331,11 @@ fn decode_mb_cabac(
                     return Err(DecodeError::Invalid("qp delta"));
                 }
             }
-            let delta = if val % 2 == 1 { (val + 1) / 2 } else { -((val + 1) / 2) };
+            let delta = if val % 2 == 1 {
+                (val + 1) / 2
+            } else {
+                -((val + 1) / 2)
+            };
             state.last_qscale_diff = delta;
             state.qscale = (state.qscale + delta).rem_euclid(52);
         } else {
@@ -1119,11 +1346,11 @@ fn decode_mb_cabac(
     }
     let qp = state.qscale;
     st.mb_qp[mb_idx] = u8::try_from(qp.clamp(0, 51)).unwrap_or(0);
-    let qp_c = (i32::from(crate::tables::CHROMA_QP8[qp.clamp(0, 51) as usize]) + pps.chroma_qp_offset).clamp(0, 51);
-    let qp_c1 = (i32::from(crate::tables::CHROMA_QP8[qp.clamp(0, 51) as usize]) + pps.second_chroma_qp_offset).clamp(0, 51);
+    let qp_chroma_b = crate::mb::chroma_qp(qp, pps.chroma_qp_offset);
+    let qp_chroma_r = crate::mb::chroma_qp(qp, pps.second_chroma_qp_offset);
     // Residuals + reconstruction (shared shape with CAVLC path).
     let mut luma_levels: [[i32; 16]; 16] = [[0; 16]; 16];
-    let mut luma8_levels: [[i32; 64]; 4] = [[0; 64]; 4];
+    let mut luma_8x8_levels: [[i32; 64]; 4] = [[0; 64]; 4];
     let mut luma_dc_levels = [0_i32; 16];
     let mut chroma_dc_u = [0_i32; 4];
     let mut chroma_dc_v = [0_i32; 4];
@@ -1131,13 +1358,45 @@ fn decode_mb_cabac(
     let has_residual = cbp_luma != 0 || cbp_chroma != 0 || shape == MbShape::Intra16;
     if has_residual {
         decode_residuals_cabac(
-            w, st, slice_id, mb_x, mb_y, shape, cbp_luma, cbp_chroma, is_intra, transform8_mb,
-            &mut luma_levels, &mut luma8_levels, &mut luma_dc_levels, &mut chroma_dc_u, &mut chroma_dc_v, &mut chroma_ac_arr,
+            w,
+            st,
+            slice_id,
+            mb_x,
+            mb_y,
+            shape,
+            cbp_luma,
+            cbp_chroma,
+            is_intra,
+            transform8_mb,
+            &mut luma_levels,
+            &mut luma_8x8_levels,
+            &mut luma_dc_levels,
+            &mut chroma_dc_u,
+            &mut chroma_dc_v,
+            &mut chroma_ac_arr,
         )?;
     }
     crate::cavlc_dec::reconstruct_mb_cavlc(
-        pic, dpb, st, ctx, pps, scaling, slice_id, mb_x, mb_y, shape == MbShape::Intra16, transform8_mb, qp, qp_c, qp_c1,
-        &luma_levels, &luma8_levels, &luma_dc_levels, &chroma_dc_u, &chroma_dc_v, &chroma_ac_arr,
+        pic,
+        dpb,
+        st,
+        ctx,
+        pps,
+        scaling,
+        slice_id,
+        mb_x,
+        mb_y,
+        shape == MbShape::Intra16,
+        transform8_mb,
+        qp,
+        qp_chroma_b,
+        qp_chroma_r,
+        &luma_levels,
+        &luma_8x8_levels,
+        &luma_dc_levels,
+        &chroma_dc_u,
+        &chroma_dc_v,
+        &chroma_ac_arr,
     );
     if is_intra {
         st.mark_mb_coded(mb_x, mb_y);
@@ -1146,10 +1405,16 @@ fn decode_mb_cabac(
 }
 
 fn apply_intra_type(mt: u32, mode: &mut i32, cbp: &mut u8) {
-    if mt >= 1 && mt <= 24 {
+    if (1..=24).contains(&mt) {
         let v = (mt - 1) as usize;
-        *mode = (v % 4) as i32;
-        *cbp = [0, 0, 0, 0, 16, 16, 16, 16, 32, 32, 32, 32, 15, 15, 15, 15, 31, 31, 31, 31, 47, 47, 47, 47][v] as u8;
+        *mode = i32::try_from(v % 4).unwrap_or(0);
+        *cbp = u8::try_from(
+            [
+                0, 0, 0, 0, 16, 16, 16, 16, 32, 32, 32, 32, 15, 15, 15, 15, 31, 31, 31, 31, 47, 47,
+                47, 47,
+            ][v],
+        )
+        .unwrap_or(0);
     }
 }
 
@@ -1164,7 +1429,15 @@ fn intra_shape(mt: u32) -> MbShape {
 }
 
 fn inter_partitions(shape: MbShape, mb_type_val: u32) -> Vec<Partition> {
-    let p = |bx: i32, by: i32, bw: i32, bh: i32, l0: bool, l1: bool| Partition { bx, by, bw, bh, use_l0: l0, use_l1: l1, direct: false };
+    let p = |bx: i32, by: i32, bw: i32, bh: i32, l0: bool, l1: bool| Partition {
+        bx,
+        by,
+        bw,
+        bh,
+        use_l0: l0,
+        use_l1: l1,
+        direct: false,
+    };
     match shape {
         MbShape::Inter16 => {
             if mb_type_val == 2 {
@@ -1193,7 +1466,15 @@ fn b_shape_of(mt: u32) -> MbShape {
 fn b_partitions_of(mt: u32) -> Vec<Partition> {
     // Delegate to the spec table used by the CAVLC path through a local
     // replica (mb_type values 1..=21).
-    let p = |bx: i32, by: i32, bw: i32, bh: i32, l0: bool, l1: bool| Partition { bx, by, bw, bh, use_l0: l0, use_l1: l1, direct: false };
+    let p = |bx: i32, by: i32, bw: i32, bh: i32, l0: bool, l1: bool| Partition {
+        bx,
+        by,
+        bw,
+        bh,
+        use_l0: l0,
+        use_l1: l1,
+        direct: false,
+    };
     match mt {
         1 => vec![p(0, 0, 4, 4, true, false)],
         2 => vec![p(0, 0, 4, 4, false, true)],
@@ -1225,13 +1506,19 @@ fn decode_intra4_mode_cabac(w: &mut CabacWrap<'_>, pred_mode: i32) -> i32 {
         return pred_mode;
     }
     let mut mode = 0_i32;
-    mode += w.bin(69) as i32;
-    mode += 2 * w.bin(69) as i32;
-    mode += 4 * w.bin(69) as i32;
+    mode += w.bin(69).cast_signed();
+    mode += 2 * w.bin(69).cast_signed();
+    mode += 4 * w.bin(69).cast_signed();
     mode + i32::from(mode >= pred_mode)
 }
 
-fn decode_chroma_mode_cabac(w: &mut CabacWrap<'_>, st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32) -> i32 {
+fn decode_chroma_mode_cabac(
+    w: &mut CabacWrap<'_>,
+    st: &MbState,
+    slice_id: u32,
+    mb_x: i32,
+    mb_y: i32,
+) -> i32 {
     let mut ctx = 0_usize;
     let nz_mode = |mx: i32, my: i32| -> bool {
         match st.mb_available(mx, my, slice_id) {
@@ -1251,11 +1538,7 @@ fn decode_chroma_mode_cabac(w: &mut CabacWrap<'_>, st: &MbState, slice_id: u32, 
     if w.bin(67) == 0 {
         return 1;
     }
-    if w.bin(67) == 0 {
-        2
-    } else {
-        3
-    }
+    if w.bin(67) == 0 { 2 } else { 3 }
 }
 
 fn decode_cbp_luma_cabac(w: &mut CabacWrap<'_>, left_cbp: u32, top_cbp: u32) -> u8 {
@@ -1272,7 +1555,8 @@ fn decode_cbp_luma_cabac(w: &mut CabacWrap<'_>, left_cbp: u32, top_cbp: u32) -> 
 }
 
 fn partition_ref_of(st: &MbState, mb_x: i32, mb_y: i32, part: &Partition, list: List) -> i32 {
-    let idx = st.w4() * (mb_y * 4 + part.by) as usize + (mb_x * 4 + part.bx) as usize;
+    let idx = st.w4() * (mb_y * 4 + part.by).cast_unsigned() as usize
+        + (mb_x * 4 + part.bx).cast_unsigned() as usize;
     let r = match list {
         List::L0 => st.ref_l0[idx],
         List::L1 => st.ref_l1[idx],
@@ -1280,7 +1564,15 @@ fn partition_ref_of(st: &MbState, mb_x: i32, mb_y: i32, part: &Partition, list: 
     i32::from(r.max(0))
 }
 
-fn amvd_of(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx: i32, by: i32, list: List) -> (i32, i32) {
+fn amvd_of(
+    st: &MbState,
+    slice_id: u32,
+    mb_x: i32,
+    mb_y: i32,
+    bx: i32,
+    by: i32,
+    list: List,
+) -> (i32, i32) {
     // Spec §9.3.3.1.3: neighbour |mvd| sums count only inter neighbours in
     // the same slice (already decoded); intra/unavailable contribute 0.
     let get = |gx: i32, gy: i32| -> (i32, i32) {
@@ -1301,14 +1593,20 @@ fn amvd_of(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx: i32, by: i32, 
                 if st.ref_l0[idx] < 0 {
                     (0, 0)
                 } else {
-                    (i32::from(st.mvd_abs_l0[idx].0), i32::from(st.mvd_abs_l0[idx].1))
+                    (
+                        i32::from(st.mvd_abs_l0[idx].0),
+                        i32::from(st.mvd_abs_l0[idx].1),
+                    )
                 }
             }
             List::L1 => {
                 if st.ref_l1[idx] < 0 {
                     (0, 0)
                 } else {
-                    (i32::from(st.mvd_abs_l1[idx].0), i32::from(st.mvd_abs_l1[idx].1))
+                    (
+                        i32::from(st.mvd_abs_l1[idx].0),
+                        i32::from(st.mvd_abs_l1[idx].1),
+                    )
                 }
             }
         }
@@ -1318,6 +1616,10 @@ fn amvd_of(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx: i32, by: i32, 
     (ax + bxv, ay + byv)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+)]
 fn decode_direct_partition_cabac(
     st: &mut MbState,
     ctx: &SliceCtx,
@@ -1332,6 +1634,10 @@ fn decode_direct_partition_cabac(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+)]
 fn decode_residuals_cabac(
     w: &mut CabacWrap<'_>,
     st: &mut MbState,
@@ -1344,41 +1650,39 @@ fn decode_residuals_cabac(
     unavail_nz: bool,
     transform8_mb: bool,
     luma_levels: &mut [[i32; 16]; 16],
-    luma8_levels: &mut [[i32; 64]; 4],
+    luma_8x8_levels: &mut [[i32; 64]; 4],
     luma_dc_levels: &mut [i32; 16],
     chroma_dc_u: &mut [i32; 4],
     chroma_dc_v: &mut [i32; 4],
     chroma_ac_levels: &mut [[i32; 16]; 8],
 ) -> Res<()> {
-    let mb_idx = mb_y as usize * st.mb_w + mb_x as usize;
+    let mb_idx = (mb_y).cast_unsigned() as usize * st.mb_w + (mb_x).cast_unsigned() as usize;
     let data = w.data;
-    fn nz4(st: &MbState, slice_id: u32, gx: i32, gy: i32, unavail_nz: bool) -> bool {
-        // Unavailable neighbours count as non-zero (64) only for intra
-        // macroblocks in CABAC; inter macroblocks treat them as zero.
-        let Some(mb) = st.mb_index(gx.div_euclid(4), gy.div_euclid(4)) else {
-            return unavail_nz;
-        };
-        if st.mb_slice[mb] != slice_id {
-            return unavail_nz;
-        }
-        match st.block4_index(gx, gy) {
-            Some(idx) => st.nz_luma4[idx] > 0,
-            None => unavail_nz,
-        }
-    }
     if shape == MbShape::Intra16 {
         // DC block (cat 0).
-        let nza = st.mb_available(mb_x - 1, mb_y, slice_id).map_or(unavail_nz, |i| st.nz_luma_dc[i] > 0);
-        let nzb = st.mb_available(mb_x, mb_y - 1, slice_id).map_or(unavail_nz, |i| st.nz_luma_dc[i] > 0);
-        let (blk, total) = decode_residual_block_cabac(w.cab, data, 0, 16, &ZIGZAG4, cbf_ctx_for(0, nza, nzb))?;
+        let nza = st
+            .mb_available(mb_x - 1, mb_y, slice_id)
+            .map_or(unavail_nz, |i| st.nz_luma_dc[i] > 0);
+        let nzb = st
+            .mb_available(mb_x, mb_y - 1, slice_id)
+            .map_or(unavail_nz, |i| st.nz_luma_dc[i] > 0);
+        let (blk, total) =
+            decode_residual_block_cabac(w.cab, data, 0, 16, &ZIGZAG4, cbf_ctx_for(0, nza, nzb))?;
         luma_dc_levels.copy_from_slice(&blk[..16]);
         st.nz_luma_dc[mb_idx] = u8::try_from(total).unwrap_or(255);
         if cbp_luma != 0 {
             for &(bx, by) in &crate::mb::BLOCK4_ORDER {
-                let i = (by * 4 + bx) as usize;
+                let i = (by * 4 + bx).cast_unsigned() as usize;
                 let nza = ac_nz(st, slice_id, mb_x, mb_y, bx - 1, by, unavail_nz);
                 let nzb = ac_nz(st, slice_id, mb_x, mb_y, bx, by - 1, unavail_nz);
-                let (blk, total) = decode_residual_block_cabac(w.cab, data, 1, 15, &ZIGZAG4[1..], cbf_ctx_for(1, nza, nzb))?;
+                let (blk, total) = decode_residual_block_cabac(
+                    w.cab,
+                    data,
+                    1,
+                    15,
+                    &ZIGZAG4[1..],
+                    cbf_ctx_for(1, nza, nzb),
+                )?;
                 luma_levels[i].copy_from_slice(&blk[..16]);
                 let idx = st.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0);
                 st.nz_luma4[idx] = u8::try_from(total).unwrap_or(255);
@@ -1386,23 +1690,34 @@ fn decode_residuals_cabac(
             }
         }
     } else if transform8_mb {
-        for q in 0..4_usize {
+        for (q, levels8) in luma_8x8_levels.iter_mut().enumerate() {
             if cbp_luma & (1 << q) == 0 {
                 continue;
             }
-            let (qx, qy) = ((q % 2) as i32, (q / 2) as i32);
+            let (qx, qy) = (
+                i32::try_from(q % 2).unwrap_or(0),
+                i32::try_from(q / 2).unwrap_or(0),
+            );
             let nza = nz8_of(st, slice_id, mb_x, mb_y, qx * 2 - 1, qy * 2, unavail_nz);
             let nzb = nz8_of(st, slice_id, mb_x, mb_y, qx * 2, qy * 2 - 1, unavail_nz);
-            let (blk, total) = decode_residual_block_cabac(w.cab, data, 5, 64, &ZIGZAG8_FRAME, cbf_ctx_for(5, nza, nzb))?;
-            luma8_levels[q].copy_from_slice(&blk);
-            for (i, &v) in blk.iter().enumerate() {
-                let _ = v;
-                let _ = i;
-            }
+            let (blk, total) = decode_residual_block_cabac(
+                w.cab,
+                data,
+                5,
+                64,
+                &ZIGZAG8_FRAME,
+                cbf_ctx_for(5, nza, nzb),
+            )?;
+            levels8.copy_from_slice(&blk);
             // nz per 4x4 quadrant = total (matches reference accounting
             // used for later CBF contexts of neighbouring blocks).
             for sub in 0..4_usize {
-                let idx = st.block4_index(mb_x * 4 + qx * 2 + (sub % 2) as i32, mb_y * 4 + qy * 2 + (sub / 2) as i32).unwrap_or(0);
+                let idx = st
+                    .block4_index(
+                        mb_x * 4 + qx * 2 + i32::try_from(sub % 2).unwrap_or(0),
+                        mb_y * 4 + qy * 2 + i32::try_from(sub / 2).unwrap_or(0),
+                    )
+                    .unwrap_or(0);
                 st.nz_luma4[idx] = u8::try_from(total).unwrap_or(255);
             }
         }
@@ -1411,10 +1726,17 @@ fn decode_residuals_cabac(
             if cbp_luma & (1 << (qi / 4)) == 0 {
                 continue;
             }
-            let i = (by * 4 + bx) as usize;
+            let i = (by * 4 + bx).cast_unsigned() as usize;
             let nza = nz4(st, slice_id, mb_x * 4 + bx - 1, mb_y * 4 + by, unavail_nz);
             let nzb = nz4(st, slice_id, mb_x * 4 + bx, mb_y * 4 + by - 1, unavail_nz);
-            let (blk, total) = decode_residual_block_cabac(w.cab, data, 2, 16, &ZIGZAG4, cbf_ctx_for(2, nza, nzb))?;
+            let (blk, total) = decode_residual_block_cabac(
+                w.cab,
+                data,
+                2,
+                16,
+                &ZIGZAG4,
+                cbf_ctx_for(2, nza, nzb),
+            )?;
             luma_levels[i].copy_from_slice(&blk[..16]);
             let idx = st.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0);
             st.nz_luma4[idx] = u8::try_from(total).unwrap_or(255);
@@ -1425,16 +1747,21 @@ fn decode_residuals_cabac(
         for comp in 0..2_usize {
             let (nza, nzb) = if comp == 0 {
                 (
-                    st.mb_available(mb_x - 1, mb_y, slice_id).map_or(unavail_nz, |i| st.nz_chroma_dc_u[i] > 0),
-                    st.mb_available(mb_x, mb_y - 1, slice_id).map_or(unavail_nz, |i| st.nz_chroma_dc_u[i] > 0),
+                    st.mb_available(mb_x - 1, mb_y, slice_id)
+                        .map_or(unavail_nz, |i| st.nz_chroma_dc_u[i] > 0),
+                    st.mb_available(mb_x, mb_y - 1, slice_id)
+                        .map_or(unavail_nz, |i| st.nz_chroma_dc_u[i] > 0),
                 )
             } else {
                 (
-                    st.mb_available(mb_x - 1, mb_y, slice_id).map_or(unavail_nz, |i| st.nz_chroma_dc_v[i] > 0),
-                    st.mb_available(mb_x, mb_y - 1, slice_id).map_or(unavail_nz, |i| st.nz_chroma_dc_v[i] > 0),
+                    st.mb_available(mb_x - 1, mb_y, slice_id)
+                        .map_or(unavail_nz, |i| st.nz_chroma_dc_v[i] > 0),
+                    st.mb_available(mb_x, mb_y - 1, slice_id)
+                        .map_or(unavail_nz, |i| st.nz_chroma_dc_v[i] > 0),
                 )
             };
-            let (blk, total) = decode_residual_block_cabac(w.cab, data, 3, 4, &scan_dc, cbf_ctx_for(3, nza, nzb))?;
+            let (blk, total) =
+                decode_residual_block_cabac(w.cab, data, 3, 4, &scan_dc, cbf_ctx_for(3, nza, nzb))?;
             if comp == 0 {
                 chroma_dc_u.copy_from_slice(&blk[..4]);
                 st.nz_chroma_dc_u[mb_idx] = u8::try_from(total).unwrap_or(255);
@@ -1446,11 +1773,23 @@ fn decode_residuals_cabac(
         if cbp_chroma == 2 {
             for comp in 0..2_usize {
                 for bi in 0..4_usize {
-                    let (cx, cy) = ((bi % 2) as i32, (bi / 2) as i32);
-                    let (nza, nzb) = chroma_ac_neighbours(st, slice_id, mb_x, mb_y, comp, cx, cy, unavail_nz);
-                    let (blk, total) = decode_residual_block_cabac(w.cab, data, 4, 15, &ZIGZAG4[1..], cbf_ctx_for(4, nza, nzb))?;
+                    let (cx, cy) = (
+                        i32::try_from(bi % 2).unwrap_or(0),
+                        i32::try_from(bi / 2).unwrap_or(0),
+                    );
+                    let (nza, nzb) =
+                        chroma_ac_neighbours(st, slice_id, mb_x, mb_y, comp, cx, cy, unavail_nz);
+                    let (blk, total) = decode_residual_block_cabac(
+                        w.cab,
+                        data,
+                        4,
+                        15,
+                        &ZIGZAG4[1..],
+                        cbf_ctx_for(4, nza, nzb),
+                    )?;
                     chroma_ac_levels[comp * 4 + bi].copy_from_slice(&blk[..16]);
-                    st.nz_chroma_ac[mb_idx * 8 + comp * 4 + bi] = u8::try_from(total).unwrap_or(255);
+                    st.nz_chroma_ac[mb_idx * 8 + comp * 4 + bi] =
+                        u8::try_from(total).unwrap_or(255);
                 }
             }
         }
@@ -1458,7 +1797,15 @@ fn decode_residuals_cabac(
     Ok(())
 }
 
-fn ac_nz(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx: i32, by: i32, unavail_nz: bool) -> bool {
+fn ac_nz(
+    st: &MbState,
+    slice_id: u32,
+    mb_x: i32,
+    mb_y: i32,
+    bx: i32,
+    by: i32,
+    unavail_nz: bool,
+) -> bool {
     let gx = mb_x * 4 + bx;
     let gy = mb_y * 4 + by;
     let Some(mb) = st.mb_index(gx.div_euclid(4), gy.div_euclid(4)) else {
@@ -1473,7 +1820,15 @@ fn ac_nz(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx: i32, by: i32, un
     }
 }
 
-fn nz8_of(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx4: i32, by4: i32, unavail_nz: bool) -> bool {
+fn nz8_of(
+    st: &MbState,
+    slice_id: u32,
+    mb_x: i32,
+    mb_y: i32,
+    bx4: i32,
+    by4: i32,
+    unavail_nz: bool,
+) -> bool {
     // Neighbouring 8x8 block (given its top-left 4x4 coords of the edge
     // quadrant) has any non-zero coefficient.
     let gx = mb_x * 4 + bx4;
@@ -1488,17 +1843,30 @@ fn nz8_of(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, bx4: i32, by4: i32,
     let (ox, oy) = (gx.div_euclid(2) * 2, gy.div_euclid(2) * 2);
     for dy in 0..2 {
         for dx in 0..2 {
-            if let Some(idx) = st.block4_index(ox + dx, oy + dy) {
-                if st.nz_luma4[idx] > 0 {
-                    return true;
-                }
+            if let Some(idx) = st.block4_index(ox + dx, oy + dy)
+                && st.nz_luma4[idx] > 0
+            {
+                return true;
             }
         }
     }
     false
 }
 
-fn chroma_ac_neighbours(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, comp: usize, cx: i32, cy: i32, unavail_nz: bool) -> (bool, bool) {
+#[allow(
+    clippy::too_many_arguments,
+    reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+)]
+fn chroma_ac_neighbours(
+    st: &MbState,
+    slice_id: u32,
+    mb_x: i32,
+    mb_y: i32,
+    comp: usize,
+    cx: i32,
+    cy: i32,
+    unavail_nz: bool,
+) -> (bool, bool) {
     let get = |mx: i32, my: i32, ccx: usize, ccy: usize| -> bool {
         match st.mb_available(mx, my, slice_id) {
             Some(idx) => st.nz_chroma_ac[idx * 8 + comp * 4 + ccy * 2 + ccx] > 0,
@@ -1506,14 +1874,24 @@ fn chroma_ac_neighbours(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32, comp:
         }
     };
     let nza = if cx > 0 {
-        get(mb_x, mb_y, (cx - 1) as usize, cy as usize)
+        get(
+            mb_x,
+            mb_y,
+            (cx - 1).cast_unsigned() as usize,
+            (cy).cast_unsigned() as usize,
+        )
     } else {
-        get(mb_x - 1, mb_y, 1, cy as usize)
+        get(mb_x - 1, mb_y, 1, (cy).cast_unsigned() as usize)
     };
     let nzb = if cy > 0 {
-        get(mb_x, mb_y, cx as usize, (cy - 1) as usize)
+        get(
+            mb_x,
+            mb_y,
+            (cx).cast_unsigned() as usize,
+            (cy - 1).cast_unsigned() as usize,
+        )
     } else {
-        get(mb_x, mb_y - 1, cx as usize, 1)
+        get(mb_x, mb_y - 1, (cx).cast_unsigned() as usize, 1)
     };
     (nza, nzb)
 }

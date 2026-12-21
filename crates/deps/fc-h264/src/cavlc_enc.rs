@@ -10,8 +10,8 @@
 use crate::bitstream::BitWriter;
 use crate::tables::{
     CAVLC_CHROMA_DC_END_BITS, CAVLC_CHROMA_DC_END_LEN, CAVLC_CHROMA_DC_TOKEN_BITS,
-    CAVLC_CHROMA_DC_TOKEN_LEN, CAVLC_END_BITS, CAVLC_END_BITS_ROWS, CAVLC_END_LEN,
-    CAVLC_END_LEN_ROWS, CAVLC_RUN_BITS, CAVLC_RUN_LEN, CAVLC_TOKEN_BITS, CAVLC_TOKEN_LEN,
+    CAVLC_CHROMA_DC_TOKEN_LEN, CAVLC_END_BITS, CAVLC_END_LEN, CAVLC_END_LEN_ROWS, CAVLC_RUN_BITS,
+    CAVLC_RUN_LEN, CAVLC_TOKEN_BITS, CAVLC_TOKEN_LEN,
 };
 
 const SUFFIX_LIMITS: [i32; 7] = [0, 3, 6, 12, 24, 48, i32::MAX];
@@ -40,9 +40,9 @@ fn find_codeword(lens: &[u8], bits: &[u8], symbol: usize) -> (u8, u8) {
 /// +1→0, −1→1, +2→2, −2→3, …
 pub(crate) const fn code_of_level(level: i32) -> u32 {
     if level > 0 {
-        (2 * (level - 1)) as u32
+        (2 * (level - 1)).cast_unsigned()
     } else {
-        (2 * (-level) - 1) as u32
+        (2 * (-level) - 1).cast_unsigned()
     }
 }
 
@@ -56,7 +56,7 @@ fn write_unary(w: &mut BitWriter, zeros: u32) {
 /// Write a non-first level with the given suffix length.
 fn write_level(w: &mut BitWriter, level: i32, suffix_len: u32) {
     let code = code_of_level(level);
-    if u32::from(code >> suffix_len) < 15 {
+    if (code >> suffix_len) < 15 {
         write_unary(w, code >> suffix_len);
         if suffix_len > 0 {
             w.write_bits(code & ((1_u32 << suffix_len) - 1), suffix_len);
@@ -91,7 +91,7 @@ fn write_level(w: &mut BitWriter, level: i32, suffix_len: u32) {
 
 /// Write the first non-trailing level.
 fn write_first_level(w: &mut BitWriter, level: i32, total: u32, trailing: u32) {
-    let sl0: u32 = if total > 10 && trailing < 3 { 1 } else { 0 };
+    let sl0: u32 = u32::from(total > 10 && trailing < 3);
     let mut code = code_of_level(level);
     if trailing < 3 {
         code = code.saturating_sub(2);
@@ -154,7 +154,7 @@ pub(crate) fn encode_block(
             nz.push((i, v));
         }
     }
-    let total = nz.len() as u32;
+    let total = u32::try_from(nz.len()).unwrap_or(0);
     // Trailing ones: leading entries of the reversed (decode-order) list
     // with |level| == 1, at most 3.
     let mut trailing: u32 = 0;
@@ -184,25 +184,27 @@ pub(crate) fn encode_block(
     }
     // Decode order = reverse scan order.
     let rev: Vec<(usize, i32)> = nz.iter().rev().copied().collect();
-    for i in 0..trailing as usize {
-        w.write_bit(if rev[i].1 < 0 { 1 } else { 0 });
+    for entry in &rev[..trailing as usize] {
+        w.write_bit(u32::from(entry.1 < 0));
     }
     if trailing < total {
         write_first_level(w, rev[trailing as usize].1, total, trailing);
-        let mut suffix_len: u32 = if total > 10 && trailing < 3 { 1 } else { 0 };
+        let mut suffix_len: u32 = u32::from(total > 10 && trailing < 3);
         suffix_len = suffix_len.max(1);
-        if rev[trailing as usize].1.unsigned_abs() > SUFFIX_LIMITS[suffix_len.min(6) as usize] as u32 {
+        if rev[trailing as usize].1.unsigned_abs()
+            > SUFFIX_LIMITS[suffix_len.min(6) as usize].cast_unsigned()
+        {
             suffix_len = suffix_len.saturating_add(1).min(6);
         }
-        for i in (trailing as usize + 1)..rev.len() {
-            write_level(w, rev[i].1, suffix_len);
-            if rev[i].1.unsigned_abs() > SUFFIX_LIMITS[suffix_len.min(6) as usize] as u32 {
+        for entry in &rev[(trailing as usize + 1)..] {
+            write_level(w, entry.1, suffix_len);
+            if entry.1.unsigned_abs() > SUFFIX_LIMITS[suffix_len.min(6) as usize].cast_unsigned() {
                 suffix_len = suffix_len.saturating_add(1).min(6);
             }
         }
     }
     // total_zeros
-    let first_pos = rev[0].0 as u32;
+    let first_pos = u32::try_from(rev[0].0).unwrap_or(0);
     let zeros_left = first_pos + 1 - total;
     if total as usize != max_coeff {
         if chroma_dc {
@@ -215,21 +217,24 @@ pub(crate) fn encode_block(
             );
         } else {
             let row = (total - 1) as usize;
-            let off: usize = CAVLC_END_LEN_ROWS[..row].iter().map(|&v| usize::from(v)).sum();
+            let off: usize = CAVLC_END_LEN_ROWS[..row]
+                .iter()
+                .map(|&v| usize::from(v))
+                .sum();
             let idx = off + zeros_left as usize;
             write_codeword(w, CAVLC_END_LEN[idx], CAVLC_END_BITS[idx]);
         }
     }
     // run_before for remaining coefficients.
     let mut zeros_remaining = zeros_left;
-    let mut prev_pos = first_pos as i32;
+    let mut prev_pos = first_pos.cast_signed();
     for &(pos, _level) in rev.iter().skip(1) {
         if zeros_remaining > 0 {
-            let run = (prev_pos - pos as i32 - 1) as u32;
+            let run = (prev_pos - i32::try_from(pos).unwrap_or(0) - 1).cast_unsigned();
             write_run(w, zeros_remaining, run);
             zeros_remaining = zeros_remaining.saturating_sub(run);
         }
-        prev_pos = pos as i32;
+        prev_pos = i32::try_from(pos).unwrap_or(0);
     }
     total
 }
@@ -264,7 +269,7 @@ pub(crate) fn forward_transform4(input: &[i32; 16]) -> [i32; 16] {
         tmp[b] = a + bb + c + d;
         tmp[b + 1] = 2 * a + bb - c - 2 * d;
         tmp[b + 2] = a - bb - c + d;
-        tmp[b + 3] = a - 2 * bb + c - d;
+        tmp[b + 3] = a - 2 * bb + 2 * c - d;
     }
     let mut out = [0_i32; 16];
     // Columns.
@@ -273,7 +278,7 @@ pub(crate) fn forward_transform4(input: &[i32; 16]) -> [i32; 16] {
         out[x] = a + bb + c + d;
         out[x + 4] = 2 * a + bb - c - 2 * d;
         out[x + 8] = a - bb - c + d;
-        out[x + 12] = a - 2 * bb + c - d;
+        out[x + 12] = a - 2 * bb + 2 * c - d;
     }
     out
 }
@@ -287,8 +292,12 @@ pub(crate) fn quantize4(coeff: &[i32; 16], qp: i32, scaling: &[u8; 16]) -> [i32;
     let shift = qp.div_euclid(6);
     let mut out = [0_i32; 16];
     for i in 0..16 {
-        let d = crate::mb::level_scale4(qp, i) * i32::from(scaling[i]) << shift;
-        let v = coeff[i] * 4;
+        let d = (crate::mb::level_scale4(qp, i) * i32::from(scaling[i])) << shift;
+        // Level = round(coeff * 64 / d): the forward/inverse 4x4 pair has
+        // a uniform gain product of 16 per position, and one dequantized
+        // level step is d/1024 pixels, so coeff*64/d levels reconstructs
+        // the coefficient magnitude through dequant4 + idct4.
+        let v = coeff[i] * 64;
         let q = if v >= 0 {
             (v + (d >> 1)) / d
         } else {

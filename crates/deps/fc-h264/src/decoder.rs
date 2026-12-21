@@ -2,36 +2,29 @@
 //! headers, picture assembly, DPB management (spec §7.3/§8.2/§8.4).
 
 use crate::DecodeError;
+use crate::YuvFrame;
 use crate::bitstream::{BitReader, rbsp_from_nal, split_annex_b};
 use crate::cavlc_dec::{CavlcSliceState, decode_mb_cavlc};
-use crate::mb::{List, MbState, SliceCtx, SliceKind, deblock_picture};
+use crate::mb::{MbState, SliceCtx, SliceKind};
 use crate::params::{PicParams, SeqParams};
 use crate::pic::{Picture, PocState, RefEntry, default_ref_lists};
-use crate::tables::CHROMA_QP8;
-use crate::YuvFrame;
 
 type Res<T> = Result<T, DecodeError>;
 
 #[derive(Debug, Clone)]
 struct SliceHeader {
     first_mb: u32,
-    slice_type_raw: u32,
     kind: SliceKind,
     pps_id: u32,
     frame_num: u32,
     idr: bool,
-    idr_pic_id: u32,
-    poc_lsb: u32,
-    delta_poc_bottom: i32,
-    delta_poc0: i32,
     nal_ref_idc: u32,
-    redundant_pic_cnt_present: bool,
     direct_spatial: bool,
     num_ref_l0_override: Option<u32>,
     num_ref_l1_override: Option<u32>,
     modifications_l0: Vec<(u32, u32)>,
     modifications_l1: Vec<(u32, u32)>,
-    /// dec_ref_pic_marking
+    /// `dec_ref_pic_marking`
     marking: Marking,
     cabac_init_idc: u32,
     slice_qp_delta: i32,
@@ -61,7 +54,6 @@ pub struct Decoder {
     pps_sps: Vec<Option<usize>>,
     dpb: Vec<Picture>,
     poc_state: PocState,
-    prev_ref_frame_num: u32,
     cur: Option<CurPicture>,
     cur_state: Option<MbState>,
     slice_counter: u32,
@@ -72,35 +64,40 @@ struct CurPicture {
     frame_num: u32,
     poc: i32,
     idr: bool,
-    is_ref: bool,
     slices: u32,
     mb_decoded: u32,
     header: SliceHeader,
-    sps_id: usize,
 }
 
 impl Decoder {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// POC of the most recently completed picture (for caller reordering).
+    #[must_use]
     pub fn last_poc(&self) -> i32 {
         self.poc_state.prev_poc
     }
 
     /// Decode one access unit; returns the frame if a picture completed.
+    ///
+    /// # Errors
+    /// Returns a [`DecodeError`] when the bitstream is truncated, misses a
+    /// required parameter set, uses an unsupported feature, or violates a
+    /// bitstream invariant.
     pub fn decode(&mut self, annex_b: &[u8]) -> Res<Option<YuvFrame>> {
         let mut output: Option<YuvFrame> = None;
         for nal in split_annex_b(annex_b) {
-            if let Some(frame) = self.decode_nal(&nal.header, nal.payload)? {
+            if let Some(frame) = self.decode_nal(nal.header, nal.payload)? {
                 output = Some(frame);
             }
         }
         Ok(output)
     }
 
-    fn decode_nal(&mut self, header: &u8, payload: &[u8]) -> Res<Option<YuvFrame>> {
+    fn decode_nal(&mut self, header: u8, payload: &[u8]) -> Res<Option<YuvFrame>> {
         let kind = u32::from(header & 0x1F);
         let nal_ref_idc = u32::from((header >> 5) & 0x3);
         match kind {
@@ -138,14 +135,19 @@ impl Decoder {
                 self.pps_sps[id] = Some(sps_id);
                 Ok(None)
             }
-            9 => Ok(None), // AUD
-            6 => Ok(None), // SEI ignored
+            // AUD
+            // SEI ignored
             1 | 5 => self.decode_slice(kind == 5, nal_ref_idc, payload),
             _ => Ok(None),
         }
     }
 
-    fn decode_slice(&mut self, idr: bool, nal_ref_idc: u32, payload: &[u8]) -> Res<Option<YuvFrame>> {
+    fn decode_slice(
+        &mut self,
+        idr: bool,
+        nal_ref_idc: u32,
+        payload: &[u8],
+    ) -> Res<Option<YuvFrame>> {
         let rbsp = rbsp_from_nal(payload);
         let mut r = BitReader::new(&rbsp);
         let header = self.parse_slice_header(&mut r, idr, nal_ref_idc, &rbsp)?;
@@ -154,7 +156,9 @@ impl Decoder {
             None => false,
             Some(cur) => {
                 header.first_mb == 0
-                    && (cur.frame_num != header.frame_num || cur.poc != header.poc || cur.idr != header.idr)
+                    && (cur.frame_num != header.frame_num
+                        || cur.poc != header.poc
+                        || cur.idr != header.idr)
             }
         };
         let mut flushed: Option<YuvFrame> = None;
@@ -183,21 +187,23 @@ impl Decoder {
                 frame_num: header.frame_num,
                 poc: header.poc,
                 idr: header.idr,
-                is_ref: nal_ref_idc != 0,
                 slices: 0,
                 mb_decoded: 0,
                 header: header.clone(),
-                sps_id: sps_idx,
             });
             self.cur_state = Some(st);
         }
-        let frame = self.decode_slice_data(&mut r, header)?;
+        let frame = self.decode_slice_data(&mut r, &header)?;
         if let Some(f) = frame {
             return Ok(Some(f));
         }
         Ok(flushed)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+    )]
     fn parse_slice_header(
         &mut self,
         r: &mut BitReader<'_>,
@@ -223,7 +229,9 @@ impl Decoder {
             }
         }
         let _ = field_pic;
-        let idr_pic_id = if idr { r.ue()? } else { 0 };
+        if idr {
+            let _idr_pic_id = r.ue()?;
+        }
         let mut poc_lsb = 0_u32;
         let mut delta_poc_bottom = 0_i32;
         let mut delta_poc0 = 0_i32;
@@ -234,12 +242,10 @@ impl Decoder {
                     delta_poc_bottom = r.se()?;
                 }
             }
-            1 => {
-                if !sps.delta_pic_order_always_zero {
-                    delta_poc0 = r.se()?;
-                    if pps.bottom_field_poc_present {
-                        delta_poc_bottom = r.se()?;
-                    }
+            1 if !sps.delta_pic_order_always_zero => {
+                delta_poc0 = r.se()?;
+                if pps.bottom_field_poc_present {
+                    delta_poc_bottom = r.se()?;
                 }
             }
             _ => {}
@@ -252,12 +258,10 @@ impl Decoder {
             direct_spatial = r.read_bit()? == 1;
         }
         let (mut num_l0_ovr, mut num_l1_ovr) = (None, None);
-        if matches!(kind, SliceKind::P | SliceKind::B) {
-            if r.read_bit()? == 1 {
-                num_l0_ovr = Some(r.ue()?.saturating_add(1));
-                if kind == SliceKind::B {
-                    num_l1_ovr = Some(r.ue()?.saturating_add(1));
-                }
+        if matches!(kind, SliceKind::P | SliceKind::B) && r.read_bit()? == 1 {
+            num_l0_ovr = Some(r.ue()?.saturating_add(1));
+            if kind == SliceKind::B {
+                num_l1_ovr = Some(r.ue()?.saturating_add(1));
             }
         }
         // Reference picture list modification.
@@ -268,7 +272,7 @@ impl Decoder {
                 loop {
                     let idc = r.ue()?;
                     match idc {
-                        0 | 1 | 2 => {
+                        0..=2 => {
                             let v = r.ue()?;
                             mods0.push((idc, v));
                         }
@@ -280,7 +284,7 @@ impl Decoder {
                 loop {
                     let idc = r.ue()?;
                     match idc {
-                        0 | 1 | 2 => {
+                        0..=2 => {
                             let v = r.ue()?;
                             mods1.push((idc, v));
                         }
@@ -290,7 +294,9 @@ impl Decoder {
             }
         }
         // Weighted prediction table.
-        let (wt0, wt1) = if (kind == SliceKind::P && pps.weighted_pred) || (kind == SliceKind::B && pps.weighted_bipred_idc == 1) {
+        let (wt0, wt1) = if (kind == SliceKind::P && pps.weighted_pred)
+            || (kind == SliceKind::B && pps.weighted_bipred_idc == 1)
+        {
             let luma_log2wd = r.ue()?;
             let chroma_log2wd = r.ue()?;
             let n0 = num_l0_ovr.unwrap_or(pps.num_ref_l0_default) as usize;
@@ -326,11 +332,7 @@ impl Decoder {
                     let op = r.ue()?;
                     match op {
                         0 => break,
-                        1 => {
-                            let a = r.ue()?;
-                            marking.commands.push((op, a, 0));
-                        }
-                        2 | 6 => {
+                        1 | 2 | 6 | 4 => {
                             let a = r.ue()?;
                             marking.commands.push((op, a, 0));
                         }
@@ -338,10 +340,6 @@ impl Decoder {
                             let a = r.ue()?;
                             let b = r.ue()?;
                             marking.commands.push((op, a, b));
-                        }
-                        4 => {
-                            let a = r.ue()?;
-                            marking.commands.push((op, a, 0));
                         }
                         5 => marking.commands.push((op, 0, 0)),
                         _ => return Err(DecodeError::Invalid("mmco op")),
@@ -403,17 +401,11 @@ impl Decoder {
         };
         Ok(SliceHeader {
             first_mb,
-            slice_type_raw,
             kind,
             pps_id,
             frame_num,
             idr,
-            idr_pic_id,
-            poc_lsb,
-            delta_poc_bottom,
-            delta_poc0,
             nal_ref_idc,
-            redundant_pic_cnt_present: pps.redundant_pic_cnt_present,
             direct_spatial,
             num_ref_l0_override: num_l0_ovr,
             num_ref_l1_override: num_l1_ovr,
@@ -450,19 +442,22 @@ impl Decoder {
         Ok((pps, sps))
     }
 
-    fn decode_slice_data(&mut self, r: &mut BitReader<'_>, header: SliceHeader) -> Res<Option<YuvFrame>> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+    )]
+    fn decode_slice_data(
+        &mut self,
+        r: &mut BitReader<'_>,
+        header: &SliceHeader,
+    ) -> Res<Option<YuvFrame>> {
         let (pps, sps) = self.lookup_pps_sps(header.pps_id)?;
         // Build slice context with reference lists.
         let slice_qp = (pps.pic_init_qp + header.slice_qp_delta).clamp(0, 51);
-        let qp_c = (i32::from(CHROMA_QP8[slice_qp.clamp(0, 51) as usize]) + pps.chroma_qp_offset).clamp(0, 51);
-        let (refs0, refs1) = self.build_ref_lists(&header, &pps, header.poc);
+        let (refs0, refs1) = self.build_ref_lists(header, &pps, header.poc);
         let ctx = SliceCtx {
             kind: header.kind,
             qp: slice_qp,
-            qp_c,
-            disable_deblock: header.disable_deblock,
-            alpha_offset: header.alpha_offset,
-            beta_offset: header.beta_offset,
             refs0: refs0.clone(),
             refs1: refs1.clone(),
             weighted_pred: pps.weighted_pred,
@@ -470,11 +465,9 @@ impl Decoder {
             pred_weight0: header.weight_table0.clone(),
             pred_weight1: header.weight_table1.clone(),
             direct_spatial: header.direct_spatial,
-            cabac_init_idc: header.cabac_init_idc,
             num_ref_l0: header.num_ref_l0_override.unwrap_or(pps.num_ref_l0_default),
             num_ref_l1: header.num_ref_l1_override.unwrap_or(pps.num_ref_l1_default),
             poc_curr: header.poc,
-            transform_8x8_allowed: pps.transform_8x8,
             direct_8x8_inference: sps.direct_8x8_inference,
         };
         let mb_total = (sps.mb_width * sps.mb_height) as usize;
@@ -492,66 +485,120 @@ impl Decoder {
         }
         let mut completed: Option<YuvFrame> = None;
         {
-            let cur_pic = &mut self.cur.as_mut().ok_or(DecodeError::Invalid("no current picture"))?;
-            let st = self.cur_state.as_mut().ok_or(DecodeError::Invalid("no mb state"))?;
+            let cur_pic = self
+                .cur
+                .as_mut()
+                .ok_or(DecodeError::Invalid("no current picture"))?;
+            let st = self
+                .cur_state
+                .as_mut()
+                .ok_or(DecodeError::Invalid("no mb state"))?;
             cur_pic.slices = cur_pic.slices.saturating_add(1);
             let scaling = pps.scaling.clone();
             if pps.entropy_cabac {
                 let start_byte = r.byte_pos();
-                let mut cabac_state = crate::cabac::CabacState::new(ctx.kind, header.cabac_init_idc, slice_qp);
+                let mut cabac_state =
+                    crate::cabac::CabacState::new(ctx.kind, header.cabac_init_idc, slice_qp);
                 let pos = crate::cabac::decode_slice_cabac(
-                    r, &mut cabac_state, start_byte, &mut cur_pic.pic, &self.dpb, st, &ctx, &sps, &pps, &scaling, slice_id, start_mb, poc_curr,
+                    r,
+                    &mut cabac_state,
+                    start_byte,
+                    &mut cur_pic.pic,
+                    &self.dpb,
+                    st,
+                    &ctx,
+                    &sps,
+                    &pps,
+                    &scaling,
+                    slice_id,
+                    start_mb,
+                    poc_curr,
                 )?;
-                cur_pic.mb_decoded = pos as u32;
+                cur_pic.mb_decoded = u32::try_from(pos).unwrap_or(0);
             } else {
                 let mut mb_idx = start_mb;
                 while mb_idx < mb_total {
-                    let mb_x = (mb_idx % mb_w) as i32;
-                    let mb_y = (mb_idx / mb_w) as i32;
-                    decode_mb_cavlc(
-                        r, &mut cur_pic.pic, &self.dpb, st, &ctx, &sps, &pps, &scaling, &mut state, slice_id, mb_x, mb_y, poc_curr, true,
-                    )?;
-                    mb_idx += 1;
-                    // Check slice end: if next MB belongs to another slice,
-                    // the bitstream signals via first_mb of next slice; we
-                    // simply decode until picture end or RBSP exhaustion.
-                    // CAVLC slices end at rbsp trailing bits; detect by
-                    // remaining bits being only stop+padding — approximated
-                    // by trying to read when bits remain beyond a byte.
-                    if mb_idx < mb_total && state.skip_run_left <= 0 && r.bits_left() <= 8 {
-                        // Could be end of slice; peek: if the remaining
-                        // bits are just the trailing pattern, stop.
-                        if is_rbsp_trailing_only(r) {
+                    let mb_x = i32::try_from(mb_idx % mb_w).unwrap_or(0);
+                    let mb_y = i32::try_from(mb_idx / mb_w).unwrap_or(0);
+                    // A slice ends when its MBs are done or the NAL's bits
+                    // run out (rbsp trailing bits): a Truncated error after
+                    // at least one MB in this slice marks that boundary.
+                    // (A popcount heuristic on the remaining bits misfires
+                    // on tiny trailing MBs whose syntax looks like padding.)
+                    match decode_mb_cavlc(
+                        r,
+                        &mut cur_pic.pic,
+                        &self.dpb,
+                        st,
+                        &ctx,
+                        &sps,
+                        &pps,
+                        &scaling,
+                        &mut state,
+                        slice_id,
+                        mb_x,
+                        mb_y,
+                        poc_curr,
+                        true,
+                    ) {
+                        Ok(()) => {}
+                        Err(DecodeError::Truncated) if mb_idx > start_mb => {
                             break;
                         }
+                        Err(e) => return Err(e),
                     }
+                    st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
+                    mb_idx += 1;
                 }
-                cur_pic.mb_decoded = mb_idx as u32;
+                cur_pic.mb_decoded = u32::try_from(mb_idx).unwrap_or(0);
             }
         }
         self.slice_counter = self.slice_counter.saturating_add(1);
         // Picture complete?
-        let done = self.cur.as_ref().map_or(false, |c| c.mb_decoded as usize >= mb_total);
+        let done = self
+            .cur
+            .as_ref()
+            .is_some_and(|c| c.mb_decoded as usize >= mb_total);
         if done {
             completed = self.finish_picture()?;
         }
         Ok(completed)
     }
 
-    fn build_ref_lists(&self, header: &SliceHeader, pps: &PicParams, cur_poc: i32) -> (Vec<RefEntry>, Vec<RefEntry>) {
+    fn build_ref_lists(
+        &self,
+        header: &SliceHeader,
+        pps: &PicParams,
+        cur_poc: i32,
+    ) -> (Vec<RefEntry>, Vec<RefEntry>) {
         let is_b = header.kind == SliceKind::B;
-        let (mut l0, mut l1) = default_ref_lists(&self.dpb, cur_poc, is_b);
-        let max_frame_num = 1_u32; // replaced below via sps lookup
-        let _ = max_frame_num;
-        let sps_idx = self.pps_sps.get(header.pps_id as usize).and_then(Option::as_ref).copied();
+        let sps_idx = self
+            .pps_sps
+            .get(header.pps_id as usize)
+            .and_then(Option::as_ref)
+            .copied();
         let max_fn = sps_idx
             .and_then(|i| self.sps_list.get(i).and_then(Option::as_ref))
             .map_or(256, |s| 1_u32 << s.log2_max_frame_num);
+        let (mut l0, mut l1) =
+            default_ref_lists(&self.dpb, cur_poc, header.frame_num, max_fn, is_b);
         let n0 = header.num_ref_l0_override.unwrap_or(pps.num_ref_l0_default) as usize;
         let n1 = header.num_ref_l1_override.unwrap_or(pps.num_ref_l1_default) as usize;
-        apply_modifications(&mut l0, &header.modifications_l0, header.frame_num, max_fn, &self.dpb);
+        apply_modifications(
+            &mut l0,
+            &header.modifications_l0,
+            header.frame_num,
+            max_fn,
+            &self.dpb,
+        );
         if is_b {
-            apply_modifications(&mut l1, &header.modifications_l1, header.frame_num, max_fn, &self.dpb);
+            apply_modifications(
+                &mut l1,
+                &header.modifications_l1,
+                header.frame_num,
+                max_fn,
+                &self.dpb,
+            );
         }
         l0.truncate(n0.min(l0.len()));
         if is_b {
@@ -563,8 +610,14 @@ impl Decoder {
     }
 
     fn finish_picture(&mut self) -> Res<Option<YuvFrame>> {
-        let mut cur = self.cur.take().ok_or(DecodeError::Invalid("finish without picture"))?;
-        let mut st = self.cur_state.take().ok_or(DecodeError::Invalid("finish without state"))?;
+        let mut cur = self
+            .cur
+            .take()
+            .ok_or(DecodeError::Invalid("finish without picture"))?;
+        let st = self
+            .cur_state
+            .take()
+            .ok_or(DecodeError::Invalid("finish without state"))?;
         let hdr = cur.header.clone();
         let (pps, sps) = self.lookup_pps_sps(hdr.pps_id)?;
         let _ = &pps;
@@ -578,7 +631,15 @@ impl Decoder {
         // (pre-filter) samples, motion compensation uses filtered refs.
         let mut filtered = cur.pic.clone();
         if !hdr.disable_deblock {
-            crate::mb::deblock_picture(&mut filtered, &st, hdr.alpha_offset, hdr.beta_offset, pps.chroma_qp_offset, pps.second_chroma_qp_offset, hdr.kind == SliceKind::B);
+            crate::mb::deblock_picture(
+                &mut filtered,
+                &st,
+                hdr.alpha_offset,
+                hdr.beta_offset,
+                pps.chroma_qp_offset,
+                pps.second_chroma_qp_offset,
+                hdr.kind == SliceKind::B,
+            );
         }
         let frame = crop_frame(&filtered, &sps);
         // DPB insertion.
@@ -606,7 +667,11 @@ impl Decoder {
         if !hdr.marking.adaptive && !hdr.idr {
             // Sliding window: count short-term refs (including current).
             loop {
-                let short_count = self.dpb.iter().filter(|p| p.used_for_ref && !p.is_long_term).count()
+                let short_count = self
+                    .dpb
+                    .iter()
+                    .filter(|p| p.used_for_ref && !p.is_long_term)
+                    .count()
                     + usize::from(!pic.is_long_term);
                 if short_count <= max_refs || max_refs == 0 {
                     break;
@@ -616,7 +681,8 @@ impl Decoder {
                 let mut worst: Option<(usize, i64)> = None;
                 for (i, p) in self.dpb.iter().enumerate() {
                     if p.used_for_ref && !p.is_long_term {
-                        let dist = (i64::from(hdr.frame_num) - i64::from(p.frame_num)).rem_euclid(max_fn);
+                        let dist =
+                            (i64::from(hdr.frame_num) - i64::from(p.frame_num)).rem_euclid(max_fn);
                         if worst.is_none_or(|(_, d)| dist > d) {
                             worst = Some((i, dist));
                         }
@@ -652,8 +718,8 @@ impl Decoder {
             match op {
                 1 => {
                     pred = (pred - i64::from(arg1) - 1).rem_euclid(maxf);
-                    let target = pred as u32;
-                    for p in self.dpb.iter_mut() {
+                    let target = u32::try_from(pred).unwrap_or(0);
+                    for p in &mut self.dpb {
                         if p.used_for_ref && !p.is_long_term && p.frame_num == target {
                             p.is_long_term = true;
                             p.long_term_idx = arg2;
@@ -668,27 +734,27 @@ impl Decoder {
                 }
                 3 => {
                     pred = (pred - i64::from(arg1) - 1).rem_euclid(maxf);
-                    let target = pred as u32;
-                    for p in self.dpb.iter_mut() {
+                    let target = u32::try_from(pred).unwrap_or(0);
+                    for p in &mut self.dpb {
                         if p.used_for_ref && p.is_long_term && p.frame_num == target {
                             p.is_long_term = false;
                         }
                     }
                 }
                 4 => {
-                    for p in self.dpb.iter_mut() {
+                    for p in &mut self.dpb {
                         if p.is_long_term && p.long_term_idx >= arg1 {
                             p.used_for_ref = false;
                         }
                     }
                 }
                 5 => {
-                    for p in self.dpb.iter_mut() {
+                    for p in &mut self.dpb {
                         p.used_for_ref = false;
                     }
                 }
                 6 => {
-                    for p in self.dpb.iter_mut() {
+                    for p in &mut self.dpb {
                         if p.is_long_term && p.long_term_idx == arg1 {
                             p.used_for_ref = false;
                         }
@@ -701,7 +767,12 @@ impl Decoder {
     }
 }
 
-fn read_weight_set(r: &mut BitReader<'_>, luma_log2wd: u32, chroma_log2wd: u32, has_chroma: bool) -> Res<crate::mb::WeightSet> {
+fn read_weight_set(
+    r: &mut BitReader<'_>,
+    luma_log2wd: u32,
+    chroma_log2wd: u32,
+    has_chroma: bool,
+) -> Res<crate::mb::WeightSet> {
     let (luma_weight, luma_offset) = if r.read_bit()? == 1 {
         // Spec pred_weight_table order: weight first, then offset.
         let w = r.se()?;
@@ -710,15 +781,21 @@ fn read_weight_set(r: &mut BitReader<'_>, luma_log2wd: u32, chroma_log2wd: u32, 
     } else {
         (1_i32 << luma_log2wd.min(31), 0)
     };
-    let (chroma_weight_u, chroma_weight_v, chroma_offset_u, chroma_offset_v) = if has_chroma && r.read_bit()? == 1 {
-        let wu = r.se()?;
-        let ou = r.se()?;
-        let wv = r.se()?;
-        let ov = r.se()?;
-        (wu, wv, ou, ov)
-    } else {
-        (1_i32 << chroma_log2wd.min(31), 1_i32 << chroma_log2wd.min(31), 0, 0)
-    };
+    let (chroma_weight_u, chroma_weight_v, chroma_offset_u, chroma_offset_v) =
+        if has_chroma && r.read_bit()? == 1 {
+            let wu = r.se()?;
+            let ou = r.se()?;
+            let wv = r.se()?;
+            let ov = r.se()?;
+            (wu, wv, ou, ov)
+        } else {
+            (
+                1_i32 << chroma_log2wd.min(31),
+                1_i32 << chroma_log2wd.min(31),
+                0,
+                0,
+            )
+        };
     Ok(crate::mb::WeightSet {
         luma_log2wd,
         luma_weight,
@@ -751,8 +828,7 @@ fn apply_modifications(
     for &(idc, val) in mods {
         let found: Option<RefEntry> = if idc == 2 {
             init.iter().copied().find(|e| {
-                e.is_long_term
-                    && dpb.get(e.dpb_index).is_some_and(|p| p.long_term_idx == val)
+                e.is_long_term && dpb.get(e.dpb_index).is_some_and(|p| p.long_term_idx == val)
             })
         } else if idc <= 1 {
             let abs_diff = i64::from(val) + 1;
@@ -764,7 +840,11 @@ fn apply_modifications(
                 if x >= maxf { x - maxf } else { x }
             };
             pic_num_pred = no_wrap;
-            let target = if no_wrap > curr { no_wrap - maxf } else { no_wrap };
+            let target = if no_wrap > curr {
+                no_wrap - maxf
+            } else {
+                no_wrap
+            };
             init.iter().copied().find(|e| {
                 if e.is_long_term {
                     return false;
@@ -794,31 +874,6 @@ fn apply_modifications(
         }
         refidx += 1;
     }
-}
-
-fn is_rbsp_trailing_only(r: &BitReader<'_>) -> bool {
-    // Remaining bits: a single 1 followed by zeros (stop bit + alignment).
-    let mut seen_one = false;
-    let mut pos = r.bit_pos();
-    let _ = &mut pos;
-    // Walk via a clone of position using peek through byte access is not
-    // exposed; approximate using bits_left and peek pattern through a
-    // temporary reader over the same slice is unavailable here, so use
-    // the ceil rule: at most 8 bits and first non-zero is the stop bit.
-    let peek = r.peek_bits(8.min(r.bits_left() as u32));
-    let _ = seen_one;
-    let bits = r.bits_left();
-    if bits == 0 {
-        return true;
-    }
-    // stop bit pattern: some zeros then 1 then zeros to byte end.
-    let mut v = peek;
-    let mut ones = 0_u32;
-    while v > 0 {
-        ones += v & 1;
-        v >>= 1;
-    }
-    ones <= 1
 }
 
 fn crop_frame(pic: &Picture, sps: &SeqParams) -> YuvFrame {
