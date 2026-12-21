@@ -151,10 +151,13 @@ class BenchmarkViewModel(
         // SAF pick survives process death and stays the first candidate.
         scope.launch {
             val restored = withContext(Dispatchers.IO) { restoredPickedFfmpegPath() }
-            if (!restored.isNullOrBlank() && mutableState.value.ffmpegPathInput.isBlank()) {
-                mutableState.update { it.copy(ffmpegPathInput = restored) }
+            val restoredPath = restored?.takeIf { it.isNotBlank() }
+            if (restoredPath != null && mutableState.value.ffmpegPathInput.isBlank()) {
+                mutableState.update { it.copy(ffmpegPathInput = restoredPath) }
             }
-            refreshFfmpeg()
+            // A restored picker path was not chosen in this session: do not
+            // exec it until the user acts (R-ANDROID-06).
+            refreshFfmpeg(restoredUserPath = restoredPath != null)
         }
     }
 
@@ -279,8 +282,12 @@ class BenchmarkViewModel(
         }
     }
 
-    /** Re-runs the documented ffmpeg search with the currently typed path. */
-    fun refreshFfmpeg() {
+    /**
+     * Re-runs the documented ffmpeg search with the currently typed path.
+     * [restoredUserPath] marks a path restored from persistence rather than
+     * typed/picked in this session, so it is not exec-probed before the user acts.
+     */
+    fun refreshFfmpeg(restoredUserPath: Boolean = false) {
         val userPath = mutableState.value.ffmpegPathInput
         // Only the newest lookup may publish: an older, slower discovery must
         // never overwrite the state of a newer path (it could flip the source
@@ -288,7 +295,7 @@ class BenchmarkViewModel(
         val generation = discoveryGeneration.incrementAndGet()
         scope.launch {
             val lookup = withContext(Dispatchers.IO) {
-                FfmpegLocator(context).locate(userPath)
+                FfmpegLocator(context).locate(userPath, restoredUserPath = restoredUserPath)
             }
             mutableState.update { current ->
                 if (generation != discoveryGeneration.get()) {
@@ -461,7 +468,19 @@ class BenchmarkViewModel(
             probeUnverifiedSources = true,
         )
         mutableState.update { it.copy(ffmpegLookup = lookup) }
-        val ffmpeg = lookup.tool
+        val discovered = lookup.tool
+        if (discovered != null && !FfmpegIdentity.matches(File(discovered.path), discovered.identity)) {
+            mutableState.update {
+                it.copy(
+                    error = BenchmarkError.Failure(
+                        "ffmpeg binary changed since it was probed: ${discovered.path}; re-select it and retry",
+                    ),
+                    phase = BenchmarkPhase.Idle,
+                )
+            }
+            return
+        }
+        val ffmpeg = discovered
         // Comparison always needs ffmpeg; fastconv-only still needs it to
         // generate the video fixture (the only ffmpeg use left in that mode).
         if (ffmpeg == null && (mode == BenchmarkMode.COMPARISON || preset.fixture == FixtureKind.VIDEO)) {
@@ -590,17 +609,26 @@ class BenchmarkViewModel(
             probeUnverifiedSources = true,
         )
         mutableState.update { it.copy(ffmpegLookup = ffmpegLookup) }
-        val ffmpegTool = ffmpegLookup.tool
-        val ffmpegVersionLine = ffmpegLookup.validStatus?.versionLine
-        val ffmpegUnavailableReason = if (ffmpegTool == null) {
-            val primary = ffmpegLookup.primaryStatus
-            if (primary != null) {
-                "no usable ffmpeg binary: ${primary.path} [${primary.source}]: ${primary.detail}"
-            } else {
-                "no usable ffmpeg binary discovered; ffmpeg is not bundled with the app"
+        // Bind execution to the identity accepted at probe time: a binary
+        // replaced between discovery and this run is refused, not executed.
+        val probedTool = ffmpegLookup.tool
+        val identityMismatch = probedTool != null &&
+            !FfmpegIdentity.matches(File(probedTool.path), probedTool.identity)
+        val ffmpegTool = probedTool?.takeIf { !identityMismatch }
+        val ffmpegVersionLine = if (ffmpegTool != null) ffmpegLookup.validStatus?.versionLine else null
+        val ffmpegUnavailableReason = when {
+            identityMismatch ->
+                "ffmpeg binary changed since it was probed (identity mismatch): ${probedTool?.path}; " +
+                    "re-select it and run again"
+            ffmpegTool == null -> {
+                val primary = ffmpegLookup.primaryStatus
+                if (primary != null) {
+                    "no usable ffmpeg binary: ${primary.path} [${primary.source}]: ${primary.detail}"
+                } else {
+                    "no usable ffmpeg binary discovered; ffmpeg is not bundled with the app"
+                }
             }
-        } else {
-            null
+            else -> null
         }
         val (references, referenceError) = loadReferenceTable()
         val suiteDir = createSuiteDirectory()

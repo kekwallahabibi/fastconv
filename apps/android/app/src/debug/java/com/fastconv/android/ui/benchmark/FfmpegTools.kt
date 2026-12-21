@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Build
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.security.NoSuchAlgorithmException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CancellationException
@@ -15,7 +17,12 @@ import kotlinx.coroutines.withContext
 enum class FfmpegSource { USER_INPUT, EXTERNAL_FILES, BUNDLED_LIB, TMP, PATH_LOOKUP }
 
 /** A located executable plus its provenance. */
-data class FfmpegTool(val path: String, val source: FfmpegSource)
+data class FfmpegTool(
+    val path: String,
+    val source: FfmpegSource,
+    /** Byte identity captured by the version probe; null when it was not probed. */
+    val identity: FfmpegBinaryIdentity? = null,
+)
 
 /**
  * True for locations whose contents the app does not exclusively control
@@ -24,6 +31,74 @@ data class FfmpegTool(val path: String, val source: FfmpegSource)
  */
 val FfmpegSource.probeNeedsExplicitRun: Boolean
     get() = this == FfmpegSource.EXTERNAL_FILES || this == FfmpegSource.PATH_LOOKUP
+
+/**
+ * Whether a candidate's `-version` probe (an exec) may run during a lookup
+ * that was not triggered by an explicit run action. [restoredUserPath] marks
+ * a picker path restored from persistence: nobody chose it in this session,
+ * so it is treated like the other app-data locations until the user acts.
+ */
+fun FfmpegSource.mayProbeBeforeExplicitRun(restoredUserPath: Boolean): Boolean = when (this) {
+    FfmpegSource.USER_INPUT -> !restoredUserPath
+    FfmpegSource.EXTERNAL_FILES, FfmpegSource.PATH_LOOKUP -> false
+    FfmpegSource.BUNDLED_LIB, FfmpegSource.TMP -> true
+}
+
+/**
+ * Byte identity of the binary that passed the version probe: length,
+ * last-modified and SHA-256. Execution re-checks it, so a binary replaced
+ * between discovery and the run is refused instead of executed.
+ */
+data class FfmpegBinaryIdentity(
+    val length: Long,
+    val lastModifiedMs: Long,
+    val sha256: String,
+)
+
+/** Captures and re-verifies [FfmpegBinaryIdentity]; pure JVM, host-tested. */
+object FfmpegIdentity {
+    const val ALGORITHM: String = "SHA-256"
+    private const val BUFFER_BYTES: Int = 64 * 1024
+
+    /** Identity of [file], or null when it cannot be read. */
+    fun of(file: File): FfmpegBinaryIdentity? {
+        if (!file.isFile) return null
+        return try {
+            val digest = MessageDigest.getInstance(ALGORITHM)
+            file.inputStream().use { stream ->
+                val buffer = ByteArray(BUFFER_BYTES)
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            FfmpegBinaryIdentity(
+                length = file.length(),
+                lastModifiedMs = file.lastModified(),
+                sha256 = digest.digest().joinToString("") { byte ->
+                    byte.toInt().and(0xFF).toString(16).padStart(2, '0')
+                },
+            )
+        } catch (failure: IOException) {
+            null
+        } catch (failure: NoSuchAlgorithmException) {
+            null
+        }
+    }
+
+    /**
+     * True only when [file] still is the accepted binary: cheap metadata
+     * match first, then the digest (an attacker can preserve metadata but
+     * not the digest of a different payload).
+     */
+    fun matches(file: File, identity: FfmpegBinaryIdentity?): Boolean {
+        if (identity == null || !file.isFile) return false
+        if (file.length() != identity.length) return false
+        if (file.lastModified() != identity.lastModifiedMs) return false
+        return of(file)?.sha256 == identity.sha256
+    }
+}
 
 /**
  * Why one candidate path is or is not usable. Sealed so the setup card and the
@@ -335,14 +410,19 @@ class FfmpegLocator(private val context: Context) {
      * Locates a usable ffmpeg. Suspend so the `-version` probe stays in the
      * caller's cancellation context; callers run it on Dispatchers.IO.
      *
-     * [probeUnverifiedSources] gates the `-version` probe of candidates in
-     * locations the app does not control (app external files, process PATH):
-     * passive discovery (screen load / restored path) only lists them with
-     * their file/exec-bit/ABI verdict, and the probe - which executes the
-     * binary - runs only when the user explicitly starts a run
-     * (R-ANDROID-06: no passive exec of app-data binaries).
+     * [probeUnverifiedSources] is the explicit run action: it allows the
+     * `-version` probe (an exec) of any candidate, including app external
+     * files and process PATH. Without it, [FfmpegSource.mayProbeBeforeExplicitRun]
+     * decides per source - a restored picker path is not probed on screen
+     * load, and app-data/PATH candidates are only listed with their
+     * file/exec-bit/ABI verdict (R-ANDROID-06: no passive exec of app-data
+     * binaries). A path the user typed or picked in this session is explicit.
      */
-    suspend fun locate(userPath: String?, probeUnverifiedSources: Boolean = false): FfmpegLookup {
+    suspend fun locate(
+        userPath: String?,
+        probeUnverifiedSources: Boolean = false,
+        restoredUserPath: Boolean = false,
+    ): FfmpegLookup {
         val notes = mutableListOf<String>()
         val candidates = FfmpegSearchOrder.candidates(
             userPath = userPath,
@@ -354,13 +434,17 @@ class FfmpegLocator(private val context: Context) {
         // locate() costs at most one version probe. Rejected entries stay recorded.
         val statuses = buildList {
             for (candidate in candidates) {
-                val mayProbe = probeUnverifiedSources || !candidate.source.probeNeedsExplicitRun
+                val mayProbe = probeUnverifiedSources ||
+                    candidate.source.mayProbeBeforeExplicitRun(restoredUserPath)
                 val status = FfmpegCandidateStatus(candidate, inspect(candidate.path, mayProbe))
                 add(status)
                 if (status.valid) break
             }
         }
+        // Bind the accepted binary's identity so execution can refuse a
+        // replacement between this probe and the run (TOCTOU).
         val tool = FfmpegDetection.firstValid(statuses)
+            ?.let { found -> found.copy(identity = FfmpegIdentity.of(File(found.path))) }
         val ffprobe = tool?.let { probeBeside(it) }
         if (tool == null) {
             notes += "no usable ffmpeg found in: ${candidates.joinToString(", ") { it.path }}"
