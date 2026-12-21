@@ -406,9 +406,8 @@ fn decode_subframe(
                     accumulator += coefficient * i64::from(previous);
                 }
                 let predicted = match shift {
-                    positive if positive > 0 => {
-                        (accumulator + (1_i64 << (positive - 1))) >> positive
-                    }
+                    // RFC 9639 reconstructs with a plain arithmetic shift.
+                    positive if positive > 0 => accumulator >> positive,
                     negative if negative < 0 => accumulator << (-negative),
                     _ => accumulator,
                 };
@@ -590,7 +589,8 @@ fn materialize_frame(
             let second = i64::from(planes[1][frame_index]);
             let (left, right) = match assignment {
                 8 => (first, first - second),
-                9 => (first - second, first),
+                // Right/side: the side subframe comes first, then right.
+                9 => (first + second, second),
                 10 => {
                     let sum = 2 * first + (second & 1);
                     (i64::midpoint(sum, second), (sum - second) / 2)
@@ -624,7 +624,13 @@ fn decode_one_frame(
     };
     let mut planes: Vec<Vec<i32>> = Vec::with_capacity(channel_count);
     for channel in 0..channel_count {
-        let effective_bps = if assignment >= 8 && channel == 1 {
+        // The side subframe is the wide one: second for left/side and
+        // mid/side, first for right/side.
+        let wide = match assignment {
+            9 => channel == 0,
+            _ => channel == 1,
+        };
+        let effective_bps = if assignment >= 8 && wide {
             u32::try_from(info.bits_per_sample + 1).unwrap_or(0)
         } else {
             u32::try_from(info.bits_per_sample).unwrap_or(0)
@@ -886,8 +892,12 @@ fn roundtrip(
         decoded.frame_sizes.iter().min(),
         decoded.frame_sizes.iter().max(),
     ) {
-        assert_eq!(decoded.info.min_blocksize, *minimum_block);
-        assert_eq!(decoded.info.max_blocksize, *maximum_block);
+        // STREAMINFO is sanitized on write: block sizes are clamped to the
+        // RFC minimum of 16 and the maximum is never below the minimum.
+        let min_block = (*minimum_block).clamp(16, 65_535);
+        let max_block = (*maximum_block).clamp(min_block, 65_535);
+        assert_eq!(decoded.info.min_blocksize, min_block);
+        assert_eq!(decoded.info.max_blocksize, max_block);
         assert_eq!(decoded.info.min_framesize, *minimum_frame);
         assert_eq!(decoded.info.max_framesize, *maximum_frame);
     }
@@ -1054,9 +1064,11 @@ fn streaminfo_defaults_and_block_size_setter() -> TestResult<()> {
     BitRepr::write(&info, &mut sink)?;
     let bytes = sink.into_inner();
     assert_eq!(bytes.len(), 34);
+    // Empty info: defaults stay valid RFC block sizes (min == max == 65535)
+    // and frame sizes are written as "unknown" zeros.
     assert_eq!(&bytes[0..2], &[0xFF, 0xFF]);
-    assert_eq!(&bytes[2..4], &[0, 0]);
-    assert_eq!(&bytes[4..7], &[0xFF, 0xFF, 0xFF]);
+    assert_eq!(&bytes[2..4], &[0xFF, 0xFF]);
+    assert_eq!(&bytes[4..7], &[0, 0, 0]);
     assert_eq!(&bytes[7..10], &[0, 0, 0]);
     assert!(bytes[18..34].iter().all(|&byte| byte == 0));
     info.set_block_sizes(4096, 4096)?;
@@ -1231,6 +1243,54 @@ fn out_of_range_samples_are_rejected() -> TestResult<()> {
     buffer.fill_interleaved(&bad)?;
     let fixed = encode_fixed_size_frame(&config, &buffer, 0, &info);
     assert!(matches!(fixed, Err(FlacError::SampleOutOfRange { .. })));
+    Ok(())
+}
+
+/// Channel assignment code of the first frame in an encoded stream.
+fn first_frame_assignment(bytes: &[u8]) -> Option<u32> {
+    // `fLaC` marker + STREAMINFO block header (4 bytes) + 34-byte body.
+    let frame = bytes.get(4 + 4 + 34..)?;
+    Some(u32::from(frame.get(3)? >> 4))
+}
+
+#[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "the test tone is scaled into the 16-bit range in f64"
+)]
+fn right_side_stereo_roundtrip() -> TestResult<()> {
+    // A clean tone on the right channel with a tiny dither on the left makes
+    // right/side (assignment 1001, side subframe first at bps + 1) the
+    // cheapest mode; a spec decoder must reconstruct the original samples.
+    let frames = 4_096_usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for frame in 0..frames {
+        let phase = 2.0 * std::f64::consts::PI * 440.0 * frame as f64 / 48_000.0;
+        let tone = (12_000.0 * phase.sin()).round() as i32;
+        let dither = if frame % 3 == 0 { 1 } else { -1 };
+        samples.push(tone + dither);
+        samples.push(tone);
+    }
+    let bytes = encode_stream_bytes(
+        &samples,
+        &EncodeParams {
+            channels: 2,
+            bits_per_sample: 16,
+            sample_rate: 48_000,
+            block_size: 4096,
+            use_lpc: false,
+            multithread: false,
+            workers: None,
+        },
+    )?;
+    assert_eq!(
+        first_frame_assignment(&bytes),
+        Some(9),
+        "right/side must be selected for this signal"
+    );
+    let decoded = decode_stream(&bytes)?;
+    assert_eq!(decoded.samples, samples);
     Ok(())
 }
 

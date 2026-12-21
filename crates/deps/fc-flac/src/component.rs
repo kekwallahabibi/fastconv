@@ -178,10 +178,22 @@ impl StreamInfo {
 impl BitRepr for StreamInfo {
     fn write(&self, sink: &mut ByteSink) -> Result<(), Error> {
         let to_u32 = |value: usize, mask: u32| u32::try_from(value).unwrap_or(0) & mask;
-        sink.write_bits(to_u32(self.min_blocksize, 0xFFFF), 16);
-        sink.write_bits(to_u32(self.max_blocksize, 0xFFFF), 16);
-        sink.write_bits(to_u32(self.min_framesize, 0xFF_FFFF), 24);
-        sink.write_bits(to_u32(self.max_framesize, 0xFF_FFFF), 24);
+        // RFC 9639 Table 1 forbids STREAMINFO block sizes below 16 and a
+        // maximum below the minimum. The running statistics can hold such
+        // values (empty stream, or a final block shorter than 16 samples), so
+        // the written block sizes are clamped; 0 frame sizes mean "unknown".
+        let min_blocksize = self.min_blocksize.clamp(16, 65_535);
+        let max_blocksize = self.max_blocksize.clamp(min_blocksize, 65_535);
+        let (min_framesize, max_framesize) =
+            if self.max_framesize == 0 || self.min_framesize > self.max_framesize {
+                (0, 0)
+            } else {
+                (self.min_framesize, self.max_framesize)
+            };
+        sink.write_bits(to_u32(min_blocksize, 0xFFFF), 16);
+        sink.write_bits(to_u32(max_blocksize, 0xFFFF), 16);
+        sink.write_bits(to_u32(min_framesize, 0xFF_FFFF), 24);
+        sink.write_bits(to_u32(max_framesize, 0xFF_FFFF), 24);
         sink.write_bits(to_u32(self.sample_rate, 0xF_FFFF), 20);
         // `channels - 1` and `bits_per_sample - 1` are 3 and 5 bits here,
         // for a 34-byte block in total.

@@ -30,11 +30,13 @@ pub(crate) fn fixed_residuals(samples: &[i32], order: usize) -> Vec<i64> {
 
 /// Applies the LPC shift to a `Σ coefficient * sample` accumulator.
 ///
-/// A positive shift rounds to nearest before the arithmetic shift; a
-/// negative shift is a plain left shift.
+/// RFC 9639 reconstructs a sample as `accumulator >> shift` (an arithmetic
+/// shift, rounding toward negative infinity), so the encoder must not round
+/// to nearest: any rounding difference is a decode error, not a quality
+/// trade-off. A negative shift is a plain left shift.
 pub(crate) fn apply_lpc_shift(accumulator: i64, shift: i32) -> i64 {
     match shift {
-        positive if positive > 0 => (accumulator + (1_i64 << (positive - 1))) >> positive,
+        positive if positive > 0 => accumulator >> positive,
         negative if negative < 0 => accumulator << (-negative),
         _ => accumulator,
     }
@@ -53,4 +55,20 @@ pub(crate) fn lpc_residuals(samples: &[i32], coefficients: &[i64], shift: i32) -
         residuals.push(i64::from(samples[index]) - predicted);
     }
     residuals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_lpc_shift;
+
+    #[test]
+    fn lpc_shift_matches_rfc9639_appendix_d3() {
+        // Appendix D.3 reconstructs 303 >> 2 = 75 and 38 >> 2 = 9; rounding
+        // to nearest would give 76 and 10.
+        assert_eq!(apply_lpc_shift(303, 2), 75);
+        assert_eq!(apply_lpc_shift(38, 2), 9);
+        assert_eq!(apply_lpc_shift(-1, 1), -1);
+        assert_eq!(apply_lpc_shift(3, 0), 3);
+        assert_eq!(apply_lpc_shift(1, -2), 4);
+    }
 }

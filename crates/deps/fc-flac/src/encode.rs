@@ -117,15 +117,20 @@ fn encode_subframe(samples: &[i32], effective_bps: usize, use_lpc: bool) -> Enco
             continue;
         }
         let residuals = fixed_residuals(samples, order);
-        let plan = rice::plan(&residuals, count, order);
+        let Some(plan) = rice::plan(&residuals, count, order) else {
+            continue;
+        };
+        let cost = 8_u64
+            .saturating_add(order as u64 * effective_bps as u64)
+            .saturating_add(plan.bits);
         consider(
             EncodedSubframe {
                 subframe_type: 8 + u32::try_from(order).unwrap_or(0),
                 warmup: samples[..order].to_vec(),
                 lpc: None,
                 residuals,
-                plan: Some(plan.clone()),
-                cost: 8 + order as u64 * effective_bps as u64 + plan.bits,
+                plan: Some(plan),
+                cost,
             },
             &mut best,
         );
@@ -138,13 +143,15 @@ fn encode_subframe(samples: &[i32], effective_bps: usize, use_lpc: bool) -> Enco
             }
             let analyzed = analyze(samples, order);
             let residuals = lpc_residuals(samples, &analyzed.coefficients, analyzed.shift);
-            let plan = rice::plan(&residuals, count, order);
-            let cost = 8
-                + 4
-                + 5
-                + order as u64 * u64::from(analyzed.precision)
-                + order as u64 * effective_bps as u64
-                + plan.bits;
+            let Some(plan) = rice::plan(&residuals, count, order) else {
+                continue;
+            };
+            let cost = 8_u64
+                .saturating_add(4)
+                .saturating_add(5)
+                .saturating_add(order as u64 * u64::from(analyzed.precision))
+                .saturating_add(order as u64 * effective_bps as u64)
+                .saturating_add(plan.bits);
             consider(
                 EncodedSubframe {
                     subframe_type: 32 + u32::try_from(order - 1).unwrap_or(0),
@@ -340,11 +347,6 @@ fn channel_modes(
             .zip(&right)
             .map(|(&l, &r)| narrow_i32(i64::from(l) - i64::from(r)))
             .collect();
-        let right_side: Vec<i32> = right
-            .iter()
-            .zip(&left)
-            .map(|(&r, &l)| narrow_i32(i64::from(r) - i64::from(l)))
-            .collect();
         let mid: Vec<i32> = left
             .iter()
             .zip(&right)
@@ -360,10 +362,13 @@ fn channel_modes(
             planes: vec![left.clone(), left_side.clone()],
             effective_bps: vec![bits_per_sample, bits_per_sample + 1],
         });
+        // RFC 9639 section 4.2: in right/side (1001) the *side* subframe comes
+        // first at bps + 1 bits and the right subframe second at bps bits;
+        // the decoder restores `left = side + right`.
         modes.push(ChannelMode {
             assignment: 9,
-            planes: vec![right, right_side],
-            effective_bps: vec![bits_per_sample, bits_per_sample + 1],
+            planes: vec![left_side.clone(), right.clone()],
+            effective_bps: vec![bits_per_sample + 1, bits_per_sample],
         });
         modes.push(ChannelMode {
             assignment: 10,

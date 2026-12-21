@@ -84,7 +84,9 @@ fn partition_ranges(block_size: usize, predictor_order: usize, order: u32) -> Ve
 }
 
 /// Evaluates one (order, method) combination, returning the per-partition
-/// choices and the exact total bit cost including selectors.
+/// choices and the exact total bit cost including selectors, or `None` when
+/// some partition cannot be represented (no escape width fits the 5-bit
+/// header and every Rice cost overflows).
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -96,11 +98,13 @@ fn evaluate(
     predictor_order: usize,
     order: u32,
     rice2: bool,
-) -> (Vec<Partition>, u64) {
+) -> Option<(Vec<Partition>, u64)> {
     let param_bits: u64 = if rice2 { 5 } else { 4 };
     let max_param: i32 = if rice2 { 30 } else { 14 };
+    // The residual coding header (2-bit method + 4-bit partition order) is
+    // written once per residual block, before the first partition.
+    let mut total_bits = 6_u64;
     let mut choices = Vec::new();
-    let mut total_bits = 0_u64;
     for (start, end) in partition_ranges(block_size, predictor_order, order) {
         let partition = &residuals[start..end];
         // Estimated parameter from the mean zigzag magnitude.
@@ -124,47 +128,55 @@ fn evaluate(
                 candidates.push(param);
             }
         }
-        let mut best_choice = Partition::Escape {
-            width: escape_width(partition),
-        };
         let width = escape_width(partition);
-        // The 5-bit escape header carries the width directly, so widths
-        // above 31 cannot be emitted; the Rice candidates below always
-        // remain as a valid fallback.
+        // The 5-bit escape header carries the width directly, so widths above
+        // 31 cannot be emitted.
+        let mut best_choice = if width <= 31 {
+            Some(Partition::Escape { width })
+        } else {
+            None
+        };
         let mut best_bits = if width <= 31 {
-            4 + 5 + u64::from(width) * partition.len() as u64
+            param_bits + 5 + u64::from(width) * partition.len() as u64
         } else {
             u64::MAX
         };
         for param in candidates {
-            let mut bits = 4 + param_bits;
+            let mut bits = param_bits;
             for &residual in partition {
                 let mapped = zigzag(residual);
-                bits += (mapped >> param) + 1 + u64::from(param);
+                bits = bits.checked_add((mapped >> param).checked_add(1 + u64::from(param))?)?;
             }
-            if bits < best_bits {
+            if best_choice.is_none() || bits < best_bits {
                 best_bits = bits;
-                best_choice = Partition::Param(param);
+                best_choice = Some(Partition::Param(param));
             }
         }
-        total_bits += best_bits;
-        choices.push(best_choice);
+        let choice = best_choice?;
+        total_bits = total_bits.checked_add(best_bits)?;
+        choices.push(choice);
     }
-    (choices, total_bits)
+    Some((choices, total_bits))
 }
 
 /// Picks the cheapest partitioned-Rice plan for `residuals` by exact bit
-/// cost. Ties keep the earliest candidate (order ascending, Rice before
-/// Rice2). Only partition orders dividing `block_size` evenly (with a
-/// non-empty first partition) are admissible, per RFC 9639.
-pub(crate) fn plan(residuals: &[i64], block_size: usize, predictor_order: usize) -> RicePlan {
+/// cost, or `None` when no partition order/method can represent them (the
+/// caller then falls back to a verbatim subframe). Ties keep the earliest
+/// candidate (order ascending, Rice before Rice2). Only partition orders
+/// dividing `block_size` evenly (with a non-empty first partition) are
+/// admissible, per RFC 9639.
+pub(crate) fn plan(
+    residuals: &[i64],
+    block_size: usize,
+    predictor_order: usize,
+) -> Option<RicePlan> {
     if residuals.is_empty() {
-        return RicePlan {
+        return Some(RicePlan {
             order: 0,
             rice2: false,
             partitions: Vec::new(),
             bits: 0,
-        };
+        });
     }
     let mut best: Option<RicePlan> = None;
     for order in 0_u32..=7 {
@@ -176,7 +188,11 @@ pub(crate) fn plan(residuals: &[i64], block_size: usize, predictor_order: usize)
             continue;
         }
         for rice2 in [false, true] {
-            let (partitions, bits) = evaluate(residuals, block_size, predictor_order, order, rice2);
+            let Some((partitions, bits)) =
+                evaluate(residuals, block_size, predictor_order, order, rice2)
+            else {
+                continue;
+            };
             let is_better = match &best {
                 Some(current) => bits < current.bits,
                 None => true,
@@ -191,15 +207,7 @@ pub(crate) fn plan(residuals: &[i64], block_size: usize, predictor_order: usize)
             }
         }
     }
-    match best {
-        Some(plan) => plan,
-        None => RicePlan {
-            order: 0,
-            rice2: false,
-            partitions: vec![Partition::Param(0)],
-            bits: 4,
-        },
-    }
+    best
 }
 
 /// Writes `residuals` to `sink` according to `plan`.
@@ -250,5 +258,26 @@ pub(crate) fn write(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan;
+
+    #[test]
+    fn unrepresentable_residuals_have_no_plan() {
+        // Neither a 5-bit escape width nor a Rice parameter can represent
+        // this residual, so the caller must fall back to a verbatim subframe
+        // instead of emitting a truncated escape.
+        assert!(plan(&[i64::MAX], 1, 0).is_none());
+        assert!(plan(&[i64::MIN], 1, 0).is_none());
+    }
+
+    #[test]
+    fn small_residuals_plan_successfully() {
+        let residuals = [0_i64, 1, -1, 2, -2, 7, -8];
+        let chosen = plan(&residuals, residuals.len(), 0);
+        assert!(chosen.is_some());
     }
 }
