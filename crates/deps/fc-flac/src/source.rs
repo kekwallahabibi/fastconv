@@ -68,7 +68,8 @@ impl FrameBuf {
     /// # Errors
     ///
     /// Returns [`VerifyError`] when `channels` is outside 1..=8 or
-    /// `block_size` is outside 32..=32767.
+    /// `block_size` is outside 16..=65535 (the range the streaming entry
+    /// point accepts; the final block may still be shorter).
     pub fn with_size(channels: usize, block_size: usize) -> Result<Self, VerifyError> {
         if !(1..=8).contains(&channels) {
             return Err(VerifyError::new(
@@ -76,10 +77,10 @@ impl FrameBuf {
                 format!("must be in range 1..=8, got {channels}"),
             ));
         }
-        if !(32..=32_767).contains(&block_size) {
+        if !(16..=65_535).contains(&block_size) {
             return Err(VerifyError::new(
                 "FrameBuf::with_size (block size)",
-                format!("must be in range 32..=32767, got {block_size}"),
+                format!("must be in range 16..=65535, got {block_size}"),
             ));
         }
         Ok(Self::with_capacity_unchecked(channels, block_size))

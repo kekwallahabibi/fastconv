@@ -1012,7 +1012,7 @@ fn short_source_reads_are_assembled_into_full_blocks() -> TestResult<()> {
 }
 
 #[test]
-fn configured_block_size_below_sixteen_is_rejected() {
+fn configured_block_size_below_sixteen_is_rejected() -> TestResult<()> {
     let samples = ramp_samples(20, 1, 16);
     let params = |block_size: usize| EncodeParams {
         channels: 1,
@@ -1023,9 +1023,22 @@ fn configured_block_size_below_sixteen_is_rejected() {
         multithread: false,
         workers: None,
     };
-    assert!(encode_stream_bytes(&samples, &params(1)).is_err());
-    assert!(encode_stream_bytes(&samples, &params(15)).is_err());
+    for rejected in [1_usize, 15] {
+        match encode_stream_bytes(&samples, &params(rejected)) {
+            Err(error) => {
+                let Some(FlacError::InvalidBlockSize(value)) = error.downcast_ref::<FlacError>()
+                else {
+                    return Err(
+                        format!("unexpected error for block size {rejected}: {error}").into(),
+                    );
+                };
+                assert_eq!(*value, rejected);
+            }
+            Ok(_) => return Err(format!("block size {rejected} must be rejected").into()),
+        }
+    }
     assert!(encode_stream_bytes(&samples, &params(16)).is_ok());
+    Ok(())
 }
 
 #[test]
@@ -1183,14 +1196,14 @@ fn validation_errors_carry_components() {
     if let Err(error) = zero_channels {
         assert_eq!(error.components, "FrameBuf::with_size (channels)");
     }
-    let short_block = FrameBuf::with_size(2, 31);
-    assert!(short_block.is_err(), "block size 31 must be rejected");
+    let short_block = FrameBuf::with_size(2, 15);
+    assert!(short_block.is_err(), "block size 15 must be rejected");
     if let Err(error) = short_block {
         assert_eq!(error.components, "FrameBuf::with_size (block size)");
     }
-    assert!(FrameBuf::with_size(2, 32_768).is_err());
-    assert!(FrameBuf::with_size(8, 32).is_ok());
-    assert!(FrameBuf::with_size(2, 32_767).is_ok());
+    assert!(FrameBuf::with_size(2, 65_536).is_err());
+    assert!(FrameBuf::with_size(8, 16).is_ok());
+    assert!(FrameBuf::with_size(2, 65_535).is_ok());
 
     let config = Encoder {
         block_size: 31,
