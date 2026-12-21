@@ -60,7 +60,7 @@
     <string name="benchmark_section_ffmpeg">ffmpeg</string>
     <string name="benchmark_ffmpeg_found">Found: %1$s</string>
     <string name="benchmark_ffmpeg_source">Source: %1$s</string>
-    <string name="benchmark_ffmpeg_source_user">typed path</string>
+    <string name="benchmark_ffmpeg_source_user">typed/picked path</string>
     <string name="benchmark_ffmpeg_source_bundled">bundled native library</string>
     <string name="benchmark_ffmpeg_source_tmp">/data/local/tmp</string>
     <string name="benchmark_ffmpeg_missing_title">ffmpeg not found</string>
@@ -135,8 +135,18 @@
     <!-- One-click suite -->
     <string name="benchmark_suite_title">All features — one-click suite</string>
     <string name="benchmark_suite_intro">Runs every feature row one after another on this device and validates each output. Median of 3 timed runs per row.</string>
-    <string name="benchmark_suite_note_no_ffmpeg">No ffmpeg binary runs on the device. ffmpeg medians are stored references measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
+    <string name="benchmark_suite_note_no_ffmpeg">ffmpeg is NOT bundled with the app. Live ffmpeg rows run only with a user-supplied binary (picked, external files, native library, /data/local/tmp, or PATH — see the ffmpeg section). Without one, the ffmpeg side fails per row with the concrete reason. Stored ffmpeg medians below were measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
     <string name="benchmark_suite_note_reference">References are desktop times for the named desktop workload; the on-device fixtures are smaller, so ref/device is a scale indicator, not a same-work speedup. Rows without a canonical reference show “no reference”.</string>
+    <string name="benchmark_suite_source_label">Suite source (Both runs fastconv, then live ffmpeg, per row)</string>
+    <string name="benchmark_suite_source_both">Both</string>
+    <string name="benchmark_suite_source_fastconv_only">fastconv only</string>
+    <string name="benchmark_suite_source_ffmpeg_only">ffmpeg only</string>
+    <string name="benchmark_suite_ffmpeg_live">ffmpeg live</string>
+    <string name="benchmark_suite_live_speedup">live speedup</string>
+    <string name="benchmark_suite_stored_ref_indicator">stored reference</string>
+    <string name="benchmark_suite_ffmpeg_missing_hint">No usable ffmpeg binary found yet: live ffmpeg rows will fail per row with the discovery verdict. Pick/push a binary in the ffmpeg section or choose fastconv only.</string>
+    <string name="benchmark_ffmpeg_source_external">app external files</string>
+    <string name="benchmark_ffmpeg_source_path">PATH lookup</string>
     <string name="benchmark_suite_run">Run full suite</string>
     <string name="benchmark_suite_running_row">Preparing…</string>
     <string name="benchmark_suite_running">%1$s (%2$d of %3$d)</string>
@@ -162,4 +172,21 @@
     <string name="benchmark_suite_row_wav_mp3">WAV to MP3, 192 kbit/s</string>
     <string name="benchmark_suite_row_video_remux">Video remux MP4 to MKV</string>
     <string name="benchmark_suite_row_video_transcode">Video transcode to MP4 (H.264)</string>
+    <string name="benchmark_suite_row_video_speed_2x">Video speed 2x transcode (dispatch)</string>
+    <string name="benchmark_suite_row_video_speed_unity">Video transcode, unity speed filter (dispatch)</string>
+    <string name="benchmark_suite_row_video_remux_control">Video remux, speed control (dispatch)</string>
+    <string name="benchmark_suite_row_audio_speed_2x">Audio speed 2x to MP3 (dispatch)</string>
+    <string name="benchmark_suite_row_audio_speed_half">Audio speed 0.5x to Opus (dispatch)</string>
+    <string name="benchmark_suite_row_stack_mp4">Frames stack to MP4</string>
+    <string name="benchmark_suite_row_stack_mov">Frames stack to MOV</string>
+    <string name="benchmark_suite_row_extract_png">Video frames extract to PNG</string>
+    <string name="benchmark_suite_row_extract_jpeg">Video frames extract to JPEG</string>
+    <string name="benchmark_suite_row_extract_audio_aac">Video audio extract to AAC (dispatch)</string>
+    <string name="benchmark_suite_row_extract_audio_mp3">Video audio extract to MP3 (dispatch)</string>
+    <string name="benchmark_suite_row_png_jpeg_q30">PNG to JPEG, quality 30 (dispatch)</string>
+    <string name="benchmark_suite_row_png_jpeg_q95">PNG to JPEG, quality 95 (dispatch)</string>
+    <string name="benchmark_suite_row_png_webp_lossless">PNG to WebP, lossless (dispatch)</string>
+    <string name="benchmark_suite_row_wav_mp3_64k">WAV to MP3, 64 kbit/s (dispatch)</string>
+    <string name="benchmark_suite_row_video_bitrate">Video transcode, 400 kbit/s (dispatch)</string>
+    <string name="benchmark_suite_row_video_hwdecode_cpu">Video transcode, CPU decode (dispatch)</string>
 </resources>

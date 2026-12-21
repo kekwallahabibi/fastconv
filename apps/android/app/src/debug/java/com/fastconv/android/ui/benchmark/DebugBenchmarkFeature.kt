@@ -36,6 +36,7 @@ class DebugBenchmarkFeature : BenchmarkFeature {
             onRefreshFfmpeg = viewModel::refreshFfmpeg,
             onRun = viewModel::run,
             onRunSuite = viewModel::runSuite,
+            onSelectSuiteSource = viewModel::selectSuiteSource,
             onCancel = viewModel::cancel,
             onBack = onBack,
         )

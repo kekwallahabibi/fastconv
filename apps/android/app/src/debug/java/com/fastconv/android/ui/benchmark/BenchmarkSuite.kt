@@ -2,10 +2,17 @@ package com.fastconv.android.ui.benchmark
 
 import androidx.annotation.StringRes
 import com.fastconv.android.R
+import com.fastconv.android.ui.convert.ConvertOptions
+import com.fastconv.android.ui.sheets.FxDraft
 import java.util.Locale
 
-/** Which generated on-device fixture feeds a suite row. All are built in-app; no user file and no ffmpeg binary is involved. */
-enum class SuiteInput { PNG_IMAGE, JPEG_IMAGE, WAV_AUDIO, VIDEO_CLIP }
+/**
+ * Which generated on-device fixture feeds a suite row. All are built in-app;
+ * no user file is involved. The live ffmpeg side (see [SuiteSource]) is the
+ * only path that needs a user-supplied binary, and [AV_CLIP] additionally
+ * needs one at fixture-generation time.
+ */
+enum class SuiteInput { PNG_IMAGE, JPEG_IMAGE, WAV_AUDIO, VIDEO_CLIP, FRAMES, AV_CLIP }
 
 /** How a suite row's output is validated after its timed repeats (untimed). */
 enum class SuiteValidation {
@@ -17,6 +24,9 @@ enum class SuiteValidation {
 
     /** Probe the output with fastconv (dimensions/streams/codec) plus the platform retriever when it answers. */
     VIDEO_PROBE,
+
+    /** Frame extraction: the output directory holds frame images; count and decoded dimensions are checked. */
+    FRAMES_EXTRACTED,
 }
 
 /**
@@ -36,7 +46,35 @@ data class SuiteRow(
     val outputExtension: String,
     val referenceWorkloadId: String?,
     val validation: SuiteValidation,
-)
+    /**
+     * When non-null the fastconv side runs the REAL Convert-workspace
+     * dispatch: a [com.fastconv.android.ui.convert.ConvertJob] +
+     * [com.fastconv.android.ui.convert.ConvertOptions] pair through
+     * [com.fastconv.android.ui.convert.ConversionRequestFactory.create]
+     * into a [com.fastconv.android.ConversionRequest], executed like the
+     * production bridge. [plan] then only carries capability gating and the
+     * human-readable description. This is the path that catches
+     * dispatch-level crashes (e.g. a speed edit flipping
+     * `wantsVideoTranscode`) instead of bypassing them with raw FFI calls.
+     */
+    val factoryOptions: com.fastconv.android.ui.convert.ConvertOptions? = null,
+    /** Target format handed to the factory for [factoryOptions] rows. */
+    val factoryFormat: String? = null,
+    /** Stack-to-video row: multi-image [SuiteInput.FRAMES] input through a StackImages request. */
+    val stackVideo: Boolean = false,
+    /** Video-to-frames row: ExtractFrames request into a per-run directory. */
+    val extractFrames: Boolean = false,
+    /** Expected output duration override for speed/tempo rows; null keeps the fixture duration. */
+    val expectedDurationMs: Long? = null,
+) {
+    /** Dispatch path label shown in UI/reports: how this row reaches the engine. */
+    val dispatchLabel: String = when {
+        stackVideo -> "stack workspace (StackImages request)"
+        extractFrames -> "frames workspace (ExtractFrames request)"
+        factoryOptions != null -> "convert workspace (ConversionRequestFactory)"
+        else -> "direct fastconv plan"
+    }
+}
 
 /**
  * Result of one suite row. [passed] is deliberately strict: all
@@ -49,10 +87,28 @@ data class SuiteRowResult(
     val samplesMs: List<Double>,
     val outputBytes: Long? = null,
     val checks: List<ValidationCheck> = emptyList(),
-    /** Non-null when the conversion itself failed; validation then did not run. */
+    /** Non-null when the fastconv conversion itself failed; validation then did not run. */
     val failure: String? = null,
     /** Stored reference snapshot attached by the ViewModel for display; null means no reference. */
     val reference: BenchmarkReferenceEntry? = null,
+    /** Which contenders this row ran; defaults keep pre-live rows fastconv-only. */
+    val source: SuiteSource = SuiteSource.FASTCONV_ONLY,
+    /** Live ffmpeg repeats on the same generated input; empty unless ffmpeg ran. */
+    val ffmpegSamplesMs: List<Double> = emptyList(),
+    val ffmpegOutputBytes: Long? = null,
+    val ffmpegChecks: List<ValidationCheck> = emptyList(),
+    /** Non-null when the live ffmpeg side failed (missing binary, timeout, exit code, ...). */
+    val ffmpegFailure: String? = null,
+    /** Bounded tail of ffmpeg's merged output for a failed live run. */
+    val ffmpegStderrTail: String? = null,
+    /** User-supplied binary that ran live; null when no live ffmpeg ran. */
+    val ffmpegBinaryPath: String? = null,
+    /** First `ffmpeg version ...` line captured when the binary ran. */
+    val ffmpegVersionLine: String? = null,
+    /** Exact argv after the binary for the live runs (empty when ffmpeg did not run). */
+    val ffmpegArgv: List<String> = emptyList(),
+    /** Executed request kind ("convert_image", "transcode_video", ...) or the direct-plan label. */
+    val dispatchKind: String? = null,
 ) {
     /**
      * Statistics only for a complete median-of-[BenchmarkSuite.REPEATS] set:
@@ -61,15 +117,48 @@ data class SuiteRowResult(
      */
     val stats: TimingStats? get() = if (samplesMs.size == BenchmarkSuite.REPEATS) TimingStats.of(samplesMs) else null
 
-    val passed: Boolean
+    /** Live ffmpeg statistics, under the same complete-set rule as [stats]. */
+    val ffmpegStats: TimingStats? get() =
+        if (ffmpegSamplesMs.size == BenchmarkSuite.REPEATS) TimingStats.of(ffmpegSamplesMs) else null
+
+    private val fastconvPassed: Boolean
         get() = failure == null &&
             samplesMs.size == BenchmarkSuite.REPEATS &&
             checks.isNotEmpty() &&
             checks.all { it.passed }
 
+    private val ffmpegPassed: Boolean
+        get() = ffmpegFailure == null &&
+            ffmpegSamplesMs.size == BenchmarkSuite.REPEATS &&
+            ffmpegChecks.isNotEmpty() &&
+            ffmpegChecks.all { it.passed }
+
+    /**
+     * Strict per-source pass: fastconv-only keeps the original contract,
+     * ffmpeg-only judges the live ffmpeg side alone, and both requires both
+     * sides green. A row whose selected side never validated never passes.
+     */
+    val passed: Boolean
+        get() = when (source) {
+            SuiteSource.FASTCONV_ONLY -> fastconvPassed
+            SuiteSource.FFMPEG_ONLY -> ffmpegPassed
+            SuiteSource.BOTH -> fastconvPassed && ffmpegPassed
+        }
+
     /** Reference/device ratio; null without complete stats or without a stored reference. */
     fun ratioAgainst(entry: BenchmarkReferenceEntry?): Double? =
         referenceRatio(stats?.medianMs, entry)
+
+    /**
+     * Same-input live speedup (`ffmpeg live median / fastconv live median`),
+     * only when both sides ran live to a complete median-of-3 on the same
+     * generated input. Null otherwise - never synthesized from the stored
+     * desktop reference.
+     */
+    val liveSpeedup: Double? get() = speedup(stats, ffmpegStats)
+
+    /** True when the stored desktop reference is the ratio shown for this row (no live ffmpeg side). */
+    val usesStoredReference: Boolean get() = !source.includesFfmpeg || ffmpegStats == null
 }
 
 /** The one-click suite catalog: image, audio and video rows in execution order. */
@@ -184,6 +273,215 @@ object BenchmarkSuite {
             // path this device row does not take.
             referenceWorkloadId = null,
             validation = SuiteValidation.VIDEO_PROBE,
+        ),
+        // --- Dispatch coverage rows (B-G): real Convert/Frames/Stack entry
+        // paths through ConversionRequestFactory / request shapes, so a
+        // dispatch-level crash is caught by the suite, not by users. ---
+        SuiteRow(
+            // The crash repro class: a speed edit alone flips
+            // wantsVideoTranscode (fx.activeCount > 0) and must reach a real
+            // transcode with a temporal speed filter, never a remux.
+            id = "video_speed_2x_transcode",
+            labelRes = R.string.benchmark_suite_row_video_speed_2x,
+            input = SuiteInput.VIDEO_CLIP,
+            plan = FastconvPlan.Video(format = "mp4", vcodec = "h264", acodec = null, quality = null),
+            outputExtension = "mp4",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            factoryOptions = ConvertOptions(
+                fx = FxDraft(temporalSpeed = "2"),
+            ),
+            factoryFormat = "mp4",
+            expectedDurationMs = 750L,
+        ),
+        SuiteRow(
+            // Unity-speed control: the text is non-blank, so the factory still
+            // dispatches a transcode (fx active) - pinned by a dispatch test.
+            id = "video_transcode_speed_unity",
+            labelRes = R.string.benchmark_suite_row_video_speed_unity,
+            input = SuiteInput.VIDEO_CLIP,
+            plan = FastconvPlan.Video(format = "mp4", vcodec = "h264", acodec = null, quality = null),
+            outputExtension = "mp4",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            factoryOptions = ConvertOptions(
+                fx = FxDraft(temporalSpeed = "1"),
+            ),
+            factoryFormat = "mp4",
+        ),
+        SuiteRow(
+            // speed=1.0 remux control: default options (no speed edit) must
+            // stay a stream-copy remux through the factory.
+            id = "video_remux_speed_control",
+            labelRes = R.string.benchmark_suite_row_video_remux_control,
+            input = SuiteInput.VIDEO_CLIP,
+            plan = FastconvPlan.Remux(format = "mkv"),
+            outputExtension = "mkv",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            factoryOptions = ConvertOptions(),
+            factoryFormat = "mkv",
+        ),
+        SuiteRow(
+            id = "audio_speed_2x_mp3",
+            labelRes = R.string.benchmark_suite_row_audio_speed_2x,
+            input = SuiteInput.WAV_AUDIO,
+            plan = FastconvPlan.Audio(format = "mp3", bitrateKbps = 192u),
+            outputExtension = "mp3",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.AUDIO_DECODE_BACK_WAV,
+            factoryOptions = ConvertOptions(
+                audioBitrateKbps = 192u,
+                fx = FxDraft(audioSpeed = "2"),
+            ),
+            factoryFormat = "mp3",
+            expectedDurationMs = 1000L,
+        ),
+        SuiteRow(
+            id = "audio_speed_half_opus",
+            labelRes = R.string.benchmark_suite_row_audio_speed_half,
+            input = SuiteInput.WAV_AUDIO,
+            plan = FastconvPlan.Audio(format = "opus", bitrateKbps = 128u),
+            outputExtension = "opus",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.AUDIO_DECODE_BACK_WAV,
+            factoryOptions = ConvertOptions(
+                audioBitrateKbps = 128u,
+                fx = FxDraft(audioSpeed = "0.5"),
+            ),
+            factoryFormat = "opus",
+            expectedDurationMs = 4000L,
+        ),
+        SuiteRow(
+            id = "stack_frames_to_mp4",
+            labelRes = R.string.benchmark_suite_row_stack_mp4,
+            input = SuiteInput.FRAMES,
+            plan = FastconvPlan.Stack(format = "mp4", fps = 2.0, quality = 80u, loopCount = null),
+            outputExtension = "mp4",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            stackVideo = true,
+        ),
+        SuiteRow(
+            id = "stack_frames_to_mov",
+            labelRes = R.string.benchmark_suite_row_stack_mov,
+            input = SuiteInput.FRAMES,
+            plan = FastconvPlan.Stack(format = "mov", fps = 2.0, quality = 80u, loopCount = null),
+            outputExtension = "mov",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            stackVideo = true,
+        ),
+        SuiteRow(
+            id = "video_extract_frames_png",
+            labelRes = R.string.benchmark_suite_row_extract_png,
+            input = SuiteInput.VIDEO_CLIP,
+            // PNG is lossless and rejects quality natively (proven on the
+            // emulator: "PNG is a lossless format and does not accept
+            // --quality"); the Frames workspace likewise sends no quality.
+            plan = FastconvPlan.Image(format = "png", quality = null),
+            outputExtension = "png",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.FRAMES_EXTRACTED,
+            extractFrames = true,
+        ),
+        SuiteRow(
+            id = "video_extract_frames_jpeg",
+            labelRes = R.string.benchmark_suite_row_extract_jpeg,
+            input = SuiteInput.VIDEO_CLIP,
+            plan = FastconvPlan.Image(format = "jpeg", quality = 90u),
+            outputExtension = "jpg",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.FRAMES_EXTRACTED,
+            extractFrames = true,
+        ),
+        SuiteRow(
+            id = "video_extract_audio_aac",
+            labelRes = R.string.benchmark_suite_row_extract_audio_aac,
+            input = SuiteInput.AV_CLIP,
+            plan = FastconvPlan.Audio(format = "aac", bitrateKbps = 128u),
+            outputExtension = "aac",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.AUDIO_DECODE_BACK_WAV,
+            factoryOptions = ConvertOptions(audioBitrateKbps = 128u),
+            factoryFormat = "aac",
+        ),
+        SuiteRow(
+            id = "video_extract_audio_mp3",
+            labelRes = R.string.benchmark_suite_row_extract_audio_mp3,
+            input = SuiteInput.AV_CLIP,
+            plan = FastconvPlan.Audio(format = "mp3", bitrateKbps = 192u),
+            outputExtension = "mp3",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.AUDIO_DECODE_BACK_WAV,
+            factoryOptions = ConvertOptions(audioBitrateKbps = 192u),
+            factoryFormat = "mp3",
+        ),
+        SuiteRow(
+            id = "png_to_jpeg_quality_30",
+            labelRes = R.string.benchmark_suite_row_png_jpeg_q30,
+            input = SuiteInput.PNG_IMAGE,
+            plan = FastconvPlan.Image(format = "jpeg", quality = 30u),
+            outputExtension = "jpg",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.IMAGE_DECODE_BACK,
+            factoryOptions = ConvertOptions(imageQuality = 30u),
+            factoryFormat = "jpeg",
+        ),
+        SuiteRow(
+            id = "png_to_jpeg_quality_95",
+            labelRes = R.string.benchmark_suite_row_png_jpeg_q95,
+            input = SuiteInput.PNG_IMAGE,
+            plan = FastconvPlan.Image(format = "jpeg", quality = 95u),
+            outputExtension = "jpg",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.IMAGE_DECODE_BACK,
+            factoryOptions = ConvertOptions(imageQuality = 95u),
+            factoryFormat = "jpeg",
+        ),
+        SuiteRow(
+            id = "png_to_webp_lossless",
+            labelRes = R.string.benchmark_suite_row_png_webp_lossless,
+            input = SuiteInput.PNG_IMAGE,
+            plan = FastconvPlan.Image(format = "webp", lossless = true),
+            outputExtension = "webp",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.IMAGE_DECODE_BACK,
+            factoryOptions = ConvertOptions(lossless = true),
+            factoryFormat = "webp",
+        ),
+        SuiteRow(
+            id = "wav_to_mp3_bitrate_64k",
+            labelRes = R.string.benchmark_suite_row_wav_mp3_64k,
+            input = SuiteInput.WAV_AUDIO,
+            plan = FastconvPlan.Audio(format = "mp3", bitrateKbps = 64u),
+            outputExtension = "mp3",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.AUDIO_DECODE_BACK_WAV,
+            factoryOptions = ConvertOptions(audioBitrateKbps = 64u),
+            factoryFormat = "mp3",
+        ),
+        SuiteRow(
+            id = "video_transcode_bitrate_400k",
+            labelRes = R.string.benchmark_suite_row_video_bitrate,
+            input = SuiteInput.VIDEO_CLIP,
+            plan = FastconvPlan.Video(format = "mp4", vcodec = "h264", acodec = null, quality = null),
+            outputExtension = "mp4",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            factoryOptions = ConvertOptions(videoBitrateKbps = 400u),
+            factoryFormat = "mp4",
+        ),
+        SuiteRow(
+            id = "video_transcode_hwdecode_cpu",
+            labelRes = R.string.benchmark_suite_row_video_hwdecode_cpu,
+            input = SuiteInput.VIDEO_CLIP,
+            plan = FastconvPlan.Video(format = "mp4", vcodec = "h264", acodec = null, quality = 80u),
+            outputExtension = "mp4",
+            referenceWorkloadId = null,
+            validation = SuiteValidation.VIDEO_PROBE,
+            factoryOptions = ConvertOptions(videoQuality = 80u, videoHwDecode = "cpu"),
+            factoryFormat = "mp4",
         ),
     )
 
@@ -358,6 +656,39 @@ object BenchmarkSuiteReport {
         for (result in results) {
             appendLine()
             appendLine("${result.rowId}: ${if (result.passed) "PASS" else "FAIL"}")
+            appendLine("- source: ${result.source.reportLabel()}")
+            appendLine(
+                "- dispatch: ${result.dispatchKind ?: BenchmarkSuite.byId(result.rowId)?.dispatchLabel ?: "direct fastconv plan"}",
+            )
+            if (result.source.includesFfmpeg) {
+                val liveStats = result.ffmpegStats
+                if (liveStats != null) {
+                    appendLine(
+                        "- ffmpeg live: ${formatMs(liveStats.medianMs)} median (${liveStats.runs} runs, " +
+                            "same generated input as the fastconv row)",
+                    )
+                } else {
+                    appendLine("- ffmpeg live: n/a (no complete live run)")
+                }
+                result.ffmpegBinaryPath?.let { appendLine("- ffmpeg binary (user-supplied, not bundled): $it") }
+                result.ffmpegVersionLine?.let { appendLine("- ffmpeg version: $it") }
+                if (result.ffmpegArgv.isNotEmpty()) {
+                    appendLine("- ffmpeg argv: ${result.ffmpegArgv.joinToString(" ")}")
+                }
+                result.ffmpegFailure?.let { appendLine("- ffmpeg failure: $it") }
+                result.ffmpegStderrTail?.takeIf { it.isNotBlank() }?.let { tail ->
+                    appendLine("- ffmpeg output tail: ${tail.lineSequence().lastOrNull()?.trim().orEmpty()}")
+                }
+                for (check in result.ffmpegChecks) {
+                    val status = if (check.passed) "PASS" else "FAIL"
+                    val detail = if (check.detail.isEmpty()) "" else " (${check.detail})"
+                    appendLine("- [$status] ffmpeg: ${check.label}$detail")
+                }
+                appendLine(
+                    "- live speedup (ffmpeg live / fastconv live, same input): " +
+                        formatSpeedup(result.liveSpeedup),
+                )
+            }
             val entry = references.forWorkload(BenchmarkSuite.byId(result.rowId)?.referenceWorkloadId)
             if (entry == null) {
                 appendLine("- reference: no reference (no canonical STATE.md row for this workload)")
@@ -366,10 +697,19 @@ object BenchmarkSuiteReport {
                     "- reference: ${formatMs(entry.ffmpegMedianMs)} stored ffmpeg median " +
                         "(${entry.ffmpegTool}, ${entry.desktopWorkload})",
                 )
-                appendLine(
-                    "- ratio reference/device: ${formatSpeedup(result.ratioAgainst(entry))} " +
-                        "(stored desktop median / on-device median; different input sizes, see provenance note)",
-                )
+                if (result.usesStoredReference) {
+                    appendLine(
+                        "- ratio reference/device: ${formatSpeedup(result.ratioAgainst(entry))} " +
+                            "(stored desktop median / on-device median; different input sizes, see provenance note; " +
+                            "stored-reference ratio because no live ffmpeg median is available)",
+                    )
+                } else {
+                    appendLine(
+                        "- ratio reference/device: ${formatSpeedup(result.ratioAgainst(entry))} " +
+                            "(stored desktop median / on-device median; shown for scale only, the live speedup above " +
+                            "is the same-input comparison)",
+                    )
+                }
             }
             result.failure?.let { appendLine("- failure: $it") }
             for (check in result.checks) {
@@ -431,6 +771,33 @@ object BenchmarkSuiteReport {
             appendLine("      \"meanMs\": ${number(stats?.meanMs)},")
             appendLine("      \"runs\": ${result.samplesMs.size},")
             appendLine("      \"outputBytes\": ${result.outputBytes?.toString() ?: "null"},")
+            appendLine("      \"source\": ${quoted(result.source.reportLabel())},")
+            appendLine("      \"sourceMode\": ${quoted(result.source.name.lowercase(Locale.ROOT))},")
+            val ffmpegStats = result.ffmpegStats
+            appendLine("      \"ffmpegLive\": {")
+            appendLine("        \"medianMs\": ${number(ffmpegStats?.medianMs)},")
+            appendLine("        \"minMs\": ${number(ffmpegStats?.minMs)},")
+            appendLine("        \"maxMs\": ${number(ffmpegStats?.maxMs)},")
+            appendLine("        \"meanMs\": ${number(ffmpegStats?.meanMs)},")
+            appendLine("        \"runs\": ${result.ffmpegSamplesMs.size},")
+            appendLine("        \"outputBytes\": ${result.ffmpegOutputBytes?.toString() ?: "null"},")
+            appendLine("        \"binaryPath\": ${quoted(result.ffmpegBinaryPath)},")
+            appendLine("        \"versionLine\": ${quoted(result.ffmpegVersionLine)},")
+            appendLine("        \"failure\": ${quoted(result.ffmpegFailure)},")
+            appendLine("        \"argv\": [${result.ffmpegArgv.joinToString(", ") { quoted(it) } }],")
+            appendLine("        \"checks\": [")
+            result.ffmpegChecks.forEachIndexed { checkIndex, check ->
+                val checkComma = if (checkIndex < result.ffmpegChecks.lastIndex) "," else ""
+                appendLine(
+                    "          {\"label\": ${quoted(check.label)}, \"passed\": ${check.passed}, " +
+                        "\"detail\": ${quoted(check.detail)}}$checkComma",
+                )
+            }
+            appendLine("        ]")
+            appendLine("      },")
+            appendLine("      \"liveSpeedup\": ${number(result.liveSpeedup)},")
+            appendLine("      \"storedReferenceUsedForRatio\": ${result.usesStoredReference},")
+            appendLine("      \"dispatchKind\": ${quoted(result.dispatchKind)},")
             if (entry == null) {
                 appendLine("      \"reference\": null,")
                 appendLine("      \"ratioReferenceOverDevice\": null,")
@@ -461,9 +828,11 @@ object BenchmarkSuiteReport {
     private fun StringBuilder.appendReferenceProvenance(provenance: BenchmarkReferenceProvenance?) {
         if (provenance == null) {
             appendLine("ffmpeg reference: unavailable (stored reference asset missing or unparsable)")
+            appendLine("ffmpeg live    : only with a user-supplied binary; ffmpeg is NOT bundled with the app")
             return
         }
-        appendLine("ffmpeg reference: stored desktop medians, no ffmpeg binary runs on device")
+        appendLine("ffmpeg reference: stored desktop medians (see provenance below)")
+        appendLine("ffmpeg live    : only with a user-supplied binary; ffmpeg is NOT bundled with the app")
         appendLine("reference host : ${provenance.host}")
         appendLine("reference ffmpeg: ${provenance.ffmpegVersion}")
         appendLine("reference source: ${provenance.source}")
@@ -472,14 +841,27 @@ object BenchmarkSuiteReport {
     }
 
     private fun StringBuilder.appendTable(results: List<SuiteRowResult>, references: BenchmarkReferenceTable) {
-        val headers = listOf("feature", "device median", "ffmpeg reference (stored)", "ref/device", "validation")
+        val headers = listOf(
+            "feature", "device median", "ffmpeg live", "ffmpeg reference (stored)",
+            "live speedup / ref/device", "validation",
+        )
         val cells = results.map { result ->
             val entry = references.forWorkload(BenchmarkSuite.byId(result.rowId)?.referenceWorkloadId)
+            val ratioCell = when {
+                result.liveSpeedup != null -> formatSpeedup(result.liveSpeedup)
+                result.usesStoredReference -> formatSpeedup(result.ratioAgainst(entry))
+                else -> "n/a"
+            }
             listOf(
                 result.rowId,
                 result.stats?.let { formatMs(it.medianMs) } ?: "n/a",
+                if (!result.source.includesFfmpeg) {
+                    "not run"
+                } else {
+                    result.ffmpegStats?.let { formatMs(it.medianMs) } ?: "n/a"
+                },
                 entry?.let { "${formatMs(it.ffmpegMedianMs)} (${it.desktopWorkload})" } ?: "no reference",
-                formatSpeedup(result.ratioAgainst(entry)),
+                ratioCell,
                 if (result.passed) "PASS" else "FAIL",
             )
         }

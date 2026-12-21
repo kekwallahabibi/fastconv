@@ -13,31 +13,63 @@ class BenchmarkSuiteTest {
     @Test
     fun catalogCoversRequiredWorkloadClassesInOrder() {
         val rows = BenchmarkSuite.all
-        assertEquals(11, rows.size)
+        assertEquals(28, rows.size)
         assertEquals(rows.size, rows.map { it.id }.toSet().size)
         assertEquals(3, BenchmarkSuite.REPEATS)
 
-        val imageRows = rows.filter { it.input == SuiteInput.PNG_IMAGE || it.input == SuiteInput.JPEG_IMAGE }
+        // The original F47 direct rows stay first, in their original order.
+        val directRows = rows.filter { it.factoryOptions == null && !it.stackVideo && !it.extractFrames }
+        assertEquals(
+            listOf(
+                "png_to_jpeg", "png_to_webp", "png_to_avif", "png_to_gif", "jpeg_to_png",
+                "wav_to_flac", "wav_to_aac", "wav_to_opus", "wav_to_mp3",
+                "video_remux_mp4_to_mkv", "video_transcode_h264",
+            ),
+            directRows.map { it.id },
+        )
+        assertEquals(directRows.map { it.id }, rows.take(directRows.size).map { it.id })
+
+        val imageRows = directRows.filter { it.input == SuiteInput.PNG_IMAGE || it.input == SuiteInput.JPEG_IMAGE }
         assertEquals(
             listOf("jpeg", "webp", "avif", "gif", "png"),
             imageRows.map { (it.plan as FastconvPlan.Image).format },
         )
         assertEquals(SuiteInput.JPEG_IMAGE, rows.single { it.id == "jpeg_to_png" }.input)
 
-        val audioRows = rows.filter { it.input == SuiteInput.WAV_AUDIO }
+        val audioRows = directRows.filter { it.input == SuiteInput.WAV_AUDIO }
         assertEquals(
             listOf("flac", "aac", "opus", "mp3"),
             audioRows.map { (it.plan as FastconvPlan.Audio).format },
         )
 
-        val videoRows = rows.filter { it.input == SuiteInput.VIDEO_CLIP }
+        val videoRows = directRows.filter { it.input == SuiteInput.VIDEO_CLIP }
         assertEquals(listOf("video_remux_mp4_to_mkv", "video_transcode_h264"), videoRows.map { it.id })
         assertTrue(videoRows[0].plan is FastconvPlan.Remux)
         assertTrue(videoRows[1].plan is FastconvPlan.Video)
 
-        // Suite rows are single-input conversions; the video clip itself is
-        // untimed fixture setup (stackImages), never a timed row.
-        assertTrue(rows.none { it.plan is FastconvPlan.Stack })
+        // Dispatch coverage rows (B-G) follow: speed/fx through the factory,
+        // stack-to-video, video-to-frames, video-to-audio, encoding variants.
+        val dispatchIds = rows.drop(directRows.size).map { it.id }
+        assertEquals(
+            listOf(
+                "video_speed_2x_transcode", "video_transcode_speed_unity", "video_remux_speed_control",
+                "audio_speed_2x_mp3", "audio_speed_half_opus",
+                "stack_frames_to_mp4", "stack_frames_to_mov",
+                "video_extract_frames_png", "video_extract_frames_jpeg",
+                "video_extract_audio_aac", "video_extract_audio_mp3",
+                "png_to_jpeg_quality_30", "png_to_jpeg_quality_95", "png_to_webp_lossless",
+                "wav_to_mp3_bitrate_64k", "video_transcode_bitrate_400k", "video_transcode_hwdecode_cpu",
+            ),
+            dispatchIds,
+        )
+        assertTrue(rows.filter { it.stackVideo }.all { it.plan is FastconvPlan.Stack })
+        assertEquals(2, rows.count { it.stackVideo })
+        assertEquals(2, rows.count { it.extractFrames })
+        assertEquals(2, rows.count { it.input == SuiteInput.AV_CLIP })
+        // The crash repro class is present: speed 2x through the factory.
+        val speedRow = rows.single { it.id == "video_speed_2x_transcode" }
+        assertEquals("2", speedRow.factoryOptions?.fx?.temporalSpeed)
+        assertTrue(speedRow.factoryOptions!!.wantsVideoTranscode)
     }
 
     @Test

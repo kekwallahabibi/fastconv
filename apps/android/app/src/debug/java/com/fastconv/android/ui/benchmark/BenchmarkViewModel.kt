@@ -83,6 +83,9 @@ data class BenchmarkUiState(
     val reportPath: String? = null,
     val error: BenchmarkError? = null,
     /** One-click suite state; [running] is the shared lock against single runs. */
+    val suiteSource: SuiteSource = SuiteSource.FASTCONV_ONLY,
+    /** True once the user picked a suite source explicitly; discovery defaults stop overriding it. */
+    val suiteSourceLocked: Boolean = false,
     val suiteRunning: Boolean = false,
     val suiteCurrentRowId: String? = null,
     val suiteCompletedRows: Int = 0,
@@ -141,7 +144,34 @@ class BenchmarkViewModel(
     val state: StateFlow<BenchmarkUiState> = mutableState.asStateFlow()
 
     init {
-        refreshFfmpeg()
+        // Restore a previously picked ffmpeg binary before discovery, so a
+        // SAF pick survives process death and stays the first candidate.
+        scope.launch {
+            val restored = withContext(Dispatchers.IO) { restoredPickedFfmpegPath() }
+            if (!restored.isNullOrBlank() && mutableState.value.ffmpegPathInput.isBlank()) {
+                mutableState.update { it.copy(ffmpegPathInput = restored) }
+            }
+            refreshFfmpeg()
+        }
+    }
+
+    private fun restoredPickedFfmpegPath(): String? = try {
+        context.getSharedPreferences(PICKED_FFMPEG_PREFS, Context.MODE_PRIVATE)
+            .getString(PICKED_FFMPEG_KEY, null)
+    } catch (failure: RuntimeException) {
+        null
+    }
+
+    private fun persistPickedFfmpegPath(path: String) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                context.getSharedPreferences(PICKED_FFMPEG_PREFS, Context.MODE_PRIVATE)
+                    .edit().putString(PICKED_FFMPEG_KEY, path).apply()
+            } catch (failure: RuntimeException) {
+                // Persistence is a convenience: the in-memory pick still
+                // drives this session's discovery and runs.
+            }
+        }
     }
 
     fun selectFixture(kind: FixtureKind) {
@@ -185,11 +215,33 @@ class BenchmarkViewModel(
         mutableState.update { it.copy(ffmpegPathInput = value) }
     }
 
-    /** A path picked from the system file picker: store it, then re-run detection. */
+    /** A path picked from the system file picker: persist it, store it, then re-run detection. */
     fun setFfmpegPathFromPicker(path: String) {
         if (mutableState.value.running) return
+        persistPickedFfmpegPath(path)
         mutableState.update { it.copy(ffmpegPathInput = path) }
         refreshFfmpeg()
+    }
+
+    /**
+     * Explicit one-click suite source choice. Locks the selector against
+     * discovery defaults and clears stale suite results, whose source
+     * labels would otherwise describe a run that used another contender set.
+     */
+    fun selectSuiteSource(source: SuiteSource) {
+        if (mutableState.value.running) return
+        mutableState.update {
+            it.copy(
+                suiteSource = source,
+                suiteSourceLocked = true,
+                suiteResults = emptyList(),
+                suiteReportText = null,
+                suiteReportJson = null,
+                suiteReportPath = null,
+                suiteJsonPath = null,
+                suiteCompletedRows = 0,
+            )
+        }
     }
 
     fun selectMode(mode: BenchmarkMode) {
@@ -231,7 +283,16 @@ class BenchmarkViewModel(
             val lookup = withContext(Dispatchers.IO) {
                 FfmpegLocator(context).locate(userPath)
             }
-            mutableState.update { it.copy(ffmpegLookup = lookup) }
+            mutableState.update { current ->
+                // Default Both when a binary is found (and fastconv-only when
+                // none is) only until the user chooses a source explicitly.
+                val source = if (current.suiteSourceLocked) {
+                    current.suiteSource
+                } else {
+                    defaultSuiteSource(lookup.tool != null)
+                }
+                current.copy(ffmpegLookup = lookup, suiteSource = source)
+            }
         }
     }
 
@@ -312,11 +373,13 @@ class BenchmarkViewModel(
 
     /**
      * One-click suite: generates every fixture on device, then runs all
-     * [BenchmarkSuite] rows sequentially through fastconv only. No ffmpeg
-     * binary and no ffprobe are invoked anywhere in this path; ffmpeg
-     * medians come from the stored reference asset. Shares the [running]
-     * lock and the cancel flag with the single-preset run, so the two can
-     * never overlap.
+     * [BenchmarkSuite] rows sequentially for the selected [SuiteSource].
+     * The live ffmpeg side (when selected) runs a user-supplied binary -
+     * ffmpeg is NOT bundled with the app - through the same discovery as
+     * the single-preset runs, on the same generated inputs. Stored desktop
+     * references stay visible as their own labelled column in every mode.
+     * Shares the [running] lock and the cancel flag with the single-preset
+     * run, so the two can never overlap.
      */
     fun runSuite() {
         if (mutableState.value.running) return
@@ -491,9 +554,24 @@ class BenchmarkViewModel(
 
     /** Suite implementation: fixtures, sequential run, validation, text+JSON exports. */
     private suspend fun executeSuite() {
+        val suiteSource = mutableState.value.suiteSource
+        val ffmpegLookup = FfmpegLocator(context).locate(mutableState.value.ffmpegPathInput)
+        mutableState.update { it.copy(ffmpegLookup = ffmpegLookup) }
+        val ffmpegTool = ffmpegLookup.tool
+        val ffmpegVersionLine = ffmpegLookup.validStatus?.versionLine
+        val ffmpegUnavailableReason = if (ffmpegTool == null) {
+            val primary = ffmpegLookup.primaryStatus
+            if (primary != null) {
+                "no usable ffmpeg binary: ${primary.path} [${primary.source}]: ${primary.detail}"
+            } else {
+                "no usable ffmpeg binary discovered; ffmpeg is not bundled with the app"
+            }
+        } else {
+            null
+        }
         val (references, referenceError) = loadReferenceTable()
         val suiteDir = createSuiteDirectory()
-        val prepared = prepareSuiteInputs(suiteDir)
+        val prepared = prepareSuiteInputs(suiteDir, ffmpegTool)
         ensureNotCancelled()
 
         val capabilities = try {
@@ -523,6 +601,28 @@ class BenchmarkViewModel(
                 probe = MediaProbe(ffprobe = null),
             ),
             supported = supported,
+            source = suiteSource,
+            ffmpegBinaryPath = ffmpegTool?.path,
+            ffmpegVersionLine = ffmpegVersionLine,
+            ffmpegUnavailableReason = ffmpegUnavailableReason,
+            factoryCapabilities = capabilities,
+            onRowStartPersist = { row, index, total ->
+                // Inline-persisted BEFORE the row's native code runs: a crash
+                // mid-row leaves this row as the last breadcrumb, which the
+                // previous-exit banner + diagnostics export surface on relaunch.
+                breadcrumbs.recordAndPersist(
+                    com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                    "suite_row_started",
+                    "row=${row.id} index=$index/$total source=${suiteSource.name.lowercase(Locale.ROOT)} " +
+                        "dispatch=${row.dispatchLabel.take(60)}",
+                )
+            },
+        )
+        breadcrumbs.recordAndPersist(
+            com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+            "suite_started",
+            "source=${suiteSource.name.lowercase(Locale.ROOT)} rows=${BenchmarkSuite.all.size} " +
+                "ffmpeg=${ffmpegTool?.path ?: "none"}",
         )
         val results = runner.runSuite(
             inputs = prepared.inputs,
@@ -546,6 +646,13 @@ class BenchmarkViewModel(
                     current.copy(suiteResults = updated, suiteCompletedRows = updated.size)
                 }
             },
+            multiInputs = prepared.multiInputs,
+        )
+        breadcrumbs.recordAndPersist(
+            com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+            "suite_finished",
+            "source=${suiteSource.name.lowercase(Locale.ROOT)} rows=${results.size} " +
+                "passed=${results.count { it.passed }}",
         )
         ensureNotCancelled()
 
@@ -556,7 +663,15 @@ class BenchmarkViewModel(
             "device   : ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT}, ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"})",
             "app      : ${context.packageName} ${BuildConfig.VERSION_NAME} (debug)",
             "run dir  : ${suiteDir.absolutePath}",
-            "mode     : one-click suite (fastconv-only on device; no ffmpeg binary runs; ffmpeg medians are stored references)",
+            "mode     : one-click suite, source=${suiteSource.reportLabel()} (per row: fastconv repeats, then live ffmpeg repeats when selected; rows sequential)",
+            "ffmpeg   : NOT bundled with the app; live rows need a user-supplied binary",
+            if (ffmpegTool != null) {
+                "ffmpeg at: ${ffmpegTool.path} [${sourceLabel(ffmpegTool.source)}] version: ${ffmpegVersionLine ?: "unavailable"}"
+            } else if (suiteSource.includesFfmpeg) {
+                "ffmpeg at: unavailable (${ffmpegUnavailableReason ?: "no usable binary discovered"})"
+            } else {
+                "ffmpeg at: not selected (stored references only)"
+            },
             "fixtures : generated on device in ${File(suiteDir, "fixtures").absolutePath} " +
                 "(${BenchmarkFixtures.IMAGE_WIDTH}x${BenchmarkFixtures.IMAGE_HEIGHT} PNG, " +
                 "${BenchmarkFixtures.AUDIO_SECONDS} s ${BenchmarkFixtures.AUDIO_SAMPLE_RATE} Hz WAV, " +
@@ -567,8 +682,21 @@ class BenchmarkViewModel(
             add(
                 "Stored ffmpeg medians are desktop times for the named desktop workload on SCHWARZBAER2 " +
                     "(ffmpeg n9.1); the on-device fixtures are much smaller, so ref/device is a cross-workload " +
-                    "scale indicator, not a same-work speedup.",
+                    "scale indicator, not a same-work speedup. The stored-reference ratio is shown only while " +
+                    "no live ffmpeg median exists for the row.",
             )
+            if (suiteSource.includesFfmpeg) {
+                add(
+                    "Live ffmpeg rows run the user-supplied binary ${ffmpegTool?.path ?: "(none found)"} " +
+                        "on the same generated inputs as the fastconv rows (median of 3, per-run timeout " +
+                        "${FfmpegProcess.DEFAULT_TIMEOUT_MS / 1000} s, bounded captured output); the live speedup " +
+                        "is reported only when both sides completed all repeats.",
+                )
+                if (suiteSource == SuiteSource.BOTH) {
+                    add("Both mode order per row: fastconv repeats and validation first, then ffmpeg repeats and validation; rows run sequentially.")
+                }
+            }
+            add("ffmpeg is not bundled with the app; without a user-supplied binary the live ffmpeg side fails per row with the discovery verdict.")
             add("Decode-back validation runs through fastconv FFI after the timed repeats and is not timed.")
             add(
                 "Video duration is checked only when MediaMetadataRetriever can read the container; " +
@@ -646,6 +774,7 @@ class BenchmarkViewModel(
     private data class PreparedSuiteInputs(
         val inputs: Map<SuiteInput, File>,
         val failures: Map<SuiteInput, String>,
+        val multiInputs: Map<SuiteInput, List<File>> = emptyMap(),
     )
 
     /**
@@ -654,7 +783,7 @@ class BenchmarkViewModel(
      * recorded per input and fails only the rows that need it, while the
      * rest of the suite still runs.
      */
-    private suspend fun prepareSuiteInputs(suiteDir: File): PreparedSuiteInputs {
+    private suspend fun prepareSuiteInputs(suiteDir: File, ffmpegTool: FfmpegTool?): PreparedSuiteInputs {
         val fixturesDir = File(suiteDir, "fixtures")
         val inputs = mutableMapOf<SuiteInput, File>()
         val failures = mutableMapOf<SuiteInput, String>()
@@ -730,7 +859,49 @@ class BenchmarkViewModel(
             // overwriting it with a generic message.
             failures.getOrPut(SuiteInput.VIDEO_CLIP) { "frame fixture unavailable" }
         }
-        return PreparedSuiteInputs(inputs = inputs, failures = failures)
+
+        // Audio+video clip for the extraction rows. fastconv has no
+        // audio+video muxing entry for a silent stacked clip, so this
+        // fixture is generated with the user-supplied ffmpeg when present;
+        // without one the extraction rows fail with this concrete setup
+        // reason instead of a fabricated clip.
+        if (ffmpegTool != null) {
+            prepare(SuiteInput.AV_CLIP) {
+                val clip = File(fixturesDir, "av-clip.mp4")
+                val result = FfmpegProcess(ffmpegTool.path).run(
+                    listOf(
+                        "-y",
+                        "-f", "lavfi",
+                        "-i", "testsrc2=size=${BenchmarkFixtures.VIDEO_WIDTH}x${BenchmarkFixtures.VIDEO_HEIGHT}:rate=30:duration=2",
+                        "-f", "lavfi",
+                        "-i", "sine=frequency=440:sample_rate=${BenchmarkFixtures.AUDIO_SAMPLE_RATE}:duration=2",
+                        "-map", "0:v", "-map", "1:a",
+                        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "128k",
+                        "-shortest",
+                        clip.absolutePath,
+                    ),
+                )
+                if (!result.succeeded || !clip.isFile || clip.length() == 0L) {
+                    throw BenchmarkToolException(
+                        "ffmpeg could not generate the audio+video fixture " +
+                            "(exit ${result.exitCode}): ${result.output.trim().takeLast(400)}",
+                    )
+                }
+                clip
+            }
+        } else {
+            failures[SuiteInput.AV_CLIP] =
+                "audio+video fixture needs a user-supplied ffmpeg binary (none found); ffmpeg is not bundled"
+        }
+
+        val multiInputs = buildMap {
+            if (frames != null) put(SuiteInput.FRAMES, frames)
+        }
+        if (frames == null) {
+            failures.getOrPut(SuiteInput.FRAMES) { failures[SuiteInput.VIDEO_CLIP] ?: "frame fixture unavailable" }
+        }
+        return PreparedSuiteInputs(inputs = inputs, failures = failures, multiInputs = multiInputs)
     }
 
     private suspend fun prepareFrames(
@@ -854,9 +1025,11 @@ class BenchmarkViewModel(
     }
 
     private fun sourceLabel(source: FfmpegSource): String = when (source) {
-        FfmpegSource.USER_INPUT -> "typed path"
+        FfmpegSource.USER_INPUT -> "typed/picked path"
+        FfmpegSource.EXTERNAL_FILES -> "app external files"
         FfmpegSource.BUNDLED_LIB -> "bundled native library"
         FfmpegSource.TMP -> "/data/local/tmp"
+        FfmpegSource.PATH_LOOKUP -> "PATH lookup"
     }
 
     private fun fastconvProfile(): String = try {
@@ -891,6 +1064,9 @@ class BenchmarkViewModel(
 
     companion object {
         const val REFERENCE_ASSET = "benchmark_reference.json"
+
+        private const val PICKED_FFMPEG_PREFS = "benchmark_ffmpeg"
+        private const val PICKED_FFMPEG_KEY = "picked_ffmpeg_path"
 
         const val MIN_WARMUP = 0
         const val MAX_WARMUP = 3

@@ -63,14 +63,14 @@ class BenchmarkSuiteRunnerTest {
 
         override fun compiledCapabilities(): FfiCompiledCapabilities = FfiCompiledCapabilities(
             profileName = "stub",
-            imageInputs = emptyList(),
-            imageOutputs = emptyList(),
-            audioInputs = emptyList(),
-            audioOutputs = emptyList(),
-            videoContainers = emptyList(),
-            videoDecodeCodecs = emptyList(),
-            videoEncodeCodecs = emptyList(),
-            animatedOutputs = emptyList(),
+            imageInputs = listOf("png", "jpeg"),
+            imageOutputs = listOf("jpeg", "webp", "avif", "gif", "png"),
+            audioInputs = listOf("wav"),
+            audioOutputs = listOf("flac", "aac", "opus", "mp3", "wav"),
+            videoContainers = listOf("mp4", "mkv", "mov"),
+            videoDecodeCodecs = listOf("h264", "mjpeg"),
+            videoEncodeCodecs = listOf("h264", "mjpeg"),
+            animatedOutputs = listOf("gif", "webp"),
             mediacodecCompiled = false,
             mediacodecVideoOutputSupported = false,
             nvencCompiled = false,
@@ -192,6 +192,9 @@ class BenchmarkSuiteRunnerTest {
             observer: ConversionObserver?,
         ): String {
             calls += "frames:$format"
+            val dir = File(outputDir)
+            dir.mkdirs()
+            File(dir, "frame_01.png").writeBytes(byteArrayOf(1, 2, 3, 4))
             return "stub"
         }
 
@@ -226,7 +229,7 @@ class BenchmarkSuiteRunnerTest {
             isCancelled: () -> Boolean,
         ): List<ValidationCheck> {
             validatedRowIds += row.id
-            return listOf(ValidationCheck("stub validation", passed = output.isFile))
+            return listOf(ValidationCheck("stub validation", passed = output.isFile || output.isDirectory))
         }
     }
 
@@ -243,6 +246,11 @@ class BenchmarkSuiteRunnerTest {
         SuiteInput.JPEG_IMAGE to inputFile(dir, "image.jpg"),
         SuiteInput.WAV_AUDIO to inputFile(dir, "audio.wav"),
         SuiteInput.VIDEO_CLIP to inputFile(dir, "clip.mp4"),
+        SuiteInput.AV_CLIP to inputFile(dir, "av-clip.mp4"),
+    )
+
+    private fun allMultiInputs(dir: File): Map<SuiteInput, List<File>> = mapOf(
+        SuiteInput.FRAMES to (1..3).map { inputFile(dir, "frame_0$it.png") },
     )
 
     private fun runner(
@@ -255,6 +263,7 @@ class BenchmarkSuiteRunnerTest {
         validator = validator,
         clock = StepClock(),
         supported = supported,
+        factoryCapabilities = engine.compiledCapabilities(),
     )
 
     @Test
@@ -264,6 +273,7 @@ class BenchmarkSuiteRunnerTest {
         val validator = RecordingValidator()
         val results = runner(engine, validator).runSuite(
             inputs = allInputs(dir),
+            multiInputs = allMultiInputs(dir),
             setupFailures = emptyMap(),
             outputDir = File(dir, "rows"),
             isCancelled = { false },
@@ -273,11 +283,22 @@ class BenchmarkSuiteRunnerTest {
         assertTrue(results.all { it.passed })
         assertTrue(results.all { it.samplesMs.size == BenchmarkSuite.REPEATS })
         assertTrue(results.all { it.stats?.medianMs == 10.0 })
-        // Sequential execution order, pinned to the catalog formats.
+        // Sequential execution order, pinned to the catalog formats,
+        // including the dispatch rows' engine calls (factory routes
+        // speed/bitrate video rows to a CPU h264 transcode, the remux
+        // control to a remux, stack rows to stackImages, extraction rows
+        // to extractFrames, and video-audio rows to convertAudio).
         val expectedCalls = listOf(
             "image:jpeg", "image:webp", "image:avif", "image:gif", "image:png",
             "audio:flac", "audio:aac", "audio:opus", "audio:mp3",
             "remux:mkv", "video:h264:cpu/cpu",
+            "video:h264:cpu/cpu", "video:h264:cpu/cpu", "remux:mkv",
+            "audio:mp3", "audio:opus",
+            "stack:mp4", "stack:mov",
+            "frames:png", "frames:jpeg",
+            "audio:aac", "audio:mp3",
+            "image:jpeg", "image:jpeg", "image:webp",
+            "audio:mp3", "video:h264:cpu/auto", "video:h264:cpu/cpu",
         ).flatMap { call -> List(BenchmarkSuite.REPEATS) { call } }
         assertEquals(expectedCalls, engine.calls)
         assertEquals(BenchmarkSuite.all.map { it.id }, validator.validatedRowIds)
@@ -289,12 +310,13 @@ class BenchmarkSuiteRunnerTest {
         val engine = StubEngine(failOnFormat = "avif")
         val results = runner(engine, RecordingValidator()).runSuite(
             inputs = allInputs(dir),
+            multiInputs = allMultiInputs(dir),
             setupFailures = emptyMap(),
             outputDir = File(dir, "rows"),
             isCancelled = { false },
         )
 
-        assertEquals(11, results.size)
+        assertEquals(BenchmarkSuite.all.size, results.size)
         val failed = results.single { it.rowId == "png_to_avif" }
         assertFalse(failed.passed)
         assertTrue(failed.failure?.contains("avif") == true)
@@ -312,6 +334,7 @@ class BenchmarkSuiteRunnerTest {
         try {
             runner(engine, RecordingValidator()).runSuite(
                 inputs = allInputs(dir),
+                multiInputs = allMultiInputs(dir),
                 setupFailures = emptyMap(),
                 outputDir = File(dir, "rows"),
                 isCancelled = { cancelled.get() },
@@ -334,6 +357,7 @@ class BenchmarkSuiteRunnerTest {
         try {
             runner(engine, RecordingValidator()).runSuite(
                 inputs = allInputs(dir),
+                multiInputs = allMultiInputs(dir),
                 setupFailures = emptyMap(),
                 outputDir = File(dir, "rows"),
                 isCancelled = { false },
@@ -351,6 +375,7 @@ class BenchmarkSuiteRunnerTest {
         val inputs = allInputs(dir) - SuiteInput.JPEG_IMAGE - SuiteInput.VIDEO_CLIP
         val results = runner(StubEngine(), RecordingValidator()).runSuite(
             inputs = inputs,
+            multiInputs = allMultiInputs(dir),
             setupFailures = mapOf(
                 SuiteInput.JPEG_IMAGE to "jpeg derived fixture failed",
                 SuiteInput.VIDEO_CLIP to "clip generation failed",
@@ -360,7 +385,15 @@ class BenchmarkSuiteRunnerTest {
         )
 
         val failedIds = results.filter { !it.passed }.map { it.rowId }.toSet()
-        assertEquals(setOf("jpeg_to_png", "video_remux_mp4_to_mkv", "video_transcode_h264"), failedIds)
+        assertEquals(
+            setOf(
+                "jpeg_to_png", "video_remux_mp4_to_mkv", "video_transcode_h264",
+                "video_speed_2x_transcode", "video_transcode_speed_unity", "video_remux_speed_control",
+                "video_extract_frames_png", "video_extract_frames_jpeg",
+                "video_transcode_bitrate_400k", "video_transcode_hwdecode_cpu",
+            ),
+            failedIds,
+        )
         assertTrue(
             results.single { it.rowId == "jpeg_to_png" }.failure?.contains("jpeg derived fixture failed") == true,
         )
@@ -377,6 +410,7 @@ class BenchmarkSuiteRunnerTest {
             supported = { plan -> !(plan is FastconvPlan.Image && plan.format == "gif") },
         ).runSuite(
             inputs = allInputs(dir),
+            multiInputs = allMultiInputs(dir),
             setupFailures = emptyMap(),
             outputDir = File(dir, "rows"),
             isCancelled = { false },

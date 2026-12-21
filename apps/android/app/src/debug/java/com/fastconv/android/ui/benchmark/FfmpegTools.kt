@@ -12,7 +12,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 /** Where a located tool came from; every hit is labelled in the UI and report. */
-enum class FfmpegSource { USER_INPUT, BUNDLED_LIB, TMP }
+enum class FfmpegSource { USER_INPUT, EXTERNAL_FILES, BUNDLED_LIB, TMP, PATH_LOOKUP }
 
 /** A located executable plus its provenance. */
 data class FfmpegTool(val path: String, val source: FfmpegSource)
@@ -248,11 +248,19 @@ class BenchmarkToolException(message: String, cause: Throwable? = null) : Except
 
 /**
  * Documented ffmpeg search order, first valid hit wins:
- * (a) the path typed on the benchmark screen, (b) a bundled debug binary in
- * the app's native library directory (`jniLibs/<abi>/libffmpeg.so`), (c)
- * `/data/local/tmp/ffmpeg`. Only the native library directory is guaranteed
- * executable by the app on API 29+: files in the app home directory can no
- * longer be exec'd there. Pure so the order is unit-tested.
+ * (a) the user-supplied path (typed, or picked through the SAF picker and
+ * persisted), (b) `ffmpeg` in the app external files directory, (c) a
+ * bundled debug binary in the app's native library directory
+ * (`jniLibs/<abi>/libffmpeg.so`), (d) `/data/local/tmp/ffmpeg`, (e) a
+ * `ffmpeg` found by scanning the process `PATH`.
+ *
+ * ffmpeg is NOT bundled with the app in any variant; every candidate is a
+ * user-supplied binary and the row/report labels say so. Only the native
+ * library directory is guaranteed executable by the app on API 29+ (W^X,
+ * R-ANDROID-06): an external-files or picked binary may be rejected by the
+ * exec-bit/ELF/`-version` probes below and then surfaces as a concrete
+ * per-candidate verdict instead of a silent skip. Pure so the order is
+ * unit-tested.
  */
 object FfmpegSearchOrder {
     const val TMP_FFMPEG: String = "/data/local/tmp/ffmpeg"
@@ -260,15 +268,40 @@ object FfmpegSearchOrder {
     /** Name of the optional bundled binary inside the native library directory. */
     const val BUNDLED_FFMPEG: String = "libffmpeg.so"
 
+    /** Binary file name looked for in the external files directory and on PATH. */
+    const val BINARY_NAME: String = "ffmpeg"
+
     fun candidates(
         userPath: String?,
         nativeLibPath: String?,
         tmpPath: String = TMP_FFMPEG,
+        externalFilesPath: String? = null,
+        pathFfmpegPath: String? = null,
     ): List<FfmpegCandidate> = listOfNotNull(
         userPath?.trim()?.takeIf { it.isNotEmpty() }?.let { FfmpegCandidate(it, FfmpegSource.USER_INPUT) },
+        externalFilesPath?.takeIf { it.isNotBlank() }?.let { FfmpegCandidate(it, FfmpegSource.EXTERNAL_FILES) },
         nativeLibPath?.let { FfmpegCandidate(it, FfmpegSource.BUNDLED_LIB) },
         FfmpegCandidate(tmpPath, FfmpegSource.TMP),
+        pathFfmpegPath?.takeIf { it.isNotBlank() }?.let { FfmpegCandidate(it, FfmpegSource.PATH_LOOKUP) },
     )
+
+    /**
+     * First `ffmpeg` file found scanning [pathEnv] (split on ':'), or null.
+     * Pure given the [isFile] probe so it is host-tested without Android.
+     */
+    fun pathLookupCandidate(
+        pathEnv: String?,
+        isFile: (String) -> Boolean = { defaultIsFile(it) },
+    ): String? {
+        if (pathEnv.isNullOrBlank()) return null
+        return pathEnv.split(':')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { File(it, BINARY_NAME).absolutePath }
+            .firstOrNull(isFile)
+    }
+
+    private fun defaultIsFile(path: String): Boolean = File(path).isFile
 }
 
 data class FfmpegCandidate(val path: String, val source: FfmpegSource)
@@ -296,6 +329,8 @@ class FfmpegLocator(private val context: Context) {
         val candidates = FfmpegSearchOrder.candidates(
             userPath = userPath,
             nativeLibPath = bundledFfmpegPath(),
+            externalFilesPath = externalFilesFfmpegPath(),
+            pathFfmpegPath = FfmpegSearchOrder.pathLookupCandidate(System.getenv("PATH")),
         )
         // Search order is authoritative: stop after the first VALID candidate so
         // locate() costs at most one version probe. Rejected entries stay recorded.
@@ -381,6 +416,16 @@ class FfmpegLocator(private val context: Context) {
             result.exitCode != 0 -> FfmpegVersionProbe.Failed(result.exitCode, result.output)
             else -> FfmpegVersionProbe.Success(result.output)
         }
+    }
+
+    /** `ffmpeg` inside the app external files directory, or null when unavailable. */
+    private fun externalFilesFfmpegPath(): String? {
+        val dir = try {
+            context.getExternalFilesDir(null)
+        } catch (failure: RuntimeException) {
+            null
+        } ?: return null
+        return File(dir, FfmpegSearchOrder.BINARY_NAME).absolutePath
     }
 
     /** `nativeLibraryDir/libffmpeg.so`, or null when the platform did not extract libs. */
