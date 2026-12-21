@@ -141,8 +141,8 @@ class BenchmarkSuiteRunner(
                 } else {
                     null
                 },
-                ffmpegBinaryPath = ffmpegBinaryPath,
-                ffmpegVersionLine = ffmpegVersionLine,
+                ffmpegBinaryPath = if (source.includesFfmpeg) ffmpegBinaryPath else null,
+                ffmpegVersionLine = if (source.includesFfmpeg) ffmpegVersionLine else null,
             )
         }
         if (!rowDir.exists() && !rowDir.mkdirs()) {
@@ -155,8 +155,8 @@ class BenchmarkSuiteRunner(
                 source = source,
                 ffmpegChecks = ffmpegUnavailableChecks(detail),
                 ffmpegFailure = if (source.includesFfmpeg) detail else null,
-                ffmpegBinaryPath = ffmpegBinaryPath,
-                ffmpegVersionLine = ffmpegVersionLine,
+                ffmpegBinaryPath = if (source.includesFfmpeg) ffmpegBinaryPath else null,
+                ffmpegVersionLine = if (source.includesFfmpeg) ffmpegVersionLine else null,
             )
         }
 

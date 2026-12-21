@@ -286,12 +286,14 @@ object FfmpegSearchOrder {
     )
 
     /**
-     * First `ffmpeg` file found scanning [pathEnv] (split on ':'), or null.
-     * Pure given the [isFile] probe so it is host-tested without Android.
+     * First executable `ffmpeg` file found scanning [pathEnv] (split on ':'),
+     * or null. A non-executable file is skipped so a later usable PATH entry
+     * still wins. Pure given the [isFile] probe so it is host-tested without
+     * Android.
      */
     fun pathLookupCandidate(
         pathEnv: String?,
-        isFile: (String) -> Boolean = { defaultIsFile(it) },
+        isFile: (String) -> Boolean = { defaultIsExecutableFile(it) },
     ): String? {
         if (pathEnv.isNullOrBlank()) return null
         return pathEnv.split(':')
@@ -301,7 +303,8 @@ object FfmpegSearchOrder {
             .firstOrNull(isFile)
     }
 
-    private fun defaultIsFile(path: String): Boolean = File(path).isFile
+    private fun defaultIsExecutableFile(path: String): Boolean =
+        File(path).let { it.isFile && it.canExecute() }
 }
 
 data class FfmpegCandidate(val path: String, val source: FfmpegSource)

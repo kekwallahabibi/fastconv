@@ -286,12 +286,25 @@ class BenchmarkViewModel(
             mutableState.update { current ->
                 // Default Both when a binary is found (and fastconv-only when
                 // none is) only until the user chooses a source explicitly.
-                val source = if (current.suiteSourceLocked) {
-                    current.suiteSource
-                } else {
-                    defaultSuiteSource(lookup.tool != null)
+                // A running suite keeps the source it started with, and a
+                // discovery-driven source change invalidates the previous
+                // suite exports whose labels would describe another set.
+                val source = when {
+                    current.running -> current.suiteSource
+                    current.suiteSourceLocked -> current.suiteSource
+                    else -> defaultSuiteSource(lookup.tool != null)
                 }
-                current.copy(ffmpegLookup = lookup, suiteSource = source)
+                val sourceChanged = source != current.suiteSource
+                current.copy(
+                    ffmpegLookup = lookup,
+                    suiteSource = source,
+                    suiteResults = if (sourceChanged) emptyList() else current.suiteResults,
+                    suiteCompletedRows = if (sourceChanged) 0 else current.suiteCompletedRows,
+                    suiteReportText = if (sourceChanged) null else current.suiteReportText,
+                    suiteReportJson = if (sourceChanged) null else current.suiteReportJson,
+                    suiteReportPath = if (sourceChanged) null else current.suiteReportPath,
+                    suiteJsonPath = if (sourceChanged) null else current.suiteJsonPath,
+                )
             }
         }
     }
@@ -610,16 +623,14 @@ class BenchmarkViewModel(
                 // Inline-persisted BEFORE the row's native code runs: a crash
                 // mid-row leaves this row as the last breadcrumb, which the
                 // previous-exit banner + diagnostics export surface on relaunch.
-                breadcrumbs.recordAndPersist(
-                    com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                recordBenchmarkBreadcrumb(
                     "suite_row_started",
                     "row=${row.id} index=$index/$total source=${suiteSource.name.lowercase(Locale.ROOT)} " +
                         "dispatch=${row.dispatchLabel.take(60)}",
                 )
             },
         )
-        breadcrumbs.recordAndPersist(
-            com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+        recordBenchmarkBreadcrumb(
             "suite_started",
             "source=${suiteSource.name.lowercase(Locale.ROOT)} rows=${BenchmarkSuite.all.size} " +
                 "ffmpeg=${ffmpegTool?.path ?: "none"}",
@@ -648,8 +659,7 @@ class BenchmarkViewModel(
             },
             multiInputs = prepared.multiInputs,
         )
-        breadcrumbs.recordAndPersist(
-            com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+        recordBenchmarkBreadcrumb(
             "suite_finished",
             "source=${suiteSource.name.lowercase(Locale.ROOT)} rows=${results.size} " +
                 "passed=${results.count { it.passed }}",
@@ -870,6 +880,7 @@ class BenchmarkViewModel(
                 val clip = File(fixturesDir, "av-clip.mp4")
                 val result = FfmpegProcess(ffmpegTool.path).run(
                     listOf(
+                        "-nostdin",
                         "-y",
                         "-f", "lavfi",
                         "-i", "testsrc2=size=${BenchmarkFixtures.VIDEO_WIDTH}x${BenchmarkFixtures.VIDEO_HEIGHT}:rate=30:duration=2",
@@ -1022,6 +1033,25 @@ class BenchmarkViewModel(
         if (mode != BenchmarkMode.FASTCONV_ONLY) return null
         val primary = lookup.primaryStatus ?: return "no ffmpeg detected"
         return if (primary.valid) "disabled by the user" else "${primary.path}: ${primary.detail}"
+    }
+
+    /**
+     * Best-effort benchmark breadcrumb: a diagnostics write failure (full
+     * disk, unwritable cache) must never abort the benchmark it describes.
+     * Cancellation still propagates.
+     */
+    private suspend fun recordBenchmarkBreadcrumb(event: String, detail: String) {
+        try {
+            breadcrumbs.recordAndPersist(
+                com.fastconv.android.data.BreadcrumbCategory.BENCHMARK,
+                event,
+                detail,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            // Diagnostics are best-effort; the benchmark result is unaffected.
+        }
     }
 
     private fun sourceLabel(source: FfmpegSource): String = when (source) {

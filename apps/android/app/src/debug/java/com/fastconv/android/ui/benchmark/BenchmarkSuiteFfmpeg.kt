@@ -121,15 +121,18 @@ fun suiteFfmpegArgs(row: SuiteRow, inputFiles: List<File>, perRunDir: File, outp
     val inputPath = inputFiles.first().absolutePath
     return when {
         row.stackVideo -> {
+            val plan = row.plan as FastconvPlan.Stack
             val framesDir = inputFiles.first().parentFile
             val pattern = File(framesDir, "frame_%02d.png").absolutePath
-            FfmpegPlan.FrameSequence(fps = 2.0, codecArgs = suiteFfmpegCodecArgs(row))
+            FfmpegPlan.FrameSequence(fps = plan.fps, codecArgs = suiteFfmpegCodecArgs(row))
                 .args(listOf(pattern), output.absolutePath)
         }
 
         row.extractFrames -> {
             val pattern = File(perRunDir, "frame_%02d.${row.outputExtension}").absolutePath
-            FfmpegPlan.base() + listOf("-i", inputPath, "-frames:v", "10", pattern)
+            FfmpegPlan.base() + listOf(
+                "-i", inputPath, "-frames:v", BenchmarkFixtures.FRAME_COUNT.toString(), pattern,
+            )
         }
 
         else -> FfmpegPlan.SingleInput(suiteFfmpegCodecArgs(row))
