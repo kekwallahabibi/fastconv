@@ -16,7 +16,9 @@ use fastconv_domain::{
 use fastconv_filters::scale::PackedPixelFormat;
 use fastconv_filters::{
     AudioSpeedProcessor, FrameEmission, MAX_AUDIO_CHANNELS, RationalFps as FilterRationalFps,
-    SpatialError, SpatialProcessor, TemporalFrameClock, audio_speed_workspace_upper_bound,
+    SpatialError, SpatialProcessor, TemporalFrameClock,
+    audio_speed_finish_output_upper_bound_frames, audio_speed_output_upper_bound_frames,
+    audio_speed_workspace_upper_bound,
 };
 use fastconv_pipeline::{
     AudioPcmFilter, Nv12Destination, Nv12Source, PackedFilterResult, PackedFormat, PackedSource,
@@ -957,18 +959,57 @@ impl AudioPcmFilter for GuiAudioFilter {
         // Drop an explicit 1x before the fallback: it is no speed change, so a
         // clock-driven video job still needs the full retiming bound. Standalone
         // audio has no fallback and continues to report no speed workspace.
-        let speed = self
+        let bound_speed = self
             .speed
             .filter(|value| !SpeedFactor::is_unity_value(*value))
-            .or(self.video_dynamic.then_some(64.0))
-            .map_or(0, |value| {
-                audio_speed_workspace_upper_bound(channels, value, self.mode)
-            });
+            .or(self.video_dynamic.then_some(64.0));
+        let workspace = bound_speed.map_or(0, |value| {
+            audio_speed_workspace_upper_bound(channels, value, self.mode)
+        });
+        // Reusable stage buffers: the trimmed piece (one PCM chunk) plus the
+        // sped piece, whose peak is the speed processor's per-push output
+        // bound for one chunk — a slowdown expands it well past one chunk.
+        // The workspace bound above sizes the stage count from the fastest
+        // fallback speed, but per-push output peaks at the slowest speed the
+        // clock can emit, so a video job takes the maximum of both ends.
+        // Stage buffers are retained across pushes (`clear` keeps capacity),
+        // and Vec growth can leave capacity at twice the peak length, hence
+        // the factor of two.
+        let sped_frames = bound_speed.map_or(STAGE_CHUNK_FRAMES, |value| {
+            let bound = audio_speed_output_upper_bound_frames(STAGE_CHUNK_FRAMES, value, self.mode);
+            if self.video_dynamic {
+                bound.max(audio_speed_output_upper_bound_frames(
+                    STAGE_CHUNK_FRAMES,
+                    SpeedFactor::MIN,
+                    self.mode,
+                ))
+            } else {
+                bound
+            }
+        });
         let stages = usize::from(channels.min(MAX_AUDIO_CHANNELS))
-            .saturating_mul(STAGE_CHUNK_FRAMES)
-            .saturating_mul(std::mem::size_of::<f32>())
-            .saturating_mul(2);
-        speed.saturating_add(stages)
+            .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<f32>());
+        workspace.saturating_add(stages)
+    }
+
+    fn peak_output_upper_bound_frames(
+        &self,
+        input_frames: usize,
+        _channels: u16,
+        speed_override: Option<f64>,
+    ) -> usize {
+        let speed = speed_override
+            .or(self.speed)
+            .filter(|value| !SpeedFactor::is_unity_value(*value));
+        match speed {
+            Some(value) => audio_speed_output_upper_bound_frames(input_frames, value, self.mode)
+                .max(audio_speed_finish_output_upper_bound_frames(
+                    value, self.mode,
+                )),
+            None => input_frames,
+        }
     }
 
     fn push(
@@ -1236,14 +1277,58 @@ mod tests {
             "video bound {video_bound} must cover explicit speed bound {explicit_bound}"
         );
 
+        // The sped stage peaks at the slowest clock speed, not the 64x
+        // workspace fallback; retained stage capacity is charged at twice
+        // the peak length.
+        let sped_frames = audio_speed_output_upper_bound_frames(
+            STAGE_CHUNK_FRAMES,
+            64.0,
+            AudioSpeedMode::PreservePitch,
+        )
+        .max(audio_speed_output_upper_bound_frames(
+            STAGE_CHUNK_FRAMES,
+            SpeedFactor::MIN,
+            AudioSpeedMode::PreservePitch,
+        ));
         let stages = usize::from(channels)
-            .saturating_mul(STAGE_CHUNK_FRAMES)
-            .saturating_mul(std::mem::size_of::<f32>())
-            .saturating_mul(2);
+            .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<f32>());
         let worst =
             audio_speed_workspace_upper_bound(channels, 64.0, AudioSpeedMode::PreservePitch)
                 .saturating_add(stages);
         assert_eq!(video_bound, worst);
+
+        // The output bound must be speed-aware: a 0.5x slowdown expands one
+        // 4096-frame piece to about 8192 output frames, far past identity.
+        let slow_audio = GuiAudioFilter::for_audio(
+            None,
+            None,
+            SpeedFactor::new(0.5).ok(),
+            AudioSpeedMode::PreservePitch,
+        );
+        assert!(
+            AudioPcmFilter::peak_output_upper_bound_frames(
+                &slow_audio,
+                STAGE_CHUNK_FRAMES,
+                channels,
+                None,
+            ) >= 2 * STAGE_CHUNK_FRAMES
+        );
+        assert_eq!(
+            AudioPcmFilter::peak_output_upper_bound_frames(
+                &idle_video,
+                STAGE_CHUNK_FRAMES,
+                channels,
+                Some(0.5),
+            ),
+            AudioPcmFilter::peak_output_upper_bound_frames(
+                &slow_audio,
+                STAGE_CHUNK_FRAMES,
+                channels,
+                None,
+            )
+        );
 
         // An explicit 1x is not a speed change: the video fallback must still
         // bound the clock-driven workspace, while standalone audio reports 0.

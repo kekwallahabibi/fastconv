@@ -22,6 +22,7 @@ members = [
     "crates/deps/fc-jpeg-enc",
     "crates/deps/fc-avif-parse",
     "crates/deps/fc-yuv",
+    "crates/deps/fc-resample",
     "xtask",
 ]
 
@@ -70,7 +71,7 @@ nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
 fc-deflate = { path = "crates/deps/fc-deflate" }
 opus-pure = "0.2.6"
-rubato = "5.1.0"
+fc-resample = { path = "crates/deps/fc-resample" }
 # Pure-Rust video codecs for native transcoding (no C/FFI, AGPL-compatible licenses).
 rav1d-safe = "0.6.0"
 rusty_h264 = "0.17.4"
@@ -178,6 +179,8 @@ opt-level = 3
 
 [profile.release-mobile.package.fc-gif]
 opt-level = 3
+[profile.release-mobile.package.fc-resample]
+opt-level = 3
 
 [profile.dev.package.alac-encoder]
 opt-level = 3
@@ -213,6 +216,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-avif-parse]
+opt-level = 3
+
+[profile.dev.package.fc-resample]
 opt-level = 3
 
 [profile.dev.package.fdeflate]

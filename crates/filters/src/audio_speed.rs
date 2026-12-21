@@ -4,7 +4,7 @@
 //! periodic Hann window with 50 % overlap gives exact constant-overlap-add,
 //! while a coarse-to-fine normalized-cross-correlation search on a shared mono
 //! mixdown picks one lag that is applied identically to every channel.
-//! [`AudioSpeedMode::Resample`] chains `rubato`'s anti-aliased asynchronous
+//! [`AudioSpeedMode::Resample`] chains `fc-resample`'s anti-aliased asynchronous
 //! sinc resampler for a deliberate pitch shift.
 //!
 //! Both engines are bounded by an explicit byte cap and never emit non-finite
@@ -16,8 +16,8 @@ use std::fmt;
 
 pub use fastconv_domain::AudioSpeedMode;
 use fastconv_domain::{ResourceBudget, SpeedFactor};
-use rubato::audioadapter_buffers::owned::InterleavedOwned;
-use rubato::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
+use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
+use fc_resample::{Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters};
 
 /// Default byte cap for one processor, matching `MAX_PCM_BYTES_PER_FILE` and
 /// the scale workspace cap.
@@ -64,6 +64,77 @@ pub fn audio_speed_workspace_upper_bound(channels: u16, speed: f64, mode: AudioS
     stage_factors(speed)
         .iter()
         .fold(CHAIN_SCRATCH_BYTES, |sum, _| sum.saturating_add(per_stage))
+}
+
+/// Per-stage source-frame lag behind the cumulative target, in frames.
+///
+/// Every stage caps cumulative emission at `round(total_in / factor)`, so one
+/// `push` can emit at most that push's share of the target plus the lag the
+/// stage carried into the push. The lag is bounded by the frames a stage
+/// retains unprocessed: WSOLA stops emitting 3 hops (3072 frames) before the
+/// nominal analysis cursor, and a sinc stage holds back less than one
+/// 4096-frame chunk plus its kernel delay. 6144 covers both engines.
+const OUTPUT_LAG_FRAMES: usize = 6144;
+
+/// Composes [`OUTPUT_LAG_FRAMES`] through the stage chain for `speed`:
+/// `bound_{k} = (bound_{k-1} + lag) / factor_k + 1` per stage.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Frame bounds are non-negative and saturate at usize::MAX before narrowing; the f64 round-trip only rescales bounded counts"
+)]
+fn compose_output_bound(bound: usize, speed: f64) -> usize {
+    let mut bound = bound;
+    for factor in stage_factors(speed) {
+        let factor = clamp_stage(factor);
+        let next = ((bound as f64 + OUTPUT_LAG_FRAMES as f64) / factor).ceil() + 1.0;
+        bound = if next >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            next as usize
+        };
+    }
+    bound
+}
+
+/// Upper bound, in frames, on the output one `push` of `input_frames` frames
+/// appends for `speed`/`mode`.
+///
+/// The bound is per single push: the stages' cumulative targets grow by
+/// `input_frames / speed`, and each stage additionally releases at most its
+/// retained lag ([`OUTPUT_LAG_FRAMES`]), amplified by every downstream stage.
+/// Unity speed is the identity. Non-finite or out-of-range speeds return
+/// `usize::MAX` so admission rejects them instead of under-reserving.
+#[must_use]
+pub fn audio_speed_output_upper_bound_frames(
+    input_frames: usize,
+    speed: f64,
+    _mode: AudioSpeedMode,
+) -> usize {
+    if !speed.is_finite() || !(SpeedFactor::MIN..=SpeedFactor::MAX).contains(&speed) {
+        return usize::MAX;
+    }
+    if SpeedFactor::is_unity_value(speed) {
+        return input_frames;
+    }
+    compose_output_bound(input_frames, speed).saturating_add(OUTPUT_LAG_FRAMES)
+}
+
+/// Upper bound, in frames, on what `finish` appends for `speed`/`mode`.
+///
+/// `finish` only releases the retained lag ([`OUTPUT_LAG_FRAMES`] per stage,
+/// composed through the downstream factors); it never re-emits audio already
+/// produced by `push`. Unity speed flushes nothing.
+#[must_use]
+pub fn audio_speed_finish_output_upper_bound_frames(speed: f64, _mode: AudioSpeedMode) -> usize {
+    if !speed.is_finite() || !(SpeedFactor::MIN..=SpeedFactor::MAX).contains(&speed) {
+        return usize::MAX;
+    }
+    if SpeedFactor::is_unity_value(speed) {
+        return 0;
+    }
+    compose_output_bound(0, speed)
 }
 
 /// Explicit, non-swallowing failure reasons for [`AudioSpeedProcessor`].
@@ -1195,33 +1266,50 @@ impl ResampleStage {
     }
 
     fn upper_bound(channels: usize) -> usize {
-        // rubato 5.1.0, `Async<f32>` with `FixedAsync::Input`, a max relative
-        // ratio of 1 and the default Cubic sinc (sinc_len 256, oversampling
-        // 128):
-        //   pending + in_storage: 2 * input_frames_next() = 2 * 4096 frames
-        //   out_storage: output_frames_max() <= 2 * 4096 + 10 frames, the worst
-        //     case being ratio 2.0 (speed 0.5)
-        //   Async::buffer: chunk_size + 2 * sinc_len = 4096 + 512 frames/ch
-        //   channel_mask: 1 byte/ch
-        //   sinc table: 128 * 256 * sizeof(f32), fixed per stage
-        // Using the 2x ratio for every stage is a documented overestimate that
-        // also absorbs small version-to-version changes in rubato's sizing.
+        // fc-resample `Async<f32>` with `FixedAsync::Input`, a max relative
+        // ratio of 1 and the default sinc (sinc_len 256 taps), ratio in
+        // [0.5, 2.0]:
+        //   interleaved f32 buffers: pending + in_storage (2 * 4096 frames),
+        //     out_storage (<= 2 * 4096 + 2 frames at ratio 2.0), retained
+        //     history (chunk + 2 * kernel radius; the radius is at most
+        //     sinc_len at ratio >= 0.5, so <= 4096 + 512 frames/ch) and the
+        //     channel mask (1 byte/ch)
+        //   planar f64 snapshot of the retained history (same frames/ch) plus
+        //     the per-output f64 weights (2 * radius + 2 entries)
+        //   engine tables: polyphase 257 phase rows x (2 * radius + 1) taps of
+        //     f64 (~1.05 MiB at the widest stage) and the 2049-entry Kaiser
+        //     window table (~16 KiB)
+        //   history compaction retains up to 1 << 16 dead f32 elements
+        // Using the 2x ratio for every stage is a documented overestimate.
         const SINC_LEN: usize = 256;
-        const OVERSAMPLING: usize = 128;
+        const POLYPHASE_PHASES: usize = 256;
+        const WINDOW_TABLE_INTERVALS: usize = 2048;
+        const COMPACT_ELEMENTS: usize = 1 << 16;
         const OUTPUT_HEADROOM: usize = 10;
-        let frames = RESAMPLE_CHUNK_FRAMES
+        let history_frames = RESAMPLE_CHUNK_FRAMES.saturating_add(2 * SINC_LEN);
+        let pcm_frames = RESAMPLE_CHUNK_FRAMES
             .saturating_mul(5)
             .saturating_add(OUTPUT_HEADROOM)
             .saturating_add(2 * SINC_LEN);
-        frames
+        let pcm_bytes = pcm_frames
             .saturating_mul(channels)
             .saturating_mul(std::mem::size_of::<f32>())
-            .saturating_add(channels)
+            .saturating_add(channels);
+        let planar_bytes = history_frames
+            .saturating_mul(channels)
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add((2 * SINC_LEN + 2).saturating_mul(std::mem::size_of::<f64>()));
+        let table_bytes = (POLYPHASE_PHASES + 1)
+            .saturating_mul(2 * SINC_LEN + 1)
+            .saturating_mul(std::mem::size_of::<f64>())
             .saturating_add(
-                SINC_LEN
-                    .saturating_mul(OVERSAMPLING)
-                    .saturating_mul(std::mem::size_of::<f32>()),
-            )
+                (WINDOW_TABLE_INTERVALS + 1).saturating_mul(std::mem::size_of::<f64>()),
+            );
+        let compact_bytes = COMPACT_ELEMENTS.saturating_mul(std::mem::size_of::<f32>());
+        pcm_bytes
+            .saturating_add(planar_bytes)
+            .saturating_add(table_bytes)
+            .saturating_add(compact_bytes)
     }
 
     #[allow(
@@ -1386,6 +1474,77 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    /// The analytic per-push and finish bounds must cover every stage
+    /// engine at every speed, including the short-clip WSOLA path.
+    #[test]
+    fn output_upper_bounds_cover_every_engine() {
+        for mode in [AudioSpeedMode::PreservePitch, AudioSpeedMode::Resample] {
+            for speed in [0.0625, 0.5, 0.9, 1.5, 2.0, 8.0, 64.0] {
+                let channels = 2_usize;
+                let piece = tone(CHUNK_FRAMES, 440.0, channels);
+                let mut processor = AudioSpeedProcessor::new(RATE, channels as u16, speed, mode)
+                    .unwrap_or_else(|_| panic!("processor {mode:?} {speed}"));
+                let mut out = Vec::new();
+                processor
+                    .push(&piece, &mut out)
+                    .unwrap_or_else(|_| panic!("push {mode:?} {speed}"));
+                let feed_bound = audio_speed_output_upper_bound_frames(CHUNK_FRAMES, speed, mode);
+                assert!(
+                    out.len() / channels <= feed_bound,
+                    "{mode:?} {speed}x push emitted {} frames, bound {feed_bound}",
+                    out.len() / channels
+                );
+                // Stream several pieces, then measure only the finish flush.
+                let mut flushed = Vec::new();
+                for _ in 0..3 {
+                    processor
+                        .push(&piece, &mut flushed)
+                        .unwrap_or_else(|_| panic!("push {mode:?} {speed}"));
+                }
+                flushed.clear();
+                processor
+                    .finish(&mut flushed)
+                    .unwrap_or_else(|_| panic!("finish {mode:?} {speed}"));
+                let finish_bound = audio_speed_finish_output_upper_bound_frames(speed, mode);
+                assert!(
+                    flushed.len() / channels <= finish_bound,
+                    "{mode:?} {speed}x finish emitted {} frames, bound {finish_bound}",
+                    flushed.len() / channels
+                );
+                // Short-clip path: a sub-window stream flushes entirely.
+                let short = tone(137, 440.0, channels);
+                let mut short_processor =
+                    AudioSpeedProcessor::new(RATE, channels as u16, speed, mode)
+                        .unwrap_or_else(|_| panic!("processor {mode:?} {speed}"));
+                let mut short_out = Vec::new();
+                short_processor
+                    .push(&short, &mut short_out)
+                    .unwrap_or_else(|_| panic!("push short {mode:?} {speed}"));
+                short_out.clear();
+                short_processor
+                    .finish(&mut short_out)
+                    .unwrap_or_else(|_| panic!("finish short {mode:?} {speed}"));
+                assert!(
+                    short_out.len() / channels <= finish_bound,
+                    "{mode:?} {speed}x short finish emitted {} frames, bound {finish_bound}",
+                    short_out.len() / channels
+                );
+            }
+        }
+        assert_eq!(
+            audio_speed_output_upper_bound_frames(4096, 1.0, AudioSpeedMode::PreservePitch),
+            4096
+        );
+        assert_eq!(
+            audio_speed_finish_output_upper_bound_frames(1.0, AudioSpeedMode::Resample),
+            0
+        );
+        assert_eq!(
+            audio_speed_output_upper_bound_frames(4096, f64::NAN, AudioSpeedMode::Resample),
+            usize::MAX
+        );
     }
 
     const RATE: u32 = 48_000;

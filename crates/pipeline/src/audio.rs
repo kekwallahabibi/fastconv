@@ -17,6 +17,8 @@ use fastconv_domain::{
     AudioRateControl, AudioSampleFormat, AudioStreamInfo, AudioTargetCodec, HardwareBackend,
     TrimRange, VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
 };
+use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
+use fc_resample::{Fft, FixedSync, Indexing, Resampler};
 use fc_wav::{SampleFormat, WavSpec, WavWriter};
 use flacenc::bitsink::ByteSink;
 use flacenc::component::{BitRepr, Stream};
@@ -26,8 +28,6 @@ use opus_pure::{
     Application, DEFAULT_WARMUP_MS, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
     OggOpusWriter, OpusEncoder, OpusHead, ParallelConfig, RateControl, Trim, encode_parallel,
 };
-use rubato::audioadapter_buffers::owned::InterleavedOwned;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
 use symphonia::core::audio::sample::SampleFormat as SymphoniaSampleFormat;
 use symphonia::core::codecs::audio::{
     AudioDecoderOptions,
@@ -2166,6 +2166,22 @@ pub(crate) fn resample_f32(
         reason,
     };
 
+    let engine_peak = Fft::<f32>::peak_bytes(
+        usize_from(from_rate),
+        usize_from(to_rate),
+        RESAMPLE_CHUNK,
+        channels,
+    )
+    .map_err(|err| {
+        fail(format!(
+            "resampler from {from_rate} Hz to {to_rate} Hz cannot be sized: {err}"
+        ))
+    })?;
+    if u64::try_from(engine_peak).unwrap_or(u64::MAX) > pcm_cap {
+        return Err(fail(format!(
+            "resampler needs {engine_peak} bytes, exceeding the {pcm_cap}-byte per-file limit"
+        )));
+    }
     let mut resampler = Fft::<f32>::new(
         usize_from(from_rate),
         usize_from(to_rate),
@@ -2180,6 +2196,16 @@ pub(crate) fn resample_f32(
     })?;
     let chunk_in = resampler.input_frames_next();
     let chunk_out = resampler.output_frames_next().max(1);
+    let staging_bytes = chunk_in
+        .saturating_add(chunk_out)
+        .saturating_mul(channels)
+        .saturating_mul(std::mem::size_of::<f32>());
+    let working_set = resampler.working_set_bytes().saturating_add(staging_bytes);
+    if u64::try_from(working_set).unwrap_or(u64::MAX) > pcm_cap {
+        return Err(fail(format!(
+            "resampler working set of {working_set} bytes exceeds the {pcm_cap}-byte per-file limit"
+        )));
+    }
     let input_frames = input.len() / channels;
     let expected_u64 = (u64::try_from(input_frames).unwrap_or(u64::MAX))
         .saturating_mul(u64::from(to_rate))
@@ -2192,6 +2218,7 @@ pub(crate) fn resample_f32(
     let delay = resampler.output_delay();
     let needed = expected.saturating_add(delay);
     let max_calls = input_frames
+        .saturating_add(resampler.tail_input_frames())
         .div_ceil(chunk_in.max(1))
         .saturating_add(needed.div_ceil(chunk_out))
         .saturating_add(4);
@@ -2202,11 +2229,28 @@ pub(crate) fn resample_f32(
     buf.resampled_f32.clear();
     if buf.resampled_f32.capacity() < interleaved_reserve {
         buf.resampled_f32
-            .reserve(interleaved_reserve.saturating_sub(buf.resampled_f32.len()));
+            .try_reserve(interleaved_reserve.saturating_sub(buf.resampled_f32.len()))
+            .map_err(|_| {
+                fail(format!(
+                    "resampled PCM exceeds the {pcm_cap}-byte per-file limit"
+                ))
+            })?;
     }
 
-    let mut in_storage = vec![0.0_f32; chunk_in.saturating_mul(channels)];
-    let mut out_storage = vec![0.0_f32; chunk_out.saturating_mul(channels)];
+    let in_len = chunk_in.saturating_mul(channels);
+    let out_len = chunk_out.saturating_mul(channels);
+    let mut in_storage = Vec::new();
+    in_storage
+        .try_reserve_exact(in_len)
+        .map_err(|_| fail(format!("cannot allocate {in_len} resampler input samples")))?;
+    in_storage.resize(in_len, 0.0_f32);
+    let mut out_storage = Vec::new();
+    out_storage.try_reserve_exact(out_len).map_err(|_| {
+        fail(format!(
+            "cannot allocate {out_len} resampler output samples"
+        ))
+    })?;
+    out_storage.resize(out_len, 0.0_f32);
     let mut consumed = 0_usize;
     let mut produced = 0_usize;
     for _ in 0..max_calls {

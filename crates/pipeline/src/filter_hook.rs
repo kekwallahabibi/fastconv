@@ -815,6 +815,30 @@ pub trait AudioPcmFilter: Send + Sync {
         0
     }
 
+    /// Upper bound, in frames, on the samples this filter appends to the
+    /// caller's output buffer for one `push` of `input_frames` frames, and on
+    /// what one `finish` flush appends; the larger of the two.
+    ///
+    /// The caller keeps that output buffer live while downstream stages run,
+    /// so the bound is charged against the shared scratch budget before the
+    /// downstream engine is admitted, and the caller enforces both the
+    /// appended length and the buffer's retained capacity (at most twice
+    /// this bound) at the output boundary — a filter must not reserve space
+    /// in the caller's buffer beyond that. The default is the identity
+    /// (trim/volume-only filters never expand); a filter that can expand its
+    /// input or flush a buffered tail at `finish` must override this with a
+    /// bound derived from its own stage geometry and the speed
+    /// `new_state_with_max_bytes` will actually use (`speed_override` when
+    /// given, otherwise the filter's configured speed).
+    fn peak_output_upper_bound_frames(
+        &self,
+        input_frames: usize,
+        _channels: u16,
+        _speed_override: Option<f64>,
+    ) -> usize {
+        input_frames
+    }
+
     /// Creates fresh state for one stream, optionally overriding the speed.
     ///
     /// # Errors

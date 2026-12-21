@@ -89,7 +89,7 @@ nvidia-video-codec-sdk = { workspace = true, optional = true }
 fc-ogg.workspace = true
 opus-pure.workspace = true
 fc-png.workspace = true
-rubato.workspace = true
+fc-resample.workspace = true
 rusty_aac.workspace = true
 rusty_mp3.workspace = true
 symphonia.workspace = true

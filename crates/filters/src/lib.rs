@@ -15,7 +15,8 @@ pub mod temporal;
 pub use audio_extra::{AudioExtraError, AudioTrimVolumeProcessor};
 pub use audio_speed::{
     AudioSpeedError, AudioSpeedMode, AudioSpeedProcessor, DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES,
-    MAX_AUDIO_CHANNELS, audio_speed_workspace_upper_bound,
+    MAX_AUDIO_CHANNELS, audio_speed_finish_output_upper_bound_frames,
+    audio_speed_output_upper_bound_frames, audio_speed_workspace_upper_bound,
 };
 pub use scale::{
     DEFAULT_MAX_SCALE_BUFFER_BYTES, PackedPixelFormat, PackedResizer, ResizeAlgorithm, ScaleError,
