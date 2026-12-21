@@ -821,7 +821,10 @@ pub trait AudioPcmFilter: Send + Sync {
     ///
     /// The caller keeps that output buffer live while downstream stages run,
     /// so the bound is charged against the shared scratch budget before the
-    /// downstream engine is admitted. The default is the identity
+    /// downstream engine is admitted, and the caller enforces both the
+    /// appended length and the buffer's retained capacity (at most twice
+    /// this bound) at the output boundary — a filter must not reserve space
+    /// in the caller's buffer beyond that. The default is the identity
     /// (trim/volume-only filters never expand); a filter that can expand its
     /// input or flush a buffered tail at `finish` must override this with a
     /// bound derived from its own stage geometry and the speed
