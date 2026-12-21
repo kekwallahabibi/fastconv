@@ -1268,15 +1268,29 @@ impl AudioPcmFilter for AudioFilterAdapter {
         // Reusable stage buffers: the trimmed piece (one PCM chunk) plus the
         // sped piece, whose peak is the speed processor's per-push output
         // bound for one chunk — a slowdown expands it well past one chunk.
+        // Per-push output peaks at the slowest speed the clock can emit, so
+        // a video job takes the maximum of both ends of the clock range.
+        // Stage buffers are retained across pushes (`clear` keeps capacity),
+        // and Vec growth can leave capacity at twice the peak length.
         let sped_frames = bound_speed.map_or(STAGE_CHUNK_FRAMES, |value| {
-            fastconv_filters::audio_speed_output_upper_bound_frames(
+            let bound = fastconv_filters::audio_speed_output_upper_bound_frames(
                 STAGE_CHUNK_FRAMES,
                 value,
                 self.speed_mode,
-            )
+            );
+            if self.video_dynamic {
+                bound.max(fastconv_filters::audio_speed_output_upper_bound_frames(
+                    STAGE_CHUNK_FRAMES,
+                    SpeedFactor::MIN,
+                    self.speed_mode,
+                ))
+            } else {
+                bound
+            }
         });
         let stages = usize::from(channels.min(fastconv_filters::MAX_AUDIO_CHANNELS))
             .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>());
         workspace.saturating_add(stages)
     }

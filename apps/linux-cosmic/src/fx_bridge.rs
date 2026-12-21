@@ -969,11 +969,27 @@ impl AudioPcmFilter for GuiAudioFilter {
         // Reusable stage buffers: the trimmed piece (one PCM chunk) plus the
         // sped piece, whose peak is the speed processor's per-push output
         // bound for one chunk — a slowdown expands it well past one chunk.
+        // The workspace bound above sizes the stage count from the fastest
+        // fallback speed, but per-push output peaks at the slowest speed the
+        // clock can emit, so a video job takes the maximum of both ends.
+        // Stage buffers are retained across pushes (`clear` keeps capacity),
+        // and Vec growth can leave capacity at twice the peak length, hence
+        // the factor of two.
         let sped_frames = bound_speed.map_or(STAGE_CHUNK_FRAMES, |value| {
-            audio_speed_output_upper_bound_frames(STAGE_CHUNK_FRAMES, value, self.mode)
+            let bound = audio_speed_output_upper_bound_frames(STAGE_CHUNK_FRAMES, value, self.mode);
+            if self.video_dynamic {
+                bound.max(audio_speed_output_upper_bound_frames(
+                    STAGE_CHUNK_FRAMES,
+                    SpeedFactor::MIN,
+                    self.mode,
+                ))
+            } else {
+                bound
+            }
         });
         let stages = usize::from(channels.min(MAX_AUDIO_CHANNELS))
             .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>());
         workspace.saturating_add(stages)
     }
@@ -1261,13 +1277,22 @@ mod tests {
             "video bound {video_bound} must cover explicit speed bound {explicit_bound}"
         );
 
+        // The sped stage peaks at the slowest clock speed, not the 64x
+        // workspace fallback; retained stage capacity is charged at twice
+        // the peak length.
         let sped_frames = audio_speed_output_upper_bound_frames(
             STAGE_CHUNK_FRAMES,
             64.0,
             AudioSpeedMode::PreservePitch,
-        );
+        )
+        .max(audio_speed_output_upper_bound_frames(
+            STAGE_CHUNK_FRAMES,
+            SpeedFactor::MIN,
+            AudioSpeedMode::PreservePitch,
+        ));
         let stages = usize::from(channels)
             .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>());
         let worst =
             audio_speed_workspace_upper_bound(channels, 64.0, AudioSpeedMode::PreservePitch)

@@ -325,18 +325,23 @@ impl StreamingResampler {
         }
         if from_rate == to_rate {
             // No engine, but the passthrough copy and the channel-remix
-            // block allocated from it coexist, so charge the same transient
-            // allowance the rate-change path charges in `admit` (one output
-            // block plus one remix block, sized at the production slice)
-            // before handing the remainder to the passthrough copy.
+            // block allocated from it coexist. Charge each once: the copy
+            // allowance is `max_output_samples` itself, so subtract only
+            // the remix block (one production slice at the 8-channel target
+            // cap) from the budget, and require the remainder to hold at
+            // least one production slice so construction never admits a
+            // budget that every nonempty push would then reject.
             let f32_bytes = std::mem::size_of::<f32>();
-            let transient_samples = AUDIO_PCM_CHUNK_FRAMES.saturating_mul(8).saturating_mul(2);
-            let transient_bytes = transient_samples.saturating_mul(f32_bytes);
-            if transient_bytes > max_scratch_bytes {
+            let remix_samples = AUDIO_PCM_CHUNK_FRAMES.saturating_mul(8);
+            let slice_samples = AUDIO_PCM_CHUNK_FRAMES.saturating_mul(channels);
+            let needed_bytes = remix_samples
+                .saturating_add(slice_samples)
+                .saturating_mul(f32_bytes);
+            if needed_bytes > max_scratch_bytes {
                 return Err(encode_error(
                     Path::new("resampler"),
                     format!(
-                        "resampler working set of {transient_bytes} bytes exceeds the {max_scratch_bytes}-byte budget"
+                        "resampler working set of {needed_bytes} bytes exceeds the {max_scratch_bytes}-byte budget"
                     ),
                 ));
             }
@@ -353,7 +358,7 @@ impl StreamingResampler {
                 out_storage: Vec::new(),
                 total_in_frames: 0,
                 emitted_out_frames: 0,
-                max_output_samples: max_scratch_bytes.saturating_sub(transient_bytes) / f32_bytes,
+                max_output_samples: (max_scratch_bytes / f32_bytes).saturating_sub(remix_samples),
             });
         }
         let from = usize::try_from(from_rate).unwrap_or(usize::MAX);
@@ -2106,15 +2111,12 @@ fn mix_to_channels(pcm: &[f32], from: usize, to: usize) -> Result<Cow<'_, [f32]>
     }
     // The remix output coexists with the drain/passthrough block it was made
     // from, so its reported capacity must stay within the admitted block
-    // bound (`out_len`); shrink once and fail closed if it still exceeds it.
+    // bound (`out_len`); fail closed if the reservation reports more.
     if out.capacity() > out_len {
-        out.shrink_to_fit();
-        if out.capacity() > out_len {
-            return Err(encode_error(
-                Path::new("audio-mix"),
-                "channel remix buffer capacity exceeds the admitted block bound",
-            ));
-        }
+        return Err(encode_error(
+            Path::new("audio-mix"),
+            "channel remix buffer capacity exceeds the admitted block bound",
+        ));
     }
     Ok(Cow::Owned(out))
 }
@@ -8734,9 +8736,14 @@ mod tests {
         let samples = ramp(2_000, 2);
         assert_eq!(resample_interleaved(&samples, 2, 48_000, 48_000)?, samples);
         let mut streaming = StreamingResampler::new(2, 48_000, 48_000, usize::MAX)?;
-        // The same-rate path charges its passthrough + remix transient up
-        // front, so a budget below that allowance is rejected at admission.
+        // The same-rate path charges its passthrough + remix buffers once:
+        // a budget below one slice plus the remix block is rejected at
+        // admission, while exactly that budget admits and pushes a slice.
         assert!(StreamingResampler::new(2, 48_000, 48_000, 1024).is_err());
+        let tight_budget = (AUDIO_PCM_CHUNK_FRAMES * 8 + AUDIO_PCM_CHUNK_FRAMES * 2) * 4;
+        let mut tight = StreamingResampler::new(2, 48_000, 48_000, tight_budget)?;
+        let slice = ramp(AUDIO_PCM_CHUNK_FRAMES, 2);
+        assert_eq!(tight.push(&slice)?, slice);
         let mut out = streaming.push(&samples[..100])?;
         out.extend(streaming.push(&samples[100..])?);
         out.extend(finish_collected(&mut streaming)?);
