@@ -439,11 +439,11 @@ impl StreamingResampler {
             .saturating_add(in_len)
             .saturating_add(out_len)
             .saturating_mul(f32_bytes);
-        // One output block (the exact-reserve drain block or the passthrough
-        // copy, capped at one output hop) plus one remix output block
+        // One output block (the drain block, reserved with
+        // `try_reserve_exact` at one output hop and capacity-checked in
+        // `finish`, or the passthrough copy) plus one remix output block
         // (target channels capped at 8 in the domain) coexist with the
-        // above; the drain block's capacity is reserved exactly so it never
-        // exceeds its length bound while the remix is allocated.
+        // above.
         let transient = chunk_out
             .max(AUDIO_PCM_CHUNK_FRAMES)
             .saturating_mul(8)
@@ -700,10 +700,13 @@ impl StreamingResampler {
             .unwrap_or(usize::MAX)
             .saturating_add(tail_calls)
             .saturating_add(8);
-        // One bounded block at a time, reserved exactly at one output hop
-        // so its capacity never exceeds its length bound while the remix
-        // output is allocated from it downstream, handed downstream before
-        // the next block is produced.
+        // One bounded block at a time, handed downstream before the next
+        // block is produced. The block is reserved for exactly one output
+        // hop with `try_reserve_exact` and the reported capacity is checked
+        // against that bound, so the capacity live alongside the remix
+        // output never exceeds the admitted transient allowance (exact
+        // reservations report the requested capacity; the check keeps the
+        // bound enforceable rather than assumed).
         let block_limit = self.chunk_out.saturating_mul(self.channels);
         let mut block = Vec::new();
         block.try_reserve_exact(block_limit).map_err(|_| {
@@ -712,6 +715,12 @@ impl StreamingResampler {
                 "cannot allocate resampler drain buffer",
             )
         })?;
+        if block.capacity() != block_limit {
+            return Err(encode_error(
+                Path::new("resampler"),
+                "resampler drain buffer capacity exceeds the admitted block bound",
+            ));
+        }
         let staged_frames = self.staging.len() / self.channels.max(1);
         if staged_frames > 0 {
             self.in_storage.fill(0.0);
