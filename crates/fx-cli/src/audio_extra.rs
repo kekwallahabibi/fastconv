@@ -3,7 +3,9 @@
 
 use fastconv_domain::{SpeedFactor, TrimRange, VolumeGain};
 use fastconv_filters::{
-    AudioSpeedMode, AudioSpeedProcessor, MAX_AUDIO_CHANNELS, audio_speed_workspace_upper_bound,
+    AudioSpeedMode, AudioSpeedProcessor, DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES, MAX_AUDIO_CHANNELS,
+    audio_speed_finish_output_upper_bound_frames, audio_speed_output_upper_bound_frames,
+    audio_speed_workspace_upper_bound,
 };
 use fastconv_pipeline::{AudioPcmFilter, PipelineError};
 
@@ -220,18 +222,42 @@ impl AudioPcmFilter for AudioExtraFilterAdapter {
         }
         // The video path receives its speed from the temporal clock, so bound
         // the worst-case six-stage chain there instead of assuming 1x.
-        let speed = self.speed.or(self.video_dynamic.then_some(64.0));
-        let speed = speed
-            .filter(|value| !SpeedFactor::is_unity_value(*value))
-            .map_or(0, |value| {
-                audio_speed_workspace_upper_bound(channels, value, self.speed_mode)
-            });
-        // Two reusable f32 stage buffers, each capped at one PCM chunk.
+        let bound_speed = self
+            .speed
+            .or(self.video_dynamic.then_some(64.0))
+            .filter(|value| !SpeedFactor::is_unity_value(*value));
+        let workspace = bound_speed.map_or(0, |value| {
+            audio_speed_workspace_upper_bound(channels, value, self.speed_mode)
+        });
+        // Reusable stage buffers: the trimmed piece (one PCM chunk) plus the
+        // sped piece, whose peak is the speed processor's per-push output
+        // bound for one chunk — a slowdown expands it well past one chunk.
+        let sped_frames = bound_speed.map_or(STAGE_CHUNK_FRAMES, |value| {
+            audio_speed_output_upper_bound_frames(STAGE_CHUNK_FRAMES, value, self.speed_mode)
+        });
         let stages = usize::from(channels.min(MAX_AUDIO_CHANNELS))
-            .saturating_mul(STAGE_CHUNK_FRAMES)
-            .saturating_mul(std::mem::size_of::<f32>())
-            .saturating_mul(2);
-        speed.saturating_add(stages)
+            .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(std::mem::size_of::<f32>());
+        workspace.saturating_add(stages)
+    }
+
+    fn peak_output_upper_bound_frames(
+        &self,
+        input_frames: usize,
+        _channels: u16,
+        speed_override: Option<f64>,
+    ) -> usize {
+        let speed = speed_override
+            .or(self.speed)
+            .filter(|value| !SpeedFactor::is_unity_value(*value));
+        match speed {
+            Some(value) => {
+                audio_speed_output_upper_bound_frames(input_frames, value, self.speed_mode).max(
+                    audio_speed_finish_output_upper_bound_frames(value, self.speed_mode),
+                )
+            }
+            None => input_frames,
+        }
     }
 
     fn new_state(
@@ -240,12 +266,33 @@ impl AudioPcmFilter for AudioExtraFilterAdapter {
         channels: u16,
         speed_override: Option<f64>,
     ) -> Result<Self::State, PipelineError> {
+        self.new_state_with_max_bytes(
+            sample_rate,
+            channels,
+            speed_override,
+            DEFAULT_MAX_AUDIO_SPEED_BUFFER_BYTES,
+        )
+    }
+
+    fn new_state_with_max_bytes(
+        &self,
+        sample_rate: u32,
+        channels: u16,
+        speed_override: Option<f64>,
+        max_scratch_bytes: usize,
+    ) -> Result<Self::State, PipelineError> {
         let speed = speed_override.or(self.speed);
         let speed_processor = speed
             .filter(|value| !SpeedFactor::is_unity_value(*value))
             .map(|value| {
-                AudioSpeedProcessor::new(sample_rate, channels, value, self.speed_mode)
-                    .map_err(Self::error)
+                AudioSpeedProcessor::with_max_buffer_bytes(
+                    sample_rate,
+                    channels,
+                    value,
+                    self.speed_mode,
+                    max_scratch_bytes,
+                )
+                .map_err(Self::error)
             })
             .transpose()?;
         // Standalone `audio` owns the trim; `video` selects frames in its

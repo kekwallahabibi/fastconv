@@ -446,10 +446,10 @@ impl StreamingResampler {
         Ok(max_scratch_bytes.saturating_sub(total) / f32_bytes)
     }
 
-    /// Peak bytes of engine state plus staging/work buffers, for the
-    /// admission budget regression tests (admission itself is enforced in
-    /// [`Self::new`] and [`Self::push`]).
-    #[cfg(test)]
+    /// Peak bytes of engine state plus staging/work buffers. Admission is
+    /// enforced in [`Self::new`] and [`Self::push`]; the caller also reads
+    /// this exact peak to size the budget it hands to coexisting filter
+    /// state, so the shared cap covers both owners.
     fn working_set_bytes(&self) -> usize {
         let f32_bytes = std::mem::size_of::<f32>();
         // staging is bounded by one input block; the per-block output copy by
@@ -651,16 +651,28 @@ impl StreamingResampler {
         Ok(out)
     }
 
-    fn finish(&mut self) -> Result<Vec<f32>, PipelineError> {
+    /// Drains the padded final chunk plus the FFT overlap tail, handing each
+    /// output block to `emit` as soon as it is produced.
+    ///
+    /// The tail is never accumulated into one buffer: the delayed audio plus
+    /// a partial final hop can exceed any per-push allowance in aggregate
+    /// even though every block fits on its own, so aggregating would discard
+    /// the conversion at end of stream after every push was admitted. Each
+    /// block is capped at one output hop (`chunk_out` frames), which the
+    /// admission charge already covers alongside the staging buffers.
+    /// Emission stays capped at the exact whole-track frame count.
+    fn finish(
+        &mut self,
+        emit: &mut dyn FnMut(&[f32]) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError> {
         if self.resampler.is_none() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         // Cap the whole tail (padded final chunk + zero drain) at the exact
         // whole-track frame count so the timeline never stretches.
         let expected = self.total_in_frames.saturating_mul(u64::from(self.to_rate))
             / u64::from(self.from_rate.max(1));
         let budget = expected;
-        let mut out = Vec::new();
         let chunk_out_u64 = u64::try_from(self.chunk_out.max(1)).unwrap_or(u64::MAX);
         // The engine's own tail bound says how much zero input it may still
         // need; converting that to output-sized iterations keeps the drain
@@ -671,8 +683,9 @@ impl StreamingResampler {
             .unwrap_or(usize::MAX)
             .saturating_add(tail_calls)
             .saturating_add(8);
-        // The drain output shares the same remaining byte allowance as a push.
-        let drain_limit = self.max_output_samples;
+        // One block at a time: a fresh buffer per drain block, capped at one
+        // output hop, handed downstream before the next block is produced.
+        let block_limit = self.chunk_out.saturating_mul(self.channels);
         let staged_frames = self.staging.len() / self.channels.max(1);
         if staged_frames > 0 {
             self.in_storage.fill(0.0);
@@ -681,15 +694,23 @@ impl StreamingResampler {
                 .min(self.in_storage.len())
                 .min(self.staging.len());
             self.in_storage[..copied].copy_from_slice(&self.staging[..copied]);
-            self.process_block(staged_frames, budget, &mut out, drain_limit)?;
+            let mut block = Vec::new();
+            self.process_block(staged_frames, budget, &mut block, block_limit)?;
             self.staging.clear();
+            if !block.is_empty() {
+                emit(&block)?;
+            }
         }
         for _ in 0..max_flush {
             if self.emitted_out_frames >= budget {
                 break;
             }
             self.in_storage.fill(0.0);
-            self.process_block(0, budget, &mut out, drain_limit)?;
+            let mut block = Vec::new();
+            self.process_block(0, budget, &mut block, block_limit)?;
+            if !block.is_empty() {
+                emit(&block)?;
+            }
         }
         if self.emitted_out_frames < budget {
             return Err(encode_error(
@@ -700,12 +721,7 @@ impl StreamingResampler {
                 ),
             ));
         }
-        let allowed = usize::try_from(
-            budget.saturating_mul(u64::try_from(self.channels).unwrap_or(u64::MAX)),
-        )
-        .unwrap_or(usize::MAX);
-        out.truncate(allowed);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -3168,6 +3184,75 @@ struct AudioStreamContext<'a, O: ExecutionObserver> {
     observer: &'a O,
 }
 
+/// Shared scratch reservation for one active PCM filter in the streaming
+/// audio core, as `(reserve_bytes, output_cap_samples)`.
+///
+/// `scratch_bytes_upper_bound` charges the filter's internal workspace
+/// (including its own output staging). The caller-owned output buffer is
+/// charged separately: it holds up to
+/// [`AudioPcmFilter::peak_output_upper_bound_frames`] for one
+/// `AUDIO_PCM_CHUNK_FRAMES` piece (or the `finish` flush, whichever is
+/// larger) and stays live while the resampler consumes it, so it must be
+/// reserved out of the resampler's budget before admission. Its retained
+/// capacity can reach twice its peak length under `push` growth, hence the
+/// factor of two. `output_cap_samples` is the hard per-piece cap the feed
+/// path enforces on that buffer.
+fn audio_filter_scratch_reserve<A: AudioPcmFilter>(
+    filter: &A,
+    rate: u32,
+    channels: u16,
+    effective_speed: f64,
+    max_scratch_bytes: usize,
+) -> Result<(usize, usize), PipelineError> {
+    let workspace = filter.scratch_bytes_upper_bound(rate, channels);
+    let output_frames = filter.peak_output_upper_bound_frames(
+        AUDIO_PCM_CHUNK_FRAMES,
+        channels,
+        Some(effective_speed),
+    );
+    let output_cap_samples = output_frames.saturating_mul(usize::from(channels));
+    let output_bytes = output_cap_samples.saturating_mul(std::mem::size_of::<f32>());
+    let reserve = workspace.saturating_add(output_bytes.saturating_mul(2));
+    if reserve > max_scratch_bytes {
+        return Err(PipelineError::AudioFilterFailed {
+            reason: format!(
+                "audio filter needs {reserve} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
+            ),
+        });
+    }
+    Ok((reserve, output_cap_samples))
+}
+
+/// Feeds one bounded piece of post-filter PCM through the resampler, channel
+/// remix and encoder in `slice_samples` slices, queueing full packet batches.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The helper forwards the same explicit resampler/encoder/batch context as the shared encode core"
+)]
+fn encode_resampler_piece(
+    resampler: &mut StreamingResampler,
+    encoder: &mut StreamingAudioEncoder,
+    batch: &mut Vec<ContainerPacket>,
+    from_channels: usize,
+    to_channels: u16,
+    piece: &[f32],
+    slice_samples: usize,
+    queue_batch: &mut dyn FnMut(&mut Vec<ContainerPacket>),
+) -> Result<(), PipelineError> {
+    for slice in piece.chunks(slice_samples.max(1)) {
+        let encoded_chunk = resampler.push(slice)?;
+        if encoded_chunk.is_empty() {
+            continue;
+        }
+        let remixed = mix_to_channels(&encoded_chunk, from_channels, usize::from(to_channels))?;
+        batch.extend(encoder.push(&remixed)?);
+        if batch.len() >= AUDIO_PACKET_BATCH_SIZE {
+            queue_batch(batch);
+        }
+    }
+    Ok(())
+}
+
 /// Shared streaming audio encoder core. `feed` supplies normalized `f32`
 /// chunks; it is either the bounded demux/decoder path for source tracks or the
 /// bounded in-memory path for an external audio file. Resampling, channel
@@ -3204,6 +3289,10 @@ where
     let mut source_rate: Option<u32> = None;
     let mut filter_state: Option<A::State> = None;
     let mut filter_scratch: Vec<f32> = Vec::new();
+    // Hard cap on `filter_scratch` from the admission reserve: a piece (or
+    // the finish flush) that exceeds it fails instead of growing the shared
+    // working set past the admitted budget.
+    let mut filter_output_cap_samples: usize = 0;
     // Reused across every PCM chunk: a trim must not allocate a fresh buffer
     // per chunk on a long track.
     let mut trim_scratch: Vec<f32> = Vec::new();
@@ -3217,7 +3306,7 @@ where
     let mut pcm_frame_index = 0_u64;
     let mut trim_kept_frames = 0_u64;
 
-    let queue_batch = |batch: &mut Vec<ContainerPacket>| {
+    let mut queue_batch = |batch: &mut Vec<ContainerPacket>| {
         if ctx.observer.is_cancelled() {
             cancelled.store(true, Ordering::Release);
         }
@@ -3289,18 +3378,28 @@ where
                 cancelled.store(true, Ordering::Release);
                 return Ok(());
             }
-            // The filter state coexists with the resampler, so reserve its
-            // bound out of the resampler's budget before the engine is sized.
-            let filter_reserve = if run_filter {
-                let scratch = audio_filter.scratch_bytes_upper_bound(rate, channels);
-                if scratch > max_scratch_bytes {
-                    return Err(PipelineError::AudioFilterFailed {
-                        reason: format!(
-                            "audio filter needs {scratch} scratch bytes, exceeding the {max_scratch_bytes}-byte budget"
-                        ),
-                    });
-                }
-                scratch
+            // The filter state and its caller-owned output buffer coexist
+            // with the resampler, so reserve both bounds out of the
+            // resampler's budget before the engine is sized.
+            let (filter_reserve, output_cap) = if run_filter {
+                audio_filter_scratch_reserve(
+                    audio_filter,
+                    rate,
+                    channels,
+                    effective_speed,
+                    max_scratch_bytes,
+                )?
+            } else {
+                (0, 0)
+            };
+            filter_output_cap_samples = output_cap;
+            // The pipeline trim scratch holds at most one decoder chunk and
+            // stays live while the filter and resampler run.
+            let trim_reserve = if trim.is_some() {
+                AUDIO_PCM_CHUNK_FRAMES
+                    .saturating_mul(usize::from(channels))
+                    .saturating_mul(std::mem::size_of::<f32>())
+                    .saturating_mul(2)
             } else {
                 0
             };
@@ -3308,8 +3407,15 @@ where
                 usize::from(channels),
                 rate,
                 to_rate,
-                max_scratch_bytes.saturating_sub(filter_reserve),
+                max_scratch_bytes
+                    .saturating_sub(filter_reserve)
+                    .saturating_sub(trim_reserve),
             )?;
+            // The filter's own staging is capped by what the admitted
+            // resampler left of the shared budget, so the two owners'
+            // internal caps sum to the same cap instead of each seeing all
+            // of it.
+            let resampler_peak = created.working_set_bytes();
             resampler = Some(created);
             if run_filter {
                 filter_state = Some(
@@ -3318,7 +3424,9 @@ where
                             rate,
                             channels,
                             Some(effective_speed),
-                            max_scratch_bytes,
+                            max_scratch_bytes
+                                .saturating_sub(resampler_peak)
+                                .saturating_sub(trim_reserve),
                         )
                         .map_err(|err| PipelineError::AudioFilterFailed {
                             reason: err.to_string(),
@@ -3368,41 +3476,6 @@ where
         } else {
             pcm
         };
-        let filtered;
-        let input = if run_filter {
-            let state = filter_state
-                .as_mut()
-                .ok_or_else(|| encode_error(path, "audio filter was not initialized"))?;
-            filter_scratch.clear();
-            let chunk = AUDIO_PCM_CHUNK_FRAMES
-                .saturating_mul(usize::from(channels))
-                .max(1);
-            for piece in pcm.chunks(chunk) {
-                audio_filter
-                    .push(state, piece, &mut filter_scratch)
-                    .map_err(|err| PipelineError::AudioFilterFailed {
-                        reason: err.to_string(),
-                    })?;
-                if filter_scratch.len() > AUDIO_FILTER_MAX_SAMPLES {
-                    return Err(encode_error(
-                        path,
-                        "filtered audio exceeds the 512 MiB per-file limit",
-                    ));
-                }
-            }
-            filtered = &filter_scratch[..];
-            filtered
-        } else {
-            pcm
-        };
-        // The tail cap is checked above for the filter's own output; keep the
-        // resampler's input bounded too so a future filter cannot bypass it.
-        if input.len() > AUDIO_FILTER_MAX_SAMPLES {
-            return Err(encode_error(
-                path,
-                "filtered audio exceeds the 512 MiB per-file limit",
-            ));
-        }
         // Same-rate passthrough has no engine block; keep multi-frame pieces.
         let slice_frames = if resampler.chunk_in == 0 {
             AUDIO_PCM_CHUNK_FRAMES
@@ -3410,25 +3483,66 @@ where
             resampler.chunk_in
         };
         let slice_samples = slice_frames.max(1).saturating_mul(usize::from(channels));
-        for piece in input.chunks(slice_samples.max(1)) {
-            let encoded_chunk = resampler.push(piece)?;
-            if encoded_chunk.is_empty() {
-                continue;
-            }
-            let encoder = encoder
+        let to_channels = target_channels
+            .ok_or_else(|| encode_error(path, "audio channel layout was not initialized"))?;
+        let encoder = encoder
+            .as_mut()
+            .ok_or_else(|| encode_error(path, "audio encoder was not initialized"))?;
+        if run_filter {
+            // Stream one bounded piece at a time: the filter output for a
+            // piece is consumed by the resampler before the next piece is
+            // produced, so `filter_scratch` never holds more than the
+            // admitted per-piece cap (a slowdown can expand one piece many
+            // times, but never accumulate expansions across pieces).
+            let state = filter_state
                 .as_mut()
-                .ok_or_else(|| encode_error(path, "audio encoder was not initialized"))?;
-            let to_channels = target_channels
-                .ok_or_else(|| encode_error(path, "audio channel layout was not initialized"))?;
-            let remixed = mix_to_channels(
-                &encoded_chunk,
-                usize::from(channels),
-                usize::from(to_channels),
-            )?;
-            batch.extend(encoder.push(&remixed)?);
-            if batch.len() >= AUDIO_PACKET_BATCH_SIZE {
-                queue_batch(&mut batch);
+                .ok_or_else(|| encode_error(path, "audio filter was not initialized"))?;
+            let chunk = AUDIO_PCM_CHUNK_FRAMES
+                .saturating_mul(usize::from(channels))
+                .max(1);
+            for piece in pcm.chunks(chunk) {
+                filter_scratch.clear();
+                audio_filter
+                    .push(state, piece, &mut filter_scratch)
+                    .map_err(|err| PipelineError::AudioFilterFailed {
+                        reason: err.to_string(),
+                    })?;
+                if filter_scratch.len() > filter_output_cap_samples
+                    || filter_scratch.len() > AUDIO_FILTER_MAX_SAMPLES
+                {
+                    return Err(encode_error(
+                        path,
+                        "filtered audio exceeds the admitted scratch budget",
+                    ));
+                }
+                encode_resampler_piece(
+                    resampler,
+                    encoder,
+                    &mut batch,
+                    usize::from(channels),
+                    to_channels,
+                    &filter_scratch,
+                    slice_samples,
+                    &mut queue_batch,
+                )?;
             }
+        } else {
+            if pcm.len() > AUDIO_FILTER_MAX_SAMPLES {
+                return Err(encode_error(
+                    path,
+                    "filtered audio exceeds the 512 MiB per-file limit",
+                ));
+            }
+            encode_resampler_piece(
+                resampler,
+                encoder,
+                &mut batch,
+                usize::from(channels),
+                to_channels,
+                pcm,
+                slice_samples,
+                &mut queue_batch,
+            )?;
         }
         Ok(())
     };
@@ -3464,10 +3578,12 @@ where
                 .map_err(|err| PipelineError::AudioFilterFailed {
                     reason: err.to_string(),
                 })?;
-            if filter_scratch.len() > AUDIO_FILTER_MAX_SAMPLES {
+            if filter_scratch.len() > filter_output_cap_samples
+                || filter_scratch.len() > AUDIO_FILTER_MAX_SAMPLES
+            {
                 return Err(encode_error(
                     path,
-                    "filtered audio exceeds the 512 MiB per-file limit",
+                    "filtered audio exceeds the admitted scratch budget",
                 ));
             }
             if !filter_scratch.is_empty() {
@@ -3482,25 +3598,32 @@ where
                     resampler.chunk_in
                 };
                 let slice_samples = slice_frames.max(1).saturating_mul(from_channels);
-                for piece in filter_scratch.chunks(slice_samples.max(1)) {
-                    let tail = resampler.push(piece)?;
-                    if tail.is_empty() {
-                        continue;
-                    }
-                    let remixed = mix_to_channels(&tail, from_channels, usize::from(to_channels))?;
-                    batch.extend(encoder.push(&remixed)?);
-                }
+                encode_resampler_piece(
+                    resampler,
+                    encoder,
+                    &mut batch,
+                    from_channels,
+                    to_channels,
+                    &filter_scratch,
+                    slice_samples,
+                    &mut queue_batch,
+                )?;
             }
         }
-        let tail = resampler.finish()?;
-        if !tail.is_empty() {
-            let to_channels = target_channels
-                .ok_or_else(|| encode_error(path, "audio channel layout was not initialized"))?;
-            let from_channels = source_channels
-                .ok_or_else(|| encode_error(path, "audio input layout was not initialized"))?;
-            let remixed = mix_to_channels(&tail, from_channels, usize::from(to_channels))?;
+        // Drain the resampler tail in bounded blocks straight through the
+        // remix and encoder; the aggregate tail is never accumulated.
+        let to_channels = target_channels
+            .ok_or_else(|| encode_error(path, "audio channel layout was not initialized"))?;
+        let from_channels = source_channels
+            .ok_or_else(|| encode_error(path, "audio input layout was not initialized"))?;
+        resampler.finish(&mut |tail| {
+            let remixed = mix_to_channels(tail, from_channels, usize::from(to_channels))?;
             batch.extend(encoder.push(&remixed)?);
-        }
+            if batch.len() >= AUDIO_PACKET_BATCH_SIZE {
+                queue_batch(&mut batch);
+            }
+            Ok(())
+        })?;
     }
     batch.extend(encoder.finish(ctx.constant_opus_tail)?);
     queue_batch(&mut batch);
@@ -8343,6 +8466,132 @@ mod tests {
         Ok(())
     }
 
+    /// The finish drain must stream bounded blocks: with a budget that
+    /// admits each push slice but cannot hold the aggregate delayed tail in
+    /// one buffer, `finish` still succeeds block by block.
+    #[test]
+    fn streaming_resampler_finish_drains_tail_in_bounded_blocks() -> Result<(), PipelineError> {
+        let channels = 2_usize;
+        // Upsampling stretches the engine delay over several output hops:
+        // after full blocks plus a partial final block, the aggregate tail
+        // (delay backlog + partial hop) exceeds one output hop — and the
+        // whole per-push allowance — while each block still fits.
+        let probe = StreamingResampler::new(channels, 8_000, 48_000, usize::MAX)?;
+        let (chunk_in, chunk_out) = (probe.chunk_in, probe.chunk_out);
+        // Budget admits the engine, staging and one predicted push slice,
+        // with a small margin over the working set.
+        let predicted_slice = (2 * chunk_out + 2) * channels * 4;
+        let budget = probe
+            .working_set_bytes()
+            .saturating_add(predicted_slice)
+            .saturating_add(8192);
+        drop(probe);
+        let mut streaming = StreamingResampler::new(channels, 8_000, 48_000, budget)?;
+        let mut pushed = streaming.push(&ramp(chunk_in, channels))?;
+        pushed.extend(streaming.push(&ramp(chunk_in, channels))?);
+        let partial = chunk_in - 1;
+        pushed.extend(streaming.push(&ramp(partial, channels))?);
+        let expected_frames = expected_resampled_frames(2 * chunk_in + partial, 8_000, 48_000);
+        let tail_samples = expected_frames
+            .saturating_mul(channels)
+            .saturating_sub(pushed.len());
+        assert!(
+            tail_samples > streaming.max_output_samples,
+            "premise: aggregate tail {tail_samples} samples must exceed one \
+             push allowance of {} samples (chunk_out={chunk_out})",
+            streaming.max_output_samples
+        );
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut drained = pushed;
+        streaming.finish(&mut |samples| {
+            blocks.push(samples.len());
+            drained.extend_from_slice(samples);
+            Ok(())
+        })?;
+        assert!(
+            blocks.len() >= 2,
+            "tail must arrive in multiple bounded blocks, got {blocks:?}"
+        );
+        assert!(
+            blocks.iter().all(|len| *len <= chunk_out * channels),
+            "every drain block must fit one output hop, got {blocks:?}"
+        );
+        assert_eq!(drained.len(), expected_frames * channels);
+        Ok(())
+    }
+
+    /// Synthetic expanding filter: declares a fixed workspace and a peak
+    /// output bound far above one input chunk (slowdown + finish flush).
+    struct ExpandingFilter;
+
+    impl AudioPcmFilter for ExpandingFilter {
+        type State = ();
+
+        fn is_active(&self) -> bool {
+            true
+        }
+
+        fn scratch_bytes_upper_bound(&self, _sample_rate: u32, _channels: u16) -> usize {
+            1 << 20
+        }
+
+        fn peak_output_upper_bound_frames(
+            &self,
+            input_frames: usize,
+            _channels: u16,
+            _speed_override: Option<f64>,
+        ) -> usize {
+            (input_frames * 16).max(100_000)
+        }
+
+        fn new_state(
+            &self,
+            _sample_rate: u32,
+            _channels: u16,
+            _speed_override: Option<f64>,
+        ) -> Result<Self::State, PipelineError> {
+            Ok(())
+        }
+
+        fn push(
+            &self,
+            _state: &mut Self::State,
+            _pcm: &[f32],
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            _state: &mut Self::State,
+            _out: &mut Vec<f32>,
+        ) -> Result<(), PipelineError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn audio_filter_reserve_charges_caller_output_buffer() -> Result<(), PipelineError> {
+        let filter = ExpandingFilter;
+        let channels = 2_u16;
+        let (reserve, cap_samples) =
+            audio_filter_scratch_reserve(&filter, 48_000, channels, 1.0, usize::MAX)?;
+        // Peak frames = max(4096*16, 100_000) = 100_000; the caller buffer
+        // is charged at twice its peak length (push-growth capacity).
+        assert_eq!(cap_samples, 100_000 * usize::from(channels));
+        assert_eq!(
+            reserve,
+            (1 << 20) + 2 * cap_samples * std::mem::size_of::<f32>()
+        );
+        let err = audio_filter_scratch_reserve(&filter, 48_000, channels, 1.0, reserve - 1);
+        assert!(
+            matches!(&err, Err(PipelineError::AudioFilterFailed { .. })),
+            "a budget below the reserve must be rejected, got {err:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn streaming_resampler_tail_matches_whole_track_frame_count() -> Result<(), PipelineError> {
         // A final partial block just past a block boundary must not extend the
@@ -8351,7 +8600,7 @@ mod tests {
         let samples = vec![0.25_f32; input_frames.saturating_mul(2)];
         let mut streaming = StreamingResampler::new(2, 44_100, 48_000, usize::MAX)?;
         let mut out = streaming.push(&samples)?;
-        out.extend(streaming.finish()?);
+        out.extend(finish_collected(&mut streaming)?);
         let expected = usize::try_from(
             u64::try_from(input_frames)
                 .unwrap_or(u64::MAX)
@@ -8387,6 +8636,17 @@ mod tests {
             .collect()
     }
 
+    /// Collects the streaming drain into one buffer (test-only accumulation;
+    /// production hands each block straight to the encoder).
+    fn finish_collected(resampler: &mut StreamingResampler) -> Result<Vec<f32>, PipelineError> {
+        let mut out = Vec::new();
+        resampler.finish(&mut |samples| {
+            out.extend_from_slice(samples);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// Feeds the clip in caller-controlled chunk sizes so staging boundaries
     /// never line up with the resampler block by accident.
     fn stream_resampled(
@@ -8412,7 +8672,7 @@ mod tests {
         if let Some(chunk) = samples.get(offset.saturating_mul(channels)..) {
             out.extend(resampler.push(chunk)?);
         }
-        out.extend(resampler.finish()?);
+        out.extend(finish_collected(&mut resampler)?);
         Ok(out)
     }
 
@@ -8423,7 +8683,7 @@ mod tests {
         let mut streaming = StreamingResampler::new(2, 48_000, 48_000, usize::MAX)?;
         let mut out = streaming.push(&samples[..100])?;
         out.extend(streaming.push(&samples[100..])?);
-        out.extend(streaming.finish()?);
+        out.extend(finish_collected(&mut streaming)?);
         assert_eq!(out, samples);
         Ok(())
     }
@@ -8439,7 +8699,7 @@ mod tests {
             let mut streaming = StreamingResampler::new(channels, 44_100, 48_000, usize::MAX)?;
             assert_eq!(streaming.push(&[])?, Vec::<f32>::new());
             assert_eq!(
-                streaming.finish()?,
+                finish_collected(&mut streaming)?,
                 Vec::<f32>::new(),
                 "empty streamed input must stay empty"
             );

@@ -1261,21 +1261,49 @@ impl AudioPcmFilter for AudioFilterAdapter {
         let speed = self
             .speed
             .or(self.video_dynamic.then_some(self.speed_bound));
-        let speed = speed
-            .filter(|value| !SpeedFactor::is_unity_value(*value))
-            .map_or(0, |value| {
-                fastconv_filters::audio_speed_workspace_upper_bound(
-                    channels,
+        let bound_speed = speed.filter(|value| !SpeedFactor::is_unity_value(*value));
+        let workspace = bound_speed.map_or(0, |value| {
+            fastconv_filters::audio_speed_workspace_upper_bound(channels, value, self.speed_mode)
+        });
+        // Reusable stage buffers: the trimmed piece (one PCM chunk) plus the
+        // sped piece, whose peak is the speed processor's per-push output
+        // bound for one chunk — a slowdown expands it well past one chunk.
+        let sped_frames = bound_speed.map_or(STAGE_CHUNK_FRAMES, |value| {
+            fastconv_filters::audio_speed_output_upper_bound_frames(
+                STAGE_CHUNK_FRAMES,
+                value,
+                self.speed_mode,
+            )
+        });
+        let stages = usize::from(channels.min(fastconv_filters::MAX_AUDIO_CHANNELS))
+            .saturating_mul(STAGE_CHUNK_FRAMES.saturating_add(sped_frames))
+            .saturating_mul(std::mem::size_of::<f32>());
+        workspace.saturating_add(stages)
+    }
+
+    fn peak_output_upper_bound_frames(
+        &self,
+        input_frames: usize,
+        _channels: u16,
+        speed_override: Option<f64>,
+    ) -> usize {
+        let speed = speed_override
+            .or(self.speed)
+            .filter(|value| !SpeedFactor::is_unity_value(*value));
+        match speed {
+            Some(value) => fastconv_filters::audio_speed_output_upper_bound_frames(
+                input_frames,
+                value,
+                self.speed_mode,
+            )
+            .max(
+                fastconv_filters::audio_speed_finish_output_upper_bound_frames(
                     value,
                     self.speed_mode,
-                )
-            });
-        // Two reusable f32 stage buffers, each capped at one PCM chunk.
-        let stages = usize::from(channels.min(fastconv_filters::MAX_AUDIO_CHANNELS))
-            .saturating_mul(STAGE_CHUNK_FRAMES)
-            .saturating_mul(std::mem::size_of::<f32>())
-            .saturating_mul(2);
-        speed.saturating_add(stages)
+                ),
+            ),
+            None => input_frames,
+        }
     }
 
     fn new_state(
