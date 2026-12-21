@@ -471,7 +471,10 @@ impl StreamingResampler {
     /// Peak bytes of engine state plus staging/work buffers. Admission is
     /// enforced in [`Self::new`] and [`Self::push`]; the caller also reads
     /// this exact peak to size the budget it hands to coexisting filter
-    /// state, so the shared cap covers both owners.
+    /// state, so the shared cap covers both owners. This figure must match
+    /// the footprint `new` admitted per branch — a larger report would
+    /// shrink the downstream allowance below what admission reserved for
+    /// the coexisting owner.
     fn working_set_bytes(&self) -> usize {
         let f32_bytes = std::mem::size_of::<f32>();
         // staging is bounded by one input block; the per-block output copy by
@@ -492,15 +495,22 @@ impl StreamingResampler {
                     .saturating_mul(2)
                     .saturating_mul(f32_bytes),
             )
-            // One channel-remix output block plus the passthrough copy;
-            // audio channel counts are validated to 1..=8 in the domain.
-            .saturating_add(
+            // One output block plus one channel-remix output block (target
+            // channels capped at 8 in the domain). The same-rate branch
+            // admits exactly one production slice at the source channel
+            // count plus one remix block, so report that same footprint.
+            .saturating_add(if self.resampler.is_none() {
+                AUDIO_PCM_CHUNK_FRAMES
+                    .saturating_mul(self.channels)
+                    .saturating_add(AUDIO_PCM_CHUNK_FRAMES.saturating_mul(8))
+                    .saturating_mul(f32_bytes)
+            } else {
                 self.chunk_out
                     .max(AUDIO_PCM_CHUNK_FRAMES)
                     .saturating_mul(8)
                     .saturating_mul(2)
-                    .saturating_mul(f32_bytes),
-            )
+                    .saturating_mul(f32_bytes)
+            })
     }
 
     /// Appends full output frames to `out`, dropping the leading startup delay
@@ -8744,6 +8754,13 @@ mod tests {
         let mut tight = StreamingResampler::new(2, 48_000, 48_000, tight_budget)?;
         let slice = ramp(AUDIO_PCM_CHUNK_FRAMES, 2);
         assert_eq!(tight.push(&slice)?, slice);
+        // The reported working set must equal the admitted footprint, or
+        // the downstream filter allowance would be sized from a larger
+        // figure than admission charged (mono exposes the gap widest).
+        assert_eq!(tight.working_set_bytes(), tight_budget);
+        let mono_budget = (AUDIO_PCM_CHUNK_FRAMES * 8 + AUDIO_PCM_CHUNK_FRAMES) * 4;
+        let mono = StreamingResampler::new(1, 48_000, 48_000, mono_budget)?;
+        assert_eq!(mono.working_set_bytes(), mono_budget);
         let mut out = streaming.push(&samples[..100])?;
         out.extend(streaming.push(&samples[100..])?);
         out.extend(finish_collected(&mut streaming)?);
