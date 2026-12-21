@@ -306,7 +306,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_flac",
             fastconv_format: "flac",
-            fastconv_label: "flacenc pure rust",
+            fastconv_label: "fc-flac pure rust",
             output_file: "wav_to_flac.flac",
             codec: "flac",
             ffmpeg_codec_args: &["-c:a", "flac", "-compression_level", "5"],

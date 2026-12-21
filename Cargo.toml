@@ -10,6 +10,7 @@ members = [
     "crates/fx-cli",
     "crates/deps/fc-wav",
     "crates/deps/fc-ogg",
+    "crates/deps/fc-flac",
     "crates/deps/fc-lzw",
     "crates/deps/fc-deflate",
     "crates/deps/fc-gif",
@@ -41,6 +42,7 @@ fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }
 fastconv-pipeline = { path = "crates/pipeline" }
 fc-wav = { path = "crates/deps/fc-wav" }
+fc-flac = { path = "crates/deps/fc-flac" }
 fc-gif = { path = "crates/deps/fc-gif" }
 fc-png = { path = "crates/deps/fc-png" }
 fc-avif-mux = { path = "crates/deps/fc-avif-mux" }
@@ -49,7 +51,6 @@ fc-resize = { path = "crates/deps/fc-resize" }
 fc-jpeg-dec = { path = "crates/deps/fc-jpeg-dec" }
 fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 fc-yuv = { path = "crates/deps/fc-yuv" }
-flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
 # default feature (`heifer-av1-dec`) out of the dependency tree.
@@ -154,7 +155,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.rusty_mp3]
 opt-level = 3
-[profile.release-mobile.package.flacenc]
+[profile.release-mobile.package.fc-flac]
 opt-level = 3
 [profile.release-mobile.package.vorbis-enc]
 opt-level = 3
