@@ -718,7 +718,8 @@ private fun EngineProgressLine(engine: EngineKind, state: BenchmarkUiState) {
             stringResource(R.string.benchmark_engine_skipped)
 
         finished != null -> {
-            val stats = TimingStats.of(finished.samplesMs)
+            // A failed run keeps its earlier samples: never show them as a median.
+            val stats = finished.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) }
             val value = stats?.let { formatMs(it.medianMs) }
                 ?: stringResource(R.string.benchmark_engine_failed)
             "${stringResource(R.string.benchmark_engine_done)} $value"
@@ -821,7 +822,8 @@ private fun ResultsSection(state: BenchmarkUiState) {
 
 @Composable
 private fun ResultRow(engine: EngineKind, run: EngineRun, checks: List<ValidationCheck>) {
-    val stats = TimingStats.of(run.samplesMs)
+    // Withhold the median of a failed run (partial samples are not a result).
+    val stats = run.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) }
     val passed = engineValidationPassed(engine, run, checks)
     val validation = when (passed) {
         true -> stringResource(R.string.benchmark_validation_pass)

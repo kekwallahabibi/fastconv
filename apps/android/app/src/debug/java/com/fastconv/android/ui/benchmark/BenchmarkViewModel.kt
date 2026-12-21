@@ -1082,7 +1082,7 @@ class BenchmarkViewModel(
         EngineReportRow(
             engineLabel = engine.checkName(),
             toolLabel = toolLabel,
-            stats = TimingStats.of(run.samplesMs),
+            stats = run.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) },
             outputBytes = run.outputBytes,
             validationPassed = engineValidationPassed(engine, run, checks),
             failure = run.failure,
