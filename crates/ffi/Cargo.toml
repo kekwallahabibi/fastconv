@@ -94,6 +94,8 @@ opt-level = "s"
 opt-level = 3
 [profile.release-mobile.package.fc-yuv]
 opt-level = 3
+[profile.release-mobile.package.fc-h264]
+opt-level = 3
 [profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-enc]
@@ -119,12 +121,6 @@ opt-level = 3
 [profile.release-mobile.package.heifer-hevc-dec]
 opt-level = 3
 [profile.release-mobile.package.heifer-hevc-enc]
-opt-level = 3
-[profile.release-mobile.package.rusty_h264]
-opt-level = 3
-[profile.release-mobile.package.rusty_h264-decoder]
-opt-level = 3
-[profile.release-mobile.package.rusty_h264-encoder]
 opt-level = 3
 [profile.release-mobile.package.rusty_h265]
 opt-level = 3

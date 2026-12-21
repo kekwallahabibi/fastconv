@@ -30,7 +30,7 @@ use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoQuality, VideoRateContro
 #[cfg(feature = "video-cpu-av1-enc")]
 use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
 #[cfg(feature = "video-cpu-h264-enc")]
-use rusty_h264::{
+use fc_h264::{
     Encoder as H264Encoder, EncoderConfig as H264EncoderConfig, Preset as H264Preset,
     YuvPlanes as H264YuvPlanes,
 };

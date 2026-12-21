@@ -35,6 +35,7 @@ members = [
     "crates/deps/fc-jxl-dec",
     "crates/deps/fc-h265",
     "crates/deps/fc-jxl-enc",
+    "crates/deps/fc-h264",
     "xtask",
 ]
 
@@ -72,6 +73,7 @@ heifer = { version = "0.10.2", default-features = false }
 fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
 fc-mp3 = { path = "crates/deps/fc-mp3" }
 fc-h265 = { path = "crates/deps/fc-h265" }
+fc-h264 = { path = "crates/deps/fc-h264", default-features = false }
 # JPEG XL decode is the in-tree `fc-jxl-dec` crate (see workspace deps above).
 # `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
 # LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
@@ -88,7 +90,6 @@ fc-opus = { path = "crates/deps/fc-opus" }
 fc-resample = { path = "crates/deps/fc-resample" }
 # Pure-Rust video codecs for native transcoding (no C/FFI, AGPL-compatible licenses).
 rav1d-safe = "0.6.0"
-rusty_h264 = "0.17.4"
 rusty_h265 = "0.8.0"
 rusty_vp9 = "0.3.0"
 # Direct AVIF pipeline: fc-avif-mux (workspace) writes ISOBMFF boxes and
@@ -130,6 +131,8 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-h265]
 opt-level = 3
+[profile.release-mobile.package.fc-h264]
+opt-level = 3
 [profile.release-mobile.package.fc-png]
 opt-level = 3
 [profile.release-mobile.package.fc-avif-parse]
@@ -151,12 +154,6 @@ opt-level = 3
 [profile.release-mobile.package.heifer-hevc-dec]
 opt-level = 3
 [profile.release-mobile.package.heifer-hevc-enc]
-opt-level = 3
-[profile.release-mobile.package.rusty_h264]
-opt-level = 3
-[profile.release-mobile.package.rusty_h264-decoder]
-opt-level = 3
-[profile.release-mobile.package.rusty_h264-encoder]
 opt-level = 3
 [profile.release-mobile.package.rusty_h265]
 opt-level = 3
@@ -256,6 +253,8 @@ opt-level = 3
 
 [profile.dev.package.fc-jpeg-enc]
 opt-level = 3
+[profile.dev.package.fc-h264]
+opt-level = 3
 
 [profile.dev.package.fc-jxl-dec]
 opt-level = 3
@@ -282,17 +281,9 @@ opt-level = 3
 [profile.dev.package.rav1d-safe]
 opt-level = 3
 
-[profile.dev.package.rusty_h264]
-opt-level = 3
 
-[profile.dev.package.rusty_h264-decoder]
-opt-level = 3
 
-[profile.dev.package.rusty_h264-encoder]
-opt-level = 3
 
-[profile.dev.package.rusty_h264-common]
-opt-level = 3
 
 [profile.dev.package.rusty_h265]
 opt-level = 3

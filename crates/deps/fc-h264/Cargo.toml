@@ -1,0 +1,15 @@
+[package]
+name = "fc-h264"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+decoder = []
+encoder = []
+
+[dependencies]
+
+[lints]
+workspace = true

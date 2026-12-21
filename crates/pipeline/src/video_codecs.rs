@@ -34,7 +34,7 @@ use fc_yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 #[cfg(feature = "video-cpu-av1-dec")]
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h264-dec")]
-use rusty_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
+use fc_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 #[cfg(feature = "video-cpu-h265-dec")]
 use rusty_h265::Decoder as HevcDecoder;
 #[cfg(feature = "video-cpu-vp9-dec")]

@@ -385,7 +385,7 @@ dependencies = [
  "nvidia-video-codec-sdk",
  "rav1d-safe 0.6.0",
  "rav1e",
- "rusty_h264",
+ "fc-h264",
  "rusty_h265",
  "rusty_vp9",
  "zenavif",
@@ -413,6 +413,10 @@ dependencies = [
  "heifer",
  "rav1e",
 ]
+
+[[package]]
+name = "fc-h264"
+version = "0.1.0"
 
 [[package]]
 name = "fc-aac"
@@ -1309,56 +1313,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99a38e4517642f7c2123e8a27200b15f06d763b59ab7a33d57a2f82dd958e66d"
 dependencies = [
  "rusty_alloc",
-]
-
-[[package]]
-name = "rusty_h264"
-version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff02d92f6ec1c8ac81a08f8104e85b68c6a82e054e147f2839f43acd09c7f817"
-dependencies = [
- "rusty_h264-common",
- "rusty_h264-decoder",
- "rusty_h264-encoder",
-]
-
-[[package]]
-name = "rusty_h264-accel"
-version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb1078d19652da485f4e2491e02ed9559e44f7427cb1f62cd82d63a66b1c740e"
-
-[[package]]
-name = "rusty_h264-common"
-version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdde0fe62dd8d912ae1cb4a507df37d487c7d3f09c00225688516f2d577e2af1"
-dependencies = [
- "bytemuck",
- "once_cell",
- "portable-atomic",
- "rusty_alloc-api",
- "rusty_h264-accel",
- "wide",
-]
-
-[[package]]
-name = "rusty_h264-decoder"
-version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91d8f5c7d6bcc0fe2d91252d7c88059540e772abc8041717c9342ebf7c69c312"
-dependencies = [
- "rusty_h264-common",
-]
-
-[[package]]
-name = "rusty_h264-encoder"
-version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ecf0018e5589cd8ddae29193166022970766c1382377eb2cbbc069b0c0335ca"
-dependencies = [
- "rusty_h264-accel",
- "rusty_h264-common",
 ]
 
 [[package]]
