@@ -102,7 +102,7 @@ rusty_h264 = { workspace = true, optional = true }
 rusty_h265 = { workspace = true, optional = true }
 rusty_vp9 = { workspace = true, optional = true }
 fc-tiff = { workspace = true, optional = true }
-vorbis-enc.workspace = true
+fc-vorbis.workspace = true
 zenavif = { workspace = true, optional = true }
 fc-avif-parse = { workspace = true, optional = true }
 zenwebp.workspace = true

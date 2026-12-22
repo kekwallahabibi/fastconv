@@ -136,7 +136,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-flac]
 opt-level = 3
-[profile.release-mobile.package.vorbis-enc]
+[profile.release-mobile.package.fc-vorbis]
 opt-level = 3
 [profile.release-mobile.package.symphonia]
 opt-level = 3

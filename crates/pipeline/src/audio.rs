@@ -2765,9 +2765,9 @@ fn opus_settings(rate_control: AudioRateControl) -> (i32, RateControl) {
 
 fn vorbis_strategy(
     rate_control: AudioRateControl,
-) -> Result<vorbis_enc::BitrateManagementStrategy, PipelineError> {
+) -> Result<fc_vorbis::BitrateManagementStrategy, PipelineError> {
     let strategy = match rate_control {
-        AudioRateControl::Default => vorbis_enc::BitrateManagementStrategy::QualityVbr {
+        AudioRateControl::Default => fc_vorbis::BitrateManagementStrategy::QualityVbr {
             target_quality: 0.4,
         },
         AudioRateControl::Bitrate(bitrate) => {
@@ -2776,13 +2776,13 @@ fn vorbis_strategy(
                     path: Path::new("ogg-bitrate").to_path_buf(),
                     reason: "Ogg average bitrate must be non-zero".to_owned(),
                 })?;
-            vorbis_enc::BitrateManagementStrategy::Abr {
+            fc_vorbis::BitrateManagementStrategy::Abr {
                 average_bitrate: average,
             }
         }
         AudioRateControl::Quality(quality) => {
             let target = (-0.1_f32 + f32::from(quality.value()) * 0.011_f32).clamp(-0.1, 1.0);
-            vorbis_enc::BitrateManagementStrategy::QualityVbr {
+            fc_vorbis::BitrateManagementStrategy::QualityVbr {
                 target_quality: target,
             }
         }
@@ -3165,7 +3165,7 @@ fn encode_ogg(
         source,
     })?;
     let writer = BufWriter::with_capacity(64 * 1024, file);
-    let mut encoder = vorbis_enc::EncoderBuilder::new(rate_nz, ch_nz, writer)
+    let mut encoder = fc_vorbis::EncoderBuilder::new(rate_nz, ch_nz, writer)
         .bitrate_management_strategy(vorbis_strategy(options.rate_control())?)
         .build()
         .map_err(|err| PipelineError::EncodeFailed {
@@ -3778,7 +3778,7 @@ fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
             path: temp.to_path_buf(),
             source,
         })?;
-        let mut encoder = vorbis_enc::EncoderBuilder::new(
+        let mut encoder = fc_vorbis::EncoderBuilder::new(
             rate_nz,
             ch_nz,
             BufWriter::with_capacity(64 * 1024, file),
@@ -6932,17 +6932,17 @@ mod tests {
 
         assert!(matches!(
             vorbis_strategy(AudioRateControl::Default)?,
-            vorbis_enc::BitrateManagementStrategy::QualityVbr { target_quality }
+            fc_vorbis::BitrateManagementStrategy::QualityVbr { target_quality }
                 if (target_quality - 0.4).abs() < 1e-6
         ));
         assert!(matches!(
             vorbis_strategy(AudioRateControl::Bitrate(br(128_000)))?,
-            vorbis_enc::BitrateManagementStrategy::Abr { average_bitrate }
+            fc_vorbis::BitrateManagementStrategy::Abr { average_bitrate }
                 if average_bitrate.get() == 128_000
         ));
         assert!(matches!(
             vorbis_strategy(AudioRateControl::Quality(ql(100)))?,
-            vorbis_enc::BitrateManagementStrategy::QualityVbr { target_quality }
+            fc_vorbis::BitrateManagementStrategy::QualityVbr { target_quality }
                 if (target_quality - 1.0).abs() < 1e-6
         ));
         Ok(())
