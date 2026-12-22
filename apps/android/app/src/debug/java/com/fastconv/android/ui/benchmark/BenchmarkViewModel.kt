@@ -190,10 +190,12 @@ class BenchmarkViewModel(
         // Restore a previously picked ffmpeg binary before discovery, so a
         // SAF pick survives process death and stays the first candidate.
         scope.launch {
+            val launchGeneration = discoveryGeneration.get()
             val restored = withContext(Dispatchers.IO) { restoredPickedFfmpegPath() }
-            // A run started while the preference read was in flight owns the
-            // lookup and the field: never publish a restored path over it.
+            // A run OR another discovery started while the preference read was
+            // in flight owns the lookup and the field: never publish over it.
             if (mutableState.value.running) return@launch
+            if (discoveryGeneration.get() != launchGeneration) return@launch
             val restoredPath = restored?.takeIf { it.isNotBlank() }
             val currentInput = mutableState.value.ffmpegPathInput
             when (initDiscoveryDecision(restoredPath, currentInput)) {
@@ -524,15 +526,22 @@ class BenchmarkViewModel(
         // path changed since that lookup (or a deferred candidate with no
         // accepted tool yet) re-runs discovery - with the explicit-run probe.
         val accepted = snapshot.acceptedFfmpegTool
-        val lookup = if (accepted != null) {
+        // Never exec a candidate just because Run was tapped when this preset
+        // needs no ffmpeg (fastconv-only image/audio): the explicit-run probe
+        // is only for a run that can actually use it.
+        val needsFfmpeg = mode == BenchmarkMode.COMPARISON || preset.fixture == FixtureKind.VIDEO
+        val lookup = if (accepted != null || !needsFfmpeg) {
             snapshot.ffmpegLookup ?: FfmpegLocator(context).locate(snapshot.ffmpegPathInput)
         } else {
             FfmpegLocator(context).locate(
                 snapshot.ffmpegPathInput,
                 probeUnverifiedSources = true,
-            )
+            ).also { located ->
+                mutableState.update {
+                    it.copy(ffmpegLookup = located, ffmpegLookupInput = snapshot.ffmpegPathInput)
+                }
+            }
         }
-        mutableState.update { it.copy(ffmpegLookup = lookup, ffmpegLookupInput = snapshot.ffmpegPathInput) }
         val discovered = lookup.tool
         if (discovered != null && !FfmpegIdentity.matches(File(discovered.path), discovered.identity)) {
             mutableState.update {
