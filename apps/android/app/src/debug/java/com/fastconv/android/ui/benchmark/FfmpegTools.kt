@@ -18,12 +18,14 @@ enum class FfmpegSource { USER_INPUT, EXTERNAL_FILES, BUNDLED_LIB, TMP, PATH_LOO
 
 /** Version token ("n9.1") from a full "ffmpeg version ..." line, or null. */
 fun ffmpegVersionToken(versionLine: String?): String? {
-    if (versionLine == null || !versionLine.contains(FfmpegDetection.VERSION_MARKER)) return null
-    return versionLine.substringAfter("ffmpeg version ")
-        .substringBefore(' ')
-        .trim()
-        .takeIf { it.isNotEmpty() }
+    val line = versionLine ?: return null
+    // Require the delimiter: "contains(marker)" alone also matches
+    // "ffmpeg version" or "ffmpeg versioning", and substringAfter would then
+    // return the whole line as a bogus token.
+    return FFMPEG_VERSION_TOKEN.find(line)?.groupValues?.get(1)?.takeIf { it.isNotEmpty() }
 }
+
+private val FFMPEG_VERSION_TOKEN = Regex("""ffmpeg version (\S+)""")
 
 /**
  * Provenance label shared by the report text (the UI has localized
@@ -637,7 +639,9 @@ class FfmpegLocator(private val context: Context) {
             .map { File(dir, it) }
             .firstOrNull { isExecutableFile(it.absolutePath) }
             ?: return null
-        return FfmpegTool(probe.absolutePath, ffmpeg.source)
+        // Same byte identity the ffmpeg side gets: MediaProbe re-verifies it
+        // before executing the probe, so a swap after discovery is refused.
+        return FfmpegTool(probe.absolutePath, ffmpeg.source, FfmpegIdentity.of(probe))
     }
 
     private fun isExecutableFile(path: String): Boolean {

@@ -817,7 +817,7 @@ class BenchmarkViewModel(
             "run dir  : ${suiteDir.absolutePath}",
             "mode     : one-click suite, source=${suiteSource.reportLabel()} (per row: fastconv repeats, then live ffmpeg repeats when selected; rows sequential)",
             if (ffmpegTool == null) {
-                "ffmpeg   : not bundled in this build (release builds never bundle ffmpeg); live rows need a user-supplied binary"
+                "ffmpeg   : no usable binary (${ffmpegUnavailableReason ?: "none discovered"}); release builds never bundle ffmpeg"
             } else if (ffmpegTool.source == FfmpegSource.BUNDLED_LIB) {
                 "ffmpeg   : ${ffmpegProvenanceLabel(ffmpegTool.source, ffmpegVersionLine)}"
             } else {
@@ -864,8 +864,10 @@ class BenchmarkViewModel(
             }
             add("Decode-back validation runs through fastconv FFI after the timed repeats and is not timed.")
             add(
-                "Video duration is checked only when MediaMetadataRetriever can read the container; " +
-                    "dimensions and codec come from the fastconv probe.",
+                "Video duration is checked per side when that side's probe can read the container " +
+                    "(MediaMetadataRetriever for the fastconv side, the ffprobe beside the ffmpeg binary " +
+                    "for the ffmpeg side); a failing probe is reported as a failed check. " +
+                    "Dimensions and codec come from the fastconv probe.",
             )
             if (capabilities == null) {
                 add("Compiled capabilities were unavailable; rows relied on native per-row errors instead of capability gating.")

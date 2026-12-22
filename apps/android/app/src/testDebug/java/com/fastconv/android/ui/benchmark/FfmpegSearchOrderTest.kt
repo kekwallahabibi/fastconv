@@ -74,6 +74,13 @@ class FfmpegSearchOrderTest {
         assertEquals("7.0.1-static", ffmpegVersionToken("ffmpeg version 7.0.1-static https://johnvansickle.com/ffmpeg/"))
         assertNull(ffmpegVersionToken("no version here"))
         assertNull(ffmpegVersionToken(null))
+        // The marker without the trailing space must not yield a bogus token.
+        assertNull(ffmpegVersionToken("ffmpeg version"))
+        assertNull(ffmpegVersionToken("ffmpeg versioning build"))
+        assertEquals(
+            "bundled (debug build)",
+            ffmpegProvenanceLabel(FfmpegSource.BUNDLED_LIB, "ffmpeg version"),
+        )
     }
 
     @Test

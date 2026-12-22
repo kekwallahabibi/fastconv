@@ -116,7 +116,8 @@ fun BenchmarkScreenContent(
  * speedup (both-complete only) or the stored-reference ratio (labelled,
  * live absent only) and validation. Debug builds may bundle ffmpeg (see
  * the ffmpeg section below); live rows need a binary from discovery, and
- * every row is labelled bundled or user-supplied.
+ * the report labels every ffmpeg row bundled or user-supplied (the setup
+ * card shows the accepted binary; rows render its medians).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

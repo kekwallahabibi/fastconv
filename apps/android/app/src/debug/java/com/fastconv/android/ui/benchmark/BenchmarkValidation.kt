@@ -51,9 +51,18 @@ class MediaProbe(private val ffprobe: FfmpegTool?) {
         get() = if (ffprobe != null) "ffprobe" else RETRIEVER_LABEL
 
     suspend fun probe(file: File): ProbedMedia =
-        if (ffprobe != null) probeWithFfprobe(ffprobe.path, file) else probeWithRetriever(file)
+        if (ffprobe != null) probeWithFfprobe(ffprobe, file) else probeWithRetriever(file)
 
-    private suspend fun probeWithFfprobe(binary: String, file: File): ProbedMedia {
+    private suspend fun probeWithFfprobe(tool: FfmpegTool, file: File): ProbedMedia {
+        val binary = tool.path
+        // Re-verify the identity captured at discovery: a probe replaced
+        // after discovery is refused instead of executed.
+        if (tool.identity != null && !FfmpegIdentity.matches(File(binary), tool.identity)) {
+            return ProbedMedia(
+                label = "ffprobe",
+                failure = "ffprobe at $binary changed after discovery; refusing to execute it",
+            )
+        }
         val result = FfmpegProcess(binary).run(
             listOf(
                 "-v", "error",

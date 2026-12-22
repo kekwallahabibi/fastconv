@@ -720,10 +720,9 @@ object BenchmarkSuiteReport {
                     appendLine("- ffmpeg live: n/a (no complete live run)")
                 }
                 result.ffmpegBinaryPath?.let { path ->
-                    val provenance = ffmpegProvenanceLabel(
-                        result.ffmpegSource ?: FfmpegSource.USER_INPUT,
-                        result.ffmpegVersionLine,
-                    )
+                    val provenance = result.ffmpegSource?.let {
+                        ffmpegProvenanceLabel(it, result.ffmpegVersionLine)
+                    } ?: "unknown source"
                     appendLine("- ffmpeg binary ($provenance): $path")
                 }
                 result.ffmpegVersionLine?.let { appendLine("- ffmpeg version: $it") }

@@ -23,7 +23,10 @@ val packagedAbis = listOf("arm64-v8a", "x86_64")
 // staged binaries are then removed and discovery falls back to
 // user-supplied binaries only). Release builds never stage ffmpeg.
 val bundleDebugFfmpeg = providers.gradleProperty("fastconvBundleFfmpeg")
-    .map { it.toBooleanStrictOrNull() ?: true }
+    .map { raw ->
+        raw.toBooleanStrictOrNull()
+            ?: error("fastconvBundleFfmpeg must be 'true' or 'false', got '$raw'")
+    }
     .getOrElse(true)
 val bundledFfmpegOutDir = layout.buildDirectory.dir("generated/debugFfmpeg/jniLibs")
 
@@ -131,9 +134,13 @@ val stageBundledDebugFfmpeg by tasks.registering(Exec::class) {
     }
 }
 
-tasks.matching { it.name == "mergeDebugNativeLibs" }.configureEach {
-    dependsOn(stageBundledDebugFfmpeg)
-}
+// Both consumers depend on the staging task: mergeDebugJniLibFolders
+// collects the debug jniLibs source dirs into MERGED_JNI_LIBS, and
+// mergeDebugNativeLibs consumes that. Depending only on the latter leaves
+// the two siblings unordered, so a clean build could merge the folders
+// before the script staged the binaries and ship an APK without them.
+tasks.matching { it.name == "mergeDebugJniLibFolders" || it.name == "mergeDebugNativeLibs" }
+    .configureEach { dependsOn(stageBundledDebugFfmpeg) }
 
 // Full assertion messages and stack traces on CI test failures; the default
 // SHORT format only prints "AssertionError at File.kt:line".

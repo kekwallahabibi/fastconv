@@ -136,7 +136,7 @@
     <!-- One-click suite -->
     <string name="benchmark_suite_title">All features — one-click suite</string>
     <string name="benchmark_suite_intro">Runs every feature row one after another on this device and validates each output. Median of 3 timed runs per row.</string>
-    <string name="benchmark_suite_note_no_ffmpeg">Live ffmpeg rows run the bundled debug ffmpeg when this build staged one (labelled per row with its version), otherwise a user-supplied binary (picked, external files, /data/local/tmp, or PATH — see the ffmpeg section). Release builds never bundle ffmpeg. Without any binary, the ffmpeg side fails per row with the concrete reason. Stored ffmpeg medians below were measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
+    <string name="benchmark_suite_note_no_ffmpeg">Live ffmpeg rows run the bundled debug ffmpeg when this build staged one (labelled in the report with its version), otherwise a user-supplied binary (picked, external files, /data/local/tmp, or PATH — see the ffmpeg section). Release builds never bundle ffmpeg. Without any binary, the ffmpeg side fails per row with the concrete reason. Stored ffmpeg medians below were measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
     <string name="benchmark_suite_note_reference">References are desktop times for the named desktop workload; the on-device fixtures are smaller, so ref/device is a scale indicator, not a same-work speedup. Rows without a canonical reference show “no reference”.</string>
     <string name="benchmark_suite_source_label">Suite source (Both runs fastconv, then live ffmpeg, per row)</string>
     <string name="benchmark_suite_source_both">Both</string>

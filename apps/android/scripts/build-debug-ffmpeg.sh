@@ -140,18 +140,22 @@ while [[ $# -gt 0 ]]; do
 done
 
 ABIS_TO_BUILD=()
+add_abi() {
+    # Dedup in every branch, not only the `all` expansion, so
+    # `--abi x86_64,x86_64` or `all,arm64-v8a` stage each ABI once.
+    local candidate="$1" have
+    for have in "${ABIS_TO_BUILD[@]:-}"; do
+        [[ "$have" == "$candidate" ]] && return 0
+    done
+    ABIS_TO_BUILD+=("$candidate")
+}
 IFS=',' read -ra _abi_parts <<< "$ABI"
 for _abi in "${_abi_parts[@]}"; do
     case "$_abi" in
-        arm64-v8a|x86_64) ABIS_TO_BUILD+=("$_abi") ;;
+        arm64-v8a|x86_64) add_abi "$_abi" ;;
         all)
-            for _each in arm64-v8a x86_64; do
-                found=false
-                for _have in "${ABIS_TO_BUILD[@]:-}"; do
-                    [[ "$_have" == "$_each" ]] && found=true
-                done
-                "$found" || ABIS_TO_BUILD+=("$_each")
-            done
+            add_abi arm64-v8a
+            add_abi x86_64
             ;;
         *) echo "error: unsupported ABI '$_abi' (expected arm64-v8a, x86_64 or all)" >&2; exit 2 ;;
     esac
@@ -170,7 +174,7 @@ JOBS="${FASTCONV_FFMPEG_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 
 if "$CLEAN"; then
     for abi in arm64-v8a x86_64; do
-        rm -f "$OUT_DIR/$abi/libffmpeg.so" "$OUT_DIR/$abi/libffprobe.so"
+        rm -f "$OUT_DIR/$abi/libffmpeg.so" "$OUT_DIR/$abi/libffprobe.so" "$OUT_DIR/$abi"/*.tmp
     done
     echo "cleaned staged debug ffmpeg binaries under $OUT_DIR"
     exit 0
@@ -204,6 +208,9 @@ download_verified() {
             return 0
         fi
         die "cached download $dest has sha256 $actual, expected $expected; refusing to reuse it (delete the cache entry to re-download)"
+    fi
+    if "$OFFLINE"; then
+        die "--offline: $dest is not cached (would download $url)"
     fi
     echo "downloading $url"
     curl -fsSL --retry 3 -o "$dest.tmp" "$url" || die "download failed: $url"
@@ -259,6 +266,7 @@ find_cmake() {
     if [[ "$(uname -s)" == "Linux" && "$host_arch" == "x86_64" ]]; then
         local cmake_bin="$CACHE_DIR/tools/cmake-$CMAKE_VERSION-linux-x86_64/bin/cmake"
         if [[ ! -x "$cmake_bin" ]]; then
+            "$OFFLINE" && die "--offline: cmake is not installed and the cached bootstrap is missing ($cmake_bin)"
             # Informational output goes to stderr: stdout is the captured path.
             download_verified "$CMAKE_URL" "$DOWNLOADS_DIR/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz" "$CMAKE_SHA256" >&2
             echo "bootstrapping cmake $CMAKE_VERSION into the cache (no system cmake found)" >&2
@@ -292,10 +300,13 @@ resolve_version() {
         echo "offline: reusing recorded ffmpeg release $FFMPEG_VERSION"
         return 0
     fi
-    local listing
+    local listing matches
     listing="$(curl -fsSL --retry 3 "$FFMPEG_RELEASES_URL")" || die "could not fetch $FFMPEG_RELEASES_URL"
-    FFMPEG_VERSION="$(printf '%s\n' "$listing" \
-        | grep -oE 'ffmpeg-[0-9]+\.[0-9]+(\.[0-9]+)*\.tar\.xz' \
+    # grep exits 1 when nothing matches; under pipefail that would abort the
+    # script before the explicit diagnostic below, so capture the matches
+    # first and keep the empty check meaningful.
+    matches="$(printf '%s\n' "$listing" | grep -oE 'ffmpeg-[0-9]+\.[0-9]+(\.[0-9]+)*\.tar\.xz' || true)"
+    FFMPEG_VERSION="$(printf '%s\n' "$matches" \
         | sed -E 's/^ffmpeg-//; s/\.tar\.xz$//' \
         | sort -Vu | tail -n 1)"
     [[ -n "$FFMPEG_VERSION" ]] || die "no ffmpeg release tarball found at $FFMPEG_RELEASES_URL"
@@ -331,7 +342,15 @@ verify_gpg() {
     }
     gpg --batch --verify "$sig" "$tarball" >/dev/null 2>&1 \
         || die "GPG signature verification FAILED for $(basename "$tarball")"
-    echo "signature verified: $(basename "$tarball")"
+    # A bare exit code accepts any key present in the keyring; bind the
+    # accepted signature to the pinned key via VALIDSIG's primary-key field.
+    local status valid_primary
+    status="$(gpg --batch --status-fd=1 --verify "$sig" "$tarball" 2>/dev/null)" \
+        || die "GPG signature verification FAILED for $(basename "$tarball")"
+    valid_primary="$(printf '%s\n' "$status" | awk '/^\[GNUPG:\] VALIDSIG / {print $NF; exit}')"
+    [[ "$valid_primary" == "$FFMPEG_GPG_FINGERPRINT" ]] \
+        || die "signature on $(basename "$tarball") was made by ${valid_primary:-<unknown key>}, not the pinned FFmpeg release key $FFMPEG_GPG_FINGERPRINT"
+    echo "signature verified: $(basename "$tarball") (signed by ${valid_primary:0:16}...)"
     # Offline runs may only reuse a tarball that was verified at download
     # time; the marker binds the verification to the exact tarball hash.
     printf '%s\n' "$(sha256_of "$tarball")" > "$tarball.verified"
@@ -419,11 +438,20 @@ setup_toolchain() {
 # (e.g. non-PIC arm64 x264 failing the PIE link).
 DEP_RECIPE="2"
 
+# One identity string over every pinned dep/toolchain input plus the API
+# level and DEP_RECIPE. The dep cache markers, the ffmpeg build-dir marker
+# and the staged stamp all embed it, so bumping a version/hash/recipe or
+# changing --api-level rebuilds instead of silently reusing a binary linked
+# against the old deps (R-BUILD-03).
+DEPS_IDENTITY="$(printf '%s' "api=$API_LEVEL recipe=$DEP_RECIPE x264=$X264_COMMIT/$X264_SHA256 lame=$LAME_VERSION/$LAME_SHA256 opus=$OPUS_VERSION/$OPUS_SHA256 webp=$LIBWEBP_VERSION/$LIBWEBP_SHA256 svtav1=$SVTAV1_VERSION/$SVTAV1_SHA256 cmake=$CMAKE_VERSION" \
+    | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1)"
+
 build_dep_autotools() {
     # $1 name, $2 src dirname, $3 extra configure args, $4 marker-file check
     local name="$1" srcdirname="$2" extra="$3" marker="$4"
     local prefix="$BUILD_ROOT/$ABI_VALUE/deps"
-    if [[ -f "$prefix/$marker" && -f "$prefix/.fastconv-$name-recipe$DEP_RECIPE" ]] && ! "$FORCE"; then
+    local stamp="$prefix/.fastconv-$name.stamp"
+    if [[ -f "$prefix/$marker" && -f "$stamp" && "$(cat "$stamp")" == "$DEP_RECIPE $DEPS_IDENTITY" ]] && ! "$FORCE"; then
         echo "cached dep: $name ($ABI_VALUE)"
         return 0
     fi
@@ -444,13 +472,15 @@ build_dep_autotools() {
         || { tail -n 50 "$build_dir/make.log"; die "$name make failed for $ABI_VALUE"; }
     make -C "$build_dir" install > "$build_dir/install.log" 2>&1 \
         || { tail -n 50 "$build_dir/install.log"; die "$name install failed for $ABI_VALUE"; }
-    touch "$prefix/$marker" "$prefix/.fastconv-$name-recipe$DEP_RECIPE"
+    touch "$prefix/$marker"
+    printf '%s\n' "$DEP_RECIPE $DEPS_IDENTITY" > "$stamp"
 }
 
 build_svtav1() {
     local prefix="$BUILD_ROOT/$ABI_VALUE/deps"
     local marker="lib/pkgconfig/SvtAv1Enc.pc"
-    if [[ -f "$prefix/$marker" && -f "$prefix/.fastconv-svtav1-recipe$DEP_RECIPE" ]] && ! "$FORCE"; then
+    local stamp="$prefix/.fastconv-svtav1.stamp"
+    if [[ -f "$prefix/$marker" && -f "$stamp" && "$(cat "$stamp")" == "$DEP_RECIPE $DEPS_IDENTITY" ]] && ! "$FORCE"; then
         echo "cached dep: libsvtav1 ($ABI_VALUE)"
         return 0
     fi
@@ -474,7 +504,8 @@ build_svtav1() {
         || { tail -n 50 "$build_dir/configure.log"; die "libsvtav1 build failed for $ABI_VALUE"; }
     "$cmake_bin" --install "$build_dir" >> "$build_dir/configure.log" 2>&1 \
         || { tail -n 50 "$build_dir/configure.log"; die "libsvtav1 install failed for $ABI_VALUE"; }
-    touch "$prefix/$marker" "$prefix/.fastconv-svtav1-recipe$DEP_RECIPE"
+    touch "$prefix/$marker"
+    printf '%s\n' "$DEP_RECIPE $DEPS_IDENTITY" > "$stamp"
 }
 
 prepare_sources() {
@@ -514,12 +545,19 @@ staged_stamp_matches() {
     grep -qx "ffmpeg_version=$FFMPEG_VERSION" "$stamp" || return 1
     grep -qx "ffmpeg_recipe=$FFMPEG_RECIPE" "$stamp" || return 1
     grep -qx "tarball_sha256=$VERIFIED_SHA256" "$stamp" || return 1
+    grep -qx "deps_identity=$DEPS_IDENTITY" "$stamp" || return 1
     local recorded_ffmpeg recorded_ffprobe
     recorded_ffmpeg="$(grep '^libffmpeg_sha256=' "$stamp" | cut -d= -f2)"
     recorded_ffprobe="$(grep '^libffprobe_sha256=' "$stamp" | cut -d= -f2)"
+    [[ -n "$recorded_ffmpeg" ]] || return 1
     [[ "$(sha256_of "$OUT_DIR/$abi/libffmpeg.so")" == "$recorded_ffmpeg" ]] || return 1
-    if [[ -s "$OUT_DIR/$abi/libffprobe.so" ]]; then
+    # A recorded probe hash must match an existing file; a file must not
+    # appear when the stamp recorded none (deleted/partial staging is a miss).
+    if [[ -n "$recorded_ffprobe" ]]; then
+        [[ -s "$OUT_DIR/$abi/libffprobe.so" ]] || return 1
         [[ "$(sha256_of "$OUT_DIR/$abi/libffprobe.so")" == "$recorded_ffprobe" ]] || return 1
+    elif [[ -e "$OUT_DIR/$abi/libffprobe.so" ]]; then
+        return 1
     fi
     return 0
 }
@@ -530,7 +568,7 @@ build_ffmpeg() {
     setup_toolchain "$abi" "$NDK_DIR"
     local prefix="$BUILD_ROOT/$abi/deps"
     local build_dir="$BUILD_ROOT/$abi/ffmpeg-$FFMPEG_VERSION-build"
-    if [[ -f "$build_dir/.fastconv-built" && "$(cat "$build_dir/.fastconv-built")" == "$FFMPEG_RECIPE" ]] && ! "$FORCE"; then
+    if [[ -f "$build_dir/.fastconv-built" && "$(cat "$build_dir/.fastconv-built")" == "$FFMPEG_RECIPE $DEPS_IDENTITY" ]] && ! "$FORCE"; then
         echo "cached ffmpeg build: $abi (ffmpeg $FFMPEG_VERSION)"
     else
         echo "building ffmpeg $FFMPEG_VERSION for $abi (static, bionic)"
@@ -563,12 +601,15 @@ build_ffmpeg() {
         ) || { cat "$build_dir/configure.log"; die "ffmpeg configure failed for $abi"; }
         make -C "$build_dir" -j"$JOBS" > "$build_dir/make.log" 2>&1 \
             || { tail -n 80 "$build_dir/make.log"; die "ffmpeg make failed for $abi"; }
-        printf '%s\n' "$FFMPEG_RECIPE" > "$build_dir/.fastconv-built"
+        printf '%s\n' "$FFMPEG_RECIPE $DEPS_IDENTITY" > "$build_dir/.fastconv-built"
     fi
 
     local staged_ffmpeg="$OUT_DIR/$abi/libffmpeg.so"
     local staged_ffprobe="$OUT_DIR/$abi/libffprobe.so"
     mkdir -p "$OUT_DIR/$abi"
+    # Fixed .tmp names: drop leftovers from an aborted earlier run before
+    # writing, so a stale partial file can never be mistaken for this build.
+    rm -f "$staged_ffmpeg.tmp" "$staged_ffprobe.tmp"
     install -m 0755 "$build_dir/ffmpeg" "$staged_ffmpeg.tmp"
     "$LLVM_STRIP" "$staged_ffmpeg.tmp"
     rm -f "$staged_ffmpeg"
@@ -578,6 +619,10 @@ build_ffmpeg() {
         "$LLVM_STRIP" "$staged_ffprobe.tmp"
         rm -f "$staged_ffprobe"
         mv "$staged_ffprobe.tmp" "$staged_ffprobe"
+    else
+        # Never keep a previous build's probe next to this build's ffmpeg:
+        # the stamp below would record it as current.
+        rm -f "$staged_ffprobe"
     fi
     [[ -s "$staged_ffmpeg" ]] || die "staged ffmpeg missing after build for $abi (fail loudly, never ship a debug build without it)"
     local staged_sha probe_sha size probe_size
@@ -593,6 +638,7 @@ build_ffmpeg() {
         echo "abi=$abi"
         echo "ffmpeg_version=$FFMPEG_VERSION"
         echo "ffmpeg_recipe=$FFMPEG_RECIPE"
+        echo "deps_identity=$DEPS_IDENTITY"
         echo "tarball_sha256=$VERIFIED_SHA256"
         echo "libffmpeg_sha256=$staged_sha"
         echo "libffprobe_sha256=$probe_sha"

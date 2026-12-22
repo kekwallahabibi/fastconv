@@ -288,9 +288,9 @@ Release builds never bundle ffmpeg: the benchmark code lives in
 `src/debug`, so a release APK contains no benchmark menu and no ffmpeg.
 A debug build made with `-PfastconvBundleFfmpeg=false` likewise has no
 bundled candidate and falls back to user-supplied discovery (items 2–5).
-Every accepted binary is labelled in the UI and report as bundled
-(`bundled (debug build, ffmpeg <version>)`) or user-supplied, with the
-`-version` first line recorded only when the probe actually ran.
+Every accepted binary is labelled in the report (and the setup card) as
+bundled (`bundled (debug build, ffmpeg <version>)`) or user-supplied, with
+the `-version` first line recorded only when the probe actually ran.
 
 Why the native library directory: on API 29+ an app cannot `execve()` a binary
 stored in its own data directory, so extracting an asset into `filesDir` - the

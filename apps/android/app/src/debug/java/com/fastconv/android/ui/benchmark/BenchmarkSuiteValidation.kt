@@ -293,25 +293,12 @@ class FastconvSuiteValidator(
         // Duration is only checked when the side's probe can read the
         // container; entries it cannot (some Matroska files under the
         // retriever) simply have no duration check instead of a fabricated
-        // pass. The fastconv side reads through the platform retriever; the
-        // ffmpeg live side reads through the ffprobe shipped beside the
-        // ffmpeg that ran, against its own expectation where container
-        // timestamp semantics legitimately differ (see SuiteRow).
-        val probed = durationProbe.probe(output)
-        val durationMs = probed.durationMs
-        if (durationMs != null) {
-            val expectedDurationMs = if (ffmpegSide) {
-                row.ffmpegExpectedDurationMs ?: row.expectedDurationMs
-            } else {
-                row.expectedDurationMs
-            } ?: (BenchmarkFixtures.FRAME_COUNT * 1000L / BenchmarkFixtures.FRAME_FPS.toLong())
-            val toleranceMs = max(BenchmarkValidator.MIN_DURATION_TOLERANCE_MS, expectedDurationMs / 10)
-            checks += ValidationCheck(
-                "duration (${probed.label})",
-                abs(durationMs - expectedDurationMs) <= toleranceMs,
-                "expected $expectedDurationMs ms +/- $toleranceMs, got $durationMs ms",
-            )
-        }
+        // pass. A probe that FAILED is a failed check, never an omission.
+        // The fastconv side reads through the platform retriever; the ffmpeg
+        // live side reads through the ffprobe shipped beside the ffmpeg that
+        // ran, against its own expectation where container timestamp
+        // semantics legitimately differ (see SuiteRow).
+        checks += durationChecks(durationProbe.probe(output), expectedDurationFor(row, ffmpegSide))
         return checks
     }
 
@@ -362,4 +349,39 @@ class FastconvSuiteValidator(
         private const val WAV_HEADER_BYTES = 64 * 1024
         private const val OPUS_SAMPLE_RATE = 48_000
     }
+}
+
+/**
+ * Expected container duration for one side: the ffmpeg side may carry its own
+ * expectation (CFR vsync requantization, R-ANDROID-05), otherwise both sides
+ * share the row's expectation and fall back to the fixture length.
+ */
+internal fun expectedDurationFor(row: SuiteRow, ffmpegSide: Boolean): Long {
+    val perSide = if (ffmpegSide) {
+        row.ffmpegExpectedDurationMs ?: row.expectedDurationMs
+    } else {
+        row.expectedDurationMs
+    }
+    return perSide ?: (BenchmarkFixtures.FRAME_COUNT * 1000L / BenchmarkFixtures.FRAME_FPS.toLong())
+}
+
+/**
+ * Duration check(s) for one probe result. A probe FAILURE becomes a failed
+ * check (never a silently dropped one); a probe without a duration and
+ * without a failure (container unreadable) yields no check rather than a
+ * fabricated pass.
+ */
+internal fun durationChecks(probed: ProbedMedia, expectedDurationMs: Long): List<ValidationCheck> {
+    probed.failure?.let { failure ->
+        return listOf(ValidationCheck("duration (${probed.label})", passed = false, detail = failure))
+    }
+    val durationMs = probed.durationMs ?: return emptyList()
+    val toleranceMs = max(BenchmarkValidator.MIN_DURATION_TOLERANCE_MS, expectedDurationMs / 10)
+    return listOf(
+        ValidationCheck(
+            "duration (${probed.label})",
+            abs(durationMs - expectedDurationMs) <= toleranceMs,
+            "expected $expectedDurationMs ms +/- $toleranceMs, got $durationMs ms",
+        ),
+    )
 }
