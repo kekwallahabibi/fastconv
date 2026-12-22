@@ -21,8 +21,9 @@ The generated UniFFI bindings live in `app/src/main/java/uniffi/` and are
 produced by `scripts/build-native.sh`; they are not committed.
 
 Production conversions never spawn FFmpeg; only the debug benchmark menu
-runs a user-supplied ffmpeg binary (never bundled) for its live contender
-and fixture generation.
+runs an ffmpeg binary for its live contender and fixture generation — the
+bundled static debug build when staged, otherwise a user-supplied one
+(release builds never bundle ffmpeg).
 
 ## Theming (Material 3 Expressive)
 
@@ -171,14 +172,34 @@ read the container, frame extraction via count + decoded dimensions).
 Fixtures are generated in-app: 512x384 PNG, 2 s WAV, 3 x 320x240 frames; the
 JPEG still and the MP4 clip are derived with fastconv itself (`stackImages`
 to MP4). The audio+video clip for the extraction rows is generated with the
-user-supplied ffmpeg when one is present; without one those rows fail with
+discovered ffmpeg when one is present; without one those rows fail with
 that concrete setup reason.
+
+**Bundled debug ffmpeg.** Debug builds stage the newest upstream ffmpeg
+release (resolved from ffmpeg.org at build time, GPG-verified against the
+pinned FFmpeg release signing key, built static for bionic with x264,
+LAME, Opus, libwebp and SVT-AV1) via `scripts/build-debug-ffmpeg.sh`,
+hooked into `mergeDebugNativeLibs` by the `stageBundledDebugFfmpeg` Gradle
+task. It lands in the debug-only generated `jniLibs` source set, so the
+debug manifest's `extractNativeLibs=true` unpacks it into the native
+library directory — the one app-owned location Android lets the app
+execute from. Discovery therefore finds the bundled binary **first** in
+debug builds; a user-supplied binary (typed/picked path, app external
+files, `/data/local/tmp`, PATH) is only used when the bundled one is
+absent or unusable. Every row/report labels the binary `bundled (debug
+build, ffmpeg <version>)` or `user-supplied` with the version line its
+probe actually printed. Release builds never bundle ffmpeg (the benchmark
+menu is debug-only) and keep user-supplied discovery only. Local builds
+without network can opt out with `-PfastconvBundleFfmpeg=false`, which
+removes any staged binaries and restores pure user-supplied discovery.
+The build cache (downloads, sources, per-ABI build trees, stamps) lives
+under `~/.cache/fastconv-android-ffmpeg` and is never committed.
 
 The suite has a **source selector** (Both / fastconv only / ffmpeg only;
 defaults to Both when a usable binary is found, fastconv only otherwise,
-until the user chooses explicitly). ffmpeg is **not bundled with the app**:
-the live ffmpeg side runs a user-supplied binary on the same generated
-inputs, median-of-3 with a per-run timeout and bounded captured output, rows
+until the user chooses explicitly). The live ffmpeg side runs the
+discovered binary (bundled debug build when staged, otherwise
+user-supplied) on the same generated inputs, median-of-3 with a per-run timeout and bounded captured output, rows
 grouped per row (fastconv repeats+validation, then ffmpeg repeats+
 validation) and sequential throughout. The stored ffmpeg column is unchanged:
 stored medians from the canonical STATE.md `xtask bench` tables
@@ -240,7 +261,7 @@ leaves this evidence.
 | Stored ffmpeg reference asset (provenance + STATE.md medians) | `app/src/debug/assets/benchmark_reference.json` |
 | Debug strings | `app/src/debug/res/values/strings.xml` |
 | Service registration | `app/src/debug/resources/META-INF/services/com.fastconv.android.ui.benchmark.BenchmarkFeature` |
-| Optional ffmpeg binary (never committed) | `app/src/debug/jniLibs/<abi>/libffmpeg.so` |
+| Bundled debug ffmpeg (staged at build time, never committed) | `scripts/build-debug-ffmpeg.sh` → `app/build/generated/debugFfmpeg/jniLibs/<abi>/libffmpeg.so` (a manually dropped binary under `app/src/debug/jniLibs/<abi>/` still works when rebuilding with `-PfastconvBundleFfmpeg=false`, so staging does not add a second `libffmpeg.so` for the same ABI) |
 
 Main code never imports the debug implementation. `AdaptiveNavigation`
 appends the destination only when `BuildConfig.DEBUG` and the registry found a
@@ -252,17 +273,26 @@ implementation, no ffmpeg asset.
 The benchmark never skips the ffmpeg contender silently. The documented
 search order, first valid hit wins, is:
 
-1. the user-supplied path (typed, or picked through the SAF picker and
+1. `<nativeLibraryDir>/libffmpeg.so` — the bundled debug binary staged by
+   `scripts/build-debug-ffmpeg.sh` into the debug-only generated jniLibs
+   source set (or dropped manually under `app/src/debug/jniLibs/<abi>/`, which requires `-PfastconvBundleFfmpeg=false` to avoid duplicate native library entries);
+   the debug manifest sets `extractNativeLibs="true"` so the platform
+   unpacks it there,
+2. the user-supplied path (typed, or picked through the SAF picker and
    persisted across launches),
-2. `ffmpeg` in the app external files directory,
-3. `<nativeLibraryDir>/libffmpeg.so` from `app/src/debug/jniLibs/<abi>/`
-   (the debug manifest sets `extractNativeLibs="true"` so the platform unpacks
-   it there),
+3. `ffmpeg` in the app external files directory,
 4. `/data/local/tmp/ffmpeg` (only if the device permits executing from there),
 5. `ffmpeg` found by scanning the process `PATH`.
 
-ffmpeg is not bundled with the app in any variant; every candidate is a
-user-supplied binary.
+Release builds never bundle ffmpeg: the benchmark code lives in
+`src/debug`, so a release APK contains no benchmark menu and no ffmpeg.
+A debug build made with `-PfastconvBundleFfmpeg=false` stages nothing (a
+manually dropped `src/debug/jniLibs` binary is still packaged and discovered
+as bundled), so without one it falls back to user-supplied discovery
+(items 2–5).
+Every accepted binary is labelled in the report (and the setup card) as
+bundled (`bundled (debug build, ffmpeg <version>)`) or user-supplied, with
+the `-version` first line recorded only when the probe actually ran.
 
 Why the native library directory: on API 29+ an app cannot `execve()` a binary
 stored in its own data directory, so extracting an asset into `filesDir` - the

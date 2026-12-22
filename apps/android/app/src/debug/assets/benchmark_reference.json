@@ -5,7 +5,7 @@
     "source": "STATE.md Benchmarks - 2026-12-09 (origin/main @ 5ddcf9c), canonical xtask bench tables (Image / Audio / Remux)",
     "sourceSha": "5ddcf9ca84458c578c6fbac1eaa4853a29b48b85",
     "measured": "2026-12-09",
-    "note": "Stored ffmpeg medians are DESKTOP times for the named desktop workload (20x 4K stills, 60 s audio, 1080p60 clip), measured with ffmpeg n9.1 on SCHWARZBAER2. No ffmpeg binary runs on the device. The on-device suite fixtures are much smaller, so reference/device is a rough scale indicator across different workload sizes, NOT a same-work head-to-head speedup. Rows with no canonical desktop row show no reference instead of an invented ratio. Transcribed from STATE.md by hand; BenchmarkReferenceTest pins every value."
+    "note": "Stored ffmpeg medians are DESKTOP times for the named desktop workload (20x 4K stills, 60 s audio, 1080p60 clip), measured with ffmpeg n9.1 on SCHWARZBAER2. Debug builds may bundle a static ffmpeg that runs on the device for live rows (labelled in the report); the stored medians here remain desktop SCHWARZBAER2 measurements, never device runs. The on-device suite fixtures are much smaller, so reference/device is a rough scale indicator across different workload sizes, NOT a same-work head-to-head speedup. Rows with no canonical desktop row show no reference instead of an invented ratio. Transcribed from STATE.md by hand; BenchmarkReferenceTest pins every value."
   },
   "entries": [
     {

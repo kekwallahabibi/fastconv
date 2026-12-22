@@ -11,6 +11,52 @@ import org.junit.Test
 class BenchmarkSuiteTest {
 
     @Test
+    fun speed2xRowPinsSeparateFfmpegSideDurationExpectation() {
+        // Measured on device (bundled ffmpeg 9.1) and reproduced with
+        // desktop ffmpeg 6.1.1: setpts=PTS/2 timestamps are requantized by
+        // ffmpeg's CFR vsync onto the fixture's 2 fps grid, so the ffmpeg
+        // output container stays 1500 ms (ffprobe format duration) while
+        // the fastconv side must still halve to 750 ms.
+        val row = BenchmarkSuite.byId("video_speed_2x_transcode")!!
+        assertEquals(750L, row.expectedDurationMs)
+        assertEquals(1500L, row.ffmpegExpectedDurationMs)
+        // Every other row keeps one shared expectation for both sides.
+        assertTrue(
+            BenchmarkSuite.all
+                .filter { it.id != "video_speed_2x_transcode" }
+                .all { it.ffmpegExpectedDurationMs == null },
+        )
+    }
+
+    @Test
+    fun perSideDurationExpectationAndProbeFailureArePinned() {
+        val speedRow = BenchmarkSuite.byId("video_speed_2x_transcode")!!
+        assertEquals(750L, expectedDurationFor(speedRow, ffmpegSide = false))
+        assertEquals(1500L, expectedDurationFor(speedRow, ffmpegSide = true))
+        val sharedRow = BenchmarkSuite.all.first { it.ffmpegExpectedDurationMs == null }
+        assertEquals(
+            expectedDurationFor(sharedRow, ffmpegSide = false),
+            expectedDurationFor(sharedRow, ffmpegSide = true),
+        )
+
+        // A failed probe is a FAILED check, never a silently omitted one.
+        val failed = durationChecks(
+            ProbedMedia(label = "ffprobe", failure = "ffprobe exited with code 1: boom"),
+            1500L,
+        )
+        assertEquals(1, failed.size)
+        assertFalse(failed.single().passed)
+        assertEquals("duration (ffprobe)", failed.single().label)
+
+        // No duration and no failure (unreadable container) adds no check.
+        assertTrue(durationChecks(ProbedMedia(label = "MediaMetadataRetriever"), 1500L).isEmpty())
+
+        // Out-of-tolerance durations fail; in-tolerance ones pass.
+        assertFalse(durationChecks(ProbedMedia(label = "ffprobe", durationMs = 5000L), 1500L).single().passed)
+        assertTrue(durationChecks(ProbedMedia(label = "ffprobe", durationMs = 1520L), 1500L).single().passed)
+    }
+
+    @Test
     fun catalogCoversRequiredWorkloadClassesInOrder() {
         val rows = BenchmarkSuite.all
         assertEquals(28, rows.size)
