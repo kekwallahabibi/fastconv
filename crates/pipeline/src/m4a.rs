@@ -4,8 +4,10 @@ use std::fs::OpenOptions;
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
 
-use containr::mp4::{AudioCodec, Brand, MuxOptions, Muxer, PacketIn, SampleEntrySpec, TrackSpec};
-use containr::{EditEntry, EditList, TrackKind};
+use fc_containr::mp4::{
+    AudioCodec, Brand, MuxOptions, Muxer, PacketIn, SampleEntrySpec, TrackSpec,
+};
+use fc_containr::{EditEntry, EditList, TrackKind};
 
 use crate::PipelineError;
 
@@ -99,7 +101,6 @@ fn mux_packets<W: Read + Write + io::Seek>(
         brand: Brand::Isom,
         faststart: true,
         movie_timescale: sample_rate,
-        ..MuxOptions::default()
     };
     let mut muxer = Muxer::new(writer, options).map_err(|err| encode_err(path, &err))?;
     let track_id = muxer
@@ -239,7 +240,7 @@ fn build_alac_sample_entry(
     Ok(entry)
 }
 
-fn encode_err(path: &Path, err: &containr::Error) -> PipelineError {
+fn encode_err(path: &Path, err: &fc_containr::Error) -> PipelineError {
     PipelineError::EncodeFailed {
         path: path.to_path_buf(),
         reason: format!("M4A muxing failed: {err}"),

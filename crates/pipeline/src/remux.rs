@@ -1,6 +1,6 @@
 //! Lossless container remuxing: packet/bitstream copy between MP4/MOV and MKV.
 //!
-//! Uses `containr` as a pure-Rust container library. No codec is decoded or
+//! Uses `fc-containr` as a pure-Rust container library. No codec is decoded or
 //! re-encoded. No `ffmpeg`/`ffprobe` subprocess is involved.
 
 use std::fs::File;
@@ -16,13 +16,13 @@ use std::time::Instant;
 #[cfg(test)]
 use std::fs::OpenOptions;
 
-use containr::Packet;
-use containr::mkv::DocType;
-use containr::mp4::Brand;
 use fastconv_domain::{
     DomainError, HardwareBackend, VideoCodec, VideoContainerFormat, VideoRemuxItem, VideoRemuxPlan,
     VideoRemuxReport,
 };
+use fc_containr::Packet;
+use fc_containr::mkv::DocType;
+use fc_containr::mp4::Brand;
 
 use crate::PipelineError;
 use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter, ThrottledProgress};
@@ -44,7 +44,7 @@ const WINDOW_BYTES: usize = 1024 * 1024;
 const IN_MEMORY_MP4_FASTSTART_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Up to this source size, MKV-to-MP4 remux reads the MKV source once into
-/// memory so `containr::mkv::Demuxer::open` (cluster scan) and packet reading
+/// memory so `fc_containr::mkv::Demuxer::open` (cluster scan) and packet reading
 /// do not scan the file through the kernel twice.
 const IN_MEMORY_MKV_READ_LIMIT: u64 = 32 * 1024 * 1024;
 
@@ -56,7 +56,7 @@ const IN_MEMORY_MKV_READ_LIMIT: u64 = 32 * 1024 * 1024;
 /// compressed JPEG images and do not shrink on demux, so the route has no
 /// natural bound; a multi-gigabyte source would otherwise exhaust memory on
 /// constrained hosts. Rejecting it up front keeps the route's footprint
-/// bounded. Matroska-to-Matroska MJPEG keeps containr's streaming `StreamCopy`
+/// bounded. Matroska-to-Matroska MJPEG keeps fc-containr's streaming `StreamCopy`
 /// path and is not subject to this limit.
 const MAX_CANONICAL_MJPEG_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -67,11 +67,11 @@ fn remux_failed(path: &Path, reason: impl Into<String>) -> PipelineError {
     }
 }
 
-fn container_err(path: &Path, err: &containr::Error) -> PipelineError {
+fn container_err(path: &Path, err: &fc_containr::Error) -> PipelineError {
     remux_failed(path, format!("container error: {err}"))
 }
 
-/// Keeps a 1 MiB window of the source in memory across containr's absolute
+/// Keeps a 1 MiB window of the source in memory across fc-containr's absolute
 /// seeks so each EBML/box header and packet does not become a fresh syscall.
 struct WindowedFileReader {
     file: File,
@@ -113,7 +113,7 @@ impl Seek for WindowedFileReader {
                 Ok(self.pos)
             }
             SeekFrom::End(delta) => {
-                // containr probes the input length with `seek(SeekFrom::End(0))`.
+                // fc-containr probes the input length with `seek(SeekFrom::End(0))`.
                 self.pos = self.file_len.checked_add_signed(delta).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
                 })?;
@@ -174,7 +174,7 @@ impl Read for WindowedFileReader {
     }
 }
 
-/// Whether `containr`'s zero-copy `StreamCopy` path can carry every stream.
+/// Whether `fc-containr`'s zero-copy `StreamCopy` path can carry every stream.
 ///
 /// MP3 in MP4 needs a rebuilt `mp4a` sample entry, VP9 in MP4 needs a `vp09`
 /// sample entry, and neither `StreamCopy` planner models those. Everything
@@ -215,10 +215,10 @@ fn stream_copy_supports(item: &VideoRemuxItem) -> bool {
         return false;
     }
     // FLAC needs a rebuilt `dfLa` entry and PCM a rebuilt QuickTime sample
-    // entry; containr's StreamCopy cannot express either across families.
+    // entry; fc-containr's StreamCopy cannot express either across families.
     item.streams().iter().all(|stream| {
         stream.codec() != VideoCodec::Mp3
-            // containr maps neither a QuickTime `jpeg` sample entry to
+            // fc-containr maps neither a QuickTime `jpeg` sample entry to
             // `V_MJPEG` nor `V_MJPEG` back to a sample entry, so cross-family
             // MJPEG must use the canonical route. A Matroska-to-Matroska copy
             // keeps the raw `CodecID`, so MJPEG stays stream-copied there.
@@ -277,7 +277,8 @@ fn reject_unrepresentable_mkv_metadata(source: &Path, target: &Path) -> Result<(
         path: source.to_path_buf(),
         source: err,
     })?;
-    let input = containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
+    let input =
+        fc_containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
     if input.truncated() {
         return Err(remux_failed(source, "truncated MKV input"));
     }
@@ -311,7 +312,8 @@ fn reject_unrepresentable_mp4_metadata(source: &Path, target: &Path) -> Result<(
         path: source.to_path_buf(),
         source: err,
     })?;
-    let input = containr::mp4::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
+    let input =
+        fc_containr::mp4::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
     if !input.chapters().is_empty() {
         return Err(remux_failed(
             target,
@@ -435,7 +437,7 @@ fn remux_file<O: ExecutionObserver>(
 }
 
 fn read_packets(
-    packets: impl Iterator<Item = Result<Packet, containr::Error>>,
+    packets: impl Iterator<Item = Result<Packet, fc_containr::Error>>,
     path: &Path,
 ) -> Result<Vec<Packet>, PipelineError> {
     packets
@@ -468,10 +470,10 @@ fn mp4_to_mkv<O: ExecutionObserver>(
         source: source_err,
     })?;
     let mut input =
-        containr::mp4::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
+        fc_containr::mp4::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
 
     let mut track_ids: Vec<u32> = Vec::new();
-    let mut plans: Vec<containr::mkv::StreamCopy> = Vec::new();
+    let mut plans: Vec<fc_containr::mkv::StreamCopy> = Vec::new();
     for track in input.tracks().iter().filter(|t| !t.chapter_track) {
         let packets = read_packets(
             input
@@ -479,10 +481,10 @@ fn mp4_to_mkv<O: ExecutionObserver>(
                 .map_err(|e| container_err(source, &e))?,
             source,
         )?;
-        let plan = match containr::mkv::StreamCopy::plan(track, &packets) {
+        let plan = match fc_containr::mkv::StreamCopy::plan(track, &packets) {
             Ok(plan) => plan,
             Err(_exact) => {
-                containr::mkv::StreamCopy::plan_rounded(track, &packets, ROUNDED_TICK_NS)
+                fc_containr::mkv::StreamCopy::plan_rounded(track, &packets, ROUNDED_TICK_NS)
                     .map_err(|err| container_err(source, &err))?
             }
         };
@@ -493,24 +495,23 @@ fn mp4_to_mkv<O: ExecutionObserver>(
         return Err(remux_failed(source, "no remuxable tracks in MP4 source"));
     }
 
-    let options = containr::mkv::MkvOptions {
+    let options = fc_containr::mkv::MkvOptions {
         doc_type,
-        timestamp_scale: containr::mkv::StreamCopy::timestamp_scale(&plans),
-        ..containr::mkv::MkvOptions::default()
+        timestamp_scale: fc_containr::mkv::StreamCopy::timestamp_scale(&plans),
     };
 
     let mut writer = BufWriter::with_capacity(1024 * 1024, target);
-    let mut output = containr::mkv::Muxer::new(&mut writer, options)
+    let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)
         .map_err(|err| container_err(target_path, &err))?;
 
-    let mut ids: Vec<(u32, containr::mkv::TrackId)> = Vec::with_capacity(plans.len());
+    let mut ids: Vec<(u32, fc_containr::mkv::TrackId)> = Vec::with_capacity(plans.len());
     for (source_id, plan) in track_ids.iter().zip(&plans) {
         let id = output
             .add_track(plan.spec.clone())
             .map_err(|err| container_err(target_path, &err))?;
         ids.push((*source_id, id));
     }
-    let tags = containr::mkv::tags_from_mp4(input.metadata())
+    let tags = fc_containr::mkv::tags_from_mp4(input.metadata())
         .map_err(|err| container_err(source, &err))?;
     output
         .set_metadata(tags)
@@ -562,7 +563,7 @@ fn mux_mkv_to_mp4<
     progress: Option<&ThrottledProgress<'_, O>>,
 ) -> Result<(), PipelineError> {
     let mut input =
-        containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
+        fc_containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
     if input.truncated() {
         return Err(remux_failed(source, "truncated MKV input"));
     }
@@ -573,18 +574,18 @@ fn mux_mkv_to_mp4<
         ));
     }
 
-    let options = containr::mp4::MuxOptions {
+    let options = fc_containr::mp4::MuxOptions {
         brand,
         faststart: true,
-        ..containr::mp4::MuxOptions::default()
+        ..fc_containr::mp4::MuxOptions::default()
     };
     let movie_timescale = options.movie_timescale;
 
-    let mut output = containr::mp4::Muxer::new(target, options)
+    let mut output = fc_containr::mp4::Muxer::new(target, options)
         .map_err(|err| container_err(target_path, &err))?;
 
     // Tracks are few; a linear Vec beats a hashed lookup per packet.
-    let mut plans: Vec<(u32, containr::mp4::StreamCopy, containr::mp4::TrackId)> =
+    let mut plans: Vec<(u32, fc_containr::mp4::StreamCopy, fc_containr::mp4::TrackId)> =
         Vec::with_capacity(input.tracks().len());
     for track in input.tracks() {
         let mut packets = read_packets(
@@ -593,7 +594,7 @@ fn mux_mkv_to_mp4<
                 .map_err(|e| container_err(source, &e))?,
             source,
         )?;
-        // containr's MP4 edit-list planner ignores DiscardPadding when the last
+        // fc-containr's MP4 edit-list planner ignores DiscardPadding when the last
         // block stores a duration. Only fold the pad into that duration when it
         // still covers a whole frame; some muxers (notably FFmpeg) already trim
         // BlockDuration, and subtracting again would shorten the edit twice.
@@ -618,7 +619,7 @@ fn mux_mkv_to_mp4<
                 last.duration = Some(duration.saturating_sub(pad_ticks).max(1));
             }
         }
-        let plan = containr::mp4::StreamCopy::plan(track, &packets, movie_timescale)
+        let plan = fc_containr::mp4::StreamCopy::plan(track, &packets, movie_timescale)
             .map_err(|err| container_err(source, &err))?;
         let id = output
             .add_track(plan.spec.clone())
@@ -632,7 +633,7 @@ fn mux_mkv_to_mp4<
         .set_metadata(input.metadata().to_vec())
         .map_err(|err| container_err(target_path, &err))?;
     output
-        .set_chapters(containr::mp4::StreamCopy::chapters(input.chapters()))
+        .set_chapters(fc_containr::mp4::StreamCopy::chapters(input.chapters()))
         .map_err(|err| container_err(target_path, &err))?;
 
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
@@ -728,19 +729,19 @@ fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek, O: ExecutionObserver>(
         source: source_err,
     })?;
     let mut input =
-        containr::mp4::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
-    let options = containr::mp4::MuxOptions {
+        fc_containr::mp4::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
+    let options = fc_containr::mp4::MuxOptions {
         brand,
         faststart: true,
-        ..containr::mp4::MuxOptions::default()
+        ..fc_containr::mp4::MuxOptions::default()
     };
     let movie_timescale = options.movie_timescale;
 
-    let mut output = containr::mp4::Muxer::new(target, options)
+    let mut output = fc_containr::mp4::Muxer::new(target, options)
         .map_err(|err| container_err(target_path, &err))?;
 
     // Tracks are few; a linear Vec beats a hashed lookup per packet.
-    let mut plans: Vec<(u32, containr::mp4::StreamCopy, containr::mp4::TrackId)> =
+    let mut plans: Vec<(u32, fc_containr::mp4::StreamCopy, fc_containr::mp4::TrackId)> =
         Vec::with_capacity(input.tracks().len());
     for track in input.tracks().iter().filter(|t| !t.chapter_track) {
         let packets = read_packets(
@@ -749,7 +750,7 @@ fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek, O: ExecutionObserver>(
                 .map_err(|e| container_err(source, &e))?,
             source,
         )?;
-        let plan = containr::mp4::StreamCopy::plan(track, &packets, movie_timescale)
+        let plan = fc_containr::mp4::StreamCopy::plan(track, &packets, movie_timescale)
             .map_err(|err| container_err(source, &err))?;
         let id = output
             .add_track(plan.spec.clone())
@@ -760,7 +761,7 @@ fn mux_mp4_to_mp4<W: io::Read + io::Write + io::Seek, O: ExecutionObserver>(
         .set_metadata(input.metadata().to_vec())
         .map_err(|err| container_err(target_path, &err))?;
     output
-        .set_chapters(containr::mp4::StreamCopy::chapters(input.chapters()))
+        .set_chapters(fc_containr::mp4::StreamCopy::chapters(input.chapters()))
         .map_err(|err| container_err(target_path, &err))?;
     let mut packet_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut bytes_done = 0_u64;
@@ -831,12 +832,12 @@ fn mkv_to_mkv<O: ExecutionObserver>(
         source: source_err,
     })?;
     let mut input =
-        containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
+        fc_containr::mkv::Demuxer::open(reader).map_err(|err| container_err(source, &err))?;
     if input.truncated() {
         return Err(remux_failed(source, "truncated MKV input"));
     }
     let mut track_ids: Vec<u32> = Vec::new();
-    let mut plans: Vec<containr::mkv::StreamCopy> = Vec::new();
+    let mut plans: Vec<fc_containr::mkv::StreamCopy> = Vec::new();
     for track in input.tracks() {
         let packets = read_packets(
             input
@@ -844,21 +845,20 @@ fn mkv_to_mkv<O: ExecutionObserver>(
                 .map_err(|e| container_err(source, &e))?,
             source,
         )?;
-        let plan = containr::mkv::StreamCopy::plan(track, &packets)
+        let plan = fc_containr::mkv::StreamCopy::plan(track, &packets)
             .map_err(|err| container_err(source, &err))?;
         track_ids.push(track.id);
         plans.push(plan);
     }
-    let options = containr::mkv::MkvOptions {
+    let options = fc_containr::mkv::MkvOptions {
         doc_type,
-        timestamp_scale: containr::mkv::StreamCopy::timestamp_scale(&plans),
-        ..containr::mkv::MkvOptions::default()
+        timestamp_scale: fc_containr::mkv::StreamCopy::timestamp_scale(&plans),
     };
 
     let mut writer = BufWriter::with_capacity(1024 * 1024, target);
-    let mut output = containr::mkv::Muxer::new(&mut writer, options)
+    let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)
         .map_err(|err| container_err(target_path, &err))?;
-    let mut ids: Vec<(u32, containr::mkv::TrackId)> = Vec::with_capacity(plans.len());
+    let mut ids: Vec<(u32, fc_containr::mkv::TrackId)> = Vec::with_capacity(plans.len());
     for (source_id, plan) in track_ids.iter().zip(&plans) {
         ids.push((
             *source_id,
@@ -880,7 +880,7 @@ fn mkv_to_mkv<O: ExecutionObserver>(
         let data = input
             .read_attachment(attachment)
             .map_err(|err| container_err(source, &err))?;
-        let item = containr::mkv::AttachmentIn {
+        let item = fc_containr::mkv::AttachmentIn {
             name: &attachment.name,
             mime: &attachment.mime,
             description: attachment.description.as_deref(),
@@ -2026,7 +2026,7 @@ mod container_tests {
         );
         assert!(!stream_copy_supports(&item));
 
-        // containr cannot map V_MJPEG to a QuickTime `jpeg` sample entry or
+        // fc-containr cannot map V_MJPEG to a QuickTime `jpeg` sample entry or
         // back, so both cross-family directions must stay on the bounded
         // canonical route.
         let cross_family_item = VideoRemuxItem::new(
@@ -2107,7 +2107,7 @@ mod container_tests {
         let base = temp_path("mov-chapter-base", "mp4");
         write_container(&base, VideoContainerFormat::Mp4, media)?;
         let reader = WindowedFileReader::open(&base)?;
-        let mut input = containr::mp4::Demuxer::open(reader)?;
+        let mut input = fc_containr::mp4::Demuxer::open(reader)?;
         // Faststart reads mdat back through the same handle.
         let file = OpenOptions::new()
             .read(true)
@@ -2115,25 +2115,26 @@ mod container_tests {
             .create(true)
             .truncate(true)
             .open(path)?;
-        let options = containr::mp4::MuxOptions {
+        let options = fc_containr::mp4::MuxOptions {
             brand: Brand::QuickTime,
             faststart: true,
-            ..containr::mp4::MuxOptions::default()
+            ..fc_containr::mp4::MuxOptions::default()
         };
-        let mut output = containr::mp4::Muxer::new(&file, options)?;
+        let mut output = fc_containr::mp4::Muxer::new(&file, options)?;
         let mut plans = Vec::new();
         for track in input.tracks().iter().filter(|t| !t.chapter_track) {
             let packets = read_packets(input.track_packets(track.id)?, &base)?;
-            let plan = containr::mp4::StreamCopy::plan(track, &packets, options.movie_timescale)?;
+            let plan =
+                fc_containr::mp4::StreamCopy::plan(track, &packets, options.movie_timescale)?;
             let id = output.add_track(plan.spec.clone())?;
             plans.push((track.id, plan, id));
         }
-        output.set_chapters(vec![containr::Chapter {
+        output.set_chapters(vec![fc_containr::Chapter {
             start: 0,
             duration: Some(33_333),
             timescale: US_TIMESCALE,
             title: title.to_owned(),
-            source: containr::ChapterSource::Chpl,
+            source: fc_containr::ChapterSource::Chpl,
         }])?;
         let mut buf = Vec::new();
         for packet in input.packets() {
@@ -2165,7 +2166,7 @@ mod container_tests {
             VideoContainerFormat::Mp4,
         )?;
         let reader = WindowedFileReader::open(&target)?;
-        let demuxer = containr::mp4::Demuxer::open(reader)?;
+        let demuxer = fc_containr::mp4::Demuxer::open(reader)?;
         assert!(
             demuxer
                 .chapters()
@@ -2194,23 +2195,22 @@ mod container_tests {
         let base = temp_path("mkv-attachment-base", "mkv");
         write_container(&base, VideoContainerFormat::Mkv, media)?;
         let reader = WindowedFileReader::open(&base)?;
-        let mut input = containr::mkv::Demuxer::open(reader)?;
+        let mut input = fc_containr::mkv::Demuxer::open(reader)?;
         let file = File::create(path)?;
         let mut writer = BufWriter::new(&file);
-        let options = containr::mkv::MkvOptions {
+        let options = fc_containr::mkv::MkvOptions {
             doc_type: DocType::Matroska,
             timestamp_scale: crate::video_container::MKV_TICK_NS,
-            ..containr::mkv::MkvOptions::default()
         };
-        let mut output = containr::mkv::Muxer::new(&mut writer, options)?;
+        let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)?;
         let mut plans = Vec::new();
         for track in input.tracks() {
             let packets = read_packets(input.track_packets(track.id)?, &base)?;
-            let plan = containr::mkv::StreamCopy::plan(track, &packets)?;
+            let plan = fc_containr::mkv::StreamCopy::plan(track, &packets)?;
             let id = output.add_track(plan.spec.clone())?;
             plans.push((track.id, plan, id));
         }
-        output.attach(&containr::mkv::AttachmentIn {
+        output.attach(&fc_containr::mkv::AttachmentIn {
             name,
             mime: "text/plain",
             description: None,
@@ -2276,29 +2276,28 @@ mod container_tests {
         let base = temp_path("mkv-metadata-base", "mkv");
         write_container(&base, VideoContainerFormat::Mkv, media)?;
         let reader = WindowedFileReader::open(&base)?;
-        let mut input = containr::mkv::Demuxer::open(reader)?;
+        let mut input = fc_containr::mkv::Demuxer::open(reader)?;
         let file = File::create(path)?;
         let mut writer = BufWriter::new(&file);
-        let options = containr::mkv::MkvOptions {
+        let options = fc_containr::mkv::MkvOptions {
             doc_type: DocType::Matroska,
             timestamp_scale: crate::video_container::MKV_TICK_NS,
-            ..containr::mkv::MkvOptions::default()
         };
-        let mut output = containr::mkv::Muxer::new(&mut writer, options)?;
+        let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)?;
         let mut plans = Vec::new();
         for track in input.tracks() {
             let packets = read_packets(input.track_packets(track.id)?, &base)?;
-            let plan = containr::mkv::StreamCopy::plan(track, &packets)?;
+            let plan = fc_containr::mkv::StreamCopy::plan(track, &packets)?;
             let id = output.add_track(plan.spec.clone())?;
             plans.push((track.id, plan, id));
         }
         if chapter {
-            output.set_chapters(vec![containr::Chapter {
+            output.set_chapters(vec![fc_containr::Chapter {
                 start: 0,
                 duration: Some(1_000_000_000),
                 timescale: 1_000_000_000,
                 title: "Intro".to_owned(),
-                source: containr::ChapterSource::Matroska {
+                source: fc_containr::ChapterSource::Matroska {
                     edition_uid: None,
                     chapter_uid: 1,
                     depth: 0,
@@ -2306,13 +2305,13 @@ mod container_tests {
             }])?;
         }
         if tag {
-            output.set_metadata(vec![containr::MetadataItem {
-                scope: containr::MetadataScope::Tag(containr::TagScope {
+            output.set_metadata(vec![fc_containr::MetadataItem {
+                scope: fc_containr::MetadataScope::Tag(fc_containr::TagScope {
                     target_type_value: 50,
-                    target: containr::TagTarget::Segment,
+                    target: fc_containr::TagTarget::Segment,
                     binary: false,
                 }),
-                key: containr::MetadataKey::Named(b"TITLE".to_vec()),
+                key: fc_containr::MetadataKey::Named(b"TITLE".to_vec()),
                 value: b"Sample".to_vec(),
                 data: Vec::new(),
             }])?;
@@ -2347,39 +2346,39 @@ mod container_tests {
         let base = temp_path("mp4-metadata-base", "mp4");
         write_container(&base, VideoContainerFormat::Mp4, media)?;
         let reader = WindowedFileReader::open(&base)?;
-        let mut input = containr::mp4::Demuxer::open(reader)?;
+        let mut input = fc_containr::mp4::Demuxer::open(reader)?;
         let file = File::create(path)?;
-        let options = containr::mp4::MuxOptions {
+        let options = fc_containr::mp4::MuxOptions {
             brand: Brand::Isom,
             faststart: false,
-            ..containr::mp4::MuxOptions::default()
+            ..fc_containr::mp4::MuxOptions::default()
         };
         let movie_timescale = options.movie_timescale;
-        let mut output = containr::mp4::Muxer::new(file, options)?;
+        let mut output = fc_containr::mp4::Muxer::new(file, options)?;
         let mut plans = Vec::new();
         for track in input.tracks() {
             let packets = read_packets(input.track_packets(track.id)?, &base)?;
-            let plan = containr::mp4::StreamCopy::plan(track, &packets, movie_timescale)?;
+            let plan = fc_containr::mp4::StreamCopy::plan(track, &packets, movie_timescale)?;
             let id = output.add_track(plan.spec.clone())?;
             plans.push((track.id, plan, id));
         }
         if chapter {
-            output.set_chapters(vec![containr::Chapter {
+            output.set_chapters(vec![fc_containr::Chapter {
                 start: 0,
                 duration: Some(1_000_000_000),
                 timescale: 1_000_000_000,
                 title: "Intro".to_owned(),
-                source: containr::ChapterSource::Chpl,
+                source: fc_containr::ChapterSource::Chpl,
             }])?;
         }
         if tag {
-            output.set_metadata(vec![containr::MetadataItem {
-                scope: containr::MetadataScope::Tag(containr::TagScope {
+            output.set_metadata(vec![fc_containr::MetadataItem {
+                scope: fc_containr::MetadataScope::Tag(fc_containr::TagScope {
                     target_type_value: 50,
-                    target: containr::TagTarget::Segment,
+                    target: fc_containr::TagTarget::Segment,
                     binary: false,
                 }),
-                key: containr::MetadataKey::Named(b"TITLE".to_vec()),
+                key: fc_containr::MetadataKey::Named(b"TITLE".to_vec()),
                 value: b"Sample".to_vec(),
                 data: Vec::new(),
             }])?;
@@ -2411,8 +2410,8 @@ mod container_tests {
             let target = temp_path(&format!("mp4-{name}-target"), "mp4");
             write_mp4_with_chapter_or_tag(&source, &media, chapter, tag)?;
             let reader = WindowedFileReader::open(&source)?;
-            let demuxer = containr::mp4::Demuxer::open(reader)?;
-            // containr may emit both a chapter track and a Nero chapter for
+            let demuxer = fc_containr::mp4::Demuxer::open(reader)?;
+            // fc-containr may emit both a chapter track and a Nero chapter for
             // one logical chapter; only presence matters to the guard.
             assert_eq!(!demuxer.chapters().is_empty(), chapter);
             assert_eq!(!demuxer.metadata().is_empty(), tag);
@@ -2466,7 +2465,7 @@ mod container_tests {
             write_mkv_with_chapter_or_tag(&source, &media, chapter, tag)?;
 
             let reader = WindowedFileReader::open(&source)?;
-            let demuxer = containr::mkv::Demuxer::open(reader)?;
+            let demuxer = fc_containr::mkv::Demuxer::open(reader)?;
             assert_eq!(demuxer.chapters().len(), usize::from(chapter));
             assert_eq!(demuxer.metadata().len(), usize::from(tag));
 
@@ -2503,7 +2502,7 @@ mod container_tests {
             VideoContainerFormat::Mkv,
         )?;
         let reader = WindowedFileReader::open(&target)?;
-        let demuxer = containr::mkv::Demuxer::open(reader)?;
+        let demuxer = fc_containr::mkv::Demuxer::open(reader)?;
         assert_eq!(demuxer.attachments().len(), 1);
         assert_eq!(demuxer.attachments()[0].name, "note.txt");
         std::fs::remove_file(source)?;
@@ -2518,27 +2517,29 @@ mod container_tests {
         let base = temp_path("mkv-subtitle-base", "mkv");
         write_container(&base, VideoContainerFormat::Mkv, media)?;
         let reader = WindowedFileReader::open(&base)?;
-        let mut input = containr::mkv::Demuxer::open(reader)?;
+        let mut input = fc_containr::mkv::Demuxer::open(reader)?;
         let file = File::create(path)?;
         let mut writer = BufWriter::new(&file);
-        let options = containr::mkv::MkvOptions {
+        let options = fc_containr::mkv::MkvOptions {
             doc_type: DocType::Matroska,
             timestamp_scale: crate::video_container::MKV_TICK_NS,
-            ..containr::mkv::MkvOptions::default()
         };
-        let mut output = containr::mkv::Muxer::new(&mut writer, options)?;
+        let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)?;
         let mut plans = Vec::new();
         for track in input.tracks() {
             let packets = read_packets(input.track_packets(track.id)?, &base)?;
-            let plan = containr::mkv::StreamCopy::plan(track, &packets)?;
+            let plan = fc_containr::mkv::StreamCopy::plan(track, &packets)?;
             let id = output.add_track(plan.spec.clone())?;
             plans.push((track.id, plan, id));
         }
-        let timebase = containr::Timebase::from_nanoseconds(u32::try_from(
+        let timebase = fc_containr::Timebase::from_nanoseconds(u32::try_from(
             crate::video_container::MKV_TICK_NS,
         )?);
-        let mut spec =
-            containr::mkv::TrackSpec::new(containr::TrackKind::Subtitle, "S_TEXT/UTF8", timebase);
+        let mut spec = fc_containr::mkv::TrackSpec::new(
+            fc_containr::TrackKind::Subtitle,
+            "S_TEXT/UTF8",
+            timebase,
+        );
         spec.matroska.language = "eng".to_owned();
         let subtitle_id = output.add_track(spec)?;
         let mut buf = Vec::new();
@@ -2557,7 +2558,7 @@ mod container_tests {
         }
         output.write_packet(
             subtitle_id,
-            &containr::mkv::PacketIn {
+            &fc_containr::mkv::PacketIn {
                 data: b"Hello",
                 pts: 0,
                 duration: Some(1_000_000),
@@ -2625,7 +2626,7 @@ mod container_tests {
             VideoContainerFormat::Mkv,
         )?;
         let reader = WindowedFileReader::open(&target)?;
-        let demuxer = containr::mkv::Demuxer::open(reader)?;
+        let demuxer = fc_containr::mkv::Demuxer::open(reader)?;
         assert!(
             demuxer
                 .tracks()

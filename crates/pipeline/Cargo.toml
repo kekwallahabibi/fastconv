@@ -77,7 +77,7 @@ all-codecs = [
 fc-alac = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
 fastconv-domain.workspace = true
-containr.workspace = true
+fc-containr.workspace = true
 fc-flac = { workspace = true, features = ["par"] }
 heifer = { workspace = true, optional = true }
 fc-wav.workspace = true
