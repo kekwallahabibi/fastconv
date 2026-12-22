@@ -168,6 +168,11 @@ fn write_asc_bits(writer: &mut BitWriter, cfg: AudioSpecificConfig) -> Result<()
             "aac: audio object type is not representable",
         ));
     }
+    if cfg.channels > 15 {
+        return Err(Error::invalid(
+            "aac: channel configuration is not representable",
+        ));
+    }
     if cfg.object_type >= 32 {
         writer.write_bits(31, 5)?;
         writer.write_bits(u32::from(cfg.object_type - 32), 6)?;

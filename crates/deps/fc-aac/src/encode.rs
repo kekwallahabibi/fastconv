@@ -244,14 +244,15 @@ impl AacEncoder {
                 let part = &mut self.partial_planes[slot];
                 // Non-finite input (crafted float WAV) would otherwise blow up
                 // the quantizer to the magnitude clamp and overrun the frame
-                // budget; treat it as silence like the previous codec did.
-                part.extend(
-                    plane[offset..offset + take].iter().map(
-                        |&x| {
-                            if x.is_finite() { x } else { 0.0 }
-                        },
-                    ),
-                );
+                // budget; clamp finite values to the range the previous codec
+                // accepted and treat non-finite values as silence.
+                part.extend(plane[offset..offset + take].iter().map(|&x| {
+                    if x.is_finite() {
+                        x.clamp(-8.0, 8.0)
+                    } else {
+                        0.0
+                    }
+                }));
             }
             offset += take;
             if self.partial_planes[0].len() == FRAME_SAMPLES {

@@ -189,7 +189,12 @@ impl AacDecoder {
         if channels == 0 {
             // An LC AudioSpecificConfig carries GASpecificConfig before the PCE.
             if object_type == 2 {
-                let _frame_length_flag = reader.read_bool()?;
+                let frame_length_flag = reader.read_bool()?;
+                if frame_length_flag {
+                    return Err(Error::unsupported(
+                        "aac: 960-sample frames are not supported",
+                    ));
+                }
                 if reader.read_bool()? {
                     reader.skip(14)?; // coreCoderDelay
                 }
@@ -675,6 +680,17 @@ impl AacDecoder {
                 }
             }
         }
+        // Pulse data adjusts quantized spectral coefficients: apply it before
+        // joint stereo (M/S, intensity, PNS) and only to coded bands.
+        if let Some(pulse) = &data.pulse {
+            apply_pulse(
+                &mut data.coeffs,
+                pulse,
+                bands,
+                &data.gain[0],
+                &data.sfb_cb[0],
+            );
+        }
         Ok(data)
     }
 
@@ -686,9 +702,6 @@ impl AacDecoder {
     ) -> Result<Vec<f32>> {
         let mut coeffs = data.coeffs;
         let bands = swb_offsets(data.info.long, sf_index);
-        if let Some(pulse) = &data.pulse {
-            apply_pulse(&mut coeffs, pulse, bands, &data.gain[0], &data.sfb_cb[0]);
-        }
         if let Some(tns) = &data.tns {
             apply_tns(&mut coeffs, tns, &data.info, bands, sf_index);
         }
