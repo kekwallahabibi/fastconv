@@ -956,7 +956,7 @@ where
             last_channels = channels;
         }
         VideoCodec::Aac => {
-            let mut decoder = rusty_aac::AacDecoder::new();
+            let mut decoder = fc_aac::AacDecoder::new();
             for packet in ordered {
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(());
@@ -1295,7 +1295,7 @@ pub(crate) fn decode_audio_track_pcm(
 }
 
 fn aac_config(rate: u32, channels: u16) -> Result<[u8; 2], PipelineError> {
-    let index = rusty_aac::sf_index_for_rate(rate).ok_or_else(|| {
+    let index = fc_aac::sf_index_for_rate(rate).ok_or_else(|| {
         encode_error(
             Path::new("aac"),
             format!("sample rate {rate} Hz is not supported by AAC"),
@@ -1334,9 +1334,8 @@ fn encode_aac_track(
     }
     let channels = target_channels;
     let asc = aac_config(rate, channels)?;
-    let mut encoder = rusty_aac::AacEncoder::new(rusty_aac::AacEncoderConfig {
+    let mut encoder = fc_aac::AacEncoder::new(fc_aac::AacEncoderConfig {
         bitrate_bps: checked_aac_bitrate_bps(config, rate, channels, path)?,
-        ..rusty_aac::AacEncoderConfig::default()
     });
     encoder
         .push_pcm(&pcm, channels, rate)
@@ -1346,12 +1345,12 @@ fn encode_aac_track(
     loop {
         match encoder.next_packet() {
             Ok(packet) => {
-                // `rusty_aac::AacEncoder` emits raw AAC access units directly.
+                // `fc_aac::AacEncoder` emits raw AAC access units directly.
                 if !packet.data.is_empty() {
                     raw_frames.push(packet.data);
                 }
             }
-            Err(rusty_aac::Error::Eof | rusty_aac::Error::Again) => break,
+            Err(fc_aac::Error::Eof | fc_aac::Error::Again) => break,
             Err(err) => return Err(encode_error(path, format!("AAC drain failed: {err}"))),
         }
     }
@@ -1968,7 +1967,7 @@ enum AudioWorkerEvent {
 fn target_audio_rate(target: TargetAudioCodec, source_rate: u32) -> u32 {
     match target {
         TargetAudioCodec::Aac => {
-            if rusty_aac::sf_index_for_rate(source_rate).is_some() {
+            if fc_aac::sf_index_for_rate(source_rate).is_some() {
                 source_rate
             } else {
                 OPUS_RATE
@@ -2489,7 +2488,7 @@ enum StreamingAudioEncoder {
     Aac {
         rate: u32,
         channels: u16,
-        encoder: rusty_aac::AacEncoder,
+        encoder: fc_aac::AacEncoder,
         sample_offset: u64,
     },
     Opus {
@@ -2555,9 +2554,8 @@ impl StreamingAudioEncoder {
                     ));
                 }
                 let asc = aac_config(rate, channels)?.to_vec();
-                let mut encoder = rusty_aac::AacEncoder::new(rusty_aac::AacEncoderConfig {
+                let mut encoder = fc_aac::AacEncoder::new(fc_aac::AacEncoderConfig {
                     bitrate_bps: checked_aac_bitrate_bps(config, rate, channels, Path::new("aac"))?,
-                    ..rusty_aac::AacEncoderConfig::default()
                 });
                 // Without this the encoder buffers the whole track and emits no
                 // packet until `finish()`, defeating the bounded audio queue.
@@ -2800,7 +2798,7 @@ impl StreamingAudioEncoder {
                                 data: packet.data,
                             });
                         }
-                        Err(rusty_aac::Error::Eof | rusty_aac::Error::Again) => break,
+                        Err(fc_aac::Error::Eof | fc_aac::Error::Again) => break,
                         Err(err) => {
                             return Err(encode_error(
                                 Path::new("aac"),
@@ -3051,7 +3049,7 @@ impl StreamingAudioEncoder {
                                 data: packet.data,
                             });
                         }
-                        Err(rusty_aac::Error::Eof | rusty_aac::Error::Again) => break,
+                        Err(fc_aac::Error::Eof | fc_aac::Error::Again) => break,
                         Err(err) => {
                             return Err(encode_error(
                                 Path::new("aac"),

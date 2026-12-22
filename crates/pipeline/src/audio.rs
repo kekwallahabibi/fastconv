@@ -670,14 +670,14 @@ fn decode_adts_aac(
         });
     }
     let mut pos = skip_id3v2(path, &data)?;
-    let mut decoder = rusty_aac::AacDecoder::new();
+    let mut decoder = fc_aac::AacDecoder::new();
     let mut header_rate = 0_u32;
     let mut header_channels = 0_usize;
     let mut decoded_rate = 0_u32;
     let mut decoded_channels = 0_usize;
     while pos < data.len() {
         let header =
-            rusty_aac::parse_adts(&data[pos..]).map_err(|err| PipelineError::DecodeFailed {
+            fc_aac::parse_adts(&data[pos..]).map_err(|err| PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
                 reason: format!("invalid ADTS frame at byte {pos}: {err}"),
             })?;
@@ -2791,7 +2791,7 @@ fn vorbis_strategy(
 }
 
 fn aac_rate(rate: u32) -> u32 {
-    if rusty_aac::sf_index_for_rate(rate).is_some() {
+    if fc_aac::sf_index_for_rate(rate).is_some() {
         rate
     } else {
         OPUS_RATE
@@ -2847,7 +2847,7 @@ fn check_channels(
 }
 
 /// MPEG `channel_configuration` 4 is C/L/R/rear-C, which cannot carry WAV quad
-/// (FL/FR/BL/BR): `rusty_aac` maps input 2 to the centre element and input 3 to
+/// (FL/FR/BL/BR): `fc_aac` maps input 2 to the centre element and input 3 to
 /// the rear-centre element, so those samples would be rendered by wrong speakers.
 /// The 3/5/6-channel configurations do preserve WAV speaker order.
 fn check_aac_channels(path: &Path, channels: usize, codec: &str) -> Result<(), PipelineError> {
@@ -2866,13 +2866,13 @@ fn check_aac_channels(path: &Path, channels: usize, codec: &str) -> Result<(), P
 /// Drains an already finished AAC encoder into raw access units.
 fn drain_aac_packets(
     path: &Path,
-    encoder: &mut rusty_aac::AacEncoder,
+    encoder: &mut fc_aac::AacEncoder,
 ) -> Result<Vec<(Vec<u8>, u32)>, PipelineError> {
     let mut packets = Vec::new();
     loop {
         match encoder.next_packet() {
             Ok(packet) => packets.push((packet.data, packet.duration)),
-            Err(rusty_aac::Error::Eof | rusty_aac::Error::Again) => break,
+            Err(fc_aac::Error::Eof | fc_aac::Error::Again) => break,
             Err(err) => {
                 return Err(PipelineError::EncodeFailed {
                     path: path.to_path_buf(),
@@ -2887,7 +2887,7 @@ fn drain_aac_packets(
 /// Writes ADTS-framed packets from an already finished AAC encoder.
 fn write_aac_adts(
     path: &Path,
-    encoder: &mut rusty_aac::AacEncoder,
+    encoder: &mut fc_aac::AacEncoder,
     ch_u16: u16,
     target_rate: u32,
 ) -> Result<(), PipelineError> {
@@ -2903,7 +2903,7 @@ fn write_aac_adts(
     loop {
         match encoder.next_packet() {
             Ok(packet) => {
-                let header = rusty_aac::write_adts_header(&rusty_aac::AdtsHeader {
+                let header = fc_aac::write_adts_header(&fc_aac::AdtsHeader {
                     object_type: 2,
                     sample_rate: target_rate,
                     channels: ch_u16,
@@ -2913,7 +2913,7 @@ fn write_aac_adts(
                 writer.write_all(&header).map_err(io_err)?;
                 writer.write_all(&packet.data).map_err(io_err)?;
             }
-            Err(rusty_aac::Error::Eof | rusty_aac::Error::Again) => break,
+            Err(fc_aac::Error::Eof | fc_aac::Error::Again) => break,
             Err(err) => {
                 return Err(PipelineError::EncodeFailed {
                     path: path.to_path_buf(),
@@ -2940,9 +2940,8 @@ fn encode_aac(
         return Err(PipelineError::EmptyOutput(path.to_path_buf()));
     }
     let ch_u16 = u16::try_from(channels).unwrap_or(u16::MAX);
-    let mut encoder = rusty_aac::AacEncoder::new(rusty_aac::AacEncoderConfig {
+    let mut encoder = fc_aac::AacEncoder::new(fc_aac::AacEncoderConfig {
         bitrate_bps: aac_bitrate_bps(options.rate_control()),
-        ..rusty_aac::AacEncoderConfig::default()
     });
     encoder
         .push_pcm(&buf.samples_f32, ch_u16, target_rate)
@@ -2971,9 +2970,8 @@ fn encode_m4a(
     let ch_u16 = u16::try_from(channels).unwrap_or(u16::MAX);
     let total_input_frames = u64::try_from(buf.samples_f32.len() / channels).unwrap_or(u64::MAX);
     let aac_bitrate = aac_bitrate_bps(options.rate_control());
-    let mut encoder = rusty_aac::AacEncoder::new(rusty_aac::AacEncoderConfig {
+    let mut encoder = fc_aac::AacEncoder::new(fc_aac::AacEncoderConfig {
         bitrate_bps: aac_bitrate,
-        ..rusty_aac::AacEncoderConfig::default()
     });
     encoder
         .push_pcm(&buf.samples_f32, ch_u16, target_rate)
@@ -3890,9 +3888,8 @@ fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
         }
     }
     let aac_bitrate = aac_bitrate_bps(options.rate_control());
-    let mut encoder = rusty_aac::AacEncoder::new(rusty_aac::AacEncoderConfig {
+    let mut encoder = fc_aac::AacEncoder::new(fc_aac::AacEncoderConfig {
         bitrate_bps: aac_bitrate,
-        ..rusty_aac::AacEncoderConfig::default()
     });
     let borrowed: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
     encoder

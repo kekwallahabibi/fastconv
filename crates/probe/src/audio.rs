@@ -752,7 +752,7 @@ fn probe_adts_aac(path: &Path, mut file: File) -> Result<AudioStreamInfo, ProbeE
             path: path.to_path_buf(),
             source,
         })?;
-    let header = rusty_aac::parse_adts(&header_buf)
+    let header = fc_aac::parse_adts(&header_buf)
         .map_err(|err| invalid_audio(path, format!("invalid ADTS AAC header: {err}")))?;
     if header.channels == 0 {
         return Err(invalid_audio(path, "AAC channel count must not be zero"));
@@ -2018,14 +2018,14 @@ mod tests {
             .join(format!("fastconv-audio-adts-test-{}", std::process::id()));
         fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let path = dir.join("tone.aac");
-        let header = rusty_aac::AdtsHeader {
+        let header = fc_aac::AdtsHeader {
             object_type: 2,
             sample_rate: 44_100,
             channels: 2,
             frame_length: 7,
             header_len: 7,
         };
-        let frame = rusty_aac::write_adts_header(&header);
+        let frame = fc_aac::write_adts_header(&header);
         fs::write(&path, &frame).map_err(|err| err.to_string())?;
         let probed = probe_audio(&path).map_err(|err| err.to_string())?;
         assert_eq!(probed.format, AudioInputFormat::Aac);
@@ -2055,14 +2055,14 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-        let header = rusty_aac::AdtsHeader {
+        let header = fc_aac::AdtsHeader {
             object_type: 2,
             sample_rate: 44_100,
             channels: 2,
             frame_length: 7,
             header_len: 7,
         };
-        let frame = rusty_aac::write_adts_header(&header);
+        let frame = fc_aac::write_adts_header(&header);
         // A 4090-byte tag leaves only 6 ADTS header bytes in the 4096-byte prefix;
         // a 4096-byte tag leaves none. Both need the follow-up read after the tag.
         for tag_len in [4090, 4096] {
@@ -2994,7 +2994,7 @@ mod tests {
         let dir = probe_temp_dir("adts-count");
         let path = dir.join("frames.aac");
         let frame = |blocks: u8| -> Vec<u8> {
-            let mut header = rusty_aac::write_adts_header(&rusty_aac::AdtsHeader {
+            let mut header = fc_aac::write_adts_header(&fc_aac::AdtsHeader {
                 object_type: 2,
                 sample_rate: 48_000,
                 channels: 2,

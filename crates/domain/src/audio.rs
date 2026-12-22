@@ -534,7 +534,7 @@ impl AudioOptionBitrate {
 
 /// Maximum bitrate the AAC frame model can carry at a rate/channel pair.
 ///
-/// `rusty_aac` stores at most 6144 bits per channel in each 1024-sample frame,
+/// `fc_aac` stores at most 6144 bits per channel in each 1024-sample frame,
 /// i.e. 6 bits per sample per channel. Asking for more makes the encoder silently
 /// lower the bitrate, so both the domain and the pipeline reject such pairs.
 #[must_use]
@@ -590,7 +590,7 @@ impl AudioOptionSampleRate {
     /// MPEG-2/2.5 Layer III rates. `rusty_mp3` caps Layer III at 160 kbps here and
     /// silently snaps a higher bitrate down, so the domain rejects that combination.
     pub const MP3_MPEG2_RATES: [u32; 6] = [8_000, 11_025, 12_000, 16_000, 22_050, 24_000];
-    /// The AAC sample-rate table (`rusty_aac::SAMPLE_RATES`), including 7.35 kHz.
+    /// The AAC sample-rate table (`fc_aac::SAMPLE_RATES`), including 7.35 kHz.
     pub const AAC_RATES: [u32; 13] = [
         7_350, 8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000,
         88_200, 96_000,

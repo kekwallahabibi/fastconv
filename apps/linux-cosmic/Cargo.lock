@@ -1122,6 +1122,7 @@ dependencies = [
  "containr",
  "cudarc",
  "fastconv-domain",
+ "fc-aac",
  "fc-alac",
  "fc-avif-mux",
  "fc-avif-parse",
@@ -1144,7 +1145,6 @@ dependencies = [
  "opus-pure",
  "rav1d-safe 0.6.0",
  "rav1e",
- "rusty_aac",
  "rusty_h264",
  "rusty_h265",
  "rusty_mp3",
@@ -1161,6 +1161,7 @@ version = "0.1.0"
 dependencies = [
  "containr",
  "fastconv-domain",
+ "fc-aac",
  "fc-avif-parse",
  "fc-gif",
  "fc-ico",
@@ -1170,7 +1171,6 @@ dependencies = [
  "heifer",
  "jxl",
  "opus-pure",
- "rusty_aac",
  "symphonia",
 ]
 
@@ -1179,6 +1179,10 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fc-aac"
+version = "0.1.0"
 
 [[package]]
 name = "fc-alac"
@@ -3801,12 +3805,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "rusty_aac"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4acb2ed3ca485ac7d9e141756f5d9a010ab351635a99ab49980f9e411c5686ed"
 
 [[package]]
 name = "rusty_alloc"
