@@ -357,12 +357,17 @@ impl Mp3Encoder {
         // Placeholder counts are patched at finish.
         self.tag_side_bytes = side_bytes;
         let tag_offset = 4 + side_bytes;
-        if frame.len() >= tag_offset + 8 {
+        if frame.len() >= tag_offset + 16 {
+            // Room for marker, flags and both counts (patched at finish).
             frame[tag_offset..tag_offset + 4].copy_from_slice(b"Info");
             frame[tag_offset + 4..tag_offset + 8].copy_from_slice(&0x03_u32.to_be_bytes());
+        } else if frame.len() >= tag_offset + 8 {
+            // Tiny frame: identify the tag without advertising absent fields.
+            frame[tag_offset..tag_offset + 4].copy_from_slice(b"Info");
         }
+        // Xing/Info counts exclude the metadata frame itself, while the byte
+        // count includes it.
         self.bytes_written += u64::try_from(frame_bytes).unwrap_or(0);
-        self.frames_written += 1;
         self.tag_frame.clone_from(&frame);
         self.packets.push_back(frame);
         self.tag_queued = true;
@@ -457,6 +462,17 @@ impl Mp3Encoder {
             let frame = self.encode_frame(params);
             self.packets.push_back(frame);
         }
+        if flushing {
+            // Reconstructing the last granule needs the next one: emit one
+            // trailing zero frame so the MDCT overlap and FIR tail drain.
+            for queue in &mut self.subband_blocks {
+                while queue.len() < blocks_per_frame {
+                    queue.push_back([0.0; 32]);
+                }
+            }
+            let frame = self.encode_frame(params);
+            self.packets.push_back(frame);
+        }
     }
 
     fn encode_frame(&mut self, params: StreamParams) -> Vec<u8> {
@@ -512,6 +528,9 @@ impl Mp3Encoder {
                     }
                     spectrum_pair[ch][subband * 18..subband * 18 + 18].copy_from_slice(&coeffs);
                 }
+                // Inverse of the decoder's inter-subband alias reduction, so
+                // the stored spectrum survives the decoder's butterfly.
+                alias_expand(&mut spectrum_pair[ch]);
             }
         }
         let (frame_bytes, padding) = self.next_frame_bytes(params);
@@ -577,6 +596,23 @@ impl Mp3Encoder {
         self.bytes_written += u64::try_from(frame_bytes).unwrap_or(0);
         self.frames_written += 1;
         frame
+    }
+}
+
+/// Forward alias reduction: the transpose of the decoder's butterfly, applied
+/// to each long-block spectrum after the MDCT.
+fn alias_expand(lines: &mut [f32; 576]) {
+    for boundary in 1..32_usize {
+        let base = boundary * 18;
+        for j in 0..8_usize {
+            let (cs, sn) = tables::CSA[j];
+            let lower = base - 1 - j;
+            let upper = base + j;
+            let a = lines[lower];
+            let b = lines[upper];
+            lines[lower] = a * cs + b * sn;
+            lines[upper] = -a * sn + b * cs;
+        }
     }
 }
 

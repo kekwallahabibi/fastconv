@@ -153,6 +153,8 @@ pub struct Mp3Decoder {
     synth_hist: [[[f32; 32]; 16]; 2],
     synth_head: [usize; 2],
     header: Option<Header>,
+    /// Bytes of a leading `ID3v2` payload still to discard.
+    id3_remaining: usize,
 }
 
 impl Default for Mp3Decoder {
@@ -172,6 +174,7 @@ impl Mp3Decoder {
             synth_hist: [[[0.0; 32]; 16]; 2],
             synth_head: [0, 0],
             header: None,
+            id3_remaining: 0,
         }
     }
 
@@ -214,19 +217,32 @@ impl Mp3Decoder {
             if available.len() < 4 {
                 return Ok(None);
             }
+            // Discard the rest of a leading ID3v2 payload as it arrives, so a
+            // tag larger than the audio buffer cap can still be skipped.
+            if self.id3_remaining > 0 {
+                let drop = self.id3_remaining.min(available.len());
+                self.buffer_start += drop;
+                self.id3_remaining -= drop;
+                self.compact();
+                if self.id3_remaining > 0 {
+                    return Ok(None);
+                }
+                continue;
+            }
             // Skip a leading ID3v2 tag (header + syncsafe payload size)
-            // without buffering its payload as audio.
-            if available.len() >= 10 && &available[..3] == b"ID3" {
+            // without buffering its payload as audio. An incomplete header is
+            // retained until the remaining bytes arrive.
+            if available.len() >= 3 && &available[..3] == b"ID3" {
+                if available.len() < 10 {
+                    return Ok(None);
+                }
                 let size = (usize::from(available[6] & 0x7F) << 21)
                     | (usize::from(available[7] & 0x7F) << 14)
                     | (usize::from(available[8] & 0x7F) << 7)
                     | usize::from(available[9] & 0x7F);
                 let footer = if available[5] & 0x10 != 0 { 10 } else { 0 };
-                let total = 10 + size + footer;
-                if available.len() < total {
-                    return Ok(None);
-                }
-                self.buffer_start += total;
+                self.id3_remaining = size + footer;
+                self.buffer_start += 10;
                 self.compact();
                 continue;
             }
@@ -287,6 +303,8 @@ struct Granule {
     count1table_select: u32,
     long_end: usize,
     short_start: usize,
+    /// Long subbands at the start of a mixed block (0 otherwise).
+    long_subbands: usize,
     scale_factors: [i32; 40],
     is_illegal: u64,
     /// 576 requantized spectral lines in Huffman order (window-major
@@ -311,6 +329,7 @@ impl Default for Granule {
             count1table_select: 0,
             long_end: 22,
             short_start: 13,
+            long_subbands: 0,
             scale_factors: [0; 40],
             is_illegal: 0,
             hybrid: [0.0; 576],
@@ -370,13 +389,19 @@ fn compute_band_indexes(g: &mut Granule, header: &Header) {
         if g.switch_point {
             g.long_end = if header.band_row <= 2 { 8 } else { 6 };
             g.short_start = 3;
+            // Lines before the switch point are long: the band-table sum
+            // (BAND_INDEX_LONG halves each width) decides how many subbands
+            // that is (2 at 32/44.1/48 kHz, 4 at 8 kHz).
+            g.long_subbands = 2 * BAND_INDEX_LONG[header.band_row][g.long_end] / 18;
         } else {
             g.long_end = 0;
             g.short_start = 0;
+            g.long_subbands = 0;
         }
     } else {
         g.short_start = 13;
         g.long_end = 22;
+        g.long_subbands = 0;
     }
 }
 
@@ -617,6 +642,10 @@ impl Mp3Decoder {
             for ch in 0..channels {
                 let previous_sf = granules[ch][0].scale_factors;
                 let granule_start = reader.bits_read();
+                let granule_end = granule_start + granules[ch][gr].part2_3_length;
+                if granule_end > segment.len() * 8 {
+                    return Err(Error::InvalidFrame);
+                }
                 read_scalefactors(
                     &mut reader,
                     &mut granules[ch][gr],
@@ -626,9 +655,14 @@ impl Mp3Decoder {
                     gr,
                     scfsi[ch][gr],
                 );
+                if reader.bits_read() > granule_end {
+                    return Err(Error::InvalidFrame);
+                }
                 let exponents = exponents_from_scale_factors(&granules[ch][gr], &header);
-                let granule_end = granule_start + granules[ch][gr].part2_3_length;
                 huffman_decode(&mut reader, &mut granules[ch][gr], &exponents, granule_end)?;
+                if reader.bits_read() > granule_end {
+                    return Err(Error::InvalidFrame);
+                }
                 if reader.bits_read() < granule_end {
                     reader.skip_bits(granule_end - reader.bits_read());
                 }
@@ -672,7 +706,7 @@ impl Mp3Decoder {
         for subband in 0..32 {
             let tail = &mut self.imdct_tail[channel][subband];
             let odd = subband % 2 == 1;
-            let long_type = !is_short || (g.switch_point && subband < 2);
+            let long_type = !is_short || (g.switch_point && subband < g.long_subbands);
             if long_type {
                 let window_kind = if is_short { 0 } else { g.block_type };
                 let mut y = crate::imdct36(&coeffs[subband]);
@@ -899,15 +933,6 @@ fn read_scalefactors(
         } else {
             (lsf_sf_expand(sf - 244, 3, 0, 0), 5)
         }
-    } else if g.block_type == 2 {
-        let sf = g.scalefac_compress;
-        if sf < 180 {
-            (lsf_sf_expand(sf, 6, 6, 0), 3_usize)
-        } else if sf < 244 {
-            (lsf_sf_expand(sf - 180, 4, 4, 0), 4)
-        } else {
-            (lsf_sf_expand(sf - 244, 3, 0, 0), 5)
-        }
     } else {
         let sf = g.scalefac_compress;
         if sf < 400 {
@@ -918,7 +943,7 @@ fn read_scalefactors(
             (lsf_sf_expand(sf - 500, 3, 0, 0), 2)
         }
     };
-    if !intensity_ch && g.block_type != 2 && g.scalefac_compress >= 500 {
+    if !intensity_ch && g.scalefac_compress >= 500 {
         g.preflag = true;
     }
     let mut is_illegal = 0_u64;
@@ -1224,12 +1249,10 @@ fn reorder_coeffs(g: &Granule, header: &Header) -> [[f32; 18]; 32] {
         }
         return out;
     }
-    // Mixed blocks: the leading 36 lines (2 subbands) stay long regardless
-    // of sample rate; only the short bands after the switch point are
-    // reordered (ISO/IEC 11172-3 mixed-block split). The IMDCT applies the
-    // same 2-subband long region.
-    let long_lines = if g.switch_point { 36 } else { 0 };
-    let long_subbands = long_lines / 18;
+    // Mixed blocks: the leading long lines are set by the band geometry and
+    // shared with the IMDCT and antialias stages.
+    let long_lines = g.long_subbands * 18;
+    let long_subbands = g.long_subbands;
     for subband in 0..long_subbands {
         out[subband].copy_from_slice(&g.hybrid[subband * 18..subband * 18 + 18]);
     }
@@ -1255,7 +1278,7 @@ fn reorder_coeffs(g: &Granule, header: &Header) -> [[f32; 18]; 32] {
 
 fn antialias(mut coeffs: [[f32; 18]; 32], g: &Granule) -> [[f32; 18]; 32] {
     let boundaries = if g.block_type == 2 {
-        usize::from(g.switch_point)
+        g.long_subbands.saturating_sub(1)
     } else {
         31
     };
@@ -1273,7 +1296,10 @@ fn antialias(mut coeffs: [[f32; 18]; 32], g: &Granule) -> [[f32; 18]; 32] {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{ChannelMode, Granule, Header, Version, lsf_intensity_factors, reorder_coeffs};
+    use super::{
+        ChannelMode, Granule, Header, Version, compute_band_indexes, lsf_intensity_factors,
+        reorder_coeffs,
+    };
 
     fn header(band_row: usize) -> Header {
         Header {
@@ -1296,10 +1322,10 @@ mod unit_tests {
         let mut g = Granule {
             block_type: 2,
             switch_point: true,
-            long_end: 8,
-            short_start: 3,
             ..Granule::default()
         };
+        compute_band_indexes(&mut g, &header(0));
+        assert_eq!(g.long_subbands, 2);
         for (i, value) in g.hybrid.iter_mut().enumerate() {
             *value = f32::from(u16::try_from(i).unwrap_or(0));
         }
@@ -1308,6 +1334,20 @@ mod unit_tests {
         assert_eq!(out[1], g.hybrid[18..36]);
         // The first short line follows the two long subbands.
         assert_eq!(out[2][0], g.hybrid[36]);
+        // At 8 kHz the band table makes four subbands long.
+        let mut g8 = Granule {
+            block_type: 2,
+            switch_point: true,
+            ..Granule::default()
+        };
+        compute_band_indexes(&mut g8, &header(8));
+        assert_eq!(g8.long_subbands, 4);
+        for (i, value) in g8.hybrid.iter_mut().enumerate() {
+            *value = f32::from(u16::try_from(i).unwrap_or(0));
+        }
+        let out8 = reorder_coeffs(&g8, &header(8));
+        assert_eq!(out8[3], g8.hybrid[54..72]);
+        assert_eq!(out8[4][0], g8.hybrid[72]);
     }
 
     #[test]

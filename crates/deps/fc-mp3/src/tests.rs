@@ -13,18 +13,21 @@ fn sine_pcm(rate: u32, channels: usize, seconds: f64, freq: f64, amp: f32) -> Ve
     let frames = (f64::from(rate) * seconds) as usize;
     let mut out = Vec::with_capacity(frames * channels);
     for n in 0..frames {
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "test sample indices convert exactly at these lengths"
-        )]
-        let v = (2.0 * core::f64::consts::PI * freq * (n as f64) / f64::from(rate)).sin()
-            * f64::from(amp);
-        for _ in 0..channels {
+        let t = f64::from(u32::try_from(n).unwrap_or(0)) / f64::from(rate);
+        for ch in 0..channels {
+            // Distinct per-channel phase: identical channels would hide a
+            // left/right swap or a left-to-both copy in the SNR check.
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "small channel indices convert exactly"
+            )]
+            let phase = ch as f64 * 0.37;
+            let value = (2.0 * core::f64::consts::PI * freq * t + phase).sin() * f64::from(amp);
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "sine sample in [-1, 1] fits f32"
             )]
-            out.push(v as f32);
+            out.push(value as f32);
         }
     }
     out
@@ -68,8 +71,10 @@ fn best_snr_db(reference: &[f32], decoded: &[f32], channels: usize) -> f64 {
     let skip = (frames / 4).min(16_000);
     let mut best = f64::NEG_INFINITY;
     for lag in -200_i32..=200 {
-        let mut signal = 0.0_f64;
-        let mut error = 0.0_f64;
+        let mut signal = vec![0.0_f64; channels];
+        let mut error = vec![0.0_f64; channels];
+        let mut compared = 0_usize;
+        let mut complete = true;
         for n in skip..frames {
             #[allow(
                 clippy::cast_possible_truncation,
@@ -79,7 +84,8 @@ fn best_snr_db(reference: &[f32], decoded: &[f32], channels: usize) -> f64 {
             )]
             let d_idx = n as i32 + lag;
             if d_idx < 0 {
-                continue;
+                complete = false;
+                break;
             }
             #[allow(
                 clippy::cast_sign_loss,
@@ -87,20 +93,33 @@ fn best_snr_db(reference: &[f32], decoded: &[f32], channels: usize) -> f64 {
             )]
             let base = (d_idx as usize) * channels;
             if base + channels > decoded.len() {
+                complete = false;
                 break;
             }
             for ch in 0..channels {
                 let r = f64::from(reference[n * channels + ch]);
                 let d = f64::from(decoded[base + ch]);
-                signal += r * r;
-                error += (r - d) * (r - d);
+                signal[ch] += r * r;
+                error[ch] += (r - d) * (r - d);
+            }
+            compared += 1;
+        }
+        // Only accept a lag that compares the whole reference: a truncating
+        // decoder must not pass on its matching prefix.
+        if !complete || compared != frames - skip {
+            continue;
+        }
+        // Score the worst channel so a swap or copy cannot hide.
+        let mut worst = f64::INFINITY;
+        for ch in 0..channels {
+            if error[ch] > 0.0 && signal[ch] > 0.0 {
+                worst = worst.min(10.0 * (signal[ch] / error[ch]).log10());
+            } else {
+                worst = f64::NEG_INFINITY;
             }
         }
-        if error > 0.0 && signal > 0.0 {
-            let snr = 10.0 * (signal / error).log10();
-            if snr > best {
-                best = snr;
-            }
+        if worst > best {
+            best = worst;
         }
     }
     best
@@ -126,6 +145,12 @@ fn roundtrips_sine_at_mpeg1_and_mpeg2_rates() -> TestResult {
             },
         )?;
         let decoded = decode_all(&bytes)?;
+        assert!(
+            decoded.len() + 2_048 >= pcm.len(),
+            "decoded {} samples for {} input samples",
+            decoded.len(),
+            pcm.len()
+        );
         let snr = best_snr_db(&pcm, &decoded, channels as usize);
         assert!(
             snr >= 18.0,
@@ -225,7 +250,8 @@ fn lame_tag_frame_is_finalized_after_finish() -> TestResult {
     }
     let frames = u32::from_be_bytes(tag[29..33].try_into().map_err(|_| "tag slice")?);
     let total_bytes = u32::from_be_bytes(tag[33..37].try_into().map_err(|_| "tag slice")?);
-    assert_eq!(frames as usize, packets.len());
+    // Xing/Info counts exclude the metadata frame itself.
+    assert_eq!(frames as usize, packets.len() - 1);
     let summed: usize = packets.iter().map(Vec::len).sum();
     assert_eq!(total_bytes as usize, summed);
     Ok(())

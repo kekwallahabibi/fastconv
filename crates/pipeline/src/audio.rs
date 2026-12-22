@@ -3024,18 +3024,52 @@ fn encode_mp3(
     }
     let ch_u16 = u16::try_from(channels).unwrap_or(u16::MAX);
     let mut encoder = fc_mp3::Mp3Encoder::new(mp3_config(options.rate_control()));
-    encoder
-        .push_pcm_f32(&buf.samples_f32, ch_u16, target_rate)
-        .map_err(|err| PipelineError::EncodeFailed {
-            path: path.to_path_buf(),
-            reason: format!("MP3 encoding failed: {err}"),
-        })?;
-    encoder.finish();
     let file = File::create(path).map_err(|source| PipelineError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let mut writer = BufWriter::with_capacity(OPUS_WRITE_BUF_BYTES, file);
+    // Stage the PCM in bounded chunks and drain packets after each one: the
+    // encoder never holds the whole encoded output in memory. The first
+    // packet is the Info tag, overwritten in place once its counts are final.
+    let chunk_samples = MP3_DRAIN_CHUNK_FRAMES * channels;
+    for chunk in buf.samples_f32.chunks(chunk_samples) {
+        encoder
+            .push_pcm_f32(chunk, ch_u16, target_rate)
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: path.to_path_buf(),
+                reason: format!("MP3 encoding failed: {err}"),
+            })?;
+        drain_mp3_packets(&mut encoder, &mut writer, path)?;
+    }
+    encoder.finish();
+    drain_mp3_packets(&mut encoder, &mut writer, path)?;
+    if let Some(tag) = encoder.lame_tag_frame() {
+        writer
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| PipelineError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        writer.write_all(tag).map_err(|source| PipelineError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    writer.flush().map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Frames staged before draining an `fc_mp3` encoder's packets.
+const MP3_DRAIN_CHUNK_FRAMES: usize = 65_536;
+
+fn drain_mp3_packets(
+    encoder: &mut fc_mp3::Mp3Encoder,
+    writer: &mut BufWriter<File>,
+    path: &Path,
+) -> Result<(), PipelineError> {
     loop {
         match encoder.next_packet() {
             Ok(packet) => writer
@@ -3044,7 +3078,7 @@ fn encode_mp3(
                     path: path.to_path_buf(),
                     source,
                 })?,
-            Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => break,
+            Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => return Ok(()),
             Err(err) => {
                 return Err(PipelineError::EncodeFailed {
                     path: path.to_path_buf(),
@@ -3053,10 +3087,6 @@ fn encode_mp3(
             }
         }
     }
-    writer.flush().map_err(|source| PipelineError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 /// Returns the source index feeding each Vorbis I plane (FL, FC, FR, BL, BR, LFE).
