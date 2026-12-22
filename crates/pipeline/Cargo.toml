@@ -90,7 +90,7 @@ fc-ogg.workspace = true
 opus-pure.workspace = true
 fc-png.workspace = true
 fc-resample.workspace = true
-rusty_aac.workspace = true
+fc-aac.workspace = true
 rusty_mp3.workspace = true
 symphonia.workspace = true
 fc-avif-mux = { workspace = true, optional = true }

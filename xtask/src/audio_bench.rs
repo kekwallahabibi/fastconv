@@ -372,7 +372,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_aac",
             fastconv_format: "aac",
-            fastconv_label: "rusty_aac 128k",
+            fastconv_label: "fc-aac 128k",
             output_file: "wav_to_aac.aac",
             codec: "aac",
             ffmpeg_codec_args: &["-c:a", "aac", "-b:a", "128k"],
@@ -385,7 +385,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_m4a",
             fastconv_format: "m4a",
-            fastconv_label: "rusty_aac 128k muxed",
+            fastconv_label: "fc-aac 128k muxed",
             output_file: "wav_to_m4a.m4a",
             codec: "aac",
             ffmpeg_codec_args: &["-c:a", "aac", "-b:a", "128k"],

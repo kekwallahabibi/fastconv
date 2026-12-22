@@ -55,7 +55,7 @@ fc-ico = { workspace = true, optional = true }
 fc-avif-parse = { workspace = true, optional = true }
 opus-pure.workspace = true
 fc-png.workspace = true
-rusty_aac.workspace = true
+fc-aac.workspace = true
 symphonia.workspace = true
 fastconv-domain.workspace = true
 jxl = { workspace = true, optional = true }

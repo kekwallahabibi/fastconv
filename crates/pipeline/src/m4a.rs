@@ -256,7 +256,7 @@ pub(crate) fn write_m4a_aac(
     priming_samples: u32,
     packets: &[(Vec<u8>, u32)],
 ) -> Result<(), PipelineError> {
-    let asc = rusty_aac::audio_specific_config_bytes(sample_rate, channels);
+    let asc = fc_aac::audio_specific_config_bytes(sample_rate, channels);
     let esds = build_aac_esds(&asc, bitrate_bps);
     let mut track = TrackSpec::new(
         TrackKind::Audio,
