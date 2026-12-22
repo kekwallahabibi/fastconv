@@ -442,11 +442,15 @@ impl Mp3Encoder {
             }
             self.analysis_pos += 32;
             if self.analysis_pos >= 1_000_000 {
-                let drain = self.analysis_pos;
+                // The cursor can step up to 31 samples past the stored data
+                // when flushing: never drain more than the plane holds.
+                let drain = self
+                    .analysis_pos
+                    .min(self.planes.first().map_or(0, Vec::len));
                 for plane in &mut self.planes {
                     plane.drain(..drain);
                 }
-                self.analysis_pos = 0;
+                self.analysis_pos -= drain;
                 // The planes shrank by `drain`: without this the loop keeps
                 // analyzing against the pre-drain length (silent blocks) and
                 // the next drain would exceed the shortened plane.

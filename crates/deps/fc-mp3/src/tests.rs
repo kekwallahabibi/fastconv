@@ -485,10 +485,25 @@ fn flush_preserves_the_signal_suffix() -> TestResult {
         bitrate_kbps: 128,
         vbr_quality: None,
     };
-    // Frame-aligned input so the flush path, not the partial-frame pad, must
-    // carry the last granule's overlap into the output.
-    let mut pcm = sine_pcm(44_100, 1, 0.3, 440.0, 0.5);
-    pcm.truncate(1_152 * 8);
+    // Frame-aligned, non-periodic input (chirp plus an isolated end burst) so
+    // a missing suffix cannot hide behind a stationary sine. The flush path,
+    // not the partial-frame pad, must carry the last granule's overlap.
+    let frames = 1_152 * 8;
+    let mut pcm = Vec::with_capacity(frames);
+    for n in 0..frames {
+        let t = f64::from(u32::try_from(n).unwrap_or(0)) / 44_100.0;
+        let chirp = (2.0 * core::f64::consts::PI * (200.0 * t + 2_000.0 * t * t)).sin();
+        let burst = if n + 400 >= frames {
+            (2.0 * core::f64::consts::PI * 1_000.0 * t).sin()
+        } else {
+            0.0
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "bounded synthetic signal fits f32"
+        )]
+        pcm.push(((chirp + burst) * 0.4) as f32);
+    }
     let mut padded = pcm.clone();
     padded.resize(pcm.len() + 1_152 * 4, 0.0);
     let short = decode_all(&encode_all(&pcm, 1, 44_100, config)?)?;
@@ -552,6 +567,34 @@ fn tiny_frames_do_not_queue_unidentified_tags() -> TestResult {
                 Err(err) => return Err(Box::new(err)),
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn drain_boundary_lengths_encode_without_panicking() -> TestResult {
+    // The analysis-plane compaction cursor can overshoot the stored samples
+    // by up to 31 on the flush path; these lengths straddle the 1M boundary.
+    for frames in [999_968_usize, 999_969, 999_999, 1_000_000, 1_000_001] {
+        let mut pcm = Vec::with_capacity(frames);
+        for n in 0..frames {
+            let t = f64::from(u32::try_from(n).unwrap_or(0)) / 8_000.0;
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "sine sample in [-1, 1] fits f32"
+            )]
+            pcm.push(((2.0 * core::f64::consts::PI * 440.0 * t).sin() * 0.5) as f32);
+        }
+        let bytes = encode_all(
+            &pcm,
+            1,
+            8_000,
+            Mp3EncoderConfig {
+                bitrate_kbps: 64,
+                vbr_quality: None,
+            },
+        )?;
+        assert!(!bytes.is_empty(), "{frames} samples produced no packets");
     }
     Ok(())
 }

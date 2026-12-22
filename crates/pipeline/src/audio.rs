@@ -3716,6 +3716,9 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
             encoder
                 .push_pcm_s16le(chunk, ch_u16, target_rate)
                 .map_err(encode_err)?;
+            // Drain after each chunk so packet storage stays bounded by one
+            // chunk instead of the whole track.
+            drain_mp3_packets(&mut encoder, &mut writer, temp)?;
             let chunk_frames =
                 u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
             frames_done = frames_done.saturating_add(chunk_frames);
@@ -3725,12 +3728,11 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
             }
         }
         encoder.finish();
-        loop {
-            match encoder.next_packet() {
-                Ok(packet) => writer.write_all(&packet).map_err(io_err)?,
-                Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => break,
-                Err(err) => return Err(encode_err(err)),
-            }
+        drain_mp3_packets(&mut encoder, &mut writer, temp)?;
+        // The first written packet was the Info tag; its counts are final now.
+        if let Some(tag) = encoder.lame_tag_frame() {
+            writer.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            writer.write_all(tag).map_err(io_err)?;
         }
         writer.flush().map_err(io_err)
     })?))
