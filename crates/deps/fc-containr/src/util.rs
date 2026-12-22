@@ -324,7 +324,16 @@ pub(crate) fn dops_to_opus_head(dops: &[u8]) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&gain.to_le_bytes());
     out.push(mapping_family);
     if mapping_family != 0 {
-        out.extend_from_slice(&dops[11..]);
+        // `dOps` carries the same `stream count` + `coupled count` + one byte
+        // per channel table as `OpusHead`. Copy exactly that table: accepting a
+        // truncated record would emit an `OpusHead` that the inverse
+        // converter rejects, and copying `dops[11..]` would also carry
+        // trailing garbage into the Matroska codec private data.
+        let table_len = 2_usize.saturating_add(usize::from(channels));
+        let table = dops
+            .get(11..11_usize.saturating_add(table_len))
+            .ok_or_else(|| Error::invalid("dOps channel mapping table is truncated"))?;
+        out.extend_from_slice(table);
     }
     Ok(out)
 }

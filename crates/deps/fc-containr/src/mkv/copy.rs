@@ -64,15 +64,35 @@ impl StreamCopy {
     fn plan_inner(track: &Track, packets: &[Packet], rounded: bool) -> Result<Self, Error> {
         let source_timebase = track.timebase;
         let mut spec = build_spec(track)?;
-        let edit_mode = build_edit_mode(track, packets, source_timebase, &mut spec);
+        let edit_mode = build_edit_mode(track, packets, source_timebase, &mut spec)?;
         let base = match edit_mode {
             EditMode::Plain => Seconds::ZERO,
             EditMode::Priming { base, .. } | EditMode::Trim { base, .. } => base,
         };
+        let visible_end = visible_end_of(edit_mode);
+        // A packet that overlaps the trim start is kept for decoding, but the
+        // trim rebases it before zero. Matroska block timestamps are never
+        // negative, so refuse the edit during planning instead of failing
+        // during replay.
+        let num = i128::from(source_timebase.num.max(1));
+        let den = i128::from(source_timebase.den.max(1));
+        for packet in packets {
+            let pts = Seconds::from_ticks(packet.pts, num, den);
+            let duration = packet
+                .duration
+                .map(|duration| Seconds::from_unsigned_ticks(duration, num, den));
+            if let Some((out_pts, _)) = packet_window(edit_mode, pts, duration)
+                && cmp_seconds(out_pts, Seconds::ZERO) == std::cmp::Ordering::Less
+            {
+                return Err(Error::invalid(
+                    "edit list starts inside a packet; the leading trim has no non-negative Matroska timestamp",
+                ));
+            }
+        }
         let unit_ns = if rounded {
             1000
         } else {
-            exact_unit_ns(track, packets, source_timebase, base).ok_or_else(|| {
+            exact_unit_ns(track, packets, source_timebase, base, visible_end).ok_or_else(|| {
                 Error::invalid(
                     "packet timestamps are not whole nanoseconds; use the rounded planner",
                 )
@@ -132,30 +152,11 @@ impl StreamCopy {
         let duration_seconds = packet
             .duration
             .map(|duration| Seconds::from_unsigned_ticks(duration, num, den));
-        let end_seconds = match duration_seconds {
-            Some(duration) => pts_seconds + duration,
-            None => pts_seconds,
-        };
-        let (base, visible_start, visible_end) = match self.edit_mode {
-            EditMode::Plain => (Seconds::ZERO, None, None),
-            EditMode::Priming { base, visible_end } => (base, None, visible_end),
-            EditMode::Trim {
-                base,
-                visible_start,
-                visible_end,
-            } => (base, Some(visible_start), visible_end),
-        };
-        if let Some(start) = visible_start
-            && cmp_seconds(end_seconds, start) != std::cmp::Ordering::Greater
-            && duration_seconds.is_some()
-        {
+        let Some((out_pts, end_seconds)) =
+            packet_window(self.edit_mode, pts_seconds, duration_seconds)
+        else {
             return Ok(None);
-        }
-        if let Some(end) = visible_end
-            && cmp_seconds(pts_seconds, end) != std::cmp::Ordering::Less
-        {
-            return Ok(None);
-        }
+        };
         let data = if self.tx3g_text {
             let Some(text) = tx3g_text_to_utf8(data)? else {
                 return Ok(None);
@@ -164,7 +165,6 @@ impl StreamCopy {
         } else {
             data
         };
-        let out_pts = pts_seconds - base;
         let pts_ticks = seconds_to_unit_ticks(out_pts, self.unit_ns, self.rounded)?;
         let duration_ticks = duration_seconds
             .map(|duration| seconds_to_unit_ticks(duration, self.unit_ns, self.rounded))
@@ -185,7 +185,7 @@ impl StreamCopy {
                 )
             })
             .transpose()?;
-        if let Some(end) = visible_end
+        if let Some(end) = visible_end_of(self.edit_mode)
             && cmp_seconds(end_seconds, end) == std::cmp::Ordering::Greater
         {
             let excess = end_seconds - end;
@@ -253,6 +253,46 @@ fn cmp_seconds(left: Seconds, right: Seconds) -> std::cmp::Ordering {
     let lhs = left.num.saturating_mul(right.den);
     let rhs = right.num.saturating_mul(left.den);
     lhs.cmp(&rhs)
+}
+
+/// End of the visible window an edit mode keeps, if bounded.
+fn visible_end_of(edit_mode: EditMode) -> Option<Seconds> {
+    match edit_mode {
+        EditMode::Plain => None,
+        EditMode::Priming { visible_end, .. } | EditMode::Trim { visible_end, .. } => visible_end,
+    }
+}
+
+/// Maps one packet through the edit window. Returns its rebased output
+/// timestamp and its source end time when the window keeps it, or `None`
+/// when the window excludes it.
+fn packet_window(
+    edit_mode: EditMode,
+    pts: Seconds,
+    duration: Option<Seconds>,
+) -> Option<(Seconds, Seconds)> {
+    let (base, visible_start, visible_end) = match edit_mode {
+        EditMode::Plain => (Seconds::ZERO, None, None),
+        EditMode::Priming { base, visible_end } => (base, None, visible_end),
+        EditMode::Trim {
+            base,
+            visible_start,
+            visible_end,
+        } => (base, Some(visible_start), visible_end),
+    };
+    let end = duration.unwrap_or(pts);
+    if let Some(start) = visible_start
+        && cmp_seconds(end, start) != std::cmp::Ordering::Greater
+        && duration.is_some()
+    {
+        return None;
+    }
+    if let Some(limit) = visible_end
+        && cmp_seconds(pts, limit) != std::cmp::Ordering::Less
+    {
+        return None;
+    }
+    Some((pts - base, end))
 }
 
 fn seconds_to_unit_ticks(seconds: Seconds, unit_ns: u64, rounded: bool) -> Result<i128, Error> {
@@ -325,6 +365,7 @@ fn exact_unit_ns(
     packets: &[Packet],
     timebase: Timebase,
     base: Seconds,
+    visible_end: Option<Seconds>,
 ) -> Option<u64> {
     let num = i128::from(timebase.num.max(1));
     let den = i128::from(timebase.den.max(1));
@@ -336,12 +377,23 @@ fn exact_unit_ns(
         Some(())
     };
     for (index, packet) in packets.iter().enumerate() {
-        let pts = Seconds::from_ticks(packet.pts, num, den) - base;
-        visit(pts)?;
+        let pts_seconds = Seconds::from_ticks(packet.pts, num, den);
+        visit(pts_seconds - base)?;
         let duration = duration_seconds_for(packets, index, timebase, default_ns);
         visit(duration)?;
         if let Some(discard) = packet.discard_padding {
             visit(Seconds::from_ticks(discard, num, den))?;
+        }
+        // The end-boundary trim becomes extra discard padding in `packet`;
+        // it must land on the same tick or the exact plan fails at replay.
+        if let Some(end) = visible_end {
+            let end_seconds = match packet.duration {
+                Some(duration) => pts_seconds + Seconds::from_unsigned_ticks(duration, num, den),
+                None => pts_seconds,
+            };
+            if cmp_seconds(end_seconds, end) == std::cmp::Ordering::Greater {
+                visit(end_seconds - end)?;
+            }
         }
     }
     if gcd == 0 {
@@ -359,63 +411,42 @@ fn build_edit_mode(
     packets: &[Packet],
     timebase: Timebase,
     spec: &mut TrackSpec,
-) -> EditMode {
+) -> Result<EditMode, Error> {
     if track.edit_list.entries.is_empty() || packets.is_empty() {
-        return EditMode::Plain;
+        return Ok(EditMode::Plain);
     }
     let num = i128::from(timebase.num.max(1));
     let den = i128::from(timebase.den.max(1));
     let movie_timescale = i128::from(i64::from(track.edit_list.movie_timescale.max(1)));
     let mut empty_seconds = Seconds::ZERO;
     let mut media_entry: Option<crate::EditEntry> = None;
+    let mut media_edits = 0_usize;
     for entry in &track.edit_list.entries {
         if entry.is_empty() {
             if media_entry.is_none() {
                 empty_seconds = empty_seconds
                     + Seconds::new(i128::from(entry.segment_duration), movie_timescale);
             }
-        } else if media_entry.is_none() {
-            media_entry = Some(*entry);
+        } else {
+            media_edits += 1;
+            if media_entry.is_none() {
+                media_entry = Some(*entry);
+            }
         }
     }
     let Some(media) = media_entry else {
-        return EditMode::Plain;
+        return Ok(EditMode::Plain);
     };
-    let visible_start = if media.media_time > 0 {
-        Seconds::from_ticks(media.media_time, num, den)
-    } else {
-        packets
-            .iter()
-            .map(|packet| Seconds::from_ticks(packet.pts, num, den))
-            .reduce(|best, value| {
-                if cmp_seconds(value, best) == std::cmp::Ordering::Less {
-                    value
-                } else {
-                    best
-                }
-            })
-            .unwrap_or(Seconds::ZERO)
-    };
-    let max_end = packets
-        .iter()
-        .enumerate()
-        .map(|(index, packet)| {
-            Seconds::from_ticks(packet.pts, num, den)
-                + duration_seconds_for(
-                    packets,
-                    index,
-                    timebase,
-                    track.matroska.as_ref().and_then(|mkv| mkv.default_duration),
-                )
-        })
-        .reduce(|best, value| {
-            if cmp_seconds(value, best) == std::cmp::Ordering::Greater {
-                value
-            } else {
-                best
-            }
-        })
-        .unwrap_or(Seconds::ZERO);
+    if media_edits > 1 {
+        // Matroska has no edit list: a single start trim plus an optional
+        // delay is all the output can express. Refuse rather than silently
+        // keeping only the first media edit and dropping the rest.
+        return Err(Error::invalid(
+            "edit list has more than one media edit; Matroska stream copy supports one start trim",
+        ));
+    }
+    // An explicit media origin is zero as much as it is a positive value.
+    let visible_start = Seconds::from_ticks(media.media_time, num, den);
     let visible_end = if media.segment_duration > 0 {
         Some(visible_start + Seconds::new(i128::from(media.segment_duration), movie_timescale))
     } else {
@@ -428,18 +459,19 @@ fn build_edit_mode(
         && cmp_seconds(first_pts, visible_start) == std::cmp::Ordering::Less
     {
         // Audio priming: keep the priming packets, expose the skip as
-        // CodecDelay, and rebase on the first DTS.
-        let base = Seconds::from_ticks(first.dts.unwrap_or(first.pts), num, den);
+        // CodecDelay, and rebase on the first DTS. A leading empty edit
+        // delays the track, so subtract it from the base to keep that delay
+        // in the output timestamps.
+        let base = Seconds::from_ticks(first.dts.unwrap_or(first.pts), num, den) - empty_seconds;
         let delay_ns = visible_start.to_nanoseconds_rounded();
         spec.matroska.codec_delay = u64::try_from(delay_ns).unwrap_or(u64::MAX);
-        let _ = max_end;
-        return EditMode::Priming { base, visible_end };
+        return Ok(EditMode::Priming { base, visible_end });
     }
-    EditMode::Trim {
+    Ok(EditMode::Trim {
         base: visible_start - empty_seconds,
         visible_start,
         visible_end,
-    }
+    })
 }
 
 fn set_codec_id(spec: &mut TrackSpec, id: &str) {
@@ -504,7 +536,17 @@ fn spec_from_mp4_track(track: &Track, entry: &crate::SampleEntry) -> Result<Trac
                     _ => None,
                 })
                 .ok_or_else(|| Error::invalid("Opus track has no dOps"))?;
-            spec.matroska.codec_private = Some(crate::util::dops_to_opus_head(&dops)?);
+            let head = crate::util::dops_to_opus_head(&dops)?;
+            // The Matroska A_OPUS mapping requires `CodecDelay` to equal the
+            // OpusHead pre-skip (48 kHz samples) in nanoseconds. An edit-list
+            // priming path may replace it with the edit's media time, which is
+            // the total amount the decoder must drop for that edit.
+            let pre_skip = head
+                .get(10..12)
+                .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+                .map_or(0, u16::from_le_bytes);
+            spec.matroska.codec_delay = u64::from(pre_skip).saturating_mul(1_000_000_000) / 48_000;
+            spec.matroska.codec_private = Some(head);
             spec.matroska.audio = Some(audio_element(track, entry));
             spec.matroska.seek_pre_roll = 80_000_000;
         }

@@ -29,6 +29,8 @@ const MAX_ATTACHMENT_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FRAMES: usize = 16_777_216;
 /// Cap on `ChapterAtom` nesting depth (matches the previous `containr` limit).
 const MAX_CHAPTER_DEPTH: u32 = 32;
+/// Cap on total indexed chapters across all `Chapters` elements.
+const MAX_CHAPTERS: usize = 100_000;
 /// Cap on block header bytes read to decode lacing (2 + 255*8 worst case).
 const MAX_BLOCK_HEADER_BYTES: usize = 4096;
 
@@ -234,6 +236,7 @@ impl<R: Read + Seek> Demuxer<R> {
             pos = body_end;
         }
 
+        let mut chapter_budget = MAX_CHAPTERS;
         for &(start, end) in &chapter_ranges {
             let body = read_body(
                 &mut reader,
@@ -241,7 +244,7 @@ impl<R: Read + Seek> Demuxer<R> {
                 end.saturating_sub(start),
                 MAX_METADATA_ELEMENT_BYTES,
             )?;
-            chapters.extend(parse_chapters(&body));
+            chapters.extend(parse_chapters(&body, &mut chapter_budget)?);
         }
         let mut packets: Vec<Packet> = Vec::new();
         for &(start, end) in &cluster_ranges {
@@ -556,6 +559,10 @@ fn parse_track_entry(body: &[u8]) -> Result<RawTrack, Error> {
                 language_element = Some(value);
             }
             0x22B_59D => {
+                // There is no dedicated model field, so keep the element in
+                // `extra`: the muxer forwards `extra` verbatim and a stream
+                // copy would otherwise drop the BCP 47 tag.
+                matroska.extra.push((id, child.to_vec()));
                 bcp47 = Some(String::from_utf8_lossy(child).into_owned());
             }
             0x536E => matroska.name = Some(String::from_utf8_lossy(child).into_owned()),
@@ -584,8 +591,8 @@ fn parse_video(body: &[u8]) -> MatroskaVideo {
             0xB0 => video.pixel_width = body_uint(child).unwrap_or(0),
             0xBA => video.pixel_height = body_uint(child).unwrap_or(0),
             0x54B0 => video.display_width = body_uint(child),
-            0x54B2 => video.display_height = body_uint(child),
-            0x54B3 => {
+            0x54BA => video.display_height = body_uint(child),
+            0x54B2 => {
                 video.display_unit = DisplayUnit::from_u64(body_uint(child).unwrap_or(0));
             }
             0x54AA => video.crop[0] = body_uint(child).unwrap_or(0),
@@ -722,6 +729,20 @@ fn finalize_track(raw: &RawTrack, timestamp_scale: u64, packets: &[Packet]) -> T
         sample_count,
         matroska: Some(matroska),
     }
+}
+
+/// Converts a signed nanosecond amount to track ticks (rounding to nearest,
+/// ties away from zero, like ffmpeg's `av_rescale_q`).
+fn nanoseconds_to_ticks(nanoseconds: i64, timestamp_scale: u64) -> i64 {
+    let scale = i128::from(timestamp_scale.max(1));
+    let value = i128::from(nanoseconds);
+    let magnitude = if value < 0 {
+        ((-value).saturating_add(scale / 2)) / scale
+    } else {
+        value.saturating_add(scale / 2) / scale
+    };
+    let ticks = if value < 0 { -magnitude } else { magnitude };
+    i64::try_from(ticks).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn timebase_from_scale(timestamp_scale: u64) -> Timebase {
@@ -895,7 +916,7 @@ fn parse_cluster(
                     raw_tracks,
                     timestamp_scale,
                     None,
-                );
+                )?;
                 truncated |= hit;
                 push_frames(&mut packets, &mut found, frame_budget)?;
             }
@@ -967,7 +988,7 @@ fn parse_block_group(
                     raw_tracks,
                     timestamp_scale,
                     Some(!has_reference),
-                );
+                )?;
                 truncated |= hit;
                 push_frames(&mut packets, &mut found, frame_budget)?;
             }
@@ -982,7 +1003,10 @@ fn parse_block_group(
                 let body_len = body_end.saturating_sub(element.body_start);
                 if body_len <= 8 {
                     let body = read_body(reader, element.body_start, body_len, 8)?;
-                    discard_ticks = body_sint(&body);
+                    // DiscardPadding is stored in nanoseconds; the packet API
+                    // expresses it in track ticks.
+                    discard_ticks = body_sint(&body)
+                        .map(|nanoseconds| nanoseconds_to_ticks(nanoseconds, timestamp_scale));
                 }
             }
             _ => {}
@@ -1001,8 +1025,30 @@ fn parse_block_group(
         }
     }
     if let Some(duration) = duration_ticks {
-        for packet in &mut packets {
-            packet.duration = Some(duration);
+        // `BlockDuration` covers the whole block, so a laced block's frames
+        // share it: split it instead of giving every frame the full value.
+        // The remainder stays on the last frame so the total is preserved.
+        let count = u64::try_from(packets.len()).unwrap_or(0);
+        if let (Some(share), Some(remainder)) =
+            (duration.checked_div(count), duration.checked_rem(count))
+        {
+            let last = packets.len().saturating_sub(1);
+            let mut elapsed: u64 = 0;
+            for (index, packet) in packets.iter_mut().enumerate() {
+                let frame_duration = if index == last {
+                    share.saturating_add(remainder)
+                } else {
+                    share
+                };
+                if packet.duration.is_none() {
+                    // No DefaultDuration: place the frame after its
+                    // predecessors and give it its share of the block.
+                    let offset = i64::try_from(elapsed).unwrap_or(i64::MAX);
+                    packet.pts = packet.pts.saturating_add(offset);
+                    packet.duration = Some(frame_duration);
+                }
+                elapsed = elapsed.saturating_add(frame_duration);
+            }
         }
     }
     if let Some(discard) = discard_ticks
@@ -1021,16 +1067,29 @@ fn parse_block(
     raw_tracks: &[RawTrack],
     timestamp_scale: u64,
     group_keyframe: Option<bool>,
-) -> (Vec<Packet>, bool) {
+) -> Result<(Vec<Packet>, bool), Error> {
     let read_len = len.min(u64::try_from(MAX_BLOCK_HEADER_BYTES).unwrap_or(u64::MAX));
     let Ok(header_bytes) = crate::util::read_at_vec(reader, offset, read_len, u64::MAX) else {
-        return (Vec::new(), true);
+        return Ok((Vec::new(), true));
     };
     let Some((track_number, used)) = decode_vint_value(&header_bytes) else {
-        return (Vec::new(), true);
+        return Ok((Vec::new(), true));
     };
     let Some(timecode_bytes) = header_bytes.get(used..used.saturating_add(2)) else {
-        return (Vec::new(), true);
+        return Ok((Vec::new(), true));
+    };
+    // Reject blocks that name no declared track (or a number the u32 track
+    // id cannot represent): otherwise a crafted file can flood the packet
+    // index with unbounded distinct ids.
+    let Some(raw) = raw_tracks.iter().find(|raw| raw.number == track_number) else {
+        return Err(Error::invalid(
+            "Matroska block references an undeclared track",
+        ));
+    };
+    let Ok(track_id) = u32::try_from(track_number) else {
+        return Err(Error::invalid(
+            "Matroska block track number exceeds the u32 track id range",
+        ));
     };
     let timecode = i16::from_be_bytes([timecode_bytes[0], timecode_bytes[1]]);
     let flags = header_bytes.get(used + 2).copied().unwrap_or(0);
@@ -1038,10 +1097,7 @@ fn parse_block(
     let discardable = flags & 0x01 != 0;
     let lacing = (flags >> 1) & 0x03;
     let cursor = used + 3;
-    let track_id = u32::try_from(track_number).unwrap_or(u32::MAX);
-    let is_audio = raw_tracks
-        .iter()
-        .any(|raw| raw.number == track_number && raw.track_type == 2);
+    let is_audio = raw.track_type == 2;
     let (frames, truncated) = match lacing {
         0 => {
             let start = u64::try_from(cursor).unwrap_or(0);
@@ -1077,7 +1133,7 @@ fn parse_block(
             data_len: size,
         });
     }
-    (packets, truncated)
+    Ok((packets, truncated))
 }
 
 fn fixed_lace_frames(header_bytes: &[u8], mut cursor: usize, len: u64) -> (Vec<(u64, u64)>, bool) {
@@ -1225,13 +1281,13 @@ fn parse_attachments(
                     break;
                 }
                 match child.id {
-                    0x467E => {
+                    0x466E => {
                         attachment.name = read_string(reader, child.body_start, child_end)?;
                     }
                     0x4660 => {
                         attachment.mime = read_string(reader, child.body_start, child_end)?;
                     }
-                    0x467C => {
+                    0x467E => {
                         attachment.description =
                             Some(read_string(reader, child.body_start, child_end)?);
                     }
@@ -1287,7 +1343,7 @@ fn read_string(reader: &mut (impl Read + Seek), start: u64, end: u64) -> Result<
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn parse_chapters(body: &[u8]) -> Vec<Chapter> {
+fn parse_chapters(body: &[u8], budget: &mut usize) -> Result<Vec<Chapter>, Error> {
     let mut chapters = Vec::new();
     for (id, edition_body) in SliceCursor::new(body) {
         if id != 0x45B9 {
@@ -1298,14 +1354,20 @@ fn parse_chapters(body: &[u8]) -> Vec<Chapter> {
             if eid == 0x45BC {
                 edition_uid = body_uint(ebody);
             } else if eid == 0xB6 {
-                collect_chapter_atom(ebody, edition_uid, 0, &mut chapters);
+                collect_chapter_atom(ebody, edition_uid, 0, &mut chapters, budget)?;
             }
         }
     }
-    chapters
+    Ok(chapters)
 }
 
-fn collect_chapter_atom(body: &[u8], edition_uid: Option<u64>, depth: u32, out: &mut Vec<Chapter>) {
+fn collect_chapter_atom(
+    body: &[u8],
+    edition_uid: Option<u64>,
+    depth: u32,
+    out: &mut Vec<Chapter>,
+    budget: &mut usize,
+) -> Result<(), Error> {
     let mut start_ticks: u64 = 0;
     let mut end_ticks: Option<u64> = None;
     let mut uid: u64 = 0;
@@ -1323,7 +1385,14 @@ fn collect_chapter_atom(body: &[u8], edition_uid: Option<u64>, depth: u32, out: 
                     }
                 }
             }
-            0xB6 => nested.push(child),
+            0xB6 => {
+                // Each nested atom will need a slot: refuse to buffer more
+                // than the remaining budget so the pending list stays bounded.
+                if nested.len() >= *budget {
+                    return Err(Error::invalid("Matroska chapter count exceeds the cap"));
+                }
+                nested.push(child);
+            }
             _ => {}
         }
     }
@@ -1331,6 +1400,12 @@ fn collect_chapter_atom(body: &[u8], edition_uid: Option<u64>, depth: u32, out: 
     // segment TimestampScale.
     let start_ns = start_ticks;
     let duration = end_ticks.map(|end| end.saturating_sub(start_ticks));
+    if *budget == 0 {
+        return Err(Error::invalid("Matroska chapter count exceeds the cap"));
+    }
+    *budget -= 1;
+    out.try_reserve(1)
+        .map_err(|_| Error::invalid("Matroska chapter allocation failed"))?;
     out.push(Chapter {
         start: start_ns,
         duration,
@@ -1346,9 +1421,10 @@ fn collect_chapter_atom(body: &[u8], edition_uid: Option<u64>, depth: u32, out: 
     // chapter above is already collected and deeper atoms are ignored.
     if depth < MAX_CHAPTER_DEPTH {
         for child in nested {
-            collect_chapter_atom(child, edition_uid, depth.saturating_add(1), out);
+            collect_chapter_atom(child, edition_uid, depth.saturating_add(1), out, budget)?;
         }
     }
+    Ok(())
 }
 
 fn parse_tags(body: &[u8]) -> Vec<MetadataItem> {
@@ -1429,4 +1505,20 @@ fn parse_tags(body: &[u8]) -> Vec<MetadataItem> {
         items.extend(simple_tags);
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nanoseconds_to_ticks;
+
+    #[test]
+    fn discard_padding_converts_nanoseconds_to_ticks() {
+        assert_eq!(nanoseconds_to_ticks(5_000_000, 1_000_000), 5);
+        assert_eq!(nanoseconds_to_ticks(-5_000_000, 1_000_000), -5);
+        // Nearest tick, ties away from zero.
+        assert_eq!(nanoseconds_to_ticks(1_500_000, 1_000_000), 2);
+        assert_eq!(nanoseconds_to_ticks(-1_500_000, 1_000_000), -2);
+        // Sub-tick padding rounds to zero instead of a whole tick.
+        assert_eq!(nanoseconds_to_ticks(400_000, 1_000_000), 0);
+    }
 }

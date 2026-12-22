@@ -175,14 +175,14 @@ pub fn tags_from_mp4(items: &[MetadataItem]) -> Result<Vec<MetadataItem>, crate:
 
 fn mp4_fourcc_tag_name(fourcc: &[u8]) -> Option<&'static [u8]> {
     Some(match fourcc {
-        b"\xa9too" => b"TITLE",
+        b"\xa9nam" => b"TITLE",
+        b"\xa9too" | b"\xa9enc" => b"ENCODER",
         b"\xa9ART" => b"ARTIST",
         b"\xa9alb" => b"ALBUM",
         b"\xa9day" => b"DATE",
         b"\xa9cmt" => b"COMMENT",
         b"\xa9gen" => b"GENRE",
         b"\xa9wrt" => b"COMPOSER",
-        b"\xa9enc" => b"ENCODER",
         b"cprt" => b"COPYRIGHT",
         b"desc" => b"DESCRIPTION",
         b"\xa9lyr" => b"LYRICS",

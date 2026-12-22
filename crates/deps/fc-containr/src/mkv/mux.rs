@@ -171,18 +171,18 @@ impl<W: Write> Muxer<W> {
             )?),
             None => None,
         };
-        let discard_segment = packet.discard_padding.map(|value| {
-            seconds_to_segment_ticks(
-                Seconds::from_ticks(
+        let discard_padding_ns = packet
+            .discard_padding
+            .map(|value| {
+                let seconds = Seconds::from_ticks(
                     value,
                     i128::from(timebase.num.max(1)),
                     i128::from(timebase.den.max(1)),
-                ),
-                scale,
-                false,
-            )
-            .unwrap_or(0)
-        });
+                );
+                i64::try_from(seconds.to_nanoseconds_rounded())
+                    .map_err(|_| Error::invalid("discard padding overflow"))
+            })
+            .transpose()?;
         self.ensure_pre_cluster()?;
         let relative = pts_segment - self.cluster_timestamp;
         if !self.cluster_open || !(-32768..=32767).contains(&relative) {
@@ -190,7 +190,7 @@ impl<W: Write> Muxer<W> {
         }
         let timecode = i16::try_from(pts_segment - self.cluster_timestamp)
             .map_err(|_| Error::invalid("block timecode out of range"))?;
-        let use_group = duration_segment.is_some() || discard_segment.is_some();
+        let use_group = duration_segment.is_some() || discard_padding_ns.is_some();
         let mut header = Vec::with_capacity(16);
         write_vint_value(&mut header, number);
         header.extend_from_slice(&timecode.to_be_bytes());
@@ -229,8 +229,8 @@ impl<W: Write> Muxer<W> {
                     .unwrap_or(1);
                 push_element(&mut group_body, 0xFB, &sint_body(-i128::from(reference)));
             }
-            if let Some(discard) = discard_segment {
-                let encoded = sint_body(discard);
+            if let Some(discard) = discard_padding_ns {
+                let encoded = sint_body(i128::from(discard));
                 push_element(&mut group_body, 0x75A2, &encoded);
             }
             let group = element_bytes(0xA0, &group_body);
@@ -491,10 +491,10 @@ fn build_video_element(video: &crate::matroska::MatroskaVideo) -> Option<Vec<u8>
         push_uint(&mut body, 0x54B0, value);
     }
     if let Some(value) = video.display_height {
-        push_uint(&mut body, 0x54B2, value);
+        push_uint(&mut body, 0x54BA, value);
     }
     if video.display_unit.to_u64() != 0 {
-        push_uint(&mut body, 0x54B3, video.display_unit.to_u64());
+        push_uint(&mut body, 0x54B2, video.display_unit.to_u64());
     }
     if video.crop[0] > 0 {
         push_uint(&mut body, 0x54AA, video.crop[0]);
@@ -633,41 +633,90 @@ fn build_tags(items: &[MetadataItem]) -> Vec<u8> {
 }
 
 fn build_chapters(chapters: &[Chapter]) -> Vec<u8> {
-    let edition_uid = chapters.iter().find_map(|chapter| match chapter.source {
-        ChapterSource::Matroska {
-            edition_uid: Some(uid),
-            ..
-        } => Some(uid),
-        _ => None,
-    });
-    let mut edition_body = Vec::new();
-    if let Some(uid) = edition_uid {
-        push_uint(&mut edition_body, 0x45BC, uid);
+    /// Chapters of one edition, with their index in the input list.
+    struct Edition<'a> {
+        uid: Option<u64>,
+        chapters: Vec<(usize, &'a Chapter)>,
     }
+    // Group chapters by edition, keeping first-appearance order, then rebuild
+    // each edition's `ChapterAtom` tree from the recorded nesting depth.
+    let mut editions: Vec<Edition<'_>> = Vec::new();
     for (index, chapter) in chapters.iter().enumerate() {
-        let chapter_uid = match &chapter.source {
-            ChapterSource::Matroska { chapter_uid, .. } => *chapter_uid,
-            _ => u64::try_from(index + 1).unwrap_or(u64::MAX),
+        let uid = match &chapter.source {
+            ChapterSource::Matroska { edition_uid, .. } => *edition_uid,
+            _ => None,
         };
-        let start_ns = chapter_time_ns(chapter.start, chapter.timescale);
-        let mut atom_body = Vec::new();
-        push_uint(&mut atom_body, 0x73C4, chapter_uid);
-        push_uint(&mut atom_body, 0x91, start_ns);
-        if let Some(duration) = chapter.duration {
-            let end_ns = start_ns.saturating_add(chapter_time_ns(duration, chapter.timescale));
-            push_uint(&mut atom_body, 0x92, end_ns);
+        if let Some(edition) = editions.iter_mut().find(|edition| edition.uid == uid) {
+            edition.chapters.push((index, chapter));
+        } else {
+            editions.push(Edition {
+                uid,
+                chapters: vec![(index, chapter)],
+            });
         }
-        if !chapter.title.is_empty() {
-            let mut display_body = Vec::new();
-            push_string(&mut display_body, 0x85, &chapter.title);
-            push_string(&mut display_body, 0x437C, "eng");
-            atom_body.extend_from_slice(&element_bytes(0x80, &display_body));
-        }
-        edition_body.extend_from_slice(&element_bytes(0xB6, &atom_body));
     }
     let mut body = Vec::new();
-    body.extend_from_slice(&element_bytes(0x45B9, &edition_body));
+    for edition in editions {
+        let mut edition_body = Vec::new();
+        if let Some(uid) = edition.uid {
+            push_uint(&mut edition_body, 0x45BC, uid);
+        }
+        // Open `ChapterAtom` bodies, outermost first, with their depth.
+        let mut open: Vec<(u32, Vec<u8>)> = Vec::new();
+        for (index, chapter) in edition.chapters {
+            let depth = match &chapter.source {
+                ChapterSource::Matroska { depth, .. } => *depth,
+                _ => 0,
+            };
+            while open
+                .last()
+                .is_some_and(|(open_depth, _)| *open_depth >= depth)
+            {
+                flush_chapter(&mut open, &mut edition_body);
+            }
+            open.push((depth, chapter_atom(chapter, index)));
+        }
+        while !open.is_empty() {
+            flush_chapter(&mut open, &mut edition_body);
+        }
+        body.extend_from_slice(&element_bytes(0x45B9, &edition_body));
+    }
     element_bytes(0x1043_A770, &body)
+}
+
+/// Closes the innermost open `ChapterAtom`, nesting it under the next one out
+/// or appending it to the edition body.
+fn flush_chapter(open: &mut Vec<(u32, Vec<u8>)>, edition_body: &mut Vec<u8>) {
+    let Some((_, atom)) = open.pop() else {
+        return;
+    };
+    let element = element_bytes(0xB6, &atom);
+    match open.last_mut() {
+        Some((_, parent)) => parent.extend_from_slice(&element),
+        None => edition_body.extend_from_slice(&element),
+    }
+}
+
+fn chapter_atom(chapter: &Chapter, index: usize) -> Vec<u8> {
+    let chapter_uid = match &chapter.source {
+        ChapterSource::Matroska { chapter_uid, .. } => *chapter_uid,
+        _ => u64::try_from(index + 1).unwrap_or(u64::MAX),
+    };
+    let start_ns = chapter_time_ns(chapter.start, chapter.timescale);
+    let mut atom_body = Vec::new();
+    push_uint(&mut atom_body, 0x73C4, chapter_uid);
+    push_uint(&mut atom_body, 0x91, start_ns);
+    if let Some(duration) = chapter.duration {
+        let end_ns = start_ns.saturating_add(chapter_time_ns(duration, chapter.timescale));
+        push_uint(&mut atom_body, 0x92, end_ns);
+    }
+    if !chapter.title.is_empty() {
+        let mut display_body = Vec::new();
+        push_string(&mut display_body, 0x85, &chapter.title);
+        push_string(&mut display_body, 0x437C, "eng");
+        atom_body.extend_from_slice(&element_bytes(0x80, &display_body));
+    }
+    atom_body
 }
 
 fn chapter_time_ns(value: u64, timescale: u32) -> u64 {
@@ -680,10 +729,10 @@ fn build_attachments(attachments: &[OwnedAttachment]) -> Vec<u8> {
     let mut body = Vec::new();
     for (index, attachment) in attachments.iter().enumerate() {
         let mut file_body = Vec::new();
-        push_string(&mut file_body, 0x467E, &attachment.name);
+        push_string(&mut file_body, 0x466E, &attachment.name);
         push_string(&mut file_body, 0x4660, &attachment.mime);
         if let Some(description) = &attachment.description {
-            push_string(&mut file_body, 0x467C, description);
+            push_string(&mut file_body, 0x467E, description);
         }
         push_binary(&mut file_body, 0x465C, &attachment.data);
         let uid = attachment

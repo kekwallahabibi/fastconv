@@ -1,9 +1,10 @@
 //! ISO-BMFF demuxer: walks `moov` sample tables once at open and serves
 //! packet descriptors lazily, reading payloads on demand.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use crate::mp4::boxes::{BoxIter, be_u16, be_u32, be_u64, find_child};
 use crate::{
@@ -82,7 +83,13 @@ impl TrackSamples {
 #[derive(Debug, Clone)]
 pub(crate) struct TrackCursor {
     track_id: u32,
-    samples: TrackSamples,
+    /// Immutable tables shared with the demuxer; cloning the `Arc` never
+    /// duplicates the media-derived vectors.
+    samples: Arc<TrackSamples>,
+    /// Seconds per tick as an exact fraction `(numerator, denominator)` so
+    /// packets from tracks with different timebases can be ordered by real
+    /// decode time.
+    timebase: (i128, i128),
     /// Index of the next sample to emit (0-based).
     next_index: u32,
     /// Current chunk index (0-based).
@@ -102,10 +109,14 @@ pub(crate) struct TrackCursor {
 }
 
 impl TrackCursor {
-    fn new(track_id: u32, samples: TrackSamples) -> Self {
+    fn new(track_id: u32, samples: Arc<TrackSamples>, timebase: Timebase) -> Self {
         let mut cursor = Self {
             track_id,
             samples,
+            timebase: (
+                i128::from(timebase.num.max(1)),
+                i128::from(timebase.den.max(1)),
+            ),
             next_index: 0,
             chunk_index: 0,
             chunk_remaining: 0,
@@ -202,11 +213,57 @@ impl TrackCursor {
     }
 }
 
-/// Merge key of a track's pending packet: DTS (falling back to PTS), file
-/// offset, then track slot so equal timestamps keep emission order stable.
-fn merge_key(packet: &Packet, index: usize) -> (i64, u64, usize) {
-    (packet.dts.unwrap_or(packet.pts), packet.data_offset, index)
+/// Heap key of a track's pending packet: the timestamp as an exact rational
+/// number of seconds, then file offset, then track slot so equal timestamps
+/// keep emission order stable.
+#[derive(Debug, Clone, Copy)]
+struct MergeKey {
+    /// Timestamp numerator in seconds (`dts * timebase.num`).
+    ticks: i128,
+    /// Timestamp denominator (`timebase.den`, always positive).
+    scale: i128,
+    offset: u64,
+    index: usize,
 }
+
+impl MergeKey {
+    fn new(packet: &Packet, index: usize, timebase: (i128, i128)) -> Self {
+        let timestamp = i128::from(packet.dts.unwrap_or(packet.pts));
+        Self {
+            // MP4 timebases are `1/timescale`, so `ticks * other.scale` stays
+            // far below `i128::MAX` (i64 timestamps times a u32 timescale).
+            ticks: timestamp.saturating_mul(timebase.0),
+            scale: timebase.1,
+            offset: packet.data_offset,
+            index,
+        }
+    }
+}
+
+impl Ord for MergeKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Compare `ticks / scale` without dividing by cross-multiplying;
+        // both scales are positive.
+        (self.ticks * other.scale)
+            .cmp(&(other.ticks * self.scale))
+            .then(self.offset.cmp(&other.offset))
+            .then(self.index.cmp(&other.index))
+    }
+}
+
+impl PartialOrd for MergeKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MergeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for MergeKey {}
 
 /// Lazy merged packet iterator over all tracks in decode order.
 pub struct PacketsIter {
@@ -214,18 +271,21 @@ pub struct PacketsIter {
     peeked: Vec<Option<Packet>>,
     /// Min-heap (`Reverse`) holding one key per track that still has samples.
     /// Track count is capped by `MAX_TRACKS`, so this stays small.
-    pending: BinaryHeap<Reverse<(i64, u64, usize)>>,
+    pending: BinaryHeap<Reverse<MergeKey>>,
 }
 
 impl Iterator for PacketsIter {
     type Item = Result<Packet, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let Reverse((_, _, index)) = self.pending.pop()?;
+        let Reverse(key) = self.pending.pop()?;
+        let index = key.index;
         let packet = self.peeked[index].take()?;
         self.peeked[index] = self.cursors[index].next_packet();
         if let Some(next) = self.peeked[index].as_ref() {
-            self.pending.push(Reverse(merge_key(next, index)));
+            let timebase = self.cursors[index].timebase;
+            self.pending
+                .push(Reverse(MergeKey::new(next, index, timebase)));
         }
         Some(Ok(packet))
     }
@@ -248,7 +308,7 @@ impl Iterator for TrackPacketsIter {
 pub struct Demuxer<R: Read + Seek> {
     reader: R,
     tracks: Vec<Track>,
-    samples: Vec<TrackSamples>,
+    samples: Vec<Arc<TrackSamples>>,
     chapters: Vec<Chapter>,
     metadata: Vec<MetadataItem>,
     movie_timescale: u32,
@@ -262,7 +322,7 @@ impl<R: Read + Seek> Demuxer<R> {
     /// tables are inconsistent, or reading the header fails.
     pub fn open(mut reader: R) -> Result<Self, Error> {
         let file_len = crate::util::reader_len(&mut reader)?;
-        let (moov_offset, moov_size, is_quicktime) = scan_top_level(&mut reader, file_len)?;
+        let (moov_offset, moov_size) = scan_top_level(&mut reader, file_len)?;
         let moov = crate::util::read_at_vec(&mut reader, moov_offset, moov_size, MAX_MOOV_BYTES)
             .map_err(|err| match err {
                 Error::Io(io) => Error::Io(io),
@@ -278,7 +338,7 @@ impl<R: Read + Seek> Demuxer<R> {
             metadata: Vec::new(),
             movie_timescale: 0,
         };
-        demuxer.parse_moov(&moov, is_quicktime)?;
+        demuxer.parse_moov(&moov)?;
         Ok(demuxer)
     }
 
@@ -311,13 +371,13 @@ impl<R: Read + Seek> Demuxer<R> {
     /// (interleaved across tracks by DTS, then file offset).
     #[must_use]
     pub fn packets(&self) -> PacketsIter {
-        // The per-track table clones are bounded by the global sample-table
-        // budget enforced while parsing `moov` (`MAX_TABLE_ENTRIES`).
+        // The cursors share the parsed tables through `Arc`, so creating the
+        // iterator never duplicates media-derived vectors.
         let mut cursors: Vec<TrackCursor> = self
             .tracks
             .iter()
             .zip(&self.samples)
-            .map(|(track, samples)| TrackCursor::new(track.id, samples.clone()))
+            .map(|(track, samples)| TrackCursor::new(track.id, Arc::clone(samples), track.timebase))
             .collect();
         let mut peeked = Vec::with_capacity(cursors.len());
         for cursor in &mut cursors {
@@ -326,7 +386,11 @@ impl<R: Read + Seek> Demuxer<R> {
         let mut pending = BinaryHeap::with_capacity(cursors.len());
         for (index, packet) in peeked.iter().enumerate() {
             if let Some(packet) = packet {
-                pending.push(Reverse(merge_key(packet, index)));
+                pending.push(Reverse(MergeKey::new(
+                    packet,
+                    index,
+                    cursors[index].timebase,
+                )));
             }
         }
         PacketsIter {
@@ -347,7 +411,11 @@ impl<R: Read + Seek> Demuxer<R> {
             .position(|track| track.id == track_id)
             .ok_or_else(|| Error::invalid(format!("unknown track {track_id}")))?;
         Ok(TrackPacketsIter {
-            cursor: Some(TrackCursor::new(track_id, self.samples[position].clone())),
+            cursor: Some(TrackCursor::new(
+                track_id,
+                Arc::clone(&self.samples[position]),
+                self.tracks[position].timebase,
+            )),
         })
     }
 
@@ -360,7 +428,7 @@ impl<R: Read + Seek> Demuxer<R> {
         crate::util::read_at_into(&mut self.reader, packet.data_offset, packet.data_len, buf)
     }
 
-    fn parse_moov(&mut self, moov_body: &[u8], is_quicktime: bool) -> Result<(), Error> {
+    fn parse_moov(&mut self, moov_body: &[u8]) -> Result<(), Error> {
         let mut pending_chpl: Vec<ChplEntry> = Vec::new();
         let mut table_budget = MAX_TABLE_ENTRIES;
         for entry in BoxIter::new(moov_body) {
@@ -372,9 +440,9 @@ impl<R: Read + Seek> Demuxer<R> {
                     if self.tracks.len() >= MAX_TRACKS {
                         return Err(Error::invalid("track count exceeds the cap"));
                     }
-                    let (track, samples) = parse_trak(entry.body, is_quicktime, &mut table_budget)?;
+                    let (track, samples) = parse_trak(entry.body, &mut table_budget)?;
                     self.tracks.push(track);
-                    self.samples.push(samples);
+                    self.samples.push(Arc::new(samples));
                 }
                 b"meta" => {
                     self.metadata.extend(parse_meta(entry.body));
@@ -408,6 +476,23 @@ impl<R: Read + Seek> Demuxer<R> {
                 source: ChapterSource::Chpl,
             });
         }
+        // A chapter track is the target of another track's `tref/chap`
+        // reference (QuickTime/ISO-BMFF), not merely any text subtitle track.
+        let chapter_ids: Vec<u32> = self
+            .tracks
+            .iter()
+            .flat_map(|track| {
+                track
+                    .references
+                    .iter()
+                    .filter(|(kind, _)| *kind == FourCc(*b"chap"))
+                    .map(|(_, id)| *id)
+            })
+            .collect();
+        for track in &mut self.tracks {
+            track.chapter_track =
+                track.kind == TrackKind::Subtitle && chapter_ids.contains(&track.id);
+        }
         self.collect_chapter_track_titles()?;
         Ok(())
     }
@@ -419,7 +504,8 @@ impl<R: Read + Seek> Demuxer<R> {
             if !track.chapter_track {
                 continue;
             }
-            let mut cursor = TrackCursor::new(track.id, self.samples[index].clone());
+            let mut cursor =
+                TrackCursor::new(track.id, Arc::clone(&self.samples[index]), track.timebase);
             while let Some(packet) = cursor.next_packet() {
                 total_text = total_text.saturating_add(packet.data_len);
                 if total_text > MAX_CHAPTER_TEXT_BYTES {
@@ -448,14 +534,9 @@ impl<R: Read + Seek> Demuxer<R> {
     }
 }
 
-/// Scans top-level boxes for `moov`, returning its body offset/length and
-/// whether the major brand is `QuickTime`.
-fn scan_top_level<R: Read + Seek>(
-    reader: &mut R,
-    file_len: u64,
-) -> Result<(u64, u64, bool), Error> {
+/// Scans top-level boxes for `moov`, returning its body offset and length.
+fn scan_top_level<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<(u64, u64), Error> {
     let mut offset = 0_u64;
-    let mut is_quicktime = false;
     while offset.checked_add(8).is_some_and(|end| end <= file_len) {
         let mut header = [0_u8; 16];
         reader.seek(SeekFrom::Start(offset))?;
@@ -482,17 +563,22 @@ fn scan_top_level<R: Read + Seek>(
         if total < header_len {
             return Err(Error::invalid("box size smaller than its header"));
         }
-        if kind == *b"ftyp" && total >= header_len + 8 {
-            let mut brand = [0_u8; 4];
-            reader.seek(SeekFrom::Start(offset + header_len))?;
-            read_up_to(reader, &mut brand)?;
-            is_quicktime = brand == *b"qt  ";
-        }
         if kind == *b"moov" {
+            let body_offset = offset
+                .checked_add(header_len)
+                .ok_or_else(|| Error::invalid("moov box offset overflow"))?;
             let body_len = total
                 .checked_sub(header_len)
                 .ok_or_else(|| Error::invalid("moov box size underflow"))?;
-            return Ok((offset + header_len, body_len, is_quicktime));
+            // Reject an impossible declared extent before `open()` allocates
+            // the body buffer from untrusted size fields.
+            let end = body_offset
+                .checked_add(body_len)
+                .ok_or_else(|| Error::invalid("moov box end overflow"))?;
+            if end > file_len {
+                return Err(Error::invalid("moov box extends past the end of the file"));
+            }
+            return Ok((body_offset, body_len));
         }
         let next = offset
             .checked_add(total)
@@ -528,11 +614,7 @@ fn parse_mvhd_timescale(body: &[u8]) -> u32 {
     clippy::too_many_lines,
     reason = "one trak walk collects header, edit, sample-entry and table facts in a single pass"
 )]
-fn parse_trak(
-    body: &[u8],
-    is_quicktime: bool,
-    table_budget: &mut u64,
-) -> Result<(Track, TrackSamples), Error> {
+fn parse_trak(body: &[u8], table_budget: &mut u64) -> Result<(Track, TrackSamples), Error> {
     let mut track_id = 0_u32;
     let mut display_width = 0_u32;
     let mut display_height = 0_u32;
@@ -581,7 +663,7 @@ fn parse_trak(
                 for mdia_entry in BoxIter::new(entry.body) {
                     match &mdia_entry.kind {
                         b"mdhd" => {
-                            let (scale, dur, lang) = parse_mdhd(mdia_entry.body, is_quicktime);
+                            let (scale, dur, lang) = parse_mdhd(mdia_entry.body);
                             timescale = scale;
                             duration = Some(dur).filter(|&value| value > 0).or(duration);
                             language = lang;
@@ -609,8 +691,7 @@ fn parse_trak(
     if track_id == 0 {
         track_id = 1;
     }
-    let (kind, sample_entries, chapter_track) =
-        parse_sample_entries_and_kind(body, handler, &samples)?;
+    let (kind, sample_entries) = parse_sample_entries_and_kind(body, handler, &samples)?;
     // Per-track metadata targets this track by ID.
     for item in &mut metadata {
         if let MetadataScope::Tag(scope) = &mut item.scope
@@ -634,7 +715,7 @@ fn parse_trak(
             sample_entries,
             edit_list,
             references,
-            chapter_track,
+            chapter_track: false,
             metadata,
             sample_count,
             matroska: None,
@@ -718,8 +799,9 @@ fn parse_elst(body: &[u8], table_budget: &mut u64) -> Result<EditList, Error> {
         entries.push(EditEntry {
             segment_duration,
             media_time,
-            media_rate: (i32::from(rate_int.cast_signed()) << 16)
-                | i32::from(rate_frac.cast_signed()),
+            // `media_rate` is 16.16 fixed point: the integer half is signed,
+            // the fractional half is an unsigned fraction of 2^16.
+            media_rate: (i32::from(rate_int.cast_signed()) << 16) | i32::from(rate_frac),
         });
         offset = next;
     }
@@ -729,7 +811,7 @@ fn parse_elst(body: &[u8], table_budget: &mut u64) -> Result<EditList, Error> {
     })
 }
 
-fn parse_mdhd(body: &[u8], is_quicktime: bool) -> (u32, u64, Language) {
+fn parse_mdhd(body: &[u8]) -> (u32, u64, Language) {
     let version = body.first().copied().unwrap_or(0);
     let (timescale, duration, language) = if version == 1 {
         (
@@ -744,16 +826,18 @@ fn parse_mdhd(body: &[u8], is_quicktime: bool) -> (u32, u64, Language) {
             be_u16(body, 20).unwrap_or(0),
         )
     };
-    let language = if is_quicktime {
-        if language == 0 {
-            Language::Undetermined
-        } else {
-            Language::from_macintosh(language)
-        }
+    (timescale, duration, decode_language(language))
+}
+
+/// Decodes an `mdhd` language field by value: `>= 0x400` (except the
+/// `0x7fff` unset marker) is a packed ISO 639-2 code, smaller values are
+/// legacy Macintosh language codes (0 = English).
+fn decode_language(code: u16) -> Language {
+    if code >= 0x400 && code != 0x7fff {
+        Language::from_packed_iso639(code)
     } else {
-        Language::from_packed_iso639(language)
-    };
-    (timescale, duration, language)
+        Language::from_macintosh(code)
+    }
 }
 
 fn kind_from_handler(handler: Option<FourCc>) -> TrackKind {
@@ -777,7 +861,7 @@ fn parse_sample_entries_and_kind(
     trak_body: &[u8],
     handler: Option<FourCc>,
     _samples: &TrackSamples,
-) -> Result<(TrackKind, Vec<SampleEntry>, bool), Error> {
+) -> Result<(TrackKind, Vec<SampleEntry>), Error> {
     let mdia =
         find_child(trak_body, *b"mdia").ok_or_else(|| Error::invalid("track has no mdia box"))?;
     let minf = find_child(mdia, *b"minf").ok_or_else(|| Error::invalid("track has no minf box"))?;
@@ -803,11 +887,7 @@ fn parse_sample_entries_and_kind(
         }
     }
     let kind = kind_from_handler(handler);
-    let chapter_track = kind == TrackKind::Subtitle
-        && entries
-            .first()
-            .is_some_and(|entry| entry.fourcc.0 == *b"text");
-    Ok((kind, entries, chapter_track))
+    Ok((kind, entries))
 }
 
 /// Parses one `stsd` child. `body` excludes the size/type header; the raw
@@ -985,6 +1065,28 @@ fn parse_stbl(body: &[u8], table_budget: &mut u64) -> Result<TrackSamples, Error
         }
     }
     samples.chunk_sample_counts = chunk_counts(&samples, &stsc_runs)?;
+    // A short timing table would make the cursor repeat its last run and
+    // fabricate sample durations/offsets, so require full coverage.
+    let declared = u64::from(samples.sample_count);
+    let duration_samples = samples
+        .duration_runs
+        .iter()
+        .fold(0_u64, |total, &(count, _)| {
+            total.saturating_add(u64::from(count))
+        });
+    if !samples.duration_runs.is_empty() && duration_samples != declared {
+        return Err(Error::invalid(
+            "sample duration runs do not cover every sample",
+        ));
+    }
+    let composition_samples = samples.ctts_runs.iter().fold(0_u64, |total, &(count, _)| {
+        total.saturating_add(u64::from(count))
+    });
+    if !samples.ctts_runs.is_empty() && composition_samples != declared {
+        return Err(Error::invalid(
+            "composition offset runs do not cover every sample",
+        ));
+    }
     Ok(samples)
 }
 
@@ -1204,8 +1306,18 @@ fn chunk_counts(samples: &TrackSamples, stsc_runs: &[(u32, u32, u32)]) -> Result
         {
             run_index += 1;
         }
-        let per_chunk = stsc_runs.get(run_index).map_or(0, |run| run.1);
+        let (per_chunk, description_index) = stsc_runs
+            .get(run_index)
+            .map_or((0, 1), |run| (run.1, run.2));
         let take = u64::from(per_chunk).min(remaining);
+        // The packet API cannot carry a sample-description index, so a chunk
+        // selecting any entry but the first would silently decode with the
+        // wrong codec configuration. Reject it instead.
+        if take > 0 && description_index != 1 {
+            return Err(Error::invalid(
+                "sample-to-chunk selects a sample description other than the first",
+            ));
+        }
         counts.push(u32::try_from(take).unwrap_or(u32::MAX));
         remaining -= take;
         if per_chunk == 0 {
@@ -1339,67 +1451,63 @@ fn parse_ilst_data(body: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
 }
 
 fn parse_chpl(body: &[u8]) -> Vec<ChplEntry> {
-    // Nero `chpl`: version 1 stores starts in 100 ns units, a u8 entry count
-    // and no duration. Version 0 used the movie timescale with a u32 count and
-    // a u32 duration per entry.
+    // Nero `chpl`: version 1 adds a reserved word after version/flags, then a
+    // u8 entry count. Each entry is a start in 100 ns units (u64), a u8 title
+    // length and the title; no duration is stored. The entry layout is shared
+    // by both versions.
     const HUNDRED_NS_TIMESCALE: u32 = 10_000_000;
-    let version = body.first().copied().unwrap_or(1);
+    let version = body.first().copied().unwrap_or(0);
     let mut offset = 4_usize;
-    if version == 1 {
+    if version != 0 {
         offset += 4; // reserved
     }
-    let count = if version == 1 {
-        usize::from(body.get(offset).copied().unwrap_or(0))
-    } else {
-        be_u32(body, offset).unwrap_or(0) as usize
-    };
-    offset += if version == 1 { 1 } else { 4 };
+    let count = usize::from(body.get(offset).copied().unwrap_or(0));
+    offset += 1;
     let mut chapters = Vec::new();
     if count > 100_000 {
         return chapters;
     }
     for _ in 0..count {
-        let (start, duration, title, advance) = if version == 1 {
-            let start = be_u64(body, offset).unwrap_or(0);
-            let title_len = body.get(offset + 8).copied().unwrap_or(0) as usize;
-            let title_start = offset + 9;
-            let title_end = title_start.saturating_add(title_len);
-            let title = body
-                .get(title_start..title_end)
-                .map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned());
-            (start, None, title, title_end)
-        } else {
-            let start = u64::from(be_u32(body, offset).unwrap_or(0));
-            let duration = u64::from(be_u32(body, offset + 4).unwrap_or(0));
-            let title_len = body.get(offset + 8).copied().unwrap_or(0) as usize;
-            let title_start = offset + 9;
-            let title_end = title_start.saturating_add(title_len);
-            let title = body
-                .get(title_start..title_end)
-                .map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned());
-            (start, Some(duration), title, title_end)
-        };
-        if advance > body.len() {
+        let start = be_u64(body, offset).unwrap_or(0);
+        let title_len = body.get(offset + 8).copied().unwrap_or(0) as usize;
+        let title_start = offset + 9;
+        let title_end = title_start.saturating_add(title_len);
+        let title = body
+            .get(title_start..title_end)
+            .map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        if title_end > body.len() {
             break;
         }
-        let timescale = if version == 1 {
-            HUNDRED_NS_TIMESCALE
-        } else {
-            0
-        };
-        chapters.push((start, duration, title, timescale));
-        offset = advance;
+        chapters.push((start, None, title, HUNDRED_NS_TIMESCALE));
+        offset = title_end;
     }
     chapters
 }
 
 fn chapter_text_title(data: &[u8]) -> Option<String> {
-    let len = be_u16(data, 0)? as usize;
+    let len = usize::from(be_u16(data, 0)?);
     let end = len.checked_add(2)?;
-    let text = data.get(2..end.min(data.len()))?;
-    let text = String::from_utf8_lossy(text)
-        .trim_end_matches(['\0', '\r', '\n'])
-        .to_owned();
-    let text = text.lines().next().unwrap_or("").to_owned();
-    (!text.is_empty()).then_some(text)
+    let raw = data.get(2..end.min(data.len()))?;
+    // Chapter samples are UTF-8 unless a UTF-16 byte-order mark says
+    // otherwise (QuickTime text tracks use both).
+    let text = match raw {
+        [0xFE, 0xFF, rest @ ..] => decode_utf16(rest, u16::from_be_bytes),
+        [0xFF, 0xFE, rest @ ..] => decode_utf16(rest, u16::from_le_bytes),
+        _ => String::from_utf8_lossy(raw).into_owned(),
+    };
+    let text = text.trim_end_matches(['\0', '\r', '\n']);
+    let text = text.lines().next().unwrap_or("");
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Decodes UTF-16 code units (big- or little-endian) into a `String`,
+/// replacing unpaired surrogates instead of failing.
+fn decode_utf16(bytes: &[u8], decode: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| decode(*pair))
+        .collect();
+    String::from_utf16_lossy(&units)
 }

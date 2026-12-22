@@ -82,9 +82,14 @@ pub(crate) fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&u32::try_from(total).unwrap_or(u32::MAX).to_be_bytes());
         out.extend_from_slice(kind);
     } else {
+        // 64-bit size form: the header is `size(4) + type(4) + largesize(8)`,
+        // so the declared size must cover 16 header bytes, not 8. Using
+        // `total` here would make a reader treat the last 8 payload bytes as
+        // the next box.
+        let large = body.len().saturating_add(16);
         out.extend_from_slice(&1_u32.to_be_bytes());
         out.extend_from_slice(kind);
-        out.extend_from_slice(&u64::try_from(total).unwrap_or(u64::MAX).to_be_bytes());
+        out.extend_from_slice(&u64::try_from(large).unwrap_or(u64::MAX).to_be_bytes());
     }
     out.extend_from_slice(body);
     out

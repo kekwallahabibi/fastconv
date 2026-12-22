@@ -17,6 +17,10 @@ pub struct StreamCopy {
     timescale: u32,
     exact: bool,
     shift_ticks: i128,
+    /// End of the visible timeline in target ticks when no edit list is
+    /// emitted: the caller may have folded final-packet padding into the
+    /// planned packet durations, and `packet()` must not write past it.
+    end_limit: Option<i128>,
 }
 
 impl StreamCopy {
@@ -35,7 +39,13 @@ impl StreamCopy {
             let entry = track
                 .sample_entry()
                 .ok_or_else(|| Error::invalid("MP4 track has no sample entry"))?;
-            (SampleEntrySpec::Raw(entry.raw.clone()), None)
+            // Keep the source MP4 media timescale: it already represents every
+            // timestamp and edit `media_time` exactly, and a reduced target
+            // timescale would round them (e.g. a 500 ms trim at timescale 1).
+            (
+                SampleEntrySpec::Raw(entry.raw.clone()),
+                Some(source_timebase.den).filter(|value| *value > 0),
+            )
         };
         let (timescale, exact) =
             choose_timescale(track, packets, source_timebase, preferred_timescale);
@@ -59,6 +69,11 @@ impl StreamCopy {
                 .to_ticks_rounded(i128::from(timescale));
             spec.default_duration = u32::try_from(ticks.max(0)).ok().filter(|value| *value > 0);
         }
+        let end_limit = if spec.edit_list.entries.is_empty() {
+            visible_end_ticks(packets, source_timebase, timescale, exact, shift_ticks)
+        } else {
+            None
+        };
         spec.edit_list = edit_list;
         if track.kind == crate::TrackKind::Video {
             spec.display_width = track.display_width;
@@ -87,6 +102,7 @@ impl StreamCopy {
             timescale,
             exact,
             shift_ticks,
+            end_limit,
         })
     }
 
@@ -118,6 +134,19 @@ impl StreamCopy {
             )
             .max(1)
         });
+        // Clamp the final packet to the planned visible end so padding folded
+        // into the planning durations cannot be written back on replay.
+        let duration = match (self.end_limit, duration) {
+            (Some(limit), Some(duration)) => {
+                let end = pts.saturating_add(duration);
+                if end > limit {
+                    Some(limit.saturating_sub(pts).max(1))
+                } else {
+                    Some(duration)
+                }
+            }
+            (_, duration) => duration,
+        };
         Ok(PacketIn {
             data,
             pts: i64::try_from(pts).map_err(|_| Error::invalid("packet PTS overflow"))?,
@@ -134,6 +163,24 @@ impl StreamCopy {
     pub fn chapters(chapters: &[Chapter]) -> Vec<Chapter> {
         chapters.to_vec()
     }
+}
+
+/// Visible end of `packets` in target ticks, or `None` for an empty list.
+fn visible_end_ticks(
+    packets: &[Packet],
+    timebase: Timebase,
+    timescale: u32,
+    exact: bool,
+    shift_ticks: i128,
+) -> Option<i128> {
+    let last = packets.last()?;
+    let num = i128::from(timebase.num.max(1));
+    let den = i128::from(timebase.den.max(1));
+    let end = Seconds::from_ticks(last.pts, num, den)
+        + last.duration.map_or(Seconds::ZERO, |duration| {
+            Seconds::from_unsigned_ticks(duration, num, den)
+        });
+    Some(convert_seconds(end, i128::from(timescale), exact) - shift_ticks)
 }
 
 fn convert_seconds(value: Seconds, target_ticks_per_second: i128, exact: bool) -> i128 {

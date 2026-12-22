@@ -558,7 +558,7 @@ fn build_trak(
     }
     // edts/elst
     if !track.edit_list.entries.is_empty() {
-        let elst = build_elst(&track.edit_list);
+        let elst = build_elst(&track.edit_list, movie_timescale)?;
         let mut edts_body = Vec::new();
         push_box(&mut edts_body, b"elst", &elst);
         push_box(&mut body, b"edts", &edts_body);
@@ -629,12 +629,38 @@ fn hdlr_body(handler: [u8; 4]) -> Vec<u8> {
     body
 }
 
-fn build_elst(list: &EditList) -> Vec<u8> {
-    let version1 = list.entries.iter().any(|entry| {
-        entry.segment_duration > u64::from(u32::MAX)
-            || entry.media_time < i64::from(i32::MIN)
-            || entry.media_time > i64::from(i32::MAX)
-    });
+/// Rescales one edit segment duration from the list's timescale to the
+/// movie timescale the `elst` field is defined in.
+fn elst_segment_ticks(
+    segment_duration: u64,
+    edit_timescale: i128,
+    movie: i128,
+) -> Result<u64, Error> {
+    let ticks =
+        Seconds::from_unsigned_ticks(segment_duration, 1, edit_timescale).to_ticks_rounded(movie);
+    u64::try_from(ticks).map_err(|_| Error::invalid("edit list duration exceeds the movie range"))
+}
+
+fn build_elst(list: &EditList, movie_timescale: u32) -> Result<Vec<u8>, Error> {
+    let edit_timescale = i128::from(list.movie_timescale.max(1));
+    let movie = i128::from(movie_timescale);
+    let mut durations = Vec::new();
+    durations
+        .try_reserve_exact(list.entries.len())
+        .map_err(|_| Error::invalid("edit list allocation failed"))?;
+    for entry in &list.entries {
+        durations.push(elst_segment_ticks(
+            entry.segment_duration,
+            edit_timescale,
+            movie,
+        )?);
+    }
+    let version1 = durations
+        .iter()
+        .any(|duration| *duration > u64::from(u32::MAX))
+        || list.entries.iter().any(|entry| {
+            entry.media_time < i64::from(i32::MIN) || entry.media_time > i64::from(i32::MAX)
+        });
     let mut body = Vec::new();
     body.push(u8::from(version1));
     body.extend_from_slice(&[0; 3]);
@@ -643,16 +669,12 @@ fn build_elst(list: &EditList) -> Vec<u8> {
             .unwrap_or(u32::MAX)
             .to_be_bytes(),
     );
-    for entry in &list.entries {
+    for (entry, duration) in list.entries.iter().zip(durations) {
         if version1 {
-            body.extend_from_slice(&entry.segment_duration.to_be_bytes());
+            body.extend_from_slice(&duration.to_be_bytes());
             body.extend_from_slice(&entry.media_time.to_be_bytes());
         } else {
-            body.extend_from_slice(
-                &u32::try_from(entry.segment_duration)
-                    .unwrap_or(u32::MAX)
-                    .to_be_bytes(),
-            );
+            body.extend_from_slice(&u32::try_from(duration).unwrap_or(u32::MAX).to_be_bytes());
             body.extend_from_slice(
                 &i32::try_from(entry.media_time)
                     .unwrap_or(i32::MAX)
@@ -664,7 +686,7 @@ fn build_elst(list: &EditList) -> Vec<u8> {
         body.extend_from_slice(&rate_int.to_be_bytes());
         body.extend_from_slice(&rate_frac.to_be_bytes());
     }
-    body
+    Ok(body)
 }
 
 fn build_minf(track: &TrackState, final_data_start: u64) -> Result<Vec<u8>, Error> {
@@ -696,19 +718,26 @@ fn build_minf(track: &TrackState, final_data_start: u64) -> Result<Vec<u8>, Erro
     Ok(body)
 }
 
-fn last_sample_duration(track: &TrackState, index: usize) -> Result<u64, Error> {
+/// `stts` delta for sample `index`.
+///
+/// Non-final samples use the adjacent DTS delta: `stts` *is* the decode
+/// timeline, so an explicit duration that disagrees with the supplied DTS
+/// would silently shift every later sample (and the `ctts` offsets that are
+/// relative to the supplied DTS). The final sample keeps its explicit
+/// duration, or the track default when none was supplied.
+fn stts_sample_duration(track: &TrackState, index: usize) -> Result<u64, Error> {
     let sample = &track.samples[index];
-    if let Some(duration) = sample.duration {
-        return Ok(duration.max(1));
-    }
-    if index + 1 < track.samples.len() {
-        let next = track.samples[index + 1].dts;
+    if let Some(next) = track.samples.get(index + 1) {
         let delta = next
+            .dts
             .checked_sub(sample.dts)
             .ok_or_else(|| Error::invalid("sample DTS overflow"))?;
         return u64::try_from(delta)
             .map_err(|_| Error::invalid("sample duration is negative"))
             .map(|value| value.max(1));
+    }
+    if let Some(duration) = sample.duration {
+        return Ok(duration.max(1));
     }
     Ok(u64::from(track.spec.default_duration.unwrap_or(1)).max(1))
 }
@@ -742,7 +771,7 @@ fn build_stbl(track: &TrackState, final_data_start: u64) -> Result<Vec<u8>, Erro
 fn stts_box(track: &TrackState) -> Result<Vec<u8>, Error> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for index in 0..track.samples.len() {
-        let delta = delta_u32(last_sample_duration(track, index)?)?;
+        let delta = delta_u32(stts_sample_duration(track, index)?)?;
         match runs.last_mut() {
             Some(last) if last.1 == delta && last.0 < u32::MAX => last.0 += 1,
             _ => runs.push((1, delta)),
@@ -989,7 +1018,7 @@ fn build_meta(items: &[MetadataItem]) -> Vec<u8> {
 fn known_meta_fourcc(name: &[u8]) -> Option<[u8; 4]> {
     let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
     Some(match upper.as_slice() {
-        b"TITLE" => *b"\xa9too",
+        b"TITLE" => *b"\xa9nam",
         b"ARTIST" => *b"\xa9ART",
         b"ALBUM" => *b"\xa9alb",
         b"DATE" => *b"\xa9day",
@@ -1023,11 +1052,14 @@ fn build_ilst_item(item: &MetadataItem) -> Option<Vec<u8>> {
     data_body.extend_from_slice(&0_u32.to_be_bytes());
     data_body.extend_from_slice(payload);
     let data_box = box_bytes(b"data", &data_body);
-    if key.len() == 4 {
-        let fourcc: [u8; 4] = key.as_slice().try_into().ok()?;
+    // Recognized names win over the raw-fourcc shortcut so a four-byte name
+    // such as `DATE` still resolves to `©day`; unmapped four-byte keys are
+    // written verbatim.
+    if let Some(fourcc) = known_meta_fourcc(key) {
         return Some(box_bytes(&fourcc, &data_box));
     }
-    if let Some(fourcc) = known_meta_fourcc(key) {
+    if key.len() == 4 {
+        let fourcc: [u8; 4] = key.as_slice().try_into().ok()?;
         return Some(box_bytes(&fourcc, &data_box));
     }
     let mut body = Vec::new();
