@@ -22,6 +22,19 @@ fun interface SuiteRowValidator {
         workDir: File,
         isCancelled: () -> Boolean,
     ): List<ValidationCheck>
+
+    /**
+     * Validation for the ffmpeg live side of a row. Defaults to [validate];
+     * the production validator overrides it to read duration through the
+     * ffprobe shipped beside the ffmpeg that ran (speed/transcode rows),
+     * while the fastconv side keeps the platform retriever unchanged.
+     */
+    suspend fun validateFfmpeg(
+        row: SuiteRow,
+        output: File,
+        workDir: File,
+        isCancelled: () -> Boolean,
+    ): List<ValidationCheck> = validate(row, output, workDir, isCancelled)
 }
 
 /**
@@ -68,6 +81,7 @@ class BenchmarkSuiteRunner(
     private val supported: (FastconvPlan) -> Boolean = { true },
     private val source: SuiteSource = SuiteSource.FASTCONV_ONLY,
     private val ffmpegBinaryPath: String? = null,
+    private val ffmpegSource: FfmpegSource? = null,
     private val ffmpegVersionLine: String? = null,
     private val ffmpegUnavailableReason: String? = null,
     private val ffmpegExecutor: SuiteFfmpegExecutor? = null,
@@ -191,6 +205,7 @@ class BenchmarkSuiteRunner(
             ffmpegFailure = ffmpeg.failure,
             ffmpegStderrTail = ffmpeg.stderrTail,
             ffmpegBinaryPath = ffmpeg.binaryPath,
+            ffmpegSource = if (ffmpeg.binaryPath != null) ffmpegSource else null,
             ffmpegVersionLine = if (ffmpeg.binaryPath != null) ffmpegVersionLine else null,
             ffmpegArgv = ffmpeg.argv,
             dispatchKind = fastconv.dispatchKind,
@@ -397,8 +412,7 @@ class BenchmarkSuiteRunner(
             ?: binary?.let { ProcessSuiteFfmpegExecutor }
         if (binary == null || executor == null) {
             val detail = ffmpegUnavailableReason
-                ?: "no usable ffmpeg binary discovered (user-picked, external files, native library, /data/local/tmp, or PATH); " +
-                    "ffmpeg is not bundled with the app"
+                ?: "no usable ffmpeg binary discovered (bundled debug, typed/picked, external files, /data/local/tmp, or PATH)"
             return FfmpegSide(
                 samplesMs = emptyList(),
                 checks = ffmpegUnavailableChecks(detail),
@@ -489,7 +503,7 @@ class BenchmarkSuiteRunner(
         val output = lastOutput
         if (failure == null && output != null) {
             try {
-                checks += validator.validate(row, output, rowDir, isCancelled)
+                checks += validator.validateFfmpeg(row, output, rowDir, isCancelled)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (validationFailure: Exception) {

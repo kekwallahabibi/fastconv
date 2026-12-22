@@ -42,6 +42,13 @@ class FastconvSuiteValidator(
     private val budget: FfiResourceBudget,
     private val decoder: OutputImageDecoder,
     private val probe: MediaProbe,
+    /**
+     * Duration probe for the ffmpeg live side only (the ffprobe shipped
+     * beside the discovered ffmpeg); null reuses the fastconv-side [probe].
+     * The fastconv side always keeps [probe] (MediaMetadataRetriever in the
+     * suite wiring), so product-side regression detection is unchanged.
+     */
+    private val ffmpegProbe: MediaProbe? = null,
 ) : SuiteRowValidator {
 
     override suspend fun validate(
@@ -49,6 +56,24 @@ class FastconvSuiteValidator(
         output: File,
         workDir: File,
         isCancelled: () -> Boolean,
+    ): List<ValidationCheck> = validateImpl(row, output, workDir, isCancelled, probe, ffmpegSide = false)
+
+    override suspend fun validateFfmpeg(
+        row: SuiteRow,
+        output: File,
+        workDir: File,
+        isCancelled: () -> Boolean,
+    ): List<ValidationCheck> = validateImpl(
+        row, output, workDir, isCancelled, ffmpegProbe ?: probe, ffmpegSide = true,
+    )
+
+    private suspend fun validateImpl(
+        row: SuiteRow,
+        output: File,
+        workDir: File,
+        isCancelled: () -> Boolean,
+        durationProbe: MediaProbe,
+        ffmpegSide: Boolean,
     ): List<ValidationCheck> {
         if (row.validation == SuiteValidation.FRAMES_EXTRACTED) {
             return framesChecks(row, output, isCancelled)
@@ -70,7 +95,7 @@ class FastconvSuiteValidator(
         return when (row.validation) {
             SuiteValidation.IMAGE_DECODE_BACK -> checks + imageChecks(row, output, workDir, isCancelled)
             SuiteValidation.AUDIO_DECODE_BACK_WAV -> checks + audioChecks(row, output, workDir, isCancelled)
-            SuiteValidation.VIDEO_PROBE -> checks + videoChecks(row, output, isCancelled)
+            SuiteValidation.VIDEO_PROBE -> checks + videoChecks(row, output, isCancelled, durationProbe, ffmpegSide)
             SuiteValidation.FRAMES_EXTRACTED -> checks
         }
     }
@@ -230,6 +255,8 @@ class FastconvSuiteValidator(
         row: SuiteRow,
         output: File,
         isCancelled: () -> Boolean,
+        durationProbe: MediaProbe,
+        ffmpegSide: Boolean,
     ): List<ValidationCheck> {
         if (isCancelled()) throw CancellationException("suite cancelled")
         val checks = mutableListOf<ValidationCheck>()
@@ -263,14 +290,21 @@ class FastconvSuiteValidator(
             checks += ValidationCheck("fastconv probe", passed = false, detail = detail)
             return checks
         }
-        // Duration is only checked when the platform retriever can read the
-        // container; entries the retriever cannot (some Matroska files)
-        // simply have no duration check instead of a fabricated pass.
-        val probed = probe.probe(output)
+        // Duration is only checked when the side's probe can read the
+        // container; entries it cannot (some Matroska files under the
+        // retriever) simply have no duration check instead of a fabricated
+        // pass. The fastconv side reads through the platform retriever; the
+        // ffmpeg live side reads through the ffprobe shipped beside the
+        // ffmpeg that ran, against its own expectation where container
+        // timestamp semantics legitimately differ (see SuiteRow).
+        val probed = durationProbe.probe(output)
         val durationMs = probed.durationMs
         if (durationMs != null) {
-            val expectedDurationMs = row.expectedDurationMs
-                ?: (BenchmarkFixtures.FRAME_COUNT * 1000L / BenchmarkFixtures.FRAME_FPS.toLong())
+            val expectedDurationMs = if (ffmpegSide) {
+                row.ffmpegExpectedDurationMs ?: row.expectedDurationMs
+            } else {
+                row.expectedDurationMs
+            } ?: (BenchmarkFixtures.FRAME_COUNT * 1000L / BenchmarkFixtures.FRAME_FPS.toLong())
             val toleranceMs = max(BenchmarkValidator.MIN_DURATION_TOLERANCE_MS, expectedDurationMs / 10)
             checks += ValidationCheck(
                 "duration (${probed.label})",

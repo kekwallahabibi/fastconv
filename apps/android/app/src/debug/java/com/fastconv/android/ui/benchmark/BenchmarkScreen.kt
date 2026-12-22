@@ -114,8 +114,9 @@ fun BenchmarkScreenContent(
  * grouped per row, fastconv first) and renders per-row fastconv median,
  * live ffmpeg median when it ran, stored ffmpeg reference, the live
  * speedup (both-complete only) or the stored-reference ratio (labelled,
- * live absent only) and validation. ffmpeg is not bundled with the app:
- * live rows need a user-supplied binary from the ffmpeg section below.
+ * live absent only) and validation. Debug builds may bundle ffmpeg (see
+ * the ffmpeg section below); live rows need a binary from discovery, and
+ * every row is labelled bundled or user-supplied.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

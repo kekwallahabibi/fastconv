@@ -463,9 +463,11 @@ class BenchmarkViewModel(
     /**
      * One-click suite: generates every fixture on device, then runs all
      * [BenchmarkSuite] rows sequentially for the selected [SuiteSource].
-     * The live ffmpeg side (when selected) runs a user-supplied binary -
-     * ffmpeg is NOT bundled with the app - through the same discovery as
-     * the single-preset runs, on the same generated inputs. Stored desktop
+     * The live ffmpeg side (when selected) runs the discovered ffmpeg:
+     * the bundled debug binary when this debug build staged one, otherwise
+     * a user-supplied one (release builds never bundle ffmpeg and have no
+     * benchmark menu). Discovery is the same as the single-preset runs, on
+     * the same generated inputs. Stored desktop
      * references stay visible as their own labelled column in every mode.
      * Shares the [running] lock and the cancel flag with the single-preset
      * run, so the two can never overlap.
@@ -709,7 +711,7 @@ class BenchmarkViewModel(
                 if (primary != null) {
                     "no usable ffmpeg binary: ${primary.path} [${primary.source}]: ${primary.detail}"
                 } else {
-                    "no usable ffmpeg binary discovered; ffmpeg is not bundled with the app"
+                    "no usable ffmpeg binary discovered; none bundled in this build and no user-supplied binary usable"
                 }
             }
             else -> null
@@ -744,10 +746,15 @@ class BenchmarkViewModel(
                 budget = budget,
                 decoder = OutputImageDecoder(ffmpeg = null, scratchDir = suiteDir),
                 probe = MediaProbe(ffprobe = null),
+                // The ffprobe beside the accepted (identity-verified) ffmpeg
+                // validates the ffmpeg live side's durations; the fastconv
+                // side keeps the retriever probe above, unchanged.
+                ffmpegProbe = ffmpegLookup.ffprobe?.let { MediaProbe(it) },
             ),
             supported = supported,
             source = suiteSource,
             ffmpegBinaryPath = ffmpegTool?.path,
+            ffmpegSource = ffmpegTool?.source,
             ffmpegVersionLine = ffmpegVersionLine,
             ffmpegUnavailableReason = ffmpegUnavailableReason,
             // Re-checked before every repeat, outside the timed section: a binary
@@ -809,7 +816,13 @@ class BenchmarkViewModel(
             "app      : ${context.packageName} ${BuildConfig.VERSION_NAME} (debug)",
             "run dir  : ${suiteDir.absolutePath}",
             "mode     : one-click suite, source=${suiteSource.reportLabel()} (per row: fastconv repeats, then live ffmpeg repeats when selected; rows sequential)",
-            "ffmpeg   : NOT bundled with the app; live rows need a user-supplied binary",
+            if (ffmpegTool == null) {
+                "ffmpeg   : not bundled in this build (release builds never bundle ffmpeg); live rows need a user-supplied binary"
+            } else if (ffmpegTool.source == FfmpegSource.BUNDLED_LIB) {
+                "ffmpeg   : ${ffmpegProvenanceLabel(ffmpegTool.source, ffmpegVersionLine)}"
+            } else {
+                "ffmpeg   : user-supplied (${sourceLabel(ffmpegTool.source)})"
+            },
             if (ffmpegTool != null) {
                 "ffmpeg at: ${ffmpegTool.path} [${sourceLabel(ffmpegTool.source)}] version: ${ffmpegVersionLine ?: "unavailable"}"
             } else if (suiteSource.includesFfmpeg) {
@@ -831,8 +844,11 @@ class BenchmarkViewModel(
                     "no live ffmpeg median exists for the row.",
             )
             if (suiteSource.includesFfmpeg) {
+                val provenance = ffmpegTool?.let {
+                    ffmpegProvenanceLabel(it.source, ffmpegVersionLine)
+                } ?: "none found"
                 add(
-                    "Live ffmpeg rows run the user-supplied binary ${ffmpegTool?.path ?: "(none found)"} " +
+                    "Live ffmpeg rows run the $provenance binary ${ffmpegTool?.path ?: "(none found)"} " +
                         "on the same generated inputs as the fastconv rows (median of 3, per-run timeout " +
                         "${FfmpegProcess.DEFAULT_TIMEOUT_MS / 1000} s, bounded captured output); the live speedup " +
                         "is reported only when both sides completed all repeats.",
@@ -841,7 +857,11 @@ class BenchmarkViewModel(
                     add("Both mode order per row: fastconv repeats and validation first, then ffmpeg repeats and validation; rows run sequentially.")
                 }
             }
-            add("ffmpeg is not bundled with the app; without a user-supplied binary the live ffmpeg side fails per row with the discovery verdict.")
+            if (ffmpegTool?.source == FfmpegSource.BUNDLED_LIB) {
+                add("The live ffmpeg binary is the bundled debug build (staged by scripts/build-debug-ffmpeg.sh); release builds never bundle ffmpeg.")
+            } else {
+                add("No bundled ffmpeg ran in this build (release builds never bundle ffmpeg); without a user-supplied binary the live ffmpeg side fails per row with the discovery verdict.")
+            }
             add("Decode-back validation runs through fastconv FFI after the timed repeats and is not timed.")
             add(
                 "Video duration is checked only when MediaMetadataRetriever can read the container; " +
@@ -1007,9 +1027,10 @@ class BenchmarkViewModel(
 
         // Audio+video clip for the extraction rows. fastconv has no
         // audio+video muxing entry for a silent stacked clip, so this
-        // fixture is generated with the user-supplied ffmpeg when present;
-        // without one the extraction rows fail with this concrete setup
-        // reason instead of a fabricated clip.
+        // fixture is generated with the discovered ffmpeg (bundled debug
+        // build or user-supplied) when present; without one the extraction
+        // rows fail with this concrete setup reason instead of a
+        // fabricated clip.
         if (ffmpegTool != null) {
             prepare(SuiteInput.AV_CLIP) {
                 val clip = File(fixturesDir, "av-clip.mp4")
@@ -1045,7 +1066,7 @@ class BenchmarkViewModel(
             }
         } else {
             failures[SuiteInput.AV_CLIP] =
-                "audio+video fixture needs a user-supplied ffmpeg binary (none found); ffmpeg is not bundled"
+                "audio+video fixture needs an ffmpeg binary (none found); no bundled debug ffmpeg and no user-supplied binary"
         }
 
         val multiInputs = buildMap {
@@ -1199,7 +1220,7 @@ class BenchmarkViewModel(
     private fun sourceLabel(source: FfmpegSource): String = when (source) {
         FfmpegSource.USER_INPUT -> "typed/picked path"
         FfmpegSource.EXTERNAL_FILES -> "app external files"
-        FfmpegSource.BUNDLED_LIB -> "bundled native library"
+        FfmpegSource.BUNDLED_LIB -> "bundled (debug build)"
         FfmpegSource.TMP -> "/data/local/tmp"
         FfmpegSource.PATH_LOOKUP -> "PATH lookup"
     }

@@ -11,6 +11,24 @@ import org.junit.Test
 class BenchmarkSuiteTest {
 
     @Test
+    fun speed2xRowPinsSeparateFfmpegSideDurationExpectation() {
+        // Measured on device (bundled ffmpeg 9.1) and reproduced with
+        // desktop ffmpeg 6.1.1: setpts=PTS/2 timestamps are requantized by
+        // ffmpeg's CFR vsync onto the fixture's 2 fps grid, so the ffmpeg
+        // output container stays 1500 ms (ffprobe format duration) while
+        // the fastconv side must still halve to 750 ms.
+        val row = BenchmarkSuite.byId("video_speed_2x_transcode")!!
+        assertEquals(750L, row.expectedDurationMs)
+        assertEquals(1500L, row.ffmpegExpectedDurationMs)
+        // Every other row keeps one shared expectation for both sides.
+        assertTrue(
+            BenchmarkSuite.all
+                .filter { it.id != "video_speed_2x_transcode" }
+                .all { it.ffmpegExpectedDurationMs == null },
+        )
+    }
+
+    @Test
     fun catalogCoversRequiredWorkloadClassesInOrder() {
         val rows = BenchmarkSuite.all
         assertEquals(28, rows.size)

@@ -77,6 +77,18 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
+      - name: Cache bundled debug ffmpeg build
+        # assembleDebug stages the newest static ffmpeg (scripts/
+        # build-debug-ffmpeg.sh); the cache holds downloads, sources and
+        # per-ABI build trees keyed by the script's pinned recipes. The
+        # script still resolves + GPG-verifies the newest release each run.
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/fastconv-android-ffmpeg
+          key: ffmpeg-bundle-${{ hashFiles('apps/android/scripts/build-debug-ffmpeg.sh') }}
+          restore-keys: |
+            ffmpeg-bundle-
+
       - name: Unit tests, lint and debug APK
         working-directory: apps/android
         run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon --stacktrace

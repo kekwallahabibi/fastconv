@@ -282,6 +282,45 @@ class BenchmarkSuiteFfmpegTest {
     }
 
     @Test
+    fun ffmpegSideValidationRoutesThroughValidateFfmpeg() = runTest {
+        val dir = tempDir()
+        val events = Events()
+        val routingValidator = object : SuiteRowValidator {
+            override suspend fun validate(
+                row: SuiteRow,
+                output: File,
+                workDir: File,
+                isCancelled: () -> Boolean,
+            ): List<ValidationCheck> =
+                listOf(ValidationCheck("fastconv-side validation", passed = true))
+
+            override suspend fun validateFfmpeg(
+                row: SuiteRow,
+                output: File,
+                workDir: File,
+                isCancelled: () -> Boolean,
+            ): List<ValidationCheck> =
+                listOf(ValidationCheck("ffmpeg-side validation", passed = true))
+        }
+        val engine = RecordingEngine(events)
+        val suiteRunner = BenchmarkSuiteRunner(
+            engine = engine,
+            budget = engine.deviceResourceBudget(),
+            validator = routingValidator,
+            clock = StepClock(),
+            source = SuiteSource.BOTH,
+            ffmpegBinaryPath = "/data/local/tmp/ffmpeg",
+            ffmpegVersionLine = "ffmpeg version 6.1.1",
+            ffmpegExecutor = FakeExecutor(events),
+            factoryCapabilities = capabilities(),
+        )
+        val results = suiteRunner.runAll(dir, events)
+        assertTrue(results.all { it.passed })
+        assertTrue(results.all { it.checks.any { check -> check.label == "fastconv-side validation" } })
+        assertTrue(results.all { it.ffmpegChecks.any { check -> check.label == "ffmpeg-side validation" } })
+    }
+
+    @Test
     fun ffmpegTimeoutFailsOnlyTheFfmpegSideAndSuiteContinues() = runTest {
         val dir = tempDir()
         val events = Events()
@@ -469,6 +508,7 @@ class BenchmarkSuiteFfmpegTest {
             ffmpegSamplesMs = listOf(20.0, 22.0, 24.0),
             ffmpegChecks = listOf(ValidationCheck("ffmpeg exit code 0", passed = true)),
             ffmpegBinaryPath = "/data/local/tmp/ffmpeg",
+            ffmpegSource = FfmpegSource.TMP,
             ffmpegVersionLine = "ffmpeg version 6.1.1",
             ffmpegArgv = listOf("-i", "in.mp4", "out.mp4"),
             dispatchKind = "transcode_video",
@@ -496,7 +536,10 @@ class BenchmarkSuiteFfmpegTest {
         assertNull(storedOnly.liveSpeedup)
 
         val text = BenchmarkSuiteReport.formatText(
-            headerLines = listOf("device   : test", "ffmpeg   : NOT bundled with the app"),
+            headerLines = listOf(
+                "device   : test",
+                "ffmpeg   : not bundled in this build (release builds never bundle ffmpeg); live rows need a user-supplied binary",
+            ),
             results = listOf(liveResult, storedOnly),
             references = references,
             summaryLine = "summary      : 1 passed, 1 failed of 2 rows",
@@ -506,7 +549,8 @@ class BenchmarkSuiteFfmpegTest {
         assertTrue(text.contains("transcode_video"))
         assertTrue(text.contains("live speedup"))
         assertTrue(text.contains("stored-reference ratio"))
-        assertTrue(text.contains("NOT bundled with the app"))
+        assertTrue(text.contains("labelled per row as bundled (debug build, ffmpeg <version>) or user-supplied"))
+        assertTrue(text.contains("- ffmpeg binary (user-supplied): /data/local/tmp/ffmpeg"))
 
         val json = BenchmarkSuiteReport.formatJson(
             headerLines = listOf("device   : test"),
@@ -518,6 +562,7 @@ class BenchmarkSuiteFfmpegTest {
         assertEquals(2.2, first["liveSpeedup"] as Double, 0.000_1)
         assertEquals(false, first["storedReferenceUsedForRatio"])
         assertEquals("transcode_video", first["dispatchKind"])
+        assertEquals("TMP", (first["ffmpegLive"] as Map<*, *>)["binarySource"])
         val live = first["ffmpegLive"] as Map<*, *>
         assertEquals("/data/local/tmp/ffmpeg", live["binaryPath"])
         assertNotNull(live["argv"])

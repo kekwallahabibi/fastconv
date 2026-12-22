@@ -9,8 +9,9 @@ import java.util.Locale
 /**
  * Which generated on-device fixture feeds a suite row. All are built in-app;
  * no user file is involved. The live ffmpeg side (see [SuiteSource]) is the
- * only path that needs a user-supplied binary, and [AV_CLIP] additionally
- * needs one at fixture-generation time.
+ * only path that needs an ffmpeg binary (bundled debug build or
+ * user-supplied), and [AV_CLIP] additionally needs one at
+ * fixture-generation time.
  */
 enum class SuiteInput { PNG_IMAGE, JPEG_IMAGE, WAV_AUDIO, VIDEO_CLIP, FRAMES, AV_CLIP }
 
@@ -66,6 +67,13 @@ data class SuiteRow(
     val extractFrames: Boolean = false,
     /** Expected output duration override for speed/tempo rows; null keeps the fixture duration. */
     val expectedDurationMs: Long? = null,
+    /**
+     * Expected output duration for the ffmpeg live side only, when ffmpeg's
+     * container timestamps legitimately differ from [expectedDurationMs]
+     * (see the video_speed_2x_transcode row for the measured RCA). Null
+     * keeps [expectedDurationMs] for both sides.
+     */
+    val ffmpegExpectedDurationMs: Long? = null,
 ) {
     /** Dispatch path label shown in UI/reports: how this row reaches the engine. */
     val dispatchLabel: String = when {
@@ -101,8 +109,14 @@ data class SuiteRowResult(
     val ffmpegFailure: String? = null,
     /** Bounded tail of ffmpeg's merged output for a failed live run. */
     val ffmpegStderrTail: String? = null,
-    /** User-supplied binary that ran live; null when no live ffmpeg ran. */
+    /** Binary that ran live (bundled debug or user-supplied); null when no live ffmpeg ran. */
     val ffmpegBinaryPath: String? = null,
+    /**
+     * Where [ffmpegBinaryPath] came from, for the provenance label in the
+     * report; null when no live ffmpeg ran. The runner sets it from the
+     * discovery tool, so a bundled debug binary is never mislabelled.
+     */
+    val ffmpegSource: FfmpegSource? = null,
     /**
      * First `ffmpeg version ...` line from the discovery probe of the binary
      * that then ran live; null when no live ffmpeg invocation happened. This
@@ -320,6 +334,14 @@ object BenchmarkSuite {
             ),
             factoryFormat = "mp4",
             expectedDurationMs = 750L,
+            // ffmpeg-side expectation only (measured on device, bundled
+            // ffmpeg 9.1, and reproduced with desktop ffmpeg 6.1.1): the
+            // setpts=PTS/2 timestamps (0/0.25/0.5 s) are requantized by
+            // ffmpeg's default CFR vsync onto the fixture's 2 fps output
+            // grid, yielding presentation timestamps 0/0.5/1.0 s and a
+            // 1.5 s container duration (ffprobe format=duration 1.500000).
+            // The fastconv side keeps the 750 ms expectation above.
+            ffmpegExpectedDurationMs = 1500L,
         ),
         SuiteRow(
             // Unity-speed control: the text is non-blank, so the factory still
@@ -697,7 +719,13 @@ object BenchmarkSuiteReport {
                 } else {
                     appendLine("- ffmpeg live: n/a (no complete live run)")
                 }
-                result.ffmpegBinaryPath?.let { appendLine("- ffmpeg binary (user-supplied, not bundled): $it") }
+                result.ffmpegBinaryPath?.let { path ->
+                    val provenance = ffmpegProvenanceLabel(
+                        result.ffmpegSource ?: FfmpegSource.USER_INPUT,
+                        result.ffmpegVersionLine,
+                    )
+                    appendLine("- ffmpeg binary ($provenance): $path")
+                }
                 result.ffmpegVersionLine?.let { appendLine("- ffmpeg version: $it") }
                 if (result.ffmpegArgv.isNotEmpty()) {
                     appendLine("- ffmpeg argv: ${result.ffmpegArgv.joinToString(" ")}")
@@ -803,6 +831,7 @@ object BenchmarkSuiteReport {
             appendLine("        \"runs\": ${result.ffmpegSamplesMs.size},")
             appendLine("        \"outputBytes\": ${result.ffmpegOutputBytes?.toString() ?: "null"},")
             appendLine("        \"binaryPath\": ${quoted(result.ffmpegBinaryPath)},")
+            appendLine("        \"binarySource\": ${quoted(result.ffmpegSource?.name)},")
             appendLine("        \"versionLine\": ${quoted(result.ffmpegVersionLine)},")
             appendLine("        \"failure\": ${quoted(result.ffmpegFailure)},")
             appendLine("        \"argv\": [${result.ffmpegArgv.joinToString(", ") { quoted(it) } }],")
@@ -849,11 +878,11 @@ object BenchmarkSuiteReport {
     private fun StringBuilder.appendReferenceProvenance(provenance: BenchmarkReferenceProvenance?) {
         if (provenance == null) {
             appendLine("ffmpeg reference: unavailable (stored reference asset missing or unparsable)")
-            appendLine("ffmpeg live    : only with a user-supplied binary; ffmpeg is NOT bundled with the app")
+            appendLine("ffmpeg live    : labelled per row as bundled (debug build, ffmpeg <version>) or user-supplied; release builds never bundle ffmpeg")
             return
         }
         appendLine("ffmpeg reference: stored desktop medians (see provenance below)")
-        appendLine("ffmpeg live    : only with a user-supplied binary; ffmpeg is NOT bundled with the app")
+        appendLine("ffmpeg live    : labelled per row as bundled (debug build, ffmpeg <version>) or user-supplied; release builds never bundle ffmpeg")
         appendLine("reference host : ${provenance.host}")
         appendLine("reference ffmpeg: ${provenance.ffmpegVersion}")
         appendLine("reference source: ${provenance.source}")

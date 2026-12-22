@@ -16,6 +16,31 @@ import kotlinx.coroutines.withContext
 /** Where a located tool came from; every hit is labelled in the UI and report. */
 enum class FfmpegSource { USER_INPUT, EXTERNAL_FILES, BUNDLED_LIB, TMP, PATH_LOOKUP }
 
+/** Version token ("n9.1") from a full "ffmpeg version ..." line, or null. */
+fun ffmpegVersionToken(versionLine: String?): String? {
+    if (versionLine == null || !versionLine.contains(FfmpegDetection.VERSION_MARKER)) return null
+    return versionLine.substringAfter("ffmpeg version ")
+        .substringBefore(' ')
+        .trim()
+        .takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Provenance label shared by the report text (the UI has localized
+ * equivalents): a bundled binary is named with the version its probe
+ * actually printed, every other source is a user-supplied binary. Release
+ * builds never reach this code (it lives in `src/debug`) and never bundle
+ * ffmpeg; reports state that separately instead of labelling a binary.
+ */
+fun ffmpegProvenanceLabel(source: FfmpegSource, versionLine: String?): String = when (source) {
+    FfmpegSource.BUNDLED_LIB -> {
+        val token = ffmpegVersionToken(versionLine)
+        if (token != null) "bundled (debug build, ffmpeg $token)" else "bundled (debug build)"
+    }
+    FfmpegSource.USER_INPUT, FfmpegSource.EXTERNAL_FILES,
+    FfmpegSource.TMP, FfmpegSource.PATH_LOOKUP -> "user-supplied"
+}
+
 /** A located executable plus its provenance. */
 data class FfmpegTool(
     val path: String,
@@ -374,19 +399,23 @@ class BenchmarkToolException(message: String, cause: Throwable? = null) : Except
 
 /**
  * Documented ffmpeg search order, first valid hit wins:
- * (a) the user-supplied path (typed, or picked through the SAF picker and
- * persisted), (b) `ffmpeg` in the app external files directory, (c) a
- * bundled debug binary in the app's native library directory
- * (`jniLibs/<abi>/libffmpeg.so`), (d) `/data/local/tmp/ffmpeg`, (e) a
- * `ffmpeg` found by scanning the process `PATH`.
+ * (a) the bundled debug binary in the app's native library directory
+ * (`jniLibs/<abi>/libffmpeg.so`, staged by `scripts/build-debug-ffmpeg.sh`
+ * for debug builds only), (b) the user-supplied path (typed, or picked
+ * through the SAF picker and persisted), (c) `ffmpeg` in the app external
+ * files directory, (d) `/data/local/tmp/ffmpeg`, (e) a `ffmpeg` found by
+ * scanning the process `PATH`.
  *
- * ffmpeg is NOT bundled with the app in any variant; every candidate is a
- * user-supplied binary and the row/report labels say so. Only the native
- * library directory is guaranteed executable by the app on API 29+ (W^X,
- * R-ANDROID-06): an external-files or picked binary may be rejected by the
- * exec-bit/ELF/`-version` probes below and then surfaces as a concrete
- * per-candidate verdict instead of a silent skip. Pure so the order is
- * unit-tested.
+ * This code lives in `src/debug`, so release builds contain no benchmark
+ * menu and never bundle ffmpeg: there the bundled candidate simply does not
+ * exist and only user-supplied discovery remains. In a debug build built
+ * with `-PfastconvBundleFfmpeg=false` the staged file is absent too and the
+ * bundled candidate is recorded as not found instead of silently winning.
+ * Only the native library directory is guaranteed executable by the app on
+ * API 29+ (W^X, R-ANDROID-06): an external-files or picked binary may be
+ * rejected by the exec-bit/ELF/`-version` probes below and then surfaces as
+ * a concrete per-candidate verdict instead of a silent skip. Pure so the
+ * order is unit-tested.
  */
 object FfmpegSearchOrder {
     const val TMP_FFMPEG: String = "/data/local/tmp/ffmpeg"
@@ -404,9 +433,9 @@ object FfmpegSearchOrder {
         externalFilesPath: String? = null,
         pathFfmpegPath: String? = null,
     ): List<FfmpegCandidate> = listOfNotNull(
+        nativeLibPath?.let { FfmpegCandidate(it, FfmpegSource.BUNDLED_LIB) },
         userPath?.trim()?.takeIf { it.isNotEmpty() }?.let { FfmpegCandidate(it, FfmpegSource.USER_INPUT) },
         externalFilesPath?.takeIf { it.isNotBlank() }?.let { FfmpegCandidate(it, FfmpegSource.EXTERNAL_FILES) },
-        nativeLibPath?.let { FfmpegCandidate(it, FfmpegSource.BUNDLED_LIB) },
         FfmpegCandidate(tmpPath, FfmpegSource.TMP),
         pathFfmpegPath?.takeIf { it.isNotBlank() }?.let { FfmpegCandidate(it, FfmpegSource.PATH_LOOKUP) },
     )

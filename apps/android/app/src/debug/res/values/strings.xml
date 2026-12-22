@@ -61,11 +61,11 @@
     <string name="benchmark_ffmpeg_found">Found: %1$s</string>
     <string name="benchmark_ffmpeg_source">Source: %1$s</string>
     <string name="benchmark_ffmpeg_source_user">typed/picked path</string>
-    <string name="benchmark_ffmpeg_source_bundled">bundled native library</string>
+    <string name="benchmark_ffmpeg_source_bundled">bundled (debug build)</string>
     <string name="benchmark_ffmpeg_source_tmp">/data/local/tmp</string>
     <string name="benchmark_ffmpeg_missing_title">ffmpeg not found</string>
     <string name="benchmark_ffmpeg_invalid_title">ffmpeg not usable</string>
-    <string name="benchmark_ffmpeg_missing_body">The ffmpeg contender and the video fixture need an ffmpeg binary. Install one of these ways:\n\n1. Type its absolute path in the field above.\n2. Bundle it as app/src/debug/jniLibs/&lt;abi&gt;/libffmpeg.so (never commit the binary) and rebuild: the debug manifest extracts native libraries into the app\'s native library directory, the only app-owned place Android 10+ lets the app execute.\n3. adb push ffmpeg /data/local/tmp/ffmpeg, then adb shell chmod 755 /data/local/tmp/ffmpeg (only if the device permits executing from there).\n\nRun stays disabled in comparison mode until a binary is found. Nothing is skipped silently.</string>
+    <string name="benchmark_ffmpeg_missing_body">The ffmpeg contender and the video fixture need an ffmpeg binary. Install one of these ways:\n\n1. Rebuild the debug variant: it stages the newest upstream ffmpeg automatically (scripts/build-debug-ffmpeg.sh; opt out with -PfastconvBundleFfmpeg=false).\n2. Type its absolute path in the field above.\n3. Bundle it manually as app/src/debug/jniLibs/&lt;abi&gt;/libffmpeg.so (never commit the binary) and rebuild: the debug manifest extracts native libraries into the app\'s native library directory, the only app-owned place Android 10+ lets the app execute.\n4. adb push ffmpeg /data/local/tmp/ffmpeg, then adb shell chmod 755 /data/local/tmp/ffmpeg (only if the device permits executing from there).\n\nRun stays disabled in comparison mode until a binary is found. Nothing is skipped silently.</string>
     <string name="benchmark_ffmpeg_instructions">Detection checks the file, the exec bit, the ELF ABI against this device and runs ffmpeg -version. adb push a static Android ffmpeg build for this device ABI and chmod 755 it (for example /data/local/tmp/ffmpeg), or bundle jniLibs/&lt;abi&gt;/libffmpeg.so and rebuild. On API 29+ the app cannot execute files from its own data directory: the native library directory and (if permitted) /data/local/tmp are the options.</string>
     <string name="benchmark_ffmpeg_state_valid">Valid</string>
     <string name="benchmark_ffmpeg_state_not_found">Not found</string>
@@ -136,7 +136,7 @@
     <!-- One-click suite -->
     <string name="benchmark_suite_title">All features — one-click suite</string>
     <string name="benchmark_suite_intro">Runs every feature row one after another on this device and validates each output. Median of 3 timed runs per row.</string>
-    <string name="benchmark_suite_note_no_ffmpeg">ffmpeg is NOT bundled with the app. Live ffmpeg rows run only with a user-supplied binary (picked, external files, native library, /data/local/tmp, or PATH — see the ffmpeg section). Without one, the ffmpeg side fails per row with the concrete reason. Stored ffmpeg medians below were measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
+    <string name="benchmark_suite_note_no_ffmpeg">Live ffmpeg rows run the bundled debug ffmpeg when this build staged one (labelled per row with its version), otherwise a user-supplied binary (picked, external files, /data/local/tmp, or PATH — see the ffmpeg section). Release builds never bundle ffmpeg. Without any binary, the ffmpeg side fails per row with the concrete reason. Stored ffmpeg medians below were measured on SCHWARZBAER2 (ffmpeg n9.1).</string>
     <string name="benchmark_suite_note_reference">References are desktop times for the named desktop workload; the on-device fixtures are smaller, so ref/device is a scale indicator, not a same-work speedup. Rows without a canonical reference show “no reference”.</string>
     <string name="benchmark_suite_source_label">Suite source (Both runs fastconv, then live ffmpeg, per row)</string>
     <string name="benchmark_suite_source_both">Both</string>
