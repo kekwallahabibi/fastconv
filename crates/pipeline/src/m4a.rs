@@ -53,11 +53,12 @@ type AlacShard = (Vec<(Vec<u8>, u32)>, u32, Vec<u8>);
 /// bounds check and copy for every shard.
 #[cfg(feature = "audio-alac")]
 fn encode_alac_shard(
+    path: &Path,
     shard: &[u8],
     channels: usize,
     sample_rate: f64,
     chunk_samples: usize,
-) -> AlacShard {
+) -> Result<AlacShard, PipelineError> {
     let ch_u32 = u32::try_from(channels).unwrap_or(u32::MAX);
     let output_fmt =
         fc_alac::FormatDescription::alac(sample_rate, fc_alac::DEFAULT_FRAMES_PER_PACKET, ch_u32);
@@ -69,11 +70,19 @@ fn encode_alac_shard(
     let mut packets = Vec::with_capacity(shard.len().div_ceil(chunk_bytes));
     for chunk in shard.chunks(chunk_bytes) {
         let written = encoder.encode(&input_fmt, chunk, &mut out_buf);
+        // A non-empty chunk always yields a packet: 0 means the encoder
+        // rejected the format or could not fit the packet in `max_packet_size`.
+        if written == 0 && !chunk.is_empty() {
+            return Err(PipelineError::EncodeFailed {
+                path: path.to_path_buf(),
+                reason: "ALAC encoder rejected a non-empty PCM chunk".to_owned(),
+            });
+        }
         max_frame_bytes = max_frame_bytes.max(u32::try_from(written).unwrap_or(u32::MAX));
         let frames = u32::try_from(chunk.len() / 2 / channels.max(1)).unwrap_or(u32::MAX);
         packets.push((out_buf[..written].to_vec(), frames));
     }
-    (packets, max_frame_bytes, encoder.magic_cookie())
+    Ok((packets, max_frame_bytes, encoder.magic_cookie()))
 }
 
 /// Writes one audio track of packets into any seekable sink. Keeping this in one
@@ -402,12 +411,12 @@ pub(crate) fn encode_alac_m4a_le_bytes(
             handles.push((
                 slot,
                 scope.spawn(move || {
-                    encode_alac_shard(shard, channels, sample_rate_f64, chunk_samples)
+                    encode_alac_shard(path, shard, channels, sample_rate_f64, chunk_samples)
                 }),
             ));
         }
         for (slot, handle) in handles {
-            *slot = Some(handle.join().map_err(|_| PipelineError::WorkerPanicked)?);
+            *slot = Some(handle.join().map_err(|_| PipelineError::WorkerPanicked)??);
         }
         Ok(())
     })?;
@@ -495,6 +504,19 @@ mod tests {
     #[test]
     fn rejects_short_alac_cookie() {
         assert!(build_alac_sample_entry(2, 48_000, &[0_u8; 23]).is_err());
+    }
+
+    #[test]
+    fn alac_sample_entry_forwards_channel_layout() {
+        let mut cookie = vec![0_u8; 24];
+        cookie.extend_from_slice(&24_u32.to_be_bytes());
+        cookie.extend_from_slice(b"chan");
+        cookie.extend_from_slice(&[0_u8; 16]);
+        let entry = build_alac_sample_entry(6, 48_000, &cookie).unwrap_or_default();
+        assert_eq!(&entry[..4], &96_u32.to_be_bytes());
+        assert_eq!(entry.len(), 96);
+        assert_eq!(&entry[72..76], &24_u32.to_be_bytes());
+        assert_eq!(&entry[76..80], b"chan");
     }
 
     #[test]
@@ -688,6 +710,39 @@ mod tests {
         let path = dir.join("out.m4a");
         let samples = tone(fc_alac::DEFAULT_FRAME_SIZE + 13, 1);
         encode_alac_m4a(&path, 48_000, 1, &samples, 1)?;
+        assert_eq!(decode_alac(&path)?, samples);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn alac_roundtrip_covers_every_channel_layout() -> Result<(), PipelineError> {
+        for channels in 1..=8 {
+            let dir = temp_dir(&format!("layout-{channels}"));
+            let path = dir.join("out.m4a");
+            let samples = tone(fc_alac::DEFAULT_FRAME_SIZE + 5, channels);
+            encode_alac_m4a(&path, 44_100, channels, &samples, 2)?;
+            assert_eq!(decode_alac(&path)?, samples, "channels: {channels}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alac_roundtrip_covers_tiny_packets_and_silence() -> Result<(), PipelineError> {
+        for frames in [1_usize, 2, 4, 5] {
+            let dir = temp_dir(&format!("tiny-{frames}"));
+            let path = dir.join("out.m4a");
+            let samples = tone(frames, 2);
+            encode_alac_m4a(&path, 48_000, 2, &samples, 1)?;
+            assert_eq!(decode_alac(&path)?, samples, "frames: {frames}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let dir = temp_dir("silence");
+        let path = dir.join("out.m4a");
+        // Full frames of silence exercise the longest zero run the encoder emits.
+        let samples = vec![0_i16; fc_alac::DEFAULT_FRAME_SIZE * 2 * 2];
+        encode_alac_m4a(&path, 48_000, 2, &samples, 2)?;
         assert_eq!(decode_alac(&path)?, samples);
         let _ = fs::remove_dir_all(&dir);
         Ok(())

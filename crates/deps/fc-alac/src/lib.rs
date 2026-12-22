@@ -12,9 +12,10 @@
 //! The 24-byte magic cookie is the `ALACSpecificConfig`: frame length,
 //! compatible version 0, bit depth, Rice parameters `pb`/`mb`/`kb`, channel
 //! count, max run, max frame bytes, average bitrate (left unset), and the
-//! sample rate. Multi-channel element ordering follows the standard ALAC
-//! channel-layout mapping so decoders that infer the layout from the channel
-//! count place every element on the correct channel.
+//! sample rate. For 3-8 channels it is followed by the 24-byte
+//! `ALACAudioChannelLayout` (`chan`) atom. Multi-channel element ordering
+//! follows the standard ALAC channel-layout mapping so decoders that infer the
+//! layout from the channel count place every element on the correct channel.
 
 #![forbid(unsafe_code)]
 
@@ -34,8 +35,11 @@ pub const DEFAULT_FRAME_SIZE: usize = DEFAULT_FRAMES_PER_PACKET as usize;
 /// cookie `pb` of 40 yields a factor of 40.
 const PB_CODE: u32 = 4;
 const PB_FACTOR: u32 = (PB_CODE * rice::RICE_PB) >> 2;
-/// `max_run` stored in the magic cookie (the reference value).
-const MAX_RUN: u16 = 511;
+/// `max_run` stored in the magic cookie, matching the reference encoder and
+/// the crate this replaced.
+const MAX_RUN: u16 = 255;
+/// Channel counts with a defined ALAC speaker layout (and element order).
+const MAX_CHANNELS: u32 = 8;
 
 /// Sample format marker for [`FormatDescription::pcm`]; only `i16` (16-bit)
 /// PCM is supported, matching the surface fastconv uses.
@@ -86,7 +90,15 @@ impl FormatDescription {
     /// plus `bit_depth` bits per sample, with slack).
     #[must_use]
     pub fn max_packet_size(&self) -> usize {
-        let frames = usize::try_from(self.frames_per_packet.max(1)).unwrap_or(usize::MAX);
+        // Match the encoder's own coercion of a zero frame length, so a buffer
+        // sized from this method always fits a packet [`AlacEncoder::encode`]
+        // can produce.
+        let frames_per_packet = if self.frames_per_packet == 0 {
+            DEFAULT_FRAMES_PER_PACKET
+        } else {
+            self.frames_per_packet
+        };
+        let frames = usize::try_from(frames_per_packet).unwrap_or(usize::MAX);
         let channels = usize::try_from(self.channels.max(1)).unwrap_or(usize::MAX);
         let bits = usize::from(self.bit_depth.max(1));
         let per_element = frames.saturating_mul(bits).saturating_add(8 * 64);
@@ -112,6 +124,11 @@ impl AlacEncoder {
     /// Creates an encoder for the ALAC format `format`.
     #[must_use]
     pub fn new(format: &FormatDescription) -> Self {
+        debug_assert!(
+            (1..=MAX_CHANNELS).contains(&format.channels),
+            "ALAC supports 1-8 channels, got {}",
+            format.channels
+        );
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -129,16 +146,18 @@ impl AlacEncoder {
             } else {
                 format.frames_per_packet
             },
-            channels: format.channels.max(1),
+            channels: format.channels,
             bit_depth: format.bit_depth,
             max_frame_bytes: 0,
         }
     }
 
-    /// The 24-byte `ALACSpecificConfig` magic cookie for this encoder.
+    /// The `ALACSpecificConfig` magic cookie for this encoder, followed by the
+    /// 24-byte `ALACAudioChannelLayout` (`chan`) atom for 3-8 channels so
+    /// decoders that honour it keep the standard speaker mapping.
     #[must_use]
     pub fn magic_cookie(&self) -> Vec<u8> {
-        let mut cookie = Vec::with_capacity(24);
+        let mut cookie = Vec::with_capacity(if self.channels > 2 { 48 } else { 24 });
         cookie.extend_from_slice(&self.frames_per_packet.to_be_bytes());
         cookie.push(0); // compatible version
         cookie.push(self.bit_depth);
@@ -150,18 +169,39 @@ impl AlacEncoder {
         cookie.extend_from_slice(&self.max_frame_bytes.to_be_bytes());
         cookie.extend_from_slice(&0_u32.to_be_bytes()); // average bitrate: unset
         cookie.extend_from_slice(&self.sample_rate.to_be_bytes());
+        if let Some(layout_tag) = channel_layout_tag(self.channels) {
+            cookie.extend_from_slice(&24_u32.to_be_bytes());
+            cookie.extend_from_slice(b"chan");
+            cookie.extend_from_slice(&0_u32.to_be_bytes()); // version + flags
+            cookie.extend_from_slice(&layout_tag.to_be_bytes());
+            cookie.extend_from_slice(&0_u32.to_be_bytes()); // bitmap
+            cookie.extend_from_slice(&0_u32.to_be_bytes()); // channel descriptions
+        }
         cookie
     }
 
     /// Encodes one packet of interleaved little-endian `i16` PCM (the layout
-    /// of `input`, which must agree with this encoder's channel count) into
-    /// `out`, returning the number of bytes written. A trailing partial
-    /// frame in `pcm` is dropped. The result fits whenever `out` holds
-    /// [`FormatDescription::max_packet_size`] bytes.
-    pub fn encode(&mut self, _input: &FormatDescription, pcm: &[u8], out: &mut [u8]) -> usize {
-        let channels = usize::try_from(self.channels).unwrap_or(1).max(1);
+    /// of `input`, which must agree with this encoder's channel count and bit
+    /// depth) into `out`, returning the number of bytes written. A trailing
+    /// partial frame in `pcm` is dropped.
+    ///
+    /// Returns 0 without writing anything when `pcm` is empty, when it holds
+    /// more frames than this encoder's frames-per-packet (the magic cookie's
+    /// frame length would no longer describe the packet), when the encoder or
+    /// `input` describes an unsupported format, or when `out` cannot hold the
+    /// whole packet. A packet is never truncated: callers treat 0 for a
+    /// non-empty chunk as an error.
+    pub fn encode(&mut self, input: &FormatDescription, pcm: &[u8], out: &mut [u8]) -> usize {
+        let channels = usize::try_from(self.channels).unwrap_or(0);
+        if !(1..=usize::try_from(MAX_CHANNELS).unwrap_or(0)).contains(&channels)
+            || input.channels != self.channels
+            || input.bit_depth != self.bit_depth
+        {
+            return 0;
+        }
         let frames = pcm.len() / 2 / channels;
-        if frames == 0 || out.is_empty() {
+        let packet_limit = usize::try_from(self.frames_per_packet).unwrap_or(usize::MAX);
+        if frames == 0 || frames > packet_limit || out.is_empty() {
             return 0;
         }
         // Deinterleave into stream-element order; if the scratch allocation
@@ -171,19 +211,22 @@ impl AlacEncoder {
             Some(element_channels) => self.encode_packet(&element_channels, frames),
             None => self.encode_verbatim_interleaved(pcm, frames, channels, &order),
         };
-        let written = packet.len().min(out.len());
-        out[..written].copy_from_slice(&packet[..written]);
-        if packet.len() == written {
-            self.max_frame_bytes = self
-                .max_frame_bytes
-                .max(u32::try_from(written).unwrap_or(u32::MAX));
+        let Some(packet) = packet else {
+            return 0;
+        };
+        if packet.len() > out.len() {
+            return 0;
         }
-        written
+        out[..packet.len()].copy_from_slice(&packet);
+        self.max_frame_bytes = self
+            .max_frame_bytes
+            .max(u32::try_from(packet.len()).unwrap_or(u32::MAX));
+        packet.len()
     }
 
     /// Builds one ALAC frame from per-element channel samples, choosing the
     /// smaller of the compressed and verbatim forms.
-    fn encode_packet(&self, element_channels: &[Vec<i32>], frames: usize) -> Vec<u8> {
+    fn encode_packet(&self, element_channels: &[Vec<i32>], frames: usize) -> Option<Vec<u8>> {
         let partial = u32::try_from(frames).unwrap_or(u32::MAX) != self.frames_per_packet;
         if let Some(compressed) = self.encode_compressed(element_channels, frames, partial) {
             // Verbatim size bound: headers plus bit_depth bits per sample.
@@ -196,7 +239,7 @@ impl AlacEncoder {
                 )
                 .saturating_add(3);
             if compressed.len().saturating_mul(8) <= verbatim_bits {
-                return compressed;
+                return Some(compressed);
             }
         }
         self.encode_verbatim(element_channels, frames, partial)
@@ -209,7 +252,7 @@ impl AlacEncoder {
         partial: bool,
     ) -> Option<Vec<u8>> {
         let mut writer =
-            BitWriter::with_capacity(Self::packet_capacity(element_channels.len(), frames));
+            BitWriter::with_capacity(Self::packet_capacity(element_channels.len(), frames))?;
         for (element, samples) in element_channels.iter().enumerate() {
             write_element_header(&mut writer, element, partial, frames, false);
             // Mid-side parameters: unused for single-channel elements.
@@ -234,7 +277,7 @@ impl AlacEncoder {
             }
         }
         writer.write_bits(7, 3); // end element tag
-        Some(writer.into_bytes())
+        writer.into_bytes()
     }
 
     fn encode_verbatim(
@@ -242,9 +285,9 @@ impl AlacEncoder {
         element_channels: &[Vec<i32>],
         frames: usize,
         partial: bool,
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         let mut writer =
-            BitWriter::with_capacity(Self::packet_capacity(element_channels.len(), frames));
+            BitWriter::with_capacity(Self::packet_capacity(element_channels.len(), frames))?;
         for (element, samples) in element_channels.iter().enumerate() {
             write_element_header(&mut writer, element, partial, frames, true);
             for &sample in samples {
@@ -263,9 +306,9 @@ impl AlacEncoder {
         frames: usize,
         channels: usize,
         order: &[usize],
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         let partial = u32::try_from(frames).unwrap_or(u32::MAX) != self.frames_per_packet;
-        let mut writer = BitWriter::with_capacity(Self::packet_capacity(channels, frames));
+        let mut writer = BitWriter::with_capacity(Self::packet_capacity(channels, frames))?;
         for (element, &channel) in order.iter().enumerate() {
             write_element_header(&mut writer, element, partial, frames, true);
             for frame in 0..frames {
@@ -356,6 +399,22 @@ fn element_order(channels: usize) -> Vec<usize> {
     }
 }
 
+/// `CoreAudio` channel-layout tag for the standard layout implied by
+/// `channels`: the layout identifier in the high 16 bits and the channel count
+/// in the low 16, matching the element order [`element_order`] emits.
+fn channel_layout_tag(channels: u32) -> Option<u32> {
+    let layout = match channels {
+        3 => 113, // MPEG 3.0 B
+        4 => 116, // MPEG 4.0 B
+        5 => 120, // MPEG 5.0 D
+        6 => 124, // MPEG 5.1 D
+        7 => 142, // AAC 6.1
+        8 => 127, // MPEG 7.1 B
+        _ => return None,
+    };
+    Some((layout << 16) | channels)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +468,53 @@ mod tests {
         let mut encoder = AlacEncoder::new(&fmt);
         let mut out = vec![0_u8; 64];
         assert_eq!(encoder.encode(&input, &[], &mut out), 0);
+    }
+
+    #[test]
+    fn multichannel_cookie_appends_chan_layout() {
+        for (channels, tag) in [
+            (3_u32, 0x0071_0003_u32),
+            (4, 0x0074_0004),
+            (5, 0x0078_0005),
+            (6, 0x007C_0006),
+            (7, 0x008E_0007),
+            (8, 0x007F_0008),
+        ] {
+            let fmt = FormatDescription::alac(48_000.0, DEFAULT_FRAMES_PER_PACKET, channels);
+            let cookie = AlacEncoder::new(&fmt).magic_cookie();
+            assert_eq!(cookie.len(), 48, "channels: {channels}");
+            assert_eq!(&cookie[24..28], &24_u32.to_be_bytes());
+            assert_eq!(&cookie[28..32], b"chan");
+            assert_eq!(&cookie[32..36], &0_u32.to_be_bytes());
+            assert_eq!(&cookie[36..40], &tag.to_be_bytes(), "channels: {channels}");
+            assert_eq!(&cookie[40..48], &0_u64.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn max_packet_size_matches_zero_frame_coercion() {
+        let zero = FormatDescription::alac(48_000.0, 0, 2);
+        let default = FormatDescription::alac(48_000.0, DEFAULT_FRAMES_PER_PACKET, 2);
+        assert_eq!(zero.max_packet_size(), default.max_packet_size());
+    }
+
+    #[test]
+    fn encode_rejects_invalid_calls_without_writing() {
+        let fmt = FormatDescription::alac(48_000.0, DEFAULT_FRAMES_PER_PACKET, 2);
+        let input = FormatDescription::pcm::<i16>(48_000.0, 2);
+        let mut encoder = AlacEncoder::new(&fmt);
+        let mut out = vec![0_u8; fmt.max_packet_size()];
+        let one_frame = vec![0_u8; 2 * 2];
+        // More frames than one packet can describe.
+        let too_many = vec![0_u8; 2 * 2 * (DEFAULT_FRAME_SIZE + 1)];
+        assert_eq!(encoder.encode(&input, &too_many, &mut out), 0);
+        // Output buffer smaller than the encoded packet.
+        let mut small = [0_u8; 4];
+        assert_eq!(encoder.encode(&input, &one_frame, &mut small), 0);
+        // Input format disagrees with the encoder.
+        let mono = FormatDescription::pcm::<i16>(48_000.0, 1);
+        assert_eq!(encoder.encode(&mono, &one_frame, &mut out), 0);
+        // A valid call still encodes afterwards.
+        assert!(encoder.encode(&input, &one_frame, &mut out) > 0);
     }
 }
