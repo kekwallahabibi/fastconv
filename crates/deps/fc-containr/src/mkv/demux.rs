@@ -894,6 +894,7 @@ fn parse_cluster(
                     cluster_timestamp,
                     raw_tracks,
                     timestamp_scale,
+                    None,
                 );
                 truncated |= hit;
                 push_frames(&mut packets, &mut found, frame_budget)?;
@@ -939,6 +940,9 @@ fn parse_block_group(
     let mut truncated = false;
     let mut duration_ticks: Option<u64> = None;
     let mut discard_ticks: Option<i64> = None;
+    // A `BlockGroup` is a keyframe exactly when it carries no `ReferenceBlock`;
+    // the block flags byte has no keyframe bit outside `SimpleBlock`.
+    let mut has_reference = false;
     let mut pos = start;
     while pos < end {
         let Some(element) = read_header(reader, pos, end)? else {
@@ -953,6 +957,7 @@ fn parse_block_group(
             break;
         }
         match element.id {
+            0xFB => has_reference = true,
             0xA1 => {
                 let (mut found, hit) = parse_block(
                     reader,
@@ -961,6 +966,7 @@ fn parse_block_group(
                     cluster_timestamp,
                     raw_tracks,
                     timestamp_scale,
+                    Some(!has_reference),
                 );
                 truncated |= hit;
                 push_frames(&mut packets, &mut found, frame_budget)?;
@@ -987,6 +993,13 @@ fn parse_block_group(
         }
         pos = body_end;
     }
+    if has_reference {
+        // `ReferenceBlock` may follow the `Block`, so clear keyframe status
+        // only after the whole group has been read.
+        for packet in &mut packets {
+            packet.sync = false;
+        }
+    }
     if let Some(duration) = duration_ticks {
         for packet in &mut packets {
             packet.duration = Some(duration);
@@ -1007,6 +1020,7 @@ fn parse_block(
     cluster_timestamp: i64,
     raw_tracks: &[RawTrack],
     timestamp_scale: u64,
+    group_keyframe: Option<bool>,
 ) -> (Vec<Packet>, bool) {
     let read_len = len.min(u64::try_from(MAX_BLOCK_HEADER_BYTES).unwrap_or(u64::MAX));
     let Ok(header_bytes) = crate::util::read_at_vec(reader, offset, read_len, u64::MAX) else {
@@ -1020,7 +1034,7 @@ fn parse_block(
     };
     let timecode = i16::from_be_bytes([timecode_bytes[0], timecode_bytes[1]]);
     let flags = header_bytes.get(used + 2).copied().unwrap_or(0);
-    let keyframe = flags & 0x80 != 0;
+    let keyframe = group_keyframe.unwrap_or(flags & 0x80 != 0);
     let discardable = flags & 0x01 != 0;
     let lacing = (flags >> 1) & 0x03;
     let cursor = used + 3;
