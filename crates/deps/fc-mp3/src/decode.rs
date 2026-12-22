@@ -994,8 +994,13 @@ fn huffman_decode(
             continue;
         }
         for _ in 0..pairs {
-            if pos + 1 >= 576 || reader.bits_read() >= granule_end_bit {
+            if pos + 1 >= 576 {
                 break;
+            }
+            if reader.bits_read() >= granule_end_bit {
+                // The pairs below `big_values` are mandatory: running out of
+                // granule payload here is corruption, not a clean end.
+                return Err(Error::InvalidFrame);
             }
             if reader.bits_left() == 0 {
                 return Err(Error::InvalidFrame);
@@ -1041,7 +1046,9 @@ fn huffman_decode(
     }
     let which = usize::try_from(g.count1table_select).unwrap_or(0);
     while pos <= 572 {
-        if reader.bits_read() >= granule_end_bit {
+        // count1 is speculative padding: stop before a quad code (at most six
+        // bits) could cross the granule endpoint into the next granule.
+        if granule_end_bit.saturating_sub(reader.bits_read()) < 6 {
             break;
         }
         if reader.bits_left() == 0 {
@@ -1297,9 +1304,10 @@ fn antialias(mut coeffs: [[f32; 18]; 32], g: &Granule) -> [[f32; 18]; 32] {
 #[cfg(test)]
 mod unit_tests {
     use super::{
-        ChannelMode, Granule, Header, Version, compute_band_indexes, lsf_intensity_factors,
-        reorder_coeffs,
+        ChannelMode, Granule, Header, Version, compute_band_indexes, huffman_decode,
+        lsf_intensity_factors, reorder_coeffs,
     };
+    use crate::{BitReader, Error};
 
     fn header(band_row: usize) -> Header {
         Header {
@@ -1348,6 +1356,36 @@ mod unit_tests {
         let out8 = reorder_coeffs(&g8, &header(8));
         assert_eq!(out8[3], g8.hybrid[54..72]);
         assert_eq!(out8[4][0], g8.hybrid[72]);
+    }
+
+    #[test]
+    fn huffman_requires_mandatory_pairs_within_the_granule() {
+        let data = [0xFF_u8; 16];
+        let mut reader = BitReader::new(&data);
+        let mut g = Granule {
+            big_values: 1,
+            region_size: [1, 0, 0],
+            table_select: [1, 0, 0],
+            ..Granule::default()
+        };
+        let exponents = [0_i32; 576];
+        assert_eq!(
+            huffman_decode(&mut reader, &mut g, &exponents, 0),
+            Err(Error::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn huffman_count1_stops_before_crossing_the_granule_end() {
+        let data = [0x00_u8; 8];
+        let mut reader = BitReader::new(&data);
+        let mut g = Granule {
+            count1table_select: 0,
+            ..Granule::default()
+        };
+        let exponents = [0_i32; 576];
+        assert_eq!(huffman_decode(&mut reader, &mut g, &exponents, 1), Ok(()));
+        assert!(reader.bits_read() <= 1);
     }
 
     #[test]
