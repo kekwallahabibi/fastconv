@@ -250,35 +250,39 @@ fn write_floor1_setup(writer: &mut BitWriter) -> io::Result<()> {
 ///
 /// Returns an error if a length exceeds the 32-bit header fields.
 pub(crate) fn comment_packet(comments: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what);
     let vendor = b"fastconv fc-vorbis";
-    let mut writer = BitWriter::with_capacity(64)?;
-    // Header prefix is byte-aligned before the bitstream starts.
+    let vendor_len = u32::try_from(vendor.len()).map_err(|_| invalid("vendor string too long"))?;
+    let comment_count = u32::try_from(comments.len()).map_err(|_| invalid("too many comments"))?;
+    // type + "vorbis" + vendor length/data + comment count + framing byte,
+    // plus 4 length bytes and the data of every comment.
+    let mut total = 1 + 6 + 4 + vendor.len() + 4 + 1;
+    for comment in comments {
+        let comment_len = u32::try_from(comment.len()).map_err(|_| invalid("comment too long"))?;
+        total = total
+            .checked_add(4)
+            .and_then(|size| size.checked_add(usize::try_from(comment_len).unwrap_or(usize::MAX)))
+            .ok_or_else(|| invalid("comment packet too large"))?;
+    }
+    // Reserve the complete packet once; no copy below can then allocate.
     let mut packet = Vec::new();
+    packet.try_reserve_exact(total).map_err(io::Error::from)?;
+    // Header prefix is byte-aligned before the bitstream starts.
     packet.push(3_u8);
     packet.extend_from_slice(b"vorbis");
-    packet.try_reserve(4).map_err(io::Error::from)?;
-    packet.extend_from_slice(
-        &u32::try_from(vendor.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vendor string too long"))?
-            .to_le_bytes(),
-    );
+    packet.extend_from_slice(&vendor_len.to_le_bytes());
     packet.extend_from_slice(vendor);
-    packet.extend_from_slice(
-        &u32::try_from(comments.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many comments"))?
-            .to_le_bytes(),
-    );
+    packet.extend_from_slice(&comment_count.to_le_bytes());
     for comment in comments {
         packet.extend_from_slice(
             &u32::try_from(comment.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "comment too long"))?
+                .map_err(|_| invalid("comment too long"))?
                 .to_le_bytes(),
         );
         packet.extend_from_slice(comment);
     }
     // Framing bit (1), then zero padding to the byte boundary.
-    writer.write_bit(true)?;
-    packet.extend_from_slice(&writer.into_bytes()?);
+    packet.push(1_u8);
     Ok(packet)
 }
 

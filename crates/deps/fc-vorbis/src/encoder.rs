@@ -672,7 +672,16 @@ impl<W: Write> Encoder<W> {
             }
         }
 
-        let packet = self.build_packet(cur_long, prev_long, next_long, half)?;
+        // PCM is already appended and `total_fed` advanced, so a failure here
+        // must latch the stream as broken: retrying would append again and
+        // silently restart from the retained prefix.
+        let packet = match self.build_packet(cur_long, prev_long, next_long, half) {
+            Ok(packet) => packet,
+            Err(error) => {
+                self.broken = true;
+                return Err(error);
+            }
+        };
         let rendered_end = output_start + seg_len;
         let granule = if eos {
             self.total_fed
@@ -680,10 +689,22 @@ impl<W: Write> Encoder<W> {
             rendered_end.clamp(0, self.total_fed)
         };
         let granule_u64 = u64::try_from(granule).unwrap_or(u64::MAX);
-        // Page out like libogg: once a page holds more than 4 KiB and at least
-        // four packets, flush it instead of waiting for the 255-segment cap.
-        // Without this a quiet stream stays buffered for seconds and forces
-        // the downstream muxer to hold matching video.
+        self.write_audio_packet(&packet, eos, granule_u64)?;
+
+        self.next_output_start = rendered_end;
+        self.prev_long = Some(cur_long);
+        self.prev_size = Some(blocksize);
+        self.blocks_emitted = self.blocks_emitted.saturating_add(1);
+        self.compact_maybe(seg_start);
+        Ok(())
+    }
+
+    /// Writes one audio packet and tracks the open Ogg page. Pages are paged
+    /// out like libogg: once a page holds more than 4 KiB and at least four
+    /// packets, flush it instead of waiting for the 255-segment cap. Without
+    /// this a quiet stream stays buffered for seconds and forces the
+    /// downstream muxer to hold matching video.
+    fn write_audio_packet(&mut self, packet: &[u8], eos: bool, granule: u64) -> Result<(), Error> {
         let info = if eos {
             PacketWriteEndInfo::EndStream
         } else if self.page_bytes + packet.len() > 4_096 && self.page_packets + 1 >= 4 {
@@ -692,7 +713,7 @@ impl<W: Write> Encoder<W> {
             PacketWriteEndInfo::NormalPacket
         };
         let ogg = self.ogg.as_mut().ok_or(Error::StreamBroken)?;
-        ogg.write_packet(&packet, self.serial, info, granule_u64)
+        ogg.write_packet(packet, self.serial, info, granule)
             .map_err(|error| {
                 self.broken = true;
                 Error::Io(error)
@@ -707,12 +728,6 @@ impl<W: Write> Encoder<W> {
             self.page_bytes += packet.len();
             self.page_packets += 1;
         }
-
-        self.next_output_start = rendered_end;
-        self.prev_long = Some(cur_long);
-        self.prev_size = Some(blocksize);
-        self.blocks_emitted = self.blocks_emitted.saturating_add(1);
-        self.compact_maybe(seg_start);
         Ok(())
     }
 
