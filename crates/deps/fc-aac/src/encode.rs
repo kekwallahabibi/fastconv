@@ -242,7 +242,16 @@ impl AacEncoder {
             let take = room.min(total - offset);
             for (slot, plane) in planes.iter().enumerate() {
                 let part = &mut self.partial_planes[slot];
-                part.extend_from_slice(&plane[offset..offset + take]);
+                // Non-finite input (crafted float WAV) would otherwise blow up
+                // the quantizer to the magnitude clamp and overrun the frame
+                // budget; treat it as silence like the previous codec did.
+                part.extend(
+                    plane[offset..offset + take].iter().map(
+                        |&x| {
+                            if x.is_finite() { x } else { 0.0 }
+                        },
+                    ),
+                );
             }
             offset += take;
             if self.partial_planes[0].len() == FRAME_SAMPLES {
@@ -517,6 +526,14 @@ impl AacEncoder {
         }
         let (bytes, bits_i) =
             best.ok_or_else(|| Error::invalid("aac: encoder produced no frame"))?;
+        // The frame must fit the spec's 6144-bit-per-channel bound: a larger
+        // frame would not fit the ADTS 13-bit length field and would corrupt
+        // framing instead of failing loudly.
+        if bits_i > hard_cap {
+            return Err(Error::invalid(
+                "aac: encoded frame exceeds the 6144-bit-per-channel cap",
+            ));
+        }
         self.reservoir = (self.reservoir + budget - bits_i).clamp(0, hard_cap);
         let pts = self.emitted_frames.saturating_mul(1024);
         self.emitted_frames = self.emitted_frames.saturating_add(1);
@@ -1007,5 +1024,72 @@ mod tests {
             }
             assert!((kraft - 1.0).abs() < 1e-9, "book {cb} kraft {kraft}");
         }
+    }
+
+    #[test]
+    fn six_channel_output_is_wave_ordered() -> Result<(), Box<dyn std::error::Error>> {
+        let rate = 48_000;
+        let levels = [0.1_f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let frames = 8192_usize;
+        let mut pcm = Vec::with_capacity(frames * levels.len());
+        for _ in 0..frames {
+            pcm.extend_from_slice(&levels);
+        }
+        let mut enc = AacEncoder::new(AacEncoderConfig::default());
+        enc.push_pcm(&pcm, 6, rate)?;
+        enc.finish();
+        let mut dec = AacDecoder::with_config(crate::AudioSpecificConfig {
+            object_type: 2,
+            sample_rate: rate,
+            channels: 6,
+        });
+        let mut decoded: Vec<f32> = Vec::new();
+        loop {
+            match enc.next_packet() {
+                Ok(packet) => {
+                    let frame = dec.decode(&packet.data, None)?;
+                    assert_eq!(frame.channels, 6);
+                    decoded.extend_from_slice(&frame.samples);
+                }
+                Err(Error::Eof | Error::Again) => break,
+                Err(err) => return Err(Box::new(err)),
+            }
+        }
+        // Skip the priming frames; take one steady-state frame.
+        let frame_start = 3 * 1024 * 6;
+        let block = decoded
+            .get(frame_start..frame_start + 1024 * 6)
+            .ok_or("not enough decoded samples")?;
+        // WAVE order is FL FR FC LFE BL BR; the input levels are in that order,
+        // so each decoded channel must be closest to its own input level.
+        for (ch, &expected) in levels.iter().enumerate() {
+            let mean: f32 = block[ch..].iter().step_by(6).sum::<f32>() / 1024.0;
+            let (nearest, _) = levels
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    (mean - a.1)
+                        .abs()
+                        .partial_cmp(&(mean - b.1).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or((0, &0.0));
+            assert_eq!(
+                nearest, ch,
+                "output channel {ch} (mean {mean:.3}) matches input {nearest} (expected {expected})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_finite_pcm_is_silenced() -> Result<(), Box<dyn std::error::Error>> {
+        let mut enc = AacEncoder::new(AacEncoderConfig::default());
+        let pcm = [f32::INFINITY, f32::NAN, -f32::INFINITY, 1.5];
+        enc.push_pcm(&pcm, 2, 48_000)?;
+        enc.finish();
+        let packet = enc.next_packet()?;
+        assert_ne!(packet.data.len(), 0);
+        Ok(())
     }
 }

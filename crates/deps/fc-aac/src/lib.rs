@@ -161,7 +161,14 @@ pub fn write_audio_specific_config(cfg: &AudioSpecificConfig) -> Vec<u8> {
 }
 
 fn write_asc_bits(writer: &mut BitWriter, cfg: AudioSpecificConfig) -> Result<()> {
-    if cfg.object_type >= 31 {
+    // 31 is the escape marker itself (the representable range is 32..=95),
+    // so it has no encoding; larger values do not fit 5 + 6 bits.
+    if cfg.object_type == 31 || cfg.object_type > 95 {
+        return Err(Error::invalid(
+            "aac: audio object type is not representable",
+        ));
+    }
+    if cfg.object_type >= 32 {
         writer.write_bits(31, 5)?;
         writer.write_bits(u32::from(cfg.object_type - 32), 6)?;
     } else {
@@ -276,7 +283,9 @@ fn write_adts_bits(writer: &mut BitWriter, hdr: &AdtsHeader, sf: u8) -> Result<(
 }
 
 /// One decoded frame of PCM: interleaved `f32` samples in [-1, 1], in
-/// MPEG element order (centre, front L/R, side/back pairs, LFE last).
+/// WAVE/FFmpeg channel-mask order for the standard channel configurations
+/// (FL, FR, FC, LFE, BL, BR, ...), and in signalled element order for
+/// PCE-defined layouts.
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
     pub sample_rate: u32,
@@ -334,5 +343,21 @@ mod tests {
         assert_eq!(sample_rate_for_index(15), 0);
         assert_eq!(sf_index_for_rate(44_100), Some(4));
         assert_eq!(sf_index_for_rate(12345), None);
+    }
+
+    #[test]
+    fn asc_rejects_unrepresentable_object_type() {
+        let bad = super::write_audio_specific_config(&super::AudioSpecificConfig {
+            object_type: 31,
+            sample_rate: 48_000,
+            channels: 2,
+        });
+        assert_eq!(bad.len(), 0);
+        let good = super::write_audio_specific_config(&super::AudioSpecificConfig {
+            object_type: 2,
+            sample_rate: 48_000,
+            channels: 2,
+        });
+        assert_eq!(good.len(), 2);
     }
 }

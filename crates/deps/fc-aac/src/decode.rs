@@ -187,6 +187,14 @@ impl AacDecoder {
             channels,
         });
         if channels == 0 {
+            // An LC AudioSpecificConfig carries GASpecificConfig before the PCE.
+            if object_type == 2 {
+                let _frame_length_flag = reader.read_bool()?;
+                if reader.read_bool()? {
+                    reader.skip(14)?; // coreCoderDelay
+                }
+                let _extension_flag = reader.read_bool()?;
+            }
             let layout = parse_pce(&mut reader)?;
             decoder.pending_layout = Some(layout.clone());
             decoder.layout_sig = layout;
@@ -421,13 +429,27 @@ impl AacDecoder {
             ));
         }
         let channels = u16::try_from(planes.len()).unwrap_or(u16::MAX);
+        // Elements arrive in MPEG order (centre, front pair, back pairs, LFE),
+        // while callers and WAV/FFmpeg consumers expect the WAVE channel mask
+        // order (FL, FR, FC, LFE, BL, BR, ...). For the standard channel
+        // configurations, emit planes in that positional order; PCE-defined
+        // layouts keep their signalled element order.
+        let order: Vec<usize> = wave_order(cfg.channel_config)
+            .filter(|map| map.len() == planes.len())
+            .map_or_else(|| (0..planes.len()).collect(), <[usize]>::to_vec);
         let mut samples: Vec<f32> = Vec::new();
         samples
             .try_reserve_exact(planes.len().saturating_mul(1024))
             .map_err(|_| Error::invalid("aac: allocation failure for decoded PCM"))?;
         for frame in 0..1024 {
-            for plane in &planes {
-                samples.push(plane.get(frame).copied().unwrap_or(0.0));
+            for &src in &order {
+                samples.push(
+                    planes
+                        .get(src)
+                        .and_then(|plane| plane.get(frame))
+                        .copied()
+                        .unwrap_or(0.0),
+                );
             }
         }
         Ok(DecodedAudio {
@@ -665,7 +687,7 @@ impl AacDecoder {
         let mut coeffs = data.coeffs;
         let bands = swb_offsets(data.info.long, sf_index);
         if let Some(pulse) = &data.pulse {
-            apply_pulse(&mut coeffs, pulse, bands, &data.gain[0]);
+            apply_pulse(&mut coeffs, pulse, bands, &data.gain[0], &data.sfb_cb[0]);
         }
         if let Some(tns) = &data.tns {
             apply_tns(&mut coeffs, tns, &data.info, bands, sf_index);
@@ -767,53 +789,70 @@ fn expected_layout(channel_config: u16) -> &'static [u8] {
     }
 }
 
+/// Output channel order (WAVE/FFmpeg channel-mask order) as source-plane indices
+/// for each standard `channelConfiguration` (ISO/IEC 14496-3 Table 1.19).
+///
+/// Elements arrive as centre, front pair, back pairs, LFE, but WAV and `FFmpeg`
+/// consumers expect FL, FR, FC, LFE, BL, BR. Mono and stereo are already in
+/// order, and configuration 7 is left in element order because its two back
+/// pairs have no unambiguous WAVE position without `FFmpeg`'s sniffing heuristic.
+fn wave_order(channel_config: u16) -> Option<&'static [usize]> {
+    match channel_config {
+        3 => Some(&[1, 2, 0]),
+        4 => Some(&[1, 2, 0, 3]),
+        5 => Some(&[1, 2, 0, 3, 4]),
+        6 => Some(&[1, 2, 0, 5, 3, 4]),
+        _ => None,
+    }
+}
+
 /// Program configuration element: returns element ids (0 SCE, 1 CPE, 3 LFE)
 /// in stream order and byte-aligns the reader.
+///
+/// Field order follows ISO/IEC 14496-3 `program_config_element()`: tag,
+/// object type, sampling index, element counts, mixdown flags, the front/side/
+/// back element lists, LFE tags, associated-data tags, coupling-channel entries,
+/// byte alignment, then the 8-bit comment length and its payload.
 fn parse_pce(reader: &mut BitReader) -> Result<Vec<u8>> {
+    reader.skip(4)?; // element_instance_tag
     let _profile = reader.read_bits(2)?;
     let _sf_index = reader.read_bits(4)?;
-    let mut ids: Vec<u8> = Vec::new();
-    let read_elems = |reader: &mut BitReader, count: usize, ids: &mut Vec<u8>| -> Result<()> {
-        for _ in 0..count {
-            let is_cpe = reader.read_bool()?;
-            reader.skip(4)?;
-            ids.push(u8::from(is_cpe));
-        }
-        Ok(())
-    };
     let num_front = usize::try_from(reader.read_bits(4)?).unwrap_or(0);
-    read_elems(reader, num_front, &mut ids)?;
     let num_side = usize::try_from(reader.read_bits(4)?).unwrap_or(0);
-    read_elems(reader, num_side, &mut ids)?;
     let num_back = usize::try_from(reader.read_bits(4)?).unwrap_or(0);
-    read_elems(reader, num_back, &mut ids)?;
     let num_lfe = usize::try_from(reader.read_bits(2)?).unwrap_or(0);
+    let num_assoc = usize::try_from(reader.read_bits(3)?).unwrap_or(0);
+    let num_cc = usize::try_from(reader.read_bits(4)?).unwrap_or(0);
+    if reader.read_bool()? {
+        reader.skip(4)?; // mono_mixdown_element_number
+    }
+    if reader.read_bool()? {
+        reader.skip(4)?; // stereo_mixdown_element_number
+    }
+    if reader.read_bool()? {
+        reader.skip(2)?; // matrix_mixdown_idx
+        reader.skip(1)?; // pseudo_surround_enable
+    }
+    let mut ids: Vec<u8> = Vec::new();
+    for _ in 0..num_front + num_side + num_back {
+        let is_cpe = reader.read_bool()?;
+        reader.skip(4)?; // element tag select
+        ids.push(u8::from(is_cpe));
+    }
     for _ in 0..num_lfe {
-        reader.skip(4)?;
+        reader.skip(4)?; // lfe_element_tag_select
         ids.push(3);
     }
-    let num_assoc = usize::try_from(reader.read_bits(3)?).unwrap_or(0);
     for _ in 0..num_assoc {
-        reader.skip(4)?;
-        if reader.read_bool()? {
-            reader.skip(4)?;
-        }
+        reader.skip(4)?; // assoc_data_element_tag_select
     }
-    if num_front + num_side + num_back != 1 {
-        if reader.read_bool()? {
-            reader.skip(4)?;
-        }
-        if reader.read_bool()? {
-            reader.skip(4)?;
-        }
-        if reader.read_bool()? {
-            reader.skip(4)?;
-            reader.skip(1)?;
-        }
+    for _ in 0..num_cc {
+        reader.skip(1)?; // cc_element_is_ind_sw
+        reader.skip(4)?; // valid_cc_element_tag_select
     }
-    let comment_bytes = usize::try_from(reader.read_bits(4)?).unwrap_or(0);
-    reader.skip(u32::try_from(comment_bytes.saturating_mul(8)).unwrap_or(u32::MAX))?;
     reader.byte_align();
+    let comment_bytes = usize::try_from(reader.read_bits(8)?).unwrap_or(0);
+    reader.skip(u32::try_from(comment_bytes.saturating_mul(8)).unwrap_or(u32::MAX))?;
     if ids.len() > MAX_CHANNELS {
         return Err(Error::invalid("aac: PCE declares too many elements"));
     }
@@ -861,7 +900,13 @@ fn read_escape(reader: &mut BitReader) -> Result<u32> {
     Ok(word)
 }
 
-fn apply_pulse(coeffs: &mut [f32; 1024], pulse: &PulseData, bands: &[u16], gains: &[f32; MAX_SFB]) {
+fn apply_pulse(
+    coeffs: &mut [f32; 1024],
+    pulse: &PulseData,
+    bands: &[u16],
+    gains: &[f32; MAX_SFB],
+    sfb_cb: &[u8; MAX_SFB],
+) {
     if pulse.start_sfb >= bands.len().saturating_sub(1) {
         return;
     }
@@ -877,6 +922,14 @@ fn apply_pulse(coeffs: &mut [f32; 1024], pulse: &PulseData, bands: &[u16], gains
         }
         if band >= MAX_SFB {
             return;
+        }
+        // Pulse data belongs to quantized spectral bands only: noise and
+        // intensity bands carry no spectral coefficients to adjust.
+        if matches!(
+            sfb_cb[band],
+            ZERO_HCB | NOISE_HCB | INTENSITY_HCB | INTENSITY_HCB2
+        ) {
+            continue;
         }
         let scale = gains[band];
         if scale == 0.0 {
@@ -1177,5 +1230,51 @@ fn decode_spectrum_band(
             Ok(())
         }
         _ => Err(Error::invalid("aac: unsupported spectral codebook in band")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pce;
+    use crate::bits::{BitReader, BitWriter};
+
+    fn pce_bytes(
+        front: &[(bool, u8)],
+        back: &[(bool, u8)],
+        lfe: u8,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut w = BitWriter::with_capacity(16)?;
+        w.write_bits(0, 4)?; // element_instance_tag
+        w.write_bits(1, 2)?; // profile (AAC-LC)
+        w.write_bits(4, 4)?; // sampling frequency index
+        w.write_bits(u32::try_from(front.len())?, 4)?;
+        w.write_bits(0, 4)?; // side
+        w.write_bits(u32::try_from(back.len())?, 4)?;
+        w.write_bits(u32::from(lfe), 2)?;
+        w.write_bits(0, 3)?; // associated data
+        w.write_bits(0, 4)?; // coupling channels
+        w.write_bool(false)?; // mono mixdown
+        w.write_bool(false)?; // stereo mixdown
+        w.write_bool(false)?; // matrix mixdown
+        for &(cpe, tag) in front.iter().chain(back) {
+            w.write_bool(cpe)?;
+            w.write_bits(u32::from(tag), 4)?;
+        }
+        for tag in 0..lfe {
+            w.write_bits(u32::from(tag), 4)?;
+        }
+        while w.bit_len() % 8 != 0 {
+            w.write_bool(false)?;
+        }
+        w.write_bits(0, 8)?; // comment_field_bytes
+        Ok(w.into_bytes())
+    }
+
+    #[test]
+    fn pce_reads_spec_field_order() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = pce_bytes(&[(true, 0)], &[(false, 1)], 1)?;
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(parse_pce(&mut reader)?, vec![1, 0, 3]);
+        Ok(())
     }
 }
