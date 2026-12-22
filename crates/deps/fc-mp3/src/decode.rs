@@ -190,10 +190,14 @@ impl Mp3Decoder {
         if data.is_empty() {
             return Ok(());
         }
-        self.buffer.extend_from_slice(data);
-        if self.buffer.len() - self.buffer_start > MAX_BUFFERED {
+        let buffered = self.buffer.len().saturating_sub(self.buffer_start);
+        if data.len() > MAX_BUFFERED.saturating_sub(buffered) {
             return Err(Error::BufferOverflow);
         }
+        self.buffer
+            .try_reserve(data.len())
+            .map_err(|_| Error::BufferOverflow)?;
+        self.buffer.extend_from_slice(data);
         Ok(())
     }
 
@@ -555,7 +559,7 @@ impl Mp3Decoder {
         }
         for gr in 0..nb_granules {
             for ch in 0..channels {
-                read_granule_side_info(&mut side, &mut granules[ch][gr], &header);
+                read_granule_side_info(&mut side, &mut granules[ch][gr], &header)?;
             }
         }
         let side_bytes = side.bits_read().div_ceil(8);
@@ -730,9 +734,17 @@ impl Mp3Decoder {
     }
 }
 
-fn read_granule_side_info(reader: &mut BitReader<'_>, g: &mut Granule, header: &Header) {
+fn read_granule_side_info(
+    reader: &mut BitReader<'_>,
+    g: &mut Granule,
+    header: &Header,
+) -> Result<(), Error> {
     g.part2_3_length = usize::try_from(reader.read(12)).unwrap_or(0);
-    g.big_values = usize::try_from(reader.read(9)).unwrap_or(0).min(288);
+    g.big_values = usize::try_from(reader.read(9)).unwrap_or(0);
+    // 288 pairs cover the full 576-line granule; larger counts are corrupt.
+    if g.big_values > 288 {
+        return Err(Error::InvalidFrame);
+    }
     let mut global_gain = i32::try_from(reader.read(8)).unwrap_or(0);
     let (ms, intensity) = match header.channel_mode {
         ChannelMode::JointStereo { ms, intensity } => (ms, intensity),
@@ -749,8 +761,9 @@ fn read_granule_side_info(reader: &mut BitReader<'_>, g: &mut Granule, header: &
     }
     if reader.read_bool() {
         g.block_type = u8::try_from(reader.read(2)).unwrap_or(0);
+        // Block type 00 is reserved when window switching is on.
         if g.block_type == 0 {
-            g.block_type = 1;
+            return Err(Error::InvalidFrame);
         }
         g.switch_point = reader.read_bool();
         for slot in g.table_select.iter_mut().take(2) {
@@ -779,6 +792,7 @@ fn read_granule_side_info(reader: &mut BitReader<'_>, g: &mut Granule, header: &
     };
     g.scalefac_scale = reader.read_bool();
     g.count1table_select = reader.read(1);
+    Ok(())
 }
 
 #[allow(
@@ -1027,20 +1041,22 @@ fn huffman_decode(
 }
 
 fn lsf_intensity_factors(select: u32, sf: i32) -> (f32, f32) {
-    let i = usize::try_from(sf).unwrap_or(0);
-    let factor = |j: u32| -> f32 {
-        if (i & 1) == usize::try_from(j).unwrap_or(0) {
-            1.0
-        } else {
-            #[allow(
-                clippy::cast_precision_loss,
-                reason = "small non-negative indices convert exactly"
-            )]
-            let e = -((j + 1) as f32) * (((i + 1) >> 1) as f32) / 4.0;
-            e.exp2()
-        }
-    };
-    (factor(select), factor(1 - select))
+    // ISO/IEC 13818-3: for an intensity position is_pos, the attenuated
+    // channel is the left one for odd is_pos and the right one for even
+    // is_pos, scaled by i0^((is_pos + 1) / 2) with i0 = 2^-1/4 when
+    // `scalefac_compress` is even and 2^-1/2 when it is odd.
+    let is_pos = u32::try_from(sf).unwrap_or(0);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "intensity positions are small integers"
+    )]
+    let steps = (((is_pos + 1) >> 1).saturating_mul(select + 1)) as f32 / 4.0;
+    let factor = (-steps).exp2();
+    if is_pos & 1 == 1 {
+        (factor, 1.0)
+    } else {
+        (1.0, factor)
+    }
 }
 
 #[allow(
@@ -1188,13 +1204,11 @@ fn reorder_coeffs(g: &Granule, header: &Header) -> [[f32; 18]; 32] {
         }
         return out;
     }
-    let long_lines = if g.switch_point {
-        if g.long_end <= 6 { 36 } else { 72 }
-    } else {
-        0
-    };
-    // Mixed blocks: leading subbands are long (36 lines = 2 subbands,
-    // 72 at 8 kHz = 4 subbands covered by 6 long bands of width 12).
+    // Mixed blocks: the leading 36 lines (2 subbands) stay long regardless
+    // of sample rate; only the short bands after the switch point are
+    // reordered (ISO/IEC 11172-3 mixed-block split). The IMDCT applies the
+    // same 2-subband long region.
+    let long_lines = if g.switch_point { 36 } else { 0 };
     let long_subbands = long_lines / 18;
     for subband in 0..long_subbands {
         out[subband].copy_from_slice(&g.hybrid[subband * 18..subband * 18 + 18]);
@@ -1235,4 +1249,65 @@ fn antialias(mut coeffs: [[f32; 18]; 32], g: &Granule) -> [[f32; 18]; 32] {
         }
     }
     coeffs
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{ChannelMode, Granule, Header, Version, lsf_intensity_factors, reorder_coeffs};
+
+    fn header(band_row: usize) -> Header {
+        Header {
+            version: Version::V1,
+            protected: false,
+            bitrate_kbps: 128,
+            sample_rate: 44_100,
+            padding: false,
+            channel_mode: ChannelMode::Stereo,
+            frame_length: 0,
+            band_row,
+        }
+    }
+
+    // A mixed block keeps its first 36 lines (2 subbands) long; the short
+    // bands start at line 36. Using the pre-drain long length (72 at MPEG-1
+    // rates) read past the 576-line hybrid buffer.
+    #[test]
+    fn mixed_block_reorders_without_reading_past_the_hybrid_buffer() {
+        let mut g = Granule {
+            block_type: 2,
+            switch_point: true,
+            long_end: 8,
+            short_start: 3,
+            ..Granule::default()
+        };
+        for (i, value) in g.hybrid.iter_mut().enumerate() {
+            *value = f32::from(u16::try_from(i).unwrap_or(0));
+        }
+        let out = reorder_coeffs(&g, &header(0));
+        assert_eq!(out[0], g.hybrid[0..18]);
+        assert_eq!(out[1], g.hybrid[18..36]);
+        // The first short line follows the two long subbands.
+        assert_eq!(out[2][0], g.hybrid[36]);
+    }
+
+    #[test]
+    fn lsf_intensity_factors_follow_the_iso_attenuation() {
+        // i0 = 2^-1/4 for even scalefac_compress, 2^-1/2 for odd.
+        for (select, step) in [(0_u32, 0.25_f32), (1, 0.5)] {
+            for is_pos in 0..8_i32 {
+                let (left, right) = lsf_intensity_factors(select, is_pos);
+                let k = f32::from(u8::try_from((is_pos + 1) >> 1).unwrap_or(0));
+                let attenuated = (-k * step).exp2();
+                let expected = if is_pos & 1 == 1 {
+                    (attenuated, 1.0)
+                } else {
+                    (1.0, attenuated)
+                };
+                assert!(
+                    (left - expected.0).abs() < 1e-6 && (right - expected.1).abs() < 1e-6,
+                    "select {select} is_pos {is_pos}: got ({left}, {right}), expected {expected:?}"
+                );
+            }
+        }
+    }
 }

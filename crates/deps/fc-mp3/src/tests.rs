@@ -293,3 +293,111 @@ fn decoder_reports_header_facts() -> TestResult {
     assert!(!frame.header.protected());
     Ok(())
 }
+
+#[test]
+fn drained_tag_is_not_patched_into_the_first_audio_frame() -> TestResult {
+    let pcm = sine_pcm(44_100, 1, 0.5, 440.0, 0.5);
+    let config = Mp3EncoderConfig {
+        bitrate_kbps: 64,
+        vbr_quality: None,
+    };
+    // Baseline: the tag stays queued until finish().
+    let mut baseline = Mp3Encoder::new(config);
+    baseline.push_pcm_f32(&pcm, 1, 44_100)?;
+    baseline.finish();
+    let mut expected = Vec::new();
+    loop {
+        match baseline.next_packet() {
+            Ok(packet) => expected.push(packet),
+            Err(Error::Eof | Error::Again) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    // Pop the tag first, then finish: the queued audio frames must stay
+    // byte-identical to the baseline's audio frames.
+    let mut early = Mp3Encoder::new(config);
+    early.push_pcm_f32(&pcm, 1, 44_100)?;
+    let _tag = early.next_packet()?;
+    early.finish();
+    let mut actual = Vec::new();
+    loop {
+        match early.next_packet() {
+            Ok(packet) => actual.push(packet),
+            Err(Error::Eof | Error::Again) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    assert_eq!(actual, expected[1..]);
+    Ok(())
+}
+
+#[test]
+fn snaps_unrepresentable_bitrates_to_the_table() -> TestResult {
+    // 192 kbps is not in the MPEG-2 Layer III table: snap to 160.
+    let bytes = encode_all(
+        &sine_pcm(22_050, 2, 0.1, 440.0, 0.5),
+        2,
+        22_050,
+        Mp3EncoderConfig {
+            bitrate_kbps: 192,
+            vbr_quality: None,
+        },
+    )?;
+    let header = crate::decode::parse_header(&bytes).ok_or("missing frame sync")?;
+    assert_eq!(header.bitrate_kbps(), 160);
+    // A non-table MPEG-1 rate snaps down to the nearest entry.
+    let bytes = encode_all(
+        &sine_pcm(44_100, 2, 0.1, 440.0, 0.5),
+        2,
+        44_100,
+        Mp3EncoderConfig {
+            bitrate_kbps: 100,
+            vbr_quality: None,
+        },
+    )?;
+    let header = crate::decode::parse_header(&bytes).ok_or("missing frame sync")?;
+    assert_eq!(header.bitrate_kbps(), 96);
+    Ok(())
+}
+
+#[test]
+fn oversized_feed_is_rejected_without_poisoning_the_decoder() -> TestResult {
+    let bytes = encode_all(
+        &sine_pcm(44_100, 1, 0.1, 440.0, 0.5),
+        1,
+        44_100,
+        Mp3EncoderConfig {
+            bitrate_kbps: 64,
+            vbr_quality: None,
+        },
+    )?;
+    let mut decoder = Mp3Decoder::new();
+    assert_eq!(
+        decoder.feed(&vec![0_u8; 2 * 1024 * 1024]),
+        Err(Error::BufferOverflow)
+    );
+    // The rejected bytes were not buffered, so a normal feed still works.
+    decoder.feed(&bytes)?;
+    assert!(decoder.next_frame()?.is_some());
+    Ok(())
+}
+
+#[test]
+fn long_input_encodes_past_the_internal_drain() -> TestResult {
+    // More than 1M samples per channel triggers the encoder's internal
+    // plane drain; a stale length there panicked on the second drain.
+    let pcm = sine_pcm(8_000, 1, 132.0, 440.0, 0.5);
+    assert!(pcm.len() > 1_000_000);
+    let bytes = encode_all(
+        &pcm,
+        1,
+        8_000,
+        Mp3EncoderConfig {
+            bitrate_kbps: 32,
+            vbr_quality: None,
+        },
+    )?;
+    let decoded = decode_all(&bytes)?;
+    assert!(decoded.len() > 1_000_000);
+    Ok(())
+}

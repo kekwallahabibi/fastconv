@@ -91,6 +91,9 @@ pub struct Mp3Encoder {
     packets: VecDeque<Vec<u8>>,
     tag_frame: Vec<u8>,
     tag_side_bytes: usize,
+    /// True while the first (Info tag) packet is still queued and may be
+    /// patched with the final frame/byte counts.
+    tag_queued: bool,
     frames_written: u64,
     bytes_written: u64,
     frame_frac: u32,
@@ -110,6 +113,7 @@ impl Mp3Encoder {
             packets: VecDeque::new(),
             tag_frame: Vec::new(),
             tag_side_bytes: 0,
+            tag_queued: false,
             frames_written: 0,
             bytes_written: 0,
             frame_frac: 0,
@@ -139,6 +143,10 @@ impl Mp3Encoder {
         } else {
             self.config.bitrate_kbps
         };
+        // Layer III only has the table bitrates: snap a request that is not
+        // an exact entry to the largest representable value at or below it
+        // (the old `rusty_mp3` behavior, e.g. 192 -> 160 at MPEG-2 rates).
+        let kbps = crate::snap_bitrate(version, kbps);
         if crate::bitrate_index(version, kbps).is_none() {
             return Err(Error::InvalidRate);
         }
@@ -183,9 +191,8 @@ impl Mp3Encoder {
         if self.finished {
             return Err(Error::InvalidInput);
         }
-        let params = self.resolve(channels, sample_rate)?;
-        let channels = usize::from(params.channels);
-        if !samples.len().is_multiple_of(channels) {
+        let channel_count = usize::from(channels);
+        if channel_count == 0 || !samples.len().is_multiple_of(channel_count) {
             return Err(Error::InvalidInput);
         }
         for &sample in samples {
@@ -193,8 +200,14 @@ impl Mp3Encoder {
                 return Err(Error::InvalidSample);
             }
         }
+        // Validate before `resolve` commits stream params and queues the tag
+        // frame, so a rejected first push leaves no phantom stream behind.
+        let params = self.resolve(channels, sample_rate)?;
+        let channels = usize::from(params.channels);
         for (i, &sample) in samples.iter().enumerate() {
-            self.planes[i % channels].push(sample);
+            // Normalized PCM is [-1, 1]; clipping overdriven input keeps the
+            // quantizer's magnitude search bounded (the old crate clipped too).
+            self.planes[i % channels].push(sample.clamp(-1.0, 1.0));
         }
         self.produce(false);
         Ok(())
@@ -215,12 +228,15 @@ impl Mp3Encoder {
         if self.finished {
             return Err(Error::InvalidInput);
         }
-        let params = self.resolve(channels, sample_rate)?;
-        let channels = usize::from(params.channels);
-        let frame_bytes = channels * 2;
+        if channels != 1 && channels != 2 {
+            return Err(Error::InvalidInput);
+        }
+        let frame_bytes = usize::from(channels) * 2;
         if !bytes.len().is_multiple_of(frame_bytes) {
             return Err(Error::InvalidInput);
         }
+        let params = self.resolve(channels, sample_rate)?;
+        let channels = usize::from(params.channels);
         for frame in bytes.chunks_exact(frame_bytes) {
             for ch in 0..channels {
                 let raw = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]);
@@ -255,7 +271,12 @@ impl Mp3Encoder {
     /// [`Error::Eof`] once finished and fully drained.
     pub fn next_packet(&mut self) -> Result<Vec<u8>, Error> {
         match self.packets.pop_front() {
-            Some(packet) => Ok(packet),
+            Some(packet) => {
+                // The tag is always the first packet: once it is popped it
+                // can no longer be patched in place.
+                self.tag_queued = false;
+                Ok(packet)
+            }
             None => Err(if self.finished {
                 Error::Eof
             } else {
@@ -334,6 +355,7 @@ impl Mp3Encoder {
         self.frames_written += 1;
         self.tag_frame.clone_from(&frame);
         self.packets.push_back(frame);
+        self.tag_queued = true;
     }
 
     fn finalize_tag(&mut self) {
@@ -344,7 +366,8 @@ impl Mp3Encoder {
         // Patch the queued first packet too, if it has not been drained
         // yet, so streaming callers that write packets verbatim (rather
         // than substituting `lame_tag_frame`) still emit final counts.
-        if let Some(front) = self.packets.front_mut()
+        if self.tag_queued
+            && let Some(front) = self.packets.front_mut()
             && front.len() == self.tag_frame.len()
             && front.len() >= at + 8
         {
@@ -373,7 +396,7 @@ impl Mp3Encoder {
         };
         let channels = usize::from(params.channels);
         let matrix = crate::modulation_matrix();
-        let total = self.planes.first().map_or(0, Vec::len);
+        let mut total = self.planes.first().map_or(0, Vec::len);
         loop {
             let pos = self.analysis_pos;
             if flushing {
@@ -394,6 +417,10 @@ impl Mp3Encoder {
                     plane.drain(..drain);
                 }
                 self.analysis_pos = 0;
+                // The planes shrank by `drain`: without this the loop keeps
+                // analyzing against the pre-drain length (silent blocks) and
+                // the next drain would exceed the shortened plane.
+                total = self.planes.first().map_or(0, Vec::len);
             }
         }
         let blocks_per_frame = params.version.samples_per_frame() / 32;
@@ -484,7 +511,9 @@ impl Mp3Encoder {
         // Quantize with equal budgets, then redistribute leftover bits
         // to the first saturated granule for a second pass. Budgets
         // never sum past the frame total.
-        let equal = main_bits_total / units.max(1);
+        // The 12-bit `part2_3_length` field caps one granule's data at 4095
+        // bits; budgets above that could not be described in the side info.
+        let equal = (main_bits_total / units.max(1)).min(0xFFF);
         let spectra_flat: Vec<&[f32; 576]> = spectra
             .iter()
             .flat_map(|per_channel| per_channel.iter().take(channels))
@@ -505,7 +534,7 @@ impl Mp3Encoder {
             let mut distributed = false;
             for (unit, plan) in plans.iter().enumerate() {
                 if plan.bits >= budgets[unit] {
-                    budgets[unit] += leftover;
+                    budgets[unit] = budgets[unit].saturating_add(leftover).min(0xFFF);
                     distributed = true;
                     break;
                 }
@@ -919,6 +948,7 @@ fn fix_pairs(q: &mut [i32; 576], table_select: u32) -> i32 {
     reason = "gain search with table selection and repair fallback forms one quantization decision"
 )]
 fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> GranulePlan {
+    let budget = budget.min(0xFFF);
     let (limits, sf_bits_full, compress_full) = sf_limits(params);
     let _ = limits;
     let use_sf = budget >= 160;
@@ -928,8 +958,8 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
     let mut hi = 255_i32;
     let mut best: Option<PlanCandidate> = None;
     // Binary search the smallest global gain whose plan fits the budget.
-    // Pair tables below the complete-grid escape-free table (select 14)
-    // are sparse, so a candidate may need magnitude-preserving pair
+    // Pair tables below the largest escape-free table (select 15) are
+    // sparse, so a candidate may need magnitude-preserving pair
     // repair; when repair would alter any pair, the complete table is
     // preferred when it fits.
     let sf_abs = scalefactors_abs(x, params, use_sf);
@@ -950,9 +980,9 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
                 chosen = Some((select0, q_fixed, bits0, big0));
             } else {
                 // Complete-grid table represents every pair exactly.
-                let (bits14, big14) = plan_bits(&q, 14, sf_bits);
+                let (bits14, big14) = plan_bits(&q, 15, sf_bits);
                 if bits14 <= budget {
-                    chosen = Some((14, q, bits14, big14));
+                    chosen = Some((15, q, bits14, big14));
                 } else if bits0 <= budget {
                     chosen = Some((select0, q_fixed, bits0, big0));
                 }
@@ -1001,8 +1031,10 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
     }
     // Fallback: coarsest gain, then truncate pairs until it fits.
     let (sf, mut q, max_q) = quantize_with_gg(x, params, 255, use_sf, &sf_abs);
-    let select = if max_q > MAX_Q {
-        14
+    let select = if max_q > 15 {
+        31
+    } else if max_q > MAX_Q {
+        15
     } else {
         table_for_max(max_q)
     };

@@ -9,12 +9,12 @@
 //! blocks, MS and intensity joint stereo, quad (`count1`) codes and
 //! escape (`linbits`) pairs.
 //!
-//! The encoder ([`Mp3Encoder`]) emits CBR frames from a fixed bitrate, or
-//! VBR frames from a quality index, prefixed by an `Info` (Xing) header
-//! frame whose frame/byte counts are finalized by
-//! [`Mp3Encoder::lame_tag_frame`] after [`Mp3Encoder::finish`]. It uses
-//! long blocks only with per-band scalefactor quantization shaped by band
-//! energy.
+//! The encoder ([`Mp3Encoder`]) emits constant-bitrate frames, prefixed by
+//! an `Info` (Xing) header frame whose frame/byte counts are finalized by
+//! [`Mp3Encoder::lame_tag_frame`] after [`Mp3Encoder::finish`]. The
+//! quality configuration selects a bitrate from the VBR ladder and encodes
+//! at that constant bitrate. It uses long blocks only with per-band
+//! scalefactor quantization shaped by band energy.
 
 #![forbid(unsafe_code)]
 
@@ -208,6 +208,30 @@ pub(crate) const fn rate_parts(rate: u32) -> Option<(Version, u32)> {
         12_000 => Some((Version::V25, 1)),
         8_000 => Some((Version::V25, 2)),
         _ => None,
+    }
+}
+
+/// Largest Layer III table bitrate at or below `kbps` for `version`
+/// (falls back to the smallest table entry when `kbps` is below the table).
+pub(crate) fn snap_bitrate(version: Version, kbps: u32) -> u32 {
+    let table = match version {
+        Version::V1 => BITRATES_MPEG1,
+        Version::V2 | Version::V25 => BITRATES_MPEG2,
+    };
+    let mut best = 0_u32;
+    for &value in &table {
+        if value != 0 && value <= kbps {
+            best = value;
+        }
+    }
+    if best == 0 {
+        table
+            .iter()
+            .copied()
+            .find(|&value| value != 0)
+            .unwrap_or(kbps)
+    } else {
+        best
     }
 }
 

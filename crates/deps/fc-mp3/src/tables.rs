@@ -280,15 +280,17 @@ pub(crate) static CSA: &[(f32, f32); 8] = &[
     (0.999_993_1, -0.003_699_975),
 ];
 
-/// MPEG-1 intensity-stereo `(left, right)` factors for scalefactors 0..7.
+/// MPEG-1 intensity-stereo `(left, right)` factors for scalefactors 0..6.
+/// `is_ratio = tan(is_pos * PI / 12)`, `left = is_ratio / (1 + is_ratio)`,
+/// `right = 1 / (1 + is_ratio)` (ISO/IEC 11172-3, 2.4.3.4.9.3).
 pub(crate) static IS_TABLE: &[(f32, f32); 7] = &[
-    (0.0, 0.211_324_9),
-    (0.366_025_4, 0.5),
-    (0.633_974_6, 0.788_675_1),
-    (1.0, 1.0),
-    (0.788_675_1, 0.633_974_6),
-    (0.5, 0.366_025_4),
-    (0.211_324_9, 0.0),
+    (0.0, 1.0),
+    (0.211_324_9, 0.788_675_1),
+    (0.366_025_4, 0.633_974_6),
+    (0.5, 0.5),
+    (0.633_974_6, 0.366_025_4),
+    (0.788_675_1, 0.211_324_9),
+    (1.0, 0.0),
 ];
 
 /// Synthesis filterbank window amplitudes per tap (512), scaled by
