@@ -37,6 +37,10 @@ pub struct StreamCopy {
     unit_ns: u64,
     rounded: bool,
     edit_mode: EditMode,
+    /// Source samples are ISO-BMFF `tx3g`/`text` payloads (length-prefixed
+    /// text plus modifier boxes) that must be reduced to plain UTF-8 for
+    /// `S_TEXT/UTF8`.
+    tx3g_text: bool,
 }
 
 impl StreamCopy {
@@ -85,12 +89,17 @@ impl StreamCopy {
         } else {
             unit_ns
         };
+        let tx3g_text = track.matroska.is_none()
+            && track
+                .sample_entry()
+                .is_some_and(|entry| matches!(&entry.fourcc.0, b"tx3g" | b"text"));
         Ok(Self {
             spec,
             source_timebase,
             unit_ns: effective_unit,
             rounded: rounded || unit_ns > u64::from(u32::MAX),
             edit_mode,
+            tx3g_text,
         })
     }
 
@@ -109,7 +118,9 @@ impl StreamCopy {
     /// excludes entirely.
     ///
     /// # Errors
-    /// Returns an error on timestamp overflow.
+    /// Returns an error on timestamp overflow, a `tx3g` sample that cannot
+    /// be reduced to plain UTF-8, or a discard amount that does not land on
+    /// the planned segment tick in exact mode.
     pub fn packet<'a>(
         &self,
         packet: &Packet,
@@ -145,34 +156,97 @@ impl StreamCopy {
         {
             return Ok(None);
         }
+        let data = if self.tx3g_text {
+            let Some(text) = tx3g_text_to_utf8(data)? else {
+                return Ok(None);
+            };
+            text
+        } else {
+            data
+        };
         let out_pts = pts_seconds - base;
         let pts_ticks = seconds_to_unit_ticks(out_pts, self.unit_ns, self.rounded)?;
         let duration_ticks = duration_seconds
             .map(|duration| seconds_to_unit_ticks(duration, self.unit_ns, self.rounded))
             .transpose()?
-            .map(|ticks| u64::try_from(ticks).unwrap_or(u64::MAX).max(1));
-        let mut discard_padding = packet.discard_padding.map(|value| {
-            seconds_to_unit_ticks(Seconds::from_ticks(value, num, den), self.unit_ns, true)
-                .unwrap_or(0)
-        });
+            .map(|ticks| {
+                u64::try_from(ticks)
+                    .map(|ticks| ticks.max(1))
+                    .map_err(|_| Error::invalid("packet duration overflow"))
+            })
+            .transpose()?;
+        let mut discard_padding = packet
+            .discard_padding
+            .map(|value| {
+                seconds_to_unit_ticks(
+                    Seconds::from_ticks(value, num, den),
+                    self.unit_ns,
+                    self.rounded,
+                )
+            })
+            .transpose()?;
         if let Some(end) = visible_end
             && cmp_seconds(end_seconds, end) == std::cmp::Ordering::Greater
         {
             let excess = end_seconds - end;
-            let excess_ticks = seconds_to_unit_ticks(excess, self.unit_ns, true).unwrap_or(0);
+            let excess_ticks = seconds_to_unit_ticks(excess, self.unit_ns, self.rounded)?;
             if excess_ticks > 0 {
-                discard_padding = Some(excess_ticks);
+                // Both amounts trim the same block end, so keep the larger
+                // requirement instead of dropping the source DiscardPadding.
+                discard_padding = Some(match discard_padding {
+                    Some(current) => current.max(excess_ticks),
+                    None => excess_ticks,
+                });
             }
         }
+        let discard_padding = discard_padding
+            .map(|value| {
+                i64::try_from(value).map_err(|_| Error::invalid("discard padding overflow"))
+            })
+            .transpose()?;
         Ok(Some(PacketIn {
             data,
             pts: i64::try_from(pts_ticks).map_err(|_| Error::invalid("packet PTS overflow"))?,
             duration: duration_ticks,
             sync: packet.sync,
             discardable: packet.discardable,
-            discard_padding: discard_padding.map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+            discard_padding,
         }))
     }
+}
+
+/// Reduces an ISO-BMFF `tx3g`/`text` sample to plain UTF-8 for
+/// `S_TEXT/UTF8`: strips the big-endian `u16` text length prefix and the
+/// modifier boxes trailing the text. Returns `None` for an empty gap
+/// sample.
+fn tx3g_text_to_utf8(data: &[u8]) -> Result<Option<&[u8]>, Error> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let Some((prefix, rest)) = data.split_first_chunk::<2>() else {
+        return Err(Error::invalid(
+            "tx3g sample is shorter than its text length prefix",
+        ));
+    };
+    let declared = usize::from(u16::from_be_bytes(*prefix));
+    let text = match rest.get(..declared) {
+        Some(text) => text,
+        // Some writers leave a stale length; the remainder is usable only
+        // when it is non-empty valid UTF-8.
+        None if !rest.is_empty() && std::str::from_utf8(rest).is_ok() => rest,
+        None => {
+            return Err(Error::invalid(
+                "tx3g text length exceeds the sample payload",
+            ));
+        }
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if std::str::from_utf8(text).is_err() {
+        return Err(Error::invalid("tx3g text payload is not valid UTF-8"));
+    }
+    Ok(Some(text))
 }
 
 fn cmp_seconds(left: Seconds, right: Seconds) -> std::cmp::Ordering {
@@ -413,7 +487,7 @@ fn spec_from_mp4_track(track: &Track, entry: &crate::SampleEntry) -> Result<Trac
         b"vp09" => {
             set_codec_id(&mut spec, "V_VP9");
             let vpcc = config_bytes(entry, CodecKind::Vp9)?;
-            spec.matroska.codec_private = Some(crate::util::vpcc_to_codec_private(&vpcc));
+            spec.matroska.codec_private = Some(crate::util::vpcc_to_codec_private(&vpcc)?);
             spec.matroska.video = Some(video_element(track, entry));
         }
         b"mp4a" => {

@@ -1,6 +1,8 @@
 //! ISO-BMFF demuxer: walks `moov` sample tables once at open and serves
 //! packet descriptors lazily, reading payloads on demand.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::mp4::boxes::{BoxIter, be_u16, be_u32, be_u64, find_child};
@@ -15,6 +17,11 @@ use crate::{
 const MAX_MOOV_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum samples per track accepted from the sample tables.
 const MAX_SAMPLES_PER_TRACK: u64 = 64_000_000;
+/// Maximum `trak` boxes accepted in one `moov`.
+const MAX_TRACKS: usize = 1024;
+/// Maximum sample-table entries kept across all tracks of one file, so many
+/// small tracks cannot multiply allocations.
+const MAX_TABLE_ENTRIES: u64 = 64_000_000;
 /// Maximum total chapter-text payload read at open.
 const MAX_CHAPTER_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -195,40 +202,31 @@ impl TrackCursor {
     }
 }
 
+/// Merge key of a track's pending packet: DTS (falling back to PTS), file
+/// offset, then track slot so equal timestamps keep emission order stable.
+fn merge_key(packet: &Packet, index: usize) -> (i64, u64, usize) {
+    (packet.dts.unwrap_or(packet.pts), packet.data_offset, index)
+}
+
 /// Lazy merged packet iterator over all tracks in decode order.
 pub struct PacketsIter {
     cursors: Vec<TrackCursor>,
     peeked: Vec<Option<Packet>>,
+    /// Min-heap (`Reverse`) holding one key per track that still has samples.
+    /// Track count is capped by `MAX_TRACKS`, so this stays small.
+    pending: BinaryHeap<Reverse<(i64, u64, usize)>>,
 }
 
 impl Iterator for PacketsIter {
     type Item = Result<Packet, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut best: Option<usize> = None;
-        for (index, packet) in self.peeked.iter().enumerate() {
-            let Some(packet) = packet else { continue };
-            let key = (packet.dts.unwrap_or(packet.pts), packet.data_offset, index);
-            let replace = match best {
-                None => true,
-                Some(current) => match self.peeked[current].as_ref() {
-                    Some(incumbent) => {
-                        key < (
-                            incumbent.dts.unwrap_or(incumbent.pts),
-                            incumbent.data_offset,
-                            current,
-                        )
-                    }
-                    None => true,
-                },
-            };
-            if replace {
-                best = Some(index);
-            }
-        }
-        let index = best?;
+        let Reverse((_, _, index)) = self.pending.pop()?;
         let packet = self.peeked[index].take()?;
         self.peeked[index] = self.cursors[index].next_packet();
+        if let Some(next) = self.peeked[index].as_ref() {
+            self.pending.push(Reverse(merge_key(next, index)));
+        }
         Some(Ok(packet))
     }
 }
@@ -313,6 +311,8 @@ impl<R: Read + Seek> Demuxer<R> {
     /// (interleaved across tracks by DTS, then file offset).
     #[must_use]
     pub fn packets(&self) -> PacketsIter {
+        // The per-track table clones are bounded by the global sample-table
+        // budget enforced while parsing `moov` (`MAX_TABLE_ENTRIES`).
         let mut cursors: Vec<TrackCursor> = self
             .tracks
             .iter()
@@ -323,7 +323,17 @@ impl<R: Read + Seek> Demuxer<R> {
         for cursor in &mut cursors {
             peeked.push(cursor.next_packet());
         }
-        PacketsIter { cursors, peeked }
+        let mut pending = BinaryHeap::with_capacity(cursors.len());
+        for (index, packet) in peeked.iter().enumerate() {
+            if let Some(packet) = packet {
+                pending.push(Reverse(merge_key(packet, index)));
+            }
+        }
+        PacketsIter {
+            cursors,
+            peeked,
+            pending,
+        }
     }
 
     /// Returns packets of one track in decode order.
@@ -351,14 +361,18 @@ impl<R: Read + Seek> Demuxer<R> {
     }
 
     fn parse_moov(&mut self, moov_body: &[u8], is_quicktime: bool) -> Result<(), Error> {
-        let mut pending_chpl: Vec<(u64, u64, String)> = Vec::new();
+        let mut pending_chpl: Vec<ChplEntry> = Vec::new();
+        let mut table_budget = MAX_TABLE_ENTRIES;
         for entry in BoxIter::new(moov_body) {
             match &entry.kind {
                 b"mvhd" => {
                     self.movie_timescale = parse_mvhd_timescale(entry.body);
                 }
                 b"trak" => {
-                    let (track, samples) = parse_trak(entry.body, is_quicktime)?;
+                    if self.tracks.len() >= MAX_TRACKS {
+                        return Err(Error::invalid("track count exceeds the cap"));
+                    }
+                    let (track, samples) = parse_trak(entry.body, is_quicktime, &mut table_budget)?;
                     self.tracks.push(track);
                     self.samples.push(samples);
                 }
@@ -381,11 +395,15 @@ impl<R: Read + Seek> Demuxer<R> {
                 track.edit_list.movie_timescale = self.movie_timescale;
             }
         }
-        for (start, duration, title) in pending_chpl {
+        for (start, duration, title, timescale) in pending_chpl {
             self.chapters.push(Chapter {
                 start,
-                duration: Some(duration),
-                timescale: self.movie_timescale,
+                duration,
+                timescale: if timescale == 0 {
+                    self.movie_timescale
+                } else {
+                    timescale
+                },
                 title,
                 source: ChapterSource::Chpl,
             });
@@ -438,8 +456,7 @@ fn scan_top_level<R: Read + Seek>(
 ) -> Result<(u64, u64, bool), Error> {
     let mut offset = 0_u64;
     let mut is_quicktime = false;
-    let mut saw_ftyp = false;
-    while offset + 8 <= file_len {
+    while offset.checked_add(8).is_some_and(|end| end <= file_len) {
         let mut header = [0_u8; 16];
         reader.seek(SeekFrom::Start(offset))?;
         let first = read_up_to(reader, &mut header[..8])?;
@@ -470,7 +487,6 @@ fn scan_top_level<R: Read + Seek>(
             reader.seek(SeekFrom::Start(offset + header_len))?;
             read_up_to(reader, &mut brand)?;
             is_quicktime = brand == *b"qt  ";
-            saw_ftyp = true;
         }
         if kind == *b"moov" {
             let body_len = total
@@ -485,7 +501,6 @@ fn scan_top_level<R: Read + Seek>(
             return Err(Error::invalid("top-level box does not advance"));
         }
         offset = next;
-        let _ = saw_ftyp;
     }
     Err(Error::invalid("no moov box found"))
 }
@@ -513,7 +528,11 @@ fn parse_mvhd_timescale(body: &[u8]) -> u32 {
     clippy::too_many_lines,
     reason = "one trak walk collects header, edit, sample-entry and table facts in a single pass"
 )]
-fn parse_trak(body: &[u8], is_quicktime: bool) -> Result<(Track, TrackSamples), Error> {
+fn parse_trak(
+    body: &[u8],
+    is_quicktime: bool,
+    table_budget: &mut u64,
+) -> Result<(Track, TrackSamples), Error> {
     let mut track_id = 0_u32;
     let mut display_width = 0_u32;
     let mut display_height = 0_u32;
@@ -540,7 +559,7 @@ fn parse_trak(body: &[u8], is_quicktime: bool) -> Result<(Track, TrackSamples), 
             }
             b"edts" => {
                 if let Some(elst) = find_child(entry.body, *b"elst") {
-                    edit_list = parse_elst(elst);
+                    edit_list = parse_elst(elst, table_budget)?;
                 }
             }
             b"tref" => {
@@ -574,7 +593,7 @@ fn parse_trak(body: &[u8], is_quicktime: bool) -> Result<(Track, TrackSamples), 
                         }
                         b"minf" => {
                             if let Some(stbl) = find_child(mdia_entry.body, *b"stbl") {
-                                samples = parse_stbl(stbl)?;
+                                samples = parse_stbl(stbl, table_budget)?;
                             }
                         }
                         _ => {}
@@ -655,12 +674,24 @@ fn parse_tkhd(
     }
 }
 
-fn parse_elst(body: &[u8]) -> EditList {
+fn parse_elst(body: &[u8], table_budget: &mut u64) -> Result<EditList, Error> {
     let version = body.first().copied().unwrap_or(0);
-    let count = be_u32(body, 4).unwrap_or(0) as usize;
+    let count = be_u32(body, 4).unwrap_or(0);
+    let entry_size = if version == 1 { 20 } else { 12 };
+    if u64::from(count) > 1_000_000 {
+        return Err(Error::invalid("edit list entry count exceeds the cap"));
+    }
+    if !table_fits(body, 8, count, entry_size) {
+        return Err(Error::invalid("edit list entries exceed the box payload"));
+    }
+    charge_table_budget(table_budget, count)?;
+    let count = count as usize;
     let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(count)
+        .map_err(|_| Error::invalid("edit list allocation failed"))?;
     let mut offset = 8_usize;
-    for _ in 0..count.min(1_000_000) {
+    for _ in 0..count {
         let (segment_duration, media_time, rate_int, rate_frac, advance) = if version == 1 {
             (
                 be_u64(body, offset).unwrap_or(0),
@@ -692,10 +723,10 @@ fn parse_elst(body: &[u8]) -> EditList {
         });
         offset = next;
     }
-    EditList {
+    Ok(EditList {
         movie_timescale: 0,
         entries,
-    }
+    })
 }
 
 fn parse_mdhd(body: &[u8], is_quicktime: bool) -> (u32, u64, Language) {
@@ -796,7 +827,7 @@ fn parse_sample_entry(kind: [u8; 4], body: &[u8], handler: Option<FourCc>) -> Sa
     ];
     let is_visual = visual_fourccs.contains(&&kind) || handler_kind == TrackKind::Video;
     let is_audio = audio_fourccs.contains(&&kind) || handler_kind == TrackKind::Audio;
-    let video = if is_visual && body.len() >= 26 {
+    let video = if is_visual && body.len() >= 28 {
         Some(VideoInfo {
             width: be_u16(body, 24).unwrap_or(0),
             height: be_u16(body, 26).unwrap_or(0),
@@ -912,114 +943,188 @@ fn parse_codec_config(
     }
 }
 
-fn parse_stbl(body: &[u8]) -> Result<TrackSamples, Error> {
+/// Returns true when `count` entries of `entry_size` bytes each fit after the
+/// `header`-byte fixed prefix of a box body (checked arithmetic).
+fn table_fits(body: &[u8], header: usize, count: u32, entry_size: usize) -> bool {
+    usize::try_from(count)
+        .ok()
+        .and_then(|count| count.checked_mul(entry_size))
+        .and_then(|bytes| bytes.checked_add(header))
+        .is_some_and(|end| end <= body.len())
+}
+
+/// Charges `entries` against the file-wide sample-table budget.
+fn charge_table_budget(budget: &mut u64, entries: u32) -> Result<(), Error> {
+    *budget = budget
+        .checked_sub(u64::from(entries))
+        .ok_or_else(|| Error::invalid("sample table entry budget exceeded"))?;
+    Ok(())
+}
+
+fn parse_stbl(body: &[u8], table_budget: &mut u64) -> Result<TrackSamples, Error> {
     let mut samples = TrackSamples::empty();
     let mut stsc_runs: Vec<(u32, u32, u32)> = Vec::new();
     for entry in BoxIter::new(body) {
         match &entry.kind {
-            b"stsz" => {
-                let sample_size = be_u32(entry.body, 4).unwrap_or(0);
-                let count = be_u32(entry.body, 8).unwrap_or(0);
-                if u64::from(count) > MAX_SAMPLES_PER_TRACK {
-                    return Err(Error::invalid("sample count exceeds the cap"));
-                }
-                samples.sample_count = count;
-                if sample_size != 0 {
-                    samples.sizes = SizeTable::Uniform(sample_size);
-                } else {
-                    let mut sizes = Vec::new();
-                    sizes
-                        .try_reserve_exact(usize::try_from(count).unwrap_or(0))
-                        .map_err(|_| Error::invalid("sample size table allocation failed"))?;
-                    let mut offset = 12_usize;
-                    for _ in 0..count {
-                        sizes.push(be_u32(entry.body, offset).unwrap_or(0));
-                        offset += 4;
-                    }
-                    samples.sizes = SizeTable::List(sizes);
-                }
-            }
-            b"stts" => {
-                samples.duration_runs = parse_runs_u32(entry.body)?;
-            }
+            b"stsz" => parse_stsz(entry.body, &mut samples, table_budget)?,
+            b"stts" => samples.duration_runs = parse_runs_u32(entry.body, table_budget)?,
             b"ctts" => {
                 samples.ctts_version = entry.body.first().copied().unwrap_or(0);
-                samples.ctts_runs = parse_ctts_runs(entry.body, samples.ctts_version)?;
+                samples.ctts_runs =
+                    parse_ctts_runs(entry.body, samples.ctts_version, table_budget)?;
             }
-            b"stss" => {
-                let count = be_u32(entry.body, 4).unwrap_or(0) as usize;
-                if count > 1_000_000 {
-                    return Err(Error::invalid("sync sample count exceeds the cap"));
-                }
-                let mut list = Vec::new();
-                list.try_reserve_exact(count)
-                    .map_err(|_| Error::invalid("sync sample table allocation failed"))?;
-                let mut offset = 8_usize;
-                for _ in 0..count {
-                    list.push(be_u32(entry.body, offset).unwrap_or(0));
-                    offset += 4;
-                }
-                samples.sync_samples = Some(list);
-            }
-            b"stsc" => {
-                let count = be_u32(entry.body, 4).unwrap_or(0) as usize;
-                let mut offset = 8_usize;
-                for _ in 0..count {
-                    let first = be_u32(entry.body, offset).unwrap_or(0);
-                    let per_chunk = be_u32(entry.body, offset + 4).unwrap_or(0);
-                    let desc = be_u32(entry.body, offset + 8).unwrap_or(0);
-                    stsc_runs.push((first, per_chunk, desc));
-                    offset += 12;
-                }
-            }
+            b"stss" => parse_stss(entry.body, &mut samples, table_budget)?,
+            b"stsc" => parse_stsc(entry.body, &mut stsc_runs, table_budget)?,
             b"stco" => {
-                let count = be_u32(entry.body, 4).unwrap_or(0) as usize;
-                if count > 10_000_000 {
-                    return Err(Error::invalid("chunk count exceeds the cap"));
-                }
-                let mut offsets = Vec::new();
-                offsets
-                    .try_reserve_exact(count)
-                    .map_err(|_| Error::invalid("chunk offset table allocation failed"))?;
-                let mut offset = 8_usize;
-                for _ in 0..count {
-                    offsets.push(u64::from(be_u32(entry.body, offset).unwrap_or(0)));
-                    offset += 4;
-                }
-                samples.chunk_offsets = offsets;
+                samples.chunk_offsets = parse_chunk_offsets(entry.body, false, table_budget)?;
             }
             b"co64" => {
-                let count = be_u32(entry.body, 4).unwrap_or(0) as usize;
-                if count > 10_000_000 {
-                    return Err(Error::invalid("chunk count exceeds the cap"));
-                }
-                let mut offsets = Vec::new();
-                offsets
-                    .try_reserve_exact(count)
-                    .map_err(|_| Error::invalid("chunk offset table allocation failed"))?;
-                let mut offset = 8_usize;
-                for _ in 0..count {
-                    offsets.push(be_u64(entry.body, offset).unwrap_or(0));
-                    offset += 8;
-                }
-                samples.chunk_offsets = offsets;
+                samples.chunk_offsets = parse_chunk_offsets(entry.body, true, table_budget)?;
             }
             _ => {}
         }
     }
     samples.chunk_sample_counts = chunk_counts(&samples, &stsc_runs)?;
-    if !samples.duration_runs.is_empty() {
-        // Extend/truncate the run table view is handled lazily by the
-        // cursor (missing runs read as duration 0 -> None).
-    }
     Ok(samples)
 }
 
-fn parse_runs_u32(body: &[u8]) -> Result<Vec<(u32, u32)>, Error> {
-    let count = be_u32(body, 4).unwrap_or(0) as usize;
-    if count > 4_000_000 {
+/// Parses a `stsz` sample-size table into `samples`.
+fn parse_stsz(
+    body: &[u8],
+    samples: &mut TrackSamples,
+    table_budget: &mut u64,
+) -> Result<(), Error> {
+    let sample_size = be_u32(body, 4).unwrap_or(0);
+    let count = be_u32(body, 8).unwrap_or(0);
+    if u64::from(count) > MAX_SAMPLES_PER_TRACK {
+        return Err(Error::invalid("sample count exceeds the cap"));
+    }
+    // 12-byte header (version/flags, sample_size, count), then either a
+    // per-sample size list or no entry bytes at all.
+    let entry_size = if sample_size == 0 { 4 } else { 0 };
+    if !table_fits(body, 12, count, entry_size) {
+        return Err(Error::invalid("sample size table exceeds the box payload"));
+    }
+    charge_table_budget(table_budget, count)?;
+    samples.sample_count = count;
+    if sample_size != 0 {
+        samples.sizes = SizeTable::Uniform(sample_size);
+        return Ok(());
+    }
+    let mut sizes = Vec::new();
+    sizes
+        .try_reserve_exact(usize::try_from(count).unwrap_or(0))
+        .map_err(|_| Error::invalid("sample size table allocation failed"))?;
+    let mut offset = 12_usize;
+    for _ in 0..count {
+        sizes.push(be_u32(body, offset).unwrap_or(0));
+        offset += 4;
+    }
+    samples.sizes = SizeTable::List(sizes);
+    Ok(())
+}
+
+/// Parses a `stss` sync-sample table into `samples`.
+fn parse_stss(
+    body: &[u8],
+    samples: &mut TrackSamples,
+    table_budget: &mut u64,
+) -> Result<(), Error> {
+    let count = be_u32(body, 4).unwrap_or(0);
+    if u64::from(count) > 1_000_000 {
+        return Err(Error::invalid("sync sample count exceeds the cap"));
+    }
+    if !table_fits(body, 8, count, 4) {
+        return Err(Error::invalid("sync sample table exceeds the box payload"));
+    }
+    charge_table_budget(table_budget, count)?;
+    let count = count as usize;
+    let mut list = Vec::new();
+    list.try_reserve_exact(count)
+        .map_err(|_| Error::invalid("sync sample table allocation failed"))?;
+    let mut offset = 8_usize;
+    for _ in 0..count {
+        list.push(be_u32(body, offset).unwrap_or(0));
+        offset += 4;
+    }
+    samples.sync_samples = Some(list);
+    Ok(())
+}
+
+/// Parses a `stsc` sample-to-chunk table into `runs`.
+fn parse_stsc(
+    body: &[u8],
+    runs: &mut Vec<(u32, u32, u32)>,
+    table_budget: &mut u64,
+) -> Result<(), Error> {
+    let count = be_u32(body, 4).unwrap_or(0);
+    if u64::from(count) > 4_000_000 {
+        return Err(Error::invalid("sample-to-chunk run count exceeds the cap"));
+    }
+    if !table_fits(body, 8, count, 12) {
+        return Err(Error::invalid(
+            "sample-to-chunk table exceeds the box payload",
+        ));
+    }
+    charge_table_budget(table_budget, count)?;
+    runs.try_reserve_exact(count as usize)
+        .map_err(|_| Error::invalid("sample-to-chunk table allocation failed"))?;
+    let mut offset = 8_usize;
+    for _ in 0..count {
+        let Some(end) = offset.checked_add(12) else {
+            break;
+        };
+        if end > body.len() {
+            break;
+        }
+        let first = be_u32(body, offset).unwrap_or(0);
+        let per_chunk = be_u32(body, offset + 4).unwrap_or(0);
+        let desc = be_u32(body, offset + 8).unwrap_or(0);
+        runs.push((first, per_chunk, desc));
+        offset = end;
+    }
+    Ok(())
+}
+
+/// Parses a `stco` (32-bit) or `co64` (64-bit) chunk-offset table.
+fn parse_chunk_offsets(body: &[u8], wide: bool, table_budget: &mut u64) -> Result<Vec<u64>, Error> {
+    let count = be_u32(body, 4).unwrap_or(0);
+    if u64::from(count) > 10_000_000 {
+        return Err(Error::invalid("chunk count exceeds the cap"));
+    }
+    let entry_size = if wide { 8 } else { 4 };
+    if !table_fits(body, 8, count, entry_size) {
+        return Err(Error::invalid("chunk offset table exceeds the box payload"));
+    }
+    charge_table_budget(table_budget, count)?;
+    let count = count as usize;
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(count)
+        .map_err(|_| Error::invalid("chunk offset table allocation failed"))?;
+    let mut offset = 8_usize;
+    for _ in 0..count {
+        let value = if wide {
+            be_u64(body, offset).unwrap_or(0)
+        } else {
+            u64::from(be_u32(body, offset).unwrap_or(0))
+        };
+        offsets.push(value);
+        offset = offset.saturating_add(entry_size);
+    }
+    Ok(offsets)
+}
+
+fn parse_runs_u32(body: &[u8], table_budget: &mut u64) -> Result<Vec<(u32, u32)>, Error> {
+    let count = be_u32(body, 4).unwrap_or(0);
+    if u64::from(count) > 4_000_000 {
         return Err(Error::invalid("sample table run count exceeds the cap"));
     }
+    if !table_fits(body, 8, count, 8) {
+        return Err(Error::invalid("sample table runs exceed the box payload"));
+    }
+    charge_table_budget(table_budget, count)?;
+    let count = count as usize;
     let mut runs = Vec::new();
     runs.try_reserve_exact(count)
         .map_err(|_| Error::invalid("sample table allocation failed"))?;
@@ -1034,13 +1139,24 @@ fn parse_runs_u32(body: &[u8]) -> Result<Vec<(u32, u32)>, Error> {
     Ok(runs)
 }
 
-fn parse_ctts_runs(body: &[u8], version: u8) -> Result<Vec<(u32, i64)>, Error> {
-    let count = be_u32(body, 4).unwrap_or(0) as usize;
-    if count > 4_000_000 {
+fn parse_ctts_runs(
+    body: &[u8],
+    version: u8,
+    table_budget: &mut u64,
+) -> Result<Vec<(u32, i64)>, Error> {
+    let count = be_u32(body, 4).unwrap_or(0);
+    if u64::from(count) > 4_000_000 {
         return Err(Error::invalid(
             "composition offset run count exceeds the cap",
         ));
     }
+    if !table_fits(body, 8, count, 8) {
+        return Err(Error::invalid(
+            "composition offset runs exceed the box payload",
+        ));
+    }
+    charge_table_budget(table_budget, count)?;
+    let count = count as usize;
     let mut runs = Vec::new();
     runs.try_reserve_exact(count)
         .map_err(|_| Error::invalid("composition offset table allocation failed"))?;
@@ -1106,7 +1222,10 @@ fn chunk_counts(samples: &TrackSamples, stsc_runs: &[(u32, u32, u32)]) -> Result
     Ok(counts)
 }
 
-fn parse_udta(body: &[u8]) -> (Vec<MetadataItem>, Vec<(u64, u64, String)>) {
+/// One `chpl` chapter: start, optional duration, title and start timescale.
+type ChplEntry = (u64, Option<u64>, String, u32);
+
+fn parse_udta(body: &[u8]) -> (Vec<MetadataItem>, Vec<ChplEntry>) {
     let mut items = Vec::new();
     let mut chpl = Vec::new();
     for entry in BoxIter::new(body) {
@@ -1219,14 +1338,22 @@ fn parse_ilst_data(body: &[u8]) -> (bool, Vec<u8>, Vec<u8>) {
     }
 }
 
-fn parse_chpl(body: &[u8]) -> Vec<(u64, u64, String)> {
+fn parse_chpl(body: &[u8]) -> Vec<ChplEntry> {
+    // Nero `chpl`: version 1 stores starts in 100 ns units, a u8 entry count
+    // and no duration. Version 0 used the movie timescale with a u32 count and
+    // a u32 duration per entry.
+    const HUNDRED_NS_TIMESCALE: u32 = 10_000_000;
     let version = body.first().copied().unwrap_or(1);
     let mut offset = 4_usize;
     if version == 1 {
         offset += 4; // reserved
     }
-    let count = be_u32(body, offset).unwrap_or(0) as usize;
-    offset += 4;
+    let count = if version == 1 {
+        usize::from(body.get(offset).copied().unwrap_or(0))
+    } else {
+        be_u32(body, offset).unwrap_or(0) as usize
+    };
+    offset += if version == 1 { 1 } else { 4 };
     let mut chapters = Vec::new();
     if count > 100_000 {
         return chapters;
@@ -1234,14 +1361,13 @@ fn parse_chpl(body: &[u8]) -> Vec<(u64, u64, String)> {
     for _ in 0..count {
         let (start, duration, title, advance) = if version == 1 {
             let start = be_u64(body, offset).unwrap_or(0);
-            let duration = be_u64(body, offset + 8).unwrap_or(0);
-            let title_len = body.get(offset + 16).copied().unwrap_or(0) as usize;
-            let title_start = offset + 17;
+            let title_len = body.get(offset + 8).copied().unwrap_or(0) as usize;
+            let title_start = offset + 9;
             let title_end = title_start.saturating_add(title_len);
             let title = body
                 .get(title_start..title_end)
                 .map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned());
-            (start, duration, title, title_end)
+            (start, None, title, title_end)
         } else {
             let start = u64::from(be_u32(body, offset).unwrap_or(0));
             let duration = u64::from(be_u32(body, offset + 4).unwrap_or(0));
@@ -1251,12 +1377,17 @@ fn parse_chpl(body: &[u8]) -> Vec<(u64, u64, String)> {
             let title = body
                 .get(title_start..title_end)
                 .map_or_default(|bytes| String::from_utf8_lossy(bytes).into_owned());
-            (start, duration, title, title_end)
+            (start, Some(duration), title, title_end)
         };
         if advance > body.len() {
             break;
         }
-        chapters.push((start, duration, title));
+        let timescale = if version == 1 {
+            HUNDRED_NS_TIMESCALE
+        } else {
+            0
+        };
+        chapters.push((start, duration, title, timescale));
         offset = advance;
     }
     chapters

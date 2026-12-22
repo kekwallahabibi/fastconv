@@ -2,7 +2,7 @@
 //! source (MP4 or Matroska) track and converts packet timestamps into the
 //! target track timescale, preserving the source edit list semantics.
 
-use crate::mp4::boxes::box_bytes;
+use crate::mp4::boxes::{box_bytes, push_box};
 use crate::mp4::mux::build_sample_entry;
 use crate::mp4::{AudioCodec, PacketIn, SampleEntrySpec, TrackSpec, VisualCodec};
 use crate::util::Seconds;
@@ -52,6 +52,13 @@ impl StreamCopy {
         );
         let mut spec = TrackSpec::new(track.kind, timescale, spec_entry);
         spec.language = track.language.clone();
+        // Matroska DefaultDuration is in nanoseconds; the muxer wants track
+        // ticks so the final sample without a stored duration is not 1 tick.
+        if let Some(ns) = track.matroska.as_ref().and_then(|mkv| mkv.default_duration) {
+            let ticks = Seconds::from_unsigned_ticks(ns, 1, 1_000_000_000)
+                .to_ticks_rounded(i128::from(timescale));
+            spec.default_duration = u32::try_from(ticks.max(0)).ok().filter(|value| *value > 0);
+        }
         spec.edit_list = edit_list;
         if track.kind == crate::TrackKind::Video {
             spec.display_width = track.display_width;
@@ -365,11 +372,13 @@ fn codec_delay_edit_list(
     shift_seconds: Seconds,
 ) -> Option<EditList> {
     // Matroska CodecDelay expresses audio priming: mirror it as an edit
-    // that skips the priming samples.
-    let codec_delay_ns = track
-        .matroska
-        .as_ref()
-        .map_or(0_i128, |mkv| i128::from(mkv.codec_delay));
+    // that skips the priming samples. Opus already carries its pre-skip in
+    // `dOps`, so an edit list would trim the same samples twice.
+    let mkv = track.matroska.as_ref()?;
+    if mkv.codec_id == "A_OPUS" {
+        return None;
+    }
+    let codec_delay_ns = i128::from(mkv.codec_delay);
     if codec_delay_ns == 0 || packets.is_empty() {
         return None;
     }
@@ -485,7 +494,7 @@ fn packets_first_pts(packets: &[Packet], num: i128, den: i128) -> Seconds {
 /// Builds the target sample-entry specification from a Matroska track.
 /// Returns the entry plus an optional preferred media timescale.
 fn spec_from_matroska(
-    track: &Track,
+    _track: &Track,
     mkv: &crate::matroska::MatroskaTrack,
 ) -> Result<(SampleEntrySpec, Option<u32>), Error> {
     let private = mkv.codec_private.clone().unwrap_or_default();
@@ -495,7 +504,6 @@ fn spec_from_matroska(
             u16::try_from(video.pixel_height).unwrap_or(u16::MAX),
         )
     });
-    let _ = track;
     if let Some(audio) = audio_spec_from_matroska(mkv, &private) {
         return audio;
     }
@@ -658,10 +666,32 @@ fn build_flac_entry(
 }
 
 fn build_tx3g_entry() -> Vec<u8> {
-    // Minimal tx3g entry: the parser only needs the fourcc/raw entry; text
-    // samples are carried as plain packet payloads by this crate's
-    // stream-copy path.
-    let mut body = vec![0_u8; 28];
-    body[6..8].copy_from_slice(&1_u16.to_be_bytes());
+    // `tx3g` (3GPP TS 26.245) sample entry: the SampleEntry header, the
+    // mandatory display/box/style records, then a font table.
+    let mut body = Vec::with_capacity(8 + 30 + 24);
+    body.extend_from_slice(&[0; 6]); // reserved
+    body.extend_from_slice(&1_u16.to_be_bytes()); // data reference index
+    body.extend_from_slice(&0_u32.to_be_bytes()); // display flags
+    body.push(0); // horizontal justification (left)
+    body.push(0); // vertical justification (top)
+    body.extend_from_slice(&[0, 0, 0, 0]); // background colour (RGBA)
+    // BoxRecord: top, left, bottom, right.
+    for edge in [0_i16; 4] {
+        body.extend_from_slice(&edge.to_be_bytes());
+    }
+    // StyleRecord: one default style covering every character.
+    body.extend_from_slice(&0_u16.to_be_bytes()); // start char
+    body.extend_from_slice(&u16::MAX.to_be_bytes()); // end char
+    body.extend_from_slice(&1_u16.to_be_bytes()); // font ID
+    body.push(0); // face style flags
+    body.push(12); // font size
+    body.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // text colour (RGBA)
+    // ftab: one font entry matching the style's font ID.
+    let mut ftab = Vec::new();
+    ftab.extend_from_slice(&1_u16.to_be_bytes()); // entry count
+    ftab.extend_from_slice(&1_u16.to_be_bytes()); // font ID
+    ftab.push(5); // font name length
+    ftab.extend_from_slice(b"Serif");
+    push_box(&mut body, b"ftab", &ftab);
     box_bytes(b"tx3g", &body)
 }

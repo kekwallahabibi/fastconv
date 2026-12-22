@@ -4,13 +4,14 @@
 /// How a video track's display size is expressed (Matroska `DisplayUnit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayUnit {
-    /// Unit unspecified (Matroska default).
+    /// Display width/height are absolute pixel counts (Matroska value 0,
+    /// the element default).
     #[default]
-    Unspecified,
-    /// Display width/height are absolute pixel counts.
     Pixels,
-    /// Display width/height are percentages of the coded size.
-    Percent,
+    /// Display width/height are in centimeters.
+    Centimeters,
+    /// Display width/height are in inches.
+    Inches,
     /// Display size is a display aspect ratio.
     AspectRatio,
 }
@@ -18,18 +19,18 @@ pub enum DisplayUnit {
 impl DisplayUnit {
     pub(crate) const fn from_u64(value: u64) -> Self {
         match value {
-            1 => Self::Pixels,
-            2 => Self::Percent,
+            1 => Self::Centimeters,
+            2 => Self::Inches,
             3 => Self::AspectRatio,
-            _ => Self::Unspecified,
+            _ => Self::Pixels,
         }
     }
 
     pub(crate) const fn to_u64(self) -> u64 {
         match self {
-            Self::Unspecified => 0,
-            Self::Pixels => 1,
-            Self::Percent => 2,
+            Self::Pixels => 0,
+            Self::Centimeters => 1,
+            Self::Inches => 2,
             Self::AspectRatio => 3,
         }
     }

@@ -247,7 +247,9 @@ pub(crate) fn esds_body(object_type: u8, asc: &[u8]) -> Vec<u8> {
     decoder_cfg.extend_from_slice(&0_u32.to_be_bytes());
     decoder_cfg.extend_from_slice(&descriptor(0x05, asc));
     let mut es_desc = Vec::with_capacity(decoder_cfg.len().saturating_add(12));
-    es_desc.extend_from_slice(&[0x00, 0x01, 0x00]);
+    // Keep `ES_ID = 0` for output parity with the previous `containr` muxer;
+    // readers resolve tracks by the sample entry, not this descriptor field.
+    es_desc.extend_from_slice(&[0x00, 0x00, 0x00]);
     es_desc.extend_from_slice(&descriptor(0x04, &decoder_cfg));
     es_desc.extend_from_slice(&descriptor(0x06, &[0x02]));
     let mut esds = Vec::with_capacity(es_desc.len().saturating_add(5));
@@ -280,7 +282,14 @@ pub(crate) fn opus_head_to_dops(head: &[u8]) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&gain.to_be_bytes());
     out.push(mapping_family);
     if mapping_family != 0 {
-        out.extend_from_slice(&head[19..]);
+        // The channel-mapping table is `stream count` + `coupled count` + one
+        // byte per channel; copy exactly that many bytes so a truncated table
+        // is rejected and trailing garbage is not carried into `dOps`.
+        let table_len = 2_usize.saturating_add(usize::from(channels));
+        let table = head
+            .get(19..19_usize.saturating_add(table_len))
+            .ok_or_else(|| Error::invalid("OpusHead channel mapping table is truncated"))?;
+        out.extend_from_slice(table);
     }
     Ok(out)
 }
@@ -309,7 +318,9 @@ pub(crate) fn dops_to_opus_head(dops: &[u8]) -> Result<Vec<u8>, Error> {
     out.push(1);
     out.push(channels);
     out.extend_from_slice(&pre_skip.to_le_bytes());
-    out.extend_from_slice(&input_rate.to_be_bytes());
+    // `OpusHead` stores the input sample rate little-endian (RFC 7845 §5.1);
+    // only `dOps` uses big-endian.
+    out.extend_from_slice(&input_rate.to_le_bytes());
     out.extend_from_slice(&gain.to_le_bytes());
     out.push(mapping_family);
     if mapping_family != 0 {
@@ -373,7 +384,7 @@ fn parse_vp9_codec_private(data: &[u8]) -> Option<Vp9Features> {
     Some(features)
 }
 
-fn vp9_features_to_codec_private(features: &Vp9Features) -> Vec<u8> {
+fn vp9_features_to_codec_private(features: &Vp9Features) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let mut push = |id: u8, value: u8| {
         out.push(id);
@@ -404,19 +415,22 @@ fn vp9_features_to_codec_private(features: &Vp9Features) -> Vec<u8> {
     if let Some(value) = features.matrix {
         push(8, value);
     }
-    if !features.init_data.is_empty()
-        && let Ok(len) = u8::try_from(features.init_data.len())
-    {
+    if !features.init_data.is_empty() {
+        // Record id 9 carries a one-byte length, so longer init data cannot be
+        // represented; fail instead of silently writing an incomplete record.
+        let len = u8::try_from(features.init_data.len()).map_err(|_| {
+            Error::invalid("VP9 initialization data exceeds the Matroska record length")
+        })?;
         out.push(9);
         out.push(len);
         out.extend_from_slice(&features.init_data);
     }
-    out
+    Ok(out)
 }
 
 /// Converts a `vpcC` body to Matroska VP9 codec-feature records; returns an
 /// empty payload for bodies that do not parse.
-pub(crate) fn vpcc_to_codec_private(body: &[u8]) -> Vec<u8> {
+pub(crate) fn vpcc_to_codec_private(body: &[u8]) -> Result<Vec<u8>, Error> {
     let parse = |body: &[u8]| -> Option<Vp9Features> {
         if *body.first()? != 1 {
             return None;
@@ -440,9 +454,10 @@ pub(crate) fn vpcc_to_codec_private(body: &[u8]) -> Vec<u8> {
             init_data: body.get(12..end)?.to_vec(),
         })
     };
-    parse(body).map_or_else(Vec::new, |features| {
-        vp9_features_to_codec_private(&features)
-    })
+    parse(body).map_or_else(
+        || Ok(Vec::new()),
+        |features| vp9_features_to_codec_private(&features),
+    )
 }
 
 /// Converts Matroska VP9 codec-feature records to a `vpcC` body.

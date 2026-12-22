@@ -21,6 +21,14 @@ use crate::{
 const MAX_METADATA_ELEMENT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TRACKS: usize = 1024;
 const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Cap on indexed attachments (each retains name/mime/description strings).
+const MAX_ATTACHMENTS: usize = 1024;
+/// Total retained attachment metadata (name + mime + description) bytes.
+const MAX_ATTACHMENT_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+/// Cap on indexed packets (matches the previous `containr` frame limit).
+const MAX_FRAMES: usize = 16_777_216;
+/// Cap on `ChapterAtom` nesting depth (matches the previous `containr` limit).
+const MAX_CHAPTER_DEPTH: u32 = 32;
 /// Cap on block header bytes read to decode lacing (2 + 255*8 worst case).
 const MAX_BLOCK_HEADER_BYTES: usize = 4096;
 
@@ -99,7 +107,7 @@ impl<R: Read + Seek> Demuxer<R> {
         let mut chapter_ranges: Vec<(u64, u64)> = Vec::new();
 
         // EBML header element.
-        let header = read_header(&mut reader, 0, file_len)
+        let header = read_header(&mut reader, 0, file_len)?
             .ok_or_else(|| Error::invalid("missing EBML header"))?;
         if header.id != 0x1A45_DFA3 {
             return Err(Error::invalid("input does not start with an EBML header"));
@@ -108,7 +116,7 @@ impl<R: Read + Seek> Demuxer<R> {
         if pos >= file_len {
             return Err(Error::invalid("no Matroska segment found"));
         }
-        let segment = read_header(&mut reader, pos, file_len)
+        let segment = read_header(&mut reader, pos, file_len)?
             .ok_or_else(|| Error::invalid("missing Matroska segment"))?;
         if segment.id != 0x1853_8067 {
             return Err(Error::invalid("input has no Matroska segment"));
@@ -123,7 +131,7 @@ impl<R: Read + Seek> Demuxer<R> {
         pos = segment.body_start;
 
         while pos < segment_end {
-            let Some(element) = read_header(&mut reader, pos, segment_end) else {
+            let Some(element) = read_header(&mut reader, pos, segment_end)? else {
                 truncated = true;
                 break;
             };
@@ -176,14 +184,13 @@ impl<R: Read + Seek> Demuxer<R> {
                 }
                 0x1254_C367 => {
                     // Tags
-                    if element.size.is_some()
-                        && let Ok(body) = read_body(
+                    if element.size.is_some() {
+                        let body = read_body(
                             &mut reader,
                             element.body_start,
-                            effective_end - element.body_start,
+                            effective_end.saturating_sub(element.body_start),
                             MAX_METADATA_ELEMENT_BYTES,
-                        )
-                    {
+                        )?;
                         metadata = parse_tags(&body);
                     }
                 }
@@ -206,7 +213,7 @@ impl<R: Read + Seek> Demuxer<R> {
                         // find where the next segment-level element or
                         // the segment end begins.
                         let (range_end, next_pos, hit_truncation) =
-                            scan_cluster_end(&mut reader, element.body_start, segment_end);
+                            scan_cluster_end(&mut reader, element.body_start, segment_end)?;
                         truncated |= hit_truncation;
                         cluster_ranges.push((element.body_start, range_end));
                         pos = next_pos;
@@ -228,14 +235,25 @@ impl<R: Read + Seek> Demuxer<R> {
         }
 
         for &(start, end) in &chapter_ranges {
-            if let Ok(body) = read_body(&mut reader, start, end - start, MAX_METADATA_ELEMENT_BYTES)
-            {
-                chapters.extend(parse_chapters(&body));
-            }
+            let body = read_body(
+                &mut reader,
+                start,
+                end.saturating_sub(start),
+                MAX_METADATA_ELEMENT_BYTES,
+            )?;
+            chapters.extend(parse_chapters(&body));
         }
         let mut packets: Vec<Packet> = Vec::new();
         for &(start, end) in &cluster_ranges {
-            let (mut found, hit_truncation) = parse_cluster(&mut reader, start, end, &raw_tracks);
+            let budget = MAX_FRAMES.saturating_sub(packets.len());
+            let (mut found, hit_truncation) = parse_cluster(
+                &mut reader,
+                start,
+                end,
+                &raw_tracks,
+                timestamp_scale,
+                budget,
+            )?;
             truncated |= hit_truncation;
             packets.append(&mut found);
         }
@@ -267,7 +285,8 @@ impl<R: Read + Seek> Demuxer<R> {
     #[must_use]
     pub fn packets(&self) -> PacketsIter {
         // Owned snapshot: callers read payloads through `&mut self` while
-        // iterating, so the iterator must not borrow the demuxer.
+        // iterating (see `read_packet_into`), so a borrowing iterator would
+        // not compile for them. The snapshot is bounded by `MAX_FRAMES`.
         PacketsIter {
             packets: self.packets.clone(),
             next_index: 0,
@@ -352,45 +371,64 @@ fn read_header_at(
     reader: &mut (impl Read + Seek),
     offset: u64,
     limit: u64,
-) -> Option<(u32, Option<u64>, u64)> {
+) -> Result<Option<(u32, Option<u64>, u64)>, Error> {
     if offset >= limit {
-        return None;
+        return Ok(None);
     }
-    reader.seek(SeekFrom::Start(offset)).ok()?;
+    reader.seek(SeekFrom::Start(offset))?;
     let mut buf = [0_u8; 12];
-    let want = usize::try_from((limit - offset).min(12)).ok()?;
+    let want = usize::try_from((limit - offset).min(12)).unwrap_or(0);
     let mut filled = 0_usize;
     while filled < want {
         match reader.read(&mut buf[filled..want]) {
             Ok(0) => break,
             Ok(count) => filled += count,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            // A real I/O failure is not truncation: propagate it.
+            Err(err) => return Err(Error::Io(err)),
         }
     }
-    let (id, id_len) = decode_id(&buf[..filled])?;
-    let (size, size_len) = decode_size(buf.get(id_len..filled)?)?;
-    let header_len = u64::try_from(id_len.checked_add(size_len)?).ok()?;
-    if offset + header_len > limit && size.is_some() {
+    // A short/undecodable header is clean truncation, not an I/O error.
+    let Some((id, id_len)) = decode_id(&buf[..filled]) else {
+        return Ok(None);
+    };
+    let Some((size, size_len)) = decode_size(buf.get(id_len..filled).unwrap_or(&[])) else {
+        return Ok(None);
+    };
+    let Some(header_len) = id_len
+        .checked_add(size_len)
+        .and_then(|len| u64::try_from(len).ok())
+    else {
+        return Ok(None);
+    };
+    if offset.saturating_add(header_len) > limit && size.is_some() {
         // Header itself runs past the limit: truncated.
         // (Still report what decoded when the bytes were available.)
-        if filled < id_len + size_len {
-            return None;
+        if filled < id_len.saturating_add(size_len) {
+            return Ok(None);
         }
     }
-    Some((id, size, header_len))
+    Ok(Some((id, size, header_len)))
 }
 
-fn read_header(reader: &mut (impl Read + Seek), offset: u64, limit: u64) -> Option<ElementHeader> {
-    let (id, size, header_len) = read_header_at(reader, offset, limit)?;
-    let body_start = offset.checked_add(header_len)?;
+fn read_header(
+    reader: &mut (impl Read + Seek),
+    offset: u64,
+    limit: u64,
+) -> Result<Option<ElementHeader>, Error> {
+    let Some((id, size, header_len)) = read_header_at(reader, offset, limit)? else {
+        return Ok(None);
+    };
+    let Some(body_start) = offset.checked_add(header_len) else {
+        return Ok(None);
+    };
     let end = size.map_or(limit, |value| body_start.saturating_add(value));
-    Some(ElementHeader {
+    Ok(Some(ElementHeader {
         id,
         size,
         body_start,
         end,
-    })
+    }))
 }
 
 fn read_body(
@@ -406,24 +444,24 @@ fn scan_cluster_end(
     reader: &mut (impl Read + Seek),
     start: u64,
     segment_end: u64,
-) -> (u64, u64, bool) {
+) -> Result<(u64, u64, bool), Error> {
     let mut pos = start;
     let mut truncated = false;
     while pos < segment_end {
-        let Some(element) = read_header(reader, pos, segment_end) else {
-            return (pos, pos, true);
+        let Some(element) = read_header(reader, pos, segment_end)? else {
+            return Ok((pos, pos, true));
         };
         if is_segment_level(element.id) {
-            return (pos, pos, truncated);
+            return Ok((pos, pos, truncated));
         }
         if let Some(size) = element.size {
             let next = element.body_start.saturating_add(size);
             if next <= pos {
-                return (pos, pos, true);
+                return Ok((pos, pos, true));
             }
             if next > segment_end {
                 truncated = true;
-                return (segment_end, segment_end, truncated);
+                return Ok((segment_end, segment_end, truncated));
             }
             pos = next;
         } else {
@@ -432,31 +470,31 @@ fn scan_cluster_end(
             let mut inner = element.body_start;
             loop {
                 if inner >= segment_end {
-                    return (segment_end, segment_end, truncated);
+                    return Ok((segment_end, segment_end, truncated));
                 }
-                let Some(child) = read_header(reader, inner, segment_end) else {
-                    return (inner, inner, true);
+                let Some(child) = read_header(reader, inner, segment_end)? else {
+                    return Ok((inner, inner, true));
                 };
                 if is_segment_level(child.id) {
-                    return (inner, inner, truncated);
+                    return Ok((inner, inner, truncated));
                 }
                 match child.size {
                     Some(size) => {
                         let next = child.body_start.saturating_add(size);
                         if next <= inner {
-                            return (inner, inner, true);
+                            return Ok((inner, inner, true));
                         }
                         inner = next;
                         if inner >= segment_end {
-                            return (segment_end, segment_end, truncated);
+                            return Ok((segment_end, segment_end, truncated));
                         }
                     }
-                    None => return (inner, inner, true),
+                    None => return Ok((inner, inner, true)),
                 }
             }
         }
     }
-    (segment_end, segment_end, truncated)
+    Ok((segment_end, segment_end, truncated))
 }
 
 const fn is_segment_level(id: u32) -> bool {
@@ -608,8 +646,9 @@ fn parse_projection(body: &[u8]) -> MatroskaProjection {
         match id {
             0x7671 => projection.projection_type = body_uint(child),
             0x7672 => projection.private = child.to_vec(),
-            0x7673 => projection.pitch = body_float(child).unwrap_or(0.0),
-            0x7674 => projection.yaw = body_float(child).unwrap_or(0.0),
+            // Matroska: 0x7673 = ProjectionPoseYaw, 0x7674 = ProjectionPosePitch.
+            0x7673 => projection.yaw = body_float(child).unwrap_or(0.0),
+            0x7674 => projection.pitch = body_float(child).unwrap_or(0.0),
             0x7675 => projection.roll = body_float(child).unwrap_or(0.0),
             _ => {}
         }
@@ -697,11 +736,35 @@ fn timebase_from_scale(timestamp_scale: u64) -> Timebase {
     }
 }
 
+/// Converts a track's Matroska `DefaultDuration` (nanoseconds) to ticks of
+/// the segment timestamp scale; `None` when absent, zero or rounds to zero.
+fn default_duration_ticks(
+    raw_tracks: &[RawTrack],
+    track_number: u64,
+    timestamp_scale: u64,
+) -> Option<u64> {
+    if timestamp_scale == 0 {
+        return None;
+    }
+    raw_tracks
+        .iter()
+        .find(|raw| raw.number == track_number)
+        .and_then(|raw| raw.matroska.default_duration)
+        .map(|ns| {
+            ns.saturating_add(timestamp_scale / 2)
+                .checked_div(timestamp_scale)
+                .unwrap_or(0)
+        })
+        .filter(|ticks| *ticks > 0)
+}
+
 fn fill_packet_durations(packets: &mut [Packet], raw_tracks: &[RawTrack], timestamp_scale: u64) {
-    // Packets without a stored BlockDuration take the track
-    // DefaultDuration when present; otherwise the delta to the next
-    // presentation timestamp on the same track (presentation order, so
-    // B-frame reorder cannot produce negative or inflated durations).
+    // Packets without a stored BlockDuration take the track DefaultDuration
+    // when present; otherwise the delta to the next distinct presentation
+    // timestamp on the same track is split across a lace group (packets that
+    // share one pts), so laced frames get positive, non-overlapping durations.
+    // Presentation order avoids negative or inflated durations under B-frame
+    // reorder.
     let mut indices_by_track: Vec<(u32, Vec<usize>)> = Vec::new();
     for (index, packet) in packets.iter().enumerate() {
         match indices_by_track
@@ -713,21 +776,9 @@ fn fill_packet_durations(packets: &mut [Packet], raw_tracks: &[RawTrack], timest
         }
     }
     for (track_id, indices) in &indices_by_track {
-        let default_ticks = raw_tracks
-            .iter()
-            .find(|raw| u32::try_from(raw.number).unwrap_or(u32::MAX) == *track_id)
-            .and_then(|raw| raw.matroska.default_duration)
-            .map(|ns| {
-                if timestamp_scale == 0 {
-                    0
-                } else {
-                    ns.saturating_add(timestamp_scale / 2)
-                        .checked_div(timestamp_scale)
-                        .unwrap_or(0)
-                }
-            })
-            .filter(|value| *value > 0);
-        if let Some(default_ticks) = default_ticks {
+        if let Some(default_ticks) =
+            default_duration_ticks(raw_tracks, u64::from(*track_id), timestamp_scale)
+        {
             for &index in indices {
                 if packets[index].duration.is_none() {
                     packets[index].duration = Some(default_ticks);
@@ -738,21 +789,67 @@ fn fill_packet_durations(packets: &mut [Packet], raw_tracks: &[RawTrack], timest
         let mut by_pts: Vec<usize> = indices.clone();
         by_pts.sort_by_key(|&index| packets[index].pts);
         let mut previous_delta: Option<u64> = None;
-        for (position, &index) in by_pts.iter().enumerate() {
-            if packets[index].duration.is_some() {
-                continue;
+        let mut group_start = 0_usize;
+        while group_start < by_pts.len() {
+            let mut group_end = group_start.saturating_add(1);
+            while group_end < by_pts.len()
+                && packets[by_pts[group_end]].pts == packets[by_pts[group_start]].pts
+            {
+                group_end = group_end.saturating_add(1);
             }
-            let next_delta = by_pts.get(position + 1).and_then(|&next| {
-                let delta = packets[next].pts.saturating_sub(packets[index].pts);
+            let count = u64::try_from(group_end.saturating_sub(group_start)).unwrap_or(u64::MAX);
+            let next_delta = by_pts.get(group_end).and_then(|&next| {
+                let delta = packets[next]
+                    .pts
+                    .saturating_sub(packets[by_pts[group_start]].pts);
                 u64::try_from(delta).ok().filter(|value| *value > 0)
             });
-            let derived = next_delta.or(previous_delta);
+            if let Some(delta) = next_delta.or(previous_delta) {
+                let share = delta.checked_div(count).unwrap_or(0);
+                let remainder = delta.checked_rem(count).unwrap_or(0);
+                let last = group_end.saturating_sub(1);
+                for (offset, &packet_index) in by_pts[group_start..group_end].iter().enumerate() {
+                    if packets[packet_index].duration.is_some() {
+                        continue;
+                    }
+                    let position = group_start.saturating_add(offset);
+                    let duration = if share > 0 {
+                        // Even split; the remainder goes to the group's last frame.
+                        if position == last {
+                            share.saturating_add(remainder)
+                        } else {
+                            share
+                        }
+                    } else if position == last {
+                        // Delta smaller than the group: keep the whole positive
+                        // delta on the last frame instead of storing zero.
+                        delta
+                    } else {
+                        continue;
+                    };
+                    packets[packet_index].duration = Some(duration);
+                }
+            }
             if let Some(delta) = next_delta {
                 previous_delta = Some(delta);
             }
-            packets[index].duration = derived;
+            group_start = group_end;
         }
     }
+}
+
+/// Appends `found` to `packets`, rejecting the append when it would push the
+/// running packet count past `budget` (checked before the move).
+fn push_frames(
+    packets: &mut Vec<Packet>,
+    found: &mut Vec<Packet>,
+    budget: usize,
+) -> Result<(), Error> {
+    if packets.len().saturating_add(found.len()) > budget {
+        return Err(Error::invalid("Matroska packet count exceeds the cap"));
+    }
+    packets.append(found);
+    Ok(())
 }
 
 fn parse_cluster(
@@ -760,13 +857,15 @@ fn parse_cluster(
     start: u64,
     end: u64,
     raw_tracks: &[RawTrack],
-) -> (Vec<Packet>, bool) {
+    timestamp_scale: u64,
+    frame_budget: usize,
+) -> Result<(Vec<Packet>, bool), Error> {
     let mut packets = Vec::new();
     let mut truncated = false;
     let mut pos = start;
     let mut cluster_timestamp: i64 = 0;
     while pos < end {
-        let Some(element) = read_header(reader, pos, end) else {
+        let Some(element) = read_header(reader, pos, end)? else {
             truncated = true;
             break;
         };
@@ -779,35 +878,39 @@ fn parse_cluster(
         }
         match element.id {
             0xE7 => {
-                let body_len = end.min(body_end) - element.body_start;
-                if body_len <= 8
-                    && let Ok(body) = read_body(reader, element.body_start, body_len, 8)
-                    && let Some(value) = body_uint(&body)
-                {
-                    cluster_timestamp = i64::try_from(value).unwrap_or(i64::MAX);
+                let body_len = end.min(body_end).saturating_sub(element.body_start);
+                if body_len <= 8 {
+                    let body = read_body(reader, element.body_start, body_len, 8)?;
+                    if let Some(value) = body_uint(&body) {
+                        cluster_timestamp = i64::try_from(value).unwrap_or(i64::MAX);
+                    }
                 }
             }
             0xA3 => {
                 let (mut found, hit) = parse_block(
                     reader,
                     element.body_start,
-                    body_end - element.body_start,
+                    body_end.saturating_sub(element.body_start),
                     cluster_timestamp,
                     raw_tracks,
+                    timestamp_scale,
                 );
                 truncated |= hit;
-                packets.append(&mut found);
+                push_frames(&mut packets, &mut found, frame_budget)?;
             }
             0xA0 => {
+                let remaining = frame_budget.saturating_sub(packets.len());
                 let (mut found, hit) = parse_block_group(
                     reader,
                     element.body_start,
                     body_end,
                     cluster_timestamp,
                     raw_tracks,
-                );
+                    timestamp_scale,
+                    remaining,
+                )?;
                 truncated |= hit;
-                packets.append(&mut found);
+                push_frames(&mut packets, &mut found, frame_budget)?;
             }
             _ => {}
         }
@@ -820,7 +923,7 @@ fn parse_cluster(
             break;
         }
     }
-    (packets, truncated)
+    Ok((packets, truncated))
 }
 
 fn parse_block_group(
@@ -829,14 +932,16 @@ fn parse_block_group(
     end: u64,
     cluster_timestamp: i64,
     raw_tracks: &[RawTrack],
-) -> (Vec<Packet>, bool) {
+    timestamp_scale: u64,
+    frame_budget: usize,
+) -> Result<(Vec<Packet>, bool), Error> {
     let mut packets: Vec<Packet> = Vec::new();
     let mut truncated = false;
     let mut duration_ticks: Option<u64> = None;
     let mut discard_ticks: Option<i64> = None;
     let mut pos = start;
     while pos < end {
-        let Some(element) = read_header(reader, pos, end) else {
+        let Some(element) = read_header(reader, pos, end)? else {
             truncated = true;
             break;
         };
@@ -852,26 +957,25 @@ fn parse_block_group(
                 let (mut found, hit) = parse_block(
                     reader,
                     element.body_start,
-                    body_end - element.body_start,
+                    body_end.saturating_sub(element.body_start),
                     cluster_timestamp,
                     raw_tracks,
+                    timestamp_scale,
                 );
                 truncated |= hit;
-                packets.append(&mut found);
+                push_frames(&mut packets, &mut found, frame_budget)?;
             }
             0x9B => {
-                let body_len = body_end - element.body_start;
-                if body_len <= 8
-                    && let Ok(body) = read_body(reader, element.body_start, body_len, 8)
-                {
+                let body_len = body_end.saturating_sub(element.body_start);
+                if body_len <= 8 {
+                    let body = read_body(reader, element.body_start, body_len, 8)?;
                     duration_ticks = body_uint(&body);
                 }
             }
             0x75A2 => {
-                let body_len = body_end - element.body_start;
-                if body_len <= 8
-                    && let Ok(body) = read_body(reader, element.body_start, body_len, 8)
-                {
+                let body_len = body_end.saturating_sub(element.body_start);
+                if body_len <= 8 {
+                    let body = read_body(reader, element.body_start, body_len, 8)?;
                     discard_ticks = body_sint(&body);
                 }
             }
@@ -893,7 +997,7 @@ fn parse_block_group(
     {
         last.discard_padding = Some(discard);
     }
-    (packets, truncated)
+    Ok((packets, truncated))
 }
 
 fn parse_block(
@@ -902,6 +1006,7 @@ fn parse_block(
     len: u64,
     cluster_timestamp: i64,
     raw_tracks: &[RawTrack],
+    timestamp_scale: u64,
 ) -> (Vec<Packet>, bool) {
     let read_len = len.min(u64::try_from(MAX_BLOCK_HEADER_BYTES).unwrap_or(u64::MAX));
     let Ok(header_bytes) = crate::util::read_at_vec(reader, offset, read_len, u64::MAX) else {
@@ -932,14 +1037,25 @@ fn parse_block(
         1 => xiph_lace_frames(&header_bytes, cursor, len),
         _ => ebml_lace_frames(&header_bytes, cursor, len),
     };
+    let base_pts = cluster_timestamp.saturating_add(i64::from(timecode));
+    let default_ticks = default_duration_ticks(raw_tracks, track_number, timestamp_scale);
     let mut packets = Vec::with_capacity(frames.len());
     for (frame_index, &(relative_start, size)) in frames.iter().enumerate() {
+        let (pts, duration) = default_ticks.map_or((base_pts, None), |ticks| {
+            // Laced frames are contiguous in time: each starts one
+            // DefaultDuration after the previous one.
+            let advance = u64::try_from(frame_index)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(ticks);
+            let advance = i64::try_from(advance).unwrap_or(i64::MAX);
+            (base_pts.saturating_add(advance), Some(ticks))
+        });
         let sync = keyframe && (frame_index == 0 || is_audio);
         packets.push(Packet {
             track_id,
-            pts: cluster_timestamp.saturating_add(i64::from(timecode)),
+            pts,
             dts: None,
-            duration: None,
+            duration,
             sync,
             discard_padding: None,
             discardable: discardable && frame_index == 0,
@@ -1057,10 +1173,11 @@ fn parse_attachments(
     end: u64,
 ) -> Result<(Vec<Attachment>, bool), Error> {
     let mut attachments = Vec::new();
+    let mut metadata_bytes: u64 = 0;
     let mut truncated = false;
     let mut pos = start;
     while pos < end {
-        let Some(element) = read_header(reader, pos, end) else {
+        let Some(element) = read_header(reader, pos, end)? else {
             truncated = true;
             break;
         };
@@ -1082,7 +1199,7 @@ fn parse_attachments(
             };
             let mut inner = element.body_start;
             while inner < body_end {
-                let Some(child) = read_header(reader, inner, body_end) else {
+                let Some(child) = read_header(reader, inner, body_end)? else {
                     truncated = true;
                     break;
                 };
@@ -1105,16 +1222,15 @@ fn parse_attachments(
                             Some(read_string(reader, child.body_start, child_end)?);
                     }
                     0x46AE => {
-                        let len = child_end - child.body_start;
-                        if len <= 8
-                            && let Ok(body) = read_body(reader, child.body_start, len, 8)
-                        {
+                        let len = child_end.saturating_sub(child.body_start);
+                        if len <= 8 {
+                            let body = read_body(reader, child.body_start, len, 8)?;
                             attachment.uid = body_uint(&body).unwrap_or(0);
                         }
                     }
                     0x465C => {
                         attachment.data_offset = child.body_start;
-                        attachment.data_len = child_end - child.body_start;
+                        attachment.data_len = child_end.saturating_sub(child.body_start);
                     }
                     _ => {}
                 }
@@ -1123,6 +1239,22 @@ fn parse_attachments(
                     break;
                 }
                 inner = child_end;
+            }
+            if attachments.len() >= MAX_ATTACHMENTS {
+                return Err(Error::invalid("Matroska attachment count exceeds the cap"));
+            }
+            let retained = u64::try_from(attachment.name.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(attachment.mime.len()).unwrap_or(u64::MAX))
+                .saturating_add(
+                    u64::try_from(attachment.description.as_ref().map_or(0, String::len))
+                        .unwrap_or(u64::MAX),
+                );
+            metadata_bytes = metadata_bytes.saturating_add(retained);
+            if metadata_bytes > MAX_ATTACHMENT_METADATA_BYTES {
+                return Err(Error::invalid(
+                    "Matroska attachment metadata exceeds the cap",
+                ));
             }
             attachments.push(attachment);
         }
@@ -1196,8 +1328,12 @@ fn collect_chapter_atom(body: &[u8], edition_uid: Option<u64>, depth: u32, out: 
             depth,
         },
     });
-    for child in nested {
-        collect_chapter_atom(child, edition_uid, depth.saturating_add(1), out);
+    // Cap nesting so a crafted file cannot drive unbounded recursion; the
+    // chapter above is already collected and deeper atoms are ignored.
+    if depth < MAX_CHAPTER_DEPTH {
+        for child in nested {
+            collect_chapter_atom(child, edition_uid, depth.saturating_add(1), out);
+        }
     }
 }
 

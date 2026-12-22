@@ -4,6 +4,7 @@
 //! emit those elements after the clusters at finish (both orders are valid
 //! segment layouts).
 
+use std::collections::HashSet;
 use std::io::Write;
 
 use crate::mkv::ebml::{
@@ -155,6 +156,9 @@ impl<W: Write> Muxer<W> {
             i128::from(timebase.den.max(1)),
         );
         let pts_segment = seconds_to_segment_ticks(pts_seconds, scale, true)?;
+        if pts_segment < 0 {
+            return Err(Error::invalid("negative Matroska segment timestamp"));
+        }
         let duration_segment = match packet.duration {
             Some(duration) => Some(seconds_to_segment_ticks(
                 Seconds::from_unsigned_ticks(
@@ -190,18 +194,23 @@ impl<W: Write> Muxer<W> {
         let mut header = Vec::with_capacity(16);
         write_vint_value(&mut header, number);
         header.extend_from_slice(&timecode.to_be_bytes());
+        // The keyframe and discardable bits are only defined in a
+        // SimpleBlock flags byte; a Block inside a BlockGroup marks a
+        // keyframe by the absence of ReferenceBlock instead.
         let mut flags: u8 = 0;
-        if packet.sync {
-            flags |= 0x80;
-        }
-        if packet.discardable && !use_group {
-            flags |= 0x01;
+        if !use_group {
+            if packet.sync {
+                flags |= 0x80;
+            }
+            if packet.discardable {
+                flags |= 0x01;
+            }
         }
         header.push(flags);
         let mut block_body = header;
         block_body.extend_from_slice(packet.data);
-        let block_element = element_bytes(0xA1, &block_body);
         if use_group {
+            let block_element = element_bytes(0xA1, &block_body);
             let mut group_body = Vec::with_capacity(block_element.len() + 24);
             group_body.extend_from_slice(&block_element);
             if let Some(duration) = duration_segment {
@@ -210,6 +219,15 @@ impl<W: Write> Muxer<W> {
                     0x9B,
                     &uint_body(u64::try_from(duration).unwrap_or(u64::MAX)),
                 );
+            }
+            if !packet.sync {
+                // Reference the preceding frame: its duration when known,
+                // otherwise one tick. Never zero, which would self-reference.
+                let reference = duration_segment
+                    .filter(|duration| *duration > 0)
+                    .and_then(|duration| i64::try_from(duration).ok())
+                    .unwrap_or(1);
+                push_element(&mut group_body, 0xFB, &sint_body(-i128::from(reference)));
             }
             if let Some(discard) = discard_segment {
                 let encoded = sint_body(discard);
@@ -246,7 +264,7 @@ impl<W: Write> Muxer<W> {
         }
         let info = build_info(self.options.timestamp_scale);
         self.writer.write_all(&info)?;
-        let tracks_element = build_tracks(&self.tracks);
+        let tracks_element = build_tracks(&self.tracks)?;
         self.writer.write_all(&tracks_element)?;
         self.phase = Phase::Streaming;
         self.write_metadata_elements()?;
@@ -336,10 +354,13 @@ fn sint_body(value: i128) -> Vec<u8> {
 
 fn build_ebml_header(doc_type: DocType) -> Vec<u8> {
     let mut body = Vec::new();
+    // RFC 8794 EBML header: EBMLVersion, EBMLReadVersion, EBMLMaxIDLength,
+    // EBMLMaxSizeLength. This writer emits 4-byte element IDs and 8-byte
+    // size VINTs (unknown-size Segment), so the declared maxima must match.
     push_uint(&mut body, 0x4286, 1);
-    push_uint(&mut body, 0x42F2, 1);
-    push_uint(&mut body, 0x42F3, 4);
-    push_uint(&mut body, 0x42F4, 8);
+    push_uint(&mut body, 0x42F7, 1);
+    push_uint(&mut body, 0x42F2, 4);
+    push_uint(&mut body, 0x42F3, 8);
     push_string(&mut body, 0x4282, doc_type.as_str());
     push_uint(&mut body, 0x4287, doc_type.version());
     push_uint(&mut body, 0x4285, 2);
@@ -364,30 +385,38 @@ fn track_type_value(kind: TrackKind) -> u64 {
     }
 }
 
-fn build_tracks(tracks: &[TrackState]) -> Vec<u8> {
+fn build_tracks(tracks: &[TrackState]) -> Result<Vec<u8>, Error> {
     // Assign UIDs: preserve explicit ones, fill gaps deterministically.
-    let mut assigned: Vec<u64> = Vec::with_capacity(tracks.len());
+    let mut assigned: HashSet<u64> = HashSet::with_capacity(tracks.len());
+    let mut uids: Vec<u64> = Vec::with_capacity(tracks.len());
     for track in tracks {
-        let mut uid = if track.spec.matroska.uid != 0 {
+        let preferred = if track.spec.matroska.uid != 0 {
             track.spec.matroska.uid
         } else {
             track.number
         };
-        if assigned.contains(&uid) {
-            let mut candidate = uid.saturating_add(1);
+        let uid = if assigned.contains(&preferred) {
+            let mut candidate = preferred
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("track UID space exhausted"))?;
             while assigned.contains(&candidate) {
-                candidate = candidate.saturating_add(1);
+                candidate = candidate
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("track UID space exhausted"))?;
             }
-            uid = candidate;
-        }
-        assigned.push(uid);
+            candidate
+        } else {
+            preferred
+        };
+        assigned.insert(uid);
+        uids.push(uid);
     }
     let mut body = Vec::new();
-    for (track, uid) in tracks.iter().zip(&assigned) {
+    for (track, uid) in tracks.iter().zip(&uids) {
         let entry = build_track_entry(&track.spec, track.number, *uid);
         body.extend_from_slice(&entry);
     }
-    element_bytes(0x1654_AE6B, &body)
+    Ok(element_bytes(0x1654_AE6B, &body))
 }
 
 fn build_track_entry(spec: &TrackSpec, number: u64, uid: u64) -> Vec<u8> {
@@ -515,11 +544,11 @@ fn build_video_element(video: &crate::matroska::MatroskaVideo) -> Option<Vec<u8>
         if !projection.private.is_empty() {
             push_binary(&mut proj_body, 0x7672, &projection.private);
         }
-        if projection.pitch != 0.0 {
-            push_float64(&mut proj_body, 0x7673, projection.pitch);
-        }
         if projection.yaw != 0.0 {
-            push_float64(&mut proj_body, 0x7674, projection.yaw);
+            push_float64(&mut proj_body, 0x7673, projection.yaw);
+        }
+        if projection.pitch != 0.0 {
+            push_float64(&mut proj_body, 0x7674, projection.pitch);
         }
         if projection.roll != 0.0 {
             push_float64(&mut proj_body, 0x7675, projection.roll);

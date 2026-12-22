@@ -51,6 +51,9 @@ pub struct Muxer<W: Read + Write + Seek> {
     data_start: u64,
     data_len: u64,
     finished: bool,
+    /// Set when a sink write fails; every later write/finish must fail so a
+    /// truncated `mdat` is never reported as a successful file.
+    poisoned: bool,
 }
 
 impl<W: Read + Write + Seek> Muxer<W> {
@@ -58,8 +61,12 @@ impl<W: Read + Write + Seek> Muxer<W> {
     /// header at the writer's current position.
     ///
     /// # Errors
-    /// Returns an I/O error when the header cannot be written.
+    /// Returns an error when the movie timescale is zero or the header
+    /// cannot be written.
     pub fn new(mut writer: W, options: MuxOptions) -> Result<Self, Error> {
+        if options.movie_timescale == 0 {
+            return Err(Error::invalid("movie timescale must be non-zero"));
+        }
         let base = writer.stream_position()?;
         let ftyp = build_ftyp(options.brand);
         writer.write_all(&ftyp)?;
@@ -83,6 +90,7 @@ impl<W: Read + Write + Seek> Muxer<W> {
             data_start: mdat_header_offset + 16,
             data_len: 0,
             finished: false,
+            poisoned: false,
         })
     }
 
@@ -154,6 +162,11 @@ impl<W: Read + Write + Seek> Muxer<W> {
     /// Returns an error for an unknown track, a non-zero first DTS, a
     /// non-increasing DTS, or an I/O failure while flushing a chunk.
     pub fn write_packet(&mut self, track_id: TrackId, packet: &PacketIn<'_>) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::invalid(
+                "muxer is unusable after an earlier write failure",
+            ));
+        }
         if self.finished {
             return Err(Error::invalid("cannot write a packet after finish"));
         }
@@ -212,6 +225,11 @@ impl<W: Read + Write + Seek> Muxer<W> {
     /// Returns an error when no tracks were added, sample tables overflow
     /// their fields, or the writer fails.
     pub fn finish(mut self) -> Result<W, Error> {
+        if self.poisoned {
+            return Err(Error::invalid(
+                "muxer is unusable after an earlier write failure",
+            ));
+        }
         if self.tracks.is_empty() {
             return Err(Error::invalid("cannot finish an MP4 with no tracks"));
         }
@@ -299,24 +317,48 @@ impl<W: Read + Write + Seek> Muxer<W> {
     }
 
     fn flush_chunk(&mut self, index: usize) -> Result<(), Error> {
-        let (bytes, relative_offset, count) = {
+        if self.poisoned {
+            return Err(Error::invalid(
+                "muxer is unusable after an earlier write failure",
+            ));
+        }
+        let (bytes, relative, count) = {
             let track = &mut self.tracks[index];
             if track.current_chunk_samples == 0 {
                 return Ok(());
             }
-            let bytes = std::mem::take(&mut track.current_chunk);
-            let relative = self.data_len;
-            let count = track.current_chunk_samples;
-            track.current_chunk_samples = 0;
-            track.chunks.push(relative);
-            track.chunk_counts.push(count);
-            (bytes, relative, count)
+            (
+                std::mem::take(&mut track.current_chunk),
+                self.data_len,
+                track.current_chunk_samples,
+            )
         };
-        let _ = (relative_offset, count);
-        self.writer
-            .seek(SeekFrom::Start(self.data_start + self.data_len))?;
-        self.writer.write_all(&bytes)?;
-        self.data_len += bytes.len() as u64;
+        let Some(offset) = self.data_start.checked_add(self.data_len) else {
+            self.poisoned = true;
+            return Err(Error::invalid("mdat offset overflow"));
+        };
+        let written = self
+            .writer
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.writer.write_all(&bytes));
+        if let Err(err) = written {
+            self.poisoned = true;
+            // Keep the unflushed bytes so the track state stays consistent even
+            // though the muxer can no longer produce a valid file.
+            self.tracks[index].current_chunk = bytes;
+            return Err(err.into());
+        }
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let Some(data_len) = self.data_len.checked_add(len) else {
+            self.poisoned = true;
+            return Err(Error::invalid("mdat size overflow"));
+        };
+        self.data_len = data_len;
+        // Commit the chunk table only after the bytes reached the sink.
+        let track = &mut self.tracks[index];
+        track.chunks.push(relative);
+        track.chunk_counts.push(count);
+        track.current_chunk_samples = 0;
         Ok(())
     }
 
@@ -334,24 +376,24 @@ impl<W: Read + Write + Seek> Muxer<W> {
     }
 
     fn build_moov(&self, final_data_start: u64) -> Result<Vec<u8>, Error> {
-        let movie_timescale = u64::from(self.options.movie_timescale.max(1));
+        let movie_timescale = self.options.movie_timescale;
         let mut movie_duration: u64 = 0;
         for track in &self.tracks {
-            let media_end = track_media_end_ticks(track)?;
-            let seconds =
-                Seconds::from_unsigned_ticks(media_end, 1, i128::from(track.spec.timescale.max(1)));
-            let in_movie = seconds.to_ticks_rounded(i128::from(movie_timescale));
-            let in_movie = u64::try_from(in_movie).unwrap_or(0);
-            movie_duration = movie_duration.max(in_movie);
+            movie_duration = movie_duration.max(track_movie_duration(track, movie_timescale)?);
         }
+        let next_track_id = u32::try_from(self.tracks.len())
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(|| Error::invalid("too many tracks"))?;
         let mut moov_body = Vec::new();
         push_box(
             &mut moov_body,
             b"mvhd",
             &mvhd_body(
-                self.options.movie_timescale,
+                movie_timescale,
                 movie_duration,
                 movie_duration > u64::from(u32::MAX),
+                next_track_id,
             ),
         );
         for (index, track) in self.tracks.iter().enumerate() {
@@ -359,7 +401,7 @@ impl<W: Read + Write + Seek> Muxer<W> {
             let trak = build_trak(
                 track,
                 track_id,
-                self.options.movie_timescale,
+                movie_timescale,
                 final_data_start,
                 self.options.brand.is_quicktime(),
             )?;
@@ -370,7 +412,7 @@ impl<W: Read + Write + Seek> Muxer<W> {
             push_box(&mut moov_body, b"meta", &meta);
         }
         if !self.chapters.is_empty() {
-            let chpl = build_chpl(&self.chapters, self.options.movie_timescale);
+            let chpl = build_chpl(&self.chapters)?;
             let mut udta_body = Vec::new();
             push_box(&mut udta_body, b"chpl", &chpl);
             push_box(&mut moov_body, b"udta", &udta_body);
@@ -404,7 +446,33 @@ fn track_media_end_ticks(track: &TrackState) -> Result<u64, Error> {
     u64::try_from(end).map_err(|_| Error::invalid("track end timestamp is negative"))
 }
 
-fn mvhd_body(timescale: u32, duration: u64, version1: bool) -> Vec<u8> {
+/// Presentation duration of a track in movie-timescale ticks. With an edit
+/// list the presentation length is the sum of its segment durations (empty
+/// edits included); otherwise it is the media duration rescaled.
+fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> Result<u64, Error> {
+    let movie = i128::from(movie_timescale);
+    if !track.edit_list.entries.is_empty() {
+        let edit_timescale = i128::from(track.edit_list.movie_timescale.max(1));
+        let mut total: u64 = 0;
+        for entry in &track.edit_list.entries {
+            let ticks = Seconds::from_unsigned_ticks(entry.segment_duration, 1, edit_timescale)
+                .to_ticks_rounded(movie);
+            let ticks = u64::try_from(ticks)
+                .map_err(|_| Error::invalid("edit list duration exceeds the movie range"))?;
+            total = total
+                .checked_add(ticks)
+                .ok_or_else(|| Error::invalid("edit list duration overflow"))?;
+        }
+        return Ok(total);
+    }
+    let media_end = track_media_end_ticks(track)?;
+    let seconds =
+        Seconds::from_unsigned_ticks(media_end, 1, i128::from(track.spec.timescale.max(1)));
+    u64::try_from(seconds.to_ticks_rounded(movie))
+        .map_err(|_| Error::invalid("track duration exceeds the movie range"))
+}
+
+fn mvhd_body(timescale: u32, duration: u64, version1: bool, next_track_id: u32) -> Vec<u8> {
     let mut body = Vec::new();
     if version1 {
         body.push(1);
@@ -431,7 +499,7 @@ fn mvhd_body(timescale: u32, duration: u64, version1: bool) -> Vec<u8> {
         body.extend_from_slice(&value.to_be_bytes());
     }
     body.extend_from_slice(&[0; 24]);
-    body.extend_from_slice(&0_u32.to_be_bytes()); // next track ID placeholder, fixed below by caller convention 0
+    body.extend_from_slice(&next_track_id.to_be_bytes()); // next track ID
     body
 }
 
@@ -445,10 +513,7 @@ fn build_trak(
 ) -> Result<Vec<u8>, Error> {
     let spec = &track.spec;
     let media_end = track_media_end_ticks(track)?;
-    let seconds = Seconds::from_unsigned_ticks(media_end, 1, i128::from(spec.timescale.max(1)));
-    let duration_movie =
-        u64::try_from(seconds.to_ticks_rounded(i128::from(i64::from(movie_timescale.max(1)))))
-            .unwrap_or(0);
+    let duration_movie = track_movie_duration(track, movie_timescale)?;
     let version1 = duration_movie > u64::from(u32::MAX);
     let mut body = Vec::new();
     // tkhd
@@ -702,7 +767,10 @@ fn ctts_box(track: &TrackState) -> Result<Option<Vec<u8>>, Error> {
     let version_flags = if signed { 0x0100_0000 } else { 0 };
     let mut runs: Vec<(u32, i64)> = Vec::new();
     for sample in &track.samples {
-        let offset = sample.pts - sample.dts;
+        let offset = sample
+            .pts
+            .checked_sub(sample.dts)
+            .ok_or_else(|| Error::invalid("composition offset overflow"))?;
         match runs.last_mut() {
             Some(last) if last.1 == offset && last.0 < u32::MAX => last.0 += 1,
             _ => runs.push((1, offset)),
@@ -781,10 +849,12 @@ fn stsc_box(track: &TrackState) -> Vec<u8> {
 }
 
 fn stsz_box(track: &TrackState) -> Vec<u8> {
-    let uniform = track
-        .samples
-        .first()
-        .is_none_or(|first| track.samples.iter().all(|sample| sample.size == first.size));
+    // The uniform form stores one size for every sample; a zero first size
+    // would make the table claim zero-byte samples, so fall back to the
+    // per-sample list in that case.
+    let uniform = track.samples.first().is_some_and(|first| {
+        first.size != 0 && track.samples.iter().all(|sample| sample.size == first.size)
+    });
     let mut body = Vec::new();
     if uniform {
         let size = track.samples.first().map_or(0, |sample| sample.size);
@@ -968,34 +1038,31 @@ fn build_ilst_item(item: &MetadataItem) -> Option<Vec<u8>> {
     Some(box_bytes(b"----", &body))
 }
 
-fn build_chpl(chapters: &[crate::Chapter], movie_timescale: u32) -> Vec<u8> {
+fn build_chpl(chapters: &[crate::Chapter]) -> Result<Vec<u8>, Error> {
+    // Nero `chpl`: version 1, 4 reserved bytes, a u8 entry count, then each
+    // entry as start in 100 ns units (u64) + title length (u8) + title.
+    const HUNDRED_NS_PER_SECOND: i128 = 10_000_000;
+    let count = chapters.len().min(usize::from(u8::MAX));
     let mut body = Vec::new();
     body.push(1); // version
     body.extend_from_slice(&[0; 3]);
     body.extend_from_slice(&0_u32.to_be_bytes()); // reserved
-    body.extend_from_slice(
-        &u32::try_from(chapters.len())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-    let target = i128::from(i64::from(movie_timescale.max(1)));
-    for chapter in chapters {
-        let start = Seconds::from_unsigned_ticks(
-            chapter.start,
-            1,
-            i128::from(i64::from(chapter.timescale.max(1))),
-        )
-        .to_ticks_rounded(target);
-        let duration = chapter.duration.map_or(0, |value| {
-            Seconds::from_unsigned_ticks(value, 1, i128::from(i64::from(chapter.timescale.max(1))))
-                .to_ticks_rounded(target)
-        });
+    body.push(u8::try_from(count).unwrap_or(u8::MAX));
+    for chapter in chapters.iter().take(count) {
+        let start =
+            Seconds::from_unsigned_ticks(chapter.start, 1, i128::from(chapter.timescale.max(1)))
+                .to_ticks_rounded(HUNDRED_NS_PER_SECOND);
+        let start = u64::try_from(start)
+            .map_err(|_| Error::invalid("chapter start exceeds the chpl range"))?;
+        body.extend_from_slice(&start.to_be_bytes());
         let title = chapter.title.as_bytes();
-        let take = title.len().min(255);
-        body.extend_from_slice(&u64::try_from(start).unwrap_or(0).to_be_bytes());
-        body.extend_from_slice(&u64::try_from(duration).unwrap_or(0).to_be_bytes());
-        body.push(u8::try_from(take).unwrap_or(255));
+        let mut take = title.len().min(usize::from(u8::MAX));
+        // Never split a multi-byte UTF-8 title.
+        while take > 0 && !chapter.title.is_char_boundary(take) {
+            take -= 1;
+        }
+        body.push(u8::try_from(take).unwrap_or(0));
         body.extend_from_slice(&title[..take]);
     }
-    body
+    Ok(body)
 }
