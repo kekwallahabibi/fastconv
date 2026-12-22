@@ -1518,7 +1518,7 @@ fn encode_mp3_track(
         return Err(encode_error(path, "no samples to encode as MP3"));
     }
     let channels = target_channels;
-    let mut encoder = rusty_mp3::Mp3Encoder::new(rusty_mp3::Mp3EncoderConfig {
+    let mut encoder = fc_mp3::Mp3Encoder::new(fc_mp3::Mp3EncoderConfig {
         bitrate_kbps: checked_mp3_bitrate_kbps(config, rate, path)?,
         vbr_quality: None,
     });
@@ -1530,7 +1530,7 @@ fn encode_mp3_track(
     loop {
         match encoder.next_packet() {
             Ok(frame) => frames.push(frame),
-            Err(rusty_mp3::Error::Eof | rusty_mp3::Error::Again) => break,
+            Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => break,
             Err(err) => return Err(encode_error(path, format!("MP3 drain failed: {err}"))),
         }
     }
@@ -2504,7 +2504,7 @@ enum StreamingAudioEncoder {
     Mp3 {
         rate: u32,
         channels: u16,
-        encoder: Box<rusty_mp3::Mp3Encoder>,
+        encoder: Box<fc_mp3::Mp3Encoder>,
         sample_offset: u64,
         frame_samples: u64,
         // The first packet is the LAME Info tag; its counts are only final
@@ -2636,11 +2636,10 @@ impl StreamingAudioEncoder {
                         format!("MP3 output supports mono/stereo only, got {channels}"),
                     ));
                 }
-                let mp3_encoder =
-                    Box::new(rusty_mp3::Mp3Encoder::new(rusty_mp3::Mp3EncoderConfig {
-                        bitrate_kbps: checked_mp3_bitrate_kbps(config, rate, Path::new("mp3"))?,
-                        vbr_quality: None,
-                    }));
+                let mp3_encoder = Box::new(fc_mp3::Mp3Encoder::new(fc_mp3::Mp3EncoderConfig {
+                    bitrate_kbps: checked_mp3_bitrate_kbps(config, rate, Path::new("mp3"))?,
+                    vbr_quality: None,
+                }));
                 let track = ContainerTrack {
                     codec: VideoCodec::Mp3,
                     width: None,
@@ -2844,7 +2843,7 @@ impl StreamingAudioEncoder {
                                 out.push(packet);
                             }
                         }
-                        Err(rusty_mp3::Error::Eof | rusty_mp3::Error::Again) => break,
+                        Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => break,
                         Err(err) => {
                             return Err(encode_error(
                                 Path::new("mp3"),
@@ -3071,9 +3070,13 @@ impl StreamingAudioEncoder {
                 encoder.finish();
                 let mut out = Vec::new();
                 // `finish()` finalizes the Info tag's frame and byte counts.
-                // Replace the held placeholder before the muxer sees it.
-                if let (Some(tag), Some(mut held)) = (encoder.lame_tag_frame(), held_tag.take()) {
-                    held.data = tag.to_vec();
+                // Replace the held placeholder before the muxer sees it. When
+                // the frame is too small for an identifiable tag the encoder
+                // emits none, and the held packet is real audio.
+                if let Some(mut held) = held_tag.take() {
+                    if let Some(tag) = encoder.lame_tag_frame() {
+                        held.data = tag.to_vec();
+                    }
                     out.push(held);
                 }
                 loop {
@@ -3095,7 +3098,7 @@ impl StreamingAudioEncoder {
                                 data,
                             });
                         }
-                        Err(rusty_mp3::Error::Eof | rusty_mp3::Error::Again) => break,
+                        Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => break,
                         Err(err) => {
                             return Err(encode_error(
                                 Path::new("mp3"),

@@ -91,7 +91,7 @@ opus-pure.workspace = true
 fc-png.workspace = true
 fc-resample.workspace = true
 fc-aac.workspace = true
-rusty_mp3.workspace = true
+fc-mp3.workspace = true
 symphonia.workspace = true
 fc-avif-mux = { workspace = true, optional = true }
 fc-gif.workspace = true

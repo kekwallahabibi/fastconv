@@ -132,7 +132,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-aac]
 opt-level = 3
-[profile.release-mobile.package.rusty_mp3]
+[profile.release-mobile.package.fc-mp3]
 opt-level = 3
 [profile.release-mobile.package.fc-flac]
 opt-level = 3

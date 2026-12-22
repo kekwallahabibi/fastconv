@@ -583,11 +583,11 @@ pub enum AudioRateControl {
 pub struct AudioOptionSampleRate(NonZeroU32);
 
 impl AudioOptionSampleRate {
-    /// The nine MPEG Layer III sample rates accepted by `rusty_mp3`.
+    /// The nine MPEG Layer III sample rates accepted by `fc-mp3`.
     pub const MP3_RATES: [u32; 9] = [
         8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
     ];
-    /// MPEG-2/2.5 Layer III rates. `rusty_mp3` caps Layer III at 160 kbps here and
+    /// MPEG-2/2.5 Layer III rates. `fc-mp3` caps Layer III at 160 kbps here and
     /// silently snaps a higher bitrate down, so the domain rejects that combination.
     pub const MP3_MPEG2_RATES: [u32; 6] = [8_000, 11_025, 12_000, 16_000, 22_050, 24_000];
     /// The AAC sample-rate table (`fc_aac::SAMPLE_RATES`), including 7.35 kHz.
@@ -770,7 +770,7 @@ impl AudioEncodingOptions {
             Self::validate_channels(codec, channels)?;
         }
         // Cross-field check: an explicit MPEG-2/2.5 rate cannot carry more than
-        // 160 kbps through rusty_mp3 without a silent downgrade to 160 kbps.
+        // 160 kbps through fc-mp3 without a silent downgrade to 160 kbps.
         // Without an explicit rate the pipeline resolves the effective rate itself.
         if codec == AudioTargetCodec::Mp3
             && let AudioRateControl::Bitrate(bitrate) = self.rate_control

@@ -2699,21 +2699,21 @@ const MP3_RATES: [u32; 9] = [
 const OGG_MAX_RATE: u32 = 192_000;
 const OGG_CHUNK_FRAMES: usize = 4096;
 
-fn mp3_config(rate_control: AudioRateControl) -> rusty_mp3::Mp3EncoderConfig {
+fn mp3_config(rate_control: AudioRateControl) -> fc_mp3::Mp3EncoderConfig {
     match rate_control {
-        AudioRateControl::Default => rusty_mp3::Mp3EncoderConfig {
+        AudioRateControl::Default => fc_mp3::Mp3EncoderConfig {
             bitrate_kbps: MP3_BITRATE_KBPS,
             vbr_quality: None,
         },
-        AudioRateControl::Bitrate(bitrate) => rusty_mp3::Mp3EncoderConfig {
+        AudioRateControl::Bitrate(bitrate) => fc_mp3::Mp3EncoderConfig {
             bitrate_kbps: bitrate.kbps_rounded(),
             vbr_quality: None,
         },
         AudioRateControl::Quality(quality) => {
             let lame_q = 9.0 * (100.0 - f32::from(quality.value())) / 100.0;
-            rusty_mp3::Mp3EncoderConfig {
+            fc_mp3::Mp3EncoderConfig {
                 bitrate_kbps: 0,
-                vbr_quality: Some(rusty_mp3::vbr_quality_index(lame_q)),
+                vbr_quality: Some(fc_mp3::vbr_quality_index(lame_q)),
             }
         }
     }
@@ -3023,19 +3023,53 @@ fn encode_mp3(
         return Err(PipelineError::EmptyOutput(path.to_path_buf()));
     }
     let ch_u16 = u16::try_from(channels).unwrap_or(u16::MAX);
-    let mut encoder = rusty_mp3::Mp3Encoder::new(mp3_config(options.rate_control()));
-    encoder
-        .push_pcm_f32(&buf.samples_f32, ch_u16, target_rate)
-        .map_err(|err| PipelineError::EncodeFailed {
-            path: path.to_path_buf(),
-            reason: format!("MP3 encoding failed: {err}"),
-        })?;
-    encoder.finish();
+    let mut encoder = fc_mp3::Mp3Encoder::new(mp3_config(options.rate_control()));
     let file = File::create(path).map_err(|source| PipelineError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let mut writer = BufWriter::with_capacity(OPUS_WRITE_BUF_BYTES, file);
+    // Stage the PCM in bounded chunks and drain packets after each one: the
+    // encoder never holds the whole encoded output in memory. The first
+    // packet is the Info tag, overwritten in place once its counts are final.
+    let chunk_samples = MP3_DRAIN_CHUNK_FRAMES * channels;
+    for chunk in buf.samples_f32.chunks(chunk_samples) {
+        encoder
+            .push_pcm_f32(chunk, ch_u16, target_rate)
+            .map_err(|err| PipelineError::EncodeFailed {
+                path: path.to_path_buf(),
+                reason: format!("MP3 encoding failed: {err}"),
+            })?;
+        drain_mp3_packets(&mut encoder, &mut writer, path)?;
+    }
+    encoder.finish();
+    drain_mp3_packets(&mut encoder, &mut writer, path)?;
+    if let Some(tag) = encoder.lame_tag_frame() {
+        writer
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| PipelineError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        writer.write_all(tag).map_err(|source| PipelineError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    writer.flush().map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Frames staged before draining an `fc_mp3` encoder's packets.
+const MP3_DRAIN_CHUNK_FRAMES: usize = 65_536;
+
+fn drain_mp3_packets(
+    encoder: &mut fc_mp3::Mp3Encoder,
+    writer: &mut BufWriter<File>,
+    path: &Path,
+) -> Result<(), PipelineError> {
     loop {
         match encoder.next_packet() {
             Ok(packet) => writer
@@ -3044,7 +3078,7 @@ fn encode_mp3(
                     path: path.to_path_buf(),
                     source,
                 })?,
-            Err(rusty_mp3::Error::Eof | rusty_mp3::Error::Again) => break,
+            Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => return Ok(()),
             Err(err) => {
                 return Err(PipelineError::EncodeFailed {
                     path: path.to_path_buf(),
@@ -3053,10 +3087,6 @@ fn encode_mp3(
             }
         }
     }
-    writer.flush().map_err(|source| PipelineError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 /// Returns the source index feeding each Vorbis I plane (FL, FC, FR, BL, BR, LFE).
@@ -3676,16 +3706,19 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
             path: temp.to_path_buf(),
             source,
         };
-        let encode_err = |err: rusty_mp3::Error| PipelineError::EncodeFailed {
+        let encode_err = |err: fc_mp3::Error| PipelineError::EncodeFailed {
             path: temp.to_path_buf(),
             reason: format!("MP3 encoding failed: {err}"),
         };
-        let mut encoder = rusty_mp3::Mp3Encoder::new(config);
+        let mut encoder = fc_mp3::Mp3Encoder::new(config);
         let mut frames_done = 0_u64;
         while let Some(chunk) = reader.next_frame_chunk()? {
             encoder
                 .push_pcm_s16le(chunk, ch_u16, target_rate)
                 .map_err(encode_err)?;
+            // Drain after each chunk so packet storage stays bounded by one
+            // chunk instead of the whole track.
+            drain_mp3_packets(&mut encoder, &mut writer, temp)?;
             let chunk_frames =
                 u64::try_from(chunk.len() / reader.frame_bytes.max(1)).unwrap_or(u64::MAX);
             frames_done = frames_done.saturating_add(chunk_frames);
@@ -3695,12 +3728,11 @@ fn convert_pcm_wav_to_mp3<O: ExecutionObserver>(
             }
         }
         encoder.finish();
-        loop {
-            match encoder.next_packet() {
-                Ok(packet) => writer.write_all(&packet).map_err(io_err)?,
-                Err(rusty_mp3::Error::Eof | rusty_mp3::Error::Again) => break,
-                Err(err) => return Err(encode_err(err)),
-            }
+        drain_mp3_packets(&mut encoder, &mut writer, temp)?;
+        // The first written packet was the Info tag; its counts are final now.
+        if let Some(tag) = encoder.lame_tag_frame() {
+            writer.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            writer.write_all(tag).map_err(io_err)?;
         }
         writer.flush().map_err(io_err)
     })?))
@@ -6871,15 +6903,9 @@ mod tests {
         assert_eq!(mp3_bitrate.vbr_quality, None);
         let mp3_best = mp3_config(AudioRateControl::Quality(ql(100)));
         assert_eq!(mp3_best.bitrate_kbps, 0);
-        assert_eq!(
-            mp3_best.vbr_quality,
-            Some(rusty_mp3::vbr_quality_index(0.0))
-        );
+        assert_eq!(mp3_best.vbr_quality, Some(fc_mp3::vbr_quality_index(0.0)));
         let mp3_small = mp3_config(AudioRateControl::Quality(ql(0)));
-        assert_eq!(
-            mp3_small.vbr_quality,
-            Some(rusty_mp3::vbr_quality_index(9.0))
-        );
+        assert_eq!(mp3_small.vbr_quality, Some(fc_mp3::vbr_quality_index(9.0)));
 
         assert_eq!(aac_bitrate_bps(AudioRateControl::Default), 128_000);
         assert_eq!(
