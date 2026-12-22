@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn reader_errors_past_end() {
         let mut r = BitReader::new(&[0xFF]);
-        assert!(r.read_bits(9).is_err());
-        assert!(r.skip(9).is_err());
+        assert!(matches!(r.read_bits(9), Err(crate::Error::InvalidData(_))));
+        assert!(matches!(r.skip(9), Err(crate::Error::InvalidData(_))));
     }
 }

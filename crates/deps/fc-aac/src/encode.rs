@@ -374,7 +374,7 @@ impl AacEncoder {
         }
     }
 
-    fn analysis_spectrum(&mut self, planes: &[Vec<f32>], seq: u8) -> Result<Vec<[f32; 1024]>> {
+    fn analysis_spectrum(&mut self, planes: &[Vec<f32>], seqs: &[u8]) -> Result<Vec<[f32; 1024]>> {
         let ch = planes.len();
         let lh = self.windows.sine_long;
         let sh = self.windows.sine_short;
@@ -383,6 +383,7 @@ impl AacEncoder {
         let mut seg_time = [0.0_f32; 256];
         let mut seg_spectrum = [0.0_f32; 128];
         for c in 0..ch {
+            let seq = seqs.get(c).copied().unwrap_or(ONLY_LONG);
             let mut spectrum = [0.0_f32; 1024];
             let prev = &self.prev_planes[c];
             let cur = &planes[c];
@@ -446,7 +447,8 @@ impl AacEncoder {
 
     fn encode_frame(&mut self, planes: &[Vec<f32>], seq: u8) -> Result<()> {
         let ch = planes.len();
-        let spectra = self.analysis_spectrum(planes, seq)?;
+        let seqs = frame_sequences(seq, ch);
+        let spectra = self.analysis_spectrum(planes, &seqs)?;
         // Fractional per-frame bit budget with reservoir carry.
         let rate = u64::from(self.sample_rate.max(1));
         let credit = u64::from(self.bitrate_bps).saturating_mul(1024) + self.credit_remainder;
@@ -484,7 +486,7 @@ impl AacEncoder {
                     quantize_channel(spectrum, abs_pow, base, offset, seq, self.sf_index)
                 })
                 .collect();
-            let (bytes, bits) = pack_frame(&quantized, seq, self.sf_index, ch)?;
+            let (bytes, bits) = pack_frame(&quantized, &seqs, self.sf_index, ch)?;
             let bits_i = i64::try_from(bits).unwrap_or(i64::MAX);
             // Keep the best trial: largest frame not over budget, else the
             // smallest frame over budget. The global offset moves in coarse
@@ -720,7 +722,7 @@ fn write_escape(writer: &mut BitWriter, magnitude: u32) -> Result<()> {
 
 fn pack_frame(
     quantized: &[QuantizedChannel],
-    seq: u8,
+    seqs: &[u8],
     sf_index: u8,
     channels: usize,
 ) -> Result<(Vec<u8>, usize)> {
@@ -735,15 +737,17 @@ fn pack_frame(
                 writer.write_bits(0, 3)?;
                 writer.write_bits(sce_tag, 4)?;
                 sce_tag += 1;
+                let seq = seqs.get(ch).copied().unwrap_or(ONLY_LONG);
                 pack_ics(&mut writer, &quantized[ch], seq, sf_index, None)?;
             }
             Elem::Lfe(ch) => {
                 writer.write_bits(3, 3)?;
                 writer.write_bits(lfe_tag, 4)?;
                 lfe_tag += 1;
-                pack_ics(&mut writer, &quantized[ch], seq, sf_index, None)?;
+                pack_ics(&mut writer, &quantized[ch], ONLY_LONG, sf_index, None)?;
             }
             Elem::Cpe(left, right) => {
+                let seq = seqs.get(left).copied().unwrap_or(ONLY_LONG);
                 writer.write_bits(1, 3)?;
                 writer.write_bits(cpe_tag, 4)?;
                 cpe_tag += 1;
@@ -779,6 +783,21 @@ enum Elem {
     Sce(usize),
     Cpe(usize, usize),
     Lfe(usize),
+}
+
+/// Per-channel window sequence for a frame. The LFE element always uses
+/// `ONLY_LONG_SEQUENCE`, so it gets its own long-only TDAC path even when a
+/// transient switches the other channels to short windows.
+fn frame_sequences(seq: u8, channels: usize) -> Vec<u8> {
+    let mut seqs = vec![seq; channels];
+    for elem in elements_for(channels) {
+        if let Elem::Lfe(ch) = elem
+            && let Some(slot) = seqs.get_mut(ch)
+        {
+            *slot = ONLY_LONG;
+        }
+    }
+    seqs
 }
 
 fn elements_for(channels: usize) -> Vec<Elem> {

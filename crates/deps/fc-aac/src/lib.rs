@@ -182,6 +182,9 @@ fn write_asc_bits(writer: &mut BitWriter, cfg: AudioSpecificConfig) -> Result<()
     if let Some(i) = sf_index_for_rate(cfg.sample_rate) {
         writer.write_bits(u32::from(i), 4)?;
     } else {
+        if cfg.sample_rate == 0 || cfg.sample_rate > 0x00FF_FFFF {
+            return Err(Error::invalid("aac: sampling rate is not representable"));
+        }
         writer.write_bits(0x0F, 4)?;
         writer.write_bits(cfg.sample_rate, 24)?;
     }

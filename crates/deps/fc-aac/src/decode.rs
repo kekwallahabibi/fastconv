@@ -140,19 +140,19 @@ impl AacDecoder {
     }
 
     /// A decoder pre-configured from an [`AudioSpecificConfig`] (raw blocks).
-    /// Object type 5 (explicit SBR) is normalized to its LC core at half the
-    /// signalled rate; no SBR reconstruction is performed.
+    /// Object type 5 (explicit SBR) is decoded as its LC core at the signalled
+    /// core rate; no SBR reconstruction is performed.
     #[must_use]
     pub fn with_config(cfg: AudioSpecificConfig) -> Self {
         let mut decoder = Self::new();
-        let (object_type, sample_rate) = if cfg.object_type == 5 {
-            (2, cfg.sample_rate / 2)
+        let object_type = if cfg.object_type == 5 {
+            2
         } else {
-            (cfg.object_type, cfg.sample_rate)
+            cfg.object_type
         };
         decoder.config = Some(StreamCfg {
             object_type,
-            sample_rate,
+            sample_rate: cfg.sample_rate,
             channel_config: cfg.channels,
         });
         decoder
@@ -186,20 +186,20 @@ impl AacDecoder {
             sample_rate,
             channels,
         });
-        if channels == 0 {
-            // An LC AudioSpecificConfig carries GASpecificConfig before the PCE.
-            if object_type == 2 {
-                let frame_length_flag = reader.read_bool()?;
-                if frame_length_flag {
-                    return Err(Error::unsupported(
-                        "aac: 960-sample frames are not supported",
-                    ));
-                }
-                if reader.read_bool()? {
-                    reader.skip(14)?; // coreCoderDelay
-                }
-                let _extension_flag = reader.read_bool()?;
+        // GASpecificConfig applies to every LC configuration, PCE or not.
+        if object_type == 2 {
+            let frame_length_flag = reader.read_bool()?;
+            if frame_length_flag {
+                return Err(Error::unsupported(
+                    "aac: 960-sample frames are not supported",
+                ));
             }
+            if reader.read_bool()? {
+                reader.skip(14)?; // coreCoderDelay
+            }
+            let _extension_flag = reader.read_bool()?;
+        }
+        if channels == 0 {
             let layout = parse_pce(&mut reader)?;
             decoder.pending_layout = Some(layout.clone());
             decoder.layout_sig = layout;
@@ -316,13 +316,17 @@ impl AacDecoder {
         let mut planes: Vec<Vec<f32>> = Vec::new();
         let mut audio_ids: Vec<u8> = Vec::new();
         let mut cur_ch = 0_usize;
+        let mut saw_end = false;
         loop {
             if reader.remaining_bits() < 3 {
                 break;
             }
             let id = reader.read_bits(3)?;
             match id {
-                ID_END => break,
+                ID_END => {
+                    saw_end = true;
+                    break;
+                }
                 x if x == ID_SCE || x == ID_LFE => {
                     reader.skip(4)?;
                     self.ensure_channel(cur_ch)?;
@@ -420,6 +424,9 @@ impl AacDecoder {
         }
         if planes.is_empty() {
             return Err(Error::Again);
+        }
+        if !saw_end {
+            return Err(Error::invalid("aac: raw data block ended before ID_END"));
         }
         let expected: &[u8] = if cfg.channel_config != 0 {
             expected_layout(cfg.channel_config)
