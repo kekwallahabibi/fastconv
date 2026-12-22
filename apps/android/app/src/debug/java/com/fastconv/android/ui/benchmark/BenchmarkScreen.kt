@@ -70,6 +70,7 @@ fun BenchmarkScreenContent(
     onRefreshFfmpeg: () -> Unit,
     onRun: () -> Unit,
     onRunSuite: () -> Unit,
+    onSelectSuiteSource: (SuiteSource) -> Unit,
     onCancel: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -95,7 +96,7 @@ fun BenchmarkScreenContent(
                     Text(stringResource(R.string.benchmark_back))
                 }
             }
-            SuiteSection(state, onRunSuite, onCancel)
+            SuiteSection(state, onRunSuite, onSelectSuiteSource, onCancel)
             FixtureSection(state, onSelectFixture)
             PresetSection(state, onSelectPreset)
             TimingSection(state, onWarmupDelta, onRepeatsDelta)
@@ -109,14 +110,19 @@ fun BenchmarkScreenContent(
 
 /**
  * One-click suite card: runs every [BenchmarkSuite] row sequentially on
- * device and renders per-row device median, stored ffmpeg reference, ratio
- * and validation. No ffmpeg binary is involved; the reference note states
- * the desktop workload sizes so the ratio is never read as same-work.
+ * device for the selected source (fastconv only, ffmpeg only, or both -
+ * grouped per row, fastconv first) and renders per-row fastconv median,
+ * live ffmpeg median when it ran, stored ffmpeg reference, the live
+ * speedup (both-complete only) or the stored-reference ratio (labelled,
+ * live absent only) and validation. ffmpeg is not bundled with the app:
+ * live rows need a user-supplied binary from the ffmpeg section below.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SuiteSection(
     state: BenchmarkUiState,
     onRunSuite: () -> Unit,
+    onSelectSuiteSource: (SuiteSource) -> Unit,
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -136,6 +142,28 @@ private fun SuiteSection(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Text(
+            text = stringResource(R.string.benchmark_suite_source_label),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SuiteSource.entries.forEach { source ->
+                FilterChip(
+                    selected = state.suiteSource == source,
+                    onClick = { onSelectSuiteSource(source) },
+                    enabled = !state.running,
+                    label = { Text(stringResource(suiteSourceLabelRes(source))) },
+                )
+            }
+        }
+        if (state.suiteSource.includesFfmpeg && state.ffmpegTool == null) {
+            Text(
+                text = stringResource(R.string.benchmark_suite_ffmpeg_missing_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         if (state.suiteRunning) {
             val total = BenchmarkSuite.all.size
             val currentLabel = state.suiteCurrentRowId
@@ -264,11 +292,21 @@ private fun SuiteResultRow(result: SuiteRowResult) {
     val referenceText = reference?.let {
         "${formatMs(it.ffmpegMedianMs)} (${it.desktopWorkload})"
     } ?: stringResource(R.string.benchmark_suite_no_reference)
-    val ratio = formatSpeedup(result.ratioAgainst(reference))
+    val live = result.ffmpegStats?.let { formatMs(it.medianMs) }
+    val ratioText = if (result.liveSpeedup != null) {
+        "${stringResource(R.string.benchmark_suite_live_speedup)} ${formatSpeedup(result.liveSpeedup)}"
+    } else {
+        "${stringResource(R.string.benchmark_suite_ratio)} ${formatSpeedup(result.ratioAgainst(reference))} " +
+            if (result.usesStoredReference && reference != null) {
+                "(${stringResource(R.string.benchmark_suite_stored_ref_indicator)})"
+            } else {
+                ""
+            }
+    }
     Text(
         text = "${stringResource(R.string.benchmark_suite_device)} $device · " +
-            "${stringResource(R.string.benchmark_suite_reference)} $referenceText · " +
-            "${stringResource(R.string.benchmark_suite_ratio)} $ratio",
+            "${stringResource(R.string.benchmark_suite_ffmpeg_live)} ${live ?: "n/a"} · " +
+            "${stringResource(R.string.benchmark_suite_reference)} $referenceText · $ratioText",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -278,6 +316,26 @@ private fun SuiteResultRow(result: SuiteRowResult) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
+    }
+    result.ffmpegFailure?.let { failure ->
+        Text(
+            text = "ffmpeg: $failure",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    // Failed ffmpeg validation checks (not execution errors) carry their own
+    // concrete reason; without this the row only showed a bare FAIL in
+    // ffmpeg-only mode. Execution failures are already shown above.
+    if (result.ffmpegFailure == null) {
+        result.ffmpegChecks.filter { !it.passed }.forEach { check ->
+            Text(
+                text = "FAIL · ffmpeg: ${check.label}" +
+                    if (check.detail.isEmpty()) "" else " (${check.detail})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
     }
     result.checks.filter { !it.passed }.forEach { check ->
         Text(
@@ -527,6 +585,7 @@ private fun stateLabel(state: FfmpegSetupState): String = stringResource(
         is FfmpegSetupState.NotExecutable -> R.string.benchmark_ffmpeg_state_not_executable
         is FfmpegSetupState.WrongAbi -> R.string.benchmark_ffmpeg_state_wrong_abi
         is FfmpegSetupState.VersionFailed -> R.string.benchmark_ffmpeg_state_version_failed
+        is FfmpegSetupState.NotProbed -> R.string.benchmark_ffmpeg_state_not_probed
     },
 )
 
@@ -659,7 +718,8 @@ private fun EngineProgressLine(engine: EngineKind, state: BenchmarkUiState) {
             stringResource(R.string.benchmark_engine_skipped)
 
         finished != null -> {
-            val stats = TimingStats.of(finished.samplesMs)
+            // A failed run keeps its earlier samples: never show them as a median.
+            val stats = finished.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) }
             val value = stats?.let { formatMs(it.medianMs) }
                 ?: stringResource(R.string.benchmark_engine_failed)
             "${stringResource(R.string.benchmark_engine_done)} $value"
@@ -762,7 +822,8 @@ private fun ResultsSection(state: BenchmarkUiState) {
 
 @Composable
 private fun ResultRow(engine: EngineKind, run: EngineRun, checks: List<ValidationCheck>) {
-    val stats = TimingStats.of(run.samplesMs)
+    // Withhold the median of a failed run (partial samples are not a result).
+    val stats = run.takeIf { it.failure == null }?.let { TimingStats.of(it.samplesMs) }
     val passed = engineValidationPassed(engine, run, checks)
     val validation = when (passed) {
         true -> stringResource(R.string.benchmark_validation_pass)
@@ -855,10 +916,18 @@ private fun engineLabel(engine: EngineKind): String = stringResource(
 private fun sourceLabel(source: FfmpegSource): String = stringResource(
     when (source) {
         FfmpegSource.USER_INPUT -> R.string.benchmark_ffmpeg_source_user
+        FfmpegSource.EXTERNAL_FILES -> R.string.benchmark_ffmpeg_source_external
         FfmpegSource.BUNDLED_LIB -> R.string.benchmark_ffmpeg_source_bundled
         FfmpegSource.TMP -> R.string.benchmark_ffmpeg_source_tmp
+        FfmpegSource.PATH_LOOKUP -> R.string.benchmark_ffmpeg_source_path
     },
 )
+
+private fun suiteSourceLabelRes(source: SuiteSource): Int = when (source) {
+    SuiteSource.FASTCONV_ONLY -> R.string.benchmark_suite_source_fastconv_only
+    SuiteSource.FFMPEG_ONLY -> R.string.benchmark_suite_source_ffmpeg_only
+    SuiteSource.BOTH -> R.string.benchmark_suite_source_both
+}
 
 private fun fixtureDetailRes(kind: FixtureKind): Int = when (kind) {
     FixtureKind.IMAGE -> R.string.benchmark_fixture_detail_image

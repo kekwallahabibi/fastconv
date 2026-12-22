@@ -2,7 +2,7 @@
 
 Native Android front end for the [fastconv](../../docs/android-ffi.md) Rust media engine.
 The app is a thin Kotlin/Compose shell around the UniFFI bridge in
-[`crates/ffi`](../../crates/ffi); no FFmpeg is spawned on the device.
+[`crates/ffi`](../../crates/ffi).
 
 ## Architecture
 
@@ -19,6 +19,10 @@ The app is a thin Kotlin/Compose shell around the UniFFI bridge in
 
 The generated UniFFI bindings live in `app/src/main/java/uniffi/` and are
 produced by `scripts/build-native.sh`; they are not committed.
+
+Production conversions never spawn FFmpeg; only the debug benchmark menu
+runs a user-supplied ffmpeg binary (never bundled) for its live contender
+and fixture generation.
 
 ## Theming (Material 3 Expressive)
 
@@ -159,24 +163,73 @@ objective validation (dimensions, duration, PSNR/exact pixels), a speedup row
 and a copy/share/export plain-text report.
 
 The same tab also has a **one-click suite** ("Run full suite"): every feature
-row runs sequentially on device through fastconv only, median-of-3 timed
-repeats per row, with untimed decode-back validation per row (image to PNG
-dimensions via the fastconv decode-back, audio to WAV sample-rate/channels/
-duration from the WAV header, video via the fastconv probe plus the platform
-retriever when it can read the container). Fixtures are generated in-app:
-512x384 PNG, 2 s WAV, 3 x 320x240 frames; the JPEG still and the MP4 clip are
-derived with fastconv itself (`stackImages` to MP4), so the suite needs no
-user files and no ffmpeg binary. **No ffmpeg runs on device in suite mode:**
-the ffmpeg column shows stored medians from the canonical STATE.md `xtask
-bench` tables (SCHWARZBAER2, i7-6700 + RTX 2060, ffmpeg n9.1, 2026-12-09 @
-`5ddcf9c`), shipped as `app/src/debug/assets/benchmark_reference.json` with
-the provenance inside the file. Those desktop times measure much larger
-workloads (20x 4K stills, 60 s audio, a 1080p60 clip), so `ref/device` is a
-cross-workload scale indicator, explicitly not a same-work speedup. Rows with
-no canonical desktop row (still PNG->GIF, JPEG->PNG decode, CPU video
-transcode) show "no reference" instead of an invented ratio. Results export
-as text and JSON (copy/share, plus `suite-report.txt`/`suite-results.json`
-in the suite run directory). A failed row never aborts the suite.
+row runs sequentially on device, median-of-3 timed repeats per row, with
+untimed decode-back validation per row (image to PNG dimensions via the
+fastconv decode-back, audio to WAV sample-rate/channels/duration from the WAV
+header, video via the fastconv probe plus the platform retriever when it can
+read the container, frame extraction via count + decoded dimensions).
+Fixtures are generated in-app: 512x384 PNG, 2 s WAV, 3 x 320x240 frames; the
+JPEG still and the MP4 clip are derived with fastconv itself (`stackImages`
+to MP4). The audio+video clip for the extraction rows is generated with the
+user-supplied ffmpeg when one is present; without one those rows fail with
+that concrete setup reason.
+
+The suite has a **source selector** (Both / fastconv only / ffmpeg only;
+defaults to Both when a usable binary is found, fastconv only otherwise,
+until the user chooses explicitly). ffmpeg is **not bundled with the app**:
+the live ffmpeg side runs a user-supplied binary on the same generated
+inputs, median-of-3 with a per-run timeout and bounded captured output, rows
+grouped per row (fastconv repeats+validation, then ffmpeg repeats+
+validation) and sequential throughout. The stored ffmpeg column is unchanged:
+stored medians from the canonical STATE.md `xtask bench` tables
+(SCHWARZBAER2, i7-6700 + RTX 2060, ffmpeg n9.1, 2026-12-09 @ `5ddcf9c`),
+shipped as `app/src/debug/assets/benchmark_reference.json`. Stored `ref/device`
+is a cross-workload scale indicator shown only while no live ffmpeg median
+exists for the row (labelled "stored reference"); the **live speedup** appears
+only when both sides completed all repeats on the same input. Rows with no
+canonical desktop row show "no reference" instead of an invented ratio.
+Results export as text and JSON (copy/share, plus `suite-report.txt`/
+`suite-results.json` in the suite run directory) including source mode,
+dispatch kind, binary path and `ffmpeg -version` first line. A failed row
+never aborts the suite.
+
+### Suite dispatch coverage (B–G)
+
+Beyond the original direct conversion rows, the suite covers the whole
+conversion surface through the real user entry paths, so a dispatch-level
+crash (e.g. changing speed flipping `ConvertOptions.wantsVideoTranscode`)
+is caught by the suite rather than by users:
+
+- **fx/speed**: video speed 2x transcode (temporal speed filter alone
+  flips the factory to transcode), unity-speed transcode and a default-options
+  remux control; audio speed 2x and 0.5x rows with duration-scaled validation.
+- **stack→video**: frame sequence to MP4 (H.264) and MOV (MJPEG) via
+  `StackImages` requests in the Stack workspace's shape.
+- **video→frames**: `ExtractFrames` requests (Frames workspace shape) to PNG
+  and JPEG, validated by frame count and decoded dimensions.
+- **video→audio**: AAC and MP3 extraction via the Convert factory's
+  audio-extraction dispatch (`ConvertAudio` from a VIDEO job).
+- **encoding variants**: JPEG quality 30/95, lossless WebP, MP3 64 kbit/s,
+  video bitrate 400 kbit/s, and explicit CPU hw-decode rows alongside the
+  existing defaults. (Faststart has no UI control in this app, so there is
+  deliberately no faststart row.)
+
+Factory rows build their request through `ConversionRequestFactory` with
+compiled capabilities and execute it through a Path-endpoint executor
+mirroring `SafMediaBridge.callNative` variant-for-variant; SAF
+staging/write-back is bypassed deliberately because suite fixtures are
+app-cache files. Each row's report line names its dispatch kind.
+
+### Crash safety
+
+Before each row executes, the suite persists a `suite_row_started`
+breadcrumb inline (`BreadcrumbStore.recordAndPersist`, BENCHMARK category,
+path-free: row id, index, source, dispatch label), and records
+`suite_finished` at the end. A native crash mid-suite therefore surfaces
+on relaunch as an abnormal previous exit (the diagnostics banner) whose
+last benchmark breadcrumb names the crashing row. In-process row errors
+still never abort the suite; process death is the only abort and it
+leaves this evidence.
 
 | Piece | Location |
 | :--- | :--- |
@@ -199,11 +252,17 @@ implementation, no ffmpeg asset.
 The benchmark never skips the ffmpeg contender silently. The documented
 search order, first valid hit wins, is:
 
-1. the path typed on the screen,
-2. `<nativeLibraryDir>/libffmpeg.so` from `app/src/debug/jniLibs/<abi>/`
+1. the user-supplied path (typed, or picked through the SAF picker and
+   persisted across launches),
+2. `ffmpeg` in the app external files directory,
+3. `<nativeLibraryDir>/libffmpeg.so` from `app/src/debug/jniLibs/<abi>/`
    (the debug manifest sets `extractNativeLibs="true"` so the platform unpacks
    it there),
-3. `/data/local/tmp/ffmpeg` (only if the device permits executing from there).
+4. `/data/local/tmp/ffmpeg` (only if the device permits executing from there),
+5. `ffmpeg` found by scanning the process `PATH`.
+
+ffmpeg is not bundled with the app in any variant; every candidate is a
+user-supplied binary.
 
 Why the native library directory: on API 29+ an app cannot `execve()` a binary
 stored in its own data directory, so extracting an asset into `filesDir` - the

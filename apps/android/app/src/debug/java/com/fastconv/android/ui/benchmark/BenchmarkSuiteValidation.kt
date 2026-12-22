@@ -50,6 +50,9 @@ class FastconvSuiteValidator(
         workDir: File,
         isCancelled: () -> Boolean,
     ): List<ValidationCheck> {
+        if (row.validation == SuiteValidation.FRAMES_EXTRACTED) {
+            return framesChecks(row, output, isCancelled)
+        }
         val checks = mutableListOf<ValidationCheck>()
         val exists = output.isFile
         val size = if (exists) output.length() else 0L
@@ -68,7 +71,48 @@ class FastconvSuiteValidator(
             SuiteValidation.IMAGE_DECODE_BACK -> checks + imageChecks(row, output, workDir, isCancelled)
             SuiteValidation.AUDIO_DECODE_BACK_WAV -> checks + audioChecks(row, output, workDir, isCancelled)
             SuiteValidation.VIDEO_PROBE -> checks + videoChecks(row, output, isCancelled)
+            SuiteValidation.FRAMES_EXTRACTED -> checks
         }
+    }
+
+    /** Frame extraction: [output] is the frames directory; count and per-frame dimensions are checked. */
+    private suspend fun framesChecks(
+        row: SuiteRow,
+        output: File,
+        isCancelled: () -> Boolean,
+    ): List<ValidationCheck> {
+        if (isCancelled()) throw CancellationException("suite cancelled")
+        val isDir = output.isDirectory
+        val files = if (isDir) {
+            output.walkTopDown().filter { it.isFile }.toList()
+        } else {
+            emptyList()
+        }
+        val checks = mutableListOf(
+            ValidationCheck("frames directory exists", isDir, output.absolutePath),
+            ValidationCheck("frame count >= 1", files.isNotEmpty(), "${files.size} frame file(s)"),
+        )
+        if (files.isEmpty()) return checks
+        val allSized = files.all { it.length() > 0L }
+        checks += ValidationCheck(
+            "frame sizes > 0",
+            allSized,
+            files.joinToString(", ") { "${it.name}:${it.length()}" },
+        )
+        val boundsByFile = files.associate { it to decoder.bounds(it) }
+        val boundsOk = boundsByFile.values.all { bounds ->
+            bounds != null && bounds.width == BenchmarkFixtures.FRAME_WIDTH &&
+                bounds.height == BenchmarkFixtures.FRAME_HEIGHT
+        }
+        checks += ValidationCheck(
+            "frame dimensions ${BenchmarkFixtures.FRAME_WIDTH}x${BenchmarkFixtures.FRAME_HEIGHT}",
+            boundsOk,
+            files.joinToString(", ") { file ->
+                val bounds = boundsByFile[file]
+                "${file.name}:${bounds?.let { "${it.width}x${it.height}" } ?: "unreadable"}"
+            },
+        )
+        return checks
     }
 
     private suspend fun imageChecks(
@@ -171,7 +215,8 @@ class FastconvSuiteValidator(
             wav.channels == BenchmarkFixtures.AUDIO_CHANNELS,
             "expected ${BenchmarkFixtures.AUDIO_CHANNELS}, got ${wav.channels}",
         )
-        val expectedDurationMs = BenchmarkFixtures.AUDIO_SECONDS * 1000L
+        val expectedDurationMs = row.expectedDurationMs
+            ?: (BenchmarkFixtures.AUDIO_SECONDS * 1000L)
         val toleranceMs = max(BenchmarkValidator.MIN_DURATION_TOLERANCE_MS, expectedDurationMs / 10)
         checks += ValidationCheck(
             "decode-back duration",
@@ -224,7 +269,8 @@ class FastconvSuiteValidator(
         val probed = probe.probe(output)
         val durationMs = probed.durationMs
         if (durationMs != null) {
-            val expectedDurationMs = BenchmarkFixtures.FRAME_COUNT * 1000L / BenchmarkFixtures.FRAME_FPS.toLong()
+            val expectedDurationMs = row.expectedDurationMs
+                ?: (BenchmarkFixtures.FRAME_COUNT * 1000L / BenchmarkFixtures.FRAME_FPS.toLong())
             val toleranceMs = max(BenchmarkValidator.MIN_DURATION_TOLERANCE_MS, expectedDurationMs / 10)
             checks += ValidationCheck(
                 "duration (${probed.label})",
