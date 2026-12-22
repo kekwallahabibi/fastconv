@@ -128,7 +128,11 @@ data class SuiteRowResult(
      * or speedup after a later repeat was refused).
      */
     val ffmpegStats: TimingStats? get() =
-        if (ffmpegFailure == null && ffmpegSamplesMs.size == BenchmarkSuite.REPEATS) {
+        if (
+            ffmpegFailure == null &&
+            ffmpegChecks.all { it.passed } &&
+            ffmpegSamplesMs.size == BenchmarkSuite.REPEATS
+        ) {
             TimingStats.of(ffmpegSamplesMs)
         } else {
             null

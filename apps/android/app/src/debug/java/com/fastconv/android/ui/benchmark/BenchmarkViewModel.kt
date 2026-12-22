@@ -96,6 +96,8 @@ data class BenchmarkUiState(
     val repeats: Int = 3,
     val ffmpegPathInput: String = "",
     val ffmpegLookup: FfmpegLookup? = null,
+    /** Path field value the current [ffmpegLookup] was computed for. */
+    val ffmpegLookupInput: String? = null,
     val phase: BenchmarkPhase = BenchmarkPhase.Idle,
     val running: Boolean = false,
     val cancelling: Boolean = false,
@@ -122,14 +124,13 @@ data class BenchmarkUiState(
     val ffmpegTool: FfmpegTool? get() = ffmpegLookup?.tool
 
     /**
-     * The accepted executable that can govern a run: a USER_INPUT tool must
-     * still describe the path currently in the field, otherwise a newer
-     * selection owns discovery.
+     * The accepted executable that can govern a run: the lookup must still
+     * describe the path currently in the field. After the field changes (a
+     * newer selection or a pending Re-check) the old accepted fallback is
+     * stale and a run re-discovers instead of ignoring the new path.
      */
     val acceptedFfmpegTool: FfmpegTool?
-        get() = ffmpegTool?.takeIf { tool ->
-            tool.source != FfmpegSource.USER_INPUT || tool.path == ffmpegPathInput.trim()
-        }
+        get() = ffmpegTool?.takeIf { ffmpegLookupInput == ffmpegPathInput }
 
     /**
      * Why Run is disabled right now, or null when it can start. Pure (no
@@ -359,6 +360,7 @@ class BenchmarkViewModel(
                 val sourceChanged = source != current.suiteSource
                 current.copy(
                     ffmpegLookup = lookup,
+                    ffmpegLookupInput = userPath,
                     suiteSource = source,
                     suiteResults = if (sourceChanged) emptyList() else current.suiteResults,
                     suiteCompletedRows = if (sourceChanged) 0 else current.suiteCompletedRows,
@@ -510,11 +512,13 @@ class BenchmarkViewModel(
         // The executable accepted in the setup card governs this run: only a
         // path changed since that lookup (or a deferred candidate with no
         // accepted tool yet) re-runs discovery - with the explicit-run probe.
+        // Any pending discovery is stale once the run starts: it must never
+        // overwrite the pinned state mid-run.
+        discoveryGeneration.incrementAndGet()
         val accepted = snapshot.acceptedFfmpegTool
         val lookup = if (accepted != null) {
             snapshot.ffmpegLookup ?: FfmpegLocator(context).locate(snapshot.ffmpegPathInput)
         } else {
-            discoveryGeneration.incrementAndGet()
             FfmpegLocator(context).locate(
                 snapshot.ffmpegPathInput,
                 probeUnverifiedSources = true,
@@ -660,11 +664,11 @@ class BenchmarkViewModel(
         // Pin the accepted executable when there is one; otherwise (deferred
         // candidate) this explicit Run action may probe app-data/PATH
         // candidates (R-ANDROID-06).
+        discoveryGeneration.incrementAndGet()
         val acceptedSuiteTool = suiteSnapshot.acceptedFfmpegTool
         val ffmpegLookup = if (acceptedSuiteTool != null) {
             suiteSnapshot.ffmpegLookup ?: FfmpegLocator(context).locate(suiteSnapshot.ffmpegPathInput)
         } else {
-            discoveryGeneration.incrementAndGet()
             FfmpegLocator(context).locate(
                 suiteSnapshot.ffmpegPathInput,
                 probeUnverifiedSources = true,
