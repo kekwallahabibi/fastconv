@@ -517,19 +517,41 @@ fn flush_preserves_the_signal_suffix() -> TestResult {
         pcm.len()
     );
     assert!(long.len() >= pcm.len());
-    // The decoded stream must actually reach the input's suffix after the
-    // codec delay: search the delay and require the final window to match.
-    let tail = 1_024.min(pcm.len());
-    let start = pcm.len() - tail;
-    let mut best = f64::NEG_INFINITY;
+    // Establish the codec delay from an earlier window, never from the
+    // suffix itself, so a misplaced suffix cannot pick its own delay.
+    let probe = 1_024.min(pcm.len() / 2);
+    let probe_start = pcm.len() / 4;
+    let mut best_lag = 0_usize;
+    let mut best_probe = f64::NEG_INFINITY;
     for lag in 0..4_096_usize {
-        if start + lag + tail > short.len() {
+        if probe_start + lag + probe > short.len() {
             break;
         }
-        let snr = prefix_snr_db(&pcm[start..], &short[start + lag..start + lag + tail]);
-        best = best.max(snr);
+        let snr = prefix_snr_db(
+            &pcm[probe_start..probe_start + probe],
+            &short[probe_start + lag..probe_start + lag + probe],
+        );
+        if snr > best_probe {
+            best_probe = snr;
+            best_lag = lag;
+        }
     }
-    assert!(best > 20.0, "decoded suffix not reached: {best:.1} dB");
+    assert!(
+        best_probe > 20.0,
+        "codec delay not found: {best_probe:.1} dB"
+    );
+    // Then require the complete suffix at that same delay.
+    let tail = 1_024.min(pcm.len());
+    let start = pcm.len() - tail;
+    assert!(
+        start + best_lag + tail <= short.len(),
+        "decoded output ends before the suffix at delay {best_lag}"
+    );
+    let snr = prefix_snr_db(
+        &pcm[start..],
+        &short[start + best_lag..start + best_lag + tail],
+    );
+    assert!(snr > 20.0, "decoded suffix not reached: {snr:.1} dB");
     // And it matches the explicitly padded reference over the overlap.
     let n = short.len().min(long.len());
     let snr = prefix_snr_db(&short[..n], &long[..n]);
