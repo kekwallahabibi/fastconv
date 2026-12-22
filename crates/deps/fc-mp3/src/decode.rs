@@ -214,6 +214,22 @@ impl Mp3Decoder {
             if available.len() < 4 {
                 return Ok(None);
             }
+            // Skip a leading ID3v2 tag (header + syncsafe payload size)
+            // without buffering its payload as audio.
+            if available.len() >= 10 && &available[..3] == b"ID3" {
+                let size = (usize::from(available[6] & 0x7F) << 21)
+                    | (usize::from(available[7] & 0x7F) << 14)
+                    | (usize::from(available[8] & 0x7F) << 7)
+                    | usize::from(available[9] & 0x7F);
+                let footer = if available[5] & 0x10 != 0 { 10 } else { 0 };
+                let total = 10 + size + footer;
+                if available.len() < total {
+                    return Ok(None);
+                }
+                self.buffer_start += total;
+                self.compact();
+                continue;
+            }
             let Some(header) = parse_header(available) else {
                 self.buffer_start += 1;
                 self.compact();
@@ -227,6 +243,10 @@ impl Mp3Decoder {
             self.compact();
             self.header = Some(header);
             let samples = self.decode_frame(&frame, header)?;
+            if samples.is_empty() {
+                // Metadata frame (Xing/Info): not audio, keep scanning.
+                continue;
+            }
             return Ok(Some(DecodedFrame {
                 samples,
                 sample_rate: header.sample_rate,
@@ -570,47 +590,47 @@ impl Mp3Decoder {
         let mut segment: Vec<u8> = Vec::with_capacity(frame_main.len() + main_data_begin);
         let reservoir_take = main_data_begin.min(self.reservoir.len());
         let skipped = self.reservoir.len() - reservoir_take;
-        segment.extend_from_slice(&self.reservoir[skipped..]);
+        // Missing reservoir bytes (stream start, cut or loss) are zeros that
+        // precede the retained bytes: the retained tail must sit immediately
+        // before this frame's main data.
         if reservoir_take < main_data_begin {
-            segment.resize(segment.len() + (main_data_begin - reservoir_take), 0);
+            segment.resize(main_data_begin - reservoir_take, 0);
         }
+        segment.extend_from_slice(&self.reservoir[skipped..]);
         segment.extend_from_slice(frame_main);
         // The segment begins exactly `main_data_begin` bytes before this
         // frame's main data; granule bits start at its first byte.
         let mut reader = BitReader::new(&segment);
-        let mut out = vec![0.0_f32; version.samples_per_frame() * channels];
         let tag_at = header_bytes + side_bytes;
         let is_xing = frame
             .get(tag_at..tag_at + 4)
             .is_some_and(|tag| tag == b"Xing" || tag == b"Info");
+        if is_xing {
+            // Xing/Info is a metadata frame, not audio: skip it instead of
+            // synthesizing a silent frame, and drop its bytes from the
+            // reservoir (they are a tag, not main data).
+            self.reservoir.clear();
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0.0_f32; version.samples_per_frame() * channels];
         for gr in 0..nb_granules {
-            if is_xing {
-                // Xing/Info header frame: granule payload is replaced by
-                // the tag; advance the reservoir cursor past the declared
-                // granule bits and synthesize silence in their place.
-                for ch in 0..channels {
-                    let _ =
-                        reader.read(u32::try_from(granules[ch][gr].part2_3_length).unwrap_or(0));
-                }
-            } else {
-                for ch in 0..channels {
-                    let previous_sf = granules[ch][0].scale_factors;
-                    let granule_start = reader.bits_read();
-                    read_scalefactors(
-                        &mut reader,
-                        &mut granules[ch][gr],
-                        &header,
-                        previous_sf,
-                        ch,
-                        gr,
-                        scfsi[ch][gr],
-                    );
-                    let exponents = exponents_from_scale_factors(&granules[ch][gr], &header);
-                    let granule_end = granule_start + granules[ch][gr].part2_3_length;
-                    huffman_decode(&mut reader, &mut granules[ch][gr], &exponents, granule_end)?;
-                    if reader.bits_read() < granule_end {
-                        reader.skip_bits(granule_end - reader.bits_read());
-                    }
+            for ch in 0..channels {
+                let previous_sf = granules[ch][0].scale_factors;
+                let granule_start = reader.bits_read();
+                read_scalefactors(
+                    &mut reader,
+                    &mut granules[ch][gr],
+                    &header,
+                    previous_sf,
+                    ch,
+                    gr,
+                    scfsi[ch][gr],
+                );
+                let exponents = exponents_from_scale_factors(&granules[ch][gr], &header);
+                let granule_end = granule_start + granules[ch][gr].part2_3_length;
+                huffman_decode(&mut reader, &mut granules[ch][gr], &exponents, granule_end)?;
+                if reader.bits_read() < granule_end {
+                    reader.skip_bits(granule_end - reader.bits_read());
                 }
             }
             if channels == 2 {

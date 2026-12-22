@@ -352,6 +352,14 @@ impl BitWriter {
         }
     }
 
+    /// Bits written so far (including the partial last byte).
+    pub(crate) fn bits_written(&self) -> usize {
+        self.bytes
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(usize::try_from((8 - self.used_bits) % 8).unwrap_or(0))
+    }
+
     /// Pad to a byte boundary with zero bits and return the bytes.
     pub(crate) fn finish(mut self) -> Vec<u8> {
         if self.used_bits != 0 {

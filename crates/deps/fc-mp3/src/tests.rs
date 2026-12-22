@@ -401,3 +401,35 @@ fn long_input_encodes_past_the_internal_drain() -> TestResult {
     assert!(decoded.len() > 1_000_000);
     Ok(())
 }
+
+#[test]
+fn extreme_bitrates_produce_well_formed_frames() -> TestResult {
+    for (rate, channels, kbps) in [
+        (44_100_u32, 2_u16, 32_u32),
+        (44_100, 1, 320),
+        (8_000, 2, 160),
+        (22_050, 1, 8),
+    ] {
+        let pcm = sine_pcm(rate, usize::from(channels), 0.3, 440.0, 0.9);
+        let bytes = encode_all(
+            &pcm,
+            channels,
+            rate,
+            Mp3EncoderConfig {
+                bitrate_kbps: kbps,
+                vbr_quality: None,
+            },
+        )?;
+        // Frame headers must tile the stream exactly: no truncated frame.
+        let mut offset = 0_usize;
+        while offset + 4 <= bytes.len() {
+            let header = crate::decode::parse_header(&bytes[offset..]).ok_or("frame sync")?;
+            assert!(header.frame_length() > 0);
+            offset += header.frame_length();
+        }
+        assert_eq!(offset, bytes.len(), "{rate} Hz {channels} ch {kbps} kbps");
+        let decoded = decode_all(&bytes)?;
+        assert_ne!(decoded.len(), 0);
+    }
+    Ok(())
+}

@@ -50,6 +50,9 @@ const LSF_COMPRESS: u32 = 399;
 const MAX_Q: i32 = 9;
 /// MDCT encoder scale; calibrated against the decoder IMDCT.
 const MDCT_SCALE: f32 = 1.0 / 18.0;
+/// PCM frames staged before a `produce` pass: bounds the analysis planes
+/// (and the internal drain cost) for arbitrarily large push slices.
+const PUSH_CHUNK_FRAMES: usize = 65_536;
 /// Polyphase analysis scale; calibrated against the synthesis filterbank.
 const ANALYSIS_SCALE: f32 = 0.03125;
 
@@ -204,12 +207,17 @@ impl Mp3Encoder {
         // frame, so a rejected first push leaves no phantom stream behind.
         let params = self.resolve(channels, sample_rate)?;
         let channels = usize::from(params.channels);
-        for (i, &sample) in samples.iter().enumerate() {
-            // Normalized PCM is [-1, 1]; clipping overdriven input keeps the
-            // quantizer's magnitude search bounded (the old crate clipped too).
-            self.planes[i % channels].push(sample.clamp(-1.0, 1.0));
+        // Stage and encode in bounded chunks instead of copying the whole
+        // slice first: streaming callers pass very large PCM buffers.
+        for block in samples.chunks(PUSH_CHUNK_FRAMES * channels) {
+            for (i, &sample) in block.iter().enumerate() {
+                // Normalized PCM is [-1, 1]; clipping overdriven input keeps
+                // the quantizer's magnitude search bounded (the old crate
+                // clipped too).
+                self.planes[i % channels].push(sample.clamp(-1.0, 1.0));
+            }
+            self.produce(false);
         }
-        self.produce(false);
         Ok(())
     }
 
@@ -237,18 +245,20 @@ impl Mp3Encoder {
         }
         let params = self.resolve(channels, sample_rate)?;
         let channels = usize::from(params.channels);
-        for frame in bytes.chunks_exact(frame_bytes) {
-            for ch in 0..channels {
-                let raw = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]);
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "i16 sample converts to f32 with ample precision for audio"
-                )]
-                let value = f32::from(raw) / 32_768.0;
-                self.planes[ch].push(value);
+        for block in bytes.chunks(PUSH_CHUNK_FRAMES * frame_bytes) {
+            for frame in block.chunks_exact(frame_bytes) {
+                for ch in 0..channels {
+                    let raw = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]);
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "i16 sample converts to f32 with ample precision for audio"
+                    )]
+                    let value = f32::from(raw) / 32_768.0;
+                    self.planes[ch].push(value);
+                }
             }
+            self.produce(false);
         }
-        self.produce(false);
         Ok(())
     }
 
@@ -531,16 +541,16 @@ impl Mp3Encoder {
             if pass == 1 || leftover == 0 {
                 break;
             }
-            let mut distributed = false;
-            for (unit, plan) in plans.iter().enumerate() {
-                if plan.bits >= budgets[unit] {
-                    budgets[unit] = budgets[unit].saturating_add(leftover).min(0xFFF);
-                    distributed = true;
-                    break;
-                }
-            }
-            if !distributed {
-                break;
+            // Give every unit back what it used plus an even share of the
+            // leftover: the summed budgets stay at most the frame total, so
+            // the written granules can never overrun the frame.
+            let share = leftover / units.max(1);
+            let extra = leftover % units.max(1);
+            for (unit, budget) in budgets.iter_mut().enumerate() {
+                *budget = plans[unit]
+                    .bits
+                    .saturating_add(share + usize::from(unit < extra))
+                    .min(0xFFF);
             }
         }
         // Pack bits: all side information first, then granule data in
@@ -555,6 +565,14 @@ impl Mp3Encoder {
         }
         let mut frame = Vec::from(frame_header(params, padding));
         frame.extend_from_slice(&writer.finish());
+        // The granule budgets keep the payload inside the frame; a longer
+        // write would be silently truncated, so catch it in tests.
+        debug_assert!(
+            frame.len() <= frame_bytes,
+            "MP3 frame payload {} exceeds {} bytes",
+            frame.len(),
+            frame_bytes
+        );
         frame.resize(frame_bytes, 0);
         self.bytes_written += u64::try_from(frame_bytes).unwrap_or(0);
         self.frames_written += 1;
@@ -638,6 +656,7 @@ fn write_granule_side_info(writer: &mut BitWriter, params: StreamParams, plan: &
 }
 
 fn write_granule_data(writer: &mut BitWriter, params: StreamParams, plan: &GranulePlan) {
+    let granule_start = writer.bits_written();
     // Scalefactors (absolute values).
     if params.version.is_lsf() {
         let slen = lsf_slen(plan.compress);
@@ -712,9 +731,11 @@ fn write_granule_data(writer: &mut BitWriter, params: StreamParams, plan: &Granu
         }
         pos += 2;
     }
-    // count1 zero quads (table 32, symbol 0: codeword 1, length 1).
+    // count1 zero quads (table 32, symbol 0: codeword 1, length 1), only
+    // up to the granule length recorded in `part2_3_length`.
+    let granule_end = granule_start + plan.bits;
     let mut quad_pos = plan.big_values * 2;
-    while quad_pos <= 572 {
+    while quad_pos <= 572 && writer.bits_written() < granule_end {
         writer.write(1, 1);
         quad_pos += 4;
     }
@@ -744,13 +765,16 @@ fn sf_limits(params: StreamParams) -> ([i32; 21], usize, u32) {
 }
 
 fn table_for_max(max_q: i32) -> u32 {
+    // Largest representable magnitude per table: 1 -> 1, 2 -> 2, 5 -> 3,
+    // 7 -> 5, 10 -> 7, 13/15 -> 15.
     match max_q {
         ..=1 => 1,
         2 => 2,
-        3..=4 => 5,
-        5..=6 => 7,
-        7..=8 => 10,
-        _ => 12,
+        3 => 5,
+        4..=5 => 7,
+        6..=7 => 10,
+        8..=12 => 13,
+        _ => 15,
     }
 }
 
@@ -830,7 +854,7 @@ fn scalefactors_abs(x: &[f32; 576], params: StreamParams, use_sf: bool) -> [i32;
     sf
 }
 
-fn plan_bits(q: &[i32; 576], table_select: u32, sf_bits: usize) -> (usize, usize) {
+fn plan_bits(q: &[i32; 576], table_select: u32, sf_bits: usize, budget: usize) -> (usize, usize) {
     let mut last_nonzero_pair: Option<usize> = None;
     for pair in 0..288 {
         if q[pair * 2] != 0 || q[pair * 2 + 1] != 0 {
@@ -877,7 +901,10 @@ fn plan_bits(q: &[i32; 576], table_select: u32, sf_bits: usize) -> (usize, usize
     }
     let covered = big_values * 2;
     if covered <= 572 {
-        bits += (572 - covered) / 4 + 1;
+        // count1 quads are optional padding: write only as many as the
+        // granule budget can describe in `part2_3_length`.
+        let needed = (572 - covered) / 4 + 1;
+        bits += needed.min(budget.saturating_sub(bits));
     }
     (bits, big_values)
 }
@@ -951,7 +978,7 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
     let budget = budget.min(0xFFF);
     let (limits, sf_bits_full, compress_full) = sf_limits(params);
     let _ = limits;
-    let use_sf = budget >= 160;
+    let use_sf = budget > sf_bits_full;
     let sf_bits = if use_sf { sf_bits_full } else { 0 };
     let compress = if use_sf { compress_full } else { 0 };
     let mut lo = 0_i32;
@@ -975,12 +1002,12 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
             let select0 = table_for_max(max_q);
             let mut q_fixed = q;
             let damage = fix_pairs(&mut q_fixed, select0);
-            let (bits0, big0) = plan_bits(&q_fixed, select0, sf_bits);
+            let (bits0, big0) = plan_bits(&q_fixed, select0, sf_bits, budget);
             if damage == 0 {
                 chosen = Some((select0, q_fixed, bits0, big0));
             } else {
                 // Complete-grid table represents every pair exactly.
-                let (bits14, big14) = plan_bits(&q, 15, sf_bits);
+                let (bits14, big14) = plan_bits(&q, 15, sf_bits, budget);
                 if bits14 <= budget {
                     chosen = Some((15, q, bits14, big14));
                 } else if bits0 <= budget {
@@ -988,9 +1015,9 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
                 }
             }
         } else if max_q <= 15 {
-            let (bits14, big14) = plan_bits(&q, 14, sf_bits);
+            let (bits14, big14) = plan_bits(&q, 15, sf_bits, budget);
             if bits14 <= budget {
-                chosen = Some((14, q, bits14, big14));
+                chosen = Some((15, q, bits14, big14));
             }
         } else {
             // Escape table (24) with enough linbits for the peak.
@@ -1003,7 +1030,7 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
                     break;
                 }
             }
-            let (bits_e, big_e) = plan_bits(&q, select, sf_bits);
+            let (bits_e, big_e) = plan_bits(&q, select, sf_bits, budget);
             if bits_e <= budget {
                 chosen = Some((select, q, bits_e, big_e));
             }
@@ -1039,13 +1066,13 @@ fn quantize_granule(x: &[f32; 576], params: StreamParams, budget: usize) -> Gran
         table_for_max(max_q)
     };
     fix_pairs(&mut q, select);
-    let (mut bits, mut big_values) = plan_bits(&q, select, sf_bits);
+    let (mut bits, mut big_values) = plan_bits(&q, select, sf_bits, budget);
     while bits > budget && big_values > 0 {
         big_values -= 1;
         for slot in &mut q[big_values * 2..] {
             *slot = 0;
         }
-        let (reduced, _) = plan_bits(&q, select, sf_bits);
+        let (reduced, _) = plan_bits(&q, select, sf_bits, budget);
         bits = reduced;
         if bits == usize::MAX {
             bits = budget + 1;
