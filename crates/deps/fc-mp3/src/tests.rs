@@ -493,6 +493,29 @@ fn flush_preserves_the_signal_suffix() -> TestResult {
     padded.resize(pcm.len() + 1_152 * 4, 0.0);
     let short = decode_all(&encode_all(&pcm, 1, 44_100, config)?)?;
     let long = decode_all(&encode_all(&padded, 1, 44_100, config)?)?;
+    // The flush must deliver the whole input after the codec delay: a
+    // truncated output cannot pass by matching only a shared prefix.
+    assert!(
+        short.len() >= pcm.len(),
+        "decoded suffix truncated: {} < {}",
+        short.len(),
+        pcm.len()
+    );
+    assert!(long.len() >= pcm.len());
+    // The decoded stream must actually reach the input's suffix after the
+    // codec delay: search the delay and require the final window to match.
+    let tail = 1_024.min(pcm.len());
+    let start = pcm.len() - tail;
+    let mut best = f64::NEG_INFINITY;
+    for lag in 0..4_096_usize {
+        if start + lag + tail > short.len() {
+            break;
+        }
+        let snr = prefix_snr_db(&pcm[start..], &short[start + lag..start + lag + tail]);
+        best = best.max(snr);
+    }
+    assert!(best > 20.0, "decoded suffix not reached: {best:.1} dB");
+    // And it matches the explicitly padded reference over the overlap.
     let n = short.len().min(long.len());
     let snr = prefix_snr_db(&short[..n], &long[..n]);
     assert!(snr > 30.0, "flush suffix drifted: {snr:.1} dB");
