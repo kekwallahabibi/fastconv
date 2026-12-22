@@ -459,3 +459,76 @@ fn extreme_bitrates_produce_well_formed_frames() -> TestResult {
     }
     Ok(())
 }
+
+fn prefix_snr_db(reference: &[f32], decoded: &[f32]) -> f64 {
+    let n = reference.len().min(decoded.len());
+    let mut signal = 0.0_f64;
+    let mut error = 0.0_f64;
+    for i in 0..n {
+        let r = f64::from(reference[i]);
+        let d = f64::from(decoded[i]);
+        signal += r * r;
+        error += (r - d) * (r - d);
+    }
+    if error == 0.0 && signal > 0.0 {
+        f64::INFINITY
+    } else if error > 0.0 && signal > 0.0 {
+        10.0 * (signal / error).log10()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+#[test]
+fn flush_preserves_the_signal_suffix() -> TestResult {
+    let config = Mp3EncoderConfig {
+        bitrate_kbps: 128,
+        vbr_quality: None,
+    };
+    // Frame-aligned input so the flush path, not the partial-frame pad, must
+    // carry the last granule's overlap into the output.
+    let mut pcm = sine_pcm(44_100, 1, 0.3, 440.0, 0.5);
+    pcm.truncate(1_152 * 8);
+    let mut padded = pcm.clone();
+    padded.resize(pcm.len() + 1_152 * 4, 0.0);
+    let short = decode_all(&encode_all(&pcm, 1, 44_100, config)?)?;
+    let long = decode_all(&encode_all(&padded, 1, 44_100, config)?)?;
+    let n = short.len().min(long.len());
+    let snr = prefix_snr_db(&short[..n], &long[..n]);
+    assert!(snr > 30.0, "flush suffix drifted: {snr:.1} dB");
+    Ok(())
+}
+
+#[test]
+fn tiny_frames_do_not_queue_unidentified_tags() -> TestResult {
+    for channels in [1_u16, 2] {
+        let pcm = sine_pcm(24_000, usize::from(channels), 0.2, 440.0, 0.5);
+        let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+            bitrate_kbps: 8,
+            vbr_quality: None,
+        });
+        encoder.push_pcm_f32(&pcm, channels, 24_000)?;
+        let first = encoder.next_packet()?;
+        encoder.finish();
+        if channels == 2 {
+            // A 24-byte stereo frame cannot even hold the marker: no tag is
+            // queued and the first packet is real audio.
+            assert!(encoder.lame_tag_frame().is_none());
+            assert!(crate::decode::parse_header(&first).is_some());
+        } else {
+            // The mono frame holds the marker but not the counts, so none are
+            // advertised.
+            let tag = encoder.lame_tag_frame().ok_or("missing mono tag")?;
+            assert_eq!(&tag[13..17], b"Info");
+            assert_eq!(&tag[17..21], &[0, 0, 0, 0]);
+        }
+        loop {
+            match encoder.next_packet() {
+                Ok(_) => {}
+                Err(Error::Eof | Error::Again) => break,
+                Err(err) => return Err(Box::new(err)),
+            }
+        }
+    }
+    Ok(())
+}

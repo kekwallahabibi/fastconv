@@ -347,8 +347,23 @@ impl Mp3Encoder {
     }
 
     fn emit_tag_frame(&mut self, params: StreamParams) {
-        let (frame_bytes, padding) = self.next_frame_bytes(params);
         let side_bytes = Self::side_bytes(params);
+        let coeff = match params.version {
+            Version::V1 => 144_u64,
+            _ => 72,
+        };
+        let nominal =
+            usize::try_from(coeff * u64::from(params.kbps) * 1000 / u64::from(params.rate))
+                .unwrap_or(0);
+        if nominal < 4 + side_bytes + 8 {
+            // Too small to even identify a tag: emit no metadata frame, so
+            // the first packet stays real audio (and the frame counter is not
+            // advanced by a frame that is never written).
+            self.tag_frame = Vec::new();
+            self.tag_side_bytes = 0;
+            return;
+        }
+        let (frame_bytes, padding) = self.next_frame_bytes(params);
         let mut frame = vec![0_u8; frame_bytes];
         frame[..4].copy_from_slice(&frame_header(params, padding));
         // Side information stays all-zero: players recognize the Info

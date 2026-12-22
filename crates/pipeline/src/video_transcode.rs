@@ -3070,9 +3070,13 @@ impl StreamingAudioEncoder {
                 encoder.finish();
                 let mut out = Vec::new();
                 // `finish()` finalizes the Info tag's frame and byte counts.
-                // Replace the held placeholder before the muxer sees it.
-                if let (Some(tag), Some(mut held)) = (encoder.lame_tag_frame(), held_tag.take()) {
-                    held.data = tag.to_vec();
+                // Replace the held placeholder before the muxer sees it. When
+                // the frame is too small for an identifiable tag the encoder
+                // emits none, and the held packet is real audio.
+                if let Some(mut held) = held_tag.take() {
+                    if let Some(tag) = encoder.lame_tag_frame() {
+                        held.data = tag.to_vec();
+                    }
                     out.push(held);
                 }
                 loop {
