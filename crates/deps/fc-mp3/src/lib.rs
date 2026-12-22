@@ -314,6 +314,12 @@ impl<'a> BitReader<'a> {
     pub(crate) fn skip_bits(&mut self, count: usize) {
         self.pos_bits = self.pos_bits.saturating_add(count);
     }
+
+    /// Rewind (or jump) to an absolute bit position, used to discard a
+    /// speculative decode that would cross a granule boundary.
+    pub(crate) fn set_position(&mut self, pos: usize) {
+        self.pos_bits = pos;
+    }
 }
 
 /// MSB-first bit writer appending to a byte vector.

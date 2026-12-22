@@ -1046,18 +1046,25 @@ fn huffman_decode(
     }
     let which = usize::try_from(g.count1table_select).unwrap_or(0);
     while pos <= 572 {
-        // count1 is speculative padding: stop before a quad code (at most six
-        // bits) could cross the granule endpoint into the next granule.
-        if granule_end_bit.saturating_sub(reader.bits_read()) < 6 {
+        // A full granule can end exactly at the segment end: stop there
+        // instead of treating the clean end as corruption.
+        if reader.bits_read() >= granule_end_bit {
             break;
         }
         if reader.bits_left() == 0 {
             return Err(Error::InvalidFrame);
         }
+        // count1 is speculative padding: decode one quad on a temporary
+        // cursor and commit it only if the code and all its sign bits fit
+        // inside the granule endpoint.
+        let start = reader.bits_read();
         let mut code = 0_u32;
         let mut len = 0_u32;
         let mut found = None;
         while len < 6 {
+            if reader.bits_read() >= granule_end_bit {
+                break;
+            }
             code = (code << 1) | reader.read(1);
             len += 1;
             if let Some(symbol) = quad_lookup(which, code, len) {
@@ -1066,8 +1073,21 @@ fn huffman_decode(
             }
         }
         let Some(mask) = found else {
-            return Err(Error::InvalidFrame);
+            reader.set_position(start);
+            if len == 6 {
+                eprintln!(
+                    "DBG count1 no-match read={} end={granule_end_bit}",
+                    reader.bits_read()
+                );
+                return Err(Error::InvalidFrame);
+            }
+            break;
         };
+        let sign_bits = usize::try_from(mask.count_ones()).unwrap_or(0);
+        if reader.bits_read() + sign_bits > granule_end_bit {
+            reader.set_position(start);
+            break;
+        }
         let quad_exponents = [
             exponents[pos],
             exponents[pos + 1],
@@ -1386,6 +1406,67 @@ mod unit_tests {
         let exponents = [0_i32; 576];
         assert_eq!(huffman_decode(&mut reader, &mut g, &exponents, 1), Ok(()));
         assert!(reader.bits_read() <= 1);
+    }
+
+    /// First quad symbol of `which` whose code length and sign-bit count
+    /// match the requested pair.
+    fn quad_with(which: usize, want_len: u32, want_signs: u32) -> Option<(u32, u32, u16)> {
+        for symbol in 0..16_u16 {
+            let index = usize::from(symbol);
+            let len = u32::from(crate::tables::QUAD_BITS[which][index]);
+            if len == want_len && symbol.count_ones() == want_signs {
+                return Some((
+                    u32::from(crate::tables::QUAD_CODES[which][index]),
+                    len,
+                    symbol,
+                ));
+            }
+        }
+        None
+    }
+
+    fn count1_reader(code: u32, len: u32, trailing: usize) -> BitReader<'static> {
+        let mut writer = crate::BitWriter::new();
+        writer.write(code, len);
+        writer.write(0, u32::try_from(trailing).unwrap_or(0));
+        BitReader::new(writer.finish().leak())
+    }
+
+    #[test]
+    fn huffman_count1_keeps_a_short_quad_that_fits_the_endpoint() {
+        // A quad whose code plus sign bits is shorter than six bits must not
+        // be skipped just because six bits do not remain.
+        let (code, len, _) = quad_with(1, 4, 1).unwrap_or((0, 0, 0));
+        assert_eq!(len, 4);
+        let endpoint = 5_usize;
+        let mut reader = count1_reader(code, len, 1);
+        let mut g = Granule {
+            count1table_select: 1,
+            ..Granule::default()
+        };
+        let exponents = [0_i32; 576];
+        assert_eq!(
+            huffman_decode(&mut reader, &mut g, &exponents, endpoint),
+            Ok(())
+        );
+        assert_eq!(reader.bits_read(), endpoint);
+    }
+
+    #[test]
+    fn huffman_count1_does_not_consume_sign_bits_past_the_endpoint() {
+        let (code, len, symbol) = quad_with(0, 6, 3).unwrap_or((0, 0, 0));
+        let signs = usize::try_from(symbol.count_ones()).unwrap_or(0);
+        assert_eq!((len, signs), (6, 3));
+        // One bit less than the code plus all sign bits.
+        let endpoint = usize::try_from(len).unwrap_or(0) + signs - 1;
+        let mut reader = count1_reader(code, len, signs);
+        let mut g = Granule::default();
+        let exponents = [0_i32; 576];
+        assert_eq!(
+            huffman_decode(&mut reader, &mut g, &exponents, endpoint),
+            Ok(())
+        );
+        assert_eq!(reader.bits_read(), 0);
     }
 
     #[test]
