@@ -718,14 +718,19 @@ impl<W: Write> Encoder<W> {
                 self.broken = true;
                 Error::Io(error)
             })?;
-        if matches!(
-            info,
-            PacketWriteEndInfo::EndPage | PacketWriteEndInfo::EndStream
-        ) {
+        // Resync from the writer: it can flush a page on its own when the
+        // segment table fills, so accumulated counters would drift.
+        let pending = ogg.pending_body_bytes();
+        if pending == 0 {
             self.page_bytes = 0;
             self.page_packets = 0;
+        } else if pending < self.page_bytes + packet.len() {
+            // A full page was flushed while lacing this packet; only its tail
+            // is still open.
+            self.page_bytes = pending;
+            self.page_packets = 1;
         } else {
-            self.page_bytes += packet.len();
+            self.page_bytes = pending;
             self.page_packets += 1;
         }
         Ok(())
