@@ -678,13 +678,13 @@ main() {
     # The selected NDK changes compiler and sysroot: fold its REVISION into
     # the cache identity before any cache reuse decision (an unchanged NDK
     # keeps its cache hits). Pkg.Revision is authoritative - a stable path
-    # such as /opt/ndk must not mask a replaced NDK - with the directory
-    # name only as a fallback for an NDK without source.properties.
+    # such as /opt/ndk must not mask a replaced NDK - and an NDK without it
+    # fails instead of falling back to a path-derived identity.
     local ndk_revision=""
     if [[ -f "$NDK_DIR/source.properties" ]]; then
         ndk_revision="$(sed -n 's/^Pkg\.Revision *= *//p' "$NDK_DIR/source.properties" | head -n 1)"
     fi
-    [[ -n "$ndk_revision" ]] || ndk_revision="$(basename "$NDK_DIR")"
+    [[ -n "$ndk_revision" ]] || die "cannot read Pkg.Revision from $NDK_DIR/source.properties; refusing to key the cache on the NDK path alone"
     DEPS_IDENTITY="$DEPS_IDENTITY ndk=$ndk_revision"
     toolchain_nm="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_PREBUILT/bin/llvm-nm"
     prepare_ffmpeg_tarball
