@@ -130,7 +130,11 @@ data class BenchmarkUiState(
      * stale and a run re-discovers instead of ignoring the new path.
      */
     val acceptedFfmpegTool: FfmpegTool?
-        get() = ffmpegTool?.takeIf { ffmpegLookupInput == ffmpegPathInput }
+        get() = ffmpegTool?.takeIf {
+            // A deferred candidate (e.g. the saved first-choice path not probed
+            // yet) may outrank this fallback: let Run re-discover and probe it.
+            ffmpegLookupInput == ffmpegPathInput && ffmpegLookup?.deferredStatus == null
+        }
 
     /**
      * Why Run is disabled right now, or null when it can start. Pure (no
@@ -187,6 +191,9 @@ class BenchmarkViewModel(
         // SAF pick survives process death and stays the first candidate.
         scope.launch {
             val restored = withContext(Dispatchers.IO) { restoredPickedFfmpegPath() }
+            // A run started while the preference read was in flight owns the
+            // lookup and the field: never publish a restored path over it.
+            if (mutableState.value.running) return@launch
             val restoredPath = restored?.takeIf { it.isNotBlank() }
             val currentInput = mutableState.value.ffmpegPathInput
             when (initDiscoveryDecision(restoredPath, currentInput)) {
