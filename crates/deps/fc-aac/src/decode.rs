@@ -186,8 +186,21 @@ impl AacDecoder {
             sample_rate,
             channels,
         });
+        // Explicit SBR carries its extension rate and the core object type
+        // before GASpecificConfig.
+        let core_type = if object_type == 5 {
+            if reader.read_bits(4)? == 0x0F {
+                reader.skip(24)?; // extensionSamplingFrequencyIndex escape
+            }
+            crate::read_object_type(&mut reader)?
+        } else {
+            object_type
+        };
+        if core_type != 2 {
+            return Err(Error::unsupported("aac: only AAC-LC cores are supported"));
+        }
         // GASpecificConfig applies to every LC configuration, PCE or not.
-        if object_type == 2 {
+        {
             let frame_length_flag = reader.read_bool()?;
             if frame_length_flag {
                 return Err(Error::unsupported(
@@ -1288,6 +1301,25 @@ mod tests {
         }
         w.write_bits(0, 8)?; // comment_field_bytes
         Ok(w.into_bytes())
+    }
+
+    #[test]
+    fn explicit_sbr_config_keeps_core_rate() -> Result<(), Box<dyn std::error::Error>> {
+        let mut w = BitWriter::with_capacity(8)?;
+        w.write_bits(5, 5)?; // explicit SBR
+        w.write_bits(7, 4)?; // core rate 22050
+        w.write_bits(2, 4)?; // stereo
+        w.write_bits(4, 4)?; // extension rate 44100
+        w.write_bits(2, 5)?; // inner object type: AAC-LC
+        w.write_bool(false)?; // frameLengthFlag
+        w.write_bool(false)?; // dependsOnCoreCoder
+        w.write_bool(false)?; // extensionFlag
+        let bytes = w.into_bytes();
+        let decoder = super::AacDecoder::with_config_bytes(&bytes)?;
+        let cfg = decoder.config.ok_or("missing config")?;
+        assert_eq!(cfg.sample_rate, 22_050);
+        assert_eq!(cfg.object_type, 2);
+        Ok(())
     }
 
     #[test]
