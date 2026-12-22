@@ -398,6 +398,9 @@ class BenchmarkViewModel(
                 "preset=${preset.id} fixture=${preset.fixture.name.lowercase(Locale.ROOT)} " +
                     "mode=${mutableState.value.mode.name.lowercase(Locale.ROOT)}",
             )
+            // Invalidate pending discovery on Main BEFORE the run is dispatched:
+            // a stale lookup can then never publish between the check and the run.
+            discoveryGeneration.incrementAndGet()
             try {
                 withContext(Dispatchers.IO) { execute(preset) }
             } catch (cancelled: CancellationException) {
@@ -478,6 +481,7 @@ class BenchmarkViewModel(
                     phase = BenchmarkPhase.PreparingFixtures,
                 )
             }
+            discoveryGeneration.incrementAndGet()
             try {
                 withContext(Dispatchers.IO) { executeSuite() }
             } catch (cancelled: CancellationException) {
@@ -512,9 +516,6 @@ class BenchmarkViewModel(
         // The executable accepted in the setup card governs this run: only a
         // path changed since that lookup (or a deferred candidate with no
         // accepted tool yet) re-runs discovery - with the explicit-run probe.
-        // Any pending discovery is stale once the run starts: it must never
-        // overwrite the pinned state mid-run.
-        discoveryGeneration.incrementAndGet()
         val accepted = snapshot.acceptedFfmpegTool
         val lookup = if (accepted != null) {
             snapshot.ffmpegLookup ?: FfmpegLocator(context).locate(snapshot.ffmpegPathInput)
@@ -524,7 +525,7 @@ class BenchmarkViewModel(
                 probeUnverifiedSources = true,
             )
         }
-        mutableState.update { it.copy(ffmpegLookup = lookup) }
+        mutableState.update { it.copy(ffmpegLookup = lookup, ffmpegLookupInput = snapshot.ffmpegPathInput) }
         val discovered = lookup.tool
         if (discovered != null && !FfmpegIdentity.matches(File(discovered.path), discovered.identity)) {
             mutableState.update {
@@ -664,7 +665,6 @@ class BenchmarkViewModel(
         // Pin the accepted executable when there is one; otherwise (deferred
         // candidate) this explicit Run action may probe app-data/PATH
         // candidates (R-ANDROID-06).
-        discoveryGeneration.incrementAndGet()
         val acceptedSuiteTool = suiteSnapshot.acceptedFfmpegTool
         val ffmpegLookup = if (acceptedSuiteTool != null) {
             suiteSnapshot.ffmpegLookup ?: FfmpegLocator(context).locate(suiteSnapshot.ffmpegPathInput)
@@ -674,7 +674,9 @@ class BenchmarkViewModel(
                 probeUnverifiedSources = true,
             )
         }
-        mutableState.update { it.copy(ffmpegLookup = ffmpegLookup) }
+        mutableState.update {
+            it.copy(ffmpegLookup = ffmpegLookup, ffmpegLookupInput = suiteSnapshot.ffmpegPathInput)
+        }
         // Bind execution to the identity accepted at probe time: a binary
         // replaced between discovery and this run is refused, not executed.
         val probedTool = ffmpegLookup.tool

@@ -98,6 +98,14 @@ class BenchmarkSuiteTest {
         val entry = BenchmarkReferenceEntry("png_to_jpeg", 100.0, "ffmpeg", "desktop")
         assertNull(SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0), checks = green).ratioAgainst(entry))
         assertNull("incomplete repeat sets expose no median", SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0), checks = green).stats)
+        assertNull(
+            "a failed validation check withholds the median",
+            SuiteRowResult(
+                "png_to_jpeg",
+                listOf(1.0, 2.0, 3.0),
+                checks = listOf(ValidationCheck("decode-back", passed = false, detail = "bad pixels")),
+            ).stats,
+        )
         assertNotNull(SuiteRowResult("png_to_jpeg", listOf(1.0, 2.0, 3.0), checks = green).stats)
         assertEquals(
             50.0,

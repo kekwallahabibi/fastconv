@@ -120,7 +120,17 @@ data class SuiteRowResult(
      * an incomplete row keeps its raw [samplesMs] for diagnostics but exposes
      * no median to the screen, text report or JSON export.
      */
-    val stats: TimingStats? get() = if (samplesMs.size == BenchmarkSuite.REPEATS) TimingStats.of(samplesMs) else null
+    val stats: TimingStats?
+        get() = if (
+            failure == null &&
+            checks.isNotEmpty() &&
+            checks.all { it.passed } &&
+            samplesMs.size == BenchmarkSuite.REPEATS
+        ) {
+            TimingStats.of(samplesMs)
+        } else {
+            null
+        }
 
     /**
      * Live ffmpeg statistics, under the same complete-set rule as [stats]
