@@ -43,7 +43,8 @@ Options:
                         Ranges: mp3 32-320k, vorbis/aac 32-512k, opus 6-510k.
                         Mutually exclusive with --quality; rejected by
                         lossless codecs (pcm, flac, alac).
-  --quality <0..=100>   Quality-based VBR, supported by mp3, vorbis and opus.
+  --quality <0..=100>   Quality-based rate control, supported by mp3, vorbis
+                        and opus (mp3 selects a constant bitrate per tier).
                         mutually exclusive with --bitrate; aac has no VBR quality
                         mode (use --bitrate) and lossless codecs reject it.
   --sample-rate <hz>    Resample output to this rate. Opus accepts only 48000;
