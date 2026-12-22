@@ -189,8 +189,15 @@ impl AacDecoder {
         // Explicit SBR carries its extension rate and the core object type
         // before GASpecificConfig.
         let core_type = if object_type == 5 {
-            if reader.read_bits(4)? == 0x0F {
-                reader.skip(24)?; // extensionSamplingFrequencyIndex escape
+            let ext_index = reader.read_bits(4)?;
+            if ext_index == 0x0F {
+                if reader.read_bits(24)? == 0 {
+                    return Err(Error::invalid("aac: zero explicit-SBR extension rate"));
+                }
+            } else if ext_index >= 13 {
+                return Err(Error::invalid(
+                    "aac: reserved extension sampling frequency index",
+                ));
             }
             crate::read_object_type(&mut reader)?
         } else {
@@ -1303,22 +1310,42 @@ mod tests {
         Ok(w.into_bytes())
     }
 
-    #[test]
-    fn explicit_sbr_config_keeps_core_rate() -> Result<(), Box<dyn std::error::Error>> {
+    fn explicit_sbr_bytes(ext_index: u8) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut w = BitWriter::with_capacity(8)?;
         w.write_bits(5, 5)?; // explicit SBR
         w.write_bits(7, 4)?; // core rate 22050
         w.write_bits(2, 4)?; // stereo
-        w.write_bits(4, 4)?; // extension rate 44100
+        w.write_bits(u32::from(ext_index), 4)?; // extension rate index
+        if ext_index == 0x0F {
+            w.write_bits(44_100, 24)?; // explicit extension rate
+        }
         w.write_bits(2, 5)?; // inner object type: AAC-LC
         w.write_bool(false)?; // frameLengthFlag
         w.write_bool(false)?; // dependsOnCoreCoder
         w.write_bool(false)?; // extensionFlag
-        let bytes = w.into_bytes();
+        Ok(w.into_bytes())
+    }
+
+    #[test]
+    fn explicit_sbr_config_keeps_core_rate() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = explicit_sbr_bytes(4)?;
         let decoder = super::AacDecoder::with_config_bytes(&bytes)?;
         let cfg = decoder.config.ok_or("missing config")?;
         assert_eq!(cfg.sample_rate, 22_050);
         assert_eq!(cfg.object_type, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sbr_config_rejects_reserved_extension_rate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for ext_index in [13_u8, 14] {
+            let bytes = explicit_sbr_bytes(ext_index)?;
+            assert!(matches!(
+                super::AacDecoder::with_config_bytes(&bytes),
+                Err(crate::Error::InvalidData(_))
+            ));
+        }
         Ok(())
     }
 
