@@ -41,24 +41,26 @@ fn f32_of(value: usize) -> f32 {
 }
 
 /// Detects a transient in a mono-mixed lookahead region: true when some
-/// 128-sample window concentrates far more energy than the region average.
-/// `region` holds per-channel slices of equal length (already extracted
-/// timeline samples, zero-padded by the caller where needed).
+/// 128-sample window concentrates far more energy than the region's typical
+/// window. Windows overlap by half so an impulse straddling a boundary still
+/// lands fully inside one of them, and the comparison uses the median of the
+/// other windows so two equally loud transients are not averaged away.
+/// `region` holds per-channel slices (already extracted timeline samples,
+/// zero-padded by the caller where needed).
 #[must_use]
 pub fn is_transient(region: &[&[f32]]) -> bool {
     const WINDOW: usize = 128;
-    let length = region.first().map_or(0, |plane| plane.len());
+    const STRIDE: usize = WINDOW / 2;
+    let length = region.iter().map(|plane| plane.len()).min().unwrap_or(0);
     if length < WINDOW {
         return false;
     }
-    let windows = length / WINDOW;
+    let windows = (length - WINDOW) / STRIDE + 1;
     if windows < 2 {
         return false;
     }
-    let mut total = 0.0_f64;
-    let mut peak = 0.0_f64;
-    for w in 0..windows {
-        let start = w * WINDOW;
+    let mut energies = Vec::with_capacity(windows);
+    for start in (0..).step_by(STRIDE).take(windows) {
         let end = start + WINDOW;
         let mut energy = 0.0_f64;
         for plane in region {
@@ -69,14 +71,16 @@ pub fn is_transient(region: &[&[f32]]) -> bool {
                 }
             }
         }
-        total += energy;
-        peak = peak.max(energy);
+        energies.push(energy);
     }
-    let others = (total - peak) / f64::from(u32::try_from(windows - 1).unwrap_or(u32::MAX));
-    // Absolute floor guards silence; comparing against the *other* windows
-    // guards steady tones (whose window energies are nearly equal even when
-    // loud) without letting one hot window raise its own baseline.
-    peak > 1e-6 && (others <= 0.0 || peak > 8.0 * others)
+    energies.sort_by(f64::total_cmp);
+    let peak = energies.pop().unwrap_or(0.0);
+    let typical = energies.get(energies.len() / 2).copied().unwrap_or(0.0);
+    // Absolute floor guards silence; comparing against the median of the
+    // other windows guards steady tones (whose window energies are nearly
+    // equal even when loud) without letting one hot window raise its own
+    // baseline.
+    peak > 1e-6 && (typical <= 0.0 || peak > 8.0 * typical)
 }
 
 #[cfg(test)]

@@ -19,6 +19,11 @@ use crate::psy;
 use crate::residue;
 use crate::setup::{CodecSetup, FINE_BOUND, SPLIT};
 
+/// PCM frames appended (and emitted) per step of `encode_audio_block`, so a
+/// single huge caller block never inflates the buffered tail or the cost of
+/// front compaction.
+const APPEND_CHUNK_FRAMES: usize = 4_096;
+
 /// How the encoder spends bits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -29,7 +34,8 @@ pub enum BitrateManagementStrategy {
         /// Target quality, clamped to `[-0.2, 1.0]`; non-finite is an error.
         target_quality: f32,
     },
-    /// Managed bitrate around an average, in bit/s.
+    /// Targets an average bitrate, in bit/s, by picking the quantizer step up
+    /// front; the realized rate is approximate (no reservoir feedback).
     Abr {
         /// Average bitrate in bits per second.
         average_bitrate: NonZeroU32,
@@ -41,7 +47,8 @@ pub enum BitrateManagementStrategy {
         maximum_bitrate: NonZeroU32,
     },
     /// Managed bitrate with any of a minimum, an average and a maximum.
-    /// The average wins when present, else the maximum, else the minimum.
+    /// The average wins when present, else the maximum, else the minimum; only
+    /// that value selects the step, the others are not enforced.
     Managed {
         /// Bit/s floor.
         minimum_bitrate: Option<NonZeroU32>,
@@ -83,7 +90,8 @@ pub enum Error {
     LengthMismatch,
     /// The stream broke earlier (a sink error, or encode after finish).
     StreamBroken,
-    /// The sink (or an internal allocation) failed. The stream is incomplete.
+    /// The sink (or an internal allocation/validation) failed. The stream is
+    /// incomplete; the wrapped error names the cause.
     Io(io::Error),
 }
 
@@ -101,7 +109,7 @@ impl fmt::Display for Error {
             }
             Self::LengthMismatch => f.write_str("block channels differ in length"),
             Self::StreamBroken => f.write_str("the stream is incomplete after an earlier failure"),
-            Self::Io(_) => f.write_str("writing to the sink failed"),
+            Self::Io(error) => write!(f, "Vorbis I/O or internal error: {error}"),
         }
     }
 }
@@ -311,6 +319,10 @@ pub struct Encoder<W: Write> {
     /// Decided flag for the block at `next_output_start`, if known.
     pending_long: Option<bool>,
     blocks_emitted: u64,
+    /// Body bytes laced into the open Ogg page but not yet flushed.
+    page_bytes: usize,
+    /// Packets laced into the open Ogg page but not yet flushed.
+    page_packets: usize,
     finishing: bool,
     finished: bool,
     broken: bool,
@@ -366,6 +378,8 @@ impl<W: Write> Encoder<W> {
             prev_size: None,
             pending_long: None,
             blocks_emitted: 0,
+            page_bytes: 0,
+            page_packets: 0,
             finishing: false,
             finished: false,
             broken: false,
@@ -436,18 +450,42 @@ impl<W: Write> Encoder<W> {
         if frames == 0 {
             return Ok(());
         }
-        for (index, plane) in planes.iter().enumerate() {
-            let target = self.pcm.get_mut(index).ok_or(Error::StreamBroken)?;
-            target.try_reserve(frames).map_err(io::Error::from)?;
-            for &sample in *plane {
-                target.push(if sample.is_finite() { sample } else { 0.0 });
+        // Feed in bounded chunks so the buffered tail stays small no matter
+        // how large a single caller block is: appending everything first would
+        // make front compaction quadratic and grow memory with the block.
+        let mut pushed = 0_usize;
+        while pushed < frames {
+            let count = (frames - pushed).min(APPEND_CHUNK_FRAMES);
+            // Reserve every channel before touching any, so an allocation
+            // failure cannot leave the channel timelines out of sync.
+            let mut reserve_error = None;
+            for plane in &mut self.pcm {
+                if let Err(error) = plane.try_reserve(count) {
+                    reserve_error = Some(error);
+                    break;
+                }
             }
+            if let Some(error) = reserve_error {
+                self.broken = true;
+                return Err(Error::Io(error.into()));
+            }
+            for (index, source) in planes.iter().enumerate() {
+                let target = self.pcm.get_mut(index).ok_or(Error::StreamBroken)?;
+                let chunk = source.get(pushed..pushed + count).unwrap_or(&[]);
+                target.extend(chunk.iter().map(
+                    |&sample| {
+                        if sample.is_finite() { sample } else { 0.0 }
+                    },
+                ));
+            }
+            self.total_fed = self
+                .total_fed
+                .checked_add(i64::try_from(count).unwrap_or(i64::MAX))
+                .unwrap_or(i64::MAX);
+            self.emit_ready()?;
+            pushed += count;
         }
-        self.total_fed = self
-            .total_fed
-            .checked_add(i64::try_from(frames).unwrap_or(i64::MAX))
-            .unwrap_or(i64::MAX);
-        self.emit_ready()
+        Ok(())
     }
 
     /// Ends the stream (last pages, EOS flag set) and returns the sink.
@@ -580,7 +618,13 @@ impl<W: Write> Encoder<W> {
         let seg_start = self.segment_start(output_start, cur_long);
 
         // Extract and window each channel segment, then forward MDCT.
-        let windows = Windows::new(&self.short_mdct, &self.long_mdct);
+        let windows = Windows::new(
+            self.short_mdct.window_curve(),
+            self.long_mdct.window_curve(),
+            self.setup.bs0,
+            self.setup.bs1,
+        )
+        .map_err(Error::from)?;
         windows.fill(
             &mut self.window[..blocksize],
             prev_long,
@@ -614,9 +658,9 @@ impl<W: Write> Encoder<W> {
                 *sample *= weight;
             }
             let mdct = if cur_long {
-                &self.long_mdct
+                &mut self.long_mdct
             } else {
-                &self.short_mdct
+                &mut self.short_mdct
             };
             let input = segment.get(..blocksize).unwrap_or(&[]);
             let output = spectrum.get_mut(..half).unwrap_or(&mut []);
@@ -636,17 +680,33 @@ impl<W: Write> Encoder<W> {
             rendered_end.clamp(0, self.total_fed)
         };
         let granule_u64 = u64::try_from(granule).unwrap_or(u64::MAX);
-        let ogg = self.ogg.as_mut().ok_or(Error::StreamBroken)?;
+        // Page out like libogg: once a page holds more than 4 KiB and at least
+        // four packets, flush it instead of waiting for the 255-segment cap.
+        // Without this a quiet stream stays buffered for seconds and forces
+        // the downstream muxer to hold matching video.
         let info = if eos {
             PacketWriteEndInfo::EndStream
+        } else if self.page_bytes + packet.len() > 4_096 && self.page_packets + 1 >= 4 {
+            PacketWriteEndInfo::EndPage
         } else {
             PacketWriteEndInfo::NormalPacket
         };
+        let ogg = self.ogg.as_mut().ok_or(Error::StreamBroken)?;
         ogg.write_packet(&packet, self.serial, info, granule_u64)
             .map_err(|error| {
                 self.broken = true;
                 Error::Io(error)
             })?;
+        if matches!(
+            info,
+            PacketWriteEndInfo::EndPage | PacketWriteEndInfo::EndStream
+        ) {
+            self.page_bytes = 0;
+            self.page_packets = 0;
+        } else {
+            self.page_bytes += packet.len();
+            self.page_packets += 1;
+        }
 
         self.next_output_start = rendered_end;
         self.prev_long = Some(cur_long);
@@ -664,12 +724,17 @@ impl<W: Write> Encoder<W> {
         let backlog = drop_floor - self.buf_start;
         if backlog >= 65_536 {
             let drop_count = usize::try_from(backlog).unwrap_or(0);
-            for plane in &mut self.pcm {
-                if plane.len() >= drop_count {
-                    plane.drain(..drop_count);
+            // Every plane has the same length by construction; only advance the
+            // timeline when all of them really shrink, so a short plane can
+            // never desync `buf_start` from the data.
+            if self.pcm.iter().all(|plane| plane.len() >= drop_count) {
+                for plane in &mut self.pcm {
+                    let len = plane.len();
+                    plane.copy_within(drop_count.., 0);
+                    plane.truncate(len - drop_count);
                 }
+                self.buf_start += backlog;
             }
-            self.buf_start += backlog;
         }
     }
 

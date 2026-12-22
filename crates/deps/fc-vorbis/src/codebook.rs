@@ -7,6 +7,8 @@
 //! values on a `min + index * delta` grid. Codeword lengths always form a
 //! complete prefix code, which strict decoders require.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io;
 
 use crate::bitpack::BitWriter;
@@ -105,68 +107,61 @@ pub fn huffman_lengths(weights: &[f64]) -> Vec<u8> {
             right: None,
         })
         .collect();
+    // Min-heap over (weight bits, node index). Weights are positive and
+    // finite, so the IEEE bit pattern orders them like the numbers; the index
+    // breaks ties towards earlier creation order for a deterministic result.
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| Reverse((node.weight.to_bits(), index)))
+        .collect();
 
-    while nodes.len() > 1 {
-        // Extract the two smallest nodes; ties break towards earlier creation
-        // order so the result is deterministic.
-        let mut smallest: Vec<usize> = Vec::with_capacity(2);
-        for index in 0..nodes.len() {
-            if smallest.len() < 2 {
-                smallest.push(index);
-                continue;
-            }
-            // Keep the two minima by weight (stable by index).
-            let mut candidates = smallest.clone();
-            candidates.push(index);
-            candidates.sort_by(|&a, &b| {
-                nodes[a]
-                    .weight
-                    .partial_cmp(&nodes[b].weight)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.cmp(&b))
-            });
-            candidates.truncate(2);
-            smallest = candidates;
-        }
-        smallest.sort_unstable();
-        let (first, second) = (smallest[0], smallest[1]);
-        let right = nodes.remove(second);
-        let left = nodes.remove(first);
-        debug_assert!(nodes.len() + 2 >= 2);
-        let weight = left.weight + right.weight;
+    while heap.len() > 1 {
+        let (Some(Reverse((_, first))), Some(Reverse((_, second)))) = (heap.pop(), heap.pop())
+        else {
+            break;
+        };
+        let weight = nodes.get(first).map_or(0.0, |node| node.weight)
+            + nodes.get(second).map_or(0.0, |node| node.weight);
         nodes.push(Node {
             weight,
             symbol: None,
-            left: Some(Box::new(left)),
-            right: Some(Box::new(right)),
+            left: Some(first),
+            right: Some(second),
         });
+        let index = nodes.len() - 1;
+        heap.push(Reverse((weight.to_bits(), index)));
     }
 
     let mut lengths = vec![0_u8; n];
-    if let Some(root) = nodes.first() {
-        huffman_walk(root, 0, &mut lengths);
+    if let Some(root) = heap.pop().map(|Reverse((_, index))| index) {
+        huffman_walk(&nodes, root, 0, &mut lengths);
     }
     lengths
 }
 
-/// Huffman tree node used while computing codeword lengths.
+/// Huffman tree node used while computing codeword lengths; children are
+/// indices into the nodes vector so merging never moves tree nodes.
 struct Node {
     weight: f64,
     symbol: Option<usize>,
-    left: Option<Box<Node>>,
-    right: Option<Box<Node>>,
+    left: Option<usize>,
+    right: Option<usize>,
 }
 
-fn huffman_walk(node: &Node, depth: u32, lengths: &mut [u8]) {
+fn huffman_walk(nodes: &[Node], index: usize, depth: u32, lengths: &mut [u8]) {
+    let Some(node) = nodes.get(index) else {
+        return;
+    };
     if let Some(symbol) = node.symbol {
         lengths[symbol] = u8::try_from(depth.min(u32::from(MAX_CODEWORD_LEN))).unwrap_or(32);
         return;
     }
-    if let Some(left) = &node.left {
-        huffman_walk(left, depth + 1, lengths);
+    if let Some(left) = node.left {
+        huffman_walk(nodes, left, depth + 1, lengths);
     }
-    if let Some(right) = &node.right {
-        huffman_walk(right, depth + 1, lengths);
+    if let Some(right) = node.right {
+        huffman_walk(nodes, right, depth + 1, lengths);
     }
 }
 

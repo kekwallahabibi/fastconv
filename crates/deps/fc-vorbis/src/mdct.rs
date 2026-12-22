@@ -1,42 +1,127 @@
 //! MDCT analysis/synthesis and Vorbis window shapes (Vorbis I §4.3.1, §4.3.8).
 //!
-//! The forward transform uses the definition
+//! The transform uses the definition
 //! `X[k] = (4/N) * sum_i x[i] * w[i] * cos((2*pi/N)(i + 0.5 + N/4)(k + 0.5))`
 //! with `N` time samples and `N/2` spectral values. It is the exact transpose
 //! (up to the `4/N` scale) of the decoder IMDCT
 //! `y[i] = sum_k X[k] * cos((2*pi/N)(i + 0.5 + N/4)(k + 0.5))`, so analysis
 //! and synthesis windows that match reconstruct the signal under overlap-add.
 //!
+//! The transform is evaluated in `O(N log N)`: the input is folded to `N/2`
+//! values, the folded vector goes through a DCT-IV computed with one complex
+//! radix-2 FFT of length `N`, and the IMDCT unfolds the DCT-IV result. Only
+//! `O(N)` twiddle tables are kept per block size.
+//!
 //! Window shapes follow the packet window flags: a curve
 //! `sin(pi/2 * sin^2(pi/2 * (i+0.5)/half))` over a half block, with
 //! transition windows that are zero, sloped over a short half block, or flat
-//! one depending on the neighbouring block sizes. The direct IMDCT here is
-//! the reusable synthesis primitive for a future Vorbis decoder; the encoder
-//! path itself only needs the forward transform.
+//! one depending on the neighbouring block sizes.
 
 use std::io;
 
 /// Left-half window curve for a block of `blocksize` samples.
-fn window_curve(blocksize: usize) -> Vec<f32> {
+fn window_curve(blocksize: usize) -> io::Result<Vec<f32>> {
     let half = blocksize / 2;
     let mut curve = Vec::new();
+    curve.try_reserve_exact(half).map_err(io::Error::from)?;
     for i in 0..half {
-        let frac = std::f64::consts::FRAC_PI_2
-            * (f64::from(u32::try_from(i).unwrap_or(u32::MAX)) + 0.5)
-            / f64::from(u32::try_from(half).unwrap_or(u32::MAX));
+        let frac = std::f64::consts::FRAC_PI_2 * (f64_from_usize(i) + 0.5) / f64_from_usize(half);
         let value = (std::f64::consts::FRAC_PI_2 * frac.sin().powi(2)).sin();
         curve.push(crate::bitpack::f32_from_f64(value));
     }
-    curve
+    Ok(curve)
+}
+
+/// A complex value for the FFT stage (double precision, narrowed on output).
+#[derive(Clone, Copy, Default)]
+struct Complex {
+    re: f64,
+    im: f64,
+}
+
+impl Complex {
+    fn mul(self, other: Self) -> Self {
+        Self {
+            re: self.re * other.re - self.im * other.im,
+            im: self.re * other.im + self.im * other.re,
+        }
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        Self {
+            re: self.re * factor,
+            im: self.im * factor,
+        }
+    }
+}
+
+/// In-place iterative radix-2 FFT (decimation in time).
+/// `twiddles[k]` is `e^(-2*pi*i*k/len)` for the current transform length.
+fn fft(buffer: &mut [Complex], twiddles: &[Complex]) {
+    let n = buffer.len();
+    if n < 2 {
+        return;
+    }
+    // Bit-reversal permutation.
+    let mut reversed = 0_usize;
+    for index in 1..n {
+        let mut bit = n >> 1;
+        while reversed & bit != 0 {
+            reversed ^= bit;
+            bit >>= 1;
+        }
+        reversed |= bit;
+        if index < reversed {
+            buffer.swap(index, reversed);
+        }
+    }
+    let mut len = 2_usize;
+    while len <= n {
+        let step = n / len;
+        let half = len / 2;
+        for start in (0..n).step_by(len) {
+            for offset in 0..half {
+                let twiddle = twiddles
+                    .get(offset * step)
+                    .copied()
+                    .unwrap_or(Complex { re: 1.0, im: 0.0 });
+                let even = buffer.get(start + offset).copied().unwrap_or_default();
+                let odd = buffer
+                    .get(start + offset + half)
+                    .copied()
+                    .unwrap_or_default()
+                    .mul(twiddle);
+                if let Some(slot) = buffer.get_mut(start + offset) {
+                    *slot = Complex {
+                        re: even.re + odd.re,
+                        im: even.im + odd.im,
+                    };
+                }
+                if let Some(slot) = buffer.get_mut(start + offset + half) {
+                    *slot = Complex {
+                        re: even.re - odd.re,
+                        im: even.im - odd.im,
+                    };
+                }
+            }
+        }
+        len <<= 1;
+    }
 }
 
 /// Forward/inverse MDCT tables for one block size.
 pub struct Mdct {
     blocksize: usize,
     half: usize,
-    /// `cos_table[k * blocksize + i]`.
-    cos_table: Vec<f32>,
+    /// `e^(-2*pi*i*k/blocksize)`, `k < blocksize/2` (FFT twiddles).
+    fft_twiddles: Vec<Complex>,
+    /// `e^(-i*pi*r/blocksize)`, `r < blocksize/2` (DCT-IV pre-rotation).
+    pre_rotation: Vec<Complex>,
+    /// `e^(-i*pi*(k+0.5)/blocksize)`, `k < blocksize/2` (post-rotation).
+    post_rotation: Vec<Complex>,
     curve: Vec<f32>,
+    /// FFT workspace of `blocksize` values, reused between transforms.
+    scratch: Vec<Complex>,
 }
 
 impl Mdct {
@@ -54,32 +139,52 @@ impl Mdct {
             ));
         }
         let half = blocksize / 2;
-        let table_len = blocksize
-            .checked_mul(half)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "MDCT table overflow"))?;
-        let mut cos_table = Vec::new();
-        cos_table
-            .try_reserve_exact(table_len)
+        let mut fft_twiddles = Vec::new();
+        fft_twiddles
+            .try_reserve_exact(half)
             .map_err(io::Error::from)?;
-        let two_pi_over_n = 2.0 * std::f64::consts::PI / f64_from_usize(blocksize);
-        let quarter = f64_from_usize(blocksize) / 4.0;
-        cos_table.resize(table_len, 0.0_f32);
         for k in 0..half {
-            let kf = f64_from_usize(k) + 0.5;
-            for i in 0..blocksize {
-                let angle = two_pi_over_n * (f64_from_usize(i) + 0.5 + quarter) * kf;
-                let index = k * blocksize + i;
-                if let Some(slot) = cos_table.get_mut(index) {
-                    *slot = crate::bitpack::f32_from_f64(angle.cos());
-                }
-            }
+            let angle = -2.0 * std::f64::consts::PI * f64_from_usize(k) / f64_from_usize(blocksize);
+            fft_twiddles.push(Complex {
+                re: angle.cos(),
+                im: angle.sin(),
+            });
         }
-        let curve = window_curve(blocksize);
+        let mut pre_rotation = Vec::new();
+        pre_rotation
+            .try_reserve_exact(half)
+            .map_err(io::Error::from)?;
+        let mut post_rotation = Vec::new();
+        post_rotation
+            .try_reserve_exact(half)
+            .map_err(io::Error::from)?;
+        for k in 0..half {
+            let pre = -std::f64::consts::PI * f64_from_usize(k) / f64_from_usize(blocksize);
+            pre_rotation.push(Complex {
+                re: pre.cos(),
+                im: pre.sin(),
+            });
+            let post =
+                -std::f64::consts::PI * (f64_from_usize(k) + 0.5) / f64_from_usize(blocksize);
+            post_rotation.push(Complex {
+                re: post.cos(),
+                im: post.sin(),
+            });
+        }
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(blocksize)
+            .map_err(io::Error::from)?;
+        scratch.resize(blocksize, Complex::default());
+        let curve = window_curve(blocksize)?;
         Ok(Self {
             blocksize,
             half,
-            cos_table,
+            fft_twiddles,
+            pre_rotation,
+            post_rotation,
             curve,
+            scratch,
         })
     }
 
@@ -101,47 +206,110 @@ impl Mdct {
         &self.curve
     }
 
+    /// Fills the scratch buffer's first `half` entries with the folded,
+    /// pre-rotated input, then runs the FFT. The fold is the standard TDAC
+    /// fold for this MDCT phase convention.
+    fn analyze(&mut self, input: &[f32]) {
+        let blocksize = self.blocksize;
+        let half = self.half;
+        let quarter = blocksize / 4;
+        for slot in &mut self.scratch {
+            *slot = Complex::default();
+        }
+        for t in 0..half / 2 {
+            let first = sample_at(input, 3 * quarter - 1 - t);
+            let second = sample_at(input, 3 * quarter + t);
+            if let Some(slot) = self.scratch.get_mut(t) {
+                *slot = self
+                    .pre_rotation
+                    .get(t)
+                    .copied()
+                    .unwrap_or_default()
+                    .scale(-(first + second));
+            }
+            let low = sample_at(input, t);
+            let high = sample_at(input, half - 1 - t);
+            if let Some(slot) = self.scratch.get_mut(half / 2 + t) {
+                *slot = self
+                    .pre_rotation
+                    .get(half / 2 + t)
+                    .copied()
+                    .unwrap_or_default()
+                    .scale(low - high);
+            }
+        }
+        fft(&mut self.scratch, &self.fft_twiddles);
+    }
+
+    /// DCT-IV coefficient `k` of the last FFT result.
+    fn dct_value(&self, k: usize) -> f64 {
+        self.scratch
+            .get(k)
+            .copied()
+            .unwrap_or_default()
+            .mul(self.post_rotation.get(k).copied().unwrap_or_default())
+            .re
+    }
+
     /// Forward MDCT of the already-windowed `input` (length `blocksize`)
     /// into `out` (length `half`), scaled by `4 / blocksize` so the pair
     /// with the unscaled decoder IMDCT reconstructs at unity gain.
-    pub fn forward(&self, input: &[f32], out: &mut [f32]) {
+    pub fn forward(&mut self, input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), self.blocksize);
         debug_assert_eq!(out.len(), self.half);
-        let scale = 4.0_f32 / blocksize_to_f32(self.blocksize);
+        self.analyze(input);
+        let scale = 2.0 / f64_from_usize(self.half);
         for (k, slot) in out.iter_mut().enumerate() {
-            let row_start = k * self.blocksize;
-            let mut sum = 0.0_f32;
-            for (i, &sample) in input.iter().enumerate() {
-                let coeff = self.cos_table.get(row_start + i).copied().unwrap_or(0.0);
-                sum += sample * coeff;
-            }
-            *slot = sum * scale;
+            *slot = crate::bitpack::f32_from_f64(self.dct_value(k) * scale);
         }
     }
 
     /// Direct IMDCT (decoder convention, unscaled) of `spec` (length `half`)
     /// into `out` (length `blocksize`).
-    pub fn imdct(&self, spec: &[f32], out: &mut [f32]) {
+    pub fn imdct(&mut self, spec: &[f32], out: &mut [f32]) {
         debug_assert_eq!(spec.len(), self.half);
         debug_assert_eq!(out.len(), self.blocksize);
-        for slot in out.iter_mut() {
-            *slot = 0.0;
+        let blocksize = self.blocksize;
+        let half = self.half;
+        let quarter = half / 2;
+        for slot in &mut self.scratch {
+            *slot = Complex::default();
         }
-        for (k, &value) in spec.iter().enumerate() {
-            if value == 0.0 {
-                continue;
+        for (r, &value) in spec.iter().enumerate().take(half) {
+            if let Some(slot) = self.scratch.get_mut(r) {
+                *slot = self
+                    .pre_rotation
+                    .get(r)
+                    .copied()
+                    .unwrap_or_default()
+                    .scale(f64::from(value));
             }
-            let row_start = k * self.blocksize;
-            for (i, slot) in out.iter_mut().enumerate() {
-                let coeff = self.cos_table.get(row_start + i).copied().unwrap_or(0.0);
-                *slot += value * coeff;
+        }
+        fft(&mut self.scratch, &self.fft_twiddles);
+        // TDAC unfold of the DCT-IV result into the time-domain block.
+        for t in 0..quarter {
+            let low = crate::bitpack::f32_from_f64(self.dct_value(quarter + t));
+            let mirrored = crate::bitpack::f32_from_f64(self.dct_value(half - 1 - t));
+            let inner = crate::bitpack::f32_from_f64(self.dct_value(quarter - 1 - t));
+            let tail = crate::bitpack::f32_from_f64(self.dct_value(t));
+            if let Some(slot) = out.get_mut(t) {
+                *slot = low;
+            }
+            if let Some(slot) = out.get_mut(quarter + t) {
+                *slot = -mirrored;
+            }
+            if let Some(slot) = out.get_mut(half + t) {
+                *slot = -inner;
+            }
+            if let Some(slot) = out.get_mut(blocksize / 2 + quarter + t) {
+                *slot = -tail;
             }
         }
     }
 }
 
-fn blocksize_to_f32(blocksize: usize) -> f32 {
-    crate::bitpack::f32_from_u32(u32::try_from(blocksize).unwrap_or(u32::MAX))
+fn sample_at(input: &[f32], index: usize) -> f64 {
+    f64::from(input.get(index).copied().unwrap_or(0.0))
 }
 
 fn f64_from_usize(value: usize) -> f64 {
@@ -153,25 +321,41 @@ fn f64_from_usize(value: usize) -> f64 {
 /// decoder applies during overlap-add.
 pub struct Windows<'a> {
     /// Left-half curve for short blocks.
-    pub short_curve: &'a [f32],
+    short_curve: &'a [f32],
     /// Left-half curve for long blocks.
-    pub long_curve: &'a [f32],
+    long_curve: &'a [f32],
     /// Short block size in samples.
-    pub bs_short: usize,
+    bs_short: usize,
     /// Long block size in samples.
-    pub bs_long: usize,
+    bs_long: usize,
 }
 
 impl<'a> Windows<'a> {
-    /// Bundles the curves and sizes of a short/long MDCT pair.
-    #[must_use]
-    pub fn new(short: &'a Mdct, long: &'a Mdct) -> Self {
-        Self {
-            short_curve: short.window_curve(),
-            long_curve: long.window_curve(),
-            bs_short: short.blocksize(),
-            bs_long: long.blocksize(),
+    /// Bundles the curves and sizes of a short/long block pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the short block is larger than the long block:
+    /// the transition-window offsets assume `bs_short <= bs_long`.
+    pub fn new(
+        short_curve: &'a [f32],
+        long_curve: &'a [f32],
+        bs_short: usize,
+        bs_long: usize,
+    ) -> io::Result<Self> {
+        if bs_short > bs_long || short_curve.len() < bs_short / 2 || long_curve.len() < bs_long / 2
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "windows need a short block not exceeding the long block and full curves",
+            ));
         }
+        Ok(Self {
+            short_curve,
+            long_curve,
+            bs_short,
+            bs_long,
+        })
     }
 
     /// Fills `window` (length = current block size) with the analysis
@@ -240,6 +424,27 @@ impl<'a> Windows<'a> {
 mod tests {
     use super::*;
 
+    /// Direct `O(N^2)` MDCT from the definition, as a test oracle.
+    fn forward_direct(input: &[f32]) -> Vec<f32> {
+        let n = input.len();
+        let half = n / 2;
+        let scale = 4.0 / f64_from_usize(n);
+        (0..half)
+            .map(|k| {
+                let mut sum = 0.0_f64;
+                for (i, &sample) in input.iter().enumerate() {
+                    let angle = 2.0
+                        * std::f64::consts::PI
+                        * (f64_from_usize(i) + 0.5 + f64_from_usize(n) / 4.0)
+                        * (f64_from_usize(k) + 0.5)
+                        / f64_from_usize(n);
+                    sum += f64::from(sample) * angle.cos();
+                }
+                crate::bitpack::f32_from_f64(sum * scale)
+            })
+            .collect()
+    }
+
     /// Overlap-adds two consecutive blocks the way the decoder does,
     /// returning the samples of the second block's output segment.
     fn synth_segment(
@@ -298,15 +503,17 @@ mod tests {
     }
 
     fn roundtrip_blocks(sizes: &[usize], samples: &[f32]) -> io::Result<Vec<f32>> {
-        // Small sizes keep the direct tables tiny. Timeline starts at
-        // -(first/2); each block segment is extracted by the same output
-        // tiling the encoder uses: segment starts advance by the previous
-        // segment length, with the transition offsets from synthesis.
+        // Small sizes keep the test fast. Timeline starts at -(first/2);
+        // each block segment is extracted by the same output tiling the
+        // encoder uses: segment starts advance by the previous segment
+        // length, with the transition offsets from synthesis.
         let bs_short = 64_usize;
         let bs_long = 256_usize;
-        let short = Mdct::new(bs_short)?;
-        let long = Mdct::new(bs_long)?;
-        let windows = Windows::new(&short, &long);
+        let mut short = Mdct::new(bs_short)?;
+        let mut long = Mdct::new(bs_long)?;
+        let short_curve = short.window_curve().to_vec();
+        let long_curve = long.window_curve().to_vec();
+        let windows = Windows::new(&short_curve, &long_curve, bs_short, bs_long)?;
         let i64_of = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
         let is_long = |size: usize| size == bs_long;
         let total = samples.len();
@@ -352,7 +559,7 @@ mod tests {
             for (sample, &w) in segment.iter_mut().zip(&window) {
                 *sample *= w;
             }
-            let mdct = if cur_long { &long } else { &short };
+            let mdct = if cur_long { &mut long } else { &mut short };
             let mut spec = vec![0.0_f32; size / 2];
             mdct.forward(&segment, &mut spec);
             let mut time = vec![0.0_f32; size];
@@ -372,6 +579,24 @@ mod tests {
 
     fn f32_of(index: usize) -> f32 {
         crate::bitpack::f32_from_u32(u32::try_from(index).unwrap_or(u32::MAX))
+    }
+
+    #[test]
+    fn forward_matches_the_direct_definition() -> io::Result<()> {
+        let mut mdct = Mdct::new(64)?;
+        let input: Vec<f32> = (0..64)
+            .map(|i| (f32_of(i) * 0.11).sin() * 0.6 + (f32_of(i) * 0.37).cos() * 0.3)
+            .collect();
+        let mut fast = vec![0.0_f32; 32];
+        mdct.forward(&input, &mut fast);
+        let direct = forward_direct(&input);
+        for (k, (&expected, &actual)) in direct.iter().zip(&fast).enumerate() {
+            assert!(
+                (expected - actual).abs() < 1e-4,
+                "bin {k}: expected {expected}, got {actual}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -415,12 +640,13 @@ mod tests {
     }
 
     #[test]
-    fn window_curve_endpoints() {
-        let curve = window_curve(256);
+    fn window_curve_endpoints() -> io::Result<()> {
+        let curve = window_curve(256)?;
         assert_eq!(curve.len(), 128);
         assert!(curve[0] < 0.01, "curve starts near zero: {}", curve[0]);
         assert!(curve[127] > 0.999, "curve ends near one: {}", curve[127]);
         // Monotonically non-decreasing.
         assert!(curve.windows(2).all(|pair| pair[0] <= pair[1] + 1e-6));
+        Ok(())
     }
 }

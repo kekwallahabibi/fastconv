@@ -98,7 +98,14 @@ pub fn encode(
             let group_end = (group_start + parts_per_classword).min(partitions);
             if pass == 0 {
                 let group_classes = classes.get(group_start..group_end).unwrap_or(&[]);
-                class_book.write_entry(writer, classword(group_classes))?;
+                // A trailing group can hold fewer partitions than the classbook
+                // dimension; the decoder still reads a full classword and uses
+                // only the leading digits, so pad the missing ones with class 0.
+                let mut digits = [0_usize; PARTS_PER_CLASSWORD];
+                for (slot, &class) in digits.iter_mut().zip(group_classes) {
+                    *slot = class;
+                }
+                class_book.write_entry(writer, classword(&digits))?;
             }
             for part in group_start..group_end {
                 let class = classes.get(part).copied().unwrap_or(0);
