@@ -586,7 +586,7 @@ data class OptionsDraft(
 
         private fun bitDepthChoicesFor(codec: String?): List<AudioBitDepth?> =
             when (codec?.trim()?.lowercase()) {
-                // `alac-encoder` is wired for 16-bit integer samples only.
+                // `fc-alac` is wired for 16-bit integer samples only.
                 "alac" -> listOf(null, AudioBitDepth.INT16)
                 // flacenc stores at most 24-bit integers.
                 "flac" -> listOf(null, AudioBitDepth.INT8, AudioBitDepth.INT16, AudioBitDepth.INT24)

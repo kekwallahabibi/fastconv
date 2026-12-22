@@ -24,6 +24,7 @@ members = [
     "crates/deps/fc-avif-parse",
     "crates/deps/fc-yuv",
     "crates/deps/fc-resample",
+    "crates/deps/fc-alac",
     "xtask",
 ]
 
@@ -33,7 +34,6 @@ version = "0.1.0"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-alac-encoder = "0.3.0"
 containr = { version = "0.1.1", features = ["mp4", "mkv"] }
 # Pin cudarc 0.16: nvidia-video-codec-sdk 0.4 exposes cudarc 0.16's Arc<CudaContext> in its public API.
 cudarc = { version = "0.16", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12090"] }
@@ -51,6 +51,7 @@ fc-resize = { path = "crates/deps/fc-resize" }
 fc-jpeg-dec = { path = "crates/deps/fc-jpeg-dec" }
 fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 fc-yuv = { path = "crates/deps/fc-yuv" }
+fc-alac = { path = "crates/deps/fc-alac" }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
 # default feature (`heifer-av1-dec`) out of the dependency tree.
@@ -169,7 +170,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-tiff]
 opt-level = 3
-[profile.release-mobile.package.alac-encoder]
+[profile.release-mobile.package.fc-alac]
 opt-level = 3
 
 [profile.release-mobile.package.fc-lzw]
@@ -183,7 +184,7 @@ opt-level = 3
 [profile.release-mobile.package.fc-resample]
 opt-level = 3
 
-[profile.dev.package.alac-encoder]
+[profile.dev.package.fc-alac]
 opt-level = 3
 
 # Resize kernels must run at full speed even in debug-profile tests.
