@@ -93,6 +93,7 @@ OUT_DIR="$DEFAULT_OUT_DIR"
 FORCE=false
 OFFLINE=false
 CLEAN=false
+PRINT_VERSION=false
 
 usage() {
     cat <<'EOF'
@@ -105,6 +106,7 @@ Options:
   --force                      Rebuild even when the cache stamp matches
   --offline                    Never use the network; reuse the recorded resolution
   --clean                      Remove staged libffmpeg.so/libffprobe.so and exit
+  --print-version              Resolve and print the ffmpeg release (CI cache key), then exit
   -h, --help                   Show this help
 
 Environment:
@@ -134,6 +136,7 @@ while [[ $# -gt 0 ]]; do
         --force) FORCE=true; shift ;;
         --offline) OFFLINE=true; shift ;;
         --clean) CLEAN=true; shift ;;
+        --print-version) PRINT_VERSION=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -226,12 +229,19 @@ download_verified() {
 
 extract_once() {
     # $1 tarball, $2 expected extracted dir name under SRC_DIR
+    # The extracted tree is bound to the tarball digest: changed archive bytes
+    # under the same name re-extract instead of reusing foreign sources.
     local tarball="$1" dirname="$2"
-    [[ -d "$SRC_DIR/$dirname" ]] || {
-        echo "extracting $(basename "$tarball")"
-        tar -xf "$tarball" -C "$SRC_DIR" || die "failed to extract $tarball"
-    }
+    local digest marker="$SRC_DIR/.$dirname.sha256"
+    digest="$(sha256_of "$tarball")"
+    if [[ -d "$SRC_DIR/$dirname" && -f "$marker" && "$(cat "$marker")" == "$digest" ]]; then
+        return 0
+    fi
+    rm -rf "$SRC_DIR/$dirname"
+    echo "extracting $(basename "$tarball")"
+    tar -xf "$tarball" -C "$SRC_DIR" || die "failed to extract $tarball"
     [[ -d "$SRC_DIR/$dirname" ]] || die "expected source dir $SRC_DIR/$dirname after extraction"
+    printf '%s\n' "$digest" > "$marker"
 }
 
 find_ndk() {
@@ -266,12 +276,18 @@ find_cmake() {
     if [[ "$(uname -s)" == "Linux" && "$host_arch" == "x86_64" ]]; then
         local cmake_bin="$CACHE_DIR/tools/cmake-$CMAKE_VERSION-linux-x86_64/bin/cmake"
         if [[ ! -x "$cmake_bin" ]]; then
-            "$OFFLINE" && die "--offline: cmake is not installed and the cached bootstrap is missing ($cmake_bin)"
-            # Informational output goes to stderr: stdout is the captured path.
-            download_verified "$CMAKE_URL" "$DOWNLOADS_DIR/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz" "$CMAKE_SHA256" >&2
-            echo "bootstrapping cmake $CMAKE_VERSION into the cache (no system cmake found)" >&2
+            local cmake_archive="$DOWNLOADS_DIR/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz"
+            if "$OFFLINE" && [[ -f "$cmake_archive" ]]; then
+                # A cached, hash-verified archive is safe to extract offline
+                # (also recovers from an interrupted bootstrap extraction).
+                echo "extracting cached cmake $CMAKE_VERSION (offline)" >&2
+            else
+                # Informational output goes to stderr: stdout is the captured path.
+                download_verified "$CMAKE_URL" "$cmake_archive" "$CMAKE_SHA256" >&2
+                echo "bootstrapping cmake $CMAKE_VERSION into the cache (no system cmake found)" >&2
+            fi
             mkdir -p "$CACHE_DIR/tools"
-            tar -xzf "$DOWNLOADS_DIR/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz" -C "$CACHE_DIR/tools" \
+            tar -xzf "$cmake_archive" -C "$CACHE_DIR/tools" \
                 || die "failed to extract bootstrapped cmake"
         fi
         printf '%s\n' "$cmake_bin"
@@ -297,7 +313,7 @@ resolve_version() {
         [[ -f "$CACHE_DIR/latest-version" ]] || die "--offline but no recorded release in $CACHE_DIR/latest-version; run once online or set FASTCONV_FFMPEG_VERSION"
         FFMPEG_VERSION="$(cat "$CACHE_DIR/latest-version")"
         [[ -n "$FFMPEG_VERSION" ]] || die "recorded release file is empty: $CACHE_DIR/latest-version"
-        echo "offline: reusing recorded ffmpeg release $FFMPEG_VERSION"
+        echo "offline: reusing recorded ffmpeg release $FFMPEG_VERSION" >&2
         return 0
     fi
     local listing matches
@@ -311,7 +327,7 @@ resolve_version() {
         | sort -Vu | tail -n 1)"
     [[ -n "$FFMPEG_VERSION" ]] || die "no ffmpeg release tarball found at $FFMPEG_RELEASES_URL"
     printf '%s\n' "$FFMPEG_VERSION" > "$CACHE_DIR/latest-version"
-    echo "newest upstream ffmpeg release: $FFMPEG_VERSION"
+    echo "newest upstream ffmpeg release: $FFMPEG_VERSION" >&2
 }
 
 verify_gpg() {
@@ -568,7 +584,7 @@ build_ffmpeg() {
     setup_toolchain "$abi" "$NDK_DIR"
     local prefix="$BUILD_ROOT/$abi/deps"
     local build_dir="$BUILD_ROOT/$abi/ffmpeg-$FFMPEG_VERSION-build"
-    if [[ -f "$build_dir/.fastconv-built" && "$(cat "$build_dir/.fastconv-built")" == "$FFMPEG_RECIPE $DEPS_IDENTITY" ]] && ! "$FORCE"; then
+    if [[ -f "$build_dir/.fastconv-built" && "$(cat "$build_dir/.fastconv-built")" == "$FFMPEG_RECIPE $DEPS_IDENTITY $VERIFIED_SHA256" ]] && ! "$FORCE"; then
         echo "cached ffmpeg build: $abi (ffmpeg $FFMPEG_VERSION)"
     else
         echo "building ffmpeg $FFMPEG_VERSION for $abi (static, bionic)"
@@ -601,7 +617,7 @@ build_ffmpeg() {
         ) || { cat "$build_dir/configure.log"; die "ffmpeg configure failed for $abi"; }
         make -C "$build_dir" -j"$JOBS" > "$build_dir/make.log" 2>&1 \
             || { tail -n 80 "$build_dir/make.log"; die "ffmpeg make failed for $abi"; }
-        printf '%s\n' "$FFMPEG_RECIPE $DEPS_IDENTITY" > "$build_dir/.fastconv-built"
+        printf '%s\n' "$FFMPEG_RECIPE $DEPS_IDENTITY $VERIFIED_SHA256" > "$build_dir/.fastconv-built"
     fi
 
     local staged_ffmpeg="$OUT_DIR/$abi/libffmpeg.so"
@@ -612,13 +628,13 @@ build_ffmpeg() {
     rm -f "$staged_ffmpeg.tmp" "$staged_ffprobe.tmp"
     install -m 0755 "$build_dir/ffmpeg" "$staged_ffmpeg.tmp"
     "$LLVM_STRIP" "$staged_ffmpeg.tmp"
-    rm -f "$staged_ffmpeg"
-    mv "$staged_ffmpeg.tmp" "$staged_ffmpeg"
+    # Atomic rename over the previous file: an interrupted run leaves the
+    # old complete binary, never a missing one.
+    mv -f "$staged_ffmpeg.tmp" "$staged_ffmpeg"
     if [[ -f "$build_dir/ffprobe" ]]; then
         install -m 0755 "$build_dir/ffprobe" "$staged_ffprobe.tmp"
         "$LLVM_STRIP" "$staged_ffprobe.tmp"
-        rm -f "$staged_ffprobe"
-        mv "$staged_ffprobe.tmp" "$staged_ffprobe"
+        mv -f "$staged_ffprobe.tmp" "$staged_ffprobe"
     else
         # Never keep a previous build's probe next to this build's ffmpeg:
         # the stamp below would record it as current.
@@ -653,7 +669,18 @@ build_ffmpeg() {
 toolchain_nm=""
 
 main() {
+    # Serialize concurrent staging runs that share the cache (parallel
+    # worktrees rewrite the same per-ABI build trees in place). The lock is
+    # advisory and local-cache only; held for the whole build.
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$CACHE_DIR/.lock"
+        flock 9
+    fi
     NDK_DIR="$(find_ndk)" || die "no Android NDK found. Set ANDROID_NDK_HOME (or install one under ANDROID_HOME/ndk)."
+    # The selected NDK changes compiler and sysroot: fold its revision into
+    # the cache identity before any cache reuse decision (an unchanged NDK
+    # keeps its cache hits).
+    DEPS_IDENTITY="$DEPS_IDENTITY ndk=$(basename "$NDK_DIR")"
     toolchain_nm="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_PREBUILT/bin/llvm-nm"
     prepare_ffmpeg_tarball
     prepare_sources
@@ -671,5 +698,13 @@ main() {
     done
     echo "debug ffmpeg bundle ready: ffmpeg $FFMPEG_VERSION (tarball sha256 $VERIFIED_SHA256)"
 }
+
+if "$PRINT_VERSION"; then
+    # Single source of truth for the release resolution used by CI cache keys.
+    mkdir -p "$CACHE_DIR"
+    resolve_version
+    printf '%s\n' "$FFMPEG_VERSION"
+    exit 0
+fi
 
 main "$@"

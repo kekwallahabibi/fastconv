@@ -261,7 +261,7 @@ leaves this evidence.
 | Stored ffmpeg reference asset (provenance + STATE.md medians) | `app/src/debug/assets/benchmark_reference.json` |
 | Debug strings | `app/src/debug/res/values/strings.xml` |
 | Service registration | `app/src/debug/resources/META-INF/services/com.fastconv.android.ui.benchmark.BenchmarkFeature` |
-| Bundled debug ffmpeg (staged at build time, never committed) | `scripts/build-debug-ffmpeg.sh` → `app/build/generated/debugFfmpeg/jniLibs/<abi>/libffmpeg.so` (a manually dropped binary under `app/src/debug/jniLibs/<abi>/` still works) |
+| Bundled debug ffmpeg (staged at build time, never committed) | `scripts/build-debug-ffmpeg.sh` → `app/build/generated/debugFfmpeg/jniLibs/<abi>/libffmpeg.so` (a manually dropped binary under `app/src/debug/jniLibs/<abi>/` still works when rebuilding with `-PfastconvBundleFfmpeg=false`, so staging does not add a second `libffmpeg.so` for the same ABI) |
 
 Main code never imports the debug implementation. `AdaptiveNavigation`
 appends the destination only when `BuildConfig.DEBUG` and the registry found a
@@ -275,7 +275,7 @@ search order, first valid hit wins, is:
 
 1. `<nativeLibraryDir>/libffmpeg.so` — the bundled debug binary staged by
    `scripts/build-debug-ffmpeg.sh` into the debug-only generated jniLibs
-   source set (or dropped manually under `app/src/debug/jniLibs/<abi>/`);
+   source set (or dropped manually under `app/src/debug/jniLibs/<abi>/`, which requires `-PfastconvBundleFfmpeg=false` to avoid duplicate native library entries);
    the debug manifest sets `extractNativeLibs="true"` so the platform
    unpacks it there,
 2. the user-supplied path (typed, or picked through the SAF picker and
