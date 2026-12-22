@@ -95,9 +95,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/fastconv-android-ffmpeg
-          key: ffmpeg-bundle-${{ steps.ffmpeg_release.outputs.version }}-${{ hashFiles('apps/android/scripts/build-debug-ffmpeg.sh') }}
+          key: ffmpeg-bundle-${{ hashFiles('apps/android/scripts/build-debug-ffmpeg.sh') }}-${{ steps.ffmpeg_release.outputs.version }}
           restore-keys: |
-            ffmpeg-bundle-${{ steps.ffmpeg_release.outputs.version }}-
+            ffmpeg-bundle-${{ hashFiles('apps/android/scripts/build-debug-ffmpeg.sh') }}-
             ffmpeg-bundle-
 
       - name: Unit tests, lint and debug APK

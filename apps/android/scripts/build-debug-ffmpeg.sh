@@ -277,15 +277,13 @@ find_cmake() {
         local cmake_bin="$CACHE_DIR/tools/cmake-$CMAKE_VERSION-linux-x86_64/bin/cmake"
         if [[ ! -x "$cmake_bin" ]]; then
             local cmake_archive="$DOWNLOADS_DIR/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz"
-            if "$OFFLINE" && [[ -f "$cmake_archive" ]]; then
-                # A cached, hash-verified archive is safe to extract offline
-                # (also recovers from an interrupted bootstrap extraction).
-                echo "extracting cached cmake $CMAKE_VERSION (offline)" >&2
-            else
-                # Informational output goes to stderr: stdout is the captured path.
-                download_verified "$CMAKE_URL" "$cmake_archive" "$CMAKE_SHA256" >&2
-                echo "bootstrapping cmake $CMAKE_VERSION into the cache (no system cmake found)" >&2
-            fi
+            # Always through download_verified: it re-checks a cached
+            # archive's hash and rejects an offline cache miss, so an
+            # unverified archive is never extracted (also recovers from an
+            # interrupted bootstrap extraction).
+            # Informational output goes to stderr: stdout is the captured path.
+            download_verified "$CMAKE_URL" "$cmake_archive" "$CMAKE_SHA256" >&2
+            echo "extracting cmake $CMAKE_VERSION into the cache" >&2
             mkdir -p "$CACHE_DIR/tools"
             tar -xzf "$cmake_archive" -C "$CACHE_DIR/tools" \
                 || die "failed to extract bootstrapped cmake"
@@ -677,10 +675,17 @@ main() {
         flock 9
     fi
     NDK_DIR="$(find_ndk)" || die "no Android NDK found. Set ANDROID_NDK_HOME (or install one under ANDROID_HOME/ndk)."
-    # The selected NDK changes compiler and sysroot: fold its revision into
+    # The selected NDK changes compiler and sysroot: fold its REVISION into
     # the cache identity before any cache reuse decision (an unchanged NDK
-    # keeps its cache hits).
-    DEPS_IDENTITY="$DEPS_IDENTITY ndk=$(basename "$NDK_DIR")"
+    # keeps its cache hits). Pkg.Revision is authoritative - a stable path
+    # such as /opt/ndk must not mask a replaced NDK - with the directory
+    # name only as a fallback for an NDK without source.properties.
+    local ndk_revision=""
+    if [[ -f "$NDK_DIR/source.properties" ]]; then
+        ndk_revision="$(sed -n 's/^Pkg\.Revision *= *//p' "$NDK_DIR/source.properties" | head -n 1)"
+    fi
+    [[ -n "$ndk_revision" ]] || ndk_revision="$(basename "$NDK_DIR")"
+    DEPS_IDENTITY="$DEPS_IDENTITY ndk=$ndk_revision"
     toolchain_nm="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_PREBUILT/bin/llvm-nm"
     prepare_ffmpeg_tarball
     prepare_sources

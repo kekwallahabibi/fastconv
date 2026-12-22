@@ -286,8 +286,10 @@ search order, first valid hit wins, is:
 
 Release builds never bundle ffmpeg: the benchmark code lives in
 `src/debug`, so a release APK contains no benchmark menu and no ffmpeg.
-A debug build made with `-PfastconvBundleFfmpeg=false` likewise has no
-bundled candidate and falls back to user-supplied discovery (items 2–5).
+A debug build made with `-PfastconvBundleFfmpeg=false` stages nothing (a
+manually dropped `src/debug/jniLibs` binary is still packaged and discovered
+as bundled), so without one it falls back to user-supplied discovery
+(items 2–5).
 Every accepted binary is labelled in the report (and the setup card) as
 bundled (`bundled (debug build, ffmpeg <version>)`) or user-supplied, with
 the `-version` first line recorded only when the probe actually ran.
