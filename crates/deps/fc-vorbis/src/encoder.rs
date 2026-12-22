@@ -719,14 +719,16 @@ impl<W: Write> Encoder<W> {
                 Error::Io(error)
             })?;
         // Resync from the writer: it can flush a page on its own when the
-        // segment table fills, so accumulated counters would drift.
+        // segment table fills, so accumulated counters would drift. An open
+        // page is detected by its segment count, not its body length: a page
+        // can hold just the zero-length tail lace of a 255-byte multiple.
         let pending = ogg.pending_body_bytes();
-        if pending == 0 {
+        if ogg.pending_segments() == 0 {
             self.page_bytes = 0;
             self.page_packets = 0;
         } else if pending < self.page_bytes + packet.len() {
             // A full page was flushed while lacing this packet; only its tail
-            // is still open.
+            // is still open and this packet ends there.
             self.page_bytes = pending;
             self.page_packets = 1;
         } else {

@@ -169,6 +169,14 @@ impl<W: Write> PacketWriter<W> {
         self.body.len()
     }
 
+    /// Segments laced into the open page (0 when no page is open). Unlike
+    /// [`pending_body_bytes`](Self::pending_body_bytes) this is non-zero for
+    /// an open page that only holds a zero-length tail segment.
+    #[must_use]
+    pub fn pending_segments(&self) -> usize {
+        self.segments.len()
+    }
+
     /// Emits the open page, if any, and resets its state.
     fn flush_page(&mut self, eos: bool) -> io::Result<()> {
         if self.segments.is_empty() {
