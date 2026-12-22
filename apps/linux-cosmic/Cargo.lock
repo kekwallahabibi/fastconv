@@ -1131,6 +1131,7 @@ dependencies = [
  "fc-ico",
  "fc-jpeg-dec",
  "fc-jpeg-enc",
+ "fc-mp3",
  "fc-ogg",
  "fc-png",
  "fc-resample",
@@ -1147,7 +1148,6 @@ dependencies = [
  "rav1e",
  "rusty_h264",
  "rusty_h265",
- "rusty_mp3",
  "rusty_vp9",
  "symphonia",
  "vorbis-enc",
@@ -1228,6 +1228,10 @@ version = "0.1.0"
 
 [[package]]
 name = "fc-lzw"
+version = "0.1.0"
+
+[[package]]
+name = "fc-mp3"
 version = "0.1.0"
 
 [[package]]
@@ -3890,12 +3894,6 @@ name = "rusty_h265-accel"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be4ea69dc27acb7aec92a262fbc09ea14b2533d11e05bcd085732c40d31e1a3f"
-
-[[package]]
-name = "rusty_mp3"
-version = "1.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30b016f50ad44a82a1f7a5abe8b26f8ba592b4c4c9f433aa4f767aeef445194a"
 
 [[package]]
 name = "rusty_vp9"

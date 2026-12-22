@@ -360,7 +360,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_mp3",
             fastconv_format: "mp3",
-            fastconv_label: "rusty_mp3 192k",
+            fastconv_label: "fc-mp3 192k",
             output_file: "wav_to_mp3.mp3",
             codec: "mp3",
             ffmpeg_codec_args: &["-c:a", "libmp3lame", "-b:a", "192k"],

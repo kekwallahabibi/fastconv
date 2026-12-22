@@ -26,6 +26,7 @@ members = [
     "crates/deps/fc-resample",
     "crates/deps/fc-alac",
     "crates/deps/fc-aac",
+    "crates/deps/fc-mp3",
     "xtask",
 ]
 
@@ -60,6 +61,7 @@ fc-alac = { path = "crates/deps/fc-alac" }
 # encoder; `img-heic-enc` opts into `heifer/encoder` explicitly.
 heifer = { version = "0.10.2", default-features = false }
 fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
+fc-mp3 = { path = "crates/deps/fc-mp3" }
 # JPEG XL decode is the pure-Rust `jxl` (jxl-rs) port; encode is the pure-Rust
 # Decode keeps AVX2/SSE4.2/NEON at full speed; drop unused AVX-512/WASM SIMD.
 jxl = { version = "0.8.0", default-features = false, features = ["avx", "sse42", "neon"] }
@@ -84,7 +86,6 @@ rusty_vp9 = "0.3.0"
 # rav1e (BSD-2-Clause) encodes AV1 frames. flate2 stays zlib-rs based via png/tiff.
 rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
 fc-aac = { path = "crates/deps/fc-aac" }
-rusty_mp3 = "1.2.2"
 # AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
 # (AGPL-3.0-only OR LicenseRef-Imazen-Commercial). ISOBMFF/AVIF parsing is the
 # in-tree `fc-avif-parse` leaf crate above; the `zenavif` crate still pulls the
@@ -155,7 +156,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-aac]
 opt-level = 3
-[profile.release-mobile.package.rusty_mp3]
+[profile.release-mobile.package.fc-mp3]
 opt-level = 3
 [profile.release-mobile.package.fc-flac]
 opt-level = 3
@@ -209,7 +210,7 @@ opt-level = 3
 [profile.dev.package.fc-aac]
 opt-level = 3
 
-[profile.dev.package.rusty_mp3]
+[profile.dev.package.fc-mp3]
 opt-level = 3
 
 [profile.dev.package.vorbis-enc]

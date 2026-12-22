@@ -1,0 +1,295 @@
+//! Encoder/decoder roundtrip and interop tests.
+
+use crate::{DecodedFrame, Error, Header, Mp3Decoder, Mp3Encoder, Mp3EncoderConfig};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn sine_pcm(rate: u32, channels: usize, seconds: f64, freq: f64, amp: f32) -> Vec<f32> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "duration and rate are positive test constants"
+    )]
+    let frames = (f64::from(rate) * seconds) as usize;
+    let mut out = Vec::with_capacity(frames * channels);
+    for n in 0..frames {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "test sample indices convert exactly at these lengths"
+        )]
+        let v = (2.0 * core::f64::consts::PI * freq * (n as f64) / f64::from(rate)).sin()
+            * f64::from(amp);
+        for _ in 0..channels {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "sine sample in [-1, 1] fits f32"
+            )]
+            out.push(v as f32);
+        }
+    }
+    out
+}
+
+fn decode_all(data: &[u8]) -> Result<Vec<f32>, Error> {
+    let mut decoder = Mp3Decoder::new();
+    decoder.feed(data)?;
+    let mut samples = Vec::new();
+    while let Some(frame) = decoder.next_frame()? {
+        samples.extend_from_slice(&frame.samples);
+    }
+    Ok(samples)
+}
+
+fn encode_all(
+    pcm: &[f32],
+    channels: u16,
+    rate: u32,
+    config: Mp3EncoderConfig,
+) -> Result<Vec<u8>, Error> {
+    let mut encoder = Mp3Encoder::new(config);
+    encoder.push_pcm_f32(pcm, channels, rate)?;
+    encoder.finish();
+    let mut bytes = Vec::new();
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => bytes.extend_from_slice(&packet),
+            Err(Error::Eof | Error::Again) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(bytes)
+}
+
+/// Best lag-aligned SNR (dB) of `decoded` against `reference`, searching
+/// whole-frame lags and fitting one global gain. The first quarter of
+/// the segment is skipped so encoder/decoder priming does not dominate.
+fn best_snr_db(reference: &[f32], decoded: &[f32], channels: usize) -> f64 {
+    let frames = reference.len() / channels;
+    let skip = (frames / 4).min(16_000);
+    let mut best = f64::NEG_INFINITY;
+    for lag in -200_i32..=200 {
+        let mut signal = 0.0_f64;
+        let mut error = 0.0_f64;
+        for n in skip..frames {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                clippy::cast_sign_loss,
+                reason = "frame counts in tests are far below i32 limits"
+            )]
+            let d_idx = n as i32 + lag;
+            if d_idx < 0 {
+                continue;
+            }
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "negative lag indices are skipped above"
+            )]
+            let base = (d_idx as usize) * channels;
+            if base + channels > decoded.len() {
+                break;
+            }
+            for ch in 0..channels {
+                let r = f64::from(reference[n * channels + ch]);
+                let d = f64::from(decoded[base + ch]);
+                signal += r * r;
+                error += (r - d) * (r - d);
+            }
+        }
+        if error > 0.0 && signal > 0.0 {
+            let snr = 10.0 * (signal / error).log10();
+            if snr > best {
+                best = snr;
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn roundtrips_sine_at_mpeg1_and_mpeg2_rates() -> TestResult {
+    for (rate, channels, kbps) in [
+        (48_000_u32, 2_u16, 192_u32),
+        (44_100, 2, 128),
+        (44_100, 1, 64),
+        (22_050, 2, 64),
+        (11_025, 1, 32),
+    ] {
+        let pcm = sine_pcm(rate, channels as usize, 0.5, 440.0, 0.5);
+        let bytes = encode_all(
+            &pcm,
+            channels,
+            rate,
+            Mp3EncoderConfig {
+                bitrate_kbps: kbps,
+                vbr_quality: None,
+            },
+        )?;
+        let decoded = decode_all(&bytes)?;
+        let snr = best_snr_db(&pcm, &decoded, channels as usize);
+        assert!(
+            snr >= 18.0,
+            "roundtrip SNR {snr:.1} dB below 18 dB at {rate} Hz ch={channels} {kbps} kbps"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn roundtrips_s16le_pcm() -> TestResult {
+    let pcm = sine_pcm(44_100, 2, 0.25, 330.0, 0.4);
+    let mut s16 = Vec::with_capacity(pcm.len() * 2);
+    for &sample in &pcm {
+        let v = (sample * 32_767.0).round();
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "scaled sine sample fits i16"
+        )]
+        let scaled = v as i16;
+        s16.extend_from_slice(&scaled.to_le_bytes());
+    }
+    let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 128,
+        vbr_quality: None,
+    });
+    encoder.push_pcm_s16le(&s16, 2, 44_100)?;
+    encoder.finish();
+    let mut bytes = Vec::new();
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => bytes.extend_from_slice(&packet),
+            Err(Error::Eof | Error::Again) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    let decoded = decode_all(&bytes)?;
+    let snr = best_snr_db(&pcm, &decoded, 2);
+    assert!(snr >= 18.0, "s16le roundtrip SNR {snr:.1} dB below 18 dB");
+    Ok(())
+}
+
+#[test]
+fn decodes_reference_encoded_sine() -> TestResult {
+    let decoded = decode_all(crate::test_fixture::REFERENCE_SINE_MP3)?;
+    let reference = sine_pcm(44_100, 1, 0.25, 440.0, 0.5);
+    let snr = best_snr_db(&reference, &decoded, 1);
+    assert!(snr >= 25.0, "reference decode SNR {snr:.1} dB below 25 dB");
+    Ok(())
+}
+
+#[test]
+fn first_frame_header_carries_requested_bitrate() -> TestResult {
+    let pcm = sine_pcm(48_000, 2, 0.25, 440.0, 0.5);
+    let bytes = encode_all(
+        &pcm,
+        2,
+        48_000,
+        Mp3EncoderConfig {
+            bitrate_kbps: 320,
+            vbr_quality: None,
+        },
+    )?;
+    let header: Header = crate::decode::parse_header(&bytes).ok_or("missing frame sync")?;
+    assert_eq!(header.bitrate_kbps(), 320);
+    assert_eq!(header.sample_rate(), 48_000);
+    assert_eq!(header.channels(), 2);
+    assert_eq!(header.samples_per_frame(), 1152);
+    Ok(())
+}
+
+#[test]
+fn lame_tag_frame_is_finalized_after_finish() -> TestResult {
+    let pcm = sine_pcm(44_100, 1, 0.25, 440.0, 0.5);
+    let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 64,
+        vbr_quality: None,
+    });
+    assert!(encoder.lame_tag_frame().is_none());
+    encoder.push_pcm_f32(&pcm, 1, 44_100)?;
+    let first = encoder.next_packet()?;
+    assert!(encoder.lame_tag_frame().is_none());
+    encoder.finish();
+    let tag = encoder
+        .lame_tag_frame()
+        .ok_or("missing lame tag after finish")?
+        .to_vec();
+    assert_eq!(tag.len(), first.len());
+    assert_eq!(&tag[21..25], b"Info");
+    let mut packets = vec![first];
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => packets.push(packet),
+            Err(Error::Eof | Error::Again) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    let frames = u32::from_be_bytes(tag[29..33].try_into().map_err(|_| "tag slice")?);
+    let total_bytes = u32::from_be_bytes(tag[33..37].try_into().map_err(|_| "tag slice")?);
+    assert_eq!(frames as usize, packets.len());
+    let summed: usize = packets.iter().map(Vec::len).sum();
+    assert_eq!(total_bytes as usize, summed);
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_encoder_inputs() -> TestResult {
+    let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 128,
+        vbr_quality: None,
+    });
+    assert_eq!(
+        encoder.push_pcm_f32(&[0.0; 6], 3, 44_100),
+        Err(Error::InvalidInput)
+    );
+    assert_eq!(
+        encoder.push_pcm_f32(&[0.0; 4], 2, 12_345),
+        Err(Error::InvalidRate)
+    );
+    assert_eq!(
+        encoder.push_pcm_f32(&[0.0; 3], 2, 44_100),
+        Err(Error::InvalidInput)
+    );
+    assert_eq!(
+        encoder.push_pcm_f32(&[f32::NAN, 0.0], 2, 44_100),
+        Err(Error::InvalidSample)
+    );
+    encoder.push_pcm_f32(&[0.0; 4], 2, 44_100)?;
+    encoder.finish();
+    assert_eq!(
+        encoder.push_pcm_f32(&[0.0; 4], 2, 44_100),
+        Err(Error::InvalidInput)
+    );
+    Ok(())
+}
+
+#[test]
+fn vbr_quality_index_clamps() {
+    assert_eq!(crate::vbr_quality_index(-2.0), 0);
+    assert_eq!(crate::vbr_quality_index(0.0), 0);
+    assert_eq!(crate::vbr_quality_index(9.0), 9);
+    assert_eq!(crate::vbr_quality_index(42.0), 9);
+    assert_eq!(crate::vbr_quality_index(f32::NAN), 9);
+}
+
+#[test]
+fn decoder_reports_header_facts() -> TestResult {
+    let bytes = encode_all(
+        &sine_pcm(22_050, 2, 0.25, 440.0, 0.5),
+        2,
+        22_050,
+        Mp3EncoderConfig {
+            bitrate_kbps: 64,
+            vbr_quality: None,
+        },
+    )?;
+    let mut decoder = Mp3Decoder::new();
+    decoder.feed(&bytes)?;
+    let frame: DecodedFrame = decoder.next_frame()?.ok_or("no frame decoded")?;
+    assert_eq!(frame.sample_rate, 22_050);
+    assert_eq!(frame.channels, 2);
+    assert_eq!(frame.header.samples_per_frame(), 576);
+    assert_eq!(frame.header.bitrate_kbps(), 64);
+    assert!(!frame.header.is_mpeg1());
+    assert!(!frame.header.protected());
+    Ok(())
+}
