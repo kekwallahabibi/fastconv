@@ -821,7 +821,7 @@ impl AudioEncodingOptions {
                 depth,
                 AudioBitDepth::Int8 | AudioBitDepth::Int16 | AudioBitDepth::Int24
             ),
-            // `alac-encoder` implements `PcmFormat` only for `i16` and hardcodes
+            // `fc-alac` implements `PcmFormat` only for `i16` and hardcodes
             // `bits_per_channel: 16`, so every other depth must be rejected.
             AudioTargetCodec::Alac => depth == AudioBitDepth::Int16,
             AudioTargetCodec::Mp3

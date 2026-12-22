@@ -27,7 +27,7 @@ img-heic = ["img-heic-dec", "img-heic-enc"]
 
 # Granular audio/container codecs.
 audio-aiff = ["symphonia/aiff"]
-audio-alac = ["dep:alac-encoder", "symphonia/alac"]
+audio-alac = ["dep:fc-alac", "symphonia/alac"]
 container-avi = []
 container-mpegts = []
 
@@ -74,7 +74,7 @@ all-codecs = [
 ]
 
 [dependencies]
-alac-encoder = { workspace = true, optional = true }
+fc-alac = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
 fastconv-domain.workspace = true
 containr.workspace = true

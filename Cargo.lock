@@ -12,15 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alac-encoder"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a32a4e6eec2ede679898711c25120685f4cd472be57be0b98642312232b9f29"
-dependencies = [
- "log",
-]
-
-[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -411,10 +402,10 @@ dependencies = [
 name = "fastconv-pipeline"
 version = "0.1.0"
 dependencies = [
- "alac-encoder",
  "containr",
  "cudarc",
  "fastconv-domain",
+ "fc-alac",
  "fc-avif-mux",
  "fc-avif-parse",
  "fc-flac",
@@ -469,6 +460,10 @@ dependencies = [
  "symphonia",
  "zenwebp",
 ]
+
+[[package]]
+name = "fc-alac"
+version = "0.1.0"
 
 [[package]]
 name = "fc-avif-mux"

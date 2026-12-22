@@ -326,7 +326,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_alac",
             fastconv_format: "alac",
-            fastconv_label: "alac-encoder m4a",
+            fastconv_label: "fc-alac m4a",
             output_file: "wav_to_alac.m4a",
             codec: "alac",
             ffmpeg_codec_args: &["-c:a", "alac"],
