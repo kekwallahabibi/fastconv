@@ -11,6 +11,7 @@ members = [
     "crates/deps/fc-wav",
     "crates/deps/fc-ogg",
     "crates/deps/fc-flac",
+    "crates/deps/fc-vorbis",
     "crates/deps/fc-lzw",
     "crates/deps/fc-deflate",
     "crates/deps/fc-gif",
@@ -74,6 +75,7 @@ jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", 
 jixel = { version = "0.5.14", default-features = false, features = ["avx", "sse", "neon"] }
 nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
+fc-vorbis = { path = "crates/deps/fc-vorbis" }
 fc-deflate = { path = "crates/deps/fc-deflate" }
 opus-pure = "0.2.6"
 fc-resample = { path = "crates/deps/fc-resample" }
@@ -95,7 +97,7 @@ zenavif = "0.1.6"
 # in each crate turn on `symphonia/aiff` and `symphonia/alac` individually.
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "flac", "vorbis", "mp3", "ogg", "aac", "isomp4", "id3v2"] }
 fc-tiff = { path = "crates/deps/fc-tiff" }
-vorbis-enc = "0.1.1"
+
 zenwebp = { version = "0.4.6", default-features = false, features = ["std"] }
 [profile.release]
 opt-level = 3
@@ -160,7 +162,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-flac]
 opt-level = 3
-[profile.release-mobile.package.vorbis-enc]
+[profile.release-mobile.package.fc-vorbis]
 opt-level = 3
 [profile.release-mobile.package.symphonia]
 opt-level = 3
@@ -213,7 +215,7 @@ opt-level = 3
 [profile.dev.package.fc-mp3]
 opt-level = 3
 
-[profile.dev.package.vorbis-enc]
+[profile.dev.package.fc-vorbis]
 opt-level = 3
 
 [profile.dev.package.fc-png]

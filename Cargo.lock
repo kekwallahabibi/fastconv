@@ -419,6 +419,7 @@ dependencies = [
  "fc-png",
  "fc-resample",
  "fc-tiff",
+ "fc-vorbis",
  "fc-wav",
  "fc-yuv",
  "heifer",
@@ -433,7 +434,6 @@ dependencies = [
  "rusty_h265",
  "rusty_vp9",
  "symphonia",
- "vorbis-enc",
  "zenavif",
  "zenwebp",
 ]
@@ -543,6 +543,13 @@ version = "0.1.0"
 dependencies = [
  "fc-deflate",
  "fc-lzw",
+]
+
+[[package]]
+name = "fc-vorbis"
+version = "0.1.0"
+dependencies = [
+ "fc-ogg",
 ]
 
 [[package]]
@@ -1944,12 +1951,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "vorbis-enc"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1540da736810ed17651b1dbbd7a79d09c5adf714e7c331cc13f47d847ce17f2"
 
 [[package]]
 name = "wasip2"

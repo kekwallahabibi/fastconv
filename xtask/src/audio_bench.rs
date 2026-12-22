@@ -348,7 +348,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_ogg",
             fastconv_format: "ogg",
-            fastconv_label: "vorbis-enc q4",
+            fastconv_label: "fc-vorbis q4",
             output_file: "wav_to_ogg.ogg",
             codec: "vorbis",
             ffmpeg_codec_args: &["-c:a", "libvorbis", "-q:a", "4"],

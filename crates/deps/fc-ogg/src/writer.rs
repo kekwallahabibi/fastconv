@@ -160,6 +160,23 @@ impl<W: Write> PacketWriter<W> {
         self.writer
     }
 
+    /// Body bytes laced into the open page but not yet written (0 when no
+    /// page is open). Lets a caller keep its own paging heuristics in sync
+    /// with the automatic flushes [`write_packet`](Self::write_packet)
+    /// performs when a page fills up.
+    #[must_use]
+    pub fn pending_body_bytes(&self) -> usize {
+        self.body.len()
+    }
+
+    /// Segments laced into the open page (0 when no page is open). Unlike
+    /// [`pending_body_bytes`](Self::pending_body_bytes) this is non-zero for
+    /// an open page that only holds a zero-length tail segment.
+    #[must_use]
+    pub fn pending_segments(&self) -> usize {
+        self.segments.len()
+    }
+
     /// Emits the open page, if any, and resets its state.
     fn flush_page(&mut self, eos: bool) -> io::Result<()> {
         if self.segments.is_empty() {

@@ -116,7 +116,7 @@ const AUDIO_QUEUE_CAPACITY: usize = 16;
 /// Cap on a single decoded Vorbis frame.
 /// A hostile packet can never make us resize beyond this bound.
 const VORBIS_FRAME_SAMPLE_CAP: usize = 8_192 * 32;
-/// Number of PCM frames fed to `vorbis-enc` per `encode_audio_block` call.
+/// Number of PCM frames fed to `fc-vorbis` per `encode_audio_block` call.
 const VORBIS_CHUNK_FRAMES: usize = 4_096;
 /// Upper bound on a Vorbis `CodecPrivate` blob held in memory.
 const VORBIS_CONFIG_CAP: usize = 1_048_576;
@@ -2282,7 +2282,7 @@ impl OggPacketCollector {
     }
 }
 
-/// `io::Write` sink handed to `vorbis-enc`; parses pages as they are written.
+/// `io::Write` sink handed to `fc-vorbis`; parses pages as they are written.
 struct OggPacketSink(Arc<Mutex<OggPacketCollector>>);
 
 impl Write for OggPacketSink {
@@ -2308,14 +2308,14 @@ fn drain_ogg_sink(sink: &Arc<Mutex<OggPacketCollector>>) -> Result<Vec<OggPacket
 
 /// State produced once the Vorbis headers and encoder are ready.
 struct VorbisEncoderParts {
-    encoder: vorbis_enc::Encoder<OggPacketSink>,
+    encoder: fc_vorbis::Encoder<OggPacketSink>,
     sink: Arc<Mutex<OggPacketCollector>>,
     private: Vec<u8>,
     bs0: u64,
     bs1: u64,
 }
 
-/// Builds a `vorbis-enc` encoder over a bounded Ogg sink and extracts the
+/// Builds an `fc-vorbis` encoder over a bounded Ogg sink and extracts the
 /// three Xiph-laced header packets into a Matroska `CodecPrivate` blob.
 fn start_vorbis_encoder(
     rate: u32,
@@ -2327,7 +2327,7 @@ fn start_vorbis_encoder(
     let ch_nz = NonZeroU8::new(channels)
         .ok_or_else(|| encode_error(Path::new("vorbis"), "Vorbis channels must be non-zero"))?;
     let strategy = match config.bitrate() {
-        None => vorbis_enc::BitrateManagementStrategy::QualityVbr {
+        None => fc_vorbis::BitrateManagementStrategy::QualityVbr {
             target_quality: 0.4,
         },
         Some(bitrate) => {
@@ -2337,13 +2337,13 @@ fn start_vorbis_encoder(
                     "Vorbis average bitrate must be non-zero",
                 )
             })?;
-            vorbis_enc::BitrateManagementStrategy::Abr {
+            fc_vorbis::BitrateManagementStrategy::Abr {
                 average_bitrate: average,
             }
         }
     };
     let sink = Arc::new(Mutex::new(OggPacketCollector::default()));
-    let encoder = vorbis_enc::EncoderBuilder::new(rate_nz, ch_nz, OggPacketSink(Arc::clone(&sink)))
+    let encoder = fc_vorbis::EncoderBuilder::new(rate_nz, ch_nz, OggPacketSink(Arc::clone(&sink)))
         .bitrate_management_strategy(strategy)
         .build()
         .map_err(|err| {
@@ -2513,7 +2513,7 @@ enum StreamingAudioEncoder {
     },
     Vorbis {
         channels: u8,
-        encoder: Option<Box<vorbis_enc::Encoder<OggPacketSink>>>,
+        encoder: Option<Box<fc_vorbis::Encoder<OggPacketSink>>>,
         sink: Arc<Mutex<OggPacketCollector>>,
         planes: Vec<Vec<f32>>,
         channel_order: &'static [usize],
@@ -8340,8 +8340,8 @@ mod tests {
                 .map(|packet| u64::try_from(packet.data.len()).unwrap_or(u64::MAX))
                 .sum())
         };
-        // `vorbis-enc` ABR templates cap the per-channel bitrate well below
-        // the domain's 512 kbps ceiling at 44.1 kHz stereo.
+        // `fc-vorbis` ABR steps stay well below the domain's 512 kbps
+        // ceiling resolution at 44.1 kHz stereo; the size ordering is what matters.
         let low = encoded_bytes(64_000)?;
         let high = encoded_bytes(192_000)?;
         assert!(
