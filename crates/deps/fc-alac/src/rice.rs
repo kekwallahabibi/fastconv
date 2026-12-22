@@ -117,9 +117,9 @@ pub fn write_residuals(
             if !write_code(writer, u32::try_from(zeros).unwrap_or(u32::MAX), k, 16) {
                 return false;
             }
-            if zeros < 0xFFFF {
-                sign_toggle = 1;
-            }
+            // Every run length `write_code` accepted is at most 0xFFFF, and
+            // the decoder sets its sign toggle for all of them.
+            sign_toggle = 1;
             mb = 0;
             zero_run_end = i + 1 + zeros;
         }

@@ -193,9 +193,12 @@ impl AlacEncoder {
     /// non-empty chunk as an error.
     pub fn encode(&mut self, input: &FormatDescription, pcm: &[u8], out: &mut [u8]) -> usize {
         let channels = usize::try_from(self.channels).unwrap_or(0);
+        // A NaN rate fails the comparison and is rejected too.
+        let rate_matches = (input.sample_rate - f64::from(self.sample_rate)).abs() <= f64::EPSILON;
         if !(1..=usize::try_from(MAX_CHANNELS).unwrap_or(0)).contains(&channels)
             || input.channels != self.channels
             || input.bit_depth != self.bit_depth
+            || !rate_matches
         {
             return 0;
         }
@@ -229,13 +232,16 @@ impl AlacEncoder {
     fn encode_packet(&self, element_channels: &[Vec<i32>], frames: usize) -> Option<Vec<u8>> {
         let partial = u32::try_from(frames).unwrap_or(u32::MAX) != self.frames_per_packet;
         if let Some(compressed) = self.encode_compressed(element_channels, frames, partial) {
-            // Verbatim size bound: headers plus bit_depth bits per sample.
+            // Verbatim size bound: the element header (23 bits, plus the
+            // 32-bit sample count only on a partial frame), bit_depth bits per
+            // sample, and the 3-bit end tag.
+            let header_bits = if partial { 55 } else { 23 };
             let verbatim_bits = element_channels
                 .len()
                 .saturating_mul(
                     frames
                         .saturating_mul(usize::from(self.bit_depth))
-                        .saturating_add(55),
+                        .saturating_add(header_bits),
                 )
                 .saturating_add(3);
             if compressed.len().saturating_mul(8) <= verbatim_bits {
@@ -514,7 +520,21 @@ mod tests {
         // Input format disagrees with the encoder.
         let mono = FormatDescription::pcm::<i16>(48_000.0, 1);
         assert_eq!(encoder.encode(&mono, &one_frame, &mut out), 0);
+        let wrong_rate = FormatDescription::pcm::<i16>(44_100.0, 2);
+        assert_eq!(encoder.encode(&wrong_rate, &one_frame, &mut out), 0);
         // A valid call still encodes afterwards.
         assert!(encoder.encode(&input, &one_frame, &mut out) > 0);
+    }
+
+    #[test]
+    fn picks_the_smaller_representation_for_full_elements() {
+        let fmt = FormatDescription::alac(48_000.0, 5, 1);
+        let input = FormatDescription::pcm::<i16>(48_000.0, 1);
+        let mut encoder = AlacEncoder::new(&fmt);
+        // Mono silence: the compressed form is 16 bytes, verbatim is
+        // 23 + 5*16 + 3 bits = 14 bytes.
+        let pcm = vec![0_u8; 5 * 2];
+        let mut out = [0_u8; 14];
+        assert_eq!(encoder.encode(&input, &pcm, &mut out), 14);
     }
 }
