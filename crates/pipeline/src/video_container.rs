@@ -3,19 +3,19 @@
 //! The internal representation uses exact microsecond timestamps, MP4-style
 //! codec configuration records and length-prefixed H.264/HEVC samples. AVI and
 //! MPEG-TS translate to and from that canonical form; MP4/MOV/MKV/WebM speak
-//! it natively through `containr`.
+//! it natively through `fc-containr`.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use containr::matroska::{MatroskaAudio, MatroskaVideo};
-use containr::mkv::{DocType, MkvOptions, TrackSpec as MkvTrackSpec};
-use containr::mp4::{
+use fastconv_domain::{DomainError, VideoCodec, VideoContainerFormat};
+use fc_containr::matroska::{MatroskaAudio, MatroskaVideo};
+use fc_containr::mkv::{DocType, MkvOptions, TrackSpec as MkvTrackSpec};
+use fc_containr::mp4::{
     AudioCodec, Brand, MuxOptions, SampleEntrySpec, TrackSpec as Mp4TrackSpec, VisualCodec,
 };
-use containr::{CodecConfig, EditEntry, EditList, Timebase, Track, TrackKind};
-use fastconv_domain::{DomainError, VideoCodec, VideoContainerFormat};
+use fc_containr::{CodecConfig, EditEntry, EditList, Timebase, Track, TrackKind};
 
 use crate::PipelineError;
 use crate::video_bitstream::{
@@ -133,7 +133,7 @@ fn charge_retained_packet_bytes(
     Ok(())
 }
 
-fn containr_error(path: &Path, err: &containr::Error) -> PipelineError {
+fn containr_error(path: &Path, err: &fc_containr::Error) -> PipelineError {
     container_error(path, format!("container error: {err}"))
 }
 
@@ -178,7 +178,7 @@ fn monotonic_dts_ticks(raw_ticks: i64, previous: Option<i64>) -> i64 {
     }
 }
 
-/// A windowed reader that keeps containr's absolute seeks cheap.
+/// A windowed reader that keeps fc-containr's absolute seeks cheap.
 pub(crate) struct WindowedFileReader {
     file: File,
     file_len: u64,
@@ -921,7 +921,7 @@ pub(crate) fn demux_mp4_reader(
 ) -> Result<ContainerMedia, PipelineError> {
     let mut audio_ordinal = 0_usize;
     let mut input =
-        containr::mp4::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
+        fc_containr::mp4::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
     let mut media = ContainerMedia::default();
     let mut id_to_index = std::collections::HashMap::new();
     let mut track_meta: Vec<(u32, i64)> = Vec::new();
@@ -952,7 +952,7 @@ pub(crate) fn demux_mp4_reader(
             .map_or((None, None), |v| (Some(v.width), Some(v.height)));
         let (mut channels, mut sample_rate) = track.audio().map_or((None, None), |a| {
             (
-                u16::try_from(a.channels).ok(),
+                Some(a.channels),
                 (a.sample_rate > 0).then_some(a.sample_rate),
             )
         });
@@ -1217,7 +1217,7 @@ pub(crate) fn demux_mkv_reader(
     retained_cap: u64,
 ) -> Result<ContainerMedia, PipelineError> {
     let mut input =
-        containr::mkv::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
+        fc_containr::mkv::Demuxer::open(reader).map_err(|err| containr_error(path, &err))?;
     if input.truncated() {
         return Err(container_error(path, "truncated Matroska input"));
     }
@@ -1592,7 +1592,6 @@ fn mux_mp4(
         // Track-start edits are expressed in microseconds, matching the
         // canonical timeline, so no offset is lost to rescaling.
         movie_timescale: US_TIMESCALE,
-        ..MuxOptions::default()
     };
     if estimated <= IN_MEMORY_MP4_FASTSTART_LIMIT {
         let mut mem = Cursor::new(Vec::with_capacity(
@@ -1738,7 +1737,7 @@ fn mux_mp4_into<W: Read + Write + Seek>(
     media: &ContainerMedia,
     options: MuxOptions,
 ) -> Result<(), PipelineError> {
-    let mut output = containr::mp4::Muxer::new(writer, options)
+    let mut output = fc_containr::mp4::Muxer::new(writer, options)
         .map_err(|err| containr_error(target_path, &err))?;
     let mut ids = Vec::with_capacity(media.tracks.len());
     let mut track_timescales = Vec::with_capacity(media.tracks.len());
@@ -1884,7 +1883,7 @@ fn mux_mp4_into<W: Read + Write + Seek>(
                 (SampleEntrySpec::Raw(entry), sample_rate)
             }
             VideoCodec::Pcm => {
-                // `containr`'s cross-family StreamCopy cannot rebuild PCM
+                // `fc-containr`'s cross-family StreamCopy cannot rebuild PCM
                 // sample entries; canonical muxing must use QuickTime MOV.
                 if options.brand != Brand::QuickTime {
                     return Err(container_error(
@@ -1935,7 +1934,7 @@ fn mux_mp4_into<W: Read + Write + Seek>(
                 .map_err(|err| containr_error(target_path, &err))?,
         );
     }
-    // containr's MP4 muxer requires each track's first decode timestamp to be
+    // fc-containr's MP4 muxer requires each track's first decode timestamp to be
     // zero and every following one to be strictly greater. Rebase each track's
     // DTS on its first packet in decode order (MPEG-TS starts at the PCR
     // offset) and its PTS on the earliest presentation time, so a reordered
@@ -2047,7 +2046,7 @@ fn mux_mp4_into<W: Read + Write + Seek>(
                     true,
                 )
             };
-            let input = containr::mp4::PacketIn {
+            let input = fc_containr::mp4::PacketIn {
                 data,
                 pts,
                 dts,
@@ -2206,9 +2205,8 @@ fn mux_mkv(
     let options = MkvOptions {
         doc_type,
         timestamp_scale: MKV_TICK_NS,
-        ..MkvOptions::default()
     };
-    let mut output = containr::mkv::Muxer::new(&mut writer, options)
+    let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)
         .map_err(|err| containr_error(target_path, &err))?;
     let timebase = Timebase::from_nanoseconds(u32::try_from(MKV_TICK_NS).unwrap_or(1_000));
     let mut ids = Vec::with_capacity(media.tracks.len());
@@ -2286,7 +2284,7 @@ fn mux_mkv(
         .unwrap_or(0);
     for packet in &media.packets {
         let pts = packet.pts.saturating_sub(base).max(0);
-        let input = containr::mkv::PacketIn {
+        let input = fc_containr::mkv::PacketIn {
             data: &packet.data,
             pts,
             duration: Some(packet.duration.max(1)),
@@ -2316,7 +2314,7 @@ fn video_element(track: &ContainerTrack) -> MatroskaVideo {
         pixel_height: u64::from(track.height.unwrap_or(1080)),
         display_width: None,
         display_height: None,
-        display_unit: containr::matroska::DisplayUnit::Pixels,
+        display_unit: fc_containr::matroska::DisplayUnit::Pixels,
         crop: [0; 4],
         interlaced: 0,
         projection: None,
@@ -2769,7 +2767,6 @@ mod tests {
             brand: Brand::Isom,
             faststart: true,
             movie_timescale: US_TIMESCALE,
-            ..MuxOptions::default()
         };
         mux_mp4_into(&mut output, Path::new("delayed.mp4"), &media, options)
             .map_err(|err| err.to_string())?;
@@ -2885,7 +2882,6 @@ mod tests {
             brand: Brand::Isom,
             faststart: true,
             movie_timescale: US_TIMESCALE,
-            ..MuxOptions::default()
         };
         mux_mp4_into(&mut output, Path::new("bframes.mp4"), &media, options)
             .map_err(|err| err.to_string())?;
@@ -3126,9 +3122,9 @@ mod tests {
             brand: Brand::Isom,
             faststart: true,
             movie_timescale: US_TIMESCALE,
-            ..MuxOptions::default()
         };
-        let mut muxer = containr::mp4::Muxer::new(file, options).map_err(|err| err.to_string())?;
+        let mut muxer =
+            fc_containr::mp4::Muxer::new(file, options).map_err(|err| err.to_string())?;
         let audio_id = muxer
             .add_track(Mp4TrackSpec::new(
                 TrackKind::Audio,
@@ -3157,7 +3153,7 @@ mod tests {
             muxer
                 .write_packet(
                     audio_id,
-                    &containr::mp4::PacketIn {
+                    &fc_containr::mp4::PacketIn {
                         data: &[0xAA; 8],
                         pts,
                         dts: pts,
@@ -3171,7 +3167,7 @@ mod tests {
             muxer
                 .write_packet(
                     video_id,
-                    &containr::mp4::PacketIn {
+                    &fc_containr::mp4::PacketIn {
                         data: &[0, 0, 0, 2, if sync { 0x65 } else { 0x41 }, 0x88],
                         pts,
                         dts,
@@ -3252,7 +3248,7 @@ mod tests {
         drop(out_file);
 
         let reader = WindowedFileReader::open(&remuxed).map_err(|err| err.to_string())?;
-        let inspected = containr::mp4::Demuxer::open(reader).map_err(|err| err.to_string())?;
+        let inspected = fc_containr::mp4::Demuxer::open(reader).map_err(|err| err.to_string())?;
         let audio_track = inspected
             .tracks()
             .iter()
@@ -3322,7 +3318,7 @@ mod tests {
         drop(out_file);
 
         let reader = WindowedFileReader::open(&remuxed).map_err(|err| err.to_string())?;
-        let inspected = containr::mp4::Demuxer::open(reader).map_err(|err| err.to_string())?;
+        let inspected = fc_containr::mp4::Demuxer::open(reader).map_err(|err| err.to_string())?;
         let audio_track = inspected
             .tracks()
             .iter()
@@ -3688,7 +3684,7 @@ mod tests {
         frames: &[(i64, &[u8])],
     ) -> Result<(), String> {
         let file = File::create(path).map_err(|err| err.to_string())?;
-        let mut output = containr::mp4::Muxer::new(
+        let mut output = fc_containr::mp4::Muxer::new(
             file,
             MuxOptions {
                 brand: Brand::QuickTime,
@@ -3716,7 +3712,7 @@ mod tests {
             output
                 .write_packet(
                     id,
-                    &containr::mp4::PacketIn {
+                    &fc_containr::mp4::PacketIn {
                         data,
                         pts: *pts,
                         dts: *pts,

@@ -1215,7 +1215,7 @@ fn probe_video_audio_track(
     // they are not claimed by `detect_audio_magic`. When the container has no
     // video track and exactly one audio track, keep them on the same fast
     // Symphonia path as `ftypM4A` files so ALAC/AAC still probe as audio. Do
-    // this before codec validation: `containr` reports ALAC in an audio-only
+    // this before codec validation: `fc-containr` reports ALAC in an audio-only
     // ISOBMFF file as an unknown sample entry, while Symphonia decodes it.
     let has_video_track = probed_video
         .streams

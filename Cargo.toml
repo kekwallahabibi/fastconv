@@ -28,6 +28,7 @@ members = [
     "crates/deps/fc-alac",
     "crates/deps/fc-aac",
     "crates/deps/fc-mp3",
+    "crates/deps/fc-containr",
     "xtask",
 ]
 
@@ -37,7 +38,7 @@ version = "0.1.0"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-containr = { version = "0.1.1", features = ["mp4", "mkv"] }
+fc-containr = { path = "crates/deps/fc-containr", features = ["mp4", "mkv"] }
 # Pin cudarc 0.16: nvidia-video-codec-sdk 0.4 exposes cudarc 0.16's Arc<CudaContext> in its public API.
 cudarc = { version = "0.16", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12090"] }
 fastconv-domain = { path = "crates/domain" }

@@ -4,9 +4,6 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
-use containr::CodecConfig;
-use containr::Track;
-use containr::TrackKind;
 use fastconv_domain::{
     AnimationLoop, AnimationMeta, AudioEncodeConfig, AudioEncodeOptions, AudioTrackAction,
     DomainError, ExternalAudioMode, ExternalAudioTrack, GpuBackend, HardwareBackend,
@@ -16,6 +13,9 @@ use fastconv_domain::{
     VideoTranscodePlan, resolve_audio_encode_options, resolve_video_rate_control,
     validate_audio_options_for_container,
 };
+use fc_containr::CodecConfig;
+use fc_containr::Track;
+use fc_containr::TrackKind;
 
 use crate::{ProbeError, available_cpu_threads, canonical_or_parent, probe_audio};
 
@@ -263,7 +263,7 @@ pub fn detect_video_magic(bytes: &[u8]) -> Option<VideoContainerFormat> {
 
 /// A `Read + Seek` adapter that keeps a 1 MiB window of the file in memory.
 ///
-/// `containr` seeks to an absolute offset before every EBML/box header and
+/// `fc-containr` seeks to an absolute offset before every EBML/box header and
 /// packet. `BufReader::seek(Start(..))` discards its buffer on every such call,
 /// which turns a clip into thousands of tiny reads; this reader only refills
 /// the window when the requested position falls outside it.
@@ -312,7 +312,7 @@ impl Seek for WindowedFileReader {
                 Ok(self.pos)
             }
             SeekFrom::End(delta) => {
-                // `containr::*::Demuxer::open` probes the input length with
+                // `fc_containr::*::Demuxer::open` probes the input length with
                 // `seek(SeekFrom::End(0))`; resolve it from metadata with no I/O.
                 self.pos = self.file_len.checked_add_signed(delta).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
@@ -583,7 +583,7 @@ fn dimensions(track: &Track) -> (Option<u32>, Option<u32>) {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn audio_facts(track: &Track) -> (Option<u16>, Option<u32>) {
     if let Some(audio) = track.audio() {
-        return (u16::try_from(audio.channels).ok(), Some(audio.sample_rate));
+        return (Some(audio.channels), Some(audio.sample_rate));
     }
     if let Some(mkv) = &track.matroska
         && let Some(audio) = &mkv.audio
@@ -614,7 +614,7 @@ fn matroska_rate(rate: f64) -> Option<u32> {
 fn stream_info(track: &Track, ident_facts: Option<(u16, u32)>) -> VideoStreamInfo {
     let (width, height) = dimensions(track);
     let (mut channels, mut sample_rate) = audio_facts(track);
-    // containr collapses missing Matroska Audio children to spec defaults
+    // fc-containr collapses missing Matroska Audio children to spec defaults
     // (1 channel, 8000 Hz) without exposing child presence. The validated
     // Vorbis ident header is authoritative for the encoded stream, so those
     // defaults must not mask it; explicit non-default values still win.
@@ -868,7 +868,7 @@ fn validate_dfla(data: &[u8]) -> Result<(u16, u32), String> {
 
 /// Finds an audio configuration box in an MP4/MOV sample entry, including
 /// inside a `QuickTime` `wave` wrapper.
-fn mp4_audio_config_box(entry: &containr::SampleEntry, fourcc: [u8; 4]) -> Option<&[u8]> {
+fn mp4_audio_config_box(entry: &fc_containr::SampleEntry, fourcc: [u8; 4]) -> Option<&[u8]> {
     let raw = &entry.raw;
     let version = be_u16(raw.get(16..18)?)?;
     let children_at = 8 + match version {
@@ -884,7 +884,7 @@ fn mp4_audio_config_box(entry: &containr::SampleEntry, fourcc: [u8; 4]) -> Optio
 }
 
 /// Validates the fixed fields of an MP4/MOV PCM sample entry.
-fn validate_mp4_pcm_entry(entry: &containr::SampleEntry) -> Result<(), String> {
+fn validate_mp4_pcm_entry(entry: &fc_containr::SampleEntry) -> Result<(), String> {
     let audio = entry
         .audio
         .ok_or("PCM sample entry has no audio fields".to_owned())?;
@@ -2824,11 +2824,11 @@ fn probe_containr(
     let streams = match format {
         VideoContainerFormat::Mp4 | VideoContainerFormat::Mov => {
             let reader = WindowedFileReader::from_file(file, file_len);
-            let demuxer = containr::mp4::Demuxer::open(reader)
+            let demuxer = fc_containr::mp4::Demuxer::open(reader)
                 .map_err(|err| invalid_video(path, format!("container parse failed: {err}")))?;
             let mut streams = Vec::new();
             for track in demuxer.tracks() {
-                // `containr` has no `dfLa`/PCM codec-config variant, so validate
+                // `fc-containr` has no `dfLa`/PCM codec-config variant, so validate
                 // the raw sample entry here at the single system boundary.
                 let facts = match stream_codec(track) {
                     VideoCodec::Flac => {
@@ -2856,7 +2856,7 @@ fn probe_containr(
         }
         VideoContainerFormat::Mkv | VideoContainerFormat::Webm => {
             let reader = WindowedFileReader::from_file(file, file_len);
-            let demuxer = containr::mkv::Demuxer::open(reader)
+            let demuxer = fc_containr::mkv::Demuxer::open(reader)
                 .map_err(|err| invalid_video(path, format!("container parse failed: {err}")))?;
             if demuxer.truncated() {
                 return Err(invalid_video(path, "truncated MKV input"));
@@ -6360,25 +6360,25 @@ mod tests {
         assert_eq!(probed.streams[0].codec(), VideoCodec::Mjpeg);
 
         // QuickTime MOV carries a `jpeg` visual sample entry.
-        let track = containr::Track {
+        let track = fc_containr::Track {
             id: 1,
             kind: TrackKind::Video,
             handler: None,
-            timebase: containr::Timebase::from_timescale(1_000_000),
+            timebase: fc_containr::Timebase::from_timescale(1_000_000),
             duration: Some(1_000_000),
-            language: containr::Language::Iso639(*b"und"),
+            language: fc_containr::Language::Iso639(*b"und"),
             matrix: [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000],
             display_width: 0,
             display_height: 0,
-            sample_entries: vec![containr::SampleEntry {
-                fourcc: containr::FourCc(*b"jpeg"),
+            sample_entries: vec![fc_containr::SampleEntry {
+                fourcc: fc_containr::FourCc(*b"jpeg"),
                 raw: Vec::new(),
                 data_reference_index: 1,
                 codec_config: None,
                 video: None,
                 audio: None,
             }],
-            edit_list: containr::EditList::default(),
+            edit_list: fc_containr::EditList::default(),
             references: Vec::new(),
             chapter_track: false,
             metadata: Vec::new(),
@@ -6718,13 +6718,13 @@ mod tests {
         raw.extend_from_slice(b"fLaC");
         raw.extend_from_slice(&body);
         raw.extend_from_slice(&child);
-        let entry = containr::SampleEntry {
-            fourcc: containr::FourCc(*b"fLaC"),
+        let entry = fc_containr::SampleEntry {
+            fourcc: fc_containr::FourCc(*b"fLaC"),
             raw,
             data_reference_index: 1,
             codec_config: None,
             video: None,
-            audio: Some(containr::AudioInfo {
+            audio: Some(fc_containr::AudioInfo {
                 channels: 2,
                 sample_size: 16,
                 sample_rate: 48_000,

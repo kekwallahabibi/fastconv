@@ -9932,9 +9932,9 @@ mod tests {
 
     fn write_edited_h264_aac_mp4(
         path: &Path,
-        video_edit: &containr::EditList,
+        video_edit: &fc_containr::EditList,
     ) -> Result<(), PipelineError> {
-        let map_err = |err: containr::Error| PipelineError::RemuxFailed {
+        let map_err = |err: fc_containr::Error| PipelineError::RemuxFailed {
             path: path.to_path_buf(),
             reason: err.to_string(),
         };
@@ -9964,19 +9964,18 @@ mod tests {
                 path: path.to_path_buf(),
                 source: err,
             })?;
-        let options = containr::mp4::MuxOptions {
-            brand: containr::mp4::Brand::Isom,
+        let options = fc_containr::mp4::MuxOptions {
+            brand: fc_containr::mp4::Brand::Isom,
             faststart: true,
             movie_timescale: US_TIMESCALE,
-            ..containr::mp4::MuxOptions::default()
         };
-        let mut muxer = containr::mp4::Muxer::new(file, options).map_err(map_err)?;
+        let mut muxer = fc_containr::mp4::Muxer::new(file, options).map_err(map_err)?;
         let audio_id = muxer
-            .add_track(containr::mp4::TrackSpec::new(
-                containr::TrackKind::Audio,
+            .add_track(fc_containr::mp4::TrackSpec::new(
+                fc_containr::TrackKind::Audio,
                 US_TIMESCALE,
-                containr::mp4::SampleEntrySpec::Audio {
-                    codec: containr::mp4::AudioCodec::Aac,
+                fc_containr::mp4::SampleEntrySpec::Audio {
+                    codec: fc_containr::mp4::AudioCodec::Aac,
                     config: crate::video_bitstream::build_aac_esds(&audio_track.config),
                     channels: 2,
                     sample_rate: 48_000,
@@ -9984,11 +9983,11 @@ mod tests {
             ))
             .map_err(map_err)?;
         let video_id = muxer
-            .add_track(containr::mp4::TrackSpec::new(
-                containr::TrackKind::Video,
+            .add_track(fc_containr::mp4::TrackSpec::new(
+                fc_containr::TrackKind::Video,
                 US_TIMESCALE,
-                containr::mp4::SampleEntrySpec::Visual {
-                    codec: containr::mp4::VisualCodec::Avc,
+                fc_containr::mp4::SampleEntrySpec::Visual {
+                    codec: fc_containr::mp4::VisualCodec::Avc,
                     config: encoded_video.track.config.clone(),
                     width: encoded_video.track.width.unwrap_or(64),
                     height: encoded_video.track.height.unwrap_or(64),
@@ -10003,7 +10002,7 @@ mod tests {
                 muxer
                     .write_packet(
                         id,
-                        &containr::mp4::PacketIn {
+                        &fc_containr::mp4::PacketIn {
                             data: &packet.data,
                             pts: packet.pts,
                             dts: packet.dts,
@@ -10027,18 +10026,18 @@ mod tests {
 
         // Video carries an 80 ms empty edit plus a 120 ms media start while raw
         // video packets begin at 0 (preroll).
-        let video_edit = containr::EditList {
+        let video_edit = fc_containr::EditList {
             movie_timescale: US_TIMESCALE,
             entries: vec![
-                containr::EditEntry {
+                fc_containr::EditEntry {
                     segment_duration: 80_000,
-                    media_time: containr::EditEntry::EMPTY_MEDIA_TIME,
-                    media_rate: containr::EditEntry::NORMAL_RATE,
+                    media_time: fc_containr::EditEntry::EMPTY_MEDIA_TIME,
+                    media_rate: fc_containr::EditEntry::NORMAL_RATE,
                 },
-                containr::EditEntry {
+                fc_containr::EditEntry {
                     segment_duration: 120_000,
                     media_time: 120_000,
-                    media_rate: containr::EditEntry::NORMAL_RATE,
+                    media_rate: fc_containr::EditEntry::NORMAL_RATE,
                 },
             ],
         };
@@ -10059,15 +10058,16 @@ mod tests {
             path: target.clone(),
             source: err,
         })?;
-        let inspected =
-            containr::mp4::Demuxer::open(out_file).map_err(|err| PipelineError::RemuxFailed {
+        let inspected = fc_containr::mp4::Demuxer::open(out_file).map_err(|err| {
+            PipelineError::RemuxFailed {
                 path: target.clone(),
                 reason: err.to_string(),
-            })?;
+            }
+        })?;
         let out_audio = inspected
             .tracks()
             .iter()
-            .find(|t| t.kind == containr::TrackKind::Audio)
+            .find(|t| t.kind == fc_containr::TrackKind::Audio)
             .ok_or_else(|| PipelineError::RemuxFailed {
                 path: target.clone(),
                 reason: "missing audio track".to_owned(),
@@ -10075,7 +10075,7 @@ mod tests {
         let out_video = inspected
             .tracks()
             .iter()
-            .find(|t| t.kind == containr::TrackKind::Video)
+            .find(|t| t.kind == fc_containr::TrackKind::Video)
             .ok_or_else(|| PipelineError::RemuxFailed {
                 path: target.clone(),
                 reason: "missing video track".to_owned(),
@@ -14023,18 +14023,18 @@ mod tests {
         let target = dir.join("target.mp4");
         // 80 ms empty edit with media starting at 40 ms: the first two packets
         // are decode preroll outside the visible interval.
-        let video_edit = containr::EditList {
+        let video_edit = fc_containr::EditList {
             movie_timescale: US_TIMESCALE,
             entries: vec![
-                containr::EditEntry {
+                fc_containr::EditEntry {
                     segment_duration: 80_000,
-                    media_time: containr::EditEntry::EMPTY_MEDIA_TIME,
-                    media_rate: containr::EditEntry::NORMAL_RATE,
+                    media_time: fc_containr::EditEntry::EMPTY_MEDIA_TIME,
+                    media_rate: fc_containr::EditEntry::NORMAL_RATE,
                 },
-                containr::EditEntry {
+                fc_containr::EditEntry {
                     segment_duration: 160_000,
                     media_time: 40_000,
-                    media_rate: containr::EditEntry::NORMAL_RATE,
+                    media_rate: fc_containr::EditEntry::NORMAL_RATE,
                 },
             ],
         };
