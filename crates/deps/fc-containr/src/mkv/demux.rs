@@ -1042,11 +1042,13 @@ fn parse_block_group(
                 };
                 if packet.duration.is_none() {
                     // No DefaultDuration: place the frame after its
-                    // predecessors and give it its share of the block.
+                    // predecessors. Laced frames with a default are already
+                    // spaced by `parse_block`, so only adjust here.
                     let offset = i64::try_from(elapsed).unwrap_or(i64::MAX);
                     packet.pts = packet.pts.saturating_add(offset);
-                    packet.duration = Some(frame_duration);
                 }
+                // An explicit `BlockDuration` wins over a DefaultDuration.
+                packet.duration = Some(frame_duration);
                 elapsed = elapsed.saturating_add(frame_duration);
             }
         }

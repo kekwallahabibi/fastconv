@@ -478,7 +478,9 @@ impl<R: Read + Seek> Demuxer<R> {
         }
         // A chapter track is the target of another track's `tref/chap`
         // reference (QuickTime/ISO-BMFF), not merely any text subtitle track.
-        let chapter_ids: Vec<u32> = self
+        // Sort + dedup once and binary-search instead of rescanning the
+        // reference list for every track.
+        let mut chapter_ids: Vec<u32> = self
             .tracks
             .iter()
             .flat_map(|track| {
@@ -489,9 +491,11 @@ impl<R: Read + Seek> Demuxer<R> {
                     .map(|(_, id)| *id)
             })
             .collect();
+        chapter_ids.sort_unstable();
+        chapter_ids.dedup();
         for track in &mut self.tracks {
             track.chapter_track =
-                track.kind == TrackKind::Subtitle && chapter_ids.contains(&track.id);
+                track.kind == TrackKind::Subtitle && chapter_ids.binary_search(&track.id).is_ok();
         }
         self.collect_chapter_track_titles()?;
         Ok(())
@@ -649,6 +653,10 @@ fn parse_trak(body: &[u8], table_budget: &mut u64) -> Result<(Track, TrackSample
                     let mut offset = 0_usize;
                     while offset + 4 <= reference.body.len() {
                         if let Some(id) = be_u32(reference.body, offset) {
+                            charge_table_budget(table_budget, 1)?;
+                            references
+                                .try_reserve(1)
+                                .map_err(|_| Error::invalid("track reference allocation failed"))?;
                             references.push((FourCc(reference.kind), id));
                         }
                         offset += 4;
@@ -1044,11 +1052,13 @@ fn charge_table_budget(budget: &mut u64, entries: u32) -> Result<(), Error> {
 fn parse_stbl(body: &[u8], table_budget: &mut u64) -> Result<TrackSamples, Error> {
     let mut samples = TrackSamples::empty();
     let mut stsc_runs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut saw_ctts = false;
     for entry in BoxIter::new(body) {
         match &entry.kind {
             b"stsz" => parse_stsz(entry.body, &mut samples, table_budget)?,
             b"stts" => samples.duration_runs = parse_runs_u32(entry.body, table_budget)?,
             b"ctts" => {
+                saw_ctts = true;
                 samples.ctts_version = entry.body.first().copied().unwrap_or(0);
                 samples.ctts_runs =
                     parse_ctts_runs(entry.body, samples.ctts_version, table_budget)?;
@@ -1074,7 +1084,8 @@ fn parse_stbl(body: &[u8], table_budget: &mut u64) -> Result<TrackSamples, Error
         .fold(0_u64, |total, &(count, _)| {
             total.saturating_add(u64::from(count))
         });
-    if !samples.duration_runs.is_empty() && duration_samples != declared {
+    // An empty `stts` for a non-empty track is just as wrong as a short one.
+    if duration_samples != declared {
         return Err(Error::invalid(
             "sample duration runs do not cover every sample",
         ));
@@ -1082,7 +1093,8 @@ fn parse_stbl(body: &[u8], table_budget: &mut u64) -> Result<TrackSamples, Error
     let composition_samples = samples.ctts_runs.iter().fold(0_u64, |total, &(count, _)| {
         total.saturating_add(u64::from(count))
     });
-    if !samples.ctts_runs.is_empty() && composition_samples != declared {
+    // Distinguish an absent `ctts` from a present-but-empty one.
+    if saw_ctts && composition_samples != declared {
         return Err(Error::invalid(
             "composition offset runs do not cover every sample",
         ));
@@ -1232,10 +1244,12 @@ fn parse_runs_u32(body: &[u8], table_budget: &mut u64) -> Result<Vec<(u32, u32)>
         .map_err(|_| Error::invalid("sample table allocation failed"))?;
     let mut offset = 8_usize;
     for _ in 0..count {
-        runs.push((
-            be_u32(body, offset).unwrap_or(0),
-            be_u32(body, offset + 4).unwrap_or(0),
-        ));
+        let run_count = be_u32(body, offset).unwrap_or(0);
+        if run_count == 0 {
+            // A zero-count run would still be applied once by the cursor.
+            return Err(Error::invalid("sample duration run has zero samples"));
+        }
+        runs.push((run_count, be_u32(body, offset + 4).unwrap_or(0)));
         offset += 8;
     }
     Ok(runs)
@@ -1265,6 +1279,10 @@ fn parse_ctts_runs(
     let mut offset = 8_usize;
     for _ in 0..count {
         let run_count = be_u32(body, offset).unwrap_or(0);
+        if run_count == 0 {
+            // A zero-count run would still be applied once by the cursor.
+            return Err(Error::invalid("composition offset run has zero samples"));
+        }
         let raw = be_u32(body, offset + 4).unwrap_or(0);
         let value = if version == 1 {
             i64::from(raw.cast_signed())

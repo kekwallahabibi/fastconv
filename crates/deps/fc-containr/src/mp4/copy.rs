@@ -18,9 +18,11 @@ pub struct StreamCopy {
     exact: bool,
     shift_ticks: i128,
     /// End of the visible timeline in target ticks when no edit list is
-    /// emitted: the caller may have folded final-packet padding into the
-    /// planned packet durations, and `packet()` must not write past it.
-    end_limit: Option<i128>,
+    /// emitted, together with the PTS of the packet that reaches it. The
+    /// caller may have folded final-packet padding into the planned
+    /// durations, so only that packet may be clamped - not a reordered
+    /// packet that merely shares a large PTS.
+    end_limit: Option<(i64, i128)>,
 }
 
 impl StreamCopy {
@@ -134,10 +136,11 @@ impl StreamCopy {
             )
             .max(1)
         });
-        // Clamp the final packet to the planned visible end so padding folded
-        // into the planning durations cannot be written back on replay.
+        // Clamp only the packet that reaches the planned visible end, so
+        // padding folded into the planning durations cannot be written back
+        // on replay without touching reordered packets.
         let duration = match (self.end_limit, duration) {
-            (Some(limit), Some(duration)) => {
+            (Some((limit_pts, limit)), Some(duration)) if pts == i128::from(limit_pts) => {
                 let end = pts.saturating_add(duration);
                 if end > limit {
                     Some(limit.saturating_sub(pts).max(1))
@@ -165,22 +168,35 @@ impl StreamCopy {
     }
 }
 
-/// Visible end of `packets` in target ticks, or `None` for an empty list.
+/// Visible end of `packets` in target ticks and the PTS of the packet that
+/// reaches it, or `None` for an empty list.
 fn visible_end_ticks(
     packets: &[Packet],
     timebase: Timebase,
     timescale: u32,
     exact: bool,
     shift_ticks: i128,
-) -> Option<i128> {
-    let last = packets.last()?;
+) -> Option<(i64, i128)> {
     let num = i128::from(timebase.num.max(1));
     let den = i128::from(timebase.den.max(1));
-    let end = Seconds::from_ticks(last.pts, num, den)
-        + last.duration.map_or(Seconds::ZERO, |duration| {
-            Seconds::from_unsigned_ticks(duration, num, den)
-        });
-    Some(convert_seconds(end, i128::from(timescale), exact) - shift_ticks)
+    let target = i128::from(timescale);
+    let mut best: Option<(i128, i128)> = None;
+    for packet in packets {
+        let pts =
+            convert_seconds(Seconds::from_ticks(packet.pts, num, den), target, exact) - shift_ticks;
+        let end = pts
+            + packet.duration.map_or(0, |duration| {
+                convert_seconds(
+                    Seconds::from_unsigned_ticks(duration, num, den),
+                    target,
+                    exact,
+                )
+            });
+        if best.is_none_or(|(_, best_end)| end > best_end) {
+            best = Some((pts, end));
+        }
+    }
+    best.and_then(|(pts, end)| i64::try_from(pts).ok().map(|pts| (pts, end)))
 }
 
 fn convert_seconds(value: Seconds, target_ticks_per_second: i128, exact: bool) -> i128 {

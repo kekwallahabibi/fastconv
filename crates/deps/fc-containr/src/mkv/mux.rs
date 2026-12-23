@@ -4,7 +4,7 @@
 //! emit those elements after the clusters at finish (both orders are valid
 //! segment layouts).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use crate::mkv::ebml::{
@@ -641,14 +641,16 @@ fn build_chapters(chapters: &[Chapter]) -> Vec<u8> {
     // Group chapters by edition, keeping first-appearance order, then rebuild
     // each edition's `ChapterAtom` tree from the recorded nesting depth.
     let mut editions: Vec<Edition<'_>> = Vec::new();
+    let mut edition_index: HashMap<Option<u64>, usize> = HashMap::new();
     for (index, chapter) in chapters.iter().enumerate() {
         let uid = match &chapter.source {
             ChapterSource::Matroska { edition_uid, .. } => *edition_uid,
             _ => None,
         };
-        if let Some(edition) = editions.iter_mut().find(|edition| edition.uid == uid) {
-            edition.chapters.push((index, chapter));
+        if let Some(&edition) = edition_index.get(&uid) {
+            editions[edition].chapters.push((index, chapter));
         } else {
+            edition_index.insert(uid, editions.len());
             editions.push(Edition {
                 uid,
                 chapters: vec![(index, chapter)],
