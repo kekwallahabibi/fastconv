@@ -9,9 +9,9 @@
 //! caller-settable memory limit (default 512 MiB of decoded pixels);
 //! malformed streams produce [`DecodeError`] values, never panics.
 //!
-//! The encoder exposes two effort buckets: methods `<= 3` use a reduced
-//! predictor set without `B_PRED`, methods `>= 4` use the full predictor
-//! search. There are no finer tiers, so `Best` (6) matches `Balanced` (4).
+//! The encoder exposes two effort buckets: methods `<= 3` skip `B_PRED` and
+//! try a reduced VP8L predictor set, while methods `>= 4` use the full search.
+//! There are no finer tiers, so `Best` (6) matches `Balanced` (4).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -166,10 +166,9 @@ impl LossyConfig {
 
     /// Set the encoder effort bucket.
     ///
-    /// Methods `<= 3` use the fast predictor subset without `B_PRED`;
-    /// methods `>= 4` (Balanced and Best) use all predictors and the
-    /// `B_PRED` search. The encoder has no finer search tiers, so `Best`
-    /// currently produces the same output as `Balanced`.
+    /// Methods `<= 3` disable the `B_PRED` search; methods `>= 4`
+    /// (Balanced and Best) enable it. The encoder has no finer search
+    /// tiers, so `Best` currently produces the same output as `Balanced`.
     #[must_use]
     pub fn with_method(mut self, method: u8) -> Self {
         self.method = method;
