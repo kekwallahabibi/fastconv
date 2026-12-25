@@ -404,7 +404,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     };
     content_checks.push(ContentCheck {
         check: "opus complexity".to_owned(),
-        detail: "fc-opus default complexity=9; libopus default complexity=10 (both 128 kbps, VBR)"
+        detail: "fc-opus default complexity=9; libopus default complexity=10 (both 128 kbps, CVBR)"
             .to_owned(),
         passed: true,
     });

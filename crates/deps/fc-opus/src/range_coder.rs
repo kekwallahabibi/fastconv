@@ -457,12 +457,6 @@ impl RangeEncoder {
         self.rng
     }
 
-    /// Whether an encoding overflow or error occurred.
-    #[must_use]
-    pub const fn error(&self) -> bool {
-        self.error
-    }
-
     /// Whole bits used so far.
     #[must_use]
     pub const fn tell(&self) -> i32 {

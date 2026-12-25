@@ -918,6 +918,10 @@ where
                 usize::from(channels),
             )
             .map_err(|err| decode_error(path, format!("failed to create Opus decoder: {err}")))?;
+            if track.config.len() >= 18 && &track.config[..8] == b"OpusHead" {
+                decoder.gain_q8 =
+                    i32::from(i16::from_le_bytes([track.config[16], track.config[17]]));
+            }
             let mut skip = pre_skip;
             let mut block = Vec::new();
             for packet in ordered {

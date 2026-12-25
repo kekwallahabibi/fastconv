@@ -2820,7 +2820,7 @@ pub(crate) struct CeltDecoder {
     start: usize,
     end: usize,
     rng: u32,
-    error: bool,
+    skip_plc: bool,
     last_pitch_index: usize,
     loss_count: usize,
     postfilter_period: usize,
@@ -2859,7 +2859,7 @@ impl CeltDecoder {
             start: 0,
             end: EFF_EBANDS,
             rng: 0,
-            error: false,
+            skip_plc: true,
             last_pitch_index: 0,
             loss_count: 0,
             postfilter_period: 0,
@@ -2882,7 +2882,7 @@ impl CeltDecoder {
 
     pub(crate) fn reset(&mut self) {
         self.rng = 0;
-        self.error = false;
+        self.skip_plc = true;
         self.last_pitch_index = 0;
         self.loss_count = 0;
         self.postfilter_period = 0;
@@ -2976,7 +2976,7 @@ impl CeltDecoder {
     fn decode_lost(&mut self, pcm: &mut [f32], n: usize, lm: usize) -> usize {
         let cc = self.channels;
         let stride = DECODE_BUFFER_SIZE + OVERLAP;
-        if self.loss_count >= 5 || self.start != 0 {
+        if self.loss_count >= 5 || self.start != 0 || self.skip_plc {
             let mut freq = [0.0_f32; 2 * MAX_FRAME_BINS];
             let mut x = [0.0_f32; 2 * MAX_FRAME_BINS];
             let mut band_e = [0.0_f32; 2 * NB_EBANDS];
@@ -3094,16 +3094,19 @@ impl CeltDecoder {
                     e1 += a * a;
                     e2 += b * b;
                 }
-                let mut decay = (e1.min(e2) / e2).sqrt();
+                let decay = (e1.min(e2) / e2).sqrt();
+                // Separate attenuation: fade*decay, decay^2*fade, ... per
+                // pitch period (libopus celt_decode_lost), never decay^2^k.
+                let mut atten = fade * decay;
                 let mut offset = MAX_PERIOD.saturating_sub(pitch_index);
-                let mut e = vec![0.0_f32; len + OVERLAP];
+                let mut e = vec![0.0_f32; len];
                 let mut s1 = 0.0_f32;
                 for slot in &mut e {
                     if offset >= MAX_PERIOD {
                         offset = offset.saturating_sub(pitch_index);
-                        decay *= decay;
+                        atten *= decay;
                     }
-                    *slot = decay * exc[offset] * fade;
+                    *slot = atten * exc[offset];
                     let orig = self.decode_mem[out_start + offset];
                     s1 += orig * orig;
                     offset += 1;
@@ -3115,11 +3118,11 @@ impl CeltDecoder {
                 celt_iir(
                     &mut e,
                     &self.lpc[c * LPC_ORDER..],
-                    len + OVERLAP,
+                    len,
                     LPC_ORDER,
                     &mut iir_mem,
                 );
-                let s2: f32 = e[..len + OVERLAP].iter().map(|v| v * v).sum();
+                let s2: f32 = e.iter().map(|v| v * v).sum();
                 if s1.partial_cmp(&(0.2_f32 * s2)) != Some(std::cmp::Ordering::Greater) {
                     e.fill(0.0);
                 } else if s1 < s2 {
@@ -3143,6 +3146,7 @@ impl CeltDecoder {
         }
         self.deemphasis(pcm, n);
         self.loss_count += 1;
+        self.skip_plc = true;
         n / self.downsample
     }
 
@@ -3181,6 +3185,11 @@ impl CeltDecoder {
         };
         if bytes.len() > MAX_FRAME_BYTES {
             return Err(Error::InvalidPacket("CELT frame exceeds 1275 bytes"));
+        }
+        // libopus celt_decode_with_ec: pitch PLC is only trusted after a
+        // decoded frame when the loss counter was already clear on entry.
+        if self.loss_count == 0 {
+            self.skip_plc = false;
         }
 
         let cc = self.channels;
@@ -3541,7 +3550,7 @@ impl CeltDecoder {
             return Err(Error::InvalidPacket("CELT decoder overran packet boundary"));
         }
         if dec.error() {
-            self.error = true;
+            return Err(Error::InvalidPacket("CELT range decoder error"));
         }
         Ok(out_frames)
     }
@@ -3797,6 +3806,9 @@ impl CeltEncoder {
                 }
             }
             self.consec_transient = 0;
+            self.prefilter_gain = 0.0;
+            self.prefilter_period = 0;
+            self.prefilter_tapset = 0;
             self.rng = enc.rng();
             return Ok(copy_len);
         }
@@ -4011,6 +4023,7 @@ impl CeltEncoder {
             &mut enc,
         );
 
+        let last_spread_decision = self.spread_decision;
         self.spread_decision = SPREAD_NORMAL;
         if enc.tell() + 4 <= total_bits {
             if short_blocks != 0 || self.complexity < 3 || nb_compressed_bytes < 10 * to_i32(c) {
@@ -4021,7 +4034,7 @@ impl CeltEncoder {
                 self.spread_decision = spreading_decision(
                     &x,
                     &mut self.tonal_average,
-                    self.spread_decision,
+                    last_spread_decision,
                     &mut self.hf_average,
                     &mut self.tapset_decision,
                     pf_on && short_blocks == 0,

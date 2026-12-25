@@ -9,6 +9,10 @@ use crate::{Error, Result};
 ///
 /// SILK-only and Hybrid packets return [`Error::Unsupported`].
 pub struct OpusDecoder {
+    /// Output gain, in Q8 dB. Applied to every decoded sample; 0 is unity.
+    /// Mirrors RFC 7845 §5.1 `OpusHead.output_gain`, set by
+    /// [`OpusHead::decoder`](crate::OpusHead::decoder).
+    pub gain_q8: i32,
     sample_rate: i32,
     channels: usize,
     celt: CeltDecoder,
@@ -27,6 +31,7 @@ impl OpusDecoder {
     pub fn new(rate: i32, channels: usize) -> Result<Self> {
         let celt = CeltDecoder::new(rate, channels)?;
         Ok(Self {
+            gain_q8: 0,
             sample_rate: rate,
             channels,
             celt,
@@ -119,6 +124,14 @@ impl OpusDecoder {
             written_frames += produced;
         }
 
+        if self.gain_q8 != 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let gain = (self.gain_q8 as f32 * 6.488_141e-4).exp2();
+            for s in &mut out[..written_frames * self.channels] {
+                *s *= gain;
+            }
+        }
+
         self.prev_mode = Some(mode);
         self.prev_bandwidth = Some(parsed.toc.bandwidth());
         self.prev_frame_samples_48k = frame_48k;
@@ -142,6 +155,16 @@ impl OpusDecoder {
         if out.len() < needed {
             return Err(Error::InvalidArgument("conceal output buffer too small"));
         }
-        self.celt.decode_frame(None, &mut out[..needed], frame_48k)
+        let produced = self
+            .celt
+            .decode_frame(None, &mut out[..needed], frame_48k)?;
+        if self.gain_q8 != 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let gain = (self.gain_q8 as f32 * 6.488_141e-4).exp2();
+            for s in &mut out[..produced * self.channels] {
+                *s *= gain;
+            }
+        }
+        Ok(produced)
     }
 }

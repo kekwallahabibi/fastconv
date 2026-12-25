@@ -161,6 +161,20 @@ impl OpusEncoder {
             _ => return Err(Error::InvalidArgument("unsupported Opus frame duration")),
         };
 
+        // Validate CBR capacity before mutating the delay line, so a failed
+        // call consumes no input and can be retried with a larger buffer.
+        if self.rate_control == RateControl::Cbr {
+            let target = (i64::from(self.bitrate_bps) * i64::try_from(frame_48k).unwrap_or(0)
+                + 4 * 48_000)
+                / (8 * 48_000);
+            let required = usize::try_from(target.clamp(2, 1275)).unwrap_or(1275);
+            if out.len() < 2 || out.len() - 1 < required {
+                return Err(Error::InvalidArgument(
+                    "output buffer too small for CBR Opus frame",
+                ));
+            }
+        }
+
         let delay_len = self.delay_buf.len();
         let delayed: Vec<f32> = if delay_len == 0 {
             input.to_vec()
@@ -200,17 +214,6 @@ impl OpusEncoder {
         }
 
         let max_payload = (out.len() - 1).min(MAX_PACKET_BYTES - 1).min(1275);
-        if self.rate_control == RateControl::Cbr {
-            let target = (i64::from(self.bitrate_bps) * i64::try_from(frame_48k).unwrap_or(0)
-                + 4 * 48_000)
-                / (8 * 48_000);
-            let required = usize::try_from(target.clamp(2, 1275)).unwrap_or(1275);
-            if out.len() - 1 < required {
-                return Err(Error::InvalidArgument(
-                    "output buffer too small for CBR Opus frame",
-                ));
-            }
-        }
         let config = bw_base + size_code;
         out[0] = (config << 3) | (u8::from(self.channels == 2) << 2);
 

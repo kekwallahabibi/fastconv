@@ -85,33 +85,20 @@ fn ncwrs_urow(n: usize, k: usize, u: &mut [u32]) -> u32 {
     let len = k + 2;
     u[0] = 0;
     u[1] = 1;
-    if n <= 6 {
-        for idx in 2..len {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                u[idx] = ((idx << 1) - 1) as u32;
-            }
+    // Build the row with repeated unext (the encoder icwrs construction):
+    // entries are U(n,k) mod 2^32 via wrapping additions only. The libopus
+    // division shortcut U_k=((2n-1)U_{k-1}-U_{k-2})/(k-1)+U_{k-2} needs the
+    // exact unbounded state -- in u64 it overflows once U(n,k) > 2^64
+    // (e.g. n=176,k=10), and truncating the state per step diverges from
+    // the encoder table because the division does not commute with mod 2^32.
+    for idx in 2..len {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            u[idx] = ((idx << 1) - 1) as u32;
         }
-        for _ in 2..n {
-            unext(&mut u[1..], k + 1, 1);
-        }
-    } else {
-        let n2m1 = u64::from(
-            #[allow(clippy::cast_possible_truncation)]
-            (((n << 1) - 1) as u32),
-        );
-        let mut um2 = 1_u64;
-        let mut um1 = n2m1;
-        u[2] = (n << 1) as u32 - 1;
-        for idx in 3..len {
-            let next = (n2m1 * um1 - um2) / ((idx - 1) as u64) + um2;
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                u[idx] = next as u32;
-            }
-            um2 = um1;
-            um1 = next;
-        }
+    }
+    for _ in 2..n {
+        unext(&mut u[1..], k + 1, 1);
     }
     u[k].wrapping_add(u[k + 1])
 }
@@ -631,5 +618,21 @@ mod tests {
             assert!(!dec.error());
         }
         Ok(())
+    }
+
+    #[test]
+    fn ncwrs_urow_wraps_mod_2pow32_like_libopus() {
+        // Exact U(n,k) exceeds 2^64 for these (n,k) (outside the allocator's
+        // nc<2^32 envelope, but ncwrs_urow must still not overflow/panic):
+        // the table is the encoder's (unext-built) row truncated mod 2^32.
+        let cases: &[(usize, usize, u32)] = &[
+            (176, 10, 3_761_887_744),
+            (48, 16, 3_158_355_968),
+            (16, 52, 41_925_632),
+        ];
+        for &(n, k, expected) in cases {
+            let mut u = [0_u32; 132];
+            assert_eq!(ncwrs_urow(n, k, &mut u[..k + 2]), expected, "n={n} k={k}");
+        }
     }
 }

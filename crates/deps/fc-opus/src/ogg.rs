@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use fc_ogg::reading::PacketReader;
 use fc_ogg::{PacketWriteEndInfo, PacketWriter};
 
-use crate::{Error, OpusHead, OpusTags, Result, packet};
+use crate::{Error, MAX_PACKET_BYTES, OpusHead, OpusTags, Result, packet};
 
 /// Default target body size in bytes before flushing an Ogg Opus audio page.
 const DEFAULT_PAGE_TARGET_BYTES: usize = 4096;
@@ -121,6 +121,12 @@ impl<R: Read> OggOpusReader<R> {
             let last_in_stream = pkt.last_in_stream();
             if last_in_stream {
                 self.eos = true;
+            }
+            // Muxers emit a zero-length segment on a bare EOS page; forwarding
+            // it would fail packet parsing downstream. Skip it (EOS above is
+            // still honored).
+            if pkt.data.is_empty() {
+                continue;
             }
             return Ok(Some(OggPacket {
                 page_granule: pkt.absgp_page().cast_signed(),
@@ -273,6 +279,9 @@ impl<W: Write> OggOpusWriter<W> {
         if self.finished {
             return Err(Error::EncodeFailed("Ogg Opus writer is already finished"));
         }
+        if data.is_empty() || data.len() > MAX_PACKET_BYTES {
+            return Err(Error::InvalidArgument("Opus packet length out of range"));
+        }
         let next_granule = self
             .granule
             .checked_add(i64::from(duration))
@@ -310,6 +319,8 @@ impl<W: Write> OggOpusWriter<W> {
         }
         self.flush_pending(true, 0)?;
         self.finished = true;
-        Ok(self.writer.into_inner())
+        let mut writer = self.writer.into_inner();
+        writer.flush().map_err(Error::Io)?;
+        Ok(writer)
     }
 }

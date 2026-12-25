@@ -41,7 +41,6 @@ use std::sync::mpsc;
 pub use decoder::OpusDecoder;
 pub use encoder::OpusEncoder;
 pub use ogg::{OggOpusReader, OggOpusWriter, OggPacket};
-pub use range_coder::{RangeDecoder, RangeEncoder};
 
 /// Re-export matching the old `fc-opus` public API surface.
 pub type Packets<'a, R> = ogg::Packets<'a, R>;
@@ -230,8 +229,17 @@ impl OpusHead {
             }
             let sc = data[19];
             let cc = data[20];
-            if sc == 0 || cc > sc {
+            let total_streams = u16::from(sc) + u16::from(cc);
+            if sc == 0 || cc > sc || total_streams > 255 {
                 return Err(Error::InvalidData("invalid OpusHead stream counts"));
+            }
+            if data[21..21 + usize::from(channel_count)]
+                .iter()
+                .any(|&b| b != 255 && u16::from(b) >= total_streams)
+            {
+                return Err(Error::InvalidData(
+                    "OpusHead channel mapping index out of range",
+                ));
             }
             let mut map = Vec::new();
             map.try_reserve_exact(usize::from(channel_count))
@@ -289,7 +297,9 @@ impl OpusHead {
                 "only mono/stereo mapping-family-0 Opus streams are supported",
             ));
         }
-        OpusDecoder::new(rate, usize::from(self.channel_count))
+        let mut decoder = OpusDecoder::new(rate, usize::from(self.channel_count))?;
+        decoder.gain_q8 = i32::from(self.output_gain);
+        Ok(decoder)
     }
 }
 
@@ -428,11 +438,18 @@ impl OpusTags {
 }
 
 /// RFC 7845 pre-skip and end-of-stream granule trimming helper.
+///
+/// Ported semantics from the replaced `opus-pure` Trim: the front skip is
+/// `pre_skip.div_ceil(ticks)` while the granule clamp floors
+/// `(granule - pre_skip_48k) / ticks`, which keeps the two identities equal;
+/// the clamp applies on every packet with a non-negative granule (not only
+/// EOS-flagged ones, which a bare-EOS final page would miss).
 pub struct Trim {
     channels: usize,
-    pre_skip_left: u64,
+    ticks: u64,
+    pre_skip_48k: u64,
+    skip_remaining: u64,
     emitted: u64,
-    rate: u64,
 }
 
 impl Trim {
@@ -445,7 +462,7 @@ impl Trim {
         if channels == 0 || channels > 2 {
             return Err(Error::InvalidArgument("Trim supports 1 or 2 channels"));
         }
-        let factor = match rate {
+        let ticks = match rate {
             48_000 => 1_u64,
             24_000 => 2,
             16_000 => 3,
@@ -453,39 +470,37 @@ impl Trim {
             8_000 => 6,
             _ => return Err(Error::InvalidArgument("unsupported Opus sample rate")),
         };
-        let pre_skip_scaled = u64::from(head.pre_skip) / factor;
+        let pre_skip_48k = u64::from(head.pre_skip);
         Ok(Self {
             channels,
-            pre_skip_left: pre_skip_scaled,
+            ticks,
+            pre_skip_48k,
+            skip_remaining: pre_skip_48k.div_ceil(ticks),
             emitted: 0,
-            rate: rate.cast_unsigned().into(),
         })
     }
 
     /// Returns the subslice of `block` to retain after pre-skip and EOS trimming.
     pub fn keep<'a>(&mut self, packet: &OggPacket, block: &'a [f32]) -> &'a [f32] {
-        let frames = (block.len() / self.channels) as u64;
-        let skip = self.pre_skip_left.min(frames);
-        self.pre_skip_left = self.pre_skip_left.saturating_sub(skip);
-        let mut start = skip;
-        let mut end = frames;
+        #[allow(clippy::cast_possible_truncation)]
+        let total = (block.len() / self.channels) as u64;
+        let start = self.skip_remaining.min(total);
+        self.skip_remaining -= start;
+        let mut end = total;
 
-        if packet.last_in_stream && packet.page_granule >= 0 {
-            let scaled_granule = if self.rate == 48_000 {
-                packet.page_granule.cast_unsigned()
-            } else {
-                (packet.page_granule.cast_unsigned() * self.rate) / 48_000
-            };
-            let allowed_total = scaled_granule.saturating_sub(self.emitted);
-            if allowed_total < end {
-                end = allowed_total;
-            }
+        if packet.page_granule >= 0 {
+            let playable = packet
+                .page_granule
+                .cast_unsigned()
+                .saturating_sub(self.pre_skip_48k)
+                / self.ticks;
+            end = start + playable.saturating_sub(self.emitted).min(end - start);
         }
-        self.emitted = self.emitted.saturating_add(frames);
+
+        self.emitted += end - start;
         if end <= start {
             return &[];
         }
-        start = start.min(end);
         let s = usize::try_from(start)
             .unwrap_or(usize::MAX)
             .saturating_mul(self.channels)

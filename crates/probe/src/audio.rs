@@ -694,7 +694,19 @@ fn opus_initial_offset(path: &Path) -> Option<u64> {
 fn opus_terminal_granule(reader: &mut fc_opus::OggOpusReader<File>) -> Option<u64> {
     let mut last = None;
     for packet in reader.packets() {
-        last = Some(packet.ok()?.page_granule);
+        // Probe stays tolerant by design: a read error or a non-CELT packet
+        // (fc-opus is CELT-only; decode returns a clean Unsupported) withholds
+        // the decoded-length claim instead of rejecting the file here.
+        let Ok(packet) = packet else {
+            return None;
+        };
+        let Ok(toc) = fc_opus::packet::toc(&packet.data) else {
+            return None;
+        };
+        if toc.mode() != fc_opus::packet::Mode::Celt {
+            return None;
+        }
+        last = Some(packet.page_granule);
     }
     let granule = last?;
     if granule < 0 {
@@ -713,6 +725,12 @@ fn probe_opus(path: &Path, file: File) -> Result<AudioStreamInfo, ProbeError> {
     let head = reader.head();
     let channels = NonZeroU16::new(u16::from(head.channel_count))
         .ok_or_else(|| invalid_audio(path, "Opus channel count must not be zero"))?;
+    if head.mapping_family != 0 || head.channel_count > 2 {
+        return Err(invalid_audio(
+            path,
+            "Ogg Opus stream is not mono/stereo mapping-family 0",
+        ));
+    }
     let pre_skip = u64::from(head.pre_skip);
     let serial = reader.serial();
     let terminal_granule = opus_terminal_granule(&mut reader);
@@ -3232,7 +3250,9 @@ mod tests {
         stream.extend(pages[0].iter().copied());
         stream.extend(pages[1].iter().copied());
         stream.extend(pages[2].iter().copied());
-        stream.extend_from_slice(&ogg_page_with(960, serial, 0, &[0_u8; 1]));
+        // 0x80 = TOC config 16 (CELT); the byte's content only needs to be a
+        // packet the CELT-only probe scan accepts on the way to the EOS page.
+        stream.extend_from_slice(&ogg_page_with(960, serial, 0, &[0x80_u8; 1]));
         for page in pages.iter().skip(3) {
             stream.extend(page.iter().copied());
         }

@@ -61,6 +61,7 @@ Options:
 
 Supported input formats:
   wav, flac, mp3, ogg (Vorbis, Opus, Ogg FLAC), opus, aac (ADTS), m4a (AAC/ALAC), alac, aiff
+  Opus input is CELT-only; other Opus modes are rejected.
   Video containers with an extractable audio track: mp4, mov, mkv, webm, avi, ts
   Output aliases: wave -> wav, oga -> ogg, aif/aifc -> aiff
   Lossless outputs: wav, flac, ogg (--codec flac), m4a (--codec alac), alac, aiff
