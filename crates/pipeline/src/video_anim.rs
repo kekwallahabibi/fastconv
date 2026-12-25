@@ -1804,7 +1804,7 @@ where
     F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
 {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    let mut decoder = zenwebp::WebPDecoder::new(&bytes)
+    let mut decoder = fc_webp::WebPDecoder::new(&bytes)
         .map_err(|err| decode_error(path, format!("WebP header is invalid: {err}")))?;
     decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX));
     let (width, height) = decoder.dimensions();
@@ -1845,7 +1845,7 @@ where
         loop {
             let ms = match decoder.read_frame(&mut buf) {
                 Ok(ms) => ms,
-                Err(err) if matches!(err.error(), zenwebp::DecodeError::NoMoreFrames) => break,
+                Err(err) if matches!(err.error(), fc_webp::DecodeError::NoMoreFrames) => break,
                 Err(err) => {
                     return Err(decode_error(
                         path,
@@ -3070,14 +3070,14 @@ fn prepare_frame(
     } else {
         let path = Path::new("webp-encoder");
         let layout = if job.info.channels == 4 {
-            zenwebp::PixelLayout::Rgba8
+            fc_webp::PixelLayout::Rgba8
         } else {
-            zenwebp::PixelLayout::Rgb8
+            fc_webp::PixelLayout::Rgb8
         };
-        let config = zenwebp::LossyConfig::new()
+        let config = fc_webp::LossyConfig::new()
             .with_quality(f32::from(quality.get()))
             .with_method(4);
-        let webp_bytes = zenwebp::EncodeRequest::lossy(
+        let webp_bytes = fc_webp::EncodeRequest::lossy(
             &config,
             &job.rgb,
             layout,
@@ -4710,10 +4710,10 @@ mod tests {
         drop(file);
 
         let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
-        let mut decoder = zenwebp::WebPDecoder::new(&bytes)
+        let mut decoder = fc_webp::WebPDecoder::new(&bytes)
             .map_err(|err| decode_error(&path, format!("{err}")))?;
         assert!(decoder.is_animated());
-        assert_eq!(decoder.loop_count(), zenwebp::decoder::LoopCount::Forever);
+        assert_eq!(decoder.loop_count(), fc_webp::decoder::LoopCount::Forever);
         assert_eq!(decoder.dimensions(), (5, 5));
         let mut count = 0_u32;
         let mut buf = vec![0_u8; decoder.output_buffer_size().unwrap_or(0)];
@@ -4723,7 +4723,7 @@ mod tests {
                     assert_eq!(ms, 100, "100 ms per frame");
                     count = count.saturating_add(1);
                 }
-                Err(err) if matches!(err.error(), zenwebp::DecodeError::NoMoreFrames) => break,
+                Err(err) if matches!(err.error(), fc_webp::DecodeError::NoMoreFrames) => break,
                 Err(err) => return Err(decode_error(&path, format!("{err}"))),
             }
         }
@@ -4970,11 +4970,11 @@ mod tests {
         )?;
         drop(file);
         let bytes = fs::read(&webp).map_err(|source| io_error(&webp, source))?;
-        let decoder = zenwebp::WebPDecoder::new(&bytes)
+        let decoder = fc_webp::WebPDecoder::new(&bytes)
             .map_err(|err| decode_error(&webp, format!("{err}")))?;
         assert_eq!(
             decoder.loop_count(),
-            zenwebp::decoder::LoopCount::Times(times)
+            fc_webp::decoder::LoopCount::Times(times)
         );
 
         let gif = dir.join("loop.gif");

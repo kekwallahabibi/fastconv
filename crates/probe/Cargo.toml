@@ -66,7 +66,7 @@ fc-jpeg-dec.workspace = true
 fc-avif-mux.workspace = true
 fc-jpeg-enc.workspace = true
 rav1e.workspace = true
-zenwebp.workspace = true
+fc-webp.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "fc-webp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-yuv.workspace = true
+
+[lints]
+workspace = true

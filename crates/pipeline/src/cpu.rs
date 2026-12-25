@@ -30,7 +30,7 @@ use jixel::{
     encode_image_gray, encode_image_gray_alpha, encode_image_with_alpha,
 };
 
-use zenwebp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
+use fc_webp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
 
 use crate::PipelineError;
 use crate::avif::{AvifEncodeRequest, encode_avif_into};
@@ -1338,7 +1338,7 @@ fn encode_webp_into(
         DecodedPixelFormat::Rgb8 => PixelLayout::Rgb8,
         DecodedPixelFormat::Rgba8 => PixelLayout::Rgba8,
     };
-    // Method 4 (Balanced) is zenwebp's default and the previous fastconv behaviour.
+    // Method 4 (Balanced) is fc-webp's default and the previous fastconv behaviour.
     let method = webp_method(level);
 
     let encode_res = match compression {
@@ -2560,7 +2560,7 @@ mod tests {
                 alpha_meta,
                 &mut lossless,
             )?;
-            let (decoded_rgba, w, h) = zenwebp::oneshot::decode_rgba(&lossless)?;
+            let (decoded_rgba, w, h) = fc_webp::oneshot::decode_rgba(&lossless)?;
             assert_eq!((w, h), (32, 24));
             assert_eq!(decoded_rgba, rgba, "lossless WebP at {level}");
 
@@ -2575,7 +2575,7 @@ mod tests {
                 opaque_meta,
                 &mut lossy,
             )?;
-            let (decoded_rgb, w, h) = zenwebp::oneshot::decode_rgb(&lossy)?;
+            let (decoded_rgb, w, h) = fc_webp::oneshot::decode_rgb(&lossy)?;
             assert_eq!((w, h), (32, 24));
             assert_eq!(decoded_rgb.len(), rgb.len());
             let diff: u64 = decoded_rgb

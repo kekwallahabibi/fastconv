@@ -1,0 +1,1270 @@
+//! VP8L lossless bitstream: decoding and encoding per RFC 9649 section 3.
+//!
+//! The decoder supports the full entropy layer (meta prefix groups,
+//! color cache, LZ77 backward references) and all four transforms.
+//! The encoder emits subtract-green plus a block predictor transform
+//! with a single prefix-code group and canonical Huffman codes built
+//! from measured symbol frequencies (length-limited via package-merge).
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "dimensions are bounded by the format (14-bit VP8 frames, 8-bit channels, masked shifts); each cast site operates on a validated range"
+)]
+use crate::{DecodeError, tables::DISTANCE_MAP};
+
+type Result<T> = std::result::Result<T, DecodeError>;
+
+fn invalid(msg: &'static str) -> DecodeError {
+    DecodeError::Invalid(msg.to_owned())
+}
+
+const fn low_byte(v: u32) -> u8 {
+    (v & 0xff) as u8
+}
+
+#[inline]
+fn shift_channel(px: u32, shift: u32) -> u32 {
+    (px >> shift) & 0xff
+}
+
+// ---------------------------------------------------------------------------
+// Bit reader / writer (least-significant-bit first within each byte).
+// ---------------------------------------------------------------------------
+
+pub(crate) struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_pos: u32,
+}
+
+impl<'a> BitReader<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            bit_pos: 0,
+        }
+    }
+
+    pub(crate) fn read_bit(&mut self) -> Result<u32> {
+        let byte = *self
+            .data
+            .get(self.byte_pos)
+            .ok_or_else(|| invalid("vp8l: unexpected end of stream"))?;
+        let bit = (u32::from(byte) >> self.bit_pos) & 1;
+        self.bit_pos += 1;
+        if self.bit_pos == 8 {
+            self.bit_pos = 0;
+            self.byte_pos += 1;
+        }
+        Ok(bit)
+    }
+
+    pub(crate) fn read_bits(&mut self, n: u32) -> Result<u32> {
+        let mut v = 0_u32;
+        for i in 0..n {
+            v |= self.read_bit()? << i;
+        }
+        Ok(v)
+    }
+}
+
+pub(crate) struct BitWriter {
+    data: Vec<u8>,
+    cur: u32,
+    nbits: u32,
+}
+
+impl BitWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        }
+    }
+
+    pub(crate) fn write_bit(&mut self, bit: u32) {
+        if bit != 0 {
+            self.cur |= 1 << self.nbits;
+        }
+        self.nbits += 1;
+        if self.nbits == 8 {
+            self.data.push(low_byte(self.cur));
+            self.cur = 0;
+            self.nbits = 0;
+        }
+    }
+
+    pub(crate) fn write_bits(&mut self, value: u32, n: u32) {
+        for i in 0..n {
+            self.write_bit((value >> i) & 1);
+        }
+    }
+
+    /// Write a canonical Huffman code, most-significant bit first.
+    pub(crate) fn write_code(&mut self, code: u32, len: u8) {
+        if len == 0 {
+            return;
+        }
+        for i in (0..u32::from(len)).rev() {
+            self.write_bit((code >> i) & 1);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.data.push(low_byte(self.cur));
+        }
+        self.data
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Huffman codes.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u32>,
+    single: Option<u32>,
+    empty: bool,
+}
+
+impl Huffman {
+    pub(crate) fn from_lengths(lengths: &[u8]) -> Result<Self> {
+        let mut counts = [0_u16; 16];
+        let mut kraft: u32 = 0;
+        let mut used: Vec<(u8, u32)> = Vec::new();
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 15 {
+                return Err(invalid("vp8l: huffman code length exceeds 15"));
+            }
+            if len > 0 {
+                counts[len as usize] = counts[len as usize].saturating_add(1);
+                kraft += 1_u32 << (15 - len);
+                used.push((len, u32::try_from(sym).unwrap_or(u32::MAX)));
+            }
+        }
+        if kraft > (1 << 15) {
+            return Err(invalid("vp8l: overfull huffman code"));
+        }
+        used.sort_unstable();
+        let symbols: Vec<u32> = used.iter().map(|&(_, s)| s).collect();
+        let single = if symbols.len() == 1 {
+            symbols.first().copied()
+        } else {
+            None
+        };
+        let empty = symbols.is_empty();
+        Ok(Self {
+            counts,
+            symbols,
+            single,
+            empty,
+        })
+    }
+
+    pub(crate) fn decode(&self, reader: &mut BitReader<'_>) -> Result<u32> {
+        if self.empty {
+            return Err(invalid("vp8l: empty huffman code used"));
+        }
+        if let Some(sym) = self.single {
+            return Ok(sym);
+        }
+        let mut code = 0_u32;
+        let mut first = 0_u32;
+        let mut index = 0_u16;
+        for len in 1..16_usize {
+            code = (code << 1) | reader.read_bit()?;
+            let cnt = u32::from(self.counts[len]);
+            if cnt > 0 && code >= first && code < first.saturating_add(cnt) {
+                let pos = usize::from(
+                    index.saturating_add(u16::try_from(code - first).unwrap_or(u16::MAX)),
+                );
+                return self
+                    .symbols
+                    .get(pos)
+                    .copied()
+                    .ok_or_else(|| invalid("vp8l: huffman index out of range"));
+            }
+            index = index.saturating_add(self.counts[len]);
+            first = (first + cnt) << 1;
+        }
+        Err(invalid("vp8l: invalid huffman codeword"))
+    }
+}
+
+fn canonical_codes(lengths: &[u8]) -> Vec<(u32, u8)> {
+    let mut order: Vec<(u8, u32)> = lengths
+        .iter()
+        .enumerate()
+        .filter_map(|(sym, &len)| {
+            if len > 0 {
+                Some((len, u32::try_from(sym).unwrap_or(0)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    order.sort_unstable();
+    let mut codes = vec![(0_u32, 0_u8); lengths.len()];
+    let mut code = 0_u32;
+    let mut prev_len = 0_u8;
+    for (len, sym) in order {
+        code <<= len - prev_len;
+        if let Some(slot) = codes.get_mut(sym as usize) {
+            *slot = (code, len);
+        }
+        code += 1;
+        prev_len = len;
+    }
+    codes
+}
+
+/// Length-limited code lengths from symbol frequencies via package-merge.
+pub(crate) fn code_lengths_from_freqs(freqs: &[u64], max_len: u8) -> Vec<u8> {
+    #[derive(Clone)]
+    struct Item {
+        weight: u64,
+        counts: Vec<u16>,
+    }
+
+    let mut lengths = vec![0_u8; freqs.len()];
+    let mut present: Vec<usize> = freqs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| if f > 0 { Some(i) } else { None })
+        .collect();
+    if present.is_empty() {
+        return lengths;
+    }
+    if present.len() == 1 {
+        if let Some(&sym) = present.first() {
+            lengths[sym] = 1;
+        }
+        return lengths;
+    }
+    present.sort_unstable_by(|&a, &b| freqs[a].cmp(&freqs[b]).then_with(|| a.cmp(&b)));
+    let n = present.len();
+    let leaves: Vec<Item> = present
+        .iter()
+        .enumerate()
+        .map(|(pos, &sym)| {
+            let mut counts = vec![0_u16; n];
+            counts[pos] = 1;
+            Item {
+                weight: freqs[sym],
+                counts,
+            }
+        })
+        .collect();
+    let mut cur: Vec<Item> = leaves.clone();
+    for _ in 1..max_len {
+        let mut packages: Vec<Item> = Vec::with_capacity(cur.len() / 2);
+        let mut i = 0_usize;
+        while i + 1 < cur.len() {
+            let a = &cur[i];
+            let b = &cur[i + 1];
+            let mut counts = vec![0_u16; n];
+            for (c, (&x, &y)) in counts.iter_mut().zip(a.counts.iter().zip(b.counts.iter())) {
+                *c = x.saturating_add(y);
+            }
+            packages.push(Item {
+                weight: a.weight.saturating_add(b.weight),
+                counts,
+            });
+            i += 2;
+        }
+        let mut merged: Vec<Item> = Vec::with_capacity(leaves.len() + packages.len());
+        let (mut li, mut pi) = (0_usize, 0_usize);
+        while li < leaves.len() || pi < packages.len() {
+            let take_leaf = match (leaves.get(li), packages.get(pi)) {
+                (Some(l), Some(p)) => l.weight <= p.weight,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_leaf {
+                if let Some(item) = leaves.get(li) {
+                    merged.push(item.clone());
+                }
+                li += 1;
+            } else {
+                if let Some(item) = packages.get(pi) {
+                    merged.push(item.clone());
+                }
+                pi += 1;
+            }
+        }
+        cur = merged;
+    }
+    let take = (2 * n - 2).min(cur.len());
+    let mut totals = vec![0_u16; n];
+    for item in cur.iter().take(take) {
+        for (t, &c) in totals.iter_mut().zip(item.counts.iter()) {
+            *t = t.saturating_add(c);
+        }
+    }
+    for (pos, &sym) in present.iter().enumerate() {
+        let len = totals.get(pos).copied().unwrap_or(0);
+        lengths[sym] = u8::try_from(len.min(u16::from(max_len))).unwrap_or(max_len);
+    }
+    lengths
+}
+
+// ---------------------------------------------------------------------------
+// Prefix-code length stream (simple / normal forms).
+// ---------------------------------------------------------------------------
+
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+
+fn read_prefix_code(reader: &mut BitReader<'_>, alphabet: usize) -> Result<Huffman> {
+    let mut lengths = vec![0_u8; alphabet];
+    if reader.read_bit()? == 1 {
+        // Simple code.
+        let num_symbols = reader.read_bit()? + 1;
+        let is_first_8bits = reader.read_bit()?;
+        let sym0 = reader.read_bits(1 + 7 * is_first_8bits)? as usize;
+        if let Some(slot) = lengths.get_mut(sym0) {
+            *slot = 1;
+        }
+        if num_symbols == 2 {
+            let sym1 = reader.read_bits(8)? as usize;
+            if let Some(slot) = lengths.get_mut(sym1) {
+                *slot = 1;
+            }
+        }
+        return Huffman::from_lengths(&lengths);
+    }
+    // Normal code.
+    let num_code_lengths = 4 + reader.read_bits(4)? as usize;
+    let mut cl_lengths = [0_u8; 19];
+    for &idx in CODE_LENGTH_ORDER.iter().take(num_code_lengths.min(19)) {
+        let v = reader.read_bits(3)?;
+        cl_lengths[idx] = low_byte(v);
+    }
+    let cl_huffman = Huffman::from_lengths(&cl_lengths)?;
+    let max_symbol = if reader.read_bit()? == 0 {
+        alphabet
+    } else {
+        let length_nbits = 2 + 2 * reader.read_bits(3)?;
+        let v = 2 + reader.read_bits(length_nbits)?;
+        let v = usize::try_from(v).unwrap_or(usize::MAX);
+        if v > alphabet {
+            return Err(invalid("vp8l: max_symbol exceeds alphabet"));
+        }
+        v
+    };
+    let mut prev_nonzero: u8 = 8;
+    let mut i = 0_usize;
+    // `max_symbol` bounds the number of code-length symbols read
+    // (repeat symbols count once), while expansion is bounded by
+    // the alphabet size.
+    let mut remaining = max_symbol;
+    while i < alphabet {
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        let sym = cl_huffman.decode(reader)?;
+        match sym {
+            0 => {
+                i += 1;
+            }
+            1..=15 => {
+                let v = low_byte(sym);
+                if let Some(slot) = lengths.get_mut(i) {
+                    *slot = v;
+                }
+                prev_nonzero = v;
+                i += 1;
+            }
+            16 => {
+                let repeat = 3 + reader.read_bits(2)? as usize;
+                if i + repeat > alphabet {
+                    return Err(invalid("vp8l: code-length repeat overruns alphabet"));
+                }
+                for slot in lengths.iter_mut().skip(i).take(repeat) {
+                    *slot = prev_nonzero;
+                }
+                i += repeat;
+            }
+            17 => {
+                let repeat = 3 + reader.read_bits(3)? as usize;
+                if i + repeat > alphabet {
+                    return Err(invalid("vp8l: zero streak overruns alphabet"));
+                }
+                i += repeat;
+            }
+            18 => {
+                let repeat = 11 + reader.read_bits(7)? as usize;
+                if i + repeat > alphabet {
+                    return Err(invalid("vp8l: zero streak overruns alphabet"));
+                }
+                i += repeat;
+            }
+            _ => return Err(invalid("vp8l: bad code-length symbol")),
+        }
+    }
+    Huffman::from_lengths(&lengths)
+}
+
+fn write_code_lengths(writer: &mut BitWriter, lengths: &[u8]) {
+    let used: Vec<usize> = lengths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &l)| if l > 0 { Some(i) } else { None })
+        .collect();
+    let simple_ok = used.len() <= 2 && used.iter().all(|&s| s <= 255);
+    if used.is_empty() {
+        // Empty code: emit the single-symbol code for symbol 0.
+        writer.write_bit(1);
+        writer.write_bit(0);
+        writer.write_bit(0);
+        writer.write_bit(0);
+        return;
+    }
+    if simple_ok {
+        writer.write_bit(1);
+        writer.write_bit(u32::try_from(used.len() - 1).unwrap_or(0));
+        let sym0 = used[0];
+        if sym0 <= 1 {
+            writer.write_bit(0);
+            writer.write_bits(u32::try_from(sym0).unwrap_or(0), 1);
+        } else {
+            writer.write_bit(1);
+            writer.write_bits(u32::try_from(sym0).unwrap_or(0), 8);
+        }
+        if used.len() == 2 {
+            writer.write_bits(u32::try_from(used[1]).unwrap_or(0), 8);
+        }
+        return;
+    }
+    // Normal code.
+    writer.write_bit(0);
+    writer.write_bits(15, 4); // 19 code-length entries follow
+    let mut cl_freqs = [0_u64; 19];
+    for &l in lengths {
+        if (l as usize) < 19 {
+            cl_freqs[l as usize] += 1;
+        }
+    }
+    let cl_lengths = code_lengths_from_freqs(&cl_freqs, 7);
+    for &idx in &CODE_LENGTH_ORDER {
+        writer.write_bits(u32::from(cl_lengths[idx]), 3);
+    }
+    let cl_codes = canonical_codes(&cl_lengths);
+    writer.write_bit(0); // full alphabet follows
+    let single = cl_freqs.iter().filter(|&&f| f > 0).count() == 1;
+    for &l in lengths {
+        if single {
+            break;
+        }
+        let (code, len) = cl_codes[l as usize];
+        writer.write_code(code, len);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Predictor arithmetic (per channel).
+// ---------------------------------------------------------------------------
+
+fn avg2_ch(a: u32, b: u32) -> u32 {
+    let mut out = 0_u32;
+    for shift in [24_u32, 16, 8, 0] {
+        let v = u32::midpoint(shift_channel(a, shift), shift_channel(b, shift));
+        out |= v << shift;
+    }
+    out
+}
+
+fn clamp_ch(v: i32) -> u32 {
+    u32::try_from(v.clamp(0, 255)).unwrap_or(0)
+}
+
+fn predict_pixel(mode: u32, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
+    match mode {
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => avg2_ch(avg2_ch(l, tr), t),
+        6 => avg2_ch(l, tl),
+        7 => avg2_ch(l, t),
+        8 => avg2_ch(tl, t),
+        9 => avg2_ch(t, tr),
+        10 => avg2_ch(avg2_ch(l, tl), avg2_ch(t, tr)),
+        11 => {
+            let mut p = [0_i32; 4];
+            let mut pl = 0_i32;
+            let mut pt = 0_i32;
+            for (k, shift) in [24_u32, 16, 8, 0].into_iter().enumerate() {
+                let est = shift_channel(l, shift) as i32 + shift_channel(t, shift) as i32
+                    - shift_channel(tl, shift) as i32;
+                p[k] = est;
+                pl += (est - shift_channel(l, shift) as i32).abs();
+                pt += (est - shift_channel(t, shift) as i32).abs();
+            }
+            let _ = p;
+            if pl < pt { l } else { t }
+        }
+        12 | 13 => {
+            let mut out = 0_u32;
+            for shift in [24_u32, 16, 8, 0] {
+                let lc = shift_channel(l, shift) as i32;
+                let tc = shift_channel(t, shift) as i32;
+                let tlc = shift_channel(tl, shift) as i32;
+                let v = if mode == 12 {
+                    (lc + tc - tlc).clamp(0, 255)
+                } else {
+                    let a = i32::midpoint(lc, tc);
+                    (a + (a - tlc) / 2).clamp(0, 255)
+                };
+                out |= clamp_ch(v) << shift;
+            }
+            out
+        }
+        _ => 0xff00_0000,
+    }
+}
+
+fn add_pixel(a: u32, b: u32) -> u32 {
+    let mut out = 0_u32;
+    for shift in [24_u32, 16, 8, 0] {
+        let v = (shift_channel(a, shift) + shift_channel(b, shift)) & 0xff;
+        out |= v << shift;
+    }
+    out
+}
+
+fn sub_pixel(a: u32, b: u32) -> u32 {
+    let mut out = 0_u32;
+    for shift in [24_u32, 16, 8, 0] {
+        let v = (shift_channel(a, shift) as i32 - shift_channel(b, shift) as i32) & 0xff;
+        out |= (v as u32) << shift;
+    }
+    out
+}
+
+/// Neighbour-aware prediction for pixel (x, y); `get` yields ARGB at
+/// scan-line coordinates. Border rules follow RFC 9649 section 3.5.1.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "pixel coordinates follow the RFC 9649 predictor notation"
+)]
+fn pixel_prediction<F: Fn(usize, usize) -> u32>(
+    mode: u32,
+    x: usize,
+    y: usize,
+    w: usize,
+    get: &F,
+) -> u32 {
+    if x == 0 && y == 0 {
+        return 0xff00_0000;
+    }
+    if y == 0 {
+        return get(x - 1, y);
+    }
+    if x == 0 {
+        return get(x, y - 1);
+    }
+    let l = get(x - 1, y);
+    let t = get(x, y - 1);
+    let tl = get(x - 1, y - 1);
+    let tr = if x + 1 >= w {
+        get(0, y)
+    } else {
+        get(x + 1, y - 1)
+    };
+    predict_pixel(mode, l, t, tl, tr)
+}
+
+// ---------------------------------------------------------------------------
+// Entropy-coded image data.
+// ---------------------------------------------------------------------------
+
+struct PrefixGroup {
+    green: Huffman,
+    red: Huffman,
+    blue: Huffman,
+    alpha: Huffman,
+    dist: Huffman,
+}
+
+fn prefix_value(prefix_code: u32, reader: &mut BitReader<'_>) -> Result<u32> {
+    if prefix_code < 4 {
+        return Ok(prefix_code + 1);
+    }
+    let extra_bits = (prefix_code - 2) >> 1;
+    let offset = (2 + (prefix_code & 1)) << extra_bits;
+    Ok(offset + reader.read_bits(extra_bits)? + 1)
+}
+
+fn distance_for_code(code: u32, width: usize) -> Result<usize> {
+    if code <= 120 {
+        let idx = (code.wrapping_sub(1)) as usize;
+        let (dx, dy) = *DISTANCE_MAP
+            .get(idx)
+            .ok_or_else(|| invalid("vp8l: distance code out of range"))?;
+        let dist = dx as isize + dy as isize * width as isize;
+        Ok(if dist < 1 { 1 } else { dist as usize })
+    } else {
+        Ok((code - 120) as usize)
+    }
+}
+
+fn check_budget(npixels: usize, limit: usize) -> Result<()> {
+    let bytes = npixels
+        .checked_mul(4)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?;
+    if bytes > limit {
+        return Err(DecodeError::LimitExceeded(
+            "vp8l: decoded image exceeds memory limit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "prefix-group, cache and LZ77 decode follow RFC 9649 section 3.7.2.3 in one pass"
+)]
+fn decode_image_data(
+    reader: &mut BitReader<'_>,
+    width: usize,
+    height: usize,
+    allow_meta: bool,
+    limit: usize,
+) -> Result<Vec<u32>> {
+    let npixels = width
+        .checked_mul(height)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?;
+    check_budget(npixels, limit)?;
+    // Color cache.
+    let (cache_bits, cache_size) = if reader.read_bit()? == 1 {
+        let bits = reader.read_bits(4)?;
+        if !(1..=11).contains(&bits) {
+            return Err(invalid("vp8l: invalid color cache size bits"));
+        }
+        (bits, 1_usize << bits)
+    } else {
+        (0, 0_usize)
+    };
+    let mut cache = vec![0_u32; cache_size];
+    // Meta prefix groups.
+    let mut entropy_image: Vec<u32> = Vec::new();
+    let mut entropy_w = 0_usize;
+    let mut prefix_bits = 0_u32;
+    let num_groups = if allow_meta && reader.read_bit()? == 1 {
+        prefix_bits = reader.read_bits(3)? + 2;
+        let pw = width.div_ceil(1_usize << prefix_bits);
+        let ph = height.div_ceil(1_usize << prefix_bits);
+        entropy_image = decode_image_data(reader, pw, ph, false, limit)?;
+        entropy_w = pw;
+        let max_meta = entropy_image
+            .iter()
+            .map(|&px| (px >> 8) & 0xffff)
+            .max()
+            .unwrap_or(0);
+        (max_meta as usize).saturating_add(1)
+    } else {
+        1
+    };
+    if num_groups > 65_538 {
+        return Err(invalid("vp8l: too many meta prefix groups"));
+    }
+    let mut groups: Vec<PrefixGroup> = Vec::new();
+    for _ in 0..num_groups {
+        groups.push(PrefixGroup {
+            green: read_prefix_code(reader, 256 + 24 + cache_size)?,
+            red: read_prefix_code(reader, 256)?,
+            blue: read_prefix_code(reader, 256)?,
+            alpha: read_prefix_code(reader, 256)?,
+            dist: read_prefix_code(reader, 40)?,
+        });
+    }
+    let mut pixels: Vec<u32> = Vec::with_capacity(npixels);
+    let mut idx = 0_usize;
+    while idx < npixels {
+        let group_idx = if entropy_image.is_empty() {
+            0
+        } else {
+            let x = idx % width.max(1);
+            let y = idx / width.max(1);
+            let pos = (y >> prefix_bits) * entropy_w + (x >> prefix_bits);
+            let px = entropy_image.get(pos).copied().unwrap_or(0);
+            ((px >> 8) & 0xffff) as usize
+        };
+        let group = groups
+            .get(group_idx)
+            .ok_or_else(|| invalid("vp8l: meta prefix group out of range"))?;
+        let sym = group.green.decode(reader)?;
+        if sym < 256 {
+            let r = group.red.decode(reader)?;
+            let b = group.blue.decode(reader)?;
+            let a = group.alpha.decode(reader)?;
+            let px = (a << 24) | (r << 16) | (sym << 8) | b;
+            pixels.push(px);
+            insert_cache(&mut cache, cache_bits, px);
+            idx += 1;
+        } else if sym < 280 {
+            let len_prefix = sym - 256;
+            let copy_len = prefix_value(len_prefix, reader)? as usize;
+            let dist_sym = group.dist.decode(reader)?;
+            let dist_code = prefix_value(dist_sym, reader)?;
+            let dist = distance_for_code(dist_code, width)?;
+            if dist == 0 || dist > idx {
+                return Err(invalid("vp8l: backward reference distance out of range"));
+            }
+            if copy_len == 0
+                || idx
+                    .checked_add(copy_len)
+                    .ok_or_else(|| invalid("vp8l: copy length overflow"))?
+                    > npixels
+            {
+                return Err(invalid("vp8l: backward reference overruns image"));
+            }
+            for _ in 0..copy_len {
+                let src_px = pixels[idx - dist];
+                pixels.push(src_px);
+                insert_cache(&mut cache, cache_bits, src_px);
+                idx += 1;
+            }
+        } else {
+            let cache_idx = (sym - 280) as usize;
+            let px = *cache
+                .get(cache_idx)
+                .ok_or_else(|| invalid("vp8l: color cache index out of range"))?;
+            pixels.push(px);
+            insert_cache(&mut cache, cache_bits, px);
+            idx += 1;
+        }
+    }
+    Ok(pixels)
+}
+
+fn insert_cache(cache: &mut [u32], cache_bits: u32, px: u32) {
+    if cache.is_empty() || cache_bits == 0 {
+        return;
+    }
+    let h = (px.wrapping_mul(0x1e35_a7bd) >> (32 - cache_bits)) as usize;
+    if let Some(slot) = cache.get_mut(h) {
+        *slot = px;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transforms.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct ColorElem {
+    green_to_red: i32,
+    green_to_blue: i32,
+    red_to_blue: i32,
+}
+
+enum Transform {
+    Predictor {
+        size_bits: u32,
+        modes: Vec<u8>,
+        tw: usize,
+        w: usize,
+        h: usize,
+    },
+    Color {
+        size_bits: u32,
+        elems: Vec<ColorElem>,
+        tw: usize,
+        w: usize,
+        h: usize,
+    },
+    SubtractGreen,
+    Indexing {
+        palette: Vec<u32>,
+        width_bits: u32,
+        w: usize,
+        h: usize,
+        orig_w: usize,
+    },
+}
+
+fn color_delta(t: i32, c: i32) -> i32 {
+    (t * c) >> 5
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    reason = "transform loops use the RFC 9649 scan-line x/y notation"
+)]
+fn apply_inverse_transforms(
+    mut pixels: Vec<u32>,
+    transforms: &[Transform],
+    orig_h: usize,
+) -> Vec<u32> {
+    for tr in transforms.iter().rev() {
+        match tr {
+            Transform::Predictor {
+                size_bits,
+                modes,
+                tw,
+                w,
+                h,
+            } => {
+                let (iw, ih) = (*w, *h);
+                let mut out = vec![0_u32; pixels.len()];
+                for y in 0..ih {
+                    for x in 0..iw {
+                        let i = y * iw + x;
+                        let block = (y >> size_bits) * tw + (x >> size_bits);
+                        let mode = u32::from(modes.get(block).copied().unwrap_or(0));
+                        let pred = pixel_prediction(mode, x, y, iw, &|gx, gy| out[gy * iw + gx]);
+                        out[i] = add_pixel(pixels[i], pred);
+                    }
+                }
+                pixels = out;
+            }
+            Transform::Color {
+                size_bits,
+                elems,
+                tw,
+                w,
+                h,
+            } => {
+                let (iw, ih) = (*w, *h);
+                for y in 0..ih {
+                    for x in 0..iw {
+                        let i = y * iw + x;
+                        let block = (y >> size_bits) * tw + (x >> size_bits);
+                        let Some(el) = elems.get(block).copied() else {
+                            continue;
+                        };
+                        let px = pixels[i];
+                        let g = shift_channel(px, 8) as i32;
+                        let gc = if g >= 128 { g - 256 } else { g };
+                        let r = shift_channel(px, 16) as i32;
+                        let b = shift_channel(px, 0) as i32;
+                        let nr = r + color_delta(el.green_to_red, gc);
+                        let nb = b + color_delta(el.green_to_blue, gc);
+                        let nrc = nr & 0xff;
+                        let nrc_signed = if nrc >= 128 { nrc - 256 } else { nrc };
+                        let nb2 = nb + color_delta(el.red_to_blue, nrc_signed);
+                        let a = shift_channel(px, 24);
+                        pixels[i] = (a << 24)
+                            | u32::from(low_byte(nr as u32)) << 16
+                            | (px & 0xff00)
+                            | u32::from(low_byte(nb2 as u32));
+                    }
+                }
+            }
+            Transform::SubtractGreen => {
+                for px in &mut pixels {
+                    let g = shift_channel(*px, 8);
+                    let r = (shift_channel(*px, 16) + g) & 0xff;
+                    let b = (shift_channel(*px, 0) + g) & 0xff;
+                    *px = (*px & 0xff00_ff00) | (r << 16) | (g << 8) | b;
+                }
+            }
+            Transform::Indexing {
+                palette,
+                width_bits,
+                w,
+                h,
+                orig_w: stage_w,
+            } => {
+                let per = 1_usize << width_bits;
+                let mut out: Vec<u32> = Vec::with_capacity(stage_w * orig_h);
+                for y in 0..*h {
+                    for bx in 0..*w {
+                        let bundled = pixels[y * *w + bx];
+                        let g = shift_channel(bundled, 8);
+                        for k in 0..per {
+                            if bx * per + k >= *stage_w {
+                                continue;
+                            }
+                            let sub_idx = ((g >> (k * *width_bits as usize))
+                                & ((1_u32 << *width_bits) - 1))
+                                as usize;
+                            out.push(palette.get(sub_idx).copied().unwrap_or(0));
+                        }
+                    }
+                }
+                // Bundled rows may pad the final row: trim/pad to orig dims.
+                out.truncate(stage_w * orig_h);
+                while out.len() < stage_w * orig_h {
+                    out.push(0);
+                }
+                pixels = out;
+            }
+        }
+    }
+    pixels
+}
+
+fn read_transforms(
+    reader: &mut BitReader<'_>,
+    width: usize,
+    height: usize,
+    limit: usize,
+) -> Result<(Vec<Transform>, usize, usize)> {
+    let mut transforms: Vec<Transform> = Vec::new();
+    let mut cur_w = width;
+    let cur_h = height;
+    let mut seen = [false; 4];
+    while reader.read_bit()? == 1 {
+        let tt = reader.read_bits(2)? as usize;
+        if tt > 3 || seen[tt] {
+            return Err(invalid("vp8l: duplicate or unknown transform"));
+        }
+        seen[tt] = true;
+        match tt {
+            0 => {
+                let size_bits = reader.read_bits(3)? + 2;
+                let tw = cur_w.div_ceil(1_usize << size_bits);
+                let th = cur_h.div_ceil(1_usize << size_bits);
+                let img = decode_image_data(reader, tw, th, false, limit)?;
+                let modes: Vec<u8> = img.iter().map(|&px| low_byte(px >> 8)).collect();
+                if modes.iter().any(|&m| m > 13) {
+                    return Err(invalid("vp8l: predictor mode out of range"));
+                }
+                transforms.push(Transform::Predictor {
+                    size_bits,
+                    modes,
+                    tw,
+                    w: cur_w,
+                    h: cur_h,
+                });
+            }
+            1 => {
+                let size_bits = reader.read_bits(3)? + 2;
+                let tw = cur_w.div_ceil(1_usize << size_bits);
+                let th = cur_h.div_ceil(1_usize << size_bits);
+                let img = decode_image_data(reader, tw, th, false, limit)?;
+                let elems: Vec<ColorElem> = img
+                    .iter()
+                    .map(|&px| {
+                        let as_i8 = |v: u32| -> i32 {
+                            let b = v as i32 & 0xff;
+                            if b >= 128 { b - 256 } else { b }
+                        };
+                        ColorElem {
+                            green_to_red: as_i8(px & 0xff),
+                            green_to_blue: as_i8((px >> 8) & 0xff),
+                            red_to_blue: as_i8((px >> 16) & 0xff),
+                        }
+                    })
+                    .collect();
+                transforms.push(Transform::Color {
+                    size_bits,
+                    elems,
+                    tw,
+                    w: cur_w,
+                    h: cur_h,
+                });
+            }
+            2 => transforms.push(Transform::SubtractGreen),
+            _ => {
+                let table_size = reader.read_bits(8)? as usize + 1;
+                let img = decode_image_data(reader, table_size, 1, false, limit)?;
+                let mut palette = Vec::with_capacity(table_size);
+                let mut prev = [0_u32; 4];
+                for &px in &img {
+                    let mut acc = 0_u32;
+                    for (k, shift) in [24_u32, 16, 8, 0].into_iter().enumerate() {
+                        prev[k] = (prev[k] + shift_channel(px, shift)) & 0xff;
+                        acc |= prev[k] << shift;
+                    }
+                    palette.push(acc);
+                }
+                let width_bits = match table_size {
+                    1..=2 => 3,
+                    3..=4 => 2,
+                    5..=16 => 1,
+                    _ => 0,
+                };
+                transforms.push(Transform::Indexing {
+                    palette,
+                    width_bits,
+                    w: cur_w.div_ceil(1_usize << width_bits),
+                    h: cur_h,
+                    orig_w: cur_w,
+                });
+                cur_w = cur_w.div_ceil(1_usize << width_bits);
+            }
+        }
+    }
+    Ok((transforms, cur_w, cur_h))
+}
+
+/// Parse the VP8L header (signature, size, alpha flag, version).
+pub(crate) fn parse_header(data: &[u8]) -> Result<(u32, u32, bool)> {
+    if data.len() < 5 || data[0] != 0x2f {
+        return Err(invalid("vp8l: bad signature"));
+    }
+    let mut reader = BitReader::new(&data[1..]);
+    let width = reader.read_bits(14)? + 1;
+    let height = reader.read_bits(14)? + 1;
+    let alpha_used = reader.read_bit()? == 1;
+    let version = reader.read_bits(3)?;
+    if version != 0 {
+        return Err(invalid("vp8l: unsupported version"));
+    }
+    Ok((width, height, alpha_used))
+}
+
+/// Decode a VP8L chunk payload (starting with the 0x2f signature byte).
+pub(crate) fn decode(data: &[u8], limit: usize) -> Result<(Vec<u32>, u32, u32, bool)> {
+    let (width, height, alpha_used) = parse_header(data)?;
+    let (w, h) = (width as usize, height as usize);
+    check_budget(
+        w.checked_mul(h)
+            .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?,
+        limit,
+    )?;
+    let mut reader = BitReader::new(&data[1..]);
+    let _ = reader.read_bits(14)?;
+    let _ = reader.read_bits(14)?;
+    let _ = reader.read_bits(1)?;
+    let _ = reader.read_bits(3)?;
+    let (transforms, cur_w, cur_h) = read_transforms(&mut reader, w, h, limit)?;
+    let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit)?;
+    let out = apply_inverse_transforms(pixels, &transforms, h);
+    Ok((out, width, height, alpha_used))
+}
+
+/// Decode a headerless VP8L stream (the ALPH-chunk alpha payload) at
+/// implicit dimensions. Returns the green channel per pixel, which the
+/// format defines as the alpha carrier.
+pub(crate) fn decode_alpha_stream(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut reader = BitReader::new(data);
+    // The stream carries the transform section (here always empty for
+    // conforming encoders) followed by entropy-coded image data.
+    let (transforms, cur_w, cur_h) = read_transforms(&mut reader, width, height, limit)?;
+    let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit)?;
+    let out = apply_inverse_transforms(pixels, &transforms, height);
+    Ok(out.iter().map(|&px| low_byte(px >> 8)).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Encoder.
+// ---------------------------------------------------------------------------
+
+struct PreparedCode {
+    codes: Vec<(u32, u8)>,
+    single: bool,
+}
+
+fn prepare(freqs: &[u64]) -> PreparedCode {
+    let lengths = code_lengths_from_freqs(freqs, 15);
+    let single = freqs.iter().filter(|&&f| f > 0).count() <= 1;
+    PreparedCode {
+        codes: canonical_codes(&lengths),
+        single,
+    }
+}
+
+fn channel_freqs(
+    pixels: &[u32],
+    alphabet_g: usize,
+) -> ([u64; 256], [u64; 256], [u64; 256], [u64; 256]) {
+    let mut fr = [0_u64; 256];
+    let mut fg = [0_u64; 256];
+    let mut fb = [0_u64; 256];
+    let mut fa = [0_u64; 256];
+    let _ = alphabet_g;
+    for &px in pixels {
+        fg[low_byte(px >> 8) as usize] += 1;
+        fr[low_byte(px >> 16) as usize] += 1;
+        fb[low_byte(px) as usize] += 1;
+        fa[low_byte(px >> 24) as usize] += 1;
+    }
+    (fr, fg, fb, fa)
+}
+
+fn write_prepared(writer: &mut BitWriter, prepared: &PreparedCode, sym: u8) {
+    if prepared.single {
+        return;
+    }
+    let (code, len) = prepared.codes[sym as usize];
+    writer.write_code(code, len);
+}
+
+fn write_entropy_group(writer: &mut BitWriter, pixels: &[u32], alphabet_g: usize) {
+    let (fr, fg, fb, fa) = channel_freqs(pixels, alphabet_g);
+    let mut fg_full = vec![0_u64; alphabet_g];
+    fg_full[..256].copy_from_slice(&fg);
+    let pg = prepare(&fg_full);
+    let pr = prepare(&fr);
+    let pb = prepare(&fb);
+    let pa = prepare(&fa);
+    // Write code lengths: G, R, B, A, dist(empty).
+    let lengths_of = |freqs: &[u64]| {
+        if freqs.iter().filter(|&&f| f > 0).count() <= 1 {
+            let mut l = vec![0_u8; freqs.len()];
+            if let Some(pos) = freqs.iter().position(|&f| f > 0) {
+                l[pos] = 1;
+            }
+            l
+        } else {
+            code_lengths_from_freqs(freqs, 15)
+        }
+    };
+    write_code_lengths(writer, &lengths_of(&fg_full));
+    write_code_lengths(writer, &lengths_of(&fr));
+    write_code_lengths(writer, &lengths_of(&fb));
+    write_code_lengths(writer, &lengths_of(&fa));
+    let mut dist_lengths = vec![0_u8; 40];
+    dist_lengths[0] = 1;
+    write_code_lengths(writer, &dist_lengths);
+    for &px in pixels {
+        write_prepared(writer, &pg, low_byte(px >> 8));
+        write_prepared(writer, &pr, low_byte(px >> 16));
+        write_prepared(writer, &pb, low_byte(px));
+        write_prepared(writer, &pa, low_byte(px >> 24));
+    }
+}
+
+fn signed_residual_cost(residual: u32) -> u64 {
+    let mut cost = 0_u64;
+    for shift in [24_u32, 16, 8, 0] {
+        let b = shift_channel(residual, shift) as i32;
+        let s = if b >= 128 { b - 256 } else { b };
+        cost += u64::from(s.unsigned_abs());
+    }
+    cost
+}
+
+/// Encode ARGB pixels as a VP8L stream (with signature and header).
+pub(crate) fn encode(
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    alpha_used: bool,
+    exhaustive_predictors: bool,
+) -> Vec<u8> {
+    let mut writer = BitWriter::new();
+    writer.data.push(0x2f);
+    writer.write_bits(u32::try_from(width.saturating_sub(1)).unwrap_or(0), 14);
+    writer.write_bits(u32::try_from(height.saturating_sub(1)).unwrap_or(0), 14);
+    writer.write_bit(u32::from(alpha_used));
+    writer.write_bits(0, 3);
+    encode_body(&mut writer, argb, width, height, exhaustive_predictors);
+    writer.finish()
+}
+
+/// Encode the headerless alpha stream carried by an ALPH chunk. Alpha
+/// values travel in the green channel of synthetic ARGB pixels.
+pub(crate) fn encode_alpha(alpha: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let argb: Vec<u32> = alpha
+        .iter()
+        .map(|&a| 0xff00_0000 | (u32::from(a) << 8))
+        .collect();
+    let mut writer = BitWriter::new();
+    // Transform section: no transforms. The entropy-coded image then
+    // follows the spatially-coded form (cache bit, meta-prefix bit,
+    // one prefix-code group), matching `decode_alpha_stream`.
+    writer.write_bit(0);
+    writer.write_bit(0);
+    writer.write_bit(0);
+    write_entropy_group(&mut writer, &argb, 280);
+    let _ = (width, height);
+    writer.finish()
+}
+
+fn write_entropy_group_no_meta(writer: &mut BitWriter, pixels: &[u32]) {
+    writer.write_bit(0); // no color cache
+    write_entropy_group(writer, pixels, 280);
+}
+
+fn encode_body(
+    writer: &mut BitWriter,
+    argb: &[u32],
+    width: usize,
+    height: usize,
+    exhaustive: bool,
+) {
+    // Forward subtract-green.
+    let mut stage: Vec<u32> = argb
+        .iter()
+        .map(|&px| {
+            let g = shift_channel(px, 8);
+            let r = (shift_channel(px, 16) + 256 - g) & 0xff;
+            let b = (shift_channel(px, 0) + 256 - g) & 0xff;
+            (px & 0xff00_ff00) | (r << 16) | (g << 8) | b
+        })
+        .collect();
+    // Forward predictor transform, 16x16 blocks.
+    let size_bits: u32 = 4;
+    let block = 1_usize << size_bits;
+    let tw = width.div_ceil(block);
+    let th = height.div_ceil(block);
+    let mut modes = vec![0_u8; tw * th];
+    let candidate_modes: &[u8] = if exhaustive {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    } else {
+        &[0, 1, 2, 7, 12, 13]
+    };
+    let source = stage.clone();
+    for by in 0..th {
+        for bx in 0..tw {
+            let mut best_mode = 0_u8;
+            let mut best_cost = u64::MAX;
+            for &mode in candidate_modes {
+                let mut cost = 0_u64;
+                for y in (by * block)..((by + 1) * block).min(height) {
+                    for x in (bx * block)..((bx + 1) * block).min(width) {
+                        let pred = pixel_prediction(u32::from(mode), x, y, width, &|gx, gy| {
+                            source[gy * width + gx]
+                        });
+                        cost = cost.saturating_add(signed_residual_cost(sub_pixel(
+                            source[y * width + x],
+                            pred,
+                        )));
+                    }
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_mode = mode;
+                }
+            }
+            modes[by * tw + bx] = best_mode;
+        }
+    }
+    // Residuals.
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let block_idx = (y >> size_bits) * tw + (x >> size_bits);
+            let mode = u32::from(modes[block_idx]);
+            let pred = pixel_prediction(mode, x, y, width, &|gx, gy| source[gy * width + gx]);
+            stage[i] = sub_pixel(source[i], pred);
+        }
+    }
+    // Stream: subtract-green transform, predictor transform, end.
+    writer.write_bit(1);
+    writer.write_bits(2, 2);
+    writer.write_bit(1);
+    writer.write_bits(0, 2);
+    writer.write_bits(size_bits - 2, 3);
+    let pred_pixels: Vec<u32> = modes
+        .iter()
+        .map(|&m| 0xff00_0000 | (u32::from(m) << 8))
+        .collect();
+    write_entropy_group_no_meta(writer, &pred_pixels);
+    writer.write_bit(0);
+    // Main image data: no cache, one prefix group.
+    writer.write_bit(0);
+    writer.write_bit(0);
+    write_entropy_group(writer, &stage, 280);
+}

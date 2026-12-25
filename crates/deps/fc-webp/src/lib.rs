@@ -1,0 +1,1384 @@
+//! WebP still and animated image coding from scratch: RIFF container
+//! (VP8X/ICCP/ANIM/ANMF/ALPH), VP8 lossy intra frames (RFC 6386), and
+//! VP8L lossless frames (RFC 9649 section 3), behind the small API
+//! surface fastconv uses: [`WebPDecoder`], [`oneshot`] decode helpers,
+//! and [`EncodeRequest`] with [`LossyConfig`]/[`LosslessConfig`].
+//!
+//! RGB conversion for lossy frames uses BT.601 limited-range through
+//! the `fc-yuv` leaf crate. All decoding is bounds-checked against a
+//! caller-settable memory limit (default 512 MiB of decoded pixels);
+//! malformed streams produce [`DecodeError`] values, never panics.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "dimensions are bounded by the format (14-bit VP8 frames, 8-bit channels, masked shifts); each cast site operates on a validated range"
+)]
+#![forbid(unsafe_code)]
+
+mod tables;
+mod vp8;
+mod vp8l;
+
+use std::fmt;
+use std::num::NonZeroU16;
+
+/// Default cap on decoded pixel storage, mirroring the pipeline's
+/// animation budget.
+pub const DEFAULT_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+
+/// Decoding failures. [`DecodeError::NoMoreFrames`] terminates an
+/// animated stream; the other variants describe malformed input or a
+/// frame that exceeds the memory limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// No further animated frames are available.
+    NoMoreFrames,
+    /// The bitstream or container is malformed.
+    Invalid(String),
+    /// Decoded pixels would exceed the configured memory limit.
+    LimitExceeded(String),
+}
+
+impl DecodeError {
+    /// Borrowed view of this error, mirroring the call-shape the
+    /// pipeline matches on (`err.error()`).
+    #[must_use]
+    pub fn error(&self) -> &Self {
+        self
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoMoreFrames => write!(f, "no more frames"),
+            Self::Invalid(msg) => write!(f, "invalid webp: {msg}"),
+            Self::LimitExceeded(msg) => write!(f, "webp memory limit exceeded: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+fn invalid(msg: &str) -> DecodeError {
+    DecodeError::Invalid(msg.to_owned())
+}
+
+/// Encoder failures (bad input geometry or buffer length).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// Caller supplied inconsistent dimensions or pixel data.
+    InvalidInput(String),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid webp encode request: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+fn encode_invalid(msg: String) -> EncodeError {
+    EncodeError::InvalidInput(msg)
+}
+
+/// Animation loop behaviour reported by [`WebPDecoder::loop_count`].
+pub mod decoder {
+    use std::num::NonZeroU16;
+
+    /// Number of times an animation repeats: forever, or a finite
+    /// count of additional plays.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LoopCount {
+        /// Loop indefinitely (ANIM loop count 0).
+        Forever,
+        /// Play the given number of times in total.
+        Times(NonZeroU16),
+    }
+}
+
+/// Packed pixel layout of encoder input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelLayout {
+    /// One byte per pixel (luma), replicated to RGB.
+    L8,
+    /// Luma plus alpha, two bytes per pixel.
+    La8,
+    /// Packed RGB, three bytes per pixel.
+    Rgb8,
+    /// Packed RGBA, four bytes per pixel.
+    Rgba8,
+}
+
+impl PixelLayout {
+    const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::L8 => 1,
+            Self::La8 => 2,
+            Self::Rgb8 => 3,
+            Self::Rgba8 => 4,
+        }
+    }
+
+    const fn has_alpha(self) -> bool {
+        matches!(self, Self::La8 | Self::Rgba8)
+    }
+}
+
+/// Lossy (VP8) encoder configuration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LossyConfig {
+    quality: f32,
+    method: u8,
+}
+
+impl LossyConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            quality: 75.0,
+            method: 4,
+        }
+    }
+
+    #[must_use]
+    pub fn with_quality(mut self, quality: f32) -> Self {
+        self.quality = quality;
+        self
+    }
+
+    #[must_use]
+    pub fn with_method(mut self, method: u8) -> Self {
+        self.method = method;
+        self
+    }
+}
+
+impl Default for LossyConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lossless (VP8L) encoder configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LosslessConfig {
+    method: u8,
+}
+
+impl LosslessConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { method: 4 }
+    }
+
+    #[must_use]
+    pub fn with_method(mut self, method: u8) -> Self {
+        self.method = method;
+        self
+    }
+}
+
+impl Default for LosslessConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum EncodeKind<'a> {
+    Lossy(&'a LossyConfig),
+    Lossless(&'a LosslessConfig),
+}
+
+/// A prepared still-image encode.
+pub struct EncodeRequest<'a> {
+    kind: EncodeKind<'a>,
+    pixels: &'a [u8],
+    layout: PixelLayout,
+    width: u32,
+    height: u32,
+}
+
+impl<'a> EncodeRequest<'a> {
+    #[must_use]
+    pub fn lossy(
+        config: &'a LossyConfig,
+        pixels: &'a [u8],
+        layout: PixelLayout,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            kind: EncodeKind::Lossy(config),
+            pixels,
+            layout,
+            width,
+            height,
+        }
+    }
+
+    #[must_use]
+    pub fn lossless(
+        config: &'a LosslessConfig,
+        pixels: &'a [u8],
+        layout: PixelLayout,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            kind: EncodeKind::Lossless(config),
+            pixels,
+            layout,
+            width,
+            height,
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] when dimensions are zero or exceed the
+    /// format limits, quality is non-finite, or the pixel buffer does
+    /// not match the layout geometry.
+    pub fn encode(self) -> Result<Vec<u8>, EncodeError> {
+        self.encode_inner()
+    }
+
+    /// Replace `output` with the encoded file bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError`] for the same invalid-input cases as
+    /// [`EncodeRequest::encode`].
+    pub fn encode_into(self, output: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let encoded = self.encode_inner()?;
+        output.clear();
+        output.extend_from_slice(&encoded);
+        Ok(())
+    }
+
+    fn encode_inner(self) -> Result<Vec<u8>, EncodeError> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if self.width == 0 || self.height == 0 {
+            return Err(encode_invalid("dimensions must be non-zero".to_owned()));
+        }
+        let expected = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(self.layout.bytes_per_pixel()))
+            .ok_or_else(|| encode_invalid("pixel buffer size overflow".to_owned()))?;
+        if self.pixels.len() != expected {
+            return Err(encode_invalid(format!(
+                "pixel buffer is {} bytes, expected {expected} for {}x{} {:?}",
+                self.pixels.len(),
+                self.width,
+                self.height,
+                self.layout
+            )));
+        }
+        match self.kind {
+            EncodeKind::Lossless(config) => {
+                encode_lossless(self.pixels, self.layout, w, h, config.method)
+            }
+            EncodeKind::Lossy(config) => encode_lossy(self.pixels, self.layout, w, h, *config),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Container writing helpers.
+// ---------------------------------------------------------------------------
+
+fn write_chunk(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&fourcc);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+fn wrap_riff(chunks: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chunks.len() + 12);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((chunks.len() + 4) as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(chunks);
+    out
+}
+
+fn to_argb(pixels: &[u8], layout: PixelLayout, npixels: usize) -> Vec<u32> {
+    let mut argb = Vec::with_capacity(npixels);
+    match layout {
+        PixelLayout::L8 => {
+            for &v in pixels {
+                let g = u32::from(v);
+                argb.push(0xff00_0000 | (g << 16) | (g << 8) | g);
+            }
+        }
+        PixelLayout::La8 => {
+            for pair in pixels.as_chunks::<2>().0 {
+                let g = u32::from(pair[0]);
+                let a = u32::from(pair[1]);
+                argb.push((a << 24) | (g << 16) | (g << 8) | g);
+            }
+        }
+        PixelLayout::Rgb8 => {
+            for trio in pixels.as_chunks::<3>().0 {
+                argb.push(
+                    0xff00_0000
+                        | (u32::from(trio[0]) << 16)
+                        | (u32::from(trio[1]) << 8)
+                        | u32::from(trio[2]),
+                );
+            }
+        }
+        PixelLayout::Rgba8 => {
+            for quad in pixels.as_chunks::<4>().0 {
+                argb.push(
+                    (u32::from(quad[3]) << 24)
+                        | (u32::from(quad[0]) << 16)
+                        | (u32::from(quad[1]) << 8)
+                        | u32::from(quad[2]),
+                );
+            }
+        }
+    }
+    argb
+}
+
+fn encode_lossless(
+    pixels: &[u8],
+    layout: PixelLayout,
+    w: usize,
+    h: usize,
+    method: u8,
+) -> Result<Vec<u8>, EncodeError> {
+    if w > 16384 || h > 16384 {
+        return Err(encode_invalid(
+            "lossless dimensions exceed 16384".to_owned(),
+        ));
+    }
+    let npixels = w * h;
+    let argb = to_argb(pixels, layout, npixels);
+    let alpha_used = argb.iter().any(|&px| (px >> 24) != 0xff);
+    let payload = vp8l::encode(&argb, w, h, alpha_used, method >= 4);
+    let mut chunks = Vec::new();
+    write_chunk(&mut chunks, *b"VP8L", &payload);
+    Ok(wrap_riff(&chunks))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "layout conversion and container assembly follow the still-image encode path"
+)]
+fn encode_lossy(
+    pixels: &[u8],
+    layout: PixelLayout,
+    w: usize,
+    h: usize,
+    config: LossyConfig,
+) -> Result<Vec<u8>, EncodeError> {
+    if w > 16383 || h > 16383 {
+        return Err(encode_invalid("lossy dimensions exceed 16383".to_owned()));
+    }
+    if !config.quality.is_finite() {
+        return Err(encode_invalid("quality must be finite".to_owned()));
+    }
+    let quality = config.quality.clamp(0.0, 100.0);
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let mut y_plane = vec![0_u8; w * h];
+    let mut u_plane = vec![0_u8; cw * ch];
+    let mut v_plane = vec![0_u8; cw * ch];
+    let mut image = fc_yuv::YuvPlanarImageMut {
+        y_plane: fc_yuv::BufferStoreMut::Borrowed(&mut y_plane),
+        y_stride: u32::try_from(w).unwrap_or(u32::MAX),
+        u_plane: fc_yuv::BufferStoreMut::Borrowed(&mut u_plane),
+        u_stride: u32::try_from(cw).unwrap_or(u32::MAX),
+        v_plane: fc_yuv::BufferStoreMut::Borrowed(&mut v_plane),
+        v_stride: u32::try_from(cw).unwrap_or(u32::MAX),
+        width: u32::try_from(w).unwrap_or(u32::MAX),
+        height: u32::try_from(h).unwrap_or(u32::MAX),
+    };
+    let convert = |image: &mut fc_yuv::YuvPlanarImageMut<'_>,
+                   src: &[u8],
+                   stride: usize,
+                   rgba: bool|
+     -> Result<(), EncodeError> {
+        let stride32 = u32::try_from(stride).unwrap_or(u32::MAX);
+        let res = if rgba {
+            fc_yuv::rgba_to_yuv420(
+                image,
+                src,
+                stride32,
+                fc_yuv::YuvRange::Limited,
+                fc_yuv::YuvStandardMatrix::Bt601,
+                fc_yuv::YuvConversionMode::Balanced,
+            )
+        } else {
+            fc_yuv::rgb_to_yuv420(
+                image,
+                src,
+                stride32,
+                fc_yuv::YuvRange::Limited,
+                fc_yuv::YuvStandardMatrix::Bt601,
+                fc_yuv::YuvConversionMode::Balanced,
+            )
+        };
+        res.map_err(|err| encode_invalid(format!("yuv conversion failed: {err}")))
+    };
+    match layout {
+        PixelLayout::Rgb8 => convert(&mut image, pixels, w * 3, false)?,
+        PixelLayout::Rgba8 => convert(&mut image, pixels, w * 4, true)?,
+        PixelLayout::L8 => {
+            let rgb: Vec<u8> = pixels.iter().flat_map(|&v| [v, v, v]).collect();
+            convert(&mut image, &rgb, w * 3, false)?;
+        }
+        PixelLayout::La8 => {
+            let rgba: Vec<u8> = pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|pair| [pair[0], pair[0], pair[0], pair[1]])
+                .collect();
+            convert(&mut image, &rgba, w * 4, true)?;
+        }
+    }
+    // Alpha plane, when any sample is not opaque.
+    let alpha_plane: Option<Vec<u8>> = if layout.has_alpha() {
+        let step = layout.bytes_per_pixel();
+        let alpha_off = step - 1;
+        let any_transparent = pixels
+            .iter()
+            .skip(alpha_off)
+            .step_by(step)
+            .any(|&a| a != 255);
+        if any_transparent {
+            Some(
+                pixels
+                    .iter()
+                    .skip(alpha_off)
+                    .step_by(step)
+                    .copied()
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let vp8_payload = vp8::encode_intra(&y_plane, &u_plane, &v_plane, w, h, quality, config.method);
+    let mut chunks = Vec::new();
+    if let Some(alpha) = &alpha_plane {
+        let mut vp8x = vec![0_u8; 10];
+        vp8x[0] = 0x10; // alpha flag
+        let wm1 = (w - 1) as u32;
+        let hm1 = (h - 1) as u32;
+        vp8x[4..7].copy_from_slice(&wm1.to_le_bytes()[..3]);
+        vp8x[7..10].copy_from_slice(&hm1.to_le_bytes()[..3]);
+        write_chunk(&mut chunks, *b"VP8X", &vp8x);
+        let mut alph = Vec::with_capacity(1 + 64);
+        alph.push(0x01); // filtering 0, preprocessing 0, compression 1 (VP8L)
+        alph.extend_from_slice(&vp8l::encode_alpha(alpha, w, h));
+        write_chunk(&mut chunks, *b"ALPH", &alph);
+    }
+    write_chunk(&mut chunks, *b"VP8 ", &vp8_payload);
+    Ok(wrap_riff(&chunks))
+}
+
+// ---------------------------------------------------------------------------
+// Container parsing.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Chunk<'a> {
+    fourcc: &'a [u8],
+    payload: &'a [u8],
+}
+
+fn chunks_of(data: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return Err(invalid("missing RIFF/WEBP header"));
+    }
+    let mut pos = 12_usize;
+    let mut chunks = Vec::new();
+    while pos + 8 <= data.len() {
+        let fourcc = &data[pos..pos + 4];
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
+        let start = pos + 8;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| invalid("chunk size overflow"))?;
+        if end > data.len() {
+            return Err(invalid("chunk extends past end of file"));
+        }
+        chunks.push(Chunk {
+            fourcc,
+            payload: &data[start..end],
+        });
+        pos = end + (size & 1);
+    }
+    if pos > data.len() && !(pos == data.len() + 1 && data.len().is_multiple_of(2)) {
+        // A final odd chunk may omit its pad byte at EOF in the wild;
+        // anything else is truncation.
+        if pos > data.len() + 1 {
+            return Err(invalid("chunk padding extends past end of file"));
+        }
+    }
+    Ok(chunks)
+}
+
+fn read24le(b: &[u8]) -> u32 {
+    u32::from(b.first().copied().unwrap_or(0))
+        | (u32::from(b.get(1).copied().unwrap_or(0)) << 8)
+        | (u32::from(b.get(2).copied().unwrap_or(0)) << 16)
+}
+
+#[derive(Clone, Copy)]
+struct FrameDesc {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    duration_ms: u32,
+    blend: bool,
+    dispose_to_background: bool,
+    payload_start: usize,
+    payload_end: usize,
+}
+
+enum Parsed {
+    Still {
+        width: u32,
+        height: u32,
+        has_alpha: bool,
+        alph: Option<(usize, usize)>, // payload range offset into file bytes (header byte included)
+        bitstream: (usize, usize, bool), // start, end, is_vp8l
+    },
+    Animated {
+        width: u32,
+        height: u32,
+        has_alpha: bool,
+        background_rgba: [u8; 4],
+        loop_count: decoder::LoopCount,
+        frames: Vec<FrameDesc>,
+    },
+}
+
+/// Streaming WebP decoder over an in-memory file.
+pub struct WebPDecoder<'a> {
+    data: &'a [u8],
+    parsed: Parsed,
+    memory_limit: usize,
+    canvas: Option<Vec<u8>>,
+    prev_rect: Option<(usize, usize, usize, usize)>,
+    prev_dispose_to_background: bool,
+    next_frame: usize,
+}
+
+impl<'a> WebPDecoder<'a> {
+    /// Parse a WebP file's container and report its canvas.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the RIFF container is malformed,
+    /// chunks are truncated or out of order, dimensions are zero or
+    /// exceed the memory limit, or an animated file has no frames.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "container walk mirrors the RFC 9649 chunk order (VP8X, ANIM, frames, still bitstream)"
+    )]
+    pub fn new(data: &'a [u8]) -> Result<Self, DecodeError> {
+        let chunks = chunks_of(data)?;
+        if chunks.is_empty() {
+            return Err(invalid("no chunks in webp file"));
+        }
+        // Offsets of each payload within `data` for later slicing.
+        let offset_of = |payload: &[u8]| -> usize {
+            // Payload slices borrowed from data: recover the offset via
+            // pointer arithmetic on the underlying buffer.
+            let base = data.as_ptr() as usize;
+            let ptr = payload.as_ptr() as usize;
+            ptr.saturating_sub(base)
+        };
+        let first = &chunks[0];
+        let mut vp8x: Option<(u8, u32, u32)> = None;
+        let mut idx = 0_usize;
+        if first.fourcc == b"VP8X" {
+            if first.payload.len() < 10 {
+                return Err(invalid("vp8x chunk too short"));
+            }
+            vp8x = Some((
+                first.payload[0],
+                read24le(&first.payload[4..7]) + 1,
+                read24le(&first.payload[7..10]) + 1,
+            ));
+            idx = 1;
+        }
+        let (x_flags, x_w, x_h) = vp8x.unwrap_or((0, 0, 0));
+        let animated = x_flags & 0x02 != 0;
+        let x_alpha = x_flags & 0x10 != 0;
+        if animated {
+            let mut background = [0_u8, 0, 0, 255];
+            let mut loop_count = decoder::LoopCount::Forever;
+            let mut frames: Vec<FrameDesc> = Vec::new();
+            let mut has_alpha = x_alpha;
+            for chunk in chunks.iter().skip(idx) {
+                match chunk.fourcc {
+                    b"ANIM" => {
+                        if chunk.payload.len() < 6 {
+                            return Err(invalid("anim chunk too short"));
+                        }
+                        // BGRA byte order in the file.
+                        background = [
+                            chunk.payload[2],
+                            chunk.payload[1],
+                            chunk.payload[0],
+                            chunk.payload[3],
+                        ];
+                        let loops = u16::from_le_bytes([chunk.payload[4], chunk.payload[5]]);
+                        loop_count = if loops == 0 {
+                            decoder::LoopCount::Forever
+                        } else {
+                            decoder::LoopCount::Times(
+                                NonZeroU16::new(loops).unwrap_or(NonZeroU16::MIN),
+                            )
+                        };
+                    }
+                    b"ANMF" => {
+                        if chunk.payload.len() < 16 {
+                            return Err(invalid("anmf chunk too short"));
+                        }
+                        let p = chunk.payload;
+                        let fx = read24le(&p[0..3]) as usize * 2;
+                        let fy = read24le(&p[3..6]) as usize * 2;
+                        let fw = read24le(&p[6..9]) as usize + 1;
+                        let fh = read24le(&p[9..12]) as usize + 1;
+                        let duration = read24le(&p[12..15]);
+                        let flags = p[15];
+                        if fx + fw > x_w as usize || fy + fh > x_h as usize {
+                            return Err(invalid("anmf frame exceeds canvas"));
+                        }
+                        // Inside the frame, an ALPH or VP8L alpha bit
+                        // marks the animation as carrying alpha.
+                        let inner_start = offset_of(&p[16..]);
+                        let inner_end = inner_start + p.len() - 16;
+                        if frame_has_alpha(&data[inner_start..inner_end]) {
+                            has_alpha = true;
+                        }
+                        frames.push(FrameDesc {
+                            x: fx,
+                            y: fy,
+                            w: fw,
+                            h: fh,
+                            duration_ms: duration,
+                            blend: flags & 0x02 == 0,
+                            dispose_to_background: flags & 0x01 != 0,
+                            payload_start: inner_start,
+                            payload_end: inner_end,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if frames.is_empty() {
+                return Err(invalid("animated webp has no frames"));
+            }
+            check_canvas(x_w, x_h, DEFAULT_MEMORY_LIMIT)?;
+            return Ok(Self {
+                data,
+                parsed: Parsed::Animated {
+                    width: x_w,
+                    height: x_h,
+                    has_alpha,
+                    background_rgba: background,
+                    loop_count,
+                    frames,
+                },
+                memory_limit: DEFAULT_MEMORY_LIMIT,
+                canvas: None,
+                prev_rect: None,
+                prev_dispose_to_background: true,
+                next_frame: 0,
+            });
+        }
+        // Still image.
+        let mut alph: Option<(usize, usize)> = None;
+        let mut bitstream: Option<(usize, usize, bool)> = None;
+        for chunk in chunks.iter().skip(idx) {
+            match chunk.fourcc {
+                b"ALPH" => {
+                    let start = offset_of(chunk.payload);
+                    alph = Some((start, start + chunk.payload.len()));
+                }
+                b"VP8 " => {
+                    let start = offset_of(chunk.payload);
+                    bitstream = Some((start, start + chunk.payload.len(), false));
+                }
+                b"VP8L" => {
+                    let start = offset_of(chunk.payload);
+                    bitstream = Some((start, start + chunk.payload.len(), true));
+                }
+                _ => {}
+            }
+        }
+        let (bs_start, bs_end, is_vp8l) =
+            bitstream.ok_or_else(|| invalid("no image bitstream chunk"))?;
+        let payload = &data[bs_start..bs_end];
+        let (width, height, stream_alpha) = if is_vp8l {
+            let (w, h, a) = vp8l::parse_header(payload)?;
+            (w, h, a)
+        } else {
+            let (w, h) = vp8::frame_dimensions(payload)?;
+            (w, h, false)
+        };
+        if x_w != 0 && (x_w != width || x_h != height) {
+            return Err(invalid("vp8x canvas size does not match bitstream size"));
+        }
+        let has_alpha = x_alpha || alph.is_some() || stream_alpha;
+        check_canvas(width, height, DEFAULT_MEMORY_LIMIT)?;
+        Ok(Self {
+            data,
+            parsed: Parsed::Still {
+                width,
+                height,
+                has_alpha,
+                alph,
+                bitstream: (bs_start, bs_end, is_vp8l),
+            },
+            memory_limit: DEFAULT_MEMORY_LIMIT,
+            canvas: None,
+            prev_rect: None,
+            prev_dispose_to_background: true,
+            next_frame: 0,
+        })
+    }
+
+    pub fn set_memory_limit(&mut self, limit: usize) {
+        self.memory_limit = limit;
+    }
+
+    #[must_use]
+    pub fn dimensions(&self) -> (u32, u32) {
+        match &self.parsed {
+            Parsed::Still { width, height, .. } | Parsed::Animated { width, height, .. } => {
+                (*width, *height)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_animated(&self) -> bool {
+        matches!(self.parsed, Parsed::Animated { .. })
+    }
+
+    #[must_use]
+    pub fn has_alpha(&self) -> bool {
+        match &self.parsed {
+            Parsed::Still { has_alpha, .. } | Parsed::Animated { has_alpha, .. } => *has_alpha,
+        }
+    }
+
+    #[must_use]
+    pub fn loop_count(&self) -> decoder::LoopCount {
+        match &self.parsed {
+            Parsed::Animated { loop_count, .. } => *loop_count,
+            Parsed::Still { .. } => decoder::LoopCount::Forever,
+        }
+    }
+
+    #[must_use]
+    pub fn output_buffer_size(&self) -> Option<usize> {
+        let (w, h) = self.dimensions();
+        let bpp = if self.has_alpha() { 4_usize } else { 3_usize };
+        (w as usize).checked_mul(h as usize)?.checked_mul(bpp)
+    }
+
+    fn frame_bytes(&self) -> Result<usize, DecodeError> {
+        let (w, h) = self.dimensions();
+        (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))
+    }
+
+    fn check_limit(&self) -> Result<(), DecodeError> {
+        if self.frame_bytes()? > self.memory_limit {
+            return Err(DecodeError::LimitExceeded(
+                "decoded canvas exceeds memory limit".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decode the still image (or first frame of an animation built
+    /// from whole-canvas frames) into the caller's buffer in the
+    /// decoder's native output layout (RGB, or RGBA with alpha).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when the bitstream is malformed, the
+    /// decoded canvas exceeds the memory limit, or `dst` is too small.
+    pub fn read_image(&mut self, dst: &mut [u8]) -> Result<(), DecodeError> {
+        if self.is_animated() {
+            let _ = self.read_frame(dst)?;
+            return Ok(());
+        }
+        self.check_limit()?;
+        let rgba = self.decode_still_rgba()?;
+        write_rgba_into(&rgba, dst, self.has_alpha())
+    }
+
+    /// Decode the next animated frame onto the canvas, copy the canvas
+    /// out in the native layout, and return its duration in ms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::NoMoreFrames`] at end of stream, and
+    /// other [`DecodeError`] values for malformed frames, memory-limit
+    /// violations, or a too-small `dst`.
+    pub fn read_frame(&mut self, dst: &mut [u8]) -> Result<u32, DecodeError> {
+        let Parsed::Animated {
+            width,
+            height,
+            has_alpha,
+            background_rgba,
+            frames,
+            ..
+        } = &self.parsed
+        else {
+            // Still image: behave like a one-frame animation.
+            self.read_image(dst)?;
+            return Ok(0);
+        };
+        let (canvas_w, canvas_h) = (*width as usize, *height as usize);
+        let frame_idx = self.next_frame;
+        let Some(frame) = frames.get(frame_idx).copied() else {
+            return Err(DecodeError::NoMoreFrames);
+        };
+        self.check_limit()?;
+        if self.canvas.is_none() {
+            let mut canvas = vec![0_u8; canvas_w * canvas_h * 4];
+            for px in canvas.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(background_rgba);
+            }
+            self.canvas = Some(canvas);
+            self.prev_dispose_to_background = true;
+        }
+        // Apply the previous frame's disposal.
+        if self.prev_dispose_to_background
+            && let Some((rx, ry, rw, rh)) = self.prev_rect
+        {
+            let canvas = self
+                .canvas
+                .as_mut()
+                .ok_or_else(|| invalid("canvas missing"))?;
+            fill_rect(canvas, canvas_w, rx, ry, rw, rh, *background_rgba);
+        }
+        let frame_rgba = self.decode_frame_rgba(&frame)?;
+        {
+            let canvas = self
+                .canvas
+                .as_mut()
+                .ok_or_else(|| invalid("canvas missing"))?;
+            if frame.blend {
+                blend_rect(
+                    canvas,
+                    canvas_w,
+                    frame.x,
+                    frame.y,
+                    frame.w,
+                    frame.h,
+                    &frame_rgba,
+                );
+            } else {
+                overwrite_rect(
+                    canvas,
+                    canvas_w,
+                    frame.x,
+                    frame.y,
+                    frame.w,
+                    frame.h,
+                    &frame_rgba,
+                );
+            }
+        }
+        self.prev_rect = Some((frame.x, frame.y, frame.w, frame.h));
+        self.prev_dispose_to_background = frame.dispose_to_background;
+        self.next_frame += 1;
+        let canvas = self
+            .canvas
+            .as_ref()
+            .ok_or_else(|| invalid("canvas missing"))?
+            .clone();
+        write_rgba_into(&canvas, dst, *has_alpha)?;
+        let _ = canvas_h;
+        Ok(frame.duration_ms)
+    }
+
+    fn decode_still_yuv(&self) -> Result<Yuv420Planes, DecodeError> {
+        let Parsed::Still { bitstream, .. } = &self.parsed else {
+            return Err(invalid("not a still image"));
+        };
+        let (bs_start, bs_end, is_vp8l) = *bitstream;
+        if is_vp8l {
+            return Err(invalid("lossless frame has no yuv planes"));
+        }
+        let payload = self
+            .data
+            .get(bs_start..bs_end)
+            .ok_or_else(|| invalid("bitstream range out of bounds"))?;
+        let yuv = vp8::decode_intra(payload, self.memory_limit)?;
+        let (w, h) = (yuv.width as u32, yuv.height as u32);
+        Ok((yuv.y, yuv.u, yuv.v, w, h))
+    }
+
+    fn decode_still_rgba(&self) -> Result<Vec<u8>, DecodeError> {
+        let Parsed::Still {
+            width,
+            height,
+            alph,
+            bitstream,
+            ..
+        } = &self.parsed
+        else {
+            return Err(invalid("not a still image"));
+        };
+        let (bs_start, bs_end, is_vp8l) = *bitstream;
+        let payload = self
+            .data
+            .get(bs_start..bs_end)
+            .ok_or_else(|| invalid("bitstream range out of bounds"))?;
+        if is_vp8l {
+            let (pixels, w, h, _) = vp8l::decode(payload, self.memory_limit)?;
+            let mut rgba = Vec::with_capacity(pixels.len() * 4);
+            for px in pixels {
+                rgba.push(((px >> 16) & 0xff) as u8);
+                rgba.push(((px >> 8) & 0xff) as u8);
+                rgba.push((px & 0xff) as u8);
+                rgba.push(((px >> 24) & 0xff) as u8);
+            }
+            let _ = (w, h);
+            return Ok(rgba);
+        }
+        let yuv = vp8::decode_intra(payload, self.memory_limit)?;
+        let mut rgba = yuv_to_rgba(&yuv)?;
+        if let Some((a_start, a_end)) = alph {
+            let alpha_data = self
+                .data
+                .get(*a_start..*a_end)
+                .ok_or_else(|| invalid("alpha range out of bounds"))?;
+            let alpha = decode_alpha_chunk(
+                alpha_data,
+                *width as usize,
+                *height as usize,
+                self.memory_limit,
+            )?;
+            for (px, &a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha.iter()) {
+                px[3] = a;
+            }
+        }
+        Ok(rgba)
+    }
+
+    fn decode_frame_rgba(&self, frame: &FrameDesc) -> Result<Vec<u8>, DecodeError> {
+        let inner = self
+            .data
+            .get(frame.payload_start..frame.payload_end)
+            .ok_or_else(|| invalid("frame range out of bounds"))?;
+        decode_subchunks_rgba(inner, frame.w, frame.h, self.memory_limit)
+    }
+}
+
+fn check_canvas(w: u32, h: u32, limit: usize) -> Result<(), DecodeError> {
+    if w == 0 || h == 0 {
+        return Err(invalid("zero canvas dimension"));
+    }
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
+    if pixels > u32::MAX as usize {
+        return Err(invalid("canvas pixel count exceeds u32 range"));
+    }
+    if pixels
+        .checked_mul(4)
+        .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?
+        > limit
+    {
+        return Err(DecodeError::LimitExceeded(
+            "decoded canvas exceeds memory limit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn frame_has_alpha(inner: &[u8]) -> bool {
+    let mut pos = 0_usize;
+    while pos + 8 <= inner.len() {
+        let fourcc = &inner[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            inner[pos + 4],
+            inner[pos + 5],
+            inner[pos + 6],
+            inner[pos + 7],
+        ]) as usize;
+        let start = pos + 8;
+        let end = start.saturating_add(size);
+        if end > inner.len() {
+            return false;
+        }
+        if fourcc == b"ALPH" {
+            return true;
+        }
+        if fourcc == b"VP8L"
+            && let Ok((_, _, alpha)) = vp8l::parse_header(&inner[start..end])
+            && alpha
+        {
+            return true;
+        }
+        pos = end + (size & 1);
+    }
+    false
+}
+
+fn subchunk_list(inner: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
+    let mut pos = 0_usize;
+    let mut out = Vec::new();
+    while pos + 8 <= inner.len() {
+        let size = u32::from_le_bytes([
+            inner[pos + 4],
+            inner[pos + 5],
+            inner[pos + 6],
+            inner[pos + 7],
+        ]) as usize;
+        let start = pos + 8;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| invalid("subchunk size overflow"))?;
+        if end > inner.len() {
+            return Err(invalid("subchunk extends past frame"));
+        }
+        out.push(Chunk {
+            fourcc: &inner[pos..pos + 4],
+            payload: &inner[start..end],
+        });
+        pos = end + (size & 1);
+    }
+    Ok(out)
+}
+
+fn decode_subchunks_rgba(
+    inner: &[u8],
+    w: usize,
+    h: usize,
+    limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let mut alph: Option<&[u8]> = None;
+    let mut rgba: Option<Vec<u8>> = None;
+    for chunk in subchunk_list(inner)? {
+        match chunk.fourcc {
+            b"ALPH" => alph = Some(chunk.payload),
+            b"VP8L" => {
+                let (pixels, _, _, _) = vp8l::decode(chunk.payload, limit)?;
+                if pixels.len() != w * h {
+                    return Err(invalid("vp8l frame size does not match anmf size"));
+                }
+                let mut out = Vec::with_capacity(pixels.len() * 4);
+                for px in pixels {
+                    out.push(((px >> 16) & 0xff) as u8);
+                    out.push(((px >> 8) & 0xff) as u8);
+                    out.push((px & 0xff) as u8);
+                    out.push(((px >> 24) & 0xff) as u8);
+                }
+                rgba = Some(out);
+            }
+            b"VP8 " => {
+                let yuv = vp8::decode_intra(chunk.payload, limit)?;
+                let mut out = yuv_to_rgba(&yuv)?;
+                if let Some(alpha_data) = alph {
+                    let alpha = decode_alpha_chunk(alpha_data, w, h, limit)?;
+                    for (px, &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(alpha.iter()) {
+                        px[3] = a;
+                    }
+                }
+                rgba = Some(out);
+            }
+            _ => {}
+        }
+    }
+    rgba.ok_or_else(|| invalid("frame has no bitstream subchunk"))
+}
+
+/// Decode an ALPH chunk payload (header byte + alpha bitstream) into
+/// per-pixel alpha values with the signalled filter inverted.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "alpha filter geometry follows the RFC 9649 figure 11 A/B/C/X notation"
+)]
+fn decode_alpha_chunk(
+    payload: &[u8],
+    w: usize,
+    h: usize,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, DecodeError> {
+    let Some((&header, rest)) = payload.split_first() else {
+        return Err(invalid("empty alpha chunk"));
+    };
+    let filter = (header >> 2) & 0x3;
+    let compression = header & 0x3;
+    let raw = match compression {
+        0 => rest.to_vec(),
+        1 => vp8l::decode_alpha_stream(rest, w, h, limit)?,
+        _ => return Err(invalid("unknown alpha compression method")),
+    };
+    if raw.len() != w * h {
+        return Err(invalid("alpha plane size mismatch"));
+    }
+    if filter == 0 {
+        return Ok(raw);
+    }
+    let mut out = raw;
+    for y in 0..h {
+        for x in 0..w {
+            let pred: i32 = if x == 0 && y == 0 {
+                0
+            } else if x == 0 {
+                i32::from(out[(y - 1) * w])
+            } else if y == 0 {
+                i32::from(out[y * w + x - 1])
+            } else {
+                let a = i32::from(out[y * w + x - 1]);
+                let b = i32::from(out[(y - 1) * w + x]);
+                let c = i32::from(out[(y - 1) * w + x - 1]);
+                match filter {
+                    1 => a,
+                    2 => b,
+                    _ => (a + b - c).clamp(0, 255),
+                }
+            };
+            let idx = y * w + x;
+            let v = (pred + i32::from(out[idx])) % 256;
+            out[idx] = u8::try_from(v).unwrap_or(0);
+        }
+    }
+    Ok(out)
+}
+
+use vp8::DecodedYuv;
+
+fn yuv_to_rgba(yuv: &DecodedYuv) -> Result<Vec<u8>, DecodeError> {
+    let (w, h) = (yuv.width, yuv.height);
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let mut rgba = vec![0_u8; w * h * 4];
+    let image = fc_yuv::YuvPlanarImage {
+        y_plane: &yuv.y,
+        y_stride: u32::try_from(w).unwrap_or(u32::MAX),
+        u_plane: &yuv.u,
+        u_stride: u32::try_from(cw).unwrap_or(u32::MAX),
+        v_plane: &yuv.v,
+        v_stride: u32::try_from(cw).unwrap_or(u32::MAX),
+        width: u32::try_from(w).unwrap_or(u32::MAX),
+        height: u32::try_from(h).unwrap_or(u32::MAX),
+    };
+    fc_yuv::yuv420_to_rgba(
+        &image,
+        &mut rgba,
+        u32::try_from(w * 4).unwrap_or(u32::MAX),
+        fc_yuv::YuvRange::Limited,
+        fc_yuv::YuvStandardMatrix::Bt601,
+    )
+    .map_err(|err| invalid(&format!("yuv to rgb conversion failed: {err}")))?;
+    let _ = ch;
+    Ok(rgba)
+}
+
+fn write_rgba_into(rgba: &[u8], dst: &mut [u8], with_alpha: bool) -> Result<(), DecodeError> {
+    if with_alpha {
+        if dst.len() < rgba.len() {
+            return Err(invalid("destination buffer too small"));
+        }
+        dst[..rgba.len()].copy_from_slice(rgba);
+        return Ok(());
+    }
+    let npixels = rgba.len() / 4;
+    let need = npixels
+        .checked_mul(3)
+        .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+    if dst.len() < need {
+        return Err(invalid("destination buffer too small"));
+    }
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        dst[i * 3..i * 3 + 3].copy_from_slice(&px[..3]);
+    }
+    Ok(())
+}
+
+fn fill_rect(
+    canvas: &mut [u8],
+    canvas_w: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    rgba: [u8; 4],
+) {
+    for row in 0..h {
+        let start = ((y + row) * canvas_w + x) * 4;
+        if let Some(slice) = canvas.get_mut(start..start + w * 4) {
+            for px in slice.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&rgba);
+            }
+        }
+    }
+}
+
+fn overwrite_rect(
+    canvas: &mut [u8],
+    canvas_w: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    src: &[u8],
+) {
+    for row in 0..h {
+        let dstart = ((y + row) * canvas_w + x) * 4;
+        let sstart = row * w * 4;
+        if let (Some(d), Some(s)) = (
+            canvas.get_mut(dstart..dstart + w * 4),
+            src.get(sstart..sstart + w * 4),
+        ) {
+            d.copy_from_slice(s);
+        }
+    }
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    reason = "canvas rectangle coordinates follow the RFC 9649 canvas assembly notation"
+)]
+fn blend_rect(
+    canvas: &mut [u8],
+    canvas_w: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    src: &[u8],
+) {
+    for row in 0..h {
+        for col in 0..w {
+            let di = (((y + row) * canvas_w) + x + col) * 4;
+            let si = (row * w + col) * 4;
+            let (Some(d), Some(s)) = (canvas.get_mut(di..di + 4), src.get(si..si + 4)) else {
+                continue;
+            };
+            let blended = blend_pixel([s[0], s[1], s[2], s[3]], [d[0], d[1], d[2], d[3]]);
+            d.copy_from_slice(&blended);
+        }
+    }
+}
+
+fn blend_pixel(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let sa = u32::from(src[3]);
+    let da = u32::from(dst[3]);
+    let denom = sa * 255 + da * (255 - sa);
+    if denom == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a_out = ((denom + 127) / 255).min(255);
+    let mut out = [0_u8; 4];
+    out[3] = u8::try_from(a_out).unwrap_or(255);
+    for c in 0..3 {
+        let num = u32::from(src[c]) * sa * 255 + u32::from(dst[c]) * da * (255 - sa);
+        let v = (num + denom / 2) / denom;
+        out[c] = u8::try_from(v.min(255)).unwrap_or(255);
+    }
+    out
+}
+
+/// Packed YUV 4:2:0 planes plus dimensions returned by
+/// [`oneshot::decode_yuv420`].
+pub type Yuv420Planes = (Vec<u8>, Vec<u8>, Vec<u8>, u32, u32);
+
+/// One-shot decode helpers.
+pub mod oneshot {
+    use super::{DecodeError, WebPDecoder};
+
+    /// Decode to packed RGB8. Returns `(pixels, width, height)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when `data` is not a decodable WebP file.
+    pub fn decode_rgb(data: &[u8]) -> Result<(Vec<u8>, u32, u32), DecodeError> {
+        let rgba = decode_rgba_inner(data)?;
+        let (w, h) = (rgba.1, rgba.2);
+        let mut rgb = Vec::with_capacity(rgba.0.len() / 4 * 3);
+        for px in rgba.0.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        Ok((rgb, w, h))
+    }
+
+    /// Decode to packed RGBA8. Returns `(pixels, width, height)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] when `data` is not a decodable WebP file.
+    pub fn decode_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32), DecodeError> {
+        decode_rgba_inner(data)
+    }
+
+    /// Decode a still lossy frame to packed YUV 4:2:0 planes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] for animated or lossless input and for
+    /// malformed bitstreams.
+    pub fn decode_yuv420(data: &[u8]) -> Result<super::Yuv420Planes, DecodeError> {
+        let decoder = WebPDecoder::new(data)?;
+        if decoder.is_animated() {
+            return Err(DecodeError::Invalid(
+                "animated webp has no single yuv frame".to_owned(),
+            ));
+        }
+        decoder.decode_still_yuv()
+    }
+
+    fn decode_rgba_inner(data: &[u8]) -> Result<(Vec<u8>, u32, u32), DecodeError> {
+        let mut decoder = WebPDecoder::new(data)?;
+        let (w, h) = decoder.dimensions();
+        if decoder.is_animated() {
+            let need = decoder
+                .output_buffer_size()
+                .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+            let mut native = vec![0_u8; need];
+            let _ = decoder.read_frame(&mut native)?;
+            if decoder.has_alpha() {
+                return Ok((native, w, h));
+            }
+            let mut rgba = Vec::with_capacity(native.len() / 3 * 4);
+            for px in native.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            return Ok((rgba, w, h));
+        }
+        decoder.read_image_rgba()
+    }
+}
+
+impl WebPDecoder<'_> {
+    fn read_image_rgba(&mut self) -> Result<(Vec<u8>, u32, u32), DecodeError> {
+        self.check_limit()?;
+        let rgba = self.decode_still_rgba()?;
+        let (w, h) = self.dimensions();
+        Ok((rgba, w, h))
+    }
+}

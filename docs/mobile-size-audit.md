@@ -17,10 +17,14 @@ Profiles (`Cargo.toml`):
 | Profile | Settings |
 | :-- | :-- |
 | `release` | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true` |
-| `release-mobile` | inherits `release`; `opt-level = "s"` globally, with all **25** hot-codec packages pinned back to `opt-level = 3` via `[profile.release-mobile.package.*]` overrides: image resize/YUV/JPEG/PNG/zlib/WebP (`fc-resize`, `fc-yuv`, `fc-jpeg-dec`, `fc-jpeg-enc`, `png`, `fdeflate`, `flate2`, `zlib-rs`, `zenwebp`), AV1/AVIF (`rav1d-safe`, `rav1e`), HEIC (`heifer`, `heifer-hevc-dec`, `heifer-hevc-enc`), H.264/H.265/VP9 (`rusty_h264`, `rusty_h264-decoder`, `rusty_h264-encoder`, `rusty_h265`, `rusty_vp9`), and audio Opus/AAC/MP3/FLAC/Vorbis/Symphonia (`opus-pure`, `fc-aac`, `rusty_mp3`, `fc-flac`, `vorbis-enc`, `symphonia`) |
+| `release-mobile` | inherits `release`; `opt-level = "s"` globally, with all **25** hot-codec packages pinned back to `opt-level = 3` via `[profile.release-mobile.package.*]` overrides: image resize/YUV/JPEG/PNG/zlib/WebP (`fc-resize`, `fc-yuv`, `fc-jpeg-dec`, `fc-jpeg-enc`, `png`, `fdeflate`, `flate2`, `zlib-rs`, `fc-webp`), AV1/AVIF (`rav1d-safe`, `rav1e`), HEIC (`heifer`, `heifer-hevc-dec`, `heifer-hevc-enc`), H.264/H.265/VP9 (`rusty_h264`, `rusty_h264-decoder`, `rusty_h264-encoder`, `rusty_h265`, `rusty_vp9`), and audio Opus/AAC/MP3/FLAC/Vorbis/Symphonia (`opus-pure`, `fc-aac`, `rusty_mp3`, `fc-flac`, `vorbis-enc`, `symphonia`) |
 
 > The size tables below were measured with `vorbis-enc 0.1.1`. The in-tree
 > `fc-vorbis` replacement keeps the same `release-mobile` profile override, but
+> these sizes have not been re-measured with it.
+>
+> The size tables were also measured with `zenwebp 0.4.6`. The in-tree
+> `fc-webp` replacement keeps the same `release-mobile` profile override, but
 > these sizes have not been re-measured with it.
 
 Exact build commands (one at a time; `--no-default-features` means `core-only`):

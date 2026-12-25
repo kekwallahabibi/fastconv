@@ -421,7 +421,7 @@ fn decode_webp_slice_into(
     pixel_buf: &mut Vec<u8>,
 ) -> Result<DecodedFrameMeta, PipelineError> {
     let mut decoder =
-        zenwebp::WebPDecoder::new(file_bytes).map_err(|err| PipelineError::DecodeFailed {
+        fc_webp::WebPDecoder::new(file_bytes).map_err(|err| PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: err.to_string(),
         })?;

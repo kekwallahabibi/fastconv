@@ -106,7 +106,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.zlib-rs]
 opt-level = 3
-[profile.release-mobile.package.zenwebp]
+[profile.release-mobile.package.fc-webp]
 opt-level = 3
 [profile.release-mobile.package.rav1d-safe]
 opt-level = 3

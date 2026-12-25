@@ -3724,16 +3724,16 @@ mod tests {
         let len = usize::try_from(width * height).unwrap_or(0) * bpp;
         let pixels = vec![180_u8; len];
         let layout = if with_alpha {
-            zenwebp::PixelLayout::Rgba8
+            fc_webp::PixelLayout::Rgba8
         } else {
-            zenwebp::PixelLayout::Rgb8
+            fc_webp::PixelLayout::Rgb8
         };
         let encoded = if lossless {
-            let config = zenwebp::LosslessConfig::new();
-            zenwebp::EncodeRequest::lossless(&config, &pixels, layout, width, height).encode()
+            let config = fc_webp::LosslessConfig::new();
+            fc_webp::EncodeRequest::lossless(&config, &pixels, layout, width, height).encode()
         } else {
-            let config = zenwebp::LossyConfig::new().with_quality(80.0);
-            zenwebp::EncodeRequest::lossy(&config, &pixels, layout, width, height).encode()
+            let config = fc_webp::LossyConfig::new().with_quality(80.0);
+            fc_webp::EncodeRequest::lossy(&config, &pixels, layout, width, height).encode()
         }
         .map_err(|err| ProbeError::InvalidImage {
             path: path.to_path_buf(),

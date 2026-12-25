@@ -1810,7 +1810,7 @@ fn validate_single_webp_pair(
     let (src_rgb, src_w, src_h) = src_format.decode_to_rgb8(src_path)?;
     let webp_data = fs::read(webp_path)
         .map_err(|err| format!("failed to read WebP '{}': {err}", webp_path.display()))?;
-    let (webp_rgb, webp_w, webp_h) = zenwebp::oneshot::decode_rgb(&webp_data)
+    let (webp_rgb, webp_w, webp_h) = fc_webp::oneshot::decode_rgb(&webp_data)
         .map_err(|err| format!("invalid WebP output '{}': {err}", webp_path.display()))?;
 
     let (exact_pixel_match, psnr_db) = check_dimensions_and_quality(
@@ -2275,7 +2275,7 @@ fn decode_image_to_rgb8_via_ffmpeg(
 fn decode_webp_to_rgb8(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let bytes =
         fs::read(path).map_err(|err| format!("failed to read WebP '{}': {err}", path.display()))?;
-    let mut decoder = zenwebp::WebPDecoder::new(&bytes)
+    let mut decoder = fc_webp::WebPDecoder::new(&bytes)
         .map_err(|err| format!("invalid WebP '{}': {err}", path.display()))?;
     let (w, h) = decoder.dimensions();
     let buf_len = decoder
@@ -3192,6 +3192,7 @@ mod tests {
         PeakMemory, SimdLevel, WorkloadUnit,
     };
     use fc_jpeg_enc::{ColorType as JpegColorType, Encoder as JpegEncoder};
+    use fc_webp::{EncodeRequest, LossyConfig, PixelLayout};
     use std::env;
     use std::fs::{self, File};
     use std::io::BufWriter;
@@ -3199,7 +3200,6 @@ mod tests {
     use std::path::Path;
     use std::process;
     use std::time::Duration;
-    use zenwebp::{EncodeRequest, LossyConfig, PixelLayout};
 
     fn encode_rgb_webp(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
         let config = LossyConfig::new().with_quality(80.0).with_method(4);
@@ -3495,7 +3495,7 @@ VmRSS:\t   42000 kB
         let fastconv_metrics = BenchmarkMetrics::new(
             "image_batch_4k_png_to_webp",
             MediaKind::Image,
-            "fastconv (zenwebp q=80)",
+            "fastconv (fc-webp q=80)",
             BenchmarkSample {
                 duration: Duration::from_millis(2_500),
                 input_bytes: input,
