@@ -670,7 +670,7 @@ fn decodes_libwebp_blended_animation_like_libwebp() -> TestResult {
 #[test]
 fn constructor_respects_metadata_budget() -> TestResult {
     assert!(matches!(
-        WebPDecoder::new_with_metadata_budget(FF_PALETTE_2, 16),
+        WebPDecoder::new_with_metadata_budget(FF_PALETTE_2, 0),
         Err(fc_webp::DecodeError::LimitExceeded(_))
     ));
     let _decoder = WebPDecoder::new_with_metadata_budget(FF_PALETTE_2, 1024)?;

@@ -248,32 +248,31 @@ pub(crate) fn decode_source_image_from_file(
     )
     .unwrap_or(0);
     let reserve_hint = file_len.min(MAX_FILE_RESERVE_BYTES).saturating_add(1);
-    if input_format == ImageInputFormat::Webp
-        && file_len > 0
-        && file_bytes.capacity() > reserve_hint
-    {
-        // Do not let retained capacity from a much larger earlier input
-        // poison this file's shared-budget admission: dropping the empty
-        // buffer here is copy-free and forces a fresh allocation sized for
-        // the current file.
-        *file_bytes = Vec::new();
-    }
+    // The previous output buffer is not needed while reading the next WebP
+    // input; release it so actual input growth cannot coexist with retained
+    // output and exceed the shared cap before admission runs.
     if input_format == ImageInputFormat::Webp {
-        // The previous output buffer is not needed while reading the next
-        // WebP input; release it so actual input growth cannot coexist with
-        // retained output and exceed the shared cap before admission runs.
         *pixel_buf = Vec::new();
     }
+    if input_format == ImageInputFormat::Webp && file_bytes.capacity() != reserve_hint {
+        // Replace retained input storage with a fresh allocation sized from
+        // the current file instead of letting Vec growth double the old
+        // capacity (which would also skew shared-budget admission).
+        *file_bytes = Vec::new();
+    }
     if file_bytes.capacity() < reserve_hint {
-        file_bytes
-            .try_reserve(reserve_hint - file_bytes.len())
-            .map_err(|_| PipelineError::Io {
-                path: source.to_path_buf(),
-                source: io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("cannot reserve {reserve_hint} bytes for input image"),
-                ),
-            })?;
+        let reserved = if input_format == ImageInputFormat::Webp {
+            file_bytes.try_reserve_exact(reserve_hint - file_bytes.len())
+        } else {
+            file_bytes.try_reserve(reserve_hint - file_bytes.len())
+        };
+        reserved.map_err(|_| PipelineError::Io {
+            path: source.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("cannot reserve {reserve_hint} bytes for input image"),
+            ),
+        })?;
     }
     let read_limit = u64::try_from(MAX_FD_IMAGE_BYTES)
         .unwrap_or(u64::MAX)
@@ -341,9 +340,35 @@ pub(crate) fn decode_source_image_from_file(
                     let old_input_cap = file_bytes.capacity();
                     let compacted_len = file_bytes.len();
                     let mut output_cap = pixel_buf.capacity();
+                    let mut copy_peak = old_input_cap
+                        .checked_add(compacted_len)
+                        .and_then(|n| n.checked_add(output_cap));
+                    if copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
+                        && output_cap > 0
+                    {
+                        // The output buffer is not needed during input
+                        // compaction; release it and recompute the peak
+                        // before rejecting.
+                        let without_output = old_input_cap.checked_add(compacted_len);
+                        if without_output.is_some_and(|peak| peak <= fc_webp::DEFAULT_MEMORY_LIMIT)
+                        {
+                            *pixel_buf = Vec::new();
+                            output_cap = 0;
+                            copy_peak = without_output;
+                        }
+                    }
+                    if copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT) {
+                        return Err(first_err);
+                    }
+                    // Check the preview index against the caller buffers that
+                    // are live right now (old input + retained output).
+                    let preview_budget = fc_webp::DEFAULT_MEMORY_LIMIT
+                        .saturating_sub(old_input_cap.saturating_add(output_cap));
                     let compacted_fits = {
-                        let Ok(mut preview) = fc_webp::WebPDecoder::new(file_bytes.as_slice())
-                        else {
+                        let Ok(mut preview) = fc_webp::WebPDecoder::new_with_metadata_budget(
+                            file_bytes.as_slice(),
+                            preview_budget,
+                        ) else {
                             return Err(first_err);
                         };
                         if preview.is_animated() {
@@ -365,26 +390,7 @@ pub(crate) fn decode_source_image_from_file(
                             false
                         }
                     };
-                    let mut copy_peak = old_input_cap
-                        .checked_add(compacted_len)
-                        .and_then(|n| n.checked_add(output_cap));
-                    if copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
-                        && output_cap > 0
-                    {
-                        // The output buffer is not needed during input
-                        // compaction; release it and recompute the peak
-                        // before rejecting.
-                        let without_output = old_input_cap.checked_add(compacted_len);
-                        if without_output.is_some_and(|peak| peak <= fc_webp::DEFAULT_MEMORY_LIMIT)
-                        {
-                            *pixel_buf = Vec::new();
-                            output_cap = 0;
-                            copy_peak = without_output;
-                        }
-                    }
-                    if !compacted_fits
-                        || copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
-                    {
+                    if !compacted_fits {
                         return Err(first_err);
                     }
                     // Keep the default memory limit here: this path runs in the
