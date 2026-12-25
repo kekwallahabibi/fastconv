@@ -306,7 +306,7 @@
 
 ## 11. Review-to-Rule Capture (`R-PROC-01`)
 
-### `R-PROC-01`: Every confirmed `$babysit` issue becomes a durable rule
-- **Rule:** Whenever an issue is confirmed at any stage of `$babysit` (self-review/OCR, CodeRabbit, CI, merge conflict, or a post-merge regression), fold it back into this file before handback: extend the matching `R-*` section with the failure mode and its concrete prevention, or add a new rule/section when none fits, and update the Quick Lookup table if the rule covers a new path or subsystem. Cite the PR in its **Provenance** line. Only genuinely non-generalizable style nits may be left out, and then they are listed as deliberately ignored in the PR report with a one-sentence reason.
-- **Prevents:** The same defect being re-litigated in every later PR because a reviewer caught it once but the lesson lived only in a closed thread.
-- **Provenance:** Operator directive (2026-12-20) after PR #112; complements `R-BUILD-05` review hygiene.
+### `R-PROC-01`: Encode lessons in structure first (`no-prose`)
+- **Rule:** Whenever an issue is confirmed at any stage of `$babysit` (self-review/OCR, CodeRabbit, CI, merge conflict, or a post-merge regression), **prefer structure over prose**: in order, try (1) a type invariant / narrow enum, (2) a focused regression test or external-oracle check, (3) a `clippy` / `xtask verify` check, or (4) a concise scoped line in `fastconv-rules.json` (followed by `agent-config-sync push`). Only add or extend prose in `RULES.md` when the defect cannot be enforced mechanically, update the Quick Lookup table if a new path is covered, cite the PR in **Provenance**, and prune superseded prose whenever a rule is automated. Only genuinely non-generalizable style nits may be left out (list them as deliberately ignored in the PR report with a one-sentence reason).
+- **Prevents:** The same defect recurring across PRs *and* bloated prose catalogs that agents skim or miss instead of obeying mechanical checks.
+- **Provenance:** Operator directive (2026-12-20) after PR #112; tightened (2026-12-25) with `pstack` `encode-lessons-in-structure` / `no-prose` principles; complements `R-BUILD-05` review hygiene.

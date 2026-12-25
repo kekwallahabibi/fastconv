@@ -47,6 +47,9 @@ fn cmd_verify(root: &Path) -> Result<(), String> {
     println!("==> check no ffmpeg/ffprobe in crates/");
     check_no_ffmpeg_in_crates(&root.join("crates"))?;
 
+    println!("==> check #[allow(unsafe_code)] attributes include reason = \"...\"");
+    check_unsafe_allow_reasons(root)?;
+
     println!("==> check licenses (AGPL-3.0-compatible or permissive)");
     check_licenses(root)?;
 
@@ -341,6 +344,275 @@ fn char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
         Some(&b) if b != b'\n' && b != b'\'' && bytes.get(i + 2) == Some(&b'\'') => Some(3),
         _ => None,
     }
+}
+
+fn check_unsafe_allow_reasons(root: &Path) -> Result<(), String> {
+    let mut violations = Vec::new();
+    for rel in ["crates", "apps/linux-cosmic/src", "xtask/src"] {
+        let base = root.join(rel);
+        if !base.exists() {
+            continue;
+        }
+        let mut stack = vec![base];
+        while let Some(dir) = stack.pop() {
+            let entries = fs::read_dir(&dir)
+                .map_err(|err| format!("failed to read '{}': {err}", dir.display()))?;
+            for entry_result in entries {
+                let entry = entry_result.map_err(|err| {
+                    format!("failed to inspect entry in '{}': {err}", dir.display())
+                })?;
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    let source = fs::read_to_string(&path)
+                        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+                    for (line_no, snippet) in find_unsafe_allows_without_reason(&source) {
+                        let shown = path.strip_prefix(root).unwrap_or(&path);
+                        violations.push(format!("{}:{line_no} -> {snippet}", shown.display()));
+                    }
+                }
+            }
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        violations.sort();
+        Err(format!(
+            "#[allow(unsafe_code)] missing reason = \"...\" ({} violation(s)):\n  {}",
+            violations.len(),
+            violations.join("\n  ")
+        ))
+    }
+}
+
+fn find_unsafe_allows_without_reason(source: &str) -> Vec<(usize, String)> {
+    let bytes = source.as_bytes();
+    let mut i = 0_usize;
+    let mut line_no = 1_usize;
+    let mut state = ScanState::Code;
+    let mut out = Vec::new();
+
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\n' {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        match state {
+            ScanState::BlockComment(depth) => {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    state = ScanState::BlockComment(depth + 1);
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    state = if depth <= 1 {
+                        ScanState::Code
+                    } else {
+                        ScanState::BlockComment(depth - 1)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ScanState::StringLiteral => {
+                if b == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        line_no += 1;
+                    }
+                    i += 2;
+                } else {
+                    if b == b'"' {
+                        state = ScanState::Code;
+                    }
+                    i += 1;
+                }
+            }
+            ScanState::RawString { hashes } => {
+                if b == b'"' && has_closing_hashes(bytes, i + 1, hashes) {
+                    i += 1 + hashes;
+                    state = ScanState::Code;
+                } else {
+                    i += 1;
+                }
+            }
+            ScanState::Code => {
+                if bytes.get(i..i + 2) == Some(b"//") {
+                    while let Some(&c) = bytes.get(i) {
+                        if c == b'\n' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else if bytes.get(i..i + 2) == Some(b"/*") {
+                    state = ScanState::BlockComment(1);
+                    i += 2;
+                } else if b == b'r'
+                    && !matches!(bytes.get(i.wrapping_sub(1)), Some(c) if i > 0 && (c.is_ascii_alphanumeric() || *c == b'_'))
+                {
+                    let mut j = i + 1;
+                    while bytes.get(j) == Some(&b'#') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'"') {
+                        state = ScanState::RawString { hashes: j - i - 1 };
+                        i = j + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else if b == b'"' {
+                    state = ScanState::StringLiteral;
+                    i += 1;
+                } else if b == b'\'' {
+                    i += char_literal_len(bytes, i).unwrap_or(1);
+                } else if b == b'#'
+                    && let Some((attr_end, attr_newlines, attr_text)) = parse_attribute(bytes, i)
+                {
+                    if attr_allow_unsafe_missing_reason(&attr_text) {
+                        let compact = attr_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        out.push((line_no, compact));
+                    }
+                    line_no += attr_newlines;
+                    i = attr_end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_attribute(bytes: &[u8], start: usize) -> Option<(usize, usize, String)> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'!') {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut newlines = 0_usize;
+    let mut in_str = false;
+    let mut raw_hashes: Option<usize> = None;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\n' {
+            newlines += 1;
+        }
+        if let Some(hashes) = raw_hashes {
+            if b == b'"' && has_closing_hashes(bytes, i + 1, hashes) {
+                i += 1 + hashes;
+                raw_hashes = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    newlines += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'r' {
+            let mut j = i + 1;
+            while bytes.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                raw_hashes = Some(j - i - 1);
+                i = j + 1;
+                continue;
+            }
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+            if depth == 0 {
+                let end = i + 1;
+                let text = String::from_utf8_lossy(bytes.get(start..end)?).into_owned();
+                return Some((end, newlines, text));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn attr_allow_unsafe_missing_reason(attr: &str) -> bool {
+    let inner = attr
+        .trim_start_matches('#')
+        .trim_start_matches('!')
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map_or_default(str::trim);
+    let Some(rest) = inner.strip_prefix("allow") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(args) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    // Strip string literal bodies before token scanning so "unsafe_code" or
+    // "reason =" inside a reason string cannot confuse either check.
+    let mut outside = String::with_capacity(args.len());
+    let ab = args.as_bytes();
+    let mut i = 0_usize;
+    let mut in_str = false;
+    while let Some(&b) = ab.get(i) {
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+                outside.push('"');
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            outside.push('"');
+            i += 1;
+        } else {
+            outside.push(char::from(b));
+            i += 1;
+        }
+    }
+    let has_unsafe_code = outside
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "unsafe_code");
+    if !has_unsafe_code {
+        return false;
+    }
+    let has_reason = outside
+        .split(',')
+        .map(str::trim)
+        .filter_map(|part| part.strip_prefix("reason"))
+        .any(|tail| {
+            let tail = tail.trim_start();
+            tail.starts_with('=') && tail.trim_start_matches('=').trim_start().starts_with('"')
+        });
+    !has_reason
 }
 
 fn check_licenses(root: &Path) -> Result<(), String> {
@@ -714,14 +986,44 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_no_ffmpeg_in_crates, find_forbidden_ffmpeg_reference, forbidden_license,
-        scan_licenses, workspace_root,
+        check_no_ffmpeg_in_crates, check_unsafe_allow_reasons, find_forbidden_ffmpeg_reference,
+        find_unsafe_allows_without_reason, forbidden_license, scan_licenses, workspace_root,
     };
 
     #[test]
     fn crates_contain_no_ffmpeg_or_ffprobe_references() -> Result<(), String> {
         let root = workspace_root()?;
         check_no_ffmpeg_in_crates(&root.join("crates"))
+    }
+
+    #[test]
+    fn unsafe_allow_attributes_require_reason() -> Result<(), String> {
+        let root = workspace_root()?;
+        check_unsafe_allow_reasons(&root)
+    }
+
+    #[test]
+    fn detects_unsafe_allow_without_reason_while_ignoring_comments_and_strings() {
+        let clean = "\
+// #[allow(unsafe_code)]
+/* #[allow(unsafe_code)] */
+let s = \"#[allow(unsafe_code)]\";
+#[allow(unsafe_code, reason = \"FFI call\")]
+#[allow(
+    unsafe_code,
+    clippy::too_many_lines,
+    reason = \"extern C callback\"
+)]
+#[allow(clippy::too_many_lines)]
+";
+        assert_eq!(find_unsafe_allows_without_reason(clean), Vec::new());
+
+        let bad = "#[allow(unsafe_code)]\nfn f() {}\n#[allow(unsafe_code, clippy::too_many_lines)]\nfn g() {}\n#![allow(unsafe_code)]\n";
+        let hits = find_unsafe_allows_without_reason(bad);
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert_eq!(hits[0].0, 1);
+        assert_eq!(hits[1].0, 3);
+        assert_eq!(hits[2].0, 5);
     }
 
     #[test]

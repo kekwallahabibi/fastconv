@@ -9,7 +9,10 @@
 //! unmap tracker, except when a host sync failed: then it stays quarantined
 //! until decoder teardown. No panic may unwind across an `extern "C"` callback.
 
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "NVCUVID/CUDA decoder backend; individual FFI boundaries carry their own reasons"
+)]
 mod enabled {
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
@@ -97,7 +100,10 @@ mod enabled {
     /// Resolves one exported symbol using its exact declared signature.
     // SAFETY: every caller names a function whose C ABI matches `T` as declared
     // in nvcuvid.h / cuviddec.h / cuda_runtime_api.h.
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "resolves NVCUVID C entry points via in-tree dynlib with declared signature T"
+    )]
     fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, String> {
         // SAFETY: the caller declares `T` as the C signature of `name`.
         unsafe {
@@ -192,7 +198,10 @@ mod enabled {
             ..Default::default()
         };
         // SAFETY: `caps` is a fully initialised SDK struct passed by pointer.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "invokes cuvidGetDecoderCaps with an initialized CUVIDDECODECAPS struct"
+        )]
         let status = unsafe { (api.get_caps)(&raw mut caps) };
         cu_result(status, "cuvidGetDecoderCaps failed")?;
         if caps.bIsSupported == 0 {
@@ -270,7 +279,10 @@ mod enabled {
         /// Records `stream` into an event and queues `ptr` for deferred unmap.
         /// The ring is drained *before* taking ownership of `ptr`, so a failure
         /// never leaves the caller's surface in two places at once.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "records a CUDA event tied to an async device copy before deferring unmap"
+        )]
         fn defer(
             &mut self,
             ptr: sys::CUdeviceptr,
@@ -300,7 +312,10 @@ mod enabled {
         /// wait confirms completion. The event is recycled on every path. A
         /// failed wait leaves the surface owned by the decoder (which destroys
         /// it at teardown) rather than unmapping memory the device may still read.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "synchronizes the copy event before unmapping the CUVID video frame"
+        )]
         fn finish_one(
             &mut self,
             ptr: sys::CUdeviceptr,
@@ -406,7 +421,10 @@ mod enabled {
         /// Device-to-device copy that does *not* defer the surface release.
         /// Used when one NVDEC frame feeds several NVENC slots; the caller
         /// defers exactly once after the final copy.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "copies mapped CUVID NV12 planes into an NVENC CUDA device slot via FFI"
+        )]
         pub(crate) fn copy_to_nvenc_slot_no_defer(
             &self,
             stream: &CudaStream,
@@ -553,7 +571,10 @@ mod enabled {
     }
 
     impl Drop for MappedCuvidFrame<'_> {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "unmaps the CUVID video frame unless deferred or quarantined after copy"
+        )]
         fn drop(&mut self) {
             // A deferred surface belongs to the tracker; a quarantined one must
             // stay mapped because its copy's completion was never proven.
@@ -572,7 +593,10 @@ mod enabled {
     }
 
     impl Drop for CuvidDecoder {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "destroys the owned CUVID decoder handle via cuvidDestroyDecoder"
+        )]
         fn drop(&mut self) {
             // SAFETY: the decoder was created by `cuvidCreateDecoder` on this API.
             if !self.handle.is_null() {
@@ -587,7 +611,10 @@ mod enabled {
     }
 
     impl Drop for CuvidCtxLock {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "destroys the owned CUVID context lock via cuvidCtxLockDestroy"
+        )]
         fn drop(&mut self) {
             // SAFETY: the lock was created by `cuvidCtxLockCreate` on this API.
             if !self.handle.is_null() {
@@ -604,7 +631,10 @@ mod enabled {
     }
 
     impl Drop for CuvidParser {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "destroys the owned CUVID video parser via cuvidDestroyVideoParser"
+        )]
         fn drop(&mut self) {
             // SAFETY: the parser was created by `cuvidCreateVideoParser`.
             if !self.handle.is_null() {
@@ -642,7 +672,11 @@ mod enabled {
 
     // Every capability and reconfigure case is validated inline because no
     // error may unwind across the C callback boundary.
-    #[allow(unsafe_code, clippy::too_many_lines)]
+    #[allow(
+        unsafe_code,
+        clippy::too_many_lines,
+        reason = "extern \"C\" NVCUVID sequence callback dereferences driver-provided format ptr"
+    )]
     unsafe extern "C" fn sequence_callback(
         user: *mut c_void,
         format: *mut nvcuvid::CUVIDEOFORMAT,
@@ -763,7 +797,10 @@ mod enabled {
         }
     }
 
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "extern \"C\" NVCUVID decode callback invokes cuvidDecodePicture via FFI"
+    )]
     unsafe extern "C" fn decode_callback(
         user: *mut c_void,
         picture: *mut cuviddec::CUVIDPICPARAMS,
@@ -793,7 +830,10 @@ mod enabled {
         }
     }
 
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "extern \"C\" NVCUVID display callback reads driver-provided display info ptr"
+    )]
     unsafe extern "C" fn display_callback(
         user: *mut c_void,
         display: *mut nvcuvid::CUVIDPARSERDISPINFO,
@@ -1068,7 +1108,10 @@ mod enabled {
 
         let mut lock = ptr::null_mut();
         // SAFETY: the shared CUDA context handle outlives `ctx_lock`.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "creates a CUVID context lock bound to the live shared CUDA context"
+        )]
         let status = unsafe { (api.lock_create)(&raw mut lock, cuda_ctx.cu_ctx()) };
         cu_result(status, "cuvidCtxLockCreate failed")?;
         let ctx_lock = CuvidCtxLock { api, handle: lock };
@@ -1103,7 +1146,10 @@ mod enabled {
             ..Default::default()
         };
         // SAFETY: callbacks only touch `state`, which outlives the parser.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "creates a CUVID video parser referencing caller-pinned callback state"
+        )]
         let status = unsafe { (api.create_parser)(&raw mut parser, &raw mut parser_params) };
         cu_result(status, "cuvidCreateVideoParser failed")?;
         let parser = CuvidParser {
@@ -1206,7 +1252,10 @@ mod enabled {
                 };
                 // SAFETY: `parser` outlives the call and `bytes` stays alive in
                 // `payload` for the duration of this submission.
-                #[allow(unsafe_code)]
+                #[allow(
+                    unsafe_code,
+                    reason = "submits a live packet payload slice to cuvidParseVideoData"
+                )]
                 let status = unsafe { (api.parse_data)(parser.handle, &raw mut data) };
                 // NVCUVID propagates callback failures, so surface the specific
                 // cause recorded by the callback before the parser status.
@@ -1225,7 +1274,10 @@ mod enabled {
             timestamp: first.pts,
         };
         // SAFETY: the empty EOS packet is valid and the parser is still alive.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "submits an empty EOS packet to flush cuvidParseVideoData"
+        )]
         let status = unsafe { (api.parse_data)(parser.handle, &raw mut eos) };
         if let Some(err) = state.error.take() {
             return Err(err);
