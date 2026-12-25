@@ -1002,8 +1002,10 @@ impl<'a> WebPDecoder<'a> {
                 } else {
                     // Frame 0 decodes before the canvas exists; afterwards the
                     // canvas is allocated while the decoded frame is live.
-                    let composite = canvas_bytes.checked_add(frame_bytes);
-                    Some(composite.map_or(frame_peak, |b| frame_peak.max(b)))
+                    let composite = canvas_bytes.checked_add(frame_bytes).ok_or_else(|| {
+                        DecodeError::LimitExceeded("canvas size overflow".to_owned())
+                    })?;
+                    Some(frame_peak.max(composite))
                 }
                 .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
                 let frame_index_bytes = frames
