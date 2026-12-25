@@ -250,32 +250,22 @@ fn read_retry_interrupted(file: &mut File, buf: &mut [u8]) -> io::Result<usize> 
     }
 }
 
-/// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
-/// actually stored: capacity grows in bounded steps up to `max_bytes` and any
-/// further input byte is reported as a decode failure instead of triggering
-/// an unbounded `read_to_end` doubling.
-fn read_webp_input_bounded(
+/// Growth slack above this threshold is worth eliminating with an exact
+/// re-read; below it the residual is allocator rounding (page-sized), which
+/// no reservation strategy can remove.
+const WEBP_SLACK_REREAD_THRESHOLD: usize = 64 * 1024;
+
+/// One bounded-growth pass over `file` into `out`, capped at `input_limit`
+/// bytes with `soft_hint` as the terminal growth hint.
+fn read_webp_pass(
     file: &mut File,
     out: &mut Vec<u8>,
-    max_bytes: usize,
-    file_len_hint: usize,
+    input_limit: usize,
+    soft_hint: usize,
     source: &Path,
 ) -> Result<(), PipelineError> {
     let mut scratch = [0_u8; WEBP_INPUT_READ_STEP];
     let scratch_bytes = std::mem::size_of_val(&scratch);
-    let input_limit = max_bytes.min(
-        fc_webp::DEFAULT_MEMORY_LIMIT
-            .checked_sub(scratch_bytes)
-            .ok_or_else(|| PipelineError::DecodeFailed {
-                path: source.to_path_buf(),
-                reason: "input image capacity overflow".to_owned(),
-            })?,
-    );
-    let soft_hint = if file_len_hint > 0 {
-        file_len_hint.min(input_limit)
-    } else {
-        input_limit
-    };
     loop {
         let remaining = input_limit.saturating_sub(out.len());
         if remaining == 0 {
@@ -357,6 +347,72 @@ fn read_webp_input_bounded(
             }
         }
         out.extend_from_slice(&scratch[..read]);
+    }
+    Ok(())
+}
+
+/// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
+/// actually stored: capacity grows in bounded steps up to `max_bytes` and any
+/// further input byte is reported as a decode failure instead of triggering
+/// an unbounded `read_to_end` doubling.
+///
+/// When the first pass used an inaccurate hint (zero or stale metadata), its
+/// 1 MiB growth steps can leave unused capacity that would make downstream
+/// admission reject an input whose length plus output fits. That slack is
+/// eliminated here, before any output buffer exists: if the source still
+/// matches the fingerprint `(len, mtime)` captured before the first pass,
+/// the slacked buffer is dropped and re-read with the exact length as the
+/// terminal hint. A changed fingerprint keeps the first-pass bytes (and a
+/// failed seek likewise), so the re-read can never silently substitute
+/// different source bytes for the captured ones; a length change during
+/// the second pass is a decode failure, and I/O errors propagate as `Io`.
+fn read_webp_input_bounded(
+    file: &mut File,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    file_len_hint: usize,
+    source: &Path,
+) -> Result<(), PipelineError> {
+    let input_limit = max_bytes.min(
+        fc_webp::DEFAULT_MEMORY_LIMIT
+            .checked_sub(WEBP_INPUT_READ_STEP)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "input image capacity overflow".to_owned(),
+            })?,
+    );
+    let soft_hint = if file_len_hint > 0 {
+        file_len_hint.min(input_limit)
+    } else {
+        input_limit
+    };
+    let start_pos = file.stream_position().ok();
+    let fingerprint = file.metadata().map(|m| (m.len(), m.modified().ok())).ok();
+    read_webp_pass(file, out, input_limit, soft_hint, source)?;
+    let slack = out.capacity().saturating_sub(out.len());
+    if slack > WEBP_SLACK_REREAD_THRESHOLD
+        && let (Some(start), Some(fp)) = (start_pos, fingerprint)
+    {
+        let unchanged = file
+            .metadata()
+            .map(|m| (m.len(), m.modified().ok()))
+            .is_ok_and(|now| now == fp);
+        if unchanged && file.seek(SeekFrom::Start(start)).is_ok() {
+            let exact_len = out.len();
+            *out = Vec::new();
+            out.try_reserve_exact(exact_len)
+                .map_err(|_| PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "input image buffer allocation failed".to_owned(),
+                })?;
+            read_webp_pass(file, out, input_limit, exact_len, source)?;
+            if out.len() != exact_len {
+                return Err(PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "source WebP image changed size during re-read".to_owned(),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -493,40 +549,6 @@ pub(crate) fn decode_source_image_from_file(
                         }
                     }
                     if copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT) {
-                        // Copy-compaction cannot run here: the old buffer and
-                        // its compacted copy would be live together and blow
-                        // the shared limit. That is exactly the near-ceiling
-                        // case (a valid input whose length plus its small
-                        // output fits, but whose capacity plus output does
-                        // not, because bounded growth left under 1 MiB of
-                        // slack and the metadata hint was zero). Shrink-in-
-                        // place via `shrink_to_fit` has the same two-buffer
-                        // peak, so instead drop the slacked buffer first and
-                        // re-read from the start (callers rewind to offset 0
-                        // before this call) with the now-known exact length
-                        // as the terminal growth hint. Peak during the
-                        // re-read is the exact input plus the 8 KiB scratch.
-                        if file.seek(SeekFrom::Start(0)).is_ok() {
-                            *file_bytes = Vec::new();
-                            if read_webp_input_bounded(
-                                file,
-                                file_bytes,
-                                MAX_WEBP_IMAGE_BYTES,
-                                compacted_len,
-                                source,
-                            )
-                            .is_ok()
-                            {
-                                return decode_webp_slice_into(
-                                    source,
-                                    expected,
-                                    file_bytes.as_slice(),
-                                    file_bytes.capacity(),
-                                    u64::try_from(file_bytes.len()).unwrap_or(u64::MAX),
-                                    pixel_buf,
-                                );
-                            }
-                        }
                         return Err(first_err);
                     }
                     // Check the preview index against the caller buffers that

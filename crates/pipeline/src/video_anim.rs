@@ -1772,24 +1772,16 @@ pub(crate) fn decode_gif_frames_yuv420(
 // Animated WebP decoding
 // ---------------------------------------------------------------------------
 
-/// Reads a WebP from one open handle, capped at `limit + 1` bytes. Reading one
-/// extra byte closes the metadata/read TOCTOU window: the decoder receives
-/// exactly the bytes that were checked against the memory limit.
-pub(crate) fn read_bounded_animation_file(
+/// One bounded-growth pass for [`read_bounded_animation_file`].
+fn read_animation_pass(
+    file: &mut File,
+    bytes: &mut Vec<u8>,
+    max_read: usize,
+    soft_hint: usize,
     path: &Path,
-    limit: u64,
-) -> Result<Vec<u8>, PipelineError> {
+) -> Result<(), PipelineError> {
     const READ_STEP: usize = 8 * 1024;
     const GROWTH_CAP: usize = 1024 * 1024;
-    let mut file = File::open(path).map_err(|source| io_error(path, source))?;
-    let file_len = usize::try_from(file.metadata().map_or(0, |m| m.len())).unwrap_or(0);
-    let max_read = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
-    let soft_hint = if file_len > 0 {
-        file_len.min(max_read)
-    } else {
-        max_read
-    };
-    let mut bytes = Vec::new();
     let mut scratch = [0_u8; READ_STEP];
     while bytes.len() < max_read {
         let want = (max_read - bytes.len()).min(scratch.len());
@@ -1834,6 +1826,60 @@ pub(crate) fn read_bounded_animation_file(
             }
         }
         bytes.extend_from_slice(&scratch[..read]);
+    }
+    Ok(())
+}
+
+/// Reads a WebP from one open handle, capped at `limit + 1` bytes. Reading one
+/// extra byte closes the metadata/read TOCTOU window: the decoder receives
+/// exactly the bytes that were checked against the memory limit.
+///
+/// When the first pass used an inaccurate hint (zero or stale metadata), its
+/// 1 MiB growth steps can leave unused capacity that would make caller
+/// admission reject an input whose length plus working set fits. That slack
+/// is eliminated here: if the file still matches the `(len, mtime)`
+/// fingerprint captured at open, the slacked buffer is dropped and re-read
+/// with the exact length as the terminal hint; a changed fingerprint keeps
+/// the first-pass bytes, and a length change during the re-read is an error.
+pub(crate) fn read_bounded_animation_file(
+    path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, PipelineError> {
+    const SLACK_REREAD_THRESHOLD: usize = 64 * 1024;
+    let mut file = File::open(path).map_err(|source| io_error(path, source))?;
+    let fingerprint = file.metadata().map(|m| (m.len(), m.modified().ok())).ok();
+    let file_len = fingerprint.as_ref().map_or(0, |(len, _)| *len);
+    let max_read = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+    let soft_hint = if file_len > 0 {
+        usize::try_from(file_len)
+            .unwrap_or(usize::MAX)
+            .min(max_read)
+    } else {
+        max_read
+    };
+    let mut bytes = Vec::new();
+    read_animation_pass(&mut file, &mut bytes, max_read, soft_hint, path)?;
+    let slack = bytes.capacity().saturating_sub(bytes.len());
+    if slack > SLACK_REREAD_THRESHOLD {
+        let unchanged = fingerprint.is_some_and(|fp| {
+            file.metadata()
+                .map(|m| (m.len(), m.modified().ok()))
+                .is_ok_and(|now| now == fp)
+        });
+        if unchanged && file.seek(SeekFrom::Start(0)).is_ok() {
+            let exact_len = bytes.len();
+            bytes = Vec::new();
+            bytes
+                .try_reserve_exact(exact_len)
+                .map_err(|_| decode_error(path, "animation input buffer allocation failed"))?;
+            read_animation_pass(&mut file, &mut bytes, max_read, exact_len, path)?;
+            if bytes.len() != exact_len {
+                return Err(decode_error(
+                    path,
+                    "animation input changed size during re-read",
+                ));
+            }
+        }
     }
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(decode_error(
