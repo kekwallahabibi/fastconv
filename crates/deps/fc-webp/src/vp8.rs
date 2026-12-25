@@ -2048,6 +2048,7 @@ pub(crate) fn encode_intra(
                     let by = mby + sy * 4;
                     let mut sub_best = 0_usize;
                     let mut sub_sse = f64::MAX;
+                    let mut sub_pred = [0_u8; 16];
                     for mode in 0..10_usize {
                         let (a, l, p) =
                             gather4(&recon[0], y_stride, bx as isize, by as isize, mbx, mby);
@@ -2064,10 +2065,30 @@ pub(crate) fn encode_intra(
                         if sse < sub_sse {
                             sub_sse = sse;
                             sub_best = mode;
+                            sub_pred = pred4;
                         }
                     }
                     *mode_slot = sub_best;
                     b_sse += sub_sse;
+                    // Reconstruct this subblock immediately so the next
+                    // subblock's prediction reads the real intra-MB
+                    // neighbours instead of stale recon bytes.
+                    let mut resid = [0_f32; 16];
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            resid[r * 4 + c] = src_f[(by + r) * y_stride + bx + c]
+                                - f32::from(sub_pred[r * 4 + c]);
+                        }
+                    }
+                    let coeffs = forward_dct(&resid);
+                    let q = quantize_block(&coeffs, quant.y_dc, quant.y_ac, false);
+                    let rec = idct4x4(&dequantize(&q, quant.y_dc, quant.y_ac));
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            recon[0][(by + r) * y_stride + bx + c] =
+                                clamp255(i32::from(sub_pred[r * 4 + c]) + rec[r * 4 + c]);
+                        }
+                    }
                 }
                 if b_sse < best_sse {
                     use_bpred = true;
