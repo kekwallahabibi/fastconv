@@ -681,9 +681,11 @@ fn compressed_alpha_respects_remaining_budget() -> TestResult {
     let mut decoder = WebPDecoder::new(&encoded)?;
     assert!(decoder.has_alpha());
     let mut buf = vec![0_u8; decoder.output_buffer_size().unwrap_or(0)];
-    // RGBA output (1024) + visible VP8 planes (256 + 2*64) leaves no room
-    // for the compressed ALPH stream.
-    let tight = 16 * 16 * 4 + 16 * 16 + 2 * 8 * 8;
+    // After reserving the 1024-byte RGBA output, this limit leaves 10_239
+    // bytes: one less than the compressed ALPH stream's 1x1 pixel table +
+    // 1x1 prefix group (1024 + 9216). The previous full-limit (11_263)
+    // alpha decode would have succeeded.
+    let tight = 11_263;
     decoder.set_memory_limit(tight);
     assert!(matches!(
         decoder.read_image(&mut buf),

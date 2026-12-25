@@ -1009,7 +1009,11 @@ fn apply_inverse_transforms(
                 let combined = target_bytes.checked_add(retained).ok_or_else(|| {
                     DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
                 })?;
-                charge(combined, limit)?;
+                if combined > limit {
+                    return Err(DecodeError::LimitExceeded(
+                        "vp8l: palette expansion exceeds memory limit".to_owned(),
+                    ));
+                }
                 // Expand in place: every output position of bundled pixel
                 // (y, bx) is >= its input index, so walking bundled pixels
                 // in reverse order never overwrites unread input.
@@ -1269,7 +1273,11 @@ pub(crate) fn decode_alpha_stream(
         .len()
         .checked_mul(1 + std::mem::size_of::<u32>())
         .ok_or_else(|| DecodeError::LimitExceeded("vp8l: alpha output overflow".to_owned()))?;
-    charge(alpha_live, limit)?;
+    if alpha_live > limit {
+        return Err(DecodeError::LimitExceeded(
+            "vp8l: alpha output exceeds memory limit".to_owned(),
+        ));
+    }
     let mut alpha = Vec::new();
     alpha
         .try_reserve_exact(out.len())
@@ -1537,10 +1545,9 @@ mod tests {
     }
 
     #[test]
-    fn meta_prefix_group_tables_are_charged_against_the_limit() {
-        let Ok(mut w) = BitWriter::new(16_384) else {
-            return;
-        };
+    fn meta_prefix_group_tables_are_charged_against_the_limit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut w = BitWriter::new(16_384)?;
         w.push_byte(0x2f); // VP8L signature
         w.write_bits(3, 14); // width - 1
         w.write_bits(3, 14); // height - 1
@@ -1554,19 +1561,19 @@ mod tests {
         // 1x1 entropy image with pixel 0x00ffff00 -> max meta code 0xffff,
         // i.e. 65536 prefix groups requested from a tiny input.
         write_entropy_group(&mut w, &[0x00ff_ff00], 280);
-        let bytes = w.finish().unwrap_or_default();
+        let bytes = w.finish()?;
         let err = decode(&bytes, 1_000_000);
         assert!(
             matches!(err, Err(DecodeError::LimitExceeded(_))),
             "expected LimitExceeded, got {err:?}"
         );
+        Ok(())
     }
 
     #[test]
-    fn palette_expansion_is_charged_with_retained_transforms() {
-        let Ok(mut w) = BitWriter::new(65_536) else {
-            return;
-        };
+    fn palette_expansion_is_charged_with_retained_transforms()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut w = BitWriter::new(65_536)?;
         // Color transform on 64x64 with 16x16 blocks (size_bits 2): retains
         // 256 ColorElem entries (3072 bytes).
         w.write_bit(1);
@@ -1584,40 +1591,35 @@ mod tests {
         write_entropy_group(&mut w, &[0xff00_0000_u32, 0x00ff_0000_u32], 280);
         w.write_bit(0); // end transforms
         let mut main = Vec::new();
-        if main.try_reserve_exact(8 * 64).is_err() {
-            return;
-        }
+        main.try_reserve_exact(8 * 64)
+            .map_err(|_| encode_invalid("test buffer allocation failed"))?;
         // One-bit indices alternate 0,1,0,1,... across each bundle.
         main.extend(std::iter::repeat_n(0x0000_aa00_u32, 8 * 64));
         w.write_bit(0); // no color cache
         w.write_bit(0); // no meta prefix
         write_entropy_group(&mut w, &main, 280);
-        let stream = w.finish().unwrap_or_default();
-        // 10k + retained would pass each check alone but not together:
-        // main image (2048) + color elems (3072) + palette (8) +
-        // prefix tables (~9216) is 14344 <= 16000, then expansion needs
-        // 16384 + 3080 = 19464 > 16000.
+        let stream = w.finish()?;
+        // 18_000 lets the initial pixel check (16384), every transform image
+        // and the main image decode (14344) pass, then the combined palette
+        // expansion (16384) + retained transforms (3080) = 19464 fails.
         assert!(matches!(
-            decode_alpha_stream(&stream, 64, 64, 16_000),
-            Err(DecodeError::LimitExceeded(_))
+            decode_alpha_stream(&stream, 64, 64, 18_000),
+            Err(DecodeError::LimitExceeded(ref msg)) if msg.contains("palette expansion")
         ));
         let mut full = vec![0x2f_u8];
         let header = 63_u32 | (63_u32 << 14);
         full.extend_from_slice(&header.to_le_bytes());
         full.extend_from_slice(&stream);
         assert!(matches!(
-            decode(&full, 16_000),
-            Err(DecodeError::LimitExceeded(_))
+            decode(&full, 18_000),
+            Err(DecodeError::LimitExceeded(ref msg)) if msg.contains("palette expansion")
         ));
-        let Ok((pixels, width, height, _)) = decode(&full, 100_000) else {
-            return;
-        };
+        let (pixels, width, height, _) = decode(&full, 100_000)?;
         assert_eq!((width, height), (64, 64));
         assert_eq!(pixels.first().copied(), Some(0xff00_0000));
         assert_eq!(pixels.get(1).copied(), Some(0xffff_0000));
-        let Ok(alpha) = decode_alpha_stream(&stream, 64, 64, 100_000) else {
-            return;
-        };
+        let alpha = decode_alpha_stream(&stream, 64, 64, 100_000)?;
         assert_eq!(alpha.len(), 64 * 64);
+        Ok(())
     }
 }
