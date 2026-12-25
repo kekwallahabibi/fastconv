@@ -860,21 +860,22 @@ fn apply_inverse_transforms(
                 h,
             } => {
                 let (iw, ih) = (*w, *h);
-                let mut out = Vec::new();
-                out.try_reserve_exact(pixels.len()).map_err(|_| {
-                    DecodeError::LimitExceeded("vp8l: predictor output exceeds memory".to_owned())
-                })?;
-                out.resize(pixels.len(), 0);
+                // The inverse predictor only reads already-reconstructed
+                // neighbours (left/top/top-left/top-right), so it can
+                // reconstruct in place in scan-line order without a
+                // second full-frame buffer.
                 for y in 0..ih {
                     for x in 0..iw {
                         let i = y * iw + x;
                         let block = (y >> size_bits) * tw + (x >> size_bits);
                         let mode = u32::from(modes.get(block).copied().unwrap_or(0));
-                        let pred = pixel_prediction(mode, x, y, iw, &|gx, gy| out[gy * iw + gx]);
-                        out[i] = add_pixel(pixels[i], pred);
+                        let pred = {
+                            let get = |gx: usize, gy: usize| pixels[gy * iw + gx];
+                            pixel_prediction(mode, x, y, iw, &get)
+                        };
+                        pixels[i] = add_pixel(pixels[i], pred);
                     }
                 }
-                pixels = out;
             }
             Transform::Color {
                 size_bits,
@@ -930,12 +931,22 @@ fn apply_inverse_transforms(
                 // each packed index itself takes 8 >> width_bits bits.
                 let index_bits = 8_u32 >> *width_bits;
                 let index_mask = (1_u32 << index_bits) - 1;
-                let mut out: Vec<u32> = Vec::new();
-                out.try_reserve_exact(stage_w * orig_h).map_err(|_| {
-                    DecodeError::LimitExceeded("vp8l: palette output exceeds memory".to_owned())
-                })?;
-                for y in 0..*h {
-                    for bx in 0..*w {
+                let target_len = stage_w * orig_h;
+                // Expand in place: every output position of bundled pixel
+                // (y, bx) is >= its input index, so walking bundled pixels
+                // in reverse order never overwrites unread input.
+                if target_len > pixels.len() {
+                    pixels
+                        .try_reserve_exact(target_len - pixels.len())
+                        .map_err(|_| {
+                            DecodeError::LimitExceeded(
+                                "vp8l: palette output exceeds memory".to_owned(),
+                            )
+                        })?;
+                }
+                pixels.resize(target_len, 0);
+                for y in (0..*h).rev() {
+                    for bx in (0..*w).rev() {
                         let bundled = pixels[y * *w + bx];
                         let g = shift_channel(bundled, 8);
                         for k in 0..per {
@@ -943,16 +954,11 @@ fn apply_inverse_transforms(
                                 continue;
                             }
                             let sub_idx = ((g >> (k as u32 * index_bits)) & index_mask) as usize;
-                            out.push(palette.get(sub_idx).copied().unwrap_or(0));
+                            pixels[y * *stage_w + bx * per + k] =
+                                palette.get(sub_idx).copied().unwrap_or(0);
                         }
                     }
                 }
-                // Bundled rows may pad the final row: trim/pad to orig dims.
-                out.truncate(stage_w * orig_h);
-                while out.len() < stage_w * orig_h {
-                    out.push(0);
-                }
-                pixels = out;
             }
         }
     }

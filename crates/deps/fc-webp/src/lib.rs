@@ -761,6 +761,9 @@ impl<'a> WebPDecoder<'a> {
         for chunk in chunks.iter().skip(idx) {
             match chunk.fourcc {
                 b"ALPH" => {
+                    if alph.is_some() {
+                        return Err(invalid("duplicate alpha chunk"));
+                    }
                     let start = offset_of(chunk.payload);
                     alph = Some((start, start + chunk.payload.len()));
                 }
@@ -1193,7 +1196,12 @@ fn decode_subchunks_rgba(
     let mut is_vp8l = false;
     for chunk in subchunk_list(inner)? {
         match chunk.fourcc {
-            b"ALPH" => alph = Some(chunk.payload),
+            b"ALPH" => {
+                if alph.is_some() {
+                    return Err(invalid("duplicate frame alpha subchunk"));
+                }
+                alph = Some(chunk.payload);
+            }
             b"VP8L" => {
                 if bitstream.is_some() {
                     return Err(invalid("duplicate frame bitstream subchunk"));

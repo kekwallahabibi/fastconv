@@ -595,6 +595,36 @@ fn decodes_libwebp_bpred_right_edge_exactly() -> TestResult {
 }
 
 #[test]
+fn rejects_anmf_dimension_mismatch_and_missing_anim() -> TestResult {
+    let anim_pos = FF_ANIM
+        .windows(4)
+        .position(|window| window == b"ANIM")
+        .ok_or("ANIM chunk missing")?;
+    let mut no_anim = FF_ANIM.to_vec();
+    no_anim[anim_pos..anim_pos + 4].copy_from_slice(b"ANIX");
+    assert!(matches!(
+        WebPDecoder::new(&no_anim),
+        Err(fc_webp::DecodeError::Invalid(_))
+    ));
+
+    let anmf_pos = FF_ANIM
+        .windows(4)
+        .position(|window| window == b"ANMF")
+        .ok_or("ANMF chunk missing")?;
+    let mut bad_dims = FF_ANIM.to_vec();
+    // ANMF payload starts after the 8-byte chunk header; width-minus-one is
+    // at payload offset 6. Shrink the frame rect to 16x24 around a 32x24 VP8.
+    bad_dims[anmf_pos + 8 + 6] = 15;
+    let mut decoder = WebPDecoder::new(&bad_dims)?;
+    let mut buf = vec![0_u8; decoder.output_buffer_size().unwrap_or(0)];
+    assert!(matches!(
+        decoder.read_frame(&mut buf),
+        Err(fc_webp::DecodeError::Invalid(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn read_frame_contract_on_still_and_short_buffer() -> TestResult {
     let rgb = pattern_rgb(8, 8);
     let still =
