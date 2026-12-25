@@ -238,7 +238,7 @@ pub(crate) fn decode_source_image_from_file(
     // Reusing the worker's buffer avoids reallocating each image, but `read_to_end`
     // still grows it in small steps on the first image. One bounded reservation
     // from the file metadata removes those copies for every subsequent frame.
-    let reserve_hint = usize::try_from(
+    let file_len = usize::try_from(
         file.metadata()
             .map_err(|err| PipelineError::Io {
                 path: source.to_path_buf(),
@@ -246,9 +246,18 @@ pub(crate) fn decode_source_image_from_file(
             })?
             .len(),
     )
-    .unwrap_or(0)
-    .min(MAX_FILE_RESERVE_BYTES)
-    .saturating_add(1);
+    .unwrap_or(0);
+    let reserve_hint = file_len.min(MAX_FILE_RESERVE_BYTES).saturating_add(1);
+    if input_format == ImageInputFormat::Webp
+        && file_len > 0
+        && file_bytes.capacity() > reserve_hint.saturating_mul(2)
+    {
+        // Do not let retained capacity from a much larger earlier input
+        // poison this file's shared-budget admission: dropping the empty
+        // buffer here is copy-free and forces a fresh allocation sized for
+        // the current file.
+        *file_bytes = Vec::new();
+    }
     if file_bytes.capacity() < reserve_hint {
         file_bytes
             .try_reserve(reserve_hint - file_bytes.len())
@@ -325,7 +334,7 @@ pub(crate) fn decode_source_image_from_file(
                     // at the same time.
                     let old_input_cap = file_bytes.capacity();
                     let compacted_len = file_bytes.len();
-                    let output_cap = pixel_buf.capacity();
+                    let mut output_cap = pixel_buf.capacity();
                     let compacted_fits = {
                         let Ok(mut preview) = fc_webp::WebPDecoder::new(file_bytes.as_slice())
                         else {
@@ -350,9 +359,23 @@ pub(crate) fn decode_source_image_from_file(
                             false
                         }
                     };
-                    let copy_peak = old_input_cap
+                    let mut copy_peak = old_input_cap
                         .checked_add(compacted_len)
                         .and_then(|n| n.checked_add(output_cap));
+                    if copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
+                        && output_cap > 0
+                    {
+                        // The output buffer is not needed during input
+                        // compaction; release it and recompute the peak
+                        // before rejecting.
+                        let without_output = old_input_cap.checked_add(compacted_len);
+                        if without_output.is_some_and(|peak| peak <= fc_webp::DEFAULT_MEMORY_LIMIT)
+                        {
+                            *pixel_buf = Vec::new();
+                            output_cap = 0;
+                            copy_peak = without_output;
+                        }
+                    }
                     if !compacted_fits
                         || copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
                     {

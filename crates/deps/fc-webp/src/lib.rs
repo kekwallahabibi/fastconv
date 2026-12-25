@@ -1273,21 +1273,37 @@ impl<'a> WebPDecoder<'a> {
             .data
             .get(frame.payload_start..frame.payload_end)
             .ok_or_else(|| invalid("frame range out of bounds"))?;
-        let retained_metadata = match &self.parsed {
-            Parsed::Animated { frames, .. } => frames
-                .capacity()
-                .saturating_mul(std::mem::size_of::<FrameDesc>()),
-            Parsed::Still { .. } => 0,
+        let (retained_metadata, canvas_bytes) = match &self.parsed {
+            Parsed::Animated {
+                width,
+                height,
+                frames,
+                ..
+            } => {
+                let retained = frames
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FrameDesc>());
+                let canvas = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
+                (retained, canvas)
+            }
+            Parsed::Still { .. } => {
+                return Err(invalid("not an animated image"));
+            }
         };
         let metadata_budget = METADATA_BUDGET.saturating_sub(retained_metadata);
-        let canvas_bytes = self.canvas.as_ref().map_or(0, Vec::len);
+        let base_bytes = canvas_bytes
+            .checked_add(retained_metadata)
+            .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
         decode_subchunks_rgba(
             inner,
             frame.w,
             frame.h,
             self.memory_limit,
             metadata_budget,
-            canvas_bytes,
+            base_bytes,
         )
     }
 }
