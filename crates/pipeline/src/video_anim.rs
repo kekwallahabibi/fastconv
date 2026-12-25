@@ -1912,6 +1912,17 @@ where
             ),
         ));
     }
+    // Ask fc-webp whether the decoder's own peak fits the remaining
+    // allowance *before* allocating the packed output or expansion buffer.
+    decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT - pre_reserved).unwrap_or(0));
+    decoder.check_memory_limit().map_err(|err| {
+        decode_error(
+            path,
+            format!(
+                "WebP decode working set exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit: {err}"
+            ),
+        )
+    })?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(buf_len)
         .map_err(|_| decode_error(path, "WebP frame buffer allocation failed"))?;
@@ -1924,8 +1935,7 @@ where
             .try_reserve_exact(expansion_len_usize)
             .map_err(|_| decode_error(path, "WebP expansion buffer allocation failed"))?;
     }
-    // Re-check the real reserved capacities before giving the decoder the
-    // remainder of the shared animation allowance.
+    // Re-check the real reserved capacities before decoding.
     let reserved = compressed_cap
         .checked_add(u64::try_from(buf.capacity()).unwrap_or(u64::MAX))
         .and_then(|n| n.checked_add(u64::try_from(expansion.capacity()).unwrap_or(u64::MAX)))
@@ -1939,6 +1949,14 @@ where
         ));
     }
     decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT - reserved).unwrap_or(0));
+    decoder.check_memory_limit().map_err(|err| {
+        decode_error(
+            path,
+            format!(
+                "WebP decode working set exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit: {err}"
+            ),
+        )
+    })?;
     let mut pts_us = 0_i64;
     let out_channels: u8 = match mode {
         AnimPixelMode::FlattenedRgb => 3,

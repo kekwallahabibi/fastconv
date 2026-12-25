@@ -719,7 +719,7 @@ fn rejects_oversized_animated_canvas_before_output_allocation() -> TestResult {
         let decoder = WebPDecoder::new(&huge)?;
         assert_eq!(decoder.dimensions(), (canvas, canvas));
         assert!(matches!(
-            oneshot::decode_rgb(&huge),
+            oneshot::decode_rgba(&huge),
             Err(fc_webp::DecodeError::LimitExceeded(_))
         ));
     }

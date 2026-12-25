@@ -927,7 +927,13 @@ impl<'a> WebPDecoder<'a> {
 
     fn next_frame_peak(&self) -> Result<usize, DecodeError> {
         match &self.parsed {
-            Parsed::Still { .. } => self.frame_bytes(),
+            // A still VP8L decode keeps its ARGB pixel buffer while the
+            // RGBA copy is built (2 x 4 bytes per pixel); this also bounds
+            // the YUV + RGBA conversion on the lossy path.
+            Parsed::Still { .. } => self
+                .frame_bytes()?
+                .checked_mul(2)
+                .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned())),
             Parsed::Animated {
                 width,
                 height,

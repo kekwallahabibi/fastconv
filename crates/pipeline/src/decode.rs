@@ -296,14 +296,57 @@ pub(crate) fn decode_source_image_from_file(
             input_file_bytes,
             pixel_buf,
         ),
-        ImageInputFormat::Webp => decode_webp_slice_into(
-            source,
-            expected,
-            file_bytes.as_slice(),
-            file_bytes.capacity(),
-            input_file_bytes,
-            pixel_buf,
-        ),
+        ImageInputFormat::Webp => {
+            let result = decode_webp_slice_into(
+                source,
+                expected,
+                file_bytes.as_slice(),
+                file_bytes.capacity(),
+                input_file_bytes,
+                pixel_buf,
+            );
+            match result {
+                Ok(meta) => Ok(meta),
+                Err(first_err)
+                    if file_bytes.capacity() > file_bytes.len()
+                        && matches!(
+                            &first_err,
+                            PipelineError::DecodeFailed { reason, .. }
+                                if reason.contains("memory limit")
+                                    || reason.contains("working set")
+                                    || reason.contains("allocation failed")
+                        ) =>
+                {
+                    // Retained input capacity from an earlier, larger file can
+                    // be the difference between fitting and not fitting.
+                    // Compact the current input fallibly and re-admit.
+                    let mut compacted = Vec::new();
+                    compacted.try_reserve_exact(file_bytes.len()).map_err(|_| {
+                        PipelineError::Io {
+                            path: source.to_path_buf(),
+                            source: io::Error::new(
+                                io::ErrorKind::OutOfMemory,
+                                format!(
+                                    "cannot compact {}-byte input image buffer",
+                                    file_bytes.len()
+                                ),
+                            ),
+                        }
+                    })?;
+                    compacted.extend_from_slice(file_bytes);
+                    *file_bytes = compacted;
+                    decode_webp_slice_into(
+                        source,
+                        expected,
+                        file_bytes.as_slice(),
+                        file_bytes.capacity(),
+                        input_file_bytes,
+                        pixel_buf,
+                    )
+                }
+                Err(err) => Err(err),
+            }
+        }
         ImageInputFormat::Bmp => {
             let (width, height, format, byte_len) =
                 decode_bmp_slice_into(source, file_bytes.as_slice(), hint, pixel_buf)?;
