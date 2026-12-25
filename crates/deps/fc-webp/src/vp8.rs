@@ -1547,11 +1547,8 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
             } else {
                 0
             };
-            let skip_coeff = if header.mb_no_skip {
-                part1.read_bool(u32::from(header.prob_skip_false)) == 1
-            } else {
-                false
-            };
+            let skip_coeff =
+                header.mb_no_skip && part1.read_bool(u32::from(header.prob_skip_false)) == 1;
             let y_mode = treed_read(&mut part1, &KF_YMODE_TREE, &KF_YMODE_PROB, 0);
             let mut bmodes = [0_usize; 16];
             if y_mode == 4 {
