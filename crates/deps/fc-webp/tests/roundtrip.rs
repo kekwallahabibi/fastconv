@@ -668,6 +668,35 @@ fn decodes_libwebp_blended_animation_like_libwebp() -> TestResult {
 }
 
 #[test]
+fn check_memory_limit_uses_format_specific_still_peak() -> TestResult {
+    let rgb = pattern_rgb(16, 16);
+    let lossy = EncodeRequest::lossy(
+        &LossyConfig::new().with_quality(80.0),
+        &rgb,
+        PixelLayout::Rgb8,
+        16,
+        16,
+    )
+    .encode()?;
+    let lossless = EncodeRequest::lossless(&LosslessConfig::new(), &rgb, PixelLayout::Rgb8, 16, 16)
+        .encode()?;
+    // VP8 conversion peak = RGBA 1024 + visible YUV 384 = 1408.
+    let mut lossy_decoder = WebPDecoder::new(&lossy)?;
+    lossy_decoder.set_memory_limit(1_500);
+    lossy_decoder.check_memory_limit()?;
+    let mut out = vec![0_u8; lossy_decoder.output_buffer_size().unwrap_or(0)];
+    lossy_decoder.read_image(&mut out)?;
+    // VP8L keeps ARGB pixels while building RGBA: 2 x 1024 = 2048.
+    let mut lossless_decoder = WebPDecoder::new(&lossless)?;
+    lossless_decoder.set_memory_limit(1_500);
+    assert!(matches!(
+        lossless_decoder.check_memory_limit(),
+        Err(fc_webp::DecodeError::LimitExceeded(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn compressed_alpha_respects_remaining_budget() -> TestResult {
     let rgba = pattern_rgba(16, 16);
     let encoded = EncodeRequest::lossy(

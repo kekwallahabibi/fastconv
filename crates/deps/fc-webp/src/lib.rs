@@ -927,13 +927,36 @@ impl<'a> WebPDecoder<'a> {
 
     fn next_frame_peak(&self) -> Result<usize, DecodeError> {
         match &self.parsed {
-            // A still VP8L decode keeps its ARGB pixel buffer while the
-            // RGBA copy is built (2 x 4 bytes per pixel); this also bounds
-            // the YUV + RGBA conversion on the lossy path.
-            Parsed::Still { .. } => self
-                .frame_bytes()?
-                .checked_mul(2)
-                .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned())),
+            Parsed::Still {
+                width,
+                height,
+                bitstream: (_, _, is_vp8l),
+                ..
+            } => {
+                let frame_bytes = self.frame_bytes()?;
+                if *is_vp8l {
+                    // VP8L keeps its ARGB pixels while the RGBA copy is built.
+                    frame_bytes.checked_mul(2).ok_or_else(|| {
+                        DecodeError::LimitExceeded("canvas size overflow".to_owned())
+                    })
+                } else {
+                    // VP8 keeps the visible YUV planes while the RGBA copy is
+                    // built. The VP8 plane/state peak is checked internally.
+                    let w = *width as usize;
+                    let h = *height as usize;
+                    let cw = w.div_ceil(2);
+                    let ch = h.div_ceil(2);
+                    let yuv_bytes = w
+                        .checked_mul(h)
+                        .and_then(|n| n.checked_add(2 * cw * ch))
+                        .ok_or_else(|| {
+                            DecodeError::LimitExceeded("canvas size overflow".to_owned())
+                        })?;
+                    frame_bytes.checked_add(yuv_bytes).ok_or_else(|| {
+                        DecodeError::LimitExceeded("canvas size overflow".to_owned())
+                    })
+                }
+            }
             Parsed::Animated {
                 width,
                 height,
@@ -955,8 +978,12 @@ impl<'a> WebPDecoder<'a> {
                 let frame_peak = frame_bytes
                     .checked_mul(2)
                     .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+                let frame_index_bytes = frames
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FrameDesc>());
                 canvas_bytes
                     .checked_add(frame_peak)
+                    .and_then(|n| n.checked_add(frame_index_bytes))
                     .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))
             }
         }
@@ -1094,29 +1121,13 @@ impl<'a> WebPDecoder<'a> {
         let Some(frame) = frames.get(frame_idx).copied() else {
             return Err(DecodeError::NoMoreFrames);
         };
+        // Canvas, the frame being decoded (lossless: decoded pixels plus the
+        // RGBA output copy) and the retained frame index are live at once.
+        self.check_next_frame_limit()?;
         let canvas_bytes = canvas_w
             .checked_mul(canvas_h)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
-        let frame_bytes = frame
-            .w
-            .checked_mul(frame.h)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
-        // Canvas and the frame being decoded (lossless: decoded pixels plus
-        // the RGBA output copy) are live at the same time.
-        let frame_peak = frame_bytes
-            .checked_mul(2)
-            .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
-        if canvas_bytes
-            .checked_add(frame_peak)
-            .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?
-            > self.memory_limit
-        {
-            return Err(DecodeError::LimitExceeded(
-                "decoded canvas exceeds memory limit".to_owned(),
-            ));
-        }
         let is_full = frame.w == canvas_w && frame.h == canvas_h;
         let is_keyframe = match self.prev_rect {
             None => true,

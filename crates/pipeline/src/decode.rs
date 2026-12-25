@@ -319,20 +319,64 @@ pub(crate) fn decode_source_image_from_file(
                 {
                     // Retained input capacity from an earlier, larger file can
                     // be the difference between fitting and not fitting.
-                    // Compact the current input fallibly and re-admit.
+                    // Before allocating the compacted copy, verify that
+                    // admission with the compacted input can succeed and that
+                    // the old input, the copy and the retained output all fit
+                    // at the same time.
+                    let old_input_cap = file_bytes.capacity();
+                    let compacted_len = file_bytes.len();
+                    let output_cap = pixel_buf.capacity();
+                    let compacted_fits = {
+                        let Ok(mut preview) = fc_webp::WebPDecoder::new(file_bytes.as_slice())
+                        else {
+                            return Err(first_err);
+                        };
+                        if preview.is_animated() {
+                            false
+                        } else if let Some(required) = preview.output_buffer_size() {
+                            match webp_remaining_budget(
+                                source,
+                                compacted_len,
+                                required,
+                                fc_webp::DEFAULT_MEMORY_LIMIT,
+                            ) {
+                                Ok(remaining) => {
+                                    preview.set_memory_limit(remaining);
+                                    preview.check_memory_limit().is_ok()
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    let copy_peak = old_input_cap
+                        .checked_add(compacted_len)
+                        .and_then(|n| n.checked_add(output_cap));
+                    if !compacted_fits
+                        || copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
+                    {
+                        return Err(first_err);
+                    }
+                    // Keep the default memory limit here: this path runs in the
+                    // real pipeline, while tests exercise smaller limits through
+                    // `decode_webp_slice_with_limit`.
                     let mut compacted = Vec::new();
-                    compacted.try_reserve_exact(file_bytes.len()).map_err(|_| {
-                        PipelineError::Io {
+                    compacted
+                        .try_reserve_exact(compacted_len)
+                        .map_err(|_| PipelineError::Io {
                             path: source.to_path_buf(),
                             source: io::Error::new(
                                 io::ErrorKind::OutOfMemory,
-                                format!(
-                                    "cannot compact {}-byte input image buffer",
-                                    file_bytes.len()
-                                ),
+                                format!("cannot compact {compacted_len}-byte input image buffer"),
                             ),
-                        }
-                    })?;
+                        })?;
+                    let actual_peak = old_input_cap
+                        .checked_add(compacted.capacity())
+                        .and_then(|n| n.checked_add(output_cap));
+                    if actual_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT) {
+                        return Err(first_err);
+                    }
                     compacted.extend_from_slice(file_bytes);
                     *file_bytes = compacted;
                     decode_webp_slice_into(
@@ -457,6 +501,29 @@ pub(crate) fn decode_source_image_from_file(
     }
 }
 
+fn webp_remaining_budget(
+    source: &Path,
+    input_capacity: usize,
+    output_capacity: usize,
+    memory_limit: usize,
+) -> Result<usize, PipelineError> {
+    let reserved =
+        input_capacity
+            .checked_add(output_capacity)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "decoded WebP working set size overflow".to_owned(),
+            })?;
+    memory_limit
+        .checked_sub(reserved)
+        .ok_or_else(|| PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: format!(
+                "WebP decode working set ({reserved} bytes) exceeds the {memory_limit}-byte memory limit"
+            ),
+        })
+}
+
 fn decode_webp_slice_into(
     source: &Path,
     expected: ImageDimensions,
@@ -464,6 +531,30 @@ fn decode_webp_slice_into(
     file_capacity: usize,
     input_file_bytes: u64,
     pixel_buf: &mut Vec<u8>,
+) -> Result<DecodedFrameMeta, PipelineError> {
+    decode_webp_slice_with_limit(
+        source,
+        expected,
+        file_bytes,
+        file_capacity,
+        input_file_bytes,
+        pixel_buf,
+        fc_webp::DEFAULT_MEMORY_LIMIT,
+    )
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "admission, surplus-buffer release, fallible output preparation and decode retry share one bounded WebP path"
+)]
+fn decode_webp_slice_with_limit(
+    source: &Path,
+    expected: ImageDimensions,
+    file_bytes: &[u8],
+    file_capacity: usize,
+    input_file_bytes: u64,
+    pixel_buf: &mut Vec<u8>,
+    memory_limit: usize,
 ) -> Result<DecodedFrameMeta, PipelineError> {
     // The decoder checks its own memory limit before decoding; this outer
     // path must also check before resizing `pixel_buf`.
@@ -492,27 +583,11 @@ fn decode_webp_slice_into(
     // decoder's internal working buffers. Charge both before sizing the
     // reusable buffer and pass only the remainder to the decoder.
     let retained_input = file_capacity.max(file_bytes.len());
-    let remaining_budget = |output_capacity: usize| -> Result<usize, PipelineError> {
-        let reserved = retained_input.checked_add(output_capacity).ok_or_else(|| {
-            PipelineError::DecodeFailed {
-                path: source.to_path_buf(),
-                reason: "decoded WebP working set size overflow".to_owned(),
-            }
-        })?;
-        fc_webp::DEFAULT_MEMORY_LIMIT
-            .checked_sub(reserved)
-            .ok_or_else(|| PipelineError::DecodeFailed {
-                path: source.to_path_buf(),
-                reason: format!(
-                    "WebP decode working set ({reserved} bytes) exceeds the {}-byte memory limit",
-                    fc_webp::DEFAULT_MEMORY_LIMIT
-                ),
-            })
-    };
     let admit = |decoder: &mut fc_webp::WebPDecoder<'_>,
                  output_capacity: usize|
      -> Result<(), PipelineError> {
-        let remaining = remaining_budget(output_capacity)?;
+        let remaining =
+            webp_remaining_budget(source, retained_input, output_capacity, memory_limit)?;
         decoder.set_memory_limit(remaining);
         decoder
             .check_memory_limit()
@@ -521,45 +596,66 @@ fn decode_webp_slice_into(
                 reason: err.to_string(),
             })
     };
-    let mut admitted_capacity = pixel_buf.capacity().max(required_len);
-    if let Err(first_err) = admit(&mut decoder, admitted_capacity) {
-        if pixel_buf.capacity() > required_len {
-            // Surplus capacity retained from an earlier, larger image must
-            // not make a smaller image fail admission: release it and retry
-            // with exactly the required size.
-            *pixel_buf = Vec::new();
-            admitted_capacity = required_len;
-            admit(&mut decoder, admitted_capacity)?;
-        } else {
-            return Err(first_err);
+    let prepare_output = |decoder: &mut fc_webp::WebPDecoder<'_>,
+                          pixel_buf: &mut Vec<u8>|
+     -> Result<(), PipelineError> {
+        let mut admitted_capacity = pixel_buf.capacity().max(required_len);
+        if let Err(first_err) = admit(decoder, admitted_capacity) {
+            if pixel_buf.capacity() > required_len {
+                // Surplus capacity retained from an earlier, larger
+                // image must not make a smaller image fail admission:
+                // release it and retry with exactly the required size.
+                *pixel_buf = Vec::new();
+                admitted_capacity = required_len;
+                admit(decoder, admitted_capacity)?;
+            } else {
+                return Err(first_err);
+            }
         }
-    }
-    if pixel_buf.len() < required_len {
-        pixel_buf
-            .try_reserve_exact(required_len - pixel_buf.len())
-            .map_err(|_| PipelineError::DecodeFailed {
+        if pixel_buf.len() < required_len {
+            pixel_buf
+                .try_reserve_exact(required_len - pixel_buf.len())
+                .map_err(|_| PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "decoded WebP buffer allocation failed".to_owned(),
+                })?;
+            let actual_capacity = pixel_buf.capacity();
+            if actual_capacity > admitted_capacity {
+                admit(decoder, actual_capacity)?;
+            }
+            pixel_buf.resize(required_len, 0);
+        }
+        Ok(())
+    };
+    prepare_output(&mut decoder, pixel_buf)?;
+    let mut decode_result = {
+        let dst = pixel_buf
+            .get_mut(..required_len)
+            .ok_or_else(|| PipelineError::DecodeFailed {
                 path: source.to_path_buf(),
-                reason: "decoded WebP buffer allocation failed".to_owned(),
+                reason: "decoded WebP buffer slice out of bounds".to_owned(),
             })?;
-        let actual_capacity = pixel_buf.capacity();
-        if actual_capacity > admitted_capacity {
-            admit(&mut decoder, actual_capacity)?;
-        }
-        pixel_buf.resize(required_len, 0);
+        decoder.read_image(dst)
+    };
+    if matches!(&decode_result, Err(fc_webp::DecodeError::LimitExceeded(_)))
+        && pixel_buf.capacity() > required_len
+    {
+        // A later budget check (VP8L tables/transforms/alpha) can fail even
+        // after preflight; release surplus output capacity and retry once.
+        *pixel_buf = Vec::new();
+        prepare_output(&mut decoder, pixel_buf)?;
+        let dst = pixel_buf
+            .get_mut(..required_len)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "decoded WebP buffer slice out of bounds".to_owned(),
+            })?;
+        decode_result = decoder.read_image(dst);
     }
-
-    let dst = pixel_buf
-        .get_mut(..required_len)
-        .ok_or_else(|| PipelineError::DecodeFailed {
-            path: source.to_path_buf(),
-            reason: "decoded WebP buffer slice out of bounds".to_owned(),
-        })?;
-    decoder
-        .read_image(dst)
-        .map_err(|err| PipelineError::DecodeFailed {
-            path: source.to_path_buf(),
-            reason: err.to_string(),
-        })?;
+    decode_result.map_err(|err| PipelineError::DecodeFailed {
+        path: source.to_path_buf(),
+        reason: err.to_string(),
+    })?;
 
     let format = if decoder.has_alpha() {
         DecodedPixelFormat::Rgba8
@@ -1313,7 +1409,10 @@ fn decode_jxl_slice_into(
     reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
 )]
 mod tests {
-    use super::{DecodeTargetHint, DecodedPixelFormat, decode_image_into, decode_png_slice_into};
+    use super::{
+        DecodeTargetHint, DecodedPixelFormat, decode_image_into, decode_png_slice_into,
+        decode_webp_slice_with_limit,
+    };
     use crate::PipelineError;
     use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
     use fc_jpeg_enc::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
@@ -1363,6 +1462,43 @@ mod tests {
             pixel_buf.is_empty(),
             "the header must be verified before resizing the decoded buffer"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn webp_releases_surplus_output_on_decode_time_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rgb = vec![0x80_u8; 16 * 16 * 3];
+        let encoded = fc_webp::EncodeRequest::lossless(
+            &fc_webp::LosslessConfig::new(),
+            &rgb,
+            fc_webp::PixelLayout::Rgb8,
+            16,
+            16,
+        )
+        .encode()?;
+        let mut compact = Vec::new();
+        compact.try_reserve_exact(encoded.len())?;
+        compact.extend_from_slice(&encoded);
+        let expected = ImageDimensions::new(16, 16)?;
+        let mut pixel_buf = Vec::new();
+        pixel_buf.try_reserve_exact(8_000)?;
+        // With 8_000 bytes of retained output capacity, preflight succeeds
+        // (2 x 16x16 RGBA = 2_048) but the VP8L transform/entropy peak
+        // (12_860+) exceeds the remainder; releasing the surplus buffer to
+        // the exact 768-byte requirement lets the decode finish.
+        let meta = decode_webp_slice_with_limit(
+            Path::new("retained-capacity.webp"),
+            expected,
+            compact.as_slice(),
+            compact.capacity(),
+            u64::try_from(compact.len()).unwrap_or(u64::MAX),
+            &mut pixel_buf,
+            16_000,
+        )?;
+        assert_eq!(meta.format, DecodedPixelFormat::Rgb8);
+        assert_eq!(meta.byte_len, 16 * 16 * 3);
+        assert_eq!(pixel_buf.len(), 16 * 16 * 3);
         Ok(())
     }
 
