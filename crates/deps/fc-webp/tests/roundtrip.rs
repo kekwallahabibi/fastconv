@@ -668,6 +668,38 @@ fn decodes_libwebp_blended_animation_like_libwebp() -> TestResult {
 }
 
 #[test]
+fn compressed_alpha_respects_remaining_budget() -> TestResult {
+    let rgba = pattern_rgba(16, 16);
+    let encoded = EncodeRequest::lossy(
+        &LossyConfig::new().with_quality(80.0),
+        &rgba,
+        PixelLayout::Rgba8,
+        16,
+        16,
+    )
+    .encode()?;
+    let mut decoder = WebPDecoder::new(&encoded)?;
+    assert!(decoder.has_alpha());
+    let mut buf = vec![0_u8; decoder.output_buffer_size().unwrap_or(0)];
+    // RGBA output (1024) + visible VP8 planes (256 + 2*64) leaves no room
+    // for the compressed ALPH stream.
+    let tight = 16 * 16 * 4 + 16 * 16 + 2 * 8 * 8;
+    decoder.set_memory_limit(tight);
+    assert!(matches!(
+        decoder.read_image(&mut buf),
+        Err(fc_webp::DecodeError::LimitExceeded(_))
+    ));
+
+    let mut decoder = WebPDecoder::new(&encoded)?;
+    decoder.set_memory_limit(1_000_000);
+    decoder.read_image(&mut buf)?;
+    assert_eq!(buf[3], rgba[3]);
+    assert_eq!(buf[4 + 3], rgba[4 + 3]);
+    assert_eq!(buf[8 + 3], rgba[8 + 3]);
+    Ok(())
+}
+
+#[test]
 fn rejects_oversized_animated_canvas_before_output_allocation() -> TestResult {
     let mut huge = FF_ANIM_RGBA.to_vec();
     // VP8X payload starts at offset 20: flags(1) reserved(3) width-1(3)

@@ -109,14 +109,18 @@ struct BoolEncoder {
 }
 
 impl BoolEncoder {
-    fn new() -> Self {
-        Self {
-            out: Vec::new(),
+    fn new(capacity: usize) -> std::result::Result<Self, crate::EncodeError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(capacity).map_err(|_| {
+            crate::EncodeError::InvalidInput("vp8: bitstream allocation failed".to_owned())
+        })?;
+        Ok(Self {
+            out,
             range: 255,
             bottom: 0,
             bit_count: 24,
             failed: false,
-        }
+        })
     }
 
     fn push_byte(&mut self, byte: u8) {
@@ -124,11 +128,8 @@ impl BoolEncoder {
             return;
         }
         if self.out.len() == self.out.capacity() {
-            let grow = self.out.len().clamp(1024, 1 << 20);
-            if self.out.try_reserve(grow).is_err() {
-                self.failed = true;
-                return;
-            }
+            self.failed = true;
+            return;
         }
         self.out.push(byte);
     }
@@ -1957,9 +1958,10 @@ pub(crate) fn encode_intra(
     let u_f32: Vec<f32> = to_f32_plane(&src_u)?;
     let v_f32: Vec<f32> = to_f32_plane(&src_v)?;
 
-    let mut part1_enc = BoolEncoder::new();
+    let macroblocks = mb_w.saturating_mul(mb_h);
+    let mut part1_enc = BoolEncoder::new(macroblocks.saturating_mul(128).saturating_add(1024))?;
     write_header(&mut part1_enc, &header);
-    let mut token_enc = BoolEncoder::new();
+    let mut token_enc = BoolEncoder::new(macroblocks.saturating_mul(1024).saturating_add(4096))?;
 
     let mut above_has: Vec<MbHas> = vec![MbHas::default(); mb_w];
     let mut above_y2: Vec<bool> = vec![false; mb_w];

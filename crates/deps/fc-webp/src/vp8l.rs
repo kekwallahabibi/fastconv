@@ -92,13 +92,16 @@ pub(crate) struct BitWriter {
 }
 
 impl BitWriter {
-    pub(crate) fn new() -> Self {
-        Self {
-            data: Vec::new(),
+    pub(crate) fn new(capacity: usize) -> std::result::Result<Self, EncodeError> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(capacity)
+            .map_err(|_| encode_invalid("vp8l: bitstream allocation failed"))?;
+        Ok(Self {
+            data,
             cur: 0,
             nbits: 0,
             failed: false,
-        }
+        })
     }
 
     fn push_byte(&mut self, byte: u8) {
@@ -106,11 +109,8 @@ impl BitWriter {
             return;
         }
         if self.data.len() == self.data.capacity() {
-            let grow = self.data.len().clamp(4096, 1 << 20);
-            if self.data.try_reserve(grow).is_err() {
-                self.failed = true;
-                return;
-            }
+            self.failed = true;
+            return;
         }
         self.data.push(byte);
     }
@@ -916,6 +916,8 @@ fn apply_inverse_transforms(
     mut pixels: Vec<u32>,
     transforms: &[Transform],
     orig_h: usize,
+    limit: usize,
+    retained: usize,
 ) -> Result<Vec<u32>> {
     for tr in transforms.iter().rev() {
         match tr {
@@ -999,6 +1001,15 @@ fn apply_inverse_transforms(
                 let index_bits = 8_u32 >> *width_bits;
                 let index_mask = (1_u32 << index_bits) - 1;
                 let target_len = stage_w * orig_h;
+                let target_bytes = target_len
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .ok_or_else(|| {
+                        DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
+                    })?;
+                let combined = target_bytes.checked_add(retained).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
+                })?;
+                charge(combined, limit)?;
                 // Expand in place: every output position of bundled pixel
                 // (y, bx) is >= its input index, so walking bundled pixels
                 // in reverse order never overwrites unread input.
@@ -1230,7 +1241,7 @@ pub(crate) fn decode(data: &[u8], limit: usize) -> Result<(Vec<u32>, u32, u32, b
     let _ = reader.read_bits(3)?;
     let (transforms, cur_w, cur_h, retained) = read_transforms(&mut reader, w, h, limit)?;
     let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit, retained)?;
-    let out = apply_inverse_transforms(pixels, &transforms, h)?;
+    let out = apply_inverse_transforms(pixels, &transforms, h, limit, retained)?;
     Ok((out, width, height, alpha_used))
 }
 
@@ -1252,7 +1263,7 @@ pub(crate) fn decode_alpha_stream(
     // conforming encoders) followed by entropy-coded image data.
     let (transforms, cur_w, cur_h, retained) = read_transforms(&mut reader, width, height, limit)?;
     let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit, retained)?;
-    let out = apply_inverse_transforms(pixels, &transforms, height)?;
+    let out = apply_inverse_transforms(pixels, &transforms, height, limit, retained)?;
     drop(transforms);
     let alpha_live = out
         .len()
@@ -1366,7 +1377,8 @@ pub(crate) fn encode(
     alpha_used: bool,
     exhaustive_predictors: bool,
 ) -> std::result::Result<Vec<u8>, EncodeError> {
-    let mut writer = BitWriter::new();
+    let capacity = argb.len().saturating_mul(5).saturating_add(4096);
+    let mut writer = BitWriter::new(capacity)?;
     writer.push_byte(0x2f);
     writer.write_bits(u32::try_from(width.saturating_sub(1)).unwrap_or(0), 14);
     writer.write_bits(u32::try_from(height.saturating_sub(1)).unwrap_or(0), 14);
@@ -1389,7 +1401,8 @@ pub(crate) fn encode_alpha(
     for &a in alpha {
         argb.push(0xff00_0000 | (u32::from(a) << 8));
     }
-    let mut writer = BitWriter::new();
+    let capacity = alpha.len().saturating_mul(5).saturating_add(4096);
+    let mut writer = BitWriter::new(capacity)?;
     // Transform section: no transforms. The entropy-coded image then
     // follows the spatially-coded form (cache bit, meta-prefix bit,
     // one prefix-code group), matching `decode_alpha_stream`.
@@ -1525,7 +1538,9 @@ mod tests {
 
     #[test]
     fn meta_prefix_group_tables_are_charged_against_the_limit() {
-        let mut w = BitWriter::new();
+        let Ok(mut w) = BitWriter::new(16_384) else {
+            return;
+        };
         w.push_byte(0x2f); // VP8L signature
         w.write_bits(3, 14); // width - 1
         w.write_bits(3, 14); // height - 1
@@ -1545,5 +1560,64 @@ mod tests {
             matches!(err, Err(DecodeError::LimitExceeded(_))),
             "expected LimitExceeded, got {err:?}"
         );
+    }
+
+    #[test]
+    fn palette_expansion_is_charged_with_retained_transforms() {
+        let Ok(mut w) = BitWriter::new(65_536) else {
+            return;
+        };
+        // Color transform on 64x64 with 16x16 blocks (size_bits 2): retains
+        // 256 ColorElem entries (3072 bytes).
+        w.write_bit(1);
+        w.write_bits(1, 2);
+        w.write_bits(0, 3);
+        w.write_bit(0);
+        write_entropy_group(&mut w, &[0xff00_0000_u32; 256], 280);
+        // Two-color indexing transform: retained palette 8 bytes; bundled
+        // image is 8x64, expanding back to 64x64 (16384 bytes).
+        w.write_bit(1);
+        w.write_bits(3, 2);
+        w.write_bits(1, 8);
+        w.write_bit(0);
+        // Palette is delta-coded: black, then red delta.
+        write_entropy_group(&mut w, &[0xff00_0000_u32, 0x00ff_0000_u32], 280);
+        w.write_bit(0); // end transforms
+        let mut main = Vec::new();
+        if main.try_reserve_exact(8 * 64).is_err() {
+            return;
+        }
+        // One-bit indices alternate 0,1,0,1,... across each bundle.
+        main.extend(std::iter::repeat_n(0x0000_aa00_u32, 8 * 64));
+        w.write_bit(0); // no color cache
+        w.write_bit(0); // no meta prefix
+        write_entropy_group(&mut w, &main, 280);
+        let stream = w.finish().unwrap_or_default();
+        // 10k + retained would pass each check alone but not together:
+        // main image (2048) + color elems (3072) + palette (8) +
+        // prefix tables (~9216) is 14344 <= 16000, then expansion needs
+        // 16384 + 3080 = 19464 > 16000.
+        assert!(matches!(
+            decode_alpha_stream(&stream, 64, 64, 16_000),
+            Err(DecodeError::LimitExceeded(_))
+        ));
+        let mut full = vec![0x2f_u8];
+        let header = 63_u32 | (63_u32 << 14);
+        full.extend_from_slice(&header.to_le_bytes());
+        full.extend_from_slice(&stream);
+        assert!(matches!(
+            decode(&full, 16_000),
+            Err(DecodeError::LimitExceeded(_))
+        ));
+        let Ok((pixels, width, height, _)) = decode(&full, 100_000) else {
+            return;
+        };
+        assert_eq!((width, height), (64, 64));
+        assert_eq!(pixels.first().copied(), Some(0xff00_0000));
+        assert_eq!(pixels.get(1).copied(), Some(0xffff_0000));
+        let Ok(alpha) = decode_alpha_stream(&stream, 64, 64, 100_000) else {
+            return;
+        };
+        assert_eq!(alpha.len(), 64 * 64);
     }
 }
