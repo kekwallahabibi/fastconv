@@ -53,7 +53,9 @@ Options:
                         lossless), jxl (lossy and lossless), avif, and tiff with
                         --tiff-compression deflate (or no --tiff-compression).
                         Rejected: bmp, qoi, ico, pnm, jpeg, gif, heic, and tiff
-                        with lzw/packbits/none; CPU only.
+                        with lzw/packbits/none; CPU only. For webp, fast uses
+                        a reduced predictor set without B_PRED; balanced and
+                        best share the full predictor search.
   --tiff-compression <deflate|lzw|packbits|none>
                         TIFF compression family (default: deflate level=fast).
                         Supported only for .tiff on the cpu backend; rejected for

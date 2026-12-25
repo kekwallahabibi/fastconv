@@ -139,6 +139,9 @@ impl Huffman {
         let mut counts = [0_u16; 16];
         let mut kraft: u32 = 0;
         let mut used: Vec<(u8, u32)> = Vec::new();
+        used.try_reserve_exact(lengths.len()).map_err(|_| {
+            DecodeError::LimitExceeded("vp8l: huffman table exceeds memory".to_owned())
+        })?;
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 15 {
                 return Err(invalid("vp8l: huffman code length exceeds 15"));
@@ -151,6 +154,14 @@ impl Huffman {
         }
         if kraft > (1 << 15) {
             return Err(invalid("vp8l: overfull huffman code"));
+        }
+        if used.len() == 1 && used[0].0 != 1 {
+            return Err(invalid(
+                "vp8l: single-symbol huffman code must have length 1",
+            ));
+        }
+        if used.len() > 1 && kraft != (1 << 15) {
+            return Err(invalid("vp8l: incomplete huffman code"));
         }
         used.sort_unstable();
         let symbols: Vec<u32> = used.iter().map(|&(_, s)| s).collect();
@@ -331,11 +342,17 @@ fn read_prefix_code(reader: &mut BitReader<'_>, alphabet: usize) -> Result<Huffm
         let num_symbols = reader.read_bit()? + 1;
         let is_first_8bits = reader.read_bit()?;
         let sym0 = reader.read_bits(1 + 7 * is_first_8bits)? as usize;
+        if sym0 >= alphabet {
+            return Err(invalid("vp8l: simple prefix symbol out of range"));
+        }
         if let Some(slot) = lengths.get_mut(sym0) {
             *slot = 1;
         }
         if num_symbols == 2 {
             let sym1 = reader.read_bits(8)? as usize;
+            if sym1 >= alphabet {
+                return Err(invalid("vp8l: simple prefix symbol out of range"));
+            }
             if let Some(slot) = lengths.get_mut(sym1) {
                 *slot = 1;
             }
@@ -676,10 +693,31 @@ fn decode_image_data(
     } else {
         1
     };
-    if num_groups > 65_538 {
+    if num_groups > 65_536 {
         return Err(invalid("vp8l: too many meta prefix groups"));
     }
+    // Charge the expanded prefix-code tables against the decode limit
+    // before allocating: a tiny entropy image can request 65536 groups.
+    let group_symbols = (256 + 24 + cache_size)
+        .checked_add(256 * 3)
+        .and_then(|n| n.checked_add(40))
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
+    let group_bytes = group_symbols
+        .checked_mul(std::mem::size_of::<u32>())
+        .and_then(|n| n.checked_add(5 * 64))
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
+    let table_bytes = num_groups
+        .checked_mul(group_bytes)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
+    if table_bytes > limit {
+        return Err(DecodeError::LimitExceeded(
+            "vp8l: prefix code tables exceed memory limit".to_owned(),
+        ));
+    }
     let mut groups: Vec<PrefixGroup> = Vec::new();
+    groups
+        .try_reserve_exact(num_groups)
+        .map_err(|_| DecodeError::LimitExceeded("vp8l: prefix groups exceed memory".to_owned()))?;
     for _ in 0..num_groups {
         groups.push(PrefixGroup {
             green: read_prefix_code(reader, 256 + 24 + cache_size)?,
@@ -689,7 +727,10 @@ fn decode_image_data(
             dist: read_prefix_code(reader, 40)?,
         });
     }
-    let mut pixels: Vec<u32> = Vec::with_capacity(npixels);
+    let mut pixels: Vec<u32> = Vec::new();
+    pixels
+        .try_reserve_exact(npixels)
+        .map_err(|_| DecodeError::LimitExceeded("vp8l: pixel buffer exceeds memory".to_owned()))?;
     let mut idx = 0_usize;
     while idx < npixels {
         let group_idx = if entropy_image.is_empty() {
@@ -801,13 +842,14 @@ fn color_delta(t: i32, c: i32) -> i32 {
 
 #[allow(
     clippy::many_single_char_names,
-    reason = "transform loops use the RFC 9649 scan-line x/y notation"
+    clippy::too_many_lines,
+    reason = "transform loops use the RFC 9649 scan-line x/y notation and cover all four transforms in one pass"
 )]
 fn apply_inverse_transforms(
     mut pixels: Vec<u32>,
     transforms: &[Transform],
     orig_h: usize,
-) -> Vec<u32> {
+) -> Result<Vec<u32>> {
     for tr in transforms.iter().rev() {
         match tr {
             Transform::Predictor {
@@ -818,7 +860,11 @@ fn apply_inverse_transforms(
                 h,
             } => {
                 let (iw, ih) = (*w, *h);
-                let mut out = vec![0_u32; pixels.len()];
+                let mut out = Vec::new();
+                out.try_reserve_exact(pixels.len()).map_err(|_| {
+                    DecodeError::LimitExceeded("vp8l: predictor output exceeds memory".to_owned())
+                })?;
+                out.resize(pixels.len(), 0);
                 for y in 0..ih {
                     for x in 0..iw {
                         let i = y * iw + x;
@@ -879,7 +925,15 @@ fn apply_inverse_transforms(
                 orig_w: stage_w,
             } => {
                 let per = 1_usize << width_bits;
-                let mut out: Vec<u32> = Vec::with_capacity(stage_w * orig_h);
+                // RFC 9649 section 3.5.4: `width_bits` is the number of
+                // bundled indices per green byte's bit width (log2), while
+                // each packed index itself takes 8 >> width_bits bits.
+                let index_bits = 8_u32 >> *width_bits;
+                let index_mask = (1_u32 << index_bits) - 1;
+                let mut out: Vec<u32> = Vec::new();
+                out.try_reserve_exact(stage_w * orig_h).map_err(|_| {
+                    DecodeError::LimitExceeded("vp8l: palette output exceeds memory".to_owned())
+                })?;
                 for y in 0..*h {
                     for bx in 0..*w {
                         let bundled = pixels[y * *w + bx];
@@ -888,9 +942,7 @@ fn apply_inverse_transforms(
                             if bx * per + k >= *stage_w {
                                 continue;
                             }
-                            let sub_idx = ((g >> (k * *width_bits as usize))
-                                & ((1_u32 << *width_bits) - 1))
-                                as usize;
+                            let sub_idx = ((g >> (k as u32 * index_bits)) & index_mask) as usize;
                             out.push(palette.get(sub_idx).copied().unwrap_or(0));
                         }
                     }
@@ -904,7 +956,7 @@ fn apply_inverse_transforms(
             }
         }
     }
-    pixels
+    Ok(pixels)
 }
 
 fn read_transforms(
@@ -1034,7 +1086,7 @@ pub(crate) fn decode(data: &[u8], limit: usize) -> Result<(Vec<u32>, u32, u32, b
     let _ = reader.read_bits(3)?;
     let (transforms, cur_w, cur_h) = read_transforms(&mut reader, w, h, limit)?;
     let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit)?;
-    let out = apply_inverse_transforms(pixels, &transforms, h);
+    let out = apply_inverse_transforms(pixels, &transforms, h)?;
     Ok((out, width, height, alpha_used))
 }
 
@@ -1047,13 +1099,24 @@ pub(crate) fn decode_alpha_stream(
     height: usize,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    let npixels = width
+        .checked_mul(height)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?;
+    check_budget(npixels, limit)?;
     let mut reader = BitReader::new(data);
     // The stream carries the transform section (here always empty for
     // conforming encoders) followed by entropy-coded image data.
     let (transforms, cur_w, cur_h) = read_transforms(&mut reader, width, height, limit)?;
     let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit)?;
-    let out = apply_inverse_transforms(pixels, &transforms, height);
-    Ok(out.iter().map(|&px| low_byte(px >> 8)).collect())
+    let out = apply_inverse_transforms(pixels, &transforms, height)?;
+    let mut alpha = Vec::new();
+    alpha
+        .try_reserve_exact(out.len())
+        .map_err(|_| DecodeError::LimitExceeded("vp8l: alpha output exceeds memory".to_owned()))?;
+    for &px in &out {
+        alpha.push(low_byte(px >> 8));
+    }
+    Ok(alpha)
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,4 +1330,42 @@ fn encode_body(
     writer.write_bit(0);
     writer.write_bit(0);
     write_entropy_group(writer, &stage, 280);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huffman_rejects_incomplete_and_overfull_tables() {
+        assert!(Huffman::from_lengths(&[2, 0]).is_err());
+        assert!(Huffman::from_lengths(&[1, 1, 1]).is_err());
+        assert!(Huffman::from_lengths(&[2, 2, 0]).is_err());
+        assert!(Huffman::from_lengths(&[1, 0]).is_ok());
+        assert!(Huffman::from_lengths(&[1, 1]).is_ok());
+    }
+
+    #[test]
+    fn meta_prefix_group_tables_are_charged_against_the_limit() {
+        let mut w = BitWriter::new();
+        w.data.push(0x2f); // VP8L signature
+        w.write_bits(3, 14); // width - 1
+        w.write_bits(3, 14); // height - 1
+        w.write_bit(0); // alpha not used
+        w.write_bits(0, 3); // version
+        w.write_bit(0); // no transforms
+        w.write_bit(0); // no color cache
+        w.write_bit(1); // meta prefix codes present
+        w.write_bits(0, 3); // prefix_bits = 2 -> 1x1 entropy image
+        w.write_bit(0); // entropy image: no color cache
+        // 1x1 entropy image with pixel 0x00ffff00 -> max meta code 0xffff,
+        // i.e. 65536 prefix groups requested from a tiny input.
+        write_entropy_group(&mut w, &[0x00ff_ff00], 280);
+        let bytes = w.finish();
+        let err = decode(&bytes, 1_000_000);
+        assert!(
+            matches!(err, Err(DecodeError::LimitExceeded(_))),
+            "expected LimitExceeded, got {err:?}"
+        );
+    }
 }

@@ -42,6 +42,7 @@ struct BoolDecoder<'a> {
     range: u32,
     value: u32,
     bit_count: u32,
+    overread: bool,
 }
 
 impl<'a> BoolDecoder<'a> {
@@ -54,13 +55,17 @@ impl<'a> BoolDecoder<'a> {
             range: 255,
             value: (b0 << 8) | b1,
             bit_count: 0,
+            overread: data.is_empty(),
         }
     }
 
     fn next_byte(&mut self) -> u32 {
-        let b = u32::from(self.data.get(self.pos).copied().unwrap_or(0));
+        let Some(&byte) = self.data.get(self.pos) else {
+            self.overread = true;
+            return 0;
+        };
         self.pos += 1;
-        b
+        u32::from(byte)
     }
 
     fn read_bool(&mut self, prob: u32) -> u32 {
@@ -497,6 +502,9 @@ pub(crate) fn frame_dimensions(data: &[u8]) -> Result<(u32, u32)> {
     if data.len() < 10 {
         return Err(invalid("vp8: frame too short"));
     }
+    if data[0] & 1 != 0 {
+        return Err(invalid("vp8: interframes are not supported"));
+    }
     if data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
         return Err(invalid("vp8: bad keyframe start code"));
     }
@@ -528,6 +536,15 @@ fn plane_get(plane: &[u8], stride: usize, x: isize, y: isize) -> i32 {
 
 fn clamp255(v: i32) -> u8 {
     u8::try_from(v.clamp(0, 255)).unwrap_or(0)
+}
+
+fn alloc_plane(bytes: usize) -> Result<Vec<u8>> {
+    let mut plane = Vec::new();
+    plane
+        .try_reserve_exact(bytes)
+        .map_err(|_| DecodeError::LimitExceeded("vp8: plane allocation failed".to_owned()))?;
+    plane.resize(bytes, 128);
+    Ok(plane)
 }
 
 /// DC / V / H / TM prediction for a square block of `size` pixels.
@@ -759,11 +776,30 @@ fn predict4(mode: usize, a: &[i32; 8], l: &[i32; 4], p: i32, out: &mut [u8; 16])
     clippy::many_single_char_names,
     reason = "coordinates and edge arrays mirror the RFC 6386 section 12.3 block geometry notation"
 )]
-fn gather4(plane: &[u8], stride: usize, x: isize, y: isize) -> ([i32; 8], [i32; 4], i32) {
+fn gather4(
+    plane: &[u8],
+    stride: usize,
+    x: isize,
+    y: isize,
+    mb_x: usize,
+    mb_y: usize,
+) -> ([i32; 8], [i32; 4], i32) {
     let p = plane_get(plane, stride, x - 1, y - 1);
     let mut a = [0_i32; 8];
     for (i, slot) in a.iter_mut().enumerate() {
-        *slot = plane_get(plane, stride, x + i as isize, y - 1);
+        let (ax, ay) = if i < 4 {
+            (x + i as isize, y - 1)
+        } else if x == mb_x as isize + 12 {
+            // RFC 6386 section 12.3: the four extra above-right pixels of
+            // right-edge subblocks (3, 7, 11, 15) are those at
+            // (-1, 16..=19) of the macroblock, i.e. the row above it;
+            // `plane_get` clamps the rightmost macroblock to (-1, 15) and
+            // the top row to 127.
+            (mb_x as isize + 12 + i as isize, mb_y as isize - 1)
+        } else {
+            (x + i as isize, y - 1)
+        };
+        *slot = plane_get(plane, stride, ax, ay);
     }
     let mut l = [0_i32; 4];
     for (i, slot) in l.iter_mut().enumerate() {
@@ -780,16 +816,18 @@ const SIN_PI8: i32 = 35468;
 const COS_PI8_M1: i32 = 20091;
 
 fn idct4x4(input: &[i32; 16]) -> [i32; 16] {
-    let mut tmp = [0_i32; 16];
+    let sin = i64::from(SIN_PI8);
+    let cos = i64::from(COS_PI8_M1);
+    let mut tmp = [0_i64; 16];
     for col in 0..4 {
-        let c0 = input[col];
-        let c1 = input[4 + col];
-        let c2 = input[8 + col];
-        let c3 = input[12 + col];
+        let c0 = i64::from(input[col]);
+        let c1 = i64::from(input[4 + col]);
+        let c2 = i64::from(input[8 + col]);
+        let c3 = i64::from(input[12 + col]);
         let a1 = c0 + c2;
         let b1 = c0 - c2;
-        let cc = ((c1 * SIN_PI8) >> 16) - (c3 + ((c3 * COS_PI8_M1) >> 16));
-        let dd = (c1 + ((c1 * COS_PI8_M1) >> 16)) + ((c3 * SIN_PI8) >> 16);
+        let cc = ((c1 * sin) >> 16) - (c3 + ((c3 * cos) >> 16));
+        let dd = (c1 + ((c1 * cos) >> 16)) + ((c3 * sin) >> 16);
         tmp[col] = a1 + dd;
         tmp[4 + col] = b1 + cc;
         tmp[8 + col] = b1 - cc;
@@ -804,12 +842,12 @@ fn idct4x4(input: &[i32; 16]) -> [i32; 16] {
         let c3 = tmp[base + 3];
         let a1 = c0 + c2;
         let b1 = c0 - c2;
-        let cc = ((c1 * SIN_PI8) >> 16) - (c3 + ((c3 * COS_PI8_M1) >> 16));
-        let dd = (c1 + ((c1 * COS_PI8_M1) >> 16)) + ((c3 * SIN_PI8) >> 16);
-        out[base] = (a1 + dd + 4) >> 3;
-        out[base + 1] = (b1 + cc + 4) >> 3;
-        out[base + 2] = (b1 - cc + 4) >> 3;
-        out[base + 3] = (a1 - dd + 4) >> 3;
+        let cc = ((c1 * sin) >> 16) - (c3 + ((c3 * cos) >> 16));
+        let dd = (c1 + ((c1 * cos) >> 16)) + ((c3 * sin) >> 16);
+        out[base] = ((a1 + dd + 4) >> 3) as i32;
+        out[base + 1] = ((b1 + cc + 4) >> 3) as i32;
+        out[base + 2] = ((b1 - cc + 4) >> 3) as i32;
+        out[base + 3] = ((a1 - dd + 4) >> 3) as i32;
     }
     out
 }
@@ -1191,6 +1229,9 @@ fn apply_loop_filter(
     infos: &[(i32, bool)],
     header: &Header,
 ) {
+    if header.lf_level == 0 {
+        return;
+    }
     for my in 0..mb_h {
         for mx in 0..mb_w {
             let (level, skip_sub) = infos[my * mb_w + mx];
@@ -1390,6 +1431,9 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
     if part1_end > data.len() {
         return Err(invalid("vp8: first partition overruns frame"));
     }
+    if data.get(part1_start) == Some(&0xff) {
+        return Err(invalid("vp8: invalid bool decoder start byte"));
+    }
     let mut part1 = BoolDecoder::new(&data[part1_start..part1_end]);
     let header = parse_header(&mut part1);
     // Token partitions follow the (optional) raw partition sizes.
@@ -1419,8 +1463,16 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
             token_datas.push(&data[cursor..]);
         }
     }
-    let mut token_decoders: Vec<BoolDecoder<'_>> =
-        token_datas.iter().map(|d| BoolDecoder::new(d)).collect();
+    let mut token_decoders: Vec<BoolDecoder<'_>> = Vec::new();
+    token_decoders
+        .try_reserve_exact(token_datas.len())
+        .map_err(|_| DecodeError::LimitExceeded("vp8: token decoders exceed memory".to_owned()))?;
+    for d in &token_datas {
+        if d.first() == Some(&0xff) {
+            return Err(invalid("vp8: invalid bool decoder start byte"));
+        }
+        token_decoders.push(BoolDecoder::new(d));
+    }
 
     let mb_w = w.div_ceil(16);
     let mb_h = h.div_ceil(16);
@@ -1428,20 +1480,27 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
     let c_stride = mb_w * 8;
     let y_size = y_stride * mb_h * 16;
     let c_size = c_stride * mb_h * 8;
-    if y_size
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let yuv_bytes = y_size
         .checked_add(2 * c_size)
-        .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?
-        > limit
-        && limit > 0
-    {
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
+    let out_bytes = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_add(2 * cw * ch))
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
+    let peak = yuv_bytes
+        .checked_add(out_bytes)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
+    if peak > limit {
         return Err(DecodeError::LimitExceeded(
             "vp8: decoded frame exceeds memory limit".to_owned(),
         ));
     }
     let mut planes: [Vec<u8>; 3] = [
-        vec![128_u8; y_size],
-        vec![128_u8; c_size],
-        vec![128_u8; c_size],
+        alloc_plane(y_size)?,
+        alloc_plane(c_size)?,
+        alloc_plane(c_size)?,
     ];
     let strides = [y_stride, c_stride, c_stride];
 
@@ -1591,7 +1650,8 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
                 let resid = idct4x4(&dq);
                 let mut pred4 = [0_u8; 16];
                 if y_mode == 4 {
-                    let (a, l, p) = gather4(&planes[0], y_stride, bx as isize, by as isize);
+                    let (a, l, p) =
+                        gather4(&planes[0], y_stride, bx as isize, by as isize, mbx, mby);
                     predict4(bmodes[j], &a, &l, p, &mut pred4);
                 }
                 for r in 0..4 {
@@ -1649,16 +1709,27 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
         }
     }
 
+    if part1.overread || token_decoders.iter().any(|d| d.overread) {
+        return Err(invalid("vp8: truncated partition"));
+    }
+
     apply_loop_filter(&mut planes, strides, mb_w, mb_h, &lf_infos, &header);
 
-    let cw = w.div_ceil(2);
-    let ch = h.div_ceil(2);
-    let mut y_out = Vec::with_capacity(w * h);
+    let mut y_out = Vec::new();
+    y_out
+        .try_reserve_exact(w * h)
+        .map_err(|_| DecodeError::LimitExceeded("vp8: output exceeds memory".to_owned()))?;
     for row in 0..h {
         y_out.extend_from_slice(&planes[0][row * y_stride..row * y_stride + w]);
     }
-    let mut u_out = Vec::with_capacity(cw * ch);
-    let mut v_out = Vec::with_capacity(cw * ch);
+    let mut u_out = Vec::new();
+    u_out
+        .try_reserve_exact(cw * ch)
+        .map_err(|_| DecodeError::LimitExceeded("vp8: output exceeds memory".to_owned()))?;
+    let mut v_out = Vec::new();
+    v_out
+        .try_reserve_exact(cw * ch)
+        .map_err(|_| DecodeError::LimitExceeded("vp8: output exceeds memory".to_owned()))?;
     for row in 0..ch {
         u_out.extend_from_slice(&planes[1][row * c_stride..row * c_stride + cw]);
         v_out.extend_from_slice(&planes[2][row * c_stride..row * c_stride + cw]);
@@ -1769,7 +1840,7 @@ pub(crate) fn encode_intra(
     h: usize,
     quality: f32,
     method: u8,
-) -> Vec<u8> {
+) -> std::result::Result<Vec<u8>, crate::EncodeError> {
     let qi = (((100.0 - quality) * 1.27).round() as i32).clamp(0, 127);
     let quant = quantizer_for(
         qi,
@@ -1898,7 +1969,8 @@ pub(crate) fn encode_intra(
                     let mut sub_best = 0_usize;
                     let mut sub_sse = f64::MAX;
                     for mode in 0..10_usize {
-                        let (a, l, p) = gather4(&recon[0], y_stride, bx as isize, by as isize);
+                        let (a, l, p) =
+                            gather4(&recon[0], y_stride, bx as isize, by as isize, mbx, mby);
                         let mut pred4 = [0_u8; 16];
                         predict4(mode, &a, &l, p, &mut pred4);
                         let mut sse = 0_f64;
@@ -1979,7 +2051,8 @@ pub(crate) fn encode_intra(
                     let (sx, sy) = (j % 4, j / 4);
                     let bx = mbx + sx * 4;
                     let by = mby + sy * 4;
-                    let (a, l, p) = gather4(&recon[0], y_stride, bx as isize, by as isize);
+                    let (a, l, p) =
+                        gather4(&recon[0], y_stride, bx as isize, by as isize, mbx, mby);
                     let mut pred4 = [0_u8; 16];
                     predict4(bmodes[j], &a, &l, p, &mut pred4);
                     let mut resid = [0_f32; 16];
@@ -2161,13 +2234,24 @@ pub(crate) fn encode_intra(
 
     let part1_bytes = part1_enc.finish();
     let token_bytes = token_enc.finish();
+    if part1_bytes.len() > 0x7ffff {
+        return Err(crate::EncodeError::InvalidInput(
+            "vp8: first partition exceeds the 19-bit size field".to_owned(),
+        ));
+    }
+    let w16 = u16::try_from(w).map_err(|_| {
+        crate::EncodeError::InvalidInput("vp8: width exceeds 16-bit header field".to_owned())
+    })?;
+    let h16 = u16::try_from(h).map_err(|_| {
+        crate::EncodeError::InvalidInput("vp8: height exceeds 16-bit header field".to_owned())
+    })?;
     let mut out = Vec::with_capacity(10 + part1_bytes.len() + token_bytes.len());
-    let tag: u32 = (1_u32 << 4) | ((part1_bytes.len() as u32 & 0x7ffff) << 5);
+    let tag: u32 = (1_u32 << 4) | ((part1_bytes.len() as u32) << 5);
     out.extend_from_slice(&tag.to_le_bytes()[..3]);
     out.extend_from_slice(&[0x9d, 0x01, 0x2a]);
-    out.extend_from_slice(&(w as u16).to_le_bytes());
-    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.extend_from_slice(&w16.to_le_bytes());
+    out.extend_from_slice(&h16.to_le_bytes());
     out.extend_from_slice(&part1_bytes);
     out.extend_from_slice(&token_bytes);
-    out
+    Ok(out)
 }
