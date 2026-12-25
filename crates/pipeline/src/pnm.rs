@@ -240,7 +240,7 @@ fn parse_header(reader: &mut PnmReader<'_>) -> ParseResult<Header> {
     } else {
         reader.read_number("maxval", 65535)?
     };
-    if matches!(kind, b'4' | b'5' | b'6') {
+    if matches!(kind, b'4'..=b'6') {
         reader.consume_binary_separator()?;
     }
     let depth = match kind {
@@ -408,7 +408,7 @@ pub(crate) fn decode_pnm_slice_into(
             }
             store_raster(source, pixel_buf, &raster, expected_len)?;
         }
-        b'5' | b'6' | b'7' => {
+        b'5'..=b'7' => {
             let samples = pixel_count * usize::from(header.depth);
             if header.maxval == 255 {
                 let raster = reader
