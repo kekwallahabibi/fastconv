@@ -922,7 +922,7 @@ impl<'a> WebPDecoder<'a> {
     /// Returns [`DecodeError::LimitExceeded`] when the decoded pixels exceed
     /// the configured memory limit.
     pub fn check_memory_limit(&self) -> Result<(), DecodeError> {
-        self.check_limit()
+        self.check_next_frame_limit()
     }
 
     fn next_frame_peak(&self) -> Result<usize, DecodeError> {
@@ -1027,6 +1027,12 @@ impl<'a> WebPDecoder<'a> {
     /// Returns [`DecodeError`] when the bitstream is malformed, the
     /// decoded canvas exceeds the memory limit, or `dst` is too small.
     pub fn read_image(&mut self, dst: &mut [u8]) -> Result<(), DecodeError> {
+        let need = self
+            .output_buffer_size()
+            .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+        if dst.len() < need {
+            return Err(invalid("destination buffer too small"));
+        }
         if self.is_animated() {
             let _ = self.read_frame(dst)?;
             return Ok(());

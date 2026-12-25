@@ -705,7 +705,8 @@ fn compressed_alpha_respects_remaining_budget() -> TestResult {
 fn rejects_oversized_animated_canvas_before_output_allocation() -> TestResult {
     // 10_000x10_000: the decoder's own canvas/frame peak passes alone
     // (400 MB), but canvas + RGBA output (800 MB) exceeds 512 MiB.
-    // 65535x65535 also exceeds the 32-bit pixel-count range and is rejected.
+    // 65535x65535 exceeds the decoder's memory budget (17 GB canvas) and is
+    // rejected before allocation.
     for (canvas, bytes) in [
         (10_000_u32, [0x0f_u8, 0x27, 0x00]),
         (65_535_u32, [0xfe_u8, 0xff, 0x00]),
@@ -762,6 +763,10 @@ fn read_frame_contract_on_still_and_short_buffer() -> TestResult {
         EncodeRequest::lossless(&LosslessConfig::new(), &rgb, PixelLayout::Rgb8, 8, 8).encode()?;
     let mut decoder = WebPDecoder::new(&still)?;
     let mut too_small = vec![0_u8; 8];
+    assert!(matches!(
+        decoder.read_image(&mut too_small),
+        Err(fc_webp::DecodeError::Invalid(_))
+    ));
     assert!(matches!(
         decoder.read_frame(&mut too_small),
         Err(fc_webp::DecodeError::Invalid(_))
