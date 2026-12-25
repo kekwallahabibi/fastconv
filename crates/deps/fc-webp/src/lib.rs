@@ -1759,11 +1759,17 @@ pub mod oneshot {
         let mut decoder = WebPDecoder::new(data)?;
         let (w, h) = decoder.dimensions();
         if decoder.is_animated() {
-            // Reject an oversized canvas before sizing the output buffer.
-            decoder.check_next_frame_limit()?;
             let need = decoder
                 .output_buffer_size()
                 .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+            // The output buffer and the decoder's internal canvas/frame peak
+            // must fit together under the default limit.
+            let remaining = DEFAULT_MEMORY_LIMIT.checked_sub(need).ok_or_else(|| {
+                DecodeError::LimitExceeded("decoded image exceeds memory limit".to_owned())
+            })?;
+            decoder.set_memory_limit(remaining);
+            // Reject an oversized canvas before sizing the output buffer.
+            decoder.check_next_frame_limit()?;
             let mut native = Vec::new();
             native.try_reserve_exact(need).map_err(|_| {
                 DecodeError::LimitExceeded("decoded image exceeds memory".to_owned())
@@ -1774,11 +1780,12 @@ pub mod oneshot {
                 return Ok((native, w, h));
             }
             let rgba_len = native.len() / 3 * 4;
-            let combined = native
-                .len()
-                .checked_add(rgba_len)
+            let canvas_bytes = decoder.canvas.as_ref().map_or(0, Vec::len);
+            let combined = canvas_bytes
+                .checked_add(native.len())
+                .and_then(|n| n.checked_add(rgba_len))
                 .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
-            if combined > decoder.memory_limit {
+            if combined > DEFAULT_MEMORY_LIMIT {
                 return Err(DecodeError::LimitExceeded(
                     "decoded image exceeds memory limit".to_owned(),
                 ));

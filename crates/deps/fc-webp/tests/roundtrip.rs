@@ -703,17 +703,25 @@ fn compressed_alpha_respects_remaining_budget() -> TestResult {
 
 #[test]
 fn rejects_oversized_animated_canvas_before_output_allocation() -> TestResult {
-    let mut huge = FF_ANIM_RGBA.to_vec();
-    // VP8X payload starts at offset 20: flags(1) reserved(3) width-1(3)
-    // height-1(3). 65535x65535 still fits the 32-bit pixel-count range.
-    huge[24..27].copy_from_slice(&[0xfe, 0xff, 0x00]);
-    huge[27..30].copy_from_slice(&[0xfe, 0xff, 0x00]);
-    let decoder = WebPDecoder::new(&huge)?;
-    assert_eq!(decoder.dimensions(), (65_535, 65_535));
-    assert!(matches!(
-        oneshot::decode_rgb(&huge),
-        Err(fc_webp::DecodeError::LimitExceeded(_))
-    ));
+    // 10_000x10_000: the decoder's own canvas/frame peak passes alone
+    // (400 MB), but canvas + RGBA output (800 MB) exceeds 512 MiB.
+    // 65535x65535 also exceeds the 32-bit pixel-count range and is rejected.
+    for (canvas, bytes) in [
+        (10_000_u32, [0x0f_u8, 0x27, 0x00]),
+        (65_535_u32, [0xfe_u8, 0xff, 0x00]),
+    ] {
+        let mut huge = FF_ANIM_RGBA.to_vec();
+        // VP8X payload starts at offset 20: flags(1) reserved(3) width-1(3)
+        // height-1(3).
+        huge[24..27].copy_from_slice(&bytes);
+        huge[27..30].copy_from_slice(&bytes);
+        let decoder = WebPDecoder::new(&huge)?;
+        assert_eq!(decoder.dimensions(), (canvas, canvas));
+        assert!(matches!(
+            oneshot::decode_rgb(&huge),
+            Err(fc_webp::DecodeError::LimitExceeded(_))
+        ));
+    }
     Ok(())
 }
 

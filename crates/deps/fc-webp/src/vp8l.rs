@@ -780,7 +780,17 @@ fn decode_image_data(
         .checked_add(entropy_bytes)
         .and_then(|n| n.checked_add(table_bytes))
         .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
-    charge(total_live, limit)?;
+    // Charge one peak transient while a prefix code is constructed: lengths
+    // (1 B), `used` (8 B) and `symbols` (4 B) per green-alphabet symbol.
+    // Do not multiply this by num_groups: the transient is sequential.
+    let green_alphabet = 256 + 24 + cache_size;
+    let construction_scratch = green_alphabet
+        .checked_mul(1 + std::mem::size_of::<(u8, u32)>() + std::mem::size_of::<u32>())
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
+    let total_peak = total_live
+        .checked_add(construction_scratch)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
+    charge(total_peak, limit)?;
     let mut groups: Vec<PrefixGroup> = Vec::new();
     groups
         .try_reserve_exact(num_groups)
@@ -1599,11 +1609,12 @@ mod tests {
         w.write_bit(0); // no meta prefix
         write_entropy_group(&mut w, &main, 280);
         let stream = w.finish()?;
-        // 18_000 lets the initial pixel check (16384), every transform image
-        // and the main image decode (14344) pass, then the combined palette
-        // expansion (16384) + retained transforms (3080) = 19464 fails.
+        // 18_400 lets the initial pixel check (16384), every transform image
+        // and the main image decode (14344 + 3640 construction scratch =
+        // 17984) pass, then the combined palette expansion (16384) + retained
+        // transforms (3080) = 19464 fails.
         assert!(matches!(
-            decode_alpha_stream(&stream, 64, 64, 18_000),
+            decode_alpha_stream(&stream, 64, 64, 18_400),
             Err(DecodeError::LimitExceeded(ref msg)) if msg.contains("palette expansion")
         ));
         let mut full = vec![0x2f_u8];
@@ -1611,7 +1622,7 @@ mod tests {
         full.extend_from_slice(&header.to_le_bytes());
         full.extend_from_slice(&stream);
         assert!(matches!(
-            decode(&full, 18_000),
+            decode(&full, 18_400),
             Err(DecodeError::LimitExceeded(ref msg)) if msg.contains("palette expansion")
         ));
         let (pixels, width, height, _) = decode(&full, 100_000)?;
