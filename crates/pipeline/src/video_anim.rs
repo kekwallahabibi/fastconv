@@ -1845,7 +1845,26 @@ pub(crate) fn read_bounded_animation_file(
     path: &Path,
     limit: u64,
 ) -> Result<Vec<u8>, PipelineError> {
-    const SLACK_REREAD_THRESHOLD: usize = 64 * 1024;
+    read_bounded_animation_file_impl(path, limit, false)
+}
+
+/// [`read_bounded_animation_file`] with exact-capacity slack recovery: the
+/// second, exact-length pass described there. Only the WebP streaming
+/// admission charges retained capacity against a working set small enough
+/// for growth slack to matter, so only it opts in; every other consumer
+/// keeps the merge-base first-capture semantics.
+pub(crate) fn read_bounded_animation_file_exact(
+    path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, PipelineError> {
+    read_bounded_animation_file_impl(path, limit, true)
+}
+
+fn read_bounded_animation_file_impl(
+    path: &Path,
+    limit: u64,
+    recover_exact_capacity: bool,
+) -> Result<Vec<u8>, PipelineError> {
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
     let fingerprint = file.metadata().map(|m| (m.len(), m.modified().ok())).ok();
     let file_len = fingerprint.as_ref().map_or(0, |(len, _)| *len);
@@ -1859,8 +1878,7 @@ pub(crate) fn read_bounded_animation_file(
     };
     let mut bytes = Vec::new();
     read_animation_pass(&mut file, &mut bytes, max_read, soft_hint, path)?;
-    let slack = bytes.capacity().saturating_sub(bytes.len());
-    if slack > SLACK_REREAD_THRESHOLD {
+    if recover_exact_capacity && bytes.capacity() > bytes.len() {
         let unchanged = fingerprint.is_some_and(|fp| {
             file.metadata()
                 .map(|m| (m.len(), m.modified().ok()))
@@ -1878,6 +1896,14 @@ pub(crate) fn read_bounded_animation_file(
                     path,
                     "animation input changed size during re-read",
                 ));
+            }
+            let unchanged_after = fingerprint.is_some_and(|fp| {
+                file.metadata()
+                    .map(|m| (m.len(), m.modified().ok()))
+                    .is_ok_and(|now| now == fp)
+            });
+            if !unchanged_after {
+                return Err(decode_error(path, "animation input changed during re-read"));
             }
         }
     }
@@ -1948,7 +1974,7 @@ fn webp_streaming_pixels_impl<F>(
 where
     F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
 {
-    let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
+    let bytes = read_bounded_animation_file_exact(path, ANIM_MEMORY_LIMIT)?;
     let metadata_budget = usize::try_from(
         ANIM_MEMORY_LIMIT.saturating_sub(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX)),
     )

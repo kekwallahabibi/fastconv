@@ -250,11 +250,6 @@ fn read_retry_interrupted(file: &mut File, buf: &mut [u8]) -> io::Result<usize> 
     }
 }
 
-/// Growth slack above this threshold is worth eliminating with an exact
-/// re-read; below it the residual is allocator rounding (page-sized), which
-/// no reservation strategy can remove.
-const WEBP_SLACK_REREAD_THRESHOLD: usize = 64 * 1024;
-
 /// One bounded-growth pass over `file` into `out`, capped at `input_limit`
 /// bytes with `soft_hint` as the terminal growth hint.
 fn read_webp_pass(
@@ -364,8 +359,9 @@ fn read_webp_pass(
 /// the slacked buffer is dropped and re-read with the exact length as the
 /// terminal hint. A changed fingerprint keeps the first-pass bytes (and a
 /// failed seek likewise), so the re-read can never silently substitute
-/// different source bytes for the captured ones; a length change during
-/// the second pass is a decode failure, and I/O errors propagate as `Io`.
+/// different source bytes for the captured ones; a fingerprint or
+/// length change detected after the second pass is a decode failure,
+/// and I/O errors propagate as `Io`.
 fn read_webp_input_bounded(
     file: &mut File,
     out: &mut Vec<u8>,
@@ -389,8 +385,7 @@ fn read_webp_input_bounded(
     let start_pos = file.stream_position().ok();
     let fingerprint = file.metadata().map(|m| (m.len(), m.modified().ok())).ok();
     read_webp_pass(file, out, input_limit, soft_hint, source)?;
-    let slack = out.capacity().saturating_sub(out.len());
-    if slack > WEBP_SLACK_REREAD_THRESHOLD
+    if out.capacity() > out.len()
         && let (Some(start), Some(fp)) = (start_pos, fingerprint)
     {
         let unchanged = file
@@ -410,6 +405,16 @@ fn read_webp_input_bounded(
                 return Err(PipelineError::DecodeFailed {
                     path: source.to_path_buf(),
                     reason: "source WebP image changed size during re-read".to_owned(),
+                });
+            }
+            let unchanged_after = file
+                .metadata()
+                .map(|m| (m.len(), m.modified().ok()))
+                .is_ok_and(|now| now == fp);
+            if !unchanged_after {
+                return Err(PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "source WebP image changed during re-read".to_owned(),
                 });
             }
         }
