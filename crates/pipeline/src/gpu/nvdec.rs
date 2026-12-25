@@ -102,7 +102,7 @@ mod enabled {
     // in nvcuvid.h / cuviddec.h / cuda_runtime_api.h.
     #[allow(
         unsafe_code,
-        reason = "resolves NVCUVID C entry points via in-tree dynlib with declared signature T"
+        reason = "resolves NVCUVID/CUDA C entry points via in-tree dynlib with declared signature T"
     )]
     fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, String> {
         // SAFETY: the caller declares `T` as the C signature of `name`.
@@ -279,10 +279,6 @@ mod enabled {
         /// Records `stream` into an event and queues `ptr` for deferred unmap.
         /// The ring is drained *before* taking ownership of `ptr`, so a failure
         /// never leaves the caller's surface in two places at once.
-        #[allow(
-            unsafe_code,
-            reason = "records a CUDA event tied to an async device copy before deferring unmap"
-        )]
         fn defer(
             &mut self,
             ptr: sys::CUdeviceptr,
@@ -675,7 +671,7 @@ mod enabled {
     #[allow(
         unsafe_code,
         clippy::too_many_lines,
-        reason = "extern \"C\" NVCUVID sequence callback dereferences driver-provided format ptr"
+        reason = "extern \"C\" NVCUVID sequence callback dereferences driver user/format ptrs and calls cuvidCreateDecoder via FFI"
     )]
     unsafe extern "C" fn sequence_callback(
         user: *mut c_void,
@@ -799,7 +795,7 @@ mod enabled {
 
     #[allow(
         unsafe_code,
-        reason = "extern \"C\" NVCUVID decode callback invokes cuvidDecodePicture via FFI"
+        reason = "extern \"C\" NVCUVID decode callback dereferences driver user/picture ptrs and invokes cuvidDecodePicture via FFI"
     )]
     unsafe extern "C" fn decode_callback(
         user: *mut c_void,
@@ -832,7 +828,7 @@ mod enabled {
 
     #[allow(
         unsafe_code,
-        reason = "extern \"C\" NVCUVID display callback reads driver-provided display info ptr"
+        reason = "extern \"C\" NVCUVID display callback dereferences driver user/display ptrs, calls cuvidMapVideoFrame64 via FFI, and invokes the consumer callback"
     )]
     unsafe extern "C" fn display_callback(
         user: *mut c_void,
@@ -1148,7 +1144,7 @@ mod enabled {
         // SAFETY: callbacks only touch `state`, which outlives the parser.
         #[allow(
             unsafe_code,
-            reason = "creates a CUVID video parser referencing caller-pinned callback state"
+            reason = "creates a CUVID video parser referencing stack-local callback state kept alive until parser drop"
         )]
         let status = unsafe { (api.create_parser)(&raw mut parser, &raw mut parser_params) };
         cu_result(status, "cuvidCreateVideoParser failed")?;

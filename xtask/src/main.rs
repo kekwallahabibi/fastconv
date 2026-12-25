@@ -351,7 +351,10 @@ fn check_unsafe_allow_reasons(root: &Path) -> Result<(), String> {
     for rel in ["crates", "apps/linux-cosmic/src", "xtask/src"] {
         let base = root.join(rel);
         if !base.exists() {
-            continue;
+            return Err(format!(
+                "unsafe-allow scan root '{}' is missing; refusing to pass without scanning",
+                base.display()
+            ));
         }
         let mut stack = vec![base];
         while let Some(dir) = stack.pop() {
@@ -451,19 +454,9 @@ fn find_unsafe_allows_without_reason(source: &str) -> Vec<(usize, String)> {
                 } else if bytes.get(i..i + 2) == Some(b"/*") {
                     state = ScanState::BlockComment(1);
                     i += 2;
-                } else if b == b'r'
-                    && !matches!(bytes.get(i.wrapping_sub(1)), Some(c) if i > 0 && (c.is_ascii_alphanumeric() || *c == b'_'))
-                {
-                    let mut j = i + 1;
-                    while bytes.get(j) == Some(&b'#') {
-                        j += 1;
-                    }
-                    if bytes.get(j) == Some(&b'"') {
-                        state = ScanState::RawString { hashes: j - i - 1 };
-                        i = j + 1;
-                    } else {
-                        i += 1;
-                    }
+                } else if let Some((skip, hashes)) = match_raw_string_start(bytes, i) {
+                    state = ScanState::RawString { hashes };
+                    i += skip;
                 } else if b == b'"' {
                     state = ScanState::StringLiteral;
                     i += 1;
@@ -487,132 +480,344 @@ fn find_unsafe_allows_without_reason(source: &str) -> Vec<(usize, String)> {
     out
 }
 
+fn skip_block_comment(bytes: &[u8], mut i: usize, newlines: &mut usize) -> usize {
+    // bytes[i..] starts with "/*"; consume through the matching (nested) "*/".
+    let mut depth = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\n' {
+            *newlines += 1;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if bytes.get(i..i + 2) == Some(b"*/") {
+            depth = depth.saturating_sub(1);
+            i += 2;
+            if depth == 0 {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_attr_trivia(bytes: &[u8], i: &mut usize, newlines: &mut usize) {
+    loop {
+        match bytes.get(*i) {
+            Some(b'\n') => {
+                *newlines += 1;
+                *i += 1;
+            }
+            Some(b' ' | b'\t' | b'\r') => *i += 1,
+            Some(b'/') if bytes.get(*i..*i + 2) == Some(b"//") => {
+                while matches!(bytes.get(*i), Some(&c) if c != b'\n') {
+                    *i += 1;
+                }
+            }
+            Some(b'/') if bytes.get(*i..*i + 2) == Some(b"/*") => {
+                *i = skip_block_comment(bytes, *i, newlines);
+            }
+            _ => break,
+        }
+    }
+}
+
 fn parse_attribute(bytes: &[u8], start: usize) -> Option<(usize, usize, String)> {
+    let mut newlines = 0_usize;
     let mut i = start + 1;
+    skip_attr_trivia(bytes, &mut i, &mut newlines);
     if bytes.get(i) == Some(&b'!') {
         i += 1;
-    }
-    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-        i += 1;
+        skip_attr_trivia(bytes, &mut i, &mut newlines);
     }
     if bytes.get(i) != Some(&b'[') {
         return None;
     }
     let mut depth = 0_usize;
-    let mut newlines = 0_usize;
-    let mut in_str = false;
-    let mut raw_hashes: Option<usize> = None;
     while let Some(&b) = bytes.get(i) {
         if b == b'\n' {
             newlines += 1;
-        }
-        if let Some(hashes) = raw_hashes {
-            if b == b'"' && has_closing_hashes(bytes, i + 1, hashes) {
-                i += 1 + hashes;
-                raw_hashes = None;
-                continue;
-            }
             i += 1;
-            continue;
-        }
-        if in_str {
-            if b == b'\\' {
-                if bytes.get(i + 1) == Some(&b'\n') {
+        } else if bytes.get(i..i + 2) == Some(b"//") {
+            while matches!(bytes.get(i), Some(&c) if c != b'\n') {
+                i += 1;
+            }
+        } else if bytes.get(i..i + 2) == Some(b"/*") {
+            i = skip_block_comment(bytes, i, &mut newlines);
+        } else if let Some((skip, hashes)) = match_raw_string_start(bytes, i) {
+            i += skip;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
                     newlines += 1;
                 }
-                i += 2;
-                continue;
+                if c == b'"' && has_closing_hashes(bytes, i + 1, hashes) {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
             }
-            if b == b'"' {
-                in_str = false;
-            }
+        } else if b == b'"' {
             i += 1;
-            continue;
-        }
-        if b == b'r' {
-            let mut j = i + 1;
-            while bytes.get(j) == Some(&b'#') {
-                j += 1;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
+                    newlines += 1;
+                }
+                if c == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        newlines += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if c == b'"' {
+                    break;
+                }
             }
-            if bytes.get(j) == Some(&b'"') {
-                raw_hashes = Some(j - i - 1);
-                i = j + 1;
-                continue;
-            }
-        }
-        if b == b'"' {
-            in_str = true;
+        } else if b == b'\''
+            && let Some(len) = char_literal_len(bytes, i)
+        {
+            i += len;
         } else if b == b'[' {
             depth += 1;
+            i += 1;
         } else if b == b']' {
             depth -= 1;
+            i += 1;
             if depth == 0 {
-                let end = i + 1;
-                let text = String::from_utf8_lossy(bytes.get(start..end)?).into_owned();
-                return Some((end, newlines, text));
+                let text = String::from_utf8_lossy(bytes.get(start..i)?).into_owned();
+                return Some((i, newlines, text));
             }
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     None
 }
 
-fn attr_allow_unsafe_missing_reason(attr: &str) -> bool {
-    let inner = attr
-        .trim_start_matches('#')
-        .trim_start_matches('!')
-        .trim_start()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .map_or_default(str::trim);
-    let Some(rest) = inner.strip_prefix("allow") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(args) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-        return false;
-    };
-    // Strip string literal bodies before token scanning so "unsafe_code" or
-    // "reason =" inside a reason string cannot confuse either check.
-    let mut outside = String::with_capacity(args.len());
-    let ab = args.as_bytes();
+/// Normalize an attribute: comments become a single space, char literals a
+/// placeholder, and every string/raw-string literal becomes a plain `"..."`
+/// (raw content escaped). Downstream token scans then never trip on quotes,
+/// brackets, or `allow(`/`reason` text inside literals or comments.
+fn clean_attr_text(attr: &str) -> String {
+    let bytes = attr.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0_usize;
-    let mut in_str = false;
-    while let Some(&b) = ab.get(i) {
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
+    let mut sink = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if bytes.get(i..i + 2) == Some(b"//") {
+            while matches!(bytes.get(i), Some(&c) if c != b'\n') {
+                i += 1;
             }
-            if b == b'"' {
-                in_str = false;
-                outside.push('"');
+            out.push(b' ');
+        } else if bytes.get(i..i + 2) == Some(b"/*") {
+            i = skip_block_comment(bytes, i, &mut sink);
+            out.push(b' ');
+        } else if let Some((skip, hashes)) = match_raw_string_start(bytes, i) {
+            i += skip;
+            out.push(b'"');
+            while let Some(&c) = bytes.get(i) {
+                if c == b'"' && has_closing_hashes(bytes, i + 1, hashes) {
+                    i += 1 + hashes;
+                    break;
+                }
+                if c == b'"' || c == b'\\' {
+                    out.push(b'\\');
+                }
+                out.push(c);
+                i += 1;
             }
-            i += 1;
+            out.push(b'"');
         } else if b == b'"' {
-            in_str = true;
-            outside.push('"');
+            out.push(b'"');
             i += 1;
+            while let Some(&c) = bytes.get(i) {
+                out.push(c);
+                i += 1;
+                if c == b'\\'
+                    && let Some(&next) = bytes.get(i)
+                {
+                    out.push(next);
+                    i += 1;
+                } else if c == b'"' {
+                    break;
+                }
+            }
+        } else if b == b'\''
+            && let Some(len) = char_literal_len(bytes, i)
+        {
+            out.push(b'0');
+            i += len;
         } else {
-            outside.push(char::from(b));
+            out.push(b);
             i += 1;
         }
     }
-    let has_unsafe_code = outside
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| tok == "unsafe_code");
-    if !has_unsafe_code {
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Advance past a `"..."` literal starting at `i` (which must sit on `"`).
+fn skip_clean_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while let Some(&b) = bytes.get(i) {
+        i += 1;
+        if b == b'\\' {
+            i += 1;
+        } else if b == b'"' {
+            break;
+        }
+    }
+    i
+}
+
+fn split_top_level_args(args: &str) -> Vec<&str> {
+    let bytes = args.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => i = skip_clean_string(bytes, i),
+            b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                parts.push(args.get(start..i).unwrap_or_default());
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(args.get(start..).unwrap_or_default());
+    parts
+}
+
+fn arg_is_nonempty_reason(arg: &str) -> bool {
+    let Some(rest) = arg.trim().strip_prefix("reason") else {
+        return false;
+    };
+    if matches!(rest.chars().next(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
         return false;
     }
-    let has_reason = outside
-        .split(',')
-        .map(str::trim)
-        .filter_map(|part| part.strip_prefix("reason"))
-        .any(|tail| {
-            let tail = tail.trim_start();
-            tail.starts_with('=') && tail.trim_start_matches('=').trim_start().starts_with('"')
-        });
-    !has_reason
+    let Some(rest) = rest.trim_start().strip_prefix('=') else {
+        return false;
+    };
+    if rest.starts_with('=') {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let Some(body) = rest.strip_prefix('"') else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    let mut end = body.len();
+    let mut j = 0_usize;
+    while let Some(&b) = bytes.get(j) {
+        if b == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b == b'"' {
+            end = j;
+            break;
+        }
+        j += 1;
+    }
+    body.get(..end)
+        .is_some_and(|text| !text.trim().is_empty() && text.trim() != "\\n" && text.trim() != "\\t")
+}
+
+fn lint_group_missing_reason(args: &str) -> bool {
+    let mut has_unsafe_code = false;
+    let mut has_reason = false;
+    for arg in split_top_level_args(args) {
+        if arg.trim() == "unsafe_code" {
+            has_unsafe_code = true;
+        }
+        if arg_is_nonempty_reason(arg) {
+            has_reason = true;
+        }
+    }
+    has_unsafe_code && !has_reason
+}
+
+fn attr_allow_unsafe_missing_reason(attr: &str) -> bool {
+    let cleaned = clean_attr_text(attr);
+    let bytes = cleaned.as_bytes();
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            i = skip_clean_string(bytes, i);
+            continue;
+        }
+        let ident_len = if cleaned.get(i..).is_some_and(|s| s.starts_with("allow")) {
+            Some(5)
+        } else if cleaned.get(i..).is_some_and(|s| s.starts_with("expect")) {
+            Some(6)
+        } else {
+            None
+        };
+        let Some(len) = ident_len else {
+            i += 1;
+            continue;
+        };
+        let prev_ok = i == 0
+            || !matches!(bytes.get(i - 1), Some(&c) if c.is_ascii_alphanumeric() || c == b'_');
+        let next_ok =
+            !matches!(bytes.get(i + len), Some(&c) if c.is_ascii_alphanumeric() || c == b'_');
+        if !prev_ok || !next_ok {
+            i += 1;
+            continue;
+        }
+        let mut j = i + len;
+        while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'(') {
+            i += len;
+            continue;
+        }
+        // Find the matching close paren, skipping string bodies.
+        let mut depth = 0_usize;
+        let mut k = j;
+        let mut close = None;
+        while let Some(&c) = bytes.get(k) {
+            match c {
+                b'"' => k = skip_clean_string(bytes, k),
+                b'(' => {
+                    depth += 1;
+                    k += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    k += 1;
+                    if depth == 0 {
+                        close = Some(k - 1);
+                        break;
+                    }
+                }
+                _ => k += 1,
+            }
+        }
+        let Some(close) = close else {
+            return false;
+        };
+        let args = cleaned.get(j + 1..close).unwrap_or_default();
+        if lint_group_missing_reason(args) {
+            return true;
+        }
+        i = close + 1;
+    }
+    false
 }
 
 fn check_licenses(root: &Path) -> Result<(), String> {
@@ -1003,27 +1208,64 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_allow_check_rejects_missing_scan_roots() -> Result<(), String> {
+        let root = workspace_root()?;
+        assert!(check_unsafe_allow_reasons(&root.join("no-such-scan-root")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn detects_unsafe_allow_without_reason_while_ignoring_comments_and_strings() {
         let clean = "\
 // #[allow(unsafe_code)]
 /* #[allow(unsafe_code)] */
 let s = \"#[allow(unsafe_code)]\";
+let b = br#\"a \" #[allow(unsafe_code)] \"#;
+let c = cr\"x\";
 #[allow(unsafe_code, reason = \"FFI call\")]
+#[allow(unsafe_code, reason = r\"raw reason\")]
+#[allow(unsafe_code, reason = r#\"raw \"quoted\" reason\"#)]
 #[allow(
     unsafe_code,
     clippy::too_many_lines,
     reason = \"extern C callback\"
 )]
 #[allow(clippy::too_many_lines)]
+#[cfg_attr(feature = \"nvenc\", allow(unsafe_code, reason = \"nested FFI\"))]
+#[allow(unsafe_code, /* inline */ reason = \"comment before reason\")]
+#[allow(/* unsafe_code */ deprecated)]
+#[my_attr('\"')]
 ";
-        assert_eq!(find_unsafe_allows_without_reason(clean), Vec::new());
+        assert_eq!(
+            find_unsafe_allows_without_reason(clean),
+            Vec::new(),
+            "{clean:?}"
+        );
 
-        let bad = "#[allow(unsafe_code)]\nfn f() {}\n#[allow(unsafe_code, clippy::too_many_lines)]\nfn g() {}\n#![allow(unsafe_code)]\n";
-        let hits = find_unsafe_allows_without_reason(bad);
-        assert_eq!(hits.len(), 3, "{hits:?}");
-        assert_eq!(hits[0].0, 1);
-        assert_eq!(hits[1].0, 3);
-        assert_eq!(hits[2].0, 5);
+        // Each line below must be flagged exactly once, on its own line.
+        let bad_lines = [
+            "#[allow(unsafe_code)]",
+            "#[cfg_attr(feature = \"nvenc\", allow(unsafe_code))]",
+            "#[expect(unsafe_code)]",
+            "#[allow(unsafe_code, reason = \"\")]",
+            "#[allow(unsafe_code, reason = \"   \")]",
+            "#[allow(unsafe_code, // note, reason = \"fake\"",
+            "    )]",
+            "#[allow( // note, reason = \"fake\"",
+            "    unsafe_code)]",
+            "# ! [allow(unsafe_code)]",
+            "#[allow(unsafe_code, reason == \"double equals\")]",
+        ];
+        let bad = bad_lines.join("\n") + "\n";
+        let hits = find_unsafe_allows_without_reason(&bad);
+        let hit_lines: Vec<usize> = hits.iter().map(|(line, _)| *line).collect();
+        assert_eq!(hit_lines, vec![1, 2, 3, 4, 5, 6, 8, 10, 11], "{hits:?}");
+
+        // A bare allow after a tricky raw byte string must still be found.
+        let after_raw = "let b = br#\"a \" b \"#;\n#[allow(unsafe_code)]\n";
+        let hits = find_unsafe_allows_without_reason(after_raw);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].0, 2);
     }
 
     #[test]

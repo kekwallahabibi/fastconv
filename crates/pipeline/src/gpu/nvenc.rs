@@ -531,7 +531,7 @@ mod enabled {
     // Accessing `hevcConfig` is valid because `preset_cfg` was initialized for `NV_ENC_CODEC_HEVC_GUID`.
     #[allow(
         unsafe_code,
-        reason = "reads the active hevcConfig member of the C NV_ENC_CODEC_CONFIG union"
+        reason = "accesses the active hevcConfig member of the C NV_ENC_CODEC_CONFIG union"
     )]
     fn configure_hevc_codec_config(cfg: &mut NV_ENC_CONFIG) {
         // SAFETY: `cfg` was populated by `get_preset_config(NV_ENC_CODEC_HEVC_GUID, ...)`,
@@ -1460,7 +1460,7 @@ mod enabled {
         /// valid member.
         #[allow(
             unsafe_code,
-            reason = "reads the active codec member of the C NV_ENC_CODEC_CONFIG union"
+            reason = "accesses the active codec member of the C NV_ENC_CODEC_CONFIG union"
         )]
         fn configure_codec_config(
             self,
