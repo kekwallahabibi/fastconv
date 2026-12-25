@@ -1086,11 +1086,7 @@ fn read_tns(reader: &mut BitReader, info: &IcsInfo, sf_index: u8) -> Result<Vec<
     let mut windows: Vec<Vec<TnsFilter>> = Vec::new();
     for _ in 0..info.num_windows {
         let n_filt = usize::try_from(reader.read_bits(if info.long { 2 } else { 1 })?).unwrap_or(0);
-        let coef_res = if n_filt > 0 {
-            reader.read_bool()?
-        } else {
-            false
-        };
+        let coef_res = n_filt > 0 && reader.read_bool()?;
         let mut filters: Vec<TnsFilter> = Vec::new();
         for _ in 0..n_filt {
             let length =

@@ -4,7 +4,9 @@
 //! These entry points receive already-opened handles, validate them once, and
 //! decode/encode/mux **directly on those handles**: no temporary file and no
 //! `std::env::temp_dir()`. Image input is read once into a bounded scratch
-//! buffer (hard cap 512 MiB per source), never into a staging file.
+//! buffer (hard cap 512 MiB per source; WebP's effective source ceiling is
+//! 512 MiB minus its 8 KiB stack scratch under the shared decode allowance),
+//! never into a staging file.
 //!
 //! That matters on Android SAF, where `temp_dir()` is often not writable and
 //! mobile RAM cannot absorb an unbounded staging buffer.

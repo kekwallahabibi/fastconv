@@ -5098,11 +5098,7 @@ fn transcode_to_animation<F: SpatialFilter, T: VideoTemporalFilter, O: Execution
 /// Returns whether `track` will remain in the muxed output (excluding source
 /// audio dropped by `--no-audio` or `--replace-audio`).
 fn track_survives(track: &ContainerTrack, item: &VideoTranscodeItem) -> bool {
-    if track.codec.is_audio() {
-        !matches!(item.audio_action(), AudioTrackAction::Drop)
-    } else {
-        true
-    }
+    !track.codec.is_audio() || !matches!(item.audio_action(), AudioTrackAction::Drop)
 }
 
 /// Selects the shared file-level origin across only the source tracks that

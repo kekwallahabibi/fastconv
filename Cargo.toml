@@ -24,6 +24,7 @@ members = [
     "crates/deps/fc-jpeg-enc",
     "crates/deps/fc-avif-parse",
     "crates/deps/fc-yuv",
+    "crates/deps/fc-webp",
     "crates/deps/fc-resample",
     "crates/deps/fc-alac",
     "crates/deps/fc-aac",
@@ -98,8 +99,7 @@ zenavif = "0.1.6"
 # in each crate turn on `symphonia/aiff` and `symphonia/alac` individually.
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "flac", "vorbis", "mp3", "ogg", "aac", "isomp4", "id3v2"] }
 fc-tiff = { path = "crates/deps/fc-tiff" }
-
-zenwebp = { version = "0.4.6", default-features = false, features = ["std"] }
+fc-webp = { path = "crates/deps/fc-webp" }
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -133,7 +133,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.zlib-rs]
 opt-level = 3
-[profile.release-mobile.package.zenwebp]
+[profile.release-mobile.package.fc-webp]
 opt-level = 3
 [profile.release-mobile.package.rav1d-safe]
 opt-level = 3
@@ -234,7 +234,7 @@ opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
 
-[profile.dev.package.zenwebp]
+[profile.dev.package.fc-webp]
 opt-level = 3
 
 [profile.dev.package.fc-jpeg-dec]

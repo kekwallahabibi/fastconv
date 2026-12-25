@@ -1272,24 +1272,27 @@ fn le_u16_at(bytes: &[u8]) -> Option<u16> {
 // Animated GIF decoding
 // ---------------------------------------------------------------------------
 
-pub(crate) fn rgba_to_rgb(
+fn fill_rgba_to_rgb(
     src: &[u8],
     bpp: usize,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, PipelineError> {
+    out: &mut Vec<u8>,
+) -> Result<(), PipelineError> {
     if src.len() != byte_len(width, height, bpp)? {
         return Err(decode_error(
             Path::new("animation-rgba-to-rgb"),
             "decoded frame buffer has the wrong length",
         ));
     }
-    let mut rgb = vec![0_u8; byte_len(width, height, 3)?];
+    let rgb_len = byte_len(width, height, 3)?;
+    out.clear();
+    out.resize(rgb_len, 0);
     if bpp == 3 {
-        rgb.copy_from_slice(src);
-        return Ok(rgb);
+        out.copy_from_slice(src);
+        return Ok(());
     }
-    for (dst, px) in rgb
+    for (dst, px) in out
         .as_chunks_mut::<3>()
         .0
         .iter_mut()
@@ -1300,20 +1303,43 @@ pub(crate) fn rgba_to_rgb(
         dst[1] = clamp_u8(i32::try_from((u32::from(px[1]) * alpha + 127) / 255).unwrap_or(255));
         dst[2] = clamp_u8(i32::try_from((u32::from(px[2]) * alpha + 127) / 255).unwrap_or(255));
     }
+    Ok(())
+}
+
+pub(crate) fn rgba_to_rgb(
+    src: &[u8],
+    bpp: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PipelineError> {
+    let rgb_len = byte_len(width, height, 3)?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(rgb_len).map_err(|_| {
+        decode_error(
+            Path::new("animation-rgba-to-rgb"),
+            "RGB buffer allocation failed",
+        )
+    })?;
+    fill_rgba_to_rgb(src, bpp, width, height, &mut rgb)?;
     Ok(rgb)
 }
 
-/// Expands flattened RGB into RGBA with fully opaque alpha, so an animation
-/// source without transparency still has a well-defined pixel layout.
-pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+fn fill_rgb_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), PipelineError> {
     if src.len() != byte_len(width, height, 3)? {
         return Err(decode_error(
             Path::new("animation-rgb-to-rgba"),
             "decoded frame buffer has the wrong length",
         ));
     }
-    let mut rgba = vec![0_u8; byte_len(width, height, 4)?];
-    for (dst, px) in rgba
+    let rgba_len = byte_len(width, height, 4)?;
+    out.clear();
+    out.resize(rgba_len, 0);
+    for (dst, px) in out
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
@@ -1322,6 +1348,21 @@ pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>
         dst[..3].copy_from_slice(px);
         dst[3] = 255;
     }
+    Ok(())
+}
+
+/// Expands flattened RGB into RGBA with fully opaque alpha, so an animation
+/// source without transparency still has a well-defined pixel layout.
+pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+    let rgba_len = byte_len(width, height, 4)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_len).map_err(|_| {
+        decode_error(
+            Path::new("animation-rgb-to-rgba"),
+            "RGBA buffer allocation failed",
+        )
+    })?;
+    fill_rgb_to_rgba(src, width, height, &mut rgba)?;
     Ok(rgba)
 }
 
@@ -1731,20 +1772,141 @@ pub(crate) fn decode_gif_frames_yuv420(
 // Animated WebP decoding
 // ---------------------------------------------------------------------------
 
+/// One bounded-growth pass for [`read_bounded_animation_file`].
+fn read_animation_pass(
+    file: &mut File,
+    bytes: &mut Vec<u8>,
+    max_read: usize,
+    soft_hint: usize,
+    path: &Path,
+) -> Result<(), PipelineError> {
+    const READ_STEP: usize = 8 * 1024;
+    const GROWTH_CAP: usize = 1024 * 1024;
+    let mut scratch = [0_u8; READ_STEP];
+    while bytes.len() < max_read {
+        let want = (max_read - bytes.len()).min(scratch.len());
+        // `Read` may return `Interrupted`; retry it without touching the
+        // buffer or counters, like the previous `read_to_end` path did.
+        let read = loop {
+            match file.read(&mut scratch[..want]) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(source) => return Err(io_error(path, source)),
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        let new_len = bytes
+            .len()
+            .checked_add(read)
+            .ok_or_else(|| decode_error(path, "animation input size overflow"))?;
+        if new_len > bytes.capacity() {
+            let grown = if bytes.capacity() < 64 * 1024 {
+                64 * 1024
+            } else if bytes.capacity() < GROWTH_CAP {
+                bytes.capacity().saturating_mul(2)
+            } else {
+                bytes.capacity().saturating_add(GROWTH_CAP)
+            };
+            let target = if new_len <= soft_hint {
+                new_len.max(grown.min(soft_hint))
+            } else {
+                new_len.max(grown)
+            }
+            .min(max_read);
+            bytes
+                .try_reserve_exact(target - bytes.len())
+                .map_err(|_| decode_error(path, "animation input buffer allocation failed"))?;
+            if bytes.capacity() > max_read {
+                return Err(decode_error(
+                    path,
+                    "animation input buffer capacity exceeds the read limit",
+                ));
+            }
+        }
+        bytes.extend_from_slice(&scratch[..read]);
+    }
+    Ok(())
+}
+
 /// Reads a WebP from one open handle, capped at `limit + 1` bytes. Reading one
 /// extra byte closes the metadata/read TOCTOU window: the decoder receives
 /// exactly the bytes that were checked against the memory limit.
+///
+/// When the first pass used an inaccurate hint (zero or stale metadata), its
+/// 1 MiB growth steps can leave unused capacity that would make caller
+/// admission reject an input whose length plus working set fits. That slack
+/// is eliminated here: if the file still matches the `(len, mtime)`
+/// fingerprint captured at open, the slacked buffer is dropped and re-read
+/// with the exact length as the terminal hint; a changed fingerprint keeps
+/// the first-pass bytes, and a length change during the re-read is an error.
 pub(crate) fn read_bounded_animation_file(
     path: &Path,
     limit: u64,
 ) -> Result<Vec<u8>, PipelineError> {
+    read_bounded_animation_file_impl(path, limit, false)
+}
+
+/// [`read_bounded_animation_file`] with exact-capacity slack recovery: the
+/// second, exact-length pass described there. Only the WebP streaming
+/// admission charges retained capacity against a working set small enough
+/// for growth slack to matter, so only it opts in; every other consumer
+/// keeps the merge-base first-capture semantics.
+pub(crate) fn read_bounded_animation_file_exact(
+    path: &Path,
+    limit: u64,
+) -> Result<Vec<u8>, PipelineError> {
+    read_bounded_animation_file_impl(path, limit, true)
+}
+
+fn read_bounded_animation_file_impl(
+    path: &Path,
+    limit: u64,
+    recover_exact_capacity: bool,
+) -> Result<Vec<u8>, PipelineError> {
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
-    let capacity = limit.saturating_add(1);
+    let fingerprint = file.metadata().map(|m| (m.len(), m.modified().ok())).ok();
+    let file_len = fingerprint.as_ref().map_or(0, |(len, _)| *len);
+    let max_read = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+    let soft_hint = if file_len > 0 {
+        usize::try_from(file_len)
+            .unwrap_or(usize::MAX)
+            .min(max_read)
+    } else {
+        max_read
+    };
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(capacity)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error(path, source))?;
+    read_animation_pass(&mut file, &mut bytes, max_read, soft_hint, path)?;
+    if recover_exact_capacity && bytes.capacity() > bytes.len() {
+        let unchanged = fingerprint.is_some_and(|fp| {
+            file.metadata()
+                .map(|m| (m.len(), m.modified().ok()))
+                .is_ok_and(|now| now == fp)
+        });
+        if unchanged && file.seek(SeekFrom::Start(0)).is_ok() {
+            let exact_len = bytes.len();
+            bytes = Vec::new();
+            bytes
+                .try_reserve_exact(exact_len)
+                .map_err(|_| decode_error(path, "animation input buffer allocation failed"))?;
+            read_animation_pass(&mut file, &mut bytes, max_read, exact_len, path)?;
+            if bytes.len() != exact_len {
+                return Err(decode_error(
+                    path,
+                    "animation input changed size during re-read",
+                ));
+            }
+            let unchanged_after = fingerprint.is_some_and(|fp| {
+                file.metadata()
+                    .map(|m| (m.len(), m.modified().ok()))
+                    .is_ok_and(|now| now == fp)
+            });
+            if !unchanged_after {
+                return Err(decode_error(path, "animation input changed during re-read"));
+            }
+        }
+    }
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(decode_error(
             path,
@@ -1759,6 +1921,7 @@ fn emit_webp_frame<F>(
     bpp: usize,
     info: AnimFrameInfo,
     buf: &[u8],
+    expansion: &mut Vec<u8>,
     on_frame: &mut F,
 ) -> Result<(), PipelineError>
 where
@@ -1776,24 +1939,32 @@ where
                     buf,
                 )
             } else {
-                let rgba = rgb_to_rgba(buf, info.width, info.height)?;
+                fill_rgb_to_rgba(buf, info.width, info.height, expansion)?;
                 on_frame(
                     AnimFrameInfo {
                         channels: 4,
                         ..info
                     },
-                    &rgba,
+                    expansion.as_slice(),
                 )
             }
         }
         AnimPixelMode::FlattenedRgb => {
-            let rgb = rgba_to_rgb(buf, bpp, info.width, info.height)?;
-            on_frame(info, &rgb)
+            if bpp == 3 {
+                on_frame(info, buf)
+            } else {
+                fill_rgba_to_rgb(buf, bpp, info.width, info.height, expansion)?;
+                on_frame(info, expansion.as_slice())
+            }
         }
     }
 }
 
 /// Decodes a still or animated WebP file and streams packed RGB8 or RGBA8.
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget admission, decoder setup and frame streaming share one bounded WebP decode path"
+)]
 fn webp_streaming_pixels_impl<F>(
     path: &Path,
     mode: AnimPixelMode,
@@ -1803,10 +1974,13 @@ fn webp_streaming_pixels_impl<F>(
 where
     F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
 {
-    let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    let mut decoder = zenwebp::WebPDecoder::new(&bytes)
+    let bytes = read_bounded_animation_file_exact(path, ANIM_MEMORY_LIMIT)?;
+    let metadata_budget = usize::try_from(
+        ANIM_MEMORY_LIMIT.saturating_sub(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX)),
+    )
+    .unwrap_or(0);
+    let mut decoder = fc_webp::WebPDecoder::new_with_metadata_budget(&bytes, metadata_budget)
         .map_err(|err| decode_error(path, format!("WebP header is invalid: {err}")))?;
-    decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX));
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return Err(decode_error(path, "WebP canvas has a zero width or height"));
@@ -1833,7 +2007,81 @@ where
             ),
         ));
     }
-    let mut buf = vec![0_u8; buf_len];
+    // The compressed input, the packed output buffer and any RGBA/RGB
+    // expansion buffer coexist with fc-webp's internal canvas/frame buffers.
+    // Reserve the caller-side allocations from the one animation allowance
+    // and hand only the remainder to the decoder.
+    let expansion_len = match mode {
+        AnimPixelMode::Native => 0_u64,
+        AnimPixelMode::AlwaysRgba if bpp == 4 => 0_u64,
+        AnimPixelMode::AlwaysRgba => u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(u64::MAX),
+        AnimPixelMode::FlattenedRgb if bpp == 3 => 0_u64,
+        AnimPixelMode::FlattenedRgb => u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|n| n.checked_mul(3))
+            .unwrap_or(u64::MAX),
+    };
+    let compressed_cap = u64::try_from(bytes.capacity()).unwrap_or(u64::MAX);
+    let pre_reserved = compressed_cap
+        .checked_add(u64::try_from(buf_len).unwrap_or(u64::MAX))
+        .and_then(|n| n.checked_add(expansion_len))
+        .unwrap_or(u64::MAX);
+    if pre_reserved > ANIM_MEMORY_LIMIT {
+        return Err(decode_error(
+            path,
+            format!(
+                "WebP decode working set ({pre_reserved} bytes) exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit"
+            ),
+        ));
+    }
+    // Ask fc-webp whether the decoder's own peak fits the remaining
+    // allowance *before* allocating the packed output or expansion buffer.
+    decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT - pre_reserved).unwrap_or(0));
+    decoder.check_memory_limit().map_err(|err| {
+        decode_error(
+            path,
+            format!(
+                "WebP decode working set exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit: {err}"
+            ),
+        )
+    })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(buf_len)
+        .map_err(|_| decode_error(path, "WebP frame buffer allocation failed"))?;
+    buf.resize(buf_len, 0);
+    let mut expansion = Vec::new();
+    if expansion_len > 0 {
+        let expansion_len_usize = usize::try_from(expansion_len)
+            .map_err(|_| decode_error(path, "WebP expansion buffer size overflows"))?;
+        expansion
+            .try_reserve_exact(expansion_len_usize)
+            .map_err(|_| decode_error(path, "WebP expansion buffer allocation failed"))?;
+    }
+    // Re-check the real reserved capacities before decoding.
+    let reserved = compressed_cap
+        .checked_add(u64::try_from(buf.capacity()).unwrap_or(u64::MAX))
+        .and_then(|n| n.checked_add(u64::try_from(expansion.capacity()).unwrap_or(u64::MAX)))
+        .unwrap_or(u64::MAX);
+    if reserved > ANIM_MEMORY_LIMIT {
+        return Err(decode_error(
+            path,
+            format!(
+                "WebP decode working set ({reserved} bytes) exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit"
+            ),
+        ));
+    }
+    decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT - reserved).unwrap_or(0));
+    decoder.check_memory_limit().map_err(|err| {
+        decode_error(
+            path,
+            format!(
+                "WebP decode working set exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit: {err}"
+            ),
+        )
+    })?;
     let mut pts_us = 0_i64;
     let out_channels: u8 = match mode {
         AnimPixelMode::FlattenedRgb => 3,
@@ -1845,7 +2093,7 @@ where
         loop {
             let ms = match decoder.read_frame(&mut buf) {
                 Ok(ms) => ms,
-                Err(err) if matches!(err.error(), zenwebp::DecodeError::NoMoreFrames) => break,
+                Err(err) if matches!(err.error(), fc_webp::DecodeError::NoMoreFrames) => break,
                 Err(err) => {
                     return Err(decode_error(
                         path,
@@ -1865,7 +2113,7 @@ where
                 duration_us: duration,
                 channels: out_channels,
             };
-            emit_webp_frame(mode, bpp, info, &buf, &mut on_frame)?;
+            emit_webp_frame(mode, bpp, info, &buf, &mut expansion, &mut on_frame)?;
             pts_us = pts_us.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
         }
     } else {
@@ -1879,7 +2127,7 @@ where
             duration_us: 100_000,
             channels: out_channels,
         };
-        emit_webp_frame(mode, bpp, info, &buf, &mut on_frame)?;
+        emit_webp_frame(mode, bpp, info, &buf, &mut expansion, &mut on_frame)?;
     }
     Ok(())
 }
@@ -3070,14 +3318,14 @@ fn prepare_frame(
     } else {
         let path = Path::new("webp-encoder");
         let layout = if job.info.channels == 4 {
-            zenwebp::PixelLayout::Rgba8
+            fc_webp::PixelLayout::Rgba8
         } else {
-            zenwebp::PixelLayout::Rgb8
+            fc_webp::PixelLayout::Rgb8
         };
-        let config = zenwebp::LossyConfig::new()
+        let config = fc_webp::LossyConfig::new()
             .with_quality(f32::from(quality.get()))
             .with_method(4);
-        let webp_bytes = zenwebp::EncodeRequest::lossy(
+        let webp_bytes = fc_webp::EncodeRequest::lossy(
             &config,
             &job.rgb,
             layout,
@@ -4710,10 +4958,10 @@ mod tests {
         drop(file);
 
         let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
-        let mut decoder = zenwebp::WebPDecoder::new(&bytes)
+        let mut decoder = fc_webp::WebPDecoder::new(&bytes)
             .map_err(|err| decode_error(&path, format!("{err}")))?;
         assert!(decoder.is_animated());
-        assert_eq!(decoder.loop_count(), zenwebp::decoder::LoopCount::Forever);
+        assert_eq!(decoder.loop_count(), fc_webp::decoder::LoopCount::Forever);
         assert_eq!(decoder.dimensions(), (5, 5));
         let mut count = 0_u32;
         let mut buf = vec![0_u8; decoder.output_buffer_size().unwrap_or(0)];
@@ -4723,7 +4971,7 @@ mod tests {
                     assert_eq!(ms, 100, "100 ms per frame");
                     count = count.saturating_add(1);
                 }
-                Err(err) if matches!(err.error(), zenwebp::DecodeError::NoMoreFrames) => break,
+                Err(err) if matches!(err.error(), fc_webp::DecodeError::NoMoreFrames) => break,
                 Err(err) => return Err(decode_error(&path, format!("{err}"))),
             }
         }
@@ -4970,11 +5218,11 @@ mod tests {
         )?;
         drop(file);
         let bytes = fs::read(&webp).map_err(|source| io_error(&webp, source))?;
-        let decoder = zenwebp::WebPDecoder::new(&bytes)
+        let decoder = fc_webp::WebPDecoder::new(&bytes)
             .map_err(|err| decode_error(&webp, format!("{err}")))?;
         assert_eq!(
             decoder.loop_count(),
-            zenwebp::decoder::LoopCount::Times(times)
+            fc_webp::decoder::LoopCount::Times(times)
         );
 
         let gif = dir.join("loop.gif");

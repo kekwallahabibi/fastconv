@@ -9,7 +9,7 @@ use std::thread;
 use fc_jpeg_enc::{
     ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor,
 };
-use zenwebp::{EncodeRequest, LossyConfig, PixelLayout};
+use fc_webp::{EncodeRequest, LossyConfig, PixelLayout};
 
 pub const IMAGE_BATCH_COUNT: usize = 20;
 pub const IMAGE_WIDTH: u32 = 3840;

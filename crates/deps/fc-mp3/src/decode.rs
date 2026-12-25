@@ -839,11 +839,7 @@ fn read_granule_side_info(
     }
     region_offset2size(g);
     compute_band_indexes(g, header);
-    g.preflag = if header.version.is_lsf() {
-        false
-    } else {
-        reader.read_bool()
-    };
+    g.preflag = !header.version.is_lsf() && reader.read_bool();
     g.scalefac_scale = reader.read_bool();
     g.count1table_select = reader.read(1);
     Ok(())

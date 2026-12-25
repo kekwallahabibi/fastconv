@@ -11,7 +11,7 @@ fc-wav.workspace = true
 fc-jpeg-enc.workspace = true
 fc-png.workspace = true
 symphonia.workspace = true
-zenwebp.workspace = true
+fc-webp.workspace = true
 fc-jpeg-dec.workspace = true
 
 [lints]
