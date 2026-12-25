@@ -258,13 +258,10 @@ pub(crate) fn decode_source_image_from_file(
         // the current file.
         *file_bytes = Vec::new();
     }
-    let planned_input_cap = file_bytes.capacity().max(reserve_hint);
-    if input_format == ImageInputFormat::Webp
-        && pixel_buf.capacity().saturating_add(planned_input_cap) > fc_webp::DEFAULT_MEMORY_LIMIT
-    {
+    if input_format == ImageInputFormat::Webp {
         // The previous output buffer is not needed while reading the next
-        // WebP input; release it so input + retained-output cannot exceed the
-        // shared cap before admission runs.
+        // WebP input; release it so actual input growth cannot coexist with
+        // retained output and exceed the shared cap before admission runs.
         *pixel_buf = Vec::new();
     }
     if file_bytes.capacity() < reserve_hint {
