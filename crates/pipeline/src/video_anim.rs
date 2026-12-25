@@ -1284,7 +1284,15 @@ pub(crate) fn rgba_to_rgb(
             "decoded frame buffer has the wrong length",
         ));
     }
-    let mut rgb = vec![0_u8; byte_len(width, height, 3)?];
+    let rgb_len = byte_len(width, height, 3)?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(rgb_len).map_err(|_| {
+        decode_error(
+            Path::new("animation-rgba-to-rgb"),
+            "RGB buffer allocation failed",
+        )
+    })?;
+    rgb.resize(rgb_len, 0);
     if bpp == 3 {
         rgb.copy_from_slice(src);
         return Ok(rgb);
@@ -1312,7 +1320,15 @@ pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>
             "decoded frame buffer has the wrong length",
         ));
     }
-    let mut rgba = vec![0_u8; byte_len(width, height, 4)?];
+    let rgba_len = byte_len(width, height, 4)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_len).map_err(|_| {
+        decode_error(
+            Path::new("animation-rgb-to-rgba"),
+            "RGBA buffer allocation failed",
+        )
+    })?;
+    rgba.resize(rgba_len, 0);
     for (dst, px) in rgba
         .as_chunks_mut::<4>()
         .0
@@ -1794,6 +1810,10 @@ where
 }
 
 /// Decodes a still or animated WebP file and streams packed RGB8 or RGBA8.
+#[allow(
+    clippy::too_many_lines,
+    reason = "budget admission, decoder setup and frame streaming share one bounded WebP decode path"
+)]
 fn webp_streaming_pixels_impl<F>(
     path: &Path,
     mode: AnimPixelMode,
@@ -1806,7 +1826,6 @@ where
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
     let mut decoder = fc_webp::WebPDecoder::new(&bytes)
         .map_err(|err| decode_error(path, format!("WebP header is invalid: {err}")))?;
-    decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX));
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return Err(decode_error(path, "WebP canvas has a zero width or height"));
@@ -1833,7 +1852,41 @@ where
             ),
         ));
     }
-    let mut buf = vec![0_u8; buf_len];
+    // The compressed input, the packed output buffer and any RGBA/RGB
+    // expansion buffer coexist with fc-webp's internal canvas/frame buffers.
+    // Reserve the caller-side allocations from the one animation allowance
+    // and hand only the remainder to the decoder.
+    let expansion_len = match mode {
+        AnimPixelMode::Native => 0_u64,
+        AnimPixelMode::AlwaysRgba if bpp == 4 => 0_u64,
+        AnimPixelMode::AlwaysRgba => u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(u64::MAX),
+        AnimPixelMode::FlattenedRgb if bpp == 3 => 0_u64,
+        AnimPixelMode::FlattenedRgb => u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|n| n.checked_mul(3))
+            .unwrap_or(u64::MAX),
+    };
+    let reserved = u64::try_from(bytes.len())
+        .unwrap_or(u64::MAX)
+        .checked_add(u64::try_from(buf_len).unwrap_or(u64::MAX))
+        .and_then(|n| n.checked_add(expansion_len))
+        .unwrap_or(u64::MAX);
+    if reserved > ANIM_MEMORY_LIMIT {
+        return Err(decode_error(
+            path,
+            format!(
+                "WebP decode working set ({reserved} bytes) exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit"
+            ),
+        ));
+    }
+    decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT - reserved).unwrap_or(0));
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(buf_len)
+        .map_err(|_| decode_error(path, "WebP frame buffer allocation failed"))?;
+    buf.resize(buf_len, 0);
     let mut pts_us = 0_i64;
     let out_channels: u8 = match mode {
         AnimPixelMode::FlattenedRgb => 3,

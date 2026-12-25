@@ -12,12 +12,25 @@
     clippy::cast_sign_loss,
     reason = "dimensions are bounded by the format (14-bit VP8 frames, 8-bit channels, masked shifts); each cast site operates on a validated range"
 )]
-use crate::{DecodeError, tables::DISTANCE_MAP};
+use crate::{DecodeError, EncodeError, tables::DISTANCE_MAP};
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
 fn invalid(msg: &'static str) -> DecodeError {
     DecodeError::Invalid(msg.to_owned())
+}
+
+fn encode_invalid(msg: &str) -> EncodeError {
+    EncodeError::InvalidInput(msg.to_owned())
+}
+
+fn charge(bytes: usize, limit: usize) -> Result<()> {
+    if bytes > limit {
+        return Err(DecodeError::LimitExceeded(
+            "vp8l: decoded image exceeds memory limit".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 const fn low_byte(v: u32) -> u8 {
@@ -75,6 +88,7 @@ pub(crate) struct BitWriter {
     data: Vec<u8>,
     cur: u32,
     nbits: u32,
+    failed: bool,
 }
 
 impl BitWriter {
@@ -83,7 +97,22 @@ impl BitWriter {
             data: Vec::new(),
             cur: 0,
             nbits: 0,
+            failed: false,
         }
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if self.failed {
+            return;
+        }
+        if self.data.len() == self.data.capacity() {
+            let grow = self.data.len().clamp(4096, 1 << 20);
+            if self.data.try_reserve(grow).is_err() {
+                self.failed = true;
+                return;
+            }
+        }
+        self.data.push(byte);
     }
 
     pub(crate) fn write_bit(&mut self, bit: u32) {
@@ -92,7 +121,7 @@ impl BitWriter {
         }
         self.nbits += 1;
         if self.nbits == 8 {
-            self.data.push(low_byte(self.cur));
+            self.push_byte(low_byte(self.cur));
             self.cur = 0;
             self.nbits = 0;
         }
@@ -114,11 +143,14 @@ impl BitWriter {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> std::result::Result<Vec<u8>, EncodeError> {
         if self.nbits > 0 {
-            self.data.push(low_byte(self.cur));
+            self.push_byte(low_byte(self.cur));
         }
-        self.data
+        if self.failed {
+            return Err(encode_invalid("vp8l: bitstream allocation failed"));
+        }
+        Ok(self.data)
     }
 }
 
@@ -164,7 +196,13 @@ impl Huffman {
             return Err(invalid("vp8l: incomplete huffman code"));
         }
         used.sort_unstable();
-        let symbols: Vec<u32> = used.iter().map(|&(_, s)| s).collect();
+        let mut symbols: Vec<u32> = Vec::new();
+        symbols.try_reserve_exact(used.len()).map_err(|_| {
+            DecodeError::LimitExceeded("vp8l: huffman table exceeds memory".to_owned())
+        })?;
+        for &(_, sym) in &used {
+            symbols.push(sym);
+        }
         let single = if symbols.len() == 1 {
             symbols.first().copied()
         } else {
@@ -658,11 +696,20 @@ fn decode_image_data(
     height: usize,
     allow_meta: bool,
     limit: usize,
+    base_bytes: usize,
 ) -> Result<Vec<u32>> {
     let npixels = width
         .checked_mul(height)
         .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?;
-    check_budget(npixels, limit)?;
+    let pixel_bytes = npixels
+        .checked_mul(4)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?;
+    charge(
+        base_bytes
+            .checked_add(pixel_bytes)
+            .ok_or_else(|| DecodeError::LimitExceeded("vp8l: pixel count overflow".to_owned()))?,
+        limit,
+    )?;
     // Color cache.
     let (cache_bits, cache_size) = if reader.read_bit()? == 1 {
         let bits = reader.read_bits(4)?;
@@ -673,7 +720,19 @@ fn decode_image_data(
     } else {
         (0, 0_usize)
     };
-    let mut cache = vec![0_u32; cache_size];
+    let cache_bytes = cache_size
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: cache size overflow".to_owned()))?;
+    let pixel_cache_bytes = base_bytes
+        .checked_add(pixel_bytes)
+        .and_then(|n| n.checked_add(cache_bytes))
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: cache size overflow".to_owned()))?;
+    charge(pixel_cache_bytes, limit)?;
+    let mut cache: Vec<u32> = Vec::new();
+    cache
+        .try_reserve_exact(cache_size)
+        .map_err(|_| DecodeError::LimitExceeded("vp8l: cache exceeds memory".to_owned()))?;
+    cache.resize(cache_size, 0);
     // Meta prefix groups.
     let mut entropy_image: Vec<u32> = Vec::new();
     let mut entropy_w = 0_usize;
@@ -682,7 +741,10 @@ fn decode_image_data(
         prefix_bits = reader.read_bits(3)? + 2;
         let pw = width.div_ceil(1_usize << prefix_bits);
         let ph = height.div_ceil(1_usize << prefix_bits);
-        entropy_image = decode_image_data(reader, pw, ph, false, limit)?;
+        let entropy_base = base_bytes
+            .checked_add(cache_bytes)
+            .ok_or_else(|| DecodeError::LimitExceeded("vp8l: entropy image overflow".to_owned()))?;
+        entropy_image = decode_image_data(reader, pw, ph, false, limit, entropy_base)?;
         entropy_w = pw;
         let max_meta = entropy_image
             .iter()
@@ -696,24 +758,29 @@ fn decode_image_data(
     if num_groups > 65_536 {
         return Err(invalid("vp8l: too many meta prefix groups"));
     }
-    // Charge the expanded prefix-code tables against the decode limit
-    // before allocating: a tiny entropy image can request 65536 groups.
+    let entropy_bytes = entropy_image
+        .len()
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: entropy image overflow".to_owned()))?;
+    // Charge the expanded prefix-code tables plus every retained buffer
+    // against the decode limit before allocating: a tiny entropy image can
+    // request 65536 groups.
     let group_symbols = (256 + 24 + cache_size)
         .checked_add(256 * 3)
         .and_then(|n| n.checked_add(40))
         .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
     let group_bytes = group_symbols
-        .checked_mul(std::mem::size_of::<u32>())
-        .and_then(|n| n.checked_add(5 * 64))
+        .checked_mul(std::mem::size_of::<u32>() * 2)
+        .and_then(|n| n.checked_add(512))
         .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
     let table_bytes = num_groups
         .checked_mul(group_bytes)
         .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
-    if table_bytes > limit {
-        return Err(DecodeError::LimitExceeded(
-            "vp8l: prefix code tables exceed memory limit".to_owned(),
-        ));
-    }
+    let total_live = pixel_cache_bytes
+        .checked_add(entropy_bytes)
+        .and_then(|n| n.checked_add(table_bytes))
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: prefix code size overflow".to_owned()))?;
+    charge(total_live, limit)?;
     let mut groups: Vec<PrefixGroup> = Vec::new();
     groups
         .try_reserve_exact(num_groups)
@@ -965,16 +1032,24 @@ fn apply_inverse_transforms(
     Ok(pixels)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass parses all four transforms and charges each retained table against the decode budget"
+)]
 fn read_transforms(
     reader: &mut BitReader<'_>,
     width: usize,
     height: usize,
     limit: usize,
-) -> Result<(Vec<Transform>, usize, usize)> {
+) -> Result<(Vec<Transform>, usize, usize, usize)> {
     let mut transforms: Vec<Transform> = Vec::new();
+    transforms.try_reserve_exact(4).map_err(|_| {
+        DecodeError::LimitExceeded("vp8l: transform list exceeds memory".to_owned())
+    })?;
     let mut cur_w = width;
     let cur_h = height;
     let mut seen = [false; 4];
+    let mut retained = 0_usize;
     while reader.read_bit()? == 1 {
         let tt = reader.read_bits(2)? as usize;
         if tt > 3 || seen[tt] {
@@ -986,11 +1061,33 @@ fn read_transforms(
                 let size_bits = reader.read_bits(3)? + 2;
                 let tw = cur_w.div_ceil(1_usize << size_bits);
                 let th = cur_h.div_ceil(1_usize << size_bits);
-                let img = decode_image_data(reader, tw, th, false, limit)?;
-                let modes: Vec<u8> = img.iter().map(|&px| low_byte(px >> 8)).collect();
+                let img = decode_image_data(reader, tw, th, false, limit, retained)?;
+                let extra = tw.checked_mul(th).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                })?;
+                let img_bytes = img.len().checked_mul(4).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                })?;
+                let peak = retained
+                    .checked_add(img_bytes)
+                    .and_then(|n| n.checked_add(extra))
+                    .ok_or_else(|| {
+                        DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                    })?;
+                charge(peak, limit)?;
+                let mut modes = Vec::new();
+                modes.try_reserve_exact(img.len()).map_err(|_| {
+                    DecodeError::LimitExceeded("vp8l: predictor modes exceed memory".to_owned())
+                })?;
+                for &px in &img {
+                    modes.push(low_byte(px >> 8));
+                }
                 if modes.iter().any(|&m| m > 13) {
                     return Err(invalid("vp8l: predictor mode out of range"));
                 }
+                retained = retained.checked_add(extra).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                })?;
                 transforms.push(Transform::Predictor {
                     size_bits,
                     modes,
@@ -1003,21 +1100,41 @@ fn read_transforms(
                 let size_bits = reader.read_bits(3)? + 2;
                 let tw = cur_w.div_ceil(1_usize << size_bits);
                 let th = cur_h.div_ceil(1_usize << size_bits);
-                let img = decode_image_data(reader, tw, th, false, limit)?;
-                let elems: Vec<ColorElem> = img
-                    .iter()
-                    .map(|&px| {
-                        let as_i8 = |v: u32| -> i32 {
-                            let b = v as i32 & 0xff;
-                            if b >= 128 { b - 256 } else { b }
-                        };
-                        ColorElem {
-                            green_to_red: as_i8(px & 0xff),
-                            green_to_blue: as_i8((px >> 8) & 0xff),
-                            red_to_blue: as_i8((px >> 16) & 0xff),
-                        }
-                    })
-                    .collect();
+                let img = decode_image_data(reader, tw, th, false, limit, retained)?;
+                let extra = tw
+                    .checked_mul(th)
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<ColorElem>()))
+                    .ok_or_else(|| {
+                        DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                    })?;
+                let img_bytes = img.len().checked_mul(4).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                })?;
+                let peak = retained
+                    .checked_add(img_bytes)
+                    .and_then(|n| n.checked_add(extra))
+                    .ok_or_else(|| {
+                        DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                    })?;
+                charge(peak, limit)?;
+                let mut elems = Vec::new();
+                elems.try_reserve_exact(img.len()).map_err(|_| {
+                    DecodeError::LimitExceeded("vp8l: color transform exceeds memory".to_owned())
+                })?;
+                let as_i8 = |v: u32| -> i32 {
+                    let b = v as i32 & 0xff;
+                    if b >= 128 { b - 256 } else { b }
+                };
+                for &px in &img {
+                    elems.push(ColorElem {
+                        green_to_red: as_i8(px & 0xff),
+                        green_to_blue: as_i8((px >> 8) & 0xff),
+                        red_to_blue: as_i8((px >> 16) & 0xff),
+                    });
+                }
+                retained = retained.checked_add(extra).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: transform size overflow".to_owned())
+                })?;
                 transforms.push(Transform::Color {
                     size_bits,
                     elems,
@@ -1029,8 +1146,26 @@ fn read_transforms(
             2 => transforms.push(Transform::SubtractGreen),
             _ => {
                 let table_size = reader.read_bits(8)? as usize + 1;
-                let img = decode_image_data(reader, table_size, 1, false, limit)?;
-                let mut palette = Vec::with_capacity(table_size);
+                let img = decode_image_data(reader, table_size, 1, false, limit, retained)?;
+                let extra = table_size
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .ok_or_else(|| {
+                        DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
+                    })?;
+                let img_bytes = img.len().checked_mul(4).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
+                })?;
+                let peak = retained
+                    .checked_add(img_bytes)
+                    .and_then(|n| n.checked_add(extra))
+                    .ok_or_else(|| {
+                        DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
+                    })?;
+                charge(peak, limit)?;
+                let mut palette = Vec::new();
+                palette.try_reserve_exact(table_size).map_err(|_| {
+                    DecodeError::LimitExceeded("vp8l: palette exceeds memory".to_owned())
+                })?;
                 let mut prev = [0_u32; 4];
                 for &px in &img {
                     let mut acc = 0_u32;
@@ -1040,6 +1175,9 @@ fn read_transforms(
                     }
                     palette.push(acc);
                 }
+                retained = retained.checked_add(extra).ok_or_else(|| {
+                    DecodeError::LimitExceeded("vp8l: palette size overflow".to_owned())
+                })?;
                 let width_bits = match table_size {
                     1..=2 => 3,
                     3..=4 => 2,
@@ -1057,7 +1195,7 @@ fn read_transforms(
             }
         }
     }
-    Ok((transforms, cur_w, cur_h))
+    Ok((transforms, cur_w, cur_h, retained))
 }
 
 /// Parse the VP8L header (signature, size, alpha flag, version).
@@ -1090,8 +1228,8 @@ pub(crate) fn decode(data: &[u8], limit: usize) -> Result<(Vec<u32>, u32, u32, b
     let _ = reader.read_bits(14)?;
     let _ = reader.read_bits(1)?;
     let _ = reader.read_bits(3)?;
-    let (transforms, cur_w, cur_h) = read_transforms(&mut reader, w, h, limit)?;
-    let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit)?;
+    let (transforms, cur_w, cur_h, retained) = read_transforms(&mut reader, w, h, limit)?;
+    let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit, retained)?;
     let out = apply_inverse_transforms(pixels, &transforms, h)?;
     Ok((out, width, height, alpha_used))
 }
@@ -1112,9 +1250,15 @@ pub(crate) fn decode_alpha_stream(
     let mut reader = BitReader::new(data);
     // The stream carries the transform section (here always empty for
     // conforming encoders) followed by entropy-coded image data.
-    let (transforms, cur_w, cur_h) = read_transforms(&mut reader, width, height, limit)?;
-    let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit)?;
+    let (transforms, cur_w, cur_h, retained) = read_transforms(&mut reader, width, height, limit)?;
+    let pixels = decode_image_data(&mut reader, cur_w, cur_h, true, limit, retained)?;
     let out = apply_inverse_transforms(pixels, &transforms, height)?;
+    drop(transforms);
+    let alpha_live = out
+        .len()
+        .checked_mul(1 + std::mem::size_of::<u32>())
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8l: alpha output overflow".to_owned()))?;
+    charge(alpha_live, limit)?;
     let mut alpha = Vec::new();
     alpha
         .try_reserve_exact(out.len())
@@ -1221,24 +1365,30 @@ pub(crate) fn encode(
     height: usize,
     alpha_used: bool,
     exhaustive_predictors: bool,
-) -> Vec<u8> {
+) -> std::result::Result<Vec<u8>, EncodeError> {
     let mut writer = BitWriter::new();
-    writer.data.push(0x2f);
+    writer.push_byte(0x2f);
     writer.write_bits(u32::try_from(width.saturating_sub(1)).unwrap_or(0), 14);
     writer.write_bits(u32::try_from(height.saturating_sub(1)).unwrap_or(0), 14);
     writer.write_bit(u32::from(alpha_used));
     writer.write_bits(0, 3);
-    encode_body(&mut writer, argb, width, height, exhaustive_predictors);
+    encode_body(&mut writer, argb, width, height, exhaustive_predictors)?;
     writer.finish()
 }
 
 /// Encode the headerless alpha stream carried by an ALPH chunk. Alpha
 /// values travel in the green channel of synthetic ARGB pixels.
-pub(crate) fn encode_alpha(alpha: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let argb: Vec<u32> = alpha
-        .iter()
-        .map(|&a| 0xff00_0000 | (u32::from(a) << 8))
-        .collect();
+pub(crate) fn encode_alpha(
+    alpha: &[u8],
+    width: usize,
+    height: usize,
+) -> std::result::Result<Vec<u8>, EncodeError> {
+    let mut argb = Vec::new();
+    argb.try_reserve_exact(alpha.len())
+        .map_err(|_| encode_invalid("vp8l: alpha buffer allocation failed"))?;
+    for &a in alpha {
+        argb.push(0xff00_0000 | (u32::from(a) << 8));
+    }
     let mut writer = BitWriter::new();
     // Transform section: no transforms. The entropy-coded image then
     // follows the spatially-coded form (cache bit, meta-prefix bit,
@@ -1262,29 +1412,38 @@ fn encode_body(
     width: usize,
     height: usize,
     exhaustive: bool,
-) {
+) -> std::result::Result<(), EncodeError> {
     // Forward subtract-green.
-    let mut stage: Vec<u32> = argb
-        .iter()
-        .map(|&px| {
-            let g = shift_channel(px, 8);
-            let r = (shift_channel(px, 16) + 256 - g) & 0xff;
-            let b = (shift_channel(px, 0) + 256 - g) & 0xff;
-            (px & 0xff00_ff00) | (r << 16) | (g << 8) | b
-        })
-        .collect();
+    let mut stage: Vec<u32> = Vec::new();
+    stage
+        .try_reserve_exact(argb.len())
+        .map_err(|_| encode_invalid("vp8l: pixel buffer allocation failed"))?;
+    for &px in argb {
+        let g = shift_channel(px, 8);
+        let r = (shift_channel(px, 16) + 256 - g) & 0xff;
+        let b = (shift_channel(px, 0) + 256 - g) & 0xff;
+        stage.push((px & 0xff00_ff00) | (r << 16) | (g << 8) | b);
+    }
     // Forward predictor transform, 16x16 blocks.
     let size_bits: u32 = 4;
     let block = 1_usize << size_bits;
     let tw = width.div_ceil(block);
     let th = height.div_ceil(block);
-    let mut modes = vec![0_u8; tw * th];
+    let mut modes = Vec::new();
+    modes
+        .try_reserve_exact(tw * th)
+        .map_err(|_| encode_invalid("vp8l: predictor modes allocation failed"))?;
+    modes.resize(tw * th, 0_u8);
     let candidate_modes: &[u8] = if exhaustive {
         &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     } else {
         &[0, 1, 2, 7, 12, 13]
     };
-    let source = stage.clone();
+    let mut source = Vec::new();
+    source
+        .try_reserve_exact(stage.len())
+        .map_err(|_| encode_invalid("vp8l: source buffer allocation failed"))?;
+    source.extend_from_slice(&stage);
     for by in 0..th {
         for bx in 0..tw {
             let mut best_mode = 0_u8;
@@ -1326,16 +1485,20 @@ fn encode_body(
     writer.write_bit(1);
     writer.write_bits(0, 2);
     writer.write_bits(size_bits - 2, 3);
-    let pred_pixels: Vec<u32> = modes
-        .iter()
-        .map(|&m| 0xff00_0000 | (u32::from(m) << 8))
-        .collect();
+    let mut pred_pixels = Vec::new();
+    pred_pixels
+        .try_reserve_exact(modes.len())
+        .map_err(|_| encode_invalid("vp8l: predictor modes allocation failed"))?;
+    for &m in &modes {
+        pred_pixels.push(0xff00_0000 | (u32::from(m) << 8));
+    }
     write_entropy_group_no_meta(writer, &pred_pixels);
     writer.write_bit(0);
     // Main image data: no cache, one prefix group.
     writer.write_bit(0);
     writer.write_bit(0);
     write_entropy_group(writer, &stage, 280);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1344,9 +1507,18 @@ mod tests {
 
     #[test]
     fn huffman_rejects_incomplete_and_overfull_tables() {
-        assert!(Huffman::from_lengths(&[2, 0]).is_err());
-        assert!(Huffman::from_lengths(&[1, 1, 1]).is_err());
-        assert!(Huffman::from_lengths(&[2, 2, 0]).is_err());
+        assert!(matches!(
+            Huffman::from_lengths(&[2, 0]),
+            Err(DecodeError::Invalid(_))
+        ));
+        assert!(matches!(
+            Huffman::from_lengths(&[1, 1, 1]),
+            Err(DecodeError::Invalid(_))
+        ));
+        assert!(matches!(
+            Huffman::from_lengths(&[2, 2, 0]),
+            Err(DecodeError::Invalid(_))
+        ));
         assert!(Huffman::from_lengths(&[1, 0]).is_ok());
         assert!(Huffman::from_lengths(&[1, 1]).is_ok());
     }
@@ -1354,7 +1526,7 @@ mod tests {
     #[test]
     fn meta_prefix_group_tables_are_charged_against_the_limit() {
         let mut w = BitWriter::new();
-        w.data.push(0x2f); // VP8L signature
+        w.push_byte(0x2f); // VP8L signature
         w.write_bits(3, 14); // width - 1
         w.write_bits(3, 14); // height - 1
         w.write_bit(0); // alpha not used
@@ -1367,7 +1539,7 @@ mod tests {
         // 1x1 entropy image with pixel 0x00ffff00 -> max meta code 0xffff,
         // i.e. 65536 prefix groups requested from a tiny input.
         write_entropy_group(&mut w, &[0x00ff_ff00], 280);
-        let bytes = w.finish();
+        let bytes = w.finish().unwrap_or_default();
         let err = decode(&bytes, 1_000_000);
         assert!(
             matches!(err, Err(DecodeError::LimitExceeded(_))),

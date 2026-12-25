@@ -420,6 +420,8 @@ fn decode_webp_slice_into(
     input_file_bytes: u64,
     pixel_buf: &mut Vec<u8>,
 ) -> Result<DecodedFrameMeta, PipelineError> {
+    // The decoder checks its own memory limit before decoding; this outer
+    // path must also check before resizing `pixel_buf`.
     let mut decoder =
         fc_webp::WebPDecoder::new(file_bytes).map_err(|err| PipelineError::DecodeFailed {
             path: source.to_path_buf(),
@@ -435,6 +437,14 @@ fn decode_webp_slice_into(
     let (width, height) = decoder.dimensions();
     verify_decoded_dimensions(source, expected, width, height)?;
 
+    // Validate the decoded geometry against the decoder's memory cap before
+    // sizing or zero-filling the reusable pixel buffer.
+    decoder
+        .check_memory_limit()
+        .map_err(|err| PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: err.to_string(),
+        })?;
     let required_len = decoder
         .output_buffer_size()
         .ok_or_else(|| PipelineError::DecodeFailed {
@@ -442,6 +452,12 @@ fn decode_webp_slice_into(
             reason: "decoded WebP buffer size exceeds addressable memory".to_owned(),
         })?;
     if pixel_buf.len() < required_len {
+        pixel_buf
+            .try_reserve(required_len - pixel_buf.len())
+            .map_err(|_| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "decoded WebP buffer allocation failed".to_owned(),
+            })?;
         pixel_buf.resize(required_len, 0);
     }
 

@@ -284,9 +284,18 @@ fn loop_count_times_is_reported() -> TestResult {
 
 #[test]
 fn garbage_is_rejected_not_panicked() {
-    assert!(oneshot::decode_rgb(&[0_u8; 32]).is_err());
-    assert!(oneshot::decode_rgb(b"RIFF\x04\x00\x00\x00WEBP").is_err());
-    assert!(WebPDecoder::new(&[255_u8; 64]).is_err());
+    assert!(matches!(
+        oneshot::decode_rgb(&[0_u8; 32]),
+        Err(fc_webp::DecodeError::Invalid(_))
+    ));
+    assert!(matches!(
+        oneshot::decode_rgb(b"RIFF\x04\x00\x00\x00WEBP"),
+        Err(fc_webp::DecodeError::Invalid(_))
+    ));
+    assert!(matches!(
+        WebPDecoder::new(&[255_u8; 64]),
+        Err(fc_webp::DecodeError::Invalid(_))
+    ));
 }
 
 // Fixture bytes produced by libwebp 1.x via the system encoder tool at capture time from the small_basic patterns.
@@ -654,6 +663,22 @@ fn decodes_libwebp_blended_animation_like_libwebp() -> TestResult {
     assert!(matches!(
         decoder.read_frame(&mut buf),
         Err(fc_webp::DecodeError::NoMoreFrames)
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_oversized_animated_canvas_before_output_allocation() -> TestResult {
+    let mut huge = FF_ANIM_RGBA.to_vec();
+    // VP8X payload starts at offset 20: flags(1) reserved(3) width-1(3)
+    // height-1(3). 65535x65535 still fits the 32-bit pixel-count range.
+    huge[24..27].copy_from_slice(&[0xfe, 0xff, 0x00]);
+    huge[27..30].copy_from_slice(&[0xfe, 0xff, 0x00]);
+    let decoder = WebPDecoder::new(&huge)?;
+    assert_eq!(decoder.dimensions(), (65_535, 65_535));
+    assert!(matches!(
+        oneshot::decode_rgb(&huge),
+        Err(fc_webp::DecodeError::LimitExceeded(_))
     ));
     Ok(())
 }

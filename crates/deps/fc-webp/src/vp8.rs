@@ -105,6 +105,7 @@ struct BoolEncoder {
     range: u32,
     bottom: u32,
     bit_count: i32,
+    failed: bool,
 }
 
 impl BoolEncoder {
@@ -114,7 +115,22 @@ impl BoolEncoder {
             range: 255,
             bottom: 0,
             bit_count: 24,
+            failed: false,
         }
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if self.failed {
+            return;
+        }
+        if self.out.len() == self.out.capacity() {
+            let grow = self.out.len().clamp(1024, 1 << 20);
+            if self.out.try_reserve(grow).is_err() {
+                self.failed = true;
+                return;
+            }
+        }
+        self.out.push(byte);
     }
 
     fn add_one_to_output(&mut self) {
@@ -146,7 +162,7 @@ impl BoolEncoder {
             self.bottom <<= 1;
             self.bit_count -= 1;
             if self.bit_count == 0 {
-                self.out.push((self.bottom >> 24) as u8);
+                self.push_byte((self.bottom >> 24) as u8);
                 self.bottom &= (1 << 24) - 1;
                 self.bit_count = 8;
             }
@@ -162,7 +178,7 @@ impl BoolEncoder {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> std::result::Result<Vec<u8>, crate::EncodeError> {
         let mut c = self.bit_count;
         let mut v = self.bottom;
         if c < 32 && (v & (1_u32 << (32 - c))) != 0 {
@@ -175,10 +191,15 @@ impl BoolEncoder {
             c -= 1;
         }
         for _ in 0..4 {
-            self.out.push((v >> 24) as u8);
+            self.push_byte((v >> 24) as u8);
             v <<= 8;
         }
-        self.out
+        if self.failed {
+            return Err(crate::EncodeError::InvalidInput(
+                "vp8: bitstream allocation failed".to_owned(),
+            ));
+        }
+        Ok(self.out)
     }
 }
 
@@ -2255,8 +2276,8 @@ pub(crate) fn encode_intra(
         }
     }
 
-    let part1_bytes = part1_enc.finish();
-    let token_bytes = token_enc.finish();
+    let part1_bytes = part1_enc.finish()?;
+    let token_bytes = token_enc.finish()?;
     if part1_bytes.len() > 0x7ffff {
         return Err(crate::EncodeError::InvalidInput(
             "vp8: first partition exceeds the 19-bit size field".to_owned(),
@@ -2268,7 +2289,11 @@ pub(crate) fn encode_intra(
     let h16 = u16::try_from(h).map_err(|_| {
         crate::EncodeError::InvalidInput("vp8: height exceeds 16-bit header field".to_owned())
     })?;
-    let mut out = Vec::with_capacity(10 + part1_bytes.len() + token_bytes.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(10 + part1_bytes.len() + token_bytes.len())
+        .map_err(|_| {
+            crate::EncodeError::InvalidInput("vp8: output allocation failed".to_owned())
+        })?;
     let tag: u32 = (1_u32 << 4) | ((part1_bytes.len() as u32) << 5);
     out.extend_from_slice(&tag.to_le_bytes()[..3]);
     out.extend_from_slice(&[0x9d, 0x01, 0x2a]);

@@ -32,6 +32,10 @@ use std::num::NonZeroU16;
 /// animation budget.
 pub const DEFAULT_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 
+/// Fixed cap on retained container metadata (chunk and frame descriptors,
+/// in bytes) so a file of zero-length chunks cannot grow the index unbounded.
+const METADATA_BUDGET: usize = 16 * 1024 * 1024;
+
 /// Decoding failures. [`DecodeError::NoMoreFrames`] terminates an
 /// animated stream; the other variants describe malformed input or a
 /// frame that exceeds the memory limit.
@@ -280,6 +284,9 @@ impl<'a> EncodeRequest<'a> {
     pub fn encode_into(self, output: &mut Vec<u8>) -> Result<(), EncodeError> {
         let encoded = self.encode_inner()?;
         output.clear();
+        output
+            .try_reserve(encoded.len())
+            .map_err(|_| encode_invalid("output buffer allocation failed".to_owned()))?;
         output.extend_from_slice(&encoded);
         Ok(())
     }
@@ -315,22 +322,41 @@ impl<'a> EncodeRequest<'a> {
 // Container writing helpers.
 // ---------------------------------------------------------------------------
 
-fn write_chunk(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
+fn write_chunk(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) -> Result<(), EncodeError> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| encode_invalid("chunk payload exceeds u32".to_owned()))?;
+    let needed = out
+        .len()
+        .checked_add(8)
+        .and_then(|n| n.checked_add(payload.len()))
+        .and_then(|n| n.checked_add(payload.len() % 2))
+        .ok_or_else(|| encode_invalid("chunk size overflow".to_owned()))?;
+    out.try_reserve(needed.saturating_sub(out.len()))
+        .map_err(|_| encode_invalid("chunk allocation failed".to_owned()))?;
     out.extend_from_slice(&fourcc);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(payload);
     if payload.len() % 2 == 1 {
         out.push(0);
     }
+    Ok(())
 }
 
-fn wrap_riff(chunks: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(chunks.len() + 12);
+fn wrap_riff(chunks: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    let riff_size = u32::try_from(chunks.len() + 4)
+        .map_err(|_| encode_invalid("RIFF size exceeds u32".to_owned()))?;
+    let total = chunks
+        .len()
+        .checked_add(12)
+        .ok_or_else(|| encode_invalid("RIFF size overflow".to_owned()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| encode_invalid("RIFF allocation failed".to_owned()))?;
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((chunks.len() + 4) as u32).to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WEBP");
     out.extend_from_slice(chunks);
-    out
+    Ok(out)
 }
 
 fn to_argb(pixels: &[u8], layout: PixelLayout, npixels: usize) -> Result<Vec<u32>, EncodeError> {
@@ -390,10 +416,10 @@ fn encode_lossless(
     let npixels = w * h;
     let argb = to_argb(pixels, layout, npixels)?;
     let alpha_used = argb.iter().any(|&px| (px >> 24) != 0xff);
-    let payload = vp8l::encode(&argb, w, h, alpha_used, method >= 4);
+    let payload = vp8l::encode(&argb, w, h, alpha_used, method >= 4)?;
     let mut chunks = Vec::new();
-    write_chunk(&mut chunks, *b"VP8L", &payload);
-    Ok(wrap_riff(&chunks))
+    write_chunk(&mut chunks, *b"VP8L", &payload)?;
+    wrap_riff(&chunks)
 }
 
 #[allow(
@@ -510,14 +536,17 @@ fn encode_lossy(
         let hm1 = (h - 1) as u32;
         vp8x[4..7].copy_from_slice(&wm1.to_le_bytes()[..3]);
         vp8x[7..10].copy_from_slice(&hm1.to_le_bytes()[..3]);
-        write_chunk(&mut chunks, *b"VP8X", &vp8x);
-        let mut alph = Vec::with_capacity(1 + 64);
+        write_chunk(&mut chunks, *b"VP8X", &vp8x)?;
+        let alpha_payload = vp8l::encode_alpha(alpha, w, h)?;
+        let mut alph = Vec::new();
+        alph.try_reserve_exact(1 + alpha_payload.len())
+            .map_err(|_| encode_invalid("alpha buffer allocation failed".to_owned()))?;
         alph.push(0x01); // filtering 0, preprocessing 0, compression 1 (VP8L)
-        alph.extend_from_slice(&vp8l::encode_alpha(alpha, w, h));
-        write_chunk(&mut chunks, *b"ALPH", &alph);
+        alph.extend_from_slice(&alpha_payload);
+        write_chunk(&mut chunks, *b"ALPH", &alph)?;
     }
-    write_chunk(&mut chunks, *b"VP8 ", &vp8_payload);
-    Ok(wrap_riff(&chunks))
+    write_chunk(&mut chunks, *b"VP8 ", &vp8_payload)?;
+    wrap_riff(&chunks)
 }
 
 // ---------------------------------------------------------------------------
@@ -545,9 +574,18 @@ fn chunks_of(data: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
         return Err(invalid("truncated RIFF data"));
     }
     let data = &data[..riff_end];
-    let mut pos = 12_usize;
+    let max_chunks = METADATA_BUDGET / std::mem::size_of::<Chunk>().max(1);
     let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact((data.len() / 8).min(max_chunks))
+        .map_err(|_| DecodeError::LimitExceeded("chunk index exceeds memory".to_owned()))?;
+    let mut pos = 12_usize;
     while pos + 8 <= data.len() {
+        if chunks.len() >= max_chunks {
+            return Err(DecodeError::LimitExceeded(
+                "WebP chunk count exceeds metadata budget".to_owned(),
+            ));
+        }
         let fourcc = &data[pos..pos + 4];
         let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
             as usize;
@@ -667,6 +705,12 @@ impl<'a> WebPDecoder<'a> {
         if animated {
             let mut loop_count = decoder::LoopCount::Forever;
             let mut frames: Vec<FrameDesc> = Vec::new();
+            let max_frames = METADATA_BUDGET / std::mem::size_of::<FrameDesc>().max(1);
+            frames
+                .try_reserve_exact(chunks.len().min(max_frames))
+                .map_err(|_| {
+                    DecodeError::LimitExceeded("animation frame index exceeds memory".to_owned())
+                })?;
             let mut has_anim = false;
             // libwebp's WebPAnimDecoder clears the canvas to transparent
             // black and ignores the ANIM background color (a hint only).
@@ -725,6 +769,11 @@ impl<'a> WebPDecoder<'a> {
                                 Some(prev_disposed) => prev_disposed && !opaque_full,
                             };
                         prev_dispose = Some(dispose_to_background);
+                        if frames.len() >= max_frames {
+                            return Err(DecodeError::LimitExceeded(
+                                "animation frame count exceeds metadata budget".to_owned(),
+                            ));
+                        }
                         frames.push(FrameDesc {
                             x: fx,
                             y: fy,
@@ -832,6 +881,58 @@ impl<'a> WebPDecoder<'a> {
 
     pub fn set_memory_limit(&mut self, limit: usize) {
         self.memory_limit = limit;
+    }
+
+    /// Validate that the image fits the configured memory limit without
+    /// decoding it. Callers can reject oversized geometry before sizing a
+    /// destination buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::LimitExceeded`] when the decoded pixels exceed
+    /// the configured memory limit.
+    pub fn check_memory_limit(&self) -> Result<(), DecodeError> {
+        self.check_limit()
+    }
+
+    fn next_frame_peak(&self) -> Result<usize, DecodeError> {
+        match &self.parsed {
+            Parsed::Still { .. } => self.frame_bytes(),
+            Parsed::Animated {
+                width,
+                height,
+                frames,
+                ..
+            } => {
+                let frame = frames
+                    .get(self.next_frame)
+                    .ok_or(DecodeError::NoMoreFrames)?;
+                let canvas_bytes = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
+                let frame_bytes = frame
+                    .w
+                    .checked_mul(frame.h)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+                let frame_peak = frame_bytes
+                    .checked_mul(2)
+                    .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+                canvas_bytes
+                    .checked_add(frame_peak)
+                    .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))
+            }
+        }
+    }
+
+    fn check_next_frame_limit(&self) -> Result<(), DecodeError> {
+        if self.next_frame_peak()? > self.memory_limit {
+            return Err(DecodeError::LimitExceeded(
+                "decoded canvas exceeds memory limit".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -1062,6 +1163,15 @@ impl<'a> WebPDecoder<'a> {
                 .len()
                 .checked_mul(4)
                 .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+            // The decoded ARGB pixels stay live while the RGBA copy is built.
+            let combined = rgba_len
+                .checked_mul(2)
+                .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+            if combined > self.memory_limit {
+                return Err(DecodeError::LimitExceeded(
+                    "decoded image exceeds memory limit".to_owned(),
+                ));
+            }
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_len).map_err(|_| {
                 DecodeError::LimitExceeded("decoded image exceeds memory".to_owned())
@@ -1077,11 +1187,24 @@ impl<'a> WebPDecoder<'a> {
         }
         let yuv = vp8::decode_intra(payload, self.memory_limit)?;
         let mut rgba = yuv_to_rgba(&yuv, self.memory_limit)?;
+        drop(yuv);
         if let Some((a_start, a_end)) = alph {
             let alpha_data = self
                 .data
                 .get(*a_start..*a_end)
                 .ok_or_else(|| invalid("alpha range out of bounds"))?;
+            let expected = (*width as usize)
+                .checked_mul(*height as usize)
+                .ok_or_else(|| DecodeError::LimitExceeded("alpha size overflow".to_owned()))?;
+            let combined = rgba
+                .len()
+                .checked_add(expected)
+                .ok_or_else(|| DecodeError::LimitExceeded("alpha size overflow".to_owned()))?;
+            if combined > self.memory_limit {
+                return Err(DecodeError::LimitExceeded(
+                    "decoded alpha exceeds memory limit".to_owned(),
+                ));
+            }
             let alpha = decode_alpha_chunk(
                 alpha_data,
                 *width as usize,
@@ -1156,9 +1279,17 @@ fn frame_has_alpha(inner: &[u8]) -> bool {
 }
 
 fn subchunk_list(inner: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
-    let mut pos = 0_usize;
+    let max_chunks = METADATA_BUDGET / std::mem::size_of::<Chunk>().max(1);
     let mut out = Vec::new();
+    out.try_reserve_exact((inner.len() / 8).min(max_chunks))
+        .map_err(|_| DecodeError::LimitExceeded("subchunk index exceeds memory".to_owned()))?;
+    let mut pos = 0_usize;
     while pos + 8 <= inner.len() {
+        if out.len() >= max_chunks {
+            return Err(DecodeError::LimitExceeded(
+                "frame subchunk count exceeds metadata budget".to_owned(),
+            ));
+        }
         let size = u32::from_le_bytes([
             inner[pos + 4],
             inner[pos + 5],
@@ -1234,8 +1365,20 @@ fn decode_subchunks_rgba(
         if pixels.len() != w * h {
             return Err(invalid("vp8l frame size does not match anmf size"));
         }
+        let rgba_len = pixels
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+        let combined = rgba_len
+            .checked_mul(2)
+            .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+        if combined > limit {
+            return Err(DecodeError::LimitExceeded(
+                "decoded frame exceeds memory limit".to_owned(),
+            ));
+        }
         let mut out = Vec::new();
-        out.try_reserve_exact(pixels.len() * 4)
+        out.try_reserve_exact(rgba_len)
             .map_err(|_| DecodeError::LimitExceeded("frame exceeds memory".to_owned()))?;
         for px in pixels {
             out.push(((px >> 16) & 0xff) as u8);
@@ -1251,7 +1394,20 @@ fn decode_subchunks_rgba(
     }
     let yuv = vp8::decode_intra(payload, limit)?;
     let mut out = yuv_to_rgba(&yuv, limit)?;
+    drop(yuv);
     if let Some(alpha_data) = alph {
+        let expected = w
+            .checked_mul(h)
+            .ok_or_else(|| DecodeError::LimitExceeded("alpha size overflow".to_owned()))?;
+        let combined = out
+            .len()
+            .checked_add(expected)
+            .ok_or_else(|| DecodeError::LimitExceeded("alpha size overflow".to_owned()))?;
+        if combined > limit {
+            return Err(DecodeError::LimitExceeded(
+                "decoded alpha exceeds memory limit".to_owned(),
+            ));
+        }
         let alpha = decode_alpha_chunk(alpha_data, w, h, limit)?;
         for (px, &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(alpha.iter()) {
             px[3] = a;
@@ -1341,7 +1497,16 @@ fn yuv_to_rgba(yuv: &DecodedYuv, limit: usize) -> Result<Vec<u8>, DecodeError> {
         .checked_mul(h)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| DecodeError::LimitExceeded("decoded image size overflow".to_owned()))?;
-    if len > limit {
+    let source_len = yuv
+        .y
+        .len()
+        .checked_add(yuv.u.len())
+        .and_then(|n| n.checked_add(yuv.v.len()))
+        .ok_or_else(|| DecodeError::LimitExceeded("decoded image size overflow".to_owned()))?;
+    let combined = source_len
+        .checked_add(len)
+        .ok_or_else(|| DecodeError::LimitExceeded("decoded image size overflow".to_owned()))?;
+    if combined > limit {
         return Err(DecodeError::LimitExceeded(
             "decoded image exceeds memory limit".to_owned(),
         ));
@@ -1530,6 +1695,8 @@ pub mod oneshot {
         let mut decoder = WebPDecoder::new(data)?;
         let (w, h) = decoder.dimensions();
         if decoder.is_animated() {
+            // Reject an oversized canvas before sizing the output buffer.
+            decoder.check_next_frame_limit()?;
             let need = decoder
                 .output_buffer_size()
                 .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
@@ -1562,5 +1729,31 @@ impl WebPDecoder<'_> {
         let rgba = self.decode_still_rgba()?;
         let (w, h) = self.dimensions();
         Ok((rgba, w, h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_index_is_bounded_by_the_metadata_budget() {
+        let max_chunks = METADATA_BUDGET / std::mem::size_of::<Chunk>().max(1);
+        let len = 12 + 8 * (max_chunks + 1);
+        let mut bytes = vec![0_u8; len];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        let riff_size = u32::try_from(len - 8).unwrap_or(0);
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        bytes[8..12].copy_from_slice(b"WEBP");
+        assert!(matches!(
+            chunks_of(&bytes),
+            Err(DecodeError::LimitExceeded(_))
+        ));
+
+        let inner = vec![0_u8; 8 * (max_chunks + 1)];
+        assert!(matches!(
+            subchunk_list(&inner),
+            Err(DecodeError::LimitExceeded(_))
+        ));
     }
 }
