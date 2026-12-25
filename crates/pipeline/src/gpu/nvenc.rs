@@ -240,7 +240,10 @@ mod enabled {
     }
 
     impl DeviceBuffer {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "allocates and zero-initializes a CUDA device buffer via cudarc driver FFI"
+        )]
         fn zeroed(
             ctx: &Arc<CudaContext>,
             stream: &CudaStream,
@@ -276,7 +279,10 @@ mod enabled {
     }
 
     impl Drop for DeviceBuffer {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "releases the owned CUDA device allocation synchronously via free_sync"
+        )]
         fn drop(&mut self) {
             // `free_sync` waits for queued work that referenced the allocation.
             self.ctx.record_err(unsafe { result::free_sync(self.ptr) });
@@ -285,7 +291,10 @@ mod enabled {
 
     // `CudaContext::alloc_pinned` returns uninitialized page-locked write-combined memory;
     // zero the whole slice before exposing it so padding bytes are deterministic.
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "allocates pinned host memory via cudarc and zeros it before creating a slice"
+    )]
     fn alloc_zeroed_pinned(
         cuda_ctx: &Arc<CudaContext>,
         len: usize,
@@ -520,7 +529,10 @@ mod enabled {
 
     // NVENC stores codec-specific config in a C union (`NV_ENC_CODEC_CONFIG`).
     // Accessing `hevcConfig` is valid because `preset_cfg` was initialized for `NV_ENC_CODEC_HEVC_GUID`.
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "accesses the active hevcConfig member of the C NV_ENC_CODEC_CONFIG union"
+    )]
     fn configure_hevc_codec_config(cfg: &mut NV_ENC_CONFIG) {
         // SAFETY: `cfg` was populated by `get_preset_config(NV_ENC_CODEC_HEVC_GUID, ...)`,
         // so the active union member of `encodeCodecConfig` is `hevcConfig`.
@@ -1315,7 +1327,10 @@ mod enabled {
 
     // `nvidia-video-codec-sdk`'s `BufferLock::write` is marked `unsafe` because it does not
     // validate buffer bounds itself; we verify `data.len() == expected_len == pitch * height`.
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "writes validated pitched plane bytes into a locked NVENC input buffer"
+    )]
     fn write_pitched_nvenc_buffer(
         input: &mut Buffer<'_>,
         expected_len: usize,
@@ -1443,7 +1458,10 @@ mod enabled {
         /// NVENC exposes codec-specific config in a C union (`NV_ENC_CODEC_CONFIG`).
         /// The preset was queried with `self.guid()`, so this selects its one
         /// valid member.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "accesses the active codec member of the C NV_ENC_CODEC_CONFIG union"
+        )]
         fn configure_codec_config(
             self,
             cfg: &mut NV_ENC_CONFIG,
@@ -1499,7 +1517,10 @@ mod enabled {
     // This thin RAII wrapper calls `ENCODE_API` directly for the video path so
     // capability queries work on every GPU generation and EOS/teardown errors
     // return cleanly without panicking.
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "queries nvEncGetLastErrorString and copies the driver C string immediately"
+    )]
     fn nvenc_last_error(ptr: *mut c_void) -> Option<String> {
         if ptr.is_null() {
             return None;
@@ -1533,7 +1554,10 @@ mod enabled {
     }
 
     impl RawNvencEncoder {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "opens an NVENC encode session via C FFI and destroys it on partial failure"
+        )]
         fn open(cuda_ctx: Arc<CudaContext>) -> Result<Self, PipelineError> {
             let mut ptr = ptr::null_mut();
             let mut params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
@@ -1561,7 +1585,10 @@ mod enabled {
             })
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "queries supported encode GUIDs from the live NVENC encoder handle"
+        )]
         fn get_encode_guids(&self) -> Result<Vec<GUID>, PipelineError> {
             let mut count = 0_u32;
             nvenc_check(
@@ -1588,7 +1615,10 @@ mod enabled {
             Ok(guids)
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "queries supported input pixel formats from the live NVENC encoder handle"
+        )]
         fn get_supported_input_formats(
             &self,
             guid: GUID,
@@ -1619,7 +1649,10 @@ mod enabled {
             Ok(formats)
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "queries an NVENC encoder capability integer from the live handle"
+        )]
         fn get_encode_cap(&self, guid: GUID, cap: NV_ENC_CAPS) -> Result<i32, PipelineError> {
             let mut param = NV_ENC_CAPS_PARAM {
                 version: NV_ENC_CAPS_PARAM_VER,
@@ -1654,7 +1687,10 @@ mod enabled {
             })
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "queries the NVENC preset configuration struct from the live handle"
+        )]
         fn get_preset_config(
             &self,
             guid: GUID,
@@ -1685,7 +1721,10 @@ mod enabled {
             Ok(preset_config)
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "initializes the NVENC encode session via C FFI on the live handle"
+        )]
         fn start_session(
             self,
             width: u32,
@@ -1709,7 +1748,10 @@ mod enabled {
     }
 
     impl Drop for RawNvencEncoder {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "destroys the owned NVENC encoder handle after all borrows drop"
+        )]
         fn drop(&mut self) {
             if !self.ptr.is_null() {
                 // SAFETY: all bitstreams and mapped resources borrow `RawNvencSession`
@@ -1729,7 +1771,10 @@ mod enabled {
     }
 
     impl Drop for RawBitstream<'_> {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "unlocks and destroys the owned NVENC bitstream buffer while encoder lives"
+        )]
         fn drop(&mut self) {
             if self.ptr.is_null() {
                 return;
@@ -1761,7 +1806,10 @@ mod enabled {
     }
 
     impl Drop for RawRegisteredResource<'_> {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "unregisters the CUDA device resource from the live NVENC encoder"
+        )]
         fn drop(&mut self) {
             // SAFETY: all mappings borrow this registration and drop first.
             if !self.reg_ptr.is_null() {
@@ -1782,7 +1830,10 @@ mod enabled {
     }
 
     impl Drop for RawMappedResource<'_> {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "unmaps the input resource while encoder and registration remain alive"
+        )]
         fn drop(&mut self) {
             // SAFETY: unmapping while the encoder and registration are alive.
             if !self.map_ptr.is_null() {
@@ -1801,7 +1852,10 @@ mod enabled {
     }
 
     impl RawNvencSession {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "allocates an output bitstream buffer on the live NVENC encoder handle"
+        )]
         fn create_bitstream(&self) -> Result<RawBitstream<'_>, PipelineError> {
             let mut params = NV_ENC_CREATE_BITSTREAM_BUFFER {
                 version: NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
@@ -1821,7 +1875,10 @@ mod enabled {
             })
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "registers a CUDA device pointer as an NVENC input resource via C FFI"
+        )]
         fn register_cuda_resource(
             &self,
             resource_ptr: *mut c_void,
@@ -1849,7 +1906,10 @@ mod enabled {
             })
         }
 
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "maps a registered CUDA input resource for NVENC submission via C FFI"
+        )]
         fn map_cuda_resource<'a>(
             &self,
             registered: &'a RawRegisteredResource<'a>,
@@ -1877,7 +1937,10 @@ mod enabled {
 
         /// Submits one picture, retrying transient `EncoderBusy` and reporting
         /// `NeedMoreInput` cleanly without locking the bitstream.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "submits one mapped picture to the live NVENC session via C FFI"
+        )]
         fn encode_picture(
             &self,
             input: &RawMappedResource<'_>,
@@ -1920,7 +1983,10 @@ mod enabled {
 
         /// Flushes the NVENC pipeline with an EOS packet. Marks `eos_sent` on
         /// attempt so `Drop` never retries EOS or panics if retries were exhausted.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "submits an EOS packet to flush the live NVENC session via C FFI"
+        )]
         fn flush_eos(&self) -> Result<(), PipelineError> {
             self.eos_sent.set(true);
             let mut eos = NV_ENC_PIC_PARAMS {
@@ -1949,7 +2015,10 @@ mod enabled {
         /// driver memory, so one bulk `memcpy` into L1/L2-cached RAM before
         /// scanning start codes avoids slow byte-wise reads across `PCIe` and
         /// returns the bitstream slot to the driver right away.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "locks, copies from driver-owned slice, and unlocks an NVENC bitstream"
+        )]
         fn lock_bitstream_into(
             &self,
             bitstream: &mut RawBitstream<'_>,
@@ -1992,7 +2061,10 @@ mod enabled {
         /// Synchronously locks and immediately unlocks a ready bitstream
         /// without copying its payload, used while aborting an in-flight stage
         /// before its buffers are released.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "locks and immediately unlocks an NVENC bitstream during stage abort"
+        )]
         fn discard_bitstream(&self, bitstream: &mut RawBitstream<'_>) -> Result<(), PipelineError> {
             let mut lock_params = NV_ENC_LOCK_BITSTREAM {
                 version: NV_ENC_LOCK_BITSTREAM_VER,
@@ -2021,7 +2093,10 @@ mod enabled {
         /// NVENC device copies) and output writes against `output_stream` so
         /// output post-processing does not serialize behind the next frame's
         /// decode/copy stream.
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "binds CUDA input/output streams to the live NVENC session via C FFI"
+        )]
         fn set_io_cuda_streams(
             &self,
             input_stream: &CudaStream,
@@ -2048,7 +2123,10 @@ mod enabled {
     }
 
     impl Drop for RawNvencSession {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "sends best-effort EOS flush on early NVENC session drop via C FFI"
+        )]
         fn drop(&mut self) {
             if !self.eos_sent.get() {
                 let mut eos = NV_ENC_PIC_PARAMS {
@@ -2066,7 +2144,10 @@ mod enabled {
     // Mirrors cudarc's own `memcpy_htod`: the pinned slot's event is awaited and
     // re-recorded via `sync_guard`, so the decode thread cannot overwrite the
     // buffer while the asynchronous copy is still in flight.
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "queues an asynchronous CUDA host-to-device copy from pinned memory"
+    )]
     fn dma_pinned_to_device(
         cuda_stream: &CudaStream,
         pinned: &PinnedHostSlice<u8>,
