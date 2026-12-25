@@ -437,23 +437,43 @@ fn decode_webp_slice_into(
     let (width, height) = decoder.dimensions();
     verify_decoded_dimensions(source, expected, width, height)?;
 
-    // Validate the decoded geometry against the decoder's memory cap before
-    // sizing or zero-filling the reusable pixel buffer.
-    decoder
-        .check_memory_limit()
-        .map_err(|err| PipelineError::DecodeFailed {
-            path: source.to_path_buf(),
-            reason: err.to_string(),
-        })?;
     let required_len = decoder
         .output_buffer_size()
         .ok_or_else(|| PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: "decoded WebP buffer size exceeds addressable memory".to_owned(),
         })?;
+    // The compressed input and the caller's packed output coexist with the
+    // decoder's internal working buffers. Charge both before sizing the
+    // reusable buffer and pass only the remainder to the decoder.
+    let caller_bytes = pixel_buf.capacity().max(required_len);
+    let reserved =
+        file_bytes
+            .len()
+            .checked_add(caller_bytes)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "decoded WebP working set size overflow".to_owned(),
+            })?;
+    let remaining = fc_webp::DEFAULT_MEMORY_LIMIT
+        .checked_sub(reserved)
+        .ok_or_else(|| PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: format!(
+                "WebP decode working set ({reserved} bytes) exceeds the {}-byte memory limit",
+                fc_webp::DEFAULT_MEMORY_LIMIT
+            ),
+        })?;
+    decoder.set_memory_limit(remaining);
+    decoder
+        .check_memory_limit()
+        .map_err(|err| PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: err.to_string(),
+        })?;
     if pixel_buf.len() < required_len {
         pixel_buf
-            .try_reserve(required_len - pixel_buf.len())
+            .try_reserve_exact(required_len - pixel_buf.len())
             .map_err(|_| PipelineError::DecodeFailed {
                 path: source.to_path_buf(),
                 reason: "decoded WebP buffer allocation failed".to_owned(),

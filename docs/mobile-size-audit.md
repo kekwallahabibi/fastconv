@@ -17,7 +17,7 @@ Profiles (`Cargo.toml`):
 | Profile | Settings |
 | :-- | :-- |
 | `release` | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true` |
-| `release-mobile` | inherits `release`; `opt-level = "s"` globally, with all **25** hot-codec packages pinned back to `opt-level = 3` via `[profile.release-mobile.package.*]` overrides: image resize/YUV/JPEG/PNG/zlib/WebP (`fc-resize`, `fc-yuv`, `fc-jpeg-dec`, `fc-jpeg-enc`, `png`, `fdeflate`, `flate2`, `zlib-rs`, `fc-webp`), AV1/AVIF (`rav1d-safe`, `rav1e`), HEIC (`heifer`, `heifer-hevc-dec`, `heifer-hevc-enc`), H.264/H.265/VP9 (`rusty_h264`, `rusty_h264-decoder`, `rusty_h264-encoder`, `rusty_h265`, `rusty_vp9`), and audio Opus/AAC/MP3/FLAC/Vorbis/Symphonia (`opus-pure`, `fc-aac`, `rusty_mp3`, `fc-flac`, `vorbis-enc`, `symphonia`) |
+| `release-mobile` | inherits `release`; `opt-level = "s"` globally, with all **35** hot-codec packages pinned back to `opt-level = 3` via `[profile.release-mobile.package.*]` overrides: images (resize/YUV/JPEG/PNG/WebP/TIFF/GIF) `fc-resize`, `fc-yuv`, `fc-jpeg-dec`, `fc-jpeg-enc`, `fc-png`, `fc-avif-parse`, `fdeflate`, `flate2`, `zlib-rs`, `fc-webp`, `fc-tiff`, `fc-gif`; AV1/AVIF/JPEG XL `rav1d-safe`, `rav1e`, `jxl`, `jxl-encoder`, `jixel`; HEIC `heifer`, `heifer-hevc-dec`, `heifer-hevc-enc`; H.264/H.265/VP9 `rusty_h264`, `rusty_h264-decoder`, `rusty_h264-encoder`, `rusty_h265`, `rusty_vp9`; audio `opus-pure`, `fc-aac`, `fc-mp3`, `fc-flac`, `fc-vorbis`, `symphonia`, `fc-resample`; codec helpers `fc-alac`, `fc-lzw`, `fc-deflate` |
 
 > The size tables below were measured with `vorbis-enc 0.1.1`. The in-tree
 > `fc-vorbis` replacement keeps the same `release-mobile` profile override, but

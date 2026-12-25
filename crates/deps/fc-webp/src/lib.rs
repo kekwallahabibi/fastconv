@@ -619,12 +619,23 @@ fn chunks_of(data: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
             fourcc,
             payload: &data[start..end],
         });
-        pos = end + (size & 1);
+        let padded_end = end
+            .checked_add(size & 1)
+            .ok_or_else(|| invalid("chunk size overflow"))?;
+        if padded_end > data.len() {
+            // A final odd chunk may omit its pad byte at EOF in the wild;
+            // anything else is truncation.
+            if size & 1 == 1 && end == data.len() {
+                pos = data.len();
+            } else {
+                return Err(invalid("chunk padding extends past end of file"));
+            }
+        } else {
+            pos = padded_end;
+        }
     }
-    // A final odd chunk may omit its pad byte at EOF in the wild;
-    // anything else is truncation.
-    if pos > data.len() + 1 {
-        return Err(invalid("chunk padding extends past end of file"));
+    if pos != data.len() {
+        return Err(invalid("trailing bytes after final chunk"));
     }
     Ok(chunks)
 }
@@ -1324,14 +1335,20 @@ fn subchunk_list(inner: &[u8], budget: usize) -> Result<Vec<Chunk<'_>>, DecodeEr
         let end = start
             .checked_add(size)
             .ok_or_else(|| invalid("subchunk size overflow"))?;
-        if end > inner.len() {
-            return Err(invalid("subchunk extends past frame"));
+        let padded_end = end
+            .checked_add(size & 1)
+            .ok_or_else(|| invalid("subchunk size overflow"))?;
+        if padded_end > inner.len() {
+            return Err(invalid("subchunk padding extends past frame"));
         }
         out.push(Chunk {
             fourcc: &inner[pos..pos + 4],
             payload: &inner[start..end],
         });
-        pos = end + (size & 1);
+        pos = padded_end;
+    }
+    if pos != inner.len() {
+        return Err(invalid("trailing bytes after frame subchunks"));
     }
     Ok(out)
 }
@@ -1678,7 +1695,7 @@ pub type Yuv420Planes = (Vec<u8>, Vec<u8>, Vec<u8>, u32, u32);
 
 /// One-shot decode helpers.
 pub mod oneshot {
-    use super::{DecodeError, WebPDecoder};
+    use super::{DEFAULT_MEMORY_LIMIT, DecodeError, WebPDecoder};
 
     /// Decode to packed RGB8. Returns `(pixels, width, height)`.
     ///
@@ -1694,6 +1711,16 @@ pub mod oneshot {
             .checked_div(4)
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+        let combined = rgba
+            .0
+            .len()
+            .checked_add(rgb_len)
+            .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+        if combined > DEFAULT_MEMORY_LIMIT {
+            return Err(DecodeError::LimitExceeded(
+                "decoded image exceeds memory limit".to_owned(),
+            ));
+        }
         let mut rgb = Vec::new();
         rgb.try_reserve_exact(rgb_len)
             .map_err(|_| DecodeError::LimitExceeded("decoded image exceeds memory".to_owned()))?;
@@ -1747,6 +1774,15 @@ pub mod oneshot {
                 return Ok((native, w, h));
             }
             let rgba_len = native.len() / 3 * 4;
+            let combined = native
+                .len()
+                .checked_add(rgba_len)
+                .ok_or_else(|| DecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+            if combined > decoder.memory_limit {
+                return Err(DecodeError::LimitExceeded(
+                    "decoded image exceeds memory limit".to_owned(),
+                ));
+            }
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_len).map_err(|_| {
                 DecodeError::LimitExceeded("decoded image exceeds memory".to_owned())
@@ -1815,6 +1851,32 @@ mod tests {
         assert!(matches!(
             WebPDecoder::new(&combined),
             Err(DecodeError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn container_rejects_trailing_bytes_and_missing_padding() {
+        // One valid empty chunk followed by four trailing bytes inside RIFF.
+        let mut riff = vec![0_u8; 24];
+        riff[0..4].copy_from_slice(b"RIFF");
+        riff[4..8].copy_from_slice(&16_u32.to_le_bytes());
+        riff[8..12].copy_from_slice(b"WEBP");
+        assert!(matches!(chunks_of(&riff), Err(DecodeError::Invalid(_))));
+
+        // Valid subchunk followed by trailing incomplete bytes.
+        let mut subchunks = vec![0_u8; 11];
+        assert!(matches!(
+            subchunk_list(&subchunks, METADATA_BUDGET),
+            Err(DecodeError::Invalid(_))
+        ));
+        // Odd-sized final subchunk with its pad byte missing.
+        subchunks.clear();
+        subchunks.extend_from_slice(b"VP8 ");
+        subchunks.extend_from_slice(&1_u32.to_le_bytes());
+        subchunks.push(0);
+        assert!(matches!(
+            subchunk_list(&subchunks, METADATA_BUDGET),
+            Err(DecodeError::Invalid(_))
         ));
     }
 }

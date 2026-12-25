@@ -575,6 +575,15 @@ fn alloc_plane(bytes: usize) -> Result<Vec<u8>> {
     Ok(plane)
 }
 
+fn alloc_init<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len).map_err(|_| {
+        DecodeError::LimitExceeded("vp8: decoder state allocation failed".to_owned())
+    })?;
+    vec.resize(len, value);
+    Ok(vec)
+}
+
 fn alloc_plane_enc(bytes: usize) -> std::result::Result<Vec<u8>, crate::EncodeError> {
     let mut plane = Vec::new();
     plane
@@ -1537,8 +1546,18 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
         .checked_mul(h)
         .and_then(|n| n.checked_add(2 * cw * ch))
         .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
+    let macroblocks = mb_w
+        .checked_mul(mb_h)
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
+    let state_bytes = mb_w
+        .checked_mul(std::mem::size_of::<MbHas>())
+        .and_then(|n| n.checked_add(mb_w))
+        .and_then(|n| n.checked_add(mb_w * 4))
+        .and_then(|n| n.checked_add(macroblocks.checked_mul(std::mem::size_of::<(i32, bool)>())?))
+        .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
     let peak = yuv_bytes
         .checked_add(out_bytes)
+        .and_then(|n| n.checked_add(state_bytes))
         .ok_or_else(|| DecodeError::LimitExceeded("vp8: frame size overflow".to_owned()))?;
     if peak > limit {
         return Err(DecodeError::LimitExceeded(
@@ -1552,10 +1571,13 @@ pub(crate) fn decode_intra(data: &[u8], limit: usize) -> Result<DecodedYuv> {
     ];
     let strides = [y_stride, c_stride, c_stride];
 
-    let mut above_has: Vec<MbHas> = vec![MbHas::default(); mb_w];
-    let mut above_y2: Vec<bool> = vec![false; mb_w];
-    let mut above_bmode: Vec<u8> = vec![0; mb_w * 4];
-    let mut lf_infos: Vec<(i32, bool)> = Vec::with_capacity(mb_w * mb_h);
+    let mut above_has: Vec<MbHas> = alloc_init(mb_w, MbHas::default())?;
+    let mut above_y2: Vec<bool> = alloc_init(mb_w, false)?;
+    let mut above_bmode: Vec<u8> = alloc_init(mb_w * 4, 0)?;
+    let mut lf_infos: Vec<(i32, bool)> = Vec::new();
+    lf_infos.try_reserve_exact(macroblocks).map_err(|_| {
+        DecodeError::LimitExceeded("vp8: decoder state allocation failed".to_owned())
+    })?;
     let base_quant = quantizer_for(header.base_qi, &header.deltas);
 
     for my in 0..mb_h {
@@ -1963,9 +1985,21 @@ pub(crate) fn encode_intra(
     write_header(&mut part1_enc, &header);
     let mut token_enc = BoolEncoder::new(macroblocks.saturating_mul(1024).saturating_add(4096))?;
 
-    let mut above_has: Vec<MbHas> = vec![MbHas::default(); mb_w];
-    let mut above_y2: Vec<bool> = vec![false; mb_w];
-    let mut above_bmode: Vec<u8> = vec![0; mb_w * 4];
+    let mut above_has: Vec<MbHas> = Vec::new();
+    above_has.try_reserve_exact(mb_w).map_err(|_| {
+        crate::EncodeError::InvalidInput("vp8: encoder state allocation failed".to_owned())
+    })?;
+    above_has.resize(mb_w, MbHas::default());
+    let mut above_y2: Vec<bool> = Vec::new();
+    above_y2.try_reserve_exact(mb_w).map_err(|_| {
+        crate::EncodeError::InvalidInput("vp8: encoder state allocation failed".to_owned())
+    })?;
+    above_y2.resize(mb_w, false);
+    let mut above_bmode: Vec<u8> = Vec::new();
+    above_bmode.try_reserve_exact(mb_w * 4).map_err(|_| {
+        crate::EncodeError::InvalidInput("vp8: encoder state allocation failed".to_owned())
+    })?;
+    above_bmode.resize(mb_w * 4, 0);
     let try_bpred = method >= 4;
 
     for my in 0..mb_h {

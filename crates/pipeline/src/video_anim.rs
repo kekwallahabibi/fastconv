@@ -1272,12 +1272,13 @@ fn le_u16_at(bytes: &[u8]) -> Option<u16> {
 // Animated GIF decoding
 // ---------------------------------------------------------------------------
 
-pub(crate) fn rgba_to_rgb(
+fn fill_rgba_to_rgb(
     src: &[u8],
     bpp: usize,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, PipelineError> {
+    out: &mut Vec<u8>,
+) -> Result<(), PipelineError> {
     if src.len() != byte_len(width, height, bpp)? {
         return Err(decode_error(
             Path::new("animation-rgba-to-rgb"),
@@ -1285,19 +1286,13 @@ pub(crate) fn rgba_to_rgb(
         ));
     }
     let rgb_len = byte_len(width, height, 3)?;
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(rgb_len).map_err(|_| {
-        decode_error(
-            Path::new("animation-rgba-to-rgb"),
-            "RGB buffer allocation failed",
-        )
-    })?;
-    rgb.resize(rgb_len, 0);
+    out.clear();
+    out.resize(rgb_len, 0);
     if bpp == 3 {
-        rgb.copy_from_slice(src);
-        return Ok(rgb);
+        out.copy_from_slice(src);
+        return Ok(());
     }
-    for (dst, px) in rgb
+    for (dst, px) in out
         .as_chunks_mut::<3>()
         .0
         .iter_mut()
@@ -1308,12 +1303,33 @@ pub(crate) fn rgba_to_rgb(
         dst[1] = clamp_u8(i32::try_from((u32::from(px[1]) * alpha + 127) / 255).unwrap_or(255));
         dst[2] = clamp_u8(i32::try_from((u32::from(px[2]) * alpha + 127) / 255).unwrap_or(255));
     }
+    Ok(())
+}
+
+pub(crate) fn rgba_to_rgb(
+    src: &[u8],
+    bpp: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PipelineError> {
+    let rgb_len = byte_len(width, height, 3)?;
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(rgb_len).map_err(|_| {
+        decode_error(
+            Path::new("animation-rgba-to-rgb"),
+            "RGB buffer allocation failed",
+        )
+    })?;
+    fill_rgba_to_rgb(src, bpp, width, height, &mut rgb)?;
     Ok(rgb)
 }
 
-/// Expands flattened RGB into RGBA with fully opaque alpha, so an animation
-/// source without transparency still has a well-defined pixel layout.
-pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+fn fill_rgb_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), PipelineError> {
     if src.len() != byte_len(width, height, 3)? {
         return Err(decode_error(
             Path::new("animation-rgb-to-rgba"),
@@ -1321,15 +1337,9 @@ pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>
         ));
     }
     let rgba_len = byte_len(width, height, 4)?;
-    let mut rgba = Vec::new();
-    rgba.try_reserve_exact(rgba_len).map_err(|_| {
-        decode_error(
-            Path::new("animation-rgb-to-rgba"),
-            "RGBA buffer allocation failed",
-        )
-    })?;
-    rgba.resize(rgba_len, 0);
-    for (dst, px) in rgba
+    out.clear();
+    out.resize(rgba_len, 0);
+    for (dst, px) in out
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
@@ -1338,6 +1348,21 @@ pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>
         dst[..3].copy_from_slice(px);
         dst[3] = 255;
     }
+    Ok(())
+}
+
+/// Expands flattened RGB into RGBA with fully opaque alpha, so an animation
+/// source without transparency still has a well-defined pixel layout.
+pub(crate) fn rgb_to_rgba(src: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PipelineError> {
+    let rgba_len = byte_len(width, height, 4)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_len).map_err(|_| {
+        decode_error(
+            Path::new("animation-rgb-to-rgba"),
+            "RGBA buffer allocation failed",
+        )
+    })?;
+    fill_rgb_to_rgba(src, width, height, &mut rgba)?;
     Ok(rgba)
 }
 
@@ -1775,6 +1800,7 @@ fn emit_webp_frame<F>(
     bpp: usize,
     info: AnimFrameInfo,
     buf: &[u8],
+    expansion: &mut Vec<u8>,
     on_frame: &mut F,
 ) -> Result<(), PipelineError>
 where
@@ -1792,19 +1818,23 @@ where
                     buf,
                 )
             } else {
-                let rgba = rgb_to_rgba(buf, info.width, info.height)?;
+                fill_rgb_to_rgba(buf, info.width, info.height, expansion)?;
                 on_frame(
                     AnimFrameInfo {
                         channels: 4,
                         ..info
                     },
-                    &rgba,
+                    expansion.as_slice(),
                 )
             }
         }
         AnimPixelMode::FlattenedRgb => {
-            let rgb = rgba_to_rgb(buf, bpp, info.width, info.height)?;
-            on_frame(info, &rgb)
+            if bpp == 3 {
+                on_frame(info, buf)
+            } else {
+                fill_rgba_to_rgb(buf, bpp, info.width, info.height, expansion)?;
+                on_frame(info, expansion.as_slice())
+            }
         }
     }
 }
@@ -1869,10 +1899,36 @@ where
             .and_then(|n| n.checked_mul(3))
             .unwrap_or(u64::MAX),
     };
-    let reserved = u64::try_from(bytes.len())
-        .unwrap_or(u64::MAX)
+    let compressed_cap = u64::try_from(bytes.capacity()).unwrap_or(u64::MAX);
+    let pre_reserved = compressed_cap
         .checked_add(u64::try_from(buf_len).unwrap_or(u64::MAX))
         .and_then(|n| n.checked_add(expansion_len))
+        .unwrap_or(u64::MAX);
+    if pre_reserved > ANIM_MEMORY_LIMIT {
+        return Err(decode_error(
+            path,
+            format!(
+                "WebP decode working set ({pre_reserved} bytes) exceeds the {ANIM_MEMORY_LIMIT}-byte memory limit"
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(buf_len)
+        .map_err(|_| decode_error(path, "WebP frame buffer allocation failed"))?;
+    buf.resize(buf_len, 0);
+    let mut expansion = Vec::new();
+    if expansion_len > 0 {
+        let expansion_len_usize = usize::try_from(expansion_len)
+            .map_err(|_| decode_error(path, "WebP expansion buffer size overflows"))?;
+        expansion
+            .try_reserve_exact(expansion_len_usize)
+            .map_err(|_| decode_error(path, "WebP expansion buffer allocation failed"))?;
+    }
+    // Re-check the real reserved capacities before giving the decoder the
+    // remainder of the shared animation allowance.
+    let reserved = compressed_cap
+        .checked_add(u64::try_from(buf.capacity()).unwrap_or(u64::MAX))
+        .and_then(|n| n.checked_add(u64::try_from(expansion.capacity()).unwrap_or(u64::MAX)))
         .unwrap_or(u64::MAX);
     if reserved > ANIM_MEMORY_LIMIT {
         return Err(decode_error(
@@ -1883,10 +1939,6 @@ where
         ));
     }
     decoder.set_memory_limit(usize::try_from(ANIM_MEMORY_LIMIT - reserved).unwrap_or(0));
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(buf_len)
-        .map_err(|_| decode_error(path, "WebP frame buffer allocation failed"))?;
-    buf.resize(buf_len, 0);
     let mut pts_us = 0_i64;
     let out_channels: u8 = match mode {
         AnimPixelMode::FlattenedRgb => 3,
@@ -1918,7 +1970,7 @@ where
                 duration_us: duration,
                 channels: out_channels,
             };
-            emit_webp_frame(mode, bpp, info, &buf, &mut on_frame)?;
+            emit_webp_frame(mode, bpp, info, &buf, &mut expansion, &mut on_frame)?;
             pts_us = pts_us.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
         }
     } else {
@@ -1932,7 +1984,7 @@ where
             duration_us: 100_000,
             channels: out_channels,
         };
-        emit_webp_frame(mode, bpp, info, &buf, &mut on_frame)?;
+        emit_webp_frame(mode, bpp, info, &buf, &mut expansion, &mut on_frame)?;
     }
     Ok(())
 }
