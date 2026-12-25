@@ -55,7 +55,7 @@ impl<'a> BoolDecoder<'a> {
             range: 255,
             value: (b0 << 8) | b1,
             bit_count: 0,
-            overread: data.is_empty(),
+            overread: data.len() < 2,
         }
     }
 
