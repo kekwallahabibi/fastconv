@@ -588,6 +588,7 @@ struct FrameDesc {
     duration_ms: u32,
     blend: bool,
     dispose_to_background: bool,
+    declares_alpha: bool,
     payload_start: usize,
     payload_end: usize,
 }
@@ -604,7 +605,6 @@ enum Parsed {
         width: u32,
         height: u32,
         has_alpha: bool,
-        background_rgba: [u8; 4],
         loop_count: decoder::LoopCount,
         frames: Vec<FrameDesc>,
     },
@@ -618,6 +618,7 @@ pub struct WebPDecoder<'a> {
     canvas: Option<Vec<u8>>,
     prev_rect: Option<(usize, usize, usize, usize)>,
     prev_dispose_to_background: bool,
+    prev_was_keyframe: bool,
     next_frame: usize,
 }
 
@@ -665,11 +666,16 @@ impl<'a> WebPDecoder<'a> {
         let animated = x_flags & 0x02 != 0;
         let x_alpha = x_flags & 0x10 != 0;
         if animated {
-            let mut background = [0_u8, 0, 0, 255];
             let mut loop_count = decoder::LoopCount::Forever;
             let mut frames: Vec<FrameDesc> = Vec::new();
-            let mut has_alpha = x_alpha;
             let mut has_anim = false;
+            // libwebp's WebPAnimDecoder clears the canvas to transparent
+            // black and ignores the ANIM background color (a hint only).
+            // Track whether compositing can leave transparent pixels even
+            // when no frame itself declares alpha (a subrect first frame or
+            // background disposal), so the output layout carries alpha.
+            let mut anim_transparent = false;
+            let mut prev_dispose: Option<bool> = None;
             for chunk in chunks.iter().skip(idx) {
                 match chunk.fourcc {
                     b"ANIM" => {
@@ -677,13 +683,6 @@ impl<'a> WebPDecoder<'a> {
                             return Err(invalid("anim chunk too short"));
                         }
                         has_anim = true;
-                        // BGRA byte order in the file.
-                        background = [
-                            chunk.payload[2],
-                            chunk.payload[1],
-                            chunk.payload[0],
-                            chunk.payload[3],
-                        ];
                         let loops = u16::from_le_bytes([chunk.payload[4], chunk.payload[5]]);
                         loop_count = if loops == 0 {
                             decoder::LoopCount::Forever
@@ -708,12 +707,25 @@ impl<'a> WebPDecoder<'a> {
                             return Err(invalid("anmf frame exceeds canvas"));
                         }
                         // Inside the frame, an ALPH or VP8L alpha bit
-                        // marks the animation as carrying alpha.
+                        // marks the frame as declaring alpha.
                         let inner_start = offset_of(&p[16..]);
                         let inner_end = inner_start + p.len() - 16;
-                        if frame_has_alpha(&data[inner_start..inner_end]) {
-                            has_alpha = true;
-                        }
+                        let frame_alpha = frame_has_alpha(&data[inner_start..inner_end]);
+                        let dispose_to_background = flags & 0x01 != 0;
+                        let opaque_full = !frame_alpha
+                            && fx == 0
+                            && fy == 0
+                            && fw == x_w as usize
+                            && fh == x_h as usize;
+                        anim_transparent |= frame_alpha
+                            || match prev_dispose {
+                                // Frame 1 must cover the zero-filled canvas.
+                                None => !opaque_full,
+                                // A background dispose leaves a hole unless
+                                // this frame repaints everything.
+                                Some(prev_disposed) => prev_disposed && !opaque_full,
+                            };
+                        prev_dispose = Some(dispose_to_background);
                         frames.push(FrameDesc {
                             x: fx,
                             y: fy,
@@ -721,7 +733,8 @@ impl<'a> WebPDecoder<'a> {
                             h: fh,
                             duration_ms: duration,
                             blend: flags & 0x02 == 0,
-                            dispose_to_background: flags & 0x01 != 0,
+                            dispose_to_background,
+                            declares_alpha: frame_alpha,
                             payload_start: inner_start,
                             payload_end: inner_end,
                         });
@@ -743,8 +756,7 @@ impl<'a> WebPDecoder<'a> {
                 parsed: Parsed::Animated {
                     width: x_w,
                     height: x_h,
-                    has_alpha,
-                    background_rgba: background,
+                    has_alpha: x_alpha || anim_transparent,
                     loop_count,
                     frames,
                 },
@@ -752,6 +764,7 @@ impl<'a> WebPDecoder<'a> {
                 canvas: None,
                 prev_rect: None,
                 prev_dispose_to_background: true,
+                prev_was_keyframe: false,
                 next_frame: 0,
             });
         }
@@ -813,6 +826,7 @@ impl<'a> WebPDecoder<'a> {
             canvas: None,
             prev_rect: None,
             prev_dispose_to_background: true,
+            prev_was_keyframe: false,
             next_frame: 0,
         })
     }
@@ -895,6 +909,9 @@ impl<'a> WebPDecoder<'a> {
     /// Decode the next animated frame onto the canvas, copy the canvas
     /// out in the native layout, and return its duration in ms.
     ///
+    /// For a still image, the first call decodes it and returns `0`;
+    /// later calls return [`DecodeError::NoMoreFrames`].
+    ///
     /// # Errors
     ///
     /// Returns [`DecodeError::NoMoreFrames`] at end of stream, and
@@ -924,7 +941,6 @@ impl<'a> WebPDecoder<'a> {
             width,
             height,
             has_alpha,
-            background_rgba,
             frames,
             ..
         } = &self.parsed
@@ -959,54 +975,43 @@ impl<'a> WebPDecoder<'a> {
                 "decoded canvas exceeds memory limit".to_owned(),
             ));
         }
+        let is_full = frame.w == canvas_w && frame.h == canvas_h;
+        let is_keyframe = match self.prev_rect {
+            None => true,
+            Some((_, _, prev_w, prev_h)) => {
+                ((!frame.declares_alpha || !frame.blend) && is_full)
+                    || (self.prev_dispose_to_background
+                        && ((prev_w == canvas_w && prev_h == canvas_h) || self.prev_was_keyframe))
+            }
+        };
+        let frame_rgba = self.decode_frame_rgba(&frame)?;
         if self.canvas.is_none() {
             let mut canvas = Vec::new();
             canvas.try_reserve_exact(canvas_bytes).map_err(|_| {
                 DecodeError::LimitExceeded("canvas allocation exceeds memory".to_owned())
             })?;
             canvas.resize(canvas_bytes, 0);
-            for px in canvas.as_chunks_mut::<4>().0 {
-                px.copy_from_slice(background_rgba);
-            }
             self.canvas = Some(canvas);
-            self.prev_dispose_to_background = true;
         }
-        // Apply the previous frame's disposal.
-        if self.prev_dispose_to_background
-            && let Some((rx, ry, rw, rh)) = self.prev_rect
-        {
-            let canvas = self
-                .canvas
-                .as_mut()
-                .ok_or_else(|| invalid("canvas missing"))?;
-            fill_rect(canvas, canvas_w, rx, ry, rw, rh, *background_rgba);
-        }
-        let frame_rgba = self.decode_frame_rgba(&frame)?;
+        let cleared_rect = if is_keyframe {
+            Some((0, 0, canvas_w, canvas_h))
+        } else if self.prev_dispose_to_background {
+            self.prev_rect
+        } else {
+            None
+        };
         let canvas = self
             .canvas
             .as_mut()
             .ok_or_else(|| invalid("canvas missing"))?;
-        if frame.blend {
-            blend_rect(
-                canvas,
-                canvas_w,
-                frame.x,
-                frame.y,
-                frame.w,
-                frame.h,
-                &frame_rgba,
-            );
-        } else {
-            overwrite_rect(
-                canvas,
-                canvas_w,
-                frame.x,
-                frame.y,
-                frame.w,
-                frame.h,
-                &frame_rgba,
-            );
+        if is_keyframe {
+            canvas.fill(0);
+        } else if self.prev_dispose_to_background
+            && let Some((rx, ry, rw, rh)) = self.prev_rect
+        {
+            fill_rect(canvas, canvas_w, rx, ry, rw, rh, [0, 0, 0, 0]);
         }
+        composite_rect(canvas, canvas_w, &frame, &frame_rgba, cleared_rect);
         let canvas = self
             .canvas
             .as_ref()
@@ -1014,6 +1019,7 @@ impl<'a> WebPDecoder<'a> {
         write_rgba_into(canvas, dst, *has_alpha)?;
         self.prev_rect = Some((frame.x, frame.y, frame.w, frame.h));
         self.prev_dispose_to_background = frame.dispose_to_background;
+        self.prev_was_keyframe = is_keyframe;
         self.next_frame += 1;
         Ok(frame.duration_ms)
     }
@@ -1406,66 +1412,60 @@ fn fill_rect(
     }
 }
 
-fn overwrite_rect(
+fn composite_rect(
     canvas: &mut [u8],
     canvas_w: usize,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
+    frame: &FrameDesc,
     src: &[u8],
+    cleared: Option<(usize, usize, usize, usize)>,
 ) {
-    for row in 0..h {
-        let dstart = ((y + row) * canvas_w + x) * 4;
-        let sstart = row * w * 4;
-        if let (Some(d), Some(s)) = (
-            canvas.get_mut(dstart..dstart + w * 4),
-            src.get(sstart..sstart + w * 4),
-        ) {
-            d.copy_from_slice(s);
+    for row in 0..frame.h {
+        let cy = frame.y + row;
+        let dstart = (cy * canvas_w + frame.x) * 4;
+        let sstart = row * frame.w * 4;
+        let Some(dst_row) = canvas.get_mut(dstart..dstart + frame.w * 4) else {
+            continue;
+        };
+        let Some(src_row) = src.get(sstart..sstart + frame.w * 4) else {
+            continue;
+        };
+        for (col, (d, s)) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let src_px = [s[0], s[1], s[2], s[3]];
+            let cx = frame.x + col;
+            let in_cleared = cleared.is_some_and(|(rx, ry, rw, rh)| {
+                cx >= rx && cx < rx + rw && cy >= ry && cy < ry + rh
+            });
+            if !frame.blend || src_px[3] == 255 || in_cleared {
+                *d = src_px;
+            } else {
+                *d = blend_pixel(src_px, [d[0], d[1], d[2], d[3]]);
+            }
         }
     }
 }
 
-#[allow(
-    clippy::many_single_char_names,
-    reason = "canvas rectangle coordinates follow the RFC 9649 canvas assembly notation"
-)]
-fn blend_rect(
-    canvas: &mut [u8],
-    canvas_w: usize,
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    src: &[u8],
-) {
-    for row in 0..h {
-        for col in 0..w {
-            let di = (((y + row) * canvas_w) + x + col) * 4;
-            let si = (row * w + col) * 4;
-            let (Some(d), Some(s)) = (canvas.get_mut(di..di + 4), src.get(si..si + 4)) else {
-                continue;
-            };
-            let blended = blend_pixel([s[0], s[1], s[2], s[3]], [d[0], d[1], d[2], d[3]]);
-            d.copy_from_slice(&blended);
-        }
-    }
-}
-
+/// Port of libwebp `WebPAnimDecoder`'s `BlendPixelNonPremult`: the exact
+/// integer rounding is part of the animated output contract.
 fn blend_pixel(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
-    let sa = u32::from(src[3]);
-    let da = u32::from(dst[3]);
-    let denom = sa * 255 + da * (255 - sa);
-    if denom == 0 {
-        return [0, 0, 0, 0];
+    let src_a = u32::from(src[3]);
+    if src_a == 0 {
+        return dst;
     }
-    let a_out = ((denom + 127) / 255).min(255);
+    let dst_a = u32::from(dst[3]);
+    let dst_factor_a = (dst_a * (256 - src_a)) >> 8;
+    let blend_a = src_a + dst_factor_a;
+    let scale = (1_u32 << 24) / blend_a;
     let mut out = [0_u8; 4];
-    out[3] = u8::try_from(a_out).unwrap_or(255);
+    out[3] = u8::try_from(blend_a).unwrap_or(255);
     for c in 0..3 {
-        let num = u32::from(src[c]) * sa * 255 + u32::from(dst[c]) * da * (255 - sa);
-        let v = (num + denom / 2) / denom;
+        let num = u32::from(src[c]) * src_a + u32::from(dst[c]) * dst_factor_a;
+        let v = (u64::from(num) * u64::from(scale)) >> 24;
         out[c] = u8::try_from(v.min(255)).unwrap_or(255);
     }
     out

@@ -505,6 +505,12 @@ pub(crate) fn frame_dimensions(data: &[u8]) -> Result<(u32, u32)> {
     if data[0] & 1 != 0 {
         return Err(invalid("vp8: interframes are not supported"));
     }
+    if (data[0] >> 1) & 0x7 > 3 {
+        return Err(invalid("vp8: unsupported profile"));
+    }
+    if (data[0] >> 4) & 1 == 0 {
+        return Err(invalid("vp8: frame is not displayable"));
+    }
     if data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
         return Err(invalid("vp8: bad keyframe start code"));
     }
@@ -890,7 +896,10 @@ fn iwht4x4(input: &[i32; 16]) -> [i32; 16] {
 fn dequantize(coeffs: &[i32; 16], dc_factor: i32, ac_factor: i32) -> [i32; 16] {
     let mut out = [0_i32; 16];
     for (i, &c) in coeffs.iter().enumerate() {
-        out[i] = c * if i == 0 { dc_factor } else { ac_factor };
+        // RFC 6386 section 14.1 stores dequantized coefficients as signed
+        // 16-bit values; match the reference wrap before the IDCT.
+        let scaled = c * if i == 0 { dc_factor } else { ac_factor };
+        out[i] = i32::from(scaled as i16);
     }
     out
 }

@@ -595,6 +595,70 @@ fn decodes_libwebp_bpred_right_edge_exactly() -> TestResult {
 }
 
 #[test]
+fn decodes_libwebp_transparent_animation_against_canvas() -> TestResult {
+    let mut decoder = WebPDecoder::new(FF_ANIM_RGBA)?;
+    assert!(decoder.is_animated());
+    assert!(decoder.has_alpha());
+    assert_eq!(decoder.dimensions(), (16, 16));
+    assert_eq!(decoder.output_buffer_size(), Some(16 * 16 * 4));
+    let mut buf = vec![0_u8; 16 * 16 * 4];
+    let expected = |color: [u8; 3], lo: usize, hi: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in 0..16_usize {
+            for x in 0..16_usize {
+                if x >= lo && x < hi && y >= lo && y < hi {
+                    out.extend_from_slice(&[color[0], color[1], color[2], 255]);
+                } else {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        out
+    };
+    assert_eq!(decoder.read_frame(&mut buf)?, 200);
+    assert_eq!(buf, expected([255, 0, 0], 3, 13));
+    assert_eq!(decoder.read_frame(&mut buf)?, 200);
+    assert_eq!(buf, expected([0, 0, 255], 5, 11));
+    assert!(matches!(
+        decoder.read_frame(&mut buf),
+        Err(fc_webp::DecodeError::NoMoreFrames)
+    ));
+    Ok(())
+}
+
+#[test]
+fn decodes_libwebp_blended_animation_like_libwebp() -> TestResult {
+    let mut decoder = WebPDecoder::new(FF_ANIM_BLEND)?;
+    assert!(decoder.is_animated());
+    assert!(decoder.has_alpha());
+    assert_eq!(decoder.dimensions(), (8, 8));
+    let mut buf = vec![0_u8; 8 * 8 * 4];
+    assert_eq!(decoder.read_frame(&mut buf)?, 200);
+    let mut expected0 = Vec::new();
+    for _ in 0..64 {
+        expected0.extend_from_slice(&[255, 0, 0, 128]);
+    }
+    assert_eq!(buf, expected0);
+    assert_eq!(decoder.read_frame(&mut buf)?, 200);
+    let mut expected1 = Vec::new();
+    for _y in 0..8_usize {
+        for x in 0..8_usize {
+            if (2..=6).contains(&x) {
+                expected1.extend_from_slice(&[84, 0, 169, 192]);
+            } else {
+                expected1.extend_from_slice(&[255, 0, 0, 128]);
+            }
+        }
+    }
+    assert_eq!(buf, expected1);
+    assert!(matches!(
+        decoder.read_frame(&mut buf),
+        Err(fc_webp::DecodeError::NoMoreFrames)
+    ));
+    Ok(())
+}
+
+#[test]
 fn rejects_anmf_dimension_mismatch_and_missing_anim() -> TestResult {
     let anim_pos = FF_ANIM
         .windows(4)
@@ -778,4 +842,23 @@ const FF_LOSSY_BPRED_YUV: &[u8] = &[
     128, 111, 108, 117, 91, 145, 116, 104, 110, 141, 147, 115, 88, 140, 134, 82, 152, 130, 100,
     146, 113, 68, 107, 90, 106, 119, 148, 146, 82, 118, 128, 133, 116, 143, 157, 103, 126, 106,
     152, 165, 103, 88, 109, 155, 120, 94, 129, 113, 126, 128, 122, 138, 126, 121, 153, 109,
+];
+
+const FF_ANIM_RGBA: &[u8] = &[
+    82, 73, 70, 70, 148, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 15, 0,
+    0, 15, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70, 50, 0, 0, 0,
+    1, 0, 0, 1, 0, 0, 10, 0, 0, 10, 0, 0, 200, 0, 0, 3, 86, 80, 56, 76, 25, 0, 0, 0, 47, 10, 128,
+    2, 16, 15, 16, 243, 31, 243, 31, 12, 33, 1, 161, 249, 127, 88, 54, 33, 162, 255, 1, 121, 0, 0,
+    65, 78, 77, 70, 46, 0, 0, 0, 2, 0, 0, 2, 0, 0, 6, 0, 0, 6, 0, 0, 200, 0, 0, 0, 86, 80, 56, 76,
+    22, 0, 0, 0, 47, 6, 128, 1, 16, 15, 16, 49, 255, 243, 31, 12, 129, 64, 18, 249, 244, 67, 68,
+    244, 63, 52,
+];
+
+const FF_ANIM_BLEND: &[u8] = &[
+    82, 73, 70, 70, 132, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 18, 0, 0, 0, 7, 0,
+    0, 7, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70, 40, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 7, 0, 0, 7, 0, 0, 200, 0, 0, 2, 86, 80, 56, 76, 15, 0, 0, 0, 47, 7, 192, 1,
+    16, 7, 16, 253, 143, 2, 6, 34, 162, 255, 1, 0, 65, 78, 77, 70, 40, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    4, 0, 0, 7, 0, 0, 200, 0, 0, 0, 86, 80, 56, 76, 15, 0, 0, 0, 47, 4, 192, 1, 16, 7, 16, 209,
+    255, 2, 6, 34, 162, 255, 1, 0,
 ];
