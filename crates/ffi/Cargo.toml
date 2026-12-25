@@ -128,7 +128,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.rusty_vp9]
 opt-level = 3
-[profile.release-mobile.package.opus-pure]
+[profile.release-mobile.package.fc-opus]
 opt-level = 3
 [profile.release-mobile.package.fc-aac]
 opt-level = 3

@@ -35,9 +35,9 @@ use fastconv_domain::{
     VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan, VideoTranscodeReport,
     aac_frame_capacity_bps,
 };
+use fc_opus::{Application, MAX_PACKET_BYTES, OpusEncoder};
 use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
 use fc_resample::{Fft, FixedSync, Indexing, Resampler};
-use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::formats::FormatOptions;
@@ -913,7 +913,7 @@ where
             } else {
                 0
             };
-            let mut decoder = opus_pure::OpusDecoder::new(
+            let mut decoder = fc_opus::OpusDecoder::new(
                 i32::try_from(OPUS_RATE).unwrap_or(i32::MAX),
                 usize::from(channels),
             )
@@ -927,7 +927,7 @@ where
                 // Opus packets may hold 2.5-120 ms of audio, not just the
                 // 20 ms frame we choose when encoding. Size the output from
                 // this packet's TOC instead of over- or under-shadowing it.
-                let frames = opus_pure::packet::samples(
+                let frames = fc_opus::packet::samples(
                     &packet.data,
                     i32::try_from(OPUS_RATE).unwrap_or(i32::MAX),
                 )
@@ -1428,7 +1428,7 @@ fn encode_opus_track(
     .map_err(|err| encode_error(path, format!("failed to create Opus encoder: {err}")))?;
     encoder.bitrate_bps = configured_opus_bitrate(config);
     encoder.complexity = 9;
-    let head = opus_pure::OpusHead::for_encoder(&encoder, rate);
+    let head = fc_opus::OpusHead::for_encoder(&encoder, rate);
     let pre_skip = head.pre_skip;
     let frame_samples = OPUS_FRAME.saturating_mul(usize::from(channels));
     let input_frames = pcm.len() / usize::from(channels);
@@ -2602,7 +2602,7 @@ impl StreamingAudioEncoder {
                 })?;
                 opus_encoder.bitrate_bps = configured_opus_bitrate(config);
                 opus_encoder.complexity = 9;
-                let head = opus_pure::OpusHead::for_encoder(&opus_encoder, OPUS_RATE);
+                let head = fc_opus::OpusHead::for_encoder(&opus_encoder, OPUS_RATE);
                 let pre_skip = head.pre_skip;
                 let track = ContainerTrack {
                     codec: VideoCodec::Opus,

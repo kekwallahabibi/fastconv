@@ -329,7 +329,7 @@ pub fn detect_audio_magic(bytes: &[u8]) -> Option<AudioInputFormat> {
         && let Some((identification, after_skeleton)) = ogg_identification_packet(bytes)
     {
         if identification.starts_with(b"OpusHead") {
-            // `opus-pure` reads from offset zero and requires OpusHead as the
+            // `fc-opus` reads from offset zero and requires OpusHead as the
             // first packet; claiming a Skeleton-prefixed file would create a
             // plan that can never be opened.
             return (!after_skeleton).then_some(AudioInputFormat::Opus);
@@ -365,7 +365,7 @@ pub fn detect_audio_magic(bytes: &[u8]) -> Option<AudioInputFormat> {
 /// a framed identification packet; scanning arbitrary bytes can mistake Vorbis comments for
 /// Opus. The BOS flag is deliberately ignored so a lone identification page still works.
 /// Returns the first audio identification packet and whether a Skeleton page
-/// preceded it. The flag matters for Opus: `opus-pure` requires `OpusHead` to be
+/// preceded it. The flag matters for Opus: `fc-opus` requires `OpusHead` to be
 /// the first packet of the file, so a Skeleton-prefixed Opus stream must not be
 /// detected as openable.
 fn ogg_identification_packet(bytes: &[u8]) -> Option<(&[u8], bool)> {
@@ -674,7 +674,7 @@ fn opus_initial_offset(path: &Path) -> Option<u64> {
                     return None;
                 }
                 let decoded = |data: &[u8]| -> Option<u64> {
-                    u64::try_from(opus_pure::packet::samples(data, 48_000).ok()?).ok()
+                    u64::try_from(fc_opus::packet::samples(data, 48_000).ok()?).ok()
                 };
                 let sum = page
                     .completed
@@ -691,7 +691,7 @@ fn opus_initial_offset(path: &Path) -> Option<u64> {
 
 /// Granule of the terminal packet actually reached by `OggOpusReader`. It stops
 /// at the logical EOS and ignores any CRC-valid page appended after it.
-fn opus_terminal_granule(reader: &mut opus_pure::OggOpusReader<File>) -> Option<u64> {
+fn opus_terminal_granule(reader: &mut fc_opus::OggOpusReader<File>) -> Option<u64> {
     let mut last = None;
     for packet in reader.packets() {
         last = Some(packet.ok()?.page_granule);
@@ -708,7 +708,7 @@ fn probe_opus(path: &Path, file: File) -> Result<AudioStreamInfo, ProbeError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let mut reader = opus_pure::OggOpusReader::new(file)
+    let mut reader = fc_opus::OggOpusReader::new(file)
         .map_err(|err| invalid_audio(path, format!("invalid Ogg Opus stream: {err}")))?;
     let head = reader.head();
     let channels = NonZeroU16::new(u16::from(head.channel_count))
@@ -2689,18 +2689,14 @@ mod tests {
     /// target puts each packet on its own page, which lets a test shift the
     /// granule timeline without changing how many samples complete per page.
     fn opus_stream(serial: u32, page_target: usize) -> Result<Vec<u8>, String> {
-        let mut encoder = opus_pure::OpusEncoder::new(48_000, 2, opus_pure::Application::Audio)
+        let mut encoder = fc_opus::OpusEncoder::new(48_000, 2, fc_opus::Application::Audio)
             .map_err(|err| err.to_string())?;
-        let head = opus_pure::OpusHead::for_encoder(&encoder, 48_000);
-        let mut writer = opus_pure::OggOpusWriter::with_serial(
-            Vec::new(),
-            head,
-            opus_pure::OpusTags::new(),
-            serial,
-        )
-        .map_err(|err| err.to_string())?;
+        let head = fc_opus::OpusHead::for_encoder(&encoder, 48_000);
+        let mut writer =
+            fc_opus::OggOpusWriter::with_serial(Vec::new(), head, fc_opus::OpusTags::new(), serial)
+                .map_err(|err| err.to_string())?;
         writer.set_page_target(page_target);
-        let mut packet = vec![0_u8; opus_pure::MAX_PACKET_BYTES];
+        let mut packet = vec![0_u8; fc_opus::MAX_PACKET_BYTES];
         let silence = vec![0.0_f32; 960 * 2];
         for _ in 0..3 {
             let written = encoder
@@ -2742,6 +2738,36 @@ mod tests {
             at = end;
         }
         Some(out)
+    }
+
+    /// Rewrites Ogg page sequence numbers to `0, 1, 2, ...` and recomputes each
+    /// page CRC so synthetic multi-page fixtures stay valid under RFC 3533.
+    fn renumber_ogg_pages(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let mut at = 0_usize;
+        let mut seq = 0_u32;
+        while let Some(rel) = out[at..].windows(4).position(|window| window == b"OggS") {
+            let start = at + rel;
+            let Some(&segments) = out.get(start + 26) else {
+                break;
+            };
+            let table_end = start + 27 + usize::from(segments);
+            let Some(table) = out.get(start + 27..table_end) else {
+                break;
+            };
+            let body_len: usize = table.iter().map(|&lace| usize::from(lace)).sum();
+            let end = table_end + body_len;
+            if end > out.len() {
+                break;
+            }
+            out[start + 18..start + 22].copy_from_slice(&seq.to_le_bytes());
+            out[start + 22..start + 26].copy_from_slice(&[0_u8; 4]);
+            let crc = ogg_crc32(&out[start..end]);
+            out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+            seq = seq.wrapping_add(1);
+            at = end;
+        }
+        out
     }
 
     /// Splits a valid Ogg stream into complete page byte ranges.
@@ -2803,7 +2829,7 @@ mod tests {
         bytes.extend_from_slice(&ogg_page(0x02, b"\x01vorbis"));
         assert_eq!(detect_audio_magic(&bytes), Some(AudioInputFormat::Vorbis));
 
-        // `opus-pure` needs OpusHead as the very first packet, so a Skeleton
+        // `fc-opus` needs OpusHead as the very first packet, so a Skeleton
         // prefix must not be reported as an openable Opus stream.
         let mut opus = ogg_page(0x02, &fishead);
         opus.extend_from_slice(&ogg_page(0x02, b"OpusHead"));
@@ -3052,12 +3078,12 @@ mod tests {
     fn probes_opus_sample_count_and_withholds_it_for_trailing_garbage() -> Result<(), String> {
         let dir = probe_temp_dir("opus-count");
         let path = dir.join("tone.opus");
-        let mut encoder = opus_pure::OpusEncoder::new(48_000, 2, opus_pure::Application::Audio)
+        let mut encoder = fc_opus::OpusEncoder::new(48_000, 2, fc_opus::Application::Audio)
             .map_err(|err| err.to_string())?;
-        let head = opus_pure::OpusHead::for_encoder(&encoder, 48_000);
+        let head = fc_opus::OpusHead::for_encoder(&encoder, 48_000);
         let mut writer =
-            opus_pure::OggOpusWriter::new(Vec::new(), head).map_err(|err| err.to_string())?;
-        let mut packet = vec![0_u8; opus_pure::MAX_PACKET_BYTES];
+            fc_opus::OggOpusWriter::new(Vec::new(), head).map_err(|err| err.to_string())?;
+        let mut packet = vec![0_u8; fc_opus::MAX_PACKET_BYTES];
         let silence = vec![0.0_f32; 960 * 2];
         for _ in 0..3 {
             let written = encoder
@@ -3210,6 +3236,8 @@ mod tests {
         for page in pages.iter().skip(3) {
             stream.extend(page.iter().copied());
         }
+        // `fc-ogg` enforces RFC 3533 consecutive page sequence numbers.
+        let stream = renumber_ogg_pages(&stream);
         fs::write(&path, &stream).map_err(|err| err.to_string())?;
         assert_eq!(
             probe_audio(&path)
@@ -3246,6 +3274,8 @@ mod tests {
         for page in pages.iter().skip(2) {
             stream.extend(page.iter().copied());
         }
+        // `fc-ogg` enforces RFC 3533 consecutive page sequence numbers.
+        let stream = renumber_ogg_pages(&stream);
         fs::write(&path, &stream).map_err(|err| err.to_string())?;
         assert_eq!(
             probe_audio(&path)

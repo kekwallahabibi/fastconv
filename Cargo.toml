@@ -10,6 +10,7 @@ members = [
     "crates/fx-cli",
     "crates/deps/fc-wav",
     "crates/deps/fc-ogg",
+    "crates/deps/fc-opus",
     "crates/deps/fc-flac",
     "crates/deps/fc-vorbis",
     "crates/deps/fc-lzw",
@@ -79,7 +80,7 @@ nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
 fc-vorbis = { path = "crates/deps/fc-vorbis" }
 fc-deflate = { path = "crates/deps/fc-deflate" }
-opus-pure = "0.2.6"
+fc-opus = { path = "crates/deps/fc-opus" }
 fc-resample = { path = "crates/deps/fc-resample" }
 # Pure-Rust video codecs for native transcoding (no C/FFI, AGPL-compatible licenses).
 rav1d-safe = "0.6.0"
@@ -155,7 +156,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.rusty_vp9]
 opt-level = 3
-[profile.release-mobile.package.opus-pure]
+[profile.release-mobile.package.fc-opus]
 opt-level = 3
 [profile.release-mobile.package.fc-aac]
 opt-level = 3
@@ -217,6 +218,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-vorbis]
+opt-level = 3
+
+[profile.dev.package.fc-opus]
 opt-level = 3
 
 [profile.dev.package.fc-png]

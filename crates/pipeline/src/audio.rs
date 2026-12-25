@@ -1,5 +1,5 @@
 //! Native audio backends. FLAC uses `fc-flac` and WAV uses `fc-wav`; the lossy encoder is
-//! `opus-pure`, a dependency-free pure-Rust RFC 6716/Ogg Opus implementation. C-backed crates
+//! `fc-opus`, an in-tree pure-Rust RFC 6716/Ogg Opus implementation (CELT). C-backed crates
 //! such as `libopus`/`vorbis_rs` are deliberately avoided so CI needs no system audio libraries.
 
 use std::fs::{self, File};
@@ -21,13 +21,13 @@ use fc_flac::bitsink::ByteSink;
 use fc_flac::component::{BitRepr, Stream};
 use fc_flac::error::{SourceError, Verify};
 use fc_flac::source::{Fill, Source};
-use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
-use fc_resample::{Fft, FixedSync, Indexing, Resampler};
-use fc_wav::{SampleFormat, WavSpec, WavWriter};
-use opus_pure::{
+use fc_opus::{
     Application, DEFAULT_WARMUP_MS, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES, OggOpusReader,
     OggOpusWriter, OpusEncoder, OpusHead, ParallelConfig, RateControl, Trim, encode_parallel,
 };
+use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
+use fc_resample::{Fft, FixedSync, Indexing, Resampler};
+use fc_wav::{SampleFormat, WavSpec, WavWriter};
 use symphonia::core::audio::sample::SampleFormat as SymphoniaSampleFormat;
 use symphonia::core::codecs::audio::{
     AudioDecoderOptions,
@@ -8534,7 +8534,7 @@ mod tests {
 
     #[test]
     fn opus_head_new_matches_encoder_pre_skip_for_audio_application() -> Result<(), PipelineError> {
-        let fail = |err: opus_pure::Error| PipelineError::EncodeFailed {
+        let fail = |err: fc_opus::Error| PipelineError::EncodeFailed {
             path: PathBuf::from("opus-head"),
             reason: err.to_string(),
         };

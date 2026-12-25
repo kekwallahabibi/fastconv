@@ -87,7 +87,7 @@ jxl-encoder = { workspace = true, optional = true }
 jixel = { workspace = true, optional = true }
 nvidia-video-codec-sdk = { workspace = true, optional = true }
 fc-ogg.workspace = true
-opus-pure.workspace = true
+fc-opus.workspace = true
 fc-png.workspace = true
 fc-resample.workspace = true
 fc-aac.workspace = true
