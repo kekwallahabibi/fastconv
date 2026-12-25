@@ -553,6 +553,23 @@ fn alloc_plane(bytes: usize) -> Result<Vec<u8>> {
     Ok(plane)
 }
 
+fn alloc_plane_enc(bytes: usize) -> std::result::Result<Vec<u8>, crate::EncodeError> {
+    let mut plane = Vec::new();
+    plane
+        .try_reserve_exact(bytes)
+        .map_err(|_| crate::EncodeError::InvalidInput("vp8: plane allocation failed".to_owned()))?;
+    plane.resize(bytes, 128);
+    Ok(plane)
+}
+
+fn to_f32_plane(src: &[u8]) -> std::result::Result<Vec<f32>, crate::EncodeError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(src.len())
+        .map_err(|_| crate::EncodeError::InvalidInput("vp8: plane allocation failed".to_owned()))?;
+    out.extend(src.iter().map(|&v| f32::from(v)));
+    Ok(out)
+}
+
 /// DC / V / H / TM prediction for a square block of `size` pixels.
 fn predict_block(
     mode: usize,
@@ -1895,9 +1912,9 @@ pub(crate) fn encode_intra(
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     // Padded source planes (edge replication) and reconstruction planes.
-    let mut src_y = vec![128_u8; y_stride * mb_h * 16];
-    let mut src_u = vec![128_u8; c_stride * mb_h * 8];
-    let mut src_v = vec![128_u8; c_stride * mb_h * 8];
+    let mut src_y = alloc_plane_enc(y_stride * mb_h * 16)?;
+    let mut src_u = alloc_plane_enc(c_stride * mb_h * 8)?;
+    let mut src_v = alloc_plane_enc(c_stride * mb_h * 8)?;
     for row in 0..mb_h * 16 {
         let sr = row.min(h - 1);
         for col in 0..y_stride {
@@ -1914,13 +1931,13 @@ pub(crate) fn encode_intra(
         }
     }
     let mut recon: [Vec<u8>; 3] = [
-        vec![128_u8; y_stride * mb_h * 16],
-        vec![128_u8; c_stride * mb_h * 8],
-        vec![128_u8; c_stride * mb_h * 8],
+        alloc_plane_enc(y_stride * mb_h * 16)?,
+        alloc_plane_enc(c_stride * mb_h * 8)?,
+        alloc_plane_enc(c_stride * mb_h * 8)?,
     ];
-    let src_f: Vec<f32> = src_y.iter().map(|&v| f32::from(v)).collect();
-    let u_f32: Vec<f32> = src_u.iter().map(|&v| f32::from(v)).collect();
-    let v_f32: Vec<f32> = src_v.iter().map(|&v| f32::from(v)).collect();
+    let src_f: Vec<f32> = to_f32_plane(&src_y)?;
+    let u_f32: Vec<f32> = to_f32_plane(&src_u)?;
+    let v_f32: Vec<f32> = to_f32_plane(&src_v)?;
 
     let mut part1_enc = BoolEncoder::new();
     write_header(&mut part1_enc, &header);
