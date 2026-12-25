@@ -242,8 +242,17 @@ fn read_webp_input_bounded(
             reason: "input image scratch allocation failed".to_owned(),
         })?;
     scratch.resize(WEBP_INPUT_READ_STEP, 0_u8);
+    let scratch_bytes = scratch.capacity();
+    let input_limit = max_bytes.min(
+        fc_webp::DEFAULT_MEMORY_LIMIT
+            .checked_sub(scratch_bytes)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "input image capacity overflow".to_owned(),
+            })?,
+    );
     loop {
-        let remaining = max_bytes.saturating_sub(out.len());
+        let remaining = input_limit.saturating_sub(out.len());
         if remaining == 0 {
             let mut extra = [0_u8; 1];
             let read = file.read(&mut extra).map_err(|err| PipelineError::Io {
@@ -254,7 +263,7 @@ fn read_webp_input_bounded(
                 return Err(PipelineError::DecodeFailed {
                     path: source.to_path_buf(),
                     reason: format!(
-                        "source image exceeds the {max_bytes}-byte reserved input capacity"
+                        "source image exceeds the {input_limit}-byte reserved input capacity"
                     ),
                 });
             }
@@ -278,16 +287,32 @@ fn read_webp_input_bounded(
                 reason: "input image size overflow".to_owned(),
             })?;
         if new_len > out.capacity() {
-            let target = new_len.max(out.capacity().saturating_mul(2)).min(max_bytes);
+            let target = new_len
+                .max(out.capacity().saturating_mul(2))
+                .min(input_limit);
+            if target
+                .checked_add(scratch_bytes)
+                .is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
+            {
+                return Err(PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "input image capacity exceeds the memory limit".to_owned(),
+                });
+            }
             out.try_reserve_exact(target - out.len())
                 .map_err(|_| PipelineError::DecodeFailed {
                     path: source.to_path_buf(),
                     reason: "input image buffer allocation failed".to_owned(),
                 })?;
-            if out.capacity() > max_bytes {
+            if out.capacity() > input_limit
+                || out
+                    .capacity()
+                    .checked_add(scratch_bytes)
+                    .is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
+            {
                 return Err(PipelineError::DecodeFailed {
                     path: source.to_path_buf(),
-                    reason: format!("input image buffer capacity exceeds {max_bytes} bytes"),
+                    reason: format!("input image buffer capacity exceeds {input_limit} bytes"),
                 });
             }
         }
