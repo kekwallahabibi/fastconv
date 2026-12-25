@@ -224,6 +224,8 @@ pub(crate) fn decode_source_image_into(
 /// Default read granularity for WebP input growth (small fixed stack buffer;
 /// never a heap allocation alongside the input Vec).
 const WEBP_INPUT_READ_STEP: usize = 8 * 1024;
+/// Above this capacity the WebP input grows by fixed steps instead of doubling.
+const WEBP_INPUT_GROWTH_CAP: usize = 1024 * 1024;
 
 /// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
 /// actually stored: capacity grows in bounded steps up to `max_bytes` and any
@@ -281,9 +283,15 @@ fn read_webp_input_bounded(
                 reason: "input image size overflow".to_owned(),
             })?;
         if new_len > out.capacity() {
-            let target = new_len
-                .max(out.capacity().saturating_mul(2))
-                .min(input_limit);
+            // R-MEM-02 growth: double below 1 MiB, then fixed 1 MiB steps.
+            let grown = if out.capacity() < 64 * 1024 {
+                64 * 1024
+            } else if out.capacity() < WEBP_INPUT_GROWTH_CAP {
+                out.capacity().saturating_mul(2)
+            } else {
+                out.capacity().saturating_add(WEBP_INPUT_GROWTH_CAP)
+            };
+            let target = new_len.max(grown).min(input_limit);
             if target
                 .checked_add(scratch_bytes)
                 .is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
@@ -347,14 +355,12 @@ pub(crate) fn decode_source_image_from_file(
         .saturating_add(1);
     if input_format == ImageInputFormat::Webp {
         // Release both retained buffers before reading: bounded WebP input
-        // growth must not coexist with previous output capacity.
+        // growth must not coexist with previous output capacity. The hard
+        // ceiling is independent of the metadata snapshot, so a file growing
+        // between metadata lookup and read is not cut off at the stale size.
         *pixel_buf = Vec::new();
         *file_bytes = Vec::new();
-        let max_bytes = if file_len > 0 {
-            reserve_hint
-        } else {
-            usize::try_from(read_limit).unwrap_or(usize::MAX)
-        };
+        let max_bytes = MAX_FD_IMAGE_BYTES.min(fc_webp::DEFAULT_MEMORY_LIMIT);
         read_webp_input_bounded(file, file_bytes, max_bytes, source)?;
     } else {
         if file_bytes.capacity() < reserve_hint {
