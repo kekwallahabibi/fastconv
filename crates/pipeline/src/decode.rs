@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
@@ -238,6 +238,18 @@ const MAX_WEBP_IMAGE_BYTES: usize = {
     cap.saturating_sub(WEBP_INPUT_READ_STEP)
 };
 
+/// One `Read::read` that retries `Interrupted` (as `read_to_end` does) without
+/// touching the caller's buffer contents or counters.
+fn read_retry_interrupted(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
 /// actually stored: capacity grows in bounded steps up to `max_bytes` and any
 /// further input byte is reported as a decode failure instead of triggering
@@ -268,10 +280,11 @@ fn read_webp_input_bounded(
         let remaining = input_limit.saturating_sub(out.len());
         if remaining == 0 {
             let mut extra = [0_u8; 1];
-            let read = file.read(&mut extra).map_err(|err| PipelineError::Io {
-                path: source.to_path_buf(),
-                source: err,
-            })?;
+            let read =
+                read_retry_interrupted(file, &mut extra).map_err(|err| PipelineError::Io {
+                    path: source.to_path_buf(),
+                    source: err,
+                })?;
             if read > 0 {
                 return Err(PipelineError::DecodeFailed {
                     path: source.to_path_buf(),
@@ -283,12 +296,12 @@ fn read_webp_input_bounded(
             break;
         }
         let want = remaining.min(scratch.len());
-        let read = file
-            .read(&mut scratch[..want])
-            .map_err(|err| PipelineError::Io {
+        let read = read_retry_interrupted(file, &mut scratch[..want]).map_err(|err| {
+            PipelineError::Io {
                 path: source.to_path_buf(),
                 source: err,
-            })?;
+            }
+        })?;
         if read == 0 {
             break;
         }
@@ -480,6 +493,40 @@ pub(crate) fn decode_source_image_from_file(
                         }
                     }
                     if copy_peak.is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT) {
+                        // Copy-compaction cannot run here: the old buffer and
+                        // its compacted copy would be live together and blow
+                        // the shared limit. That is exactly the near-ceiling
+                        // case (a valid input whose length plus its small
+                        // output fits, but whose capacity plus output does
+                        // not, because bounded growth left under 1 MiB of
+                        // slack and the metadata hint was zero). Shrink-in-
+                        // place via `shrink_to_fit` has the same two-buffer
+                        // peak, so instead drop the slacked buffer first and
+                        // re-read from the start (callers rewind to offset 0
+                        // before this call) with the now-known exact length
+                        // as the terminal growth hint. Peak during the
+                        // re-read is the exact input plus the 8 KiB scratch.
+                        if file.seek(SeekFrom::Start(0)).is_ok() {
+                            *file_bytes = Vec::new();
+                            if read_webp_input_bounded(
+                                file,
+                                file_bytes,
+                                MAX_WEBP_IMAGE_BYTES,
+                                compacted_len,
+                                source,
+                            )
+                            .is_ok()
+                            {
+                                return decode_webp_slice_into(
+                                    source,
+                                    expected,
+                                    file_bytes.as_slice(),
+                                    file_bytes.capacity(),
+                                    u64::try_from(file_bytes.len()).unwrap_or(u64::MAX),
+                                    pixel_buf,
+                                );
+                            }
+                        }
                         return Err(first_err);
                     }
                     // Check the preview index against the caller buffers that

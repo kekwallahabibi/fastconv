@@ -1793,9 +1793,15 @@ pub(crate) fn read_bounded_animation_file(
     let mut scratch = [0_u8; READ_STEP];
     while bytes.len() < max_read {
         let want = (max_read - bytes.len()).min(scratch.len());
-        let read = file
-            .read(&mut scratch[..want])
-            .map_err(|source| io_error(path, source))?;
+        // `Read` may return `Interrupted`; retry it without touching the
+        // buffer or counters, like the previous `read_to_end` path did.
+        let read = loop {
+            match file.read(&mut scratch[..want]) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(source) => return Err(io_error(path, source)),
+            }
+        };
         if read == 0 {
             break;
         }
