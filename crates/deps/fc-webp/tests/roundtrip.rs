@@ -668,6 +668,16 @@ fn decodes_libwebp_blended_animation_like_libwebp() -> TestResult {
 }
 
 #[test]
+fn constructor_respects_metadata_budget() -> TestResult {
+    assert!(matches!(
+        WebPDecoder::new_with_metadata_budget(FF_PALETTE_2, 16),
+        Err(fc_webp::DecodeError::LimitExceeded(_))
+    ));
+    let _decoder = WebPDecoder::new_with_metadata_budget(FF_PALETTE_2, 1024)?;
+    Ok(())
+}
+
+#[test]
 fn check_memory_limit_uses_format_specific_still_peak() -> TestResult {
     let rgb = pattern_rgb(16, 16);
     let lossy = EncodeRequest::lossy(

@@ -1854,7 +1854,11 @@ where
     F: FnMut(AnimFrameInfo, &[u8]) -> Result<(), PipelineError>,
 {
     let bytes = read_bounded_animation_file(path, ANIM_MEMORY_LIMIT)?;
-    let mut decoder = fc_webp::WebPDecoder::new(&bytes)
+    let metadata_budget = usize::try_from(
+        ANIM_MEMORY_LIMIT.saturating_sub(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX)),
+    )
+    .unwrap_or(0);
+    let mut decoder = fc_webp::WebPDecoder::new_with_metadata_budget(&bytes, metadata_budget)
         .map_err(|err| decode_error(path, format!("WebP header is invalid: {err}")))?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {

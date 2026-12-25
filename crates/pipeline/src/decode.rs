@@ -250,13 +250,22 @@ pub(crate) fn decode_source_image_from_file(
     let reserve_hint = file_len.min(MAX_FILE_RESERVE_BYTES).saturating_add(1);
     if input_format == ImageInputFormat::Webp
         && file_len > 0
-        && file_bytes.capacity() > reserve_hint.saturating_mul(2)
+        && file_bytes.capacity() > reserve_hint
     {
         // Do not let retained capacity from a much larger earlier input
         // poison this file's shared-budget admission: dropping the empty
         // buffer here is copy-free and forces a fresh allocation sized for
         // the current file.
         *file_bytes = Vec::new();
+    }
+    let planned_input_cap = file_bytes.capacity().max(reserve_hint);
+    if input_format == ImageInputFormat::Webp
+        && pixel_buf.capacity().saturating_add(planned_input_cap) > fc_webp::DEFAULT_MEMORY_LIMIT
+    {
+        // The previous output buffer is not needed while reading the next
+        // WebP input; release it so input + retained-output cannot exceed the
+        // shared cap before admission runs.
+        *pixel_buf = Vec::new();
     }
     if file_bytes.capacity() < reserve_hint {
         file_bytes
@@ -580,12 +589,16 @@ fn decode_webp_slice_with_limit(
     memory_limit: usize,
 ) -> Result<DecodedFrameMeta, PipelineError> {
     // The decoder checks its own memory limit before decoding; this outer
-    // path must also check before resizing `pixel_buf`.
-    let mut decoder =
-        fc_webp::WebPDecoder::new(file_bytes).map_err(|err| PipelineError::DecodeFailed {
-            path: source.to_path_buf(),
-            reason: err.to_string(),
-        })?;
+    // path must also check before resizing `pixel_buf`. Restrict constructor
+    // metadata to the allowance left after the live input and output buffers.
+    let retained_input = file_capacity.max(file_bytes.len());
+    let metadata_budget =
+        memory_limit.saturating_sub(retained_input.saturating_add(pixel_buf.capacity()));
+    let mut decoder = fc_webp::WebPDecoder::new_with_metadata_budget(file_bytes, metadata_budget)
+        .map_err(|err| PipelineError::DecodeFailed {
+        path: source.to_path_buf(),
+        reason: err.to_string(),
+    })?;
     if decoder.is_animated() {
         return Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),

@@ -586,7 +586,7 @@ fn reserve_metadata<T>(vec: &mut Vec<T>, budget: usize, what: &str) -> Result<()
     Ok(())
 }
 
-fn chunks_of(data: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
+fn chunks_of(data: &[u8], metadata_budget: usize) -> Result<Vec<Chunk<'_>>, DecodeError> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return Err(invalid("missing RIFF/WEBP header"));
     }
@@ -604,7 +604,7 @@ fn chunks_of(data: &[u8]) -> Result<Vec<Chunk<'_>>, DecodeError> {
     let mut chunks = Vec::new();
     let mut pos = 12_usize;
     while pos + 8 <= data.len() {
-        reserve_metadata(&mut chunks, METADATA_BUDGET, "WebP chunk index")?;
+        reserve_metadata(&mut chunks, metadata_budget, "WebP chunk index")?;
         let fourcc = &data[pos..pos + 4];
         let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
             as usize;
@@ -698,12 +698,30 @@ impl<'a> WebPDecoder<'a> {
     /// chunks are truncated or out of order, dimensions are zero or
     /// exceed the format range, or an animated file has no frames.
     /// The caller-settable memory limit is enforced on decode.
+    pub fn new(data: &'a [u8]) -> Result<Self, DecodeError> {
+        Self::new_with_metadata_budget(data, METADATA_BUDGET)
+    }
+
+    /// Parse a WebP file while capping retained container metadata to at most
+    /// `metadata_budget` bytes (the default constructor uses 16 MiB). Callers
+    /// that already retain input/output buffers can pass their remaining
+    /// shared allowance so construction cannot exceed the combined peak.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError`] for the same malformed inputs as [`Self::new`]
+    /// and [`DecodeError::LimitExceeded`] when the container index would
+    /// exceed `metadata_budget`.
     #[allow(
         clippy::too_many_lines,
         reason = "container walk mirrors the RFC 9649 chunk order (VP8X, ANIM, frames, still bitstream)"
     )]
-    pub fn new(data: &'a [u8]) -> Result<Self, DecodeError> {
-        let chunks = chunks_of(data)?;
+    pub fn new_with_metadata_budget(
+        data: &'a [u8],
+        metadata_budget: usize,
+    ) -> Result<Self, DecodeError> {
+        let metadata_budget = metadata_budget.min(METADATA_BUDGET);
+        let chunks = chunks_of(data, metadata_budget)?;
         if chunks.is_empty() {
             return Err(invalid("no chunks in webp file"));
         }
@@ -738,7 +756,7 @@ impl<'a> WebPDecoder<'a> {
             let chunk_bytes = chunks
                 .capacity()
                 .saturating_mul(std::mem::size_of::<Chunk>());
-            let frame_budget = METADATA_BUDGET.saturating_sub(chunk_bytes);
+            let frame_budget = metadata_budget.saturating_sub(chunk_bytes);
             let max_frames = frame_budget / std::mem::size_of::<FrameDesc>().max(1);
             let mut has_anim = false;
             // libwebp's WebPAnimDecoder clears the canvas to transparent
@@ -978,12 +996,21 @@ impl<'a> WebPDecoder<'a> {
                 let frame_peak = frame_bytes
                     .checked_mul(2)
                     .ok_or_else(|| DecodeError::LimitExceeded("frame size overflow".to_owned()))?;
+                let pixel_peak = if self.canvas.is_some() {
+                    // Canvas is already live while the next frame decodes.
+                    canvas_bytes.checked_add(frame_peak)
+                } else {
+                    // Frame 0 decodes before the canvas exists; afterwards the
+                    // canvas is allocated while the decoded frame is live.
+                    let composite = canvas_bytes.checked_add(frame_bytes);
+                    Some(composite.map_or(frame_peak, |b| frame_peak.max(b)))
+                }
+                .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
                 let frame_index_bytes = frames
                     .capacity()
                     .saturating_mul(std::mem::size_of::<FrameDesc>());
-                canvas_bytes
-                    .checked_add(frame_peak)
-                    .and_then(|n| n.checked_add(frame_index_bytes))
+                pixel_peak
+                    .checked_add(frame_index_bytes)
                     .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))
             }
         }
@@ -1274,37 +1301,20 @@ impl<'a> WebPDecoder<'a> {
             .get(frame.payload_start..frame.payload_end)
             .ok_or_else(|| invalid("frame range out of bounds"))?;
         let (retained_metadata, canvas_bytes) = match &self.parsed {
-            Parsed::Animated {
-                width,
-                height,
-                frames,
-                ..
-            } => {
+            Parsed::Animated { frames, .. } => {
                 let retained = frames
                     .capacity()
                     .saturating_mul(std::mem::size_of::<FrameDesc>());
-                let canvas = (*width as usize)
-                    .checked_mul(*height as usize)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
-                (retained, canvas)
+                (retained, self.canvas.as_ref().map_or(0, Vec::len))
             }
             Parsed::Still { .. } => {
                 return Err(invalid("not an animated image"));
             }
         };
-        let metadata_budget = METADATA_BUDGET.saturating_sub(retained_metadata);
         let base_bytes = canvas_bytes
             .checked_add(retained_metadata)
             .ok_or_else(|| DecodeError::LimitExceeded("canvas size overflow".to_owned()))?;
-        decode_subchunks_rgba(
-            inner,
-            frame.w,
-            frame.h,
-            self.memory_limit,
-            metadata_budget,
-            base_bytes,
-        )
+        decode_subchunks_rgba(inner, frame.w, frame.h, self.memory_limit, base_bytes)
     }
 }
 
@@ -1359,49 +1369,15 @@ fn frame_has_alpha(inner: &[u8]) -> bool {
     false
 }
 
-fn subchunk_list(inner: &[u8], budget: usize) -> Result<Vec<Chunk<'_>>, DecodeError> {
-    let mut out = Vec::new();
-    let mut pos = 0_usize;
-    while pos + 8 <= inner.len() {
-        reserve_metadata(&mut out, budget, "frame subchunk index")?;
-        let size = u32::from_le_bytes([
-            inner[pos + 4],
-            inner[pos + 5],
-            inner[pos + 6],
-            inner[pos + 7],
-        ]) as usize;
-        let start = pos + 8;
-        let end = start
-            .checked_add(size)
-            .ok_or_else(|| invalid("subchunk size overflow"))?;
-        let padded_end = end
-            .checked_add(size & 1)
-            .ok_or_else(|| invalid("subchunk size overflow"))?;
-        if padded_end > inner.len() {
-            return Err(invalid("subchunk padding extends past frame"));
-        }
-        out.push(Chunk {
-            fourcc: &inner[pos..pos + 4],
-            payload: &inner[start..end],
-        });
-        pos = padded_end;
-    }
-    if pos != inner.len() {
-        return Err(invalid("trailing bytes after frame subchunks"));
-    }
-    Ok(out)
-}
-
 #[allow(
     clippy::too_many_lines,
-    reason = "frame subchunk parsing validates metadata, dimensions, alpha and memory limits in one pass"
+    reason = "frame subchunk scanning validates metadata, dimensions, alpha and memory limits in one pass"
 )]
 fn decode_subchunks_rgba(
     inner: &[u8],
     w: usize,
     h: usize,
     limit: usize,
-    metadata_budget: usize,
     base_bytes: usize,
 ) -> Result<Vec<u8>, DecodeError> {
     let available = limit.checked_sub(base_bytes).ok_or_else(|| {
@@ -1422,30 +1398,55 @@ fn decode_subchunks_rgba(
     let mut alph: Option<&[u8]> = None;
     let mut bitstream: Option<&[u8]> = None;
     let mut is_vp8l = false;
-    for chunk in subchunk_list(inner, metadata_budget)? {
-        match chunk.fourcc {
+    // Scan the frame's subchunks in place: no descriptor vector is retained
+    // while the canvas and caller buffers are live.
+    let mut pos = 0_usize;
+    while pos + 8 <= inner.len() {
+        let fourcc = &inner[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            inner[pos + 4],
+            inner[pos + 5],
+            inner[pos + 6],
+            inner[pos + 7],
+        ]) as usize;
+        let start = pos + 8;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| invalid("subchunk size overflow"))?;
+        let padded_end = end
+            .checked_add(size & 1)
+            .ok_or_else(|| invalid("subchunk size overflow"))?;
+        if padded_end > inner.len() {
+            return Err(invalid("subchunk padding extends past frame"));
+        }
+        let payload = &inner[start..end];
+        match fourcc {
             b"ALPH" => {
                 if alph.is_some() {
                     return Err(invalid("duplicate frame alpha subchunk"));
                 }
-                alph = Some(chunk.payload);
+                alph = Some(payload);
             }
             b"VP8L" => {
                 if bitstream.is_some() {
                     return Err(invalid("duplicate frame bitstream subchunk"));
                 }
-                bitstream = Some(chunk.payload);
+                bitstream = Some(payload);
                 is_vp8l = true;
             }
             b"VP8 " => {
                 if bitstream.is_some() {
                     return Err(invalid("duplicate frame bitstream subchunk"));
                 }
-                bitstream = Some(chunk.payload);
+                bitstream = Some(payload);
                 is_vp8l = false;
             }
             _ => {}
         }
+        pos = padded_end;
+    }
+    if pos != inner.len() {
+        return Err(invalid("trailing bytes after frame subchunks"));
     }
     let payload = bitstream.ok_or_else(|| invalid("frame has no bitstream subchunk"))?;
     if is_vp8l {
@@ -1865,17 +1866,12 @@ mod tests {
         bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
         bytes[8..12].copy_from_slice(b"WEBP");
         assert!(matches!(
-            chunks_of(&bytes),
-            Err(DecodeError::LimitExceeded(_))
-        ));
-
-        let inner = vec![0_u8; 8 * (max_chunks + 1)];
-        assert!(matches!(
-            subchunk_list(&inner, METADATA_BUDGET),
+            chunks_of(&bytes, METADATA_BUDGET),
             Err(DecodeError::LimitExceeded(_))
         ));
 
         // A frame index cannot reuse budget already held by the chunk index:
+
         // VP8X (animated, 1x1) + zero-length chunks + ANIM + ANMF = max-1.
         let mut combined = Vec::new();
         let preamble = 12 + 18 + 8 * (max_chunks - 4);
@@ -1907,12 +1903,15 @@ mod tests {
         riff[0..4].copy_from_slice(b"RIFF");
         riff[4..8].copy_from_slice(&16_u32.to_le_bytes());
         riff[8..12].copy_from_slice(b"WEBP");
-        assert!(matches!(chunks_of(&riff), Err(DecodeError::Invalid(_))));
+        assert!(matches!(
+            chunks_of(&riff, METADATA_BUDGET),
+            Err(DecodeError::Invalid(_))
+        ));
 
         // Valid subchunk followed by trailing incomplete bytes.
         let mut subchunks = vec![0_u8; 11];
         assert!(matches!(
-            subchunk_list(&subchunks, METADATA_BUDGET),
+            decode_subchunks_rgba(&subchunks, 1, 1, 1024, 0),
             Err(DecodeError::Invalid(_))
         ));
         // Odd-sized final subchunk with its pad byte missing.
@@ -1921,7 +1920,7 @@ mod tests {
         subchunks.extend_from_slice(&1_u32.to_le_bytes());
         subchunks.push(0);
         assert!(matches!(
-            subchunk_list(&subchunks, METADATA_BUDGET),
+            decode_subchunks_rgba(&subchunks, 1, 1, 1024, 0),
             Err(DecodeError::Invalid(_))
         ));
     }
