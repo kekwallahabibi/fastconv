@@ -1779,13 +1779,56 @@ pub(crate) fn read_bounded_animation_file(
     path: &Path,
     limit: u64,
 ) -> Result<Vec<u8>, PipelineError> {
+    const READ_STEP: usize = 8 * 1024;
+    const GROWTH_CAP: usize = 1024 * 1024;
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
-    let capacity = limit.saturating_add(1);
+    let file_len = usize::try_from(file.metadata().map_or(0, |m| m.len())).unwrap_or(0);
+    let max_read = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+    let soft_hint = if file_len > 0 {
+        file_len.min(max_read)
+    } else {
+        max_read
+    };
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(capacity)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error(path, source))?;
+    let mut scratch = [0_u8; READ_STEP];
+    while bytes.len() < max_read {
+        let want = (max_read - bytes.len()).min(scratch.len());
+        let read = file
+            .read(&mut scratch[..want])
+            .map_err(|source| io_error(path, source))?;
+        if read == 0 {
+            break;
+        }
+        let new_len = bytes
+            .len()
+            .checked_add(read)
+            .ok_or_else(|| decode_error(path, "animation input size overflow"))?;
+        if new_len > bytes.capacity() {
+            let grown = if bytes.capacity() < 64 * 1024 {
+                64 * 1024
+            } else if bytes.capacity() < GROWTH_CAP {
+                bytes.capacity().saturating_mul(2)
+            } else {
+                bytes.capacity().saturating_add(GROWTH_CAP)
+            };
+            let target = if new_len <= soft_hint {
+                new_len.max(grown.min(soft_hint))
+            } else {
+                new_len.max(grown)
+            }
+            .min(max_read);
+            bytes
+                .try_reserve_exact(target - bytes.len())
+                .map_err(|_| decode_error(path, "animation input buffer allocation failed"))?;
+            if bytes.capacity() > max_read {
+                return Err(decode_error(
+                    path,
+                    "animation input buffer capacity exceeds the read limit",
+                ));
+            }
+        }
+        bytes.extend_from_slice(&scratch[..read]);
+    }
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(decode_error(
             path,

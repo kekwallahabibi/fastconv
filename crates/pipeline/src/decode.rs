@@ -226,6 +226,17 @@ pub(crate) fn decode_source_image_into(
 const WEBP_INPUT_READ_STEP: usize = 8 * 1024;
 /// Above this capacity the WebP input grows by fixed steps instead of doubling.
 const WEBP_INPUT_GROWTH_CAP: usize = 1024 * 1024;
+/// Effective WebP source-size ceiling: the shared decode allowance minus the
+/// 8 KiB stack scratch used by the bounded reader. Still-image and FD callers
+/// can rely on this ceiling; files beyond it are rejected with a read error.
+const MAX_WEBP_IMAGE_BYTES: usize = {
+    let cap = if MAX_FD_IMAGE_BYTES < fc_webp::DEFAULT_MEMORY_LIMIT {
+        MAX_FD_IMAGE_BYTES
+    } else {
+        fc_webp::DEFAULT_MEMORY_LIMIT
+    };
+    cap.saturating_sub(WEBP_INPUT_READ_STEP)
+};
 
 /// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
 /// actually stored: capacity grows in bounded steps up to `max_bytes` and any
@@ -235,6 +246,7 @@ fn read_webp_input_bounded(
     file: &mut File,
     out: &mut Vec<u8>,
     max_bytes: usize,
+    file_len_hint: usize,
     source: &Path,
 ) -> Result<(), PipelineError> {
     let mut scratch = [0_u8; WEBP_INPUT_READ_STEP];
@@ -247,6 +259,11 @@ fn read_webp_input_bounded(
                 reason: "input image capacity overflow".to_owned(),
             })?,
     );
+    let soft_hint = if file_len_hint > 0 {
+        file_len_hint.min(input_limit)
+    } else {
+        input_limit
+    };
     loop {
         let remaining = input_limit.saturating_sub(out.len());
         if remaining == 0 {
@@ -259,7 +276,7 @@ fn read_webp_input_bounded(
                 return Err(PipelineError::DecodeFailed {
                     path: source.to_path_buf(),
                     reason: format!(
-                        "source image exceeds the {input_limit}-byte reserved input capacity"
+                        "source WebP image exceeds the {input_limit}-byte read ceiling"
                     ),
                 });
             }
@@ -291,7 +308,15 @@ fn read_webp_input_bounded(
             } else {
                 out.capacity().saturating_add(WEBP_INPUT_GROWTH_CAP)
             };
-            let target = new_len.max(grown).min(input_limit);
+            // Use the metadata size as a terminal growth hint for stable
+            // files (avoiding up to 1 MiB of growth slack) while still
+            // allowing growth past stale metadata.
+            let target = if new_len <= soft_hint {
+                new_len.max(grown.min(soft_hint))
+            } else {
+                new_len.max(grown)
+            }
+            .min(input_limit);
             if target
                 .checked_add(scratch_bytes)
                 .is_none_or(|peak| peak > fc_webp::DEFAULT_MEMORY_LIMIT)
@@ -360,8 +385,7 @@ pub(crate) fn decode_source_image_from_file(
         // between metadata lookup and read is not cut off at the stale size.
         *pixel_buf = Vec::new();
         *file_bytes = Vec::new();
-        let max_bytes = MAX_FD_IMAGE_BYTES.min(fc_webp::DEFAULT_MEMORY_LIMIT);
-        read_webp_input_bounded(file, file_bytes, max_bytes, source)?;
+        read_webp_input_bounded(file, file_bytes, MAX_WEBP_IMAGE_BYTES, file_len, source)?;
     } else {
         if file_bytes.capacity() < reserve_hint {
             file_bytes
