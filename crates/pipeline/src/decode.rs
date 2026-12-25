@@ -221,6 +221,81 @@ pub(crate) fn decode_source_image_into(
     )
 }
 
+/// Default read granularity for WebP input growth.
+const WEBP_INPUT_READ_STEP: usize = 64 * 1024;
+
+/// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
+/// actually stored: capacity grows in bounded steps up to `max_bytes` and any
+/// further input byte is reported as a decode failure instead of triggering
+/// an unbounded `read_to_end` doubling.
+fn read_webp_input_bounded(
+    file: &mut File,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    source: &Path,
+) -> Result<(), PipelineError> {
+    let mut scratch = Vec::new();
+    scratch
+        .try_reserve_exact(WEBP_INPUT_READ_STEP)
+        .map_err(|_| PipelineError::DecodeFailed {
+            path: source.to_path_buf(),
+            reason: "input image scratch allocation failed".to_owned(),
+        })?;
+    scratch.resize(WEBP_INPUT_READ_STEP, 0_u8);
+    loop {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            let mut extra = [0_u8; 1];
+            let read = file.read(&mut extra).map_err(|err| PipelineError::Io {
+                path: source.to_path_buf(),
+                source: err,
+            })?;
+            if read > 0 {
+                return Err(PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: format!(
+                        "source image exceeds the {max_bytes}-byte reserved input capacity"
+                    ),
+                });
+            }
+            break;
+        }
+        let want = remaining.min(scratch.len());
+        let read = file
+            .read(&mut scratch[..want])
+            .map_err(|err| PipelineError::Io {
+                path: source.to_path_buf(),
+                source: err,
+            })?;
+        if read == 0 {
+            break;
+        }
+        let new_len = out
+            .len()
+            .checked_add(read)
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: source.to_path_buf(),
+                reason: "input image size overflow".to_owned(),
+            })?;
+        if new_len > out.capacity() {
+            let target = new_len.max(out.capacity().saturating_mul(2)).min(max_bytes);
+            out.try_reserve_exact(target - out.len())
+                .map_err(|_| PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: "input image buffer allocation failed".to_owned(),
+                })?;
+            if out.capacity() > max_bytes {
+                return Err(PipelineError::DecodeFailed {
+                    path: source.to_path_buf(),
+                    reason: format!("input image buffer capacity exceeds {max_bytes} bytes"),
+                });
+            }
+        }
+        out.extend_from_slice(&scratch[..read]);
+    }
+    Ok(())
+}
+
 /// Same bounded decode as [`decode_source_image_into`], reading from an
 /// already-opened handle. `source` is only a diagnostic label; the caller owns
 /// the file and is responsible for rewinding it before this call.
@@ -248,41 +323,39 @@ pub(crate) fn decode_source_image_from_file(
     )
     .unwrap_or(0);
     let reserve_hint = file_len.min(MAX_FILE_RESERVE_BYTES).saturating_add(1);
-    // The previous output buffer is not needed while reading the next WebP
-    // input; release it so actual input growth cannot coexist with retained
-    // output and exceed the shared cap before admission runs.
-    if input_format == ImageInputFormat::Webp {
-        *pixel_buf = Vec::new();
-    }
-    if input_format == ImageInputFormat::Webp && file_bytes.capacity() != reserve_hint {
-        // Replace retained input storage with a fresh allocation sized from
-        // the current file instead of letting Vec growth double the old
-        // capacity (which would also skew shared-budget admission).
-        *file_bytes = Vec::new();
-    }
-    if file_bytes.capacity() < reserve_hint {
-        let reserved = if input_format == ImageInputFormat::Webp {
-            file_bytes.try_reserve_exact(reserve_hint - file_bytes.len())
-        } else {
-            file_bytes.try_reserve(reserve_hint - file_bytes.len())
-        };
-        reserved.map_err(|_| PipelineError::Io {
-            path: source.to_path_buf(),
-            source: io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("cannot reserve {reserve_hint} bytes for input image"),
-            ),
-        })?;
-    }
     let read_limit = u64::try_from(MAX_FD_IMAGE_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    file.take(read_limit)
-        .read_to_end(file_bytes)
-        .map_err(|err| PipelineError::Io {
-            path: source.to_path_buf(),
-            source: err,
-        })?;
+    if input_format == ImageInputFormat::Webp {
+        // Release both retained buffers before reading: bounded WebP input
+        // growth must not coexist with previous output capacity.
+        *pixel_buf = Vec::new();
+        *file_bytes = Vec::new();
+        let max_bytes = if file_len > 0 {
+            reserve_hint
+        } else {
+            usize::try_from(read_limit).unwrap_or(usize::MAX)
+        };
+        read_webp_input_bounded(file, file_bytes, max_bytes, source)?;
+    } else {
+        if file_bytes.capacity() < reserve_hint {
+            file_bytes
+                .try_reserve(reserve_hint - file_bytes.len())
+                .map_err(|_| PipelineError::Io {
+                    path: source.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!("cannot reserve {reserve_hint} bytes for input image"),
+                    ),
+                })?;
+        }
+        file.take(read_limit)
+            .read_to_end(file_bytes)
+            .map_err(|err| PipelineError::Io {
+                path: source.to_path_buf(),
+                source: err,
+            })?;
+    }
     if file_bytes.len() > MAX_FD_IMAGE_BYTES {
         return Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),
