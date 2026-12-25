@@ -2977,6 +2977,9 @@ impl CeltDecoder {
         let cc = self.channels;
         let stride = DECODE_BUFFER_SIZE + OVERLAP;
         if self.loss_count >= 5 || self.start != 0 || self.skip_plc {
+            // Noise concealment: pitch history is untrusted afterwards
+            // until two good packets arrive (libopus celt_decode_lost).
+            self.skip_plc = true;
             let mut freq = [0.0_f32; 2 * MAX_FRAME_BINS];
             let mut x = [0.0_f32; 2 * MAX_FRAME_BINS];
             let mut band_e = [0.0_f32; 2 * NB_EBANDS];
@@ -3146,7 +3149,6 @@ impl CeltDecoder {
         }
         self.deemphasis(pcm, n);
         self.loss_count += 1;
-        self.skip_plc = true;
         n / self.downsample
     }
 
@@ -3778,6 +3780,12 @@ impl CeltEncoder {
             );
             pre[pre_off + COMBFILTER_MAXPERIOD..pre_off + COMBFILTER_MAXPERIOD + n]
                 .copy_from_slice(&in_buf[in_off..in_off + n]);
+        }
+
+        // Pending analysis overlap from the previous frame is encoded too;
+        // a silence packet must not silently discard it.
+        if silence && self.in_mem[..cc * OVERLAP].iter().any(|v| *v != 0.0) {
+            silence = false;
         }
 
         enc.bit_logp(i32::from(silence), 15);

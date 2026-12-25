@@ -339,7 +339,7 @@ pub fn run(root: &Path) -> Result<(), String> {
             fastconv_label: "fc-opus",
             output_file: "wav_to_opus.opus",
             codec: "opus",
-            ffmpeg_codec_args: &["-c:a", "libopus", "-b:a", "128k"],
+            ffmpeg_codec_args: &["-c:a", "libopus", "-b:a", "128k", "-vbr", "constrained"],
             content: ContentKind::Lossy {
                 max_lag_frames: 2048,
             },
