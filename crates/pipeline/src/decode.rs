@@ -221,8 +221,9 @@ pub(crate) fn decode_source_image_into(
     )
 }
 
-/// Default read granularity for WebP input growth.
-const WEBP_INPUT_READ_STEP: usize = 64 * 1024;
+/// Default read granularity for WebP input growth (small fixed stack buffer;
+/// never a heap allocation alongside the input Vec).
+const WEBP_INPUT_READ_STEP: usize = 8 * 1024;
 
 /// Read a WebP input while keeping the `Vec`'s capacity bounded by the bytes
 /// actually stored: capacity grows in bounded steps up to `max_bytes` and any
@@ -234,15 +235,8 @@ fn read_webp_input_bounded(
     max_bytes: usize,
     source: &Path,
 ) -> Result<(), PipelineError> {
-    let mut scratch = Vec::new();
-    scratch
-        .try_reserve_exact(WEBP_INPUT_READ_STEP)
-        .map_err(|_| PipelineError::DecodeFailed {
-            path: source.to_path_buf(),
-            reason: "input image scratch allocation failed".to_owned(),
-        })?;
-    scratch.resize(WEBP_INPUT_READ_STEP, 0_u8);
-    let scratch_bytes = scratch.capacity();
+    let mut scratch = [0_u8; WEBP_INPUT_READ_STEP];
+    let scratch_bytes = std::mem::size_of_val(&scratch);
     let input_limit = max_bytes.min(
         fc_webp::DEFAULT_MEMORY_LIMIT
             .checked_sub(scratch_bytes)
