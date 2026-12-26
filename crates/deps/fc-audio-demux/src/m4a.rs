@@ -19,6 +19,11 @@ pub struct M4aDemuxer<R: Read + Seek> {
     tracks: Vec<Track>,
     packet_iter: TrackPacketsIter,
     selected_id: u32,
+    pending: Option<fc_containr::Packet>,
+    tb_num: u64,
+    tb_den: u64,
+    sample_rate: u32,
+    coalesce_pcm: bool,
 }
 
 impl<R: Read + Seek> M4aDemuxer<R> {
@@ -57,6 +62,31 @@ impl<R: Read + Seek> M4aDemuxer<R> {
             })
         })?;
         let selected_id = first.id;
+        let selected_track = inner
+            .tracks()
+            .iter()
+            .find(|t| t.id == selected_id)
+            .ok_or_else(|| Error::invalid("selected MP4 audio track vanished"))?;
+        let tb_num = u64::from(selected_track.timebase.num);
+        let tb_den = u64::from(selected_track.timebase.den);
+        let is_pcm = matches!(
+            first.params.codec,
+            AudioCodec::PcmU8
+                | AudioCodec::PcmS8
+                | AudioCodec::PcmS16Le
+                | AudioCodec::PcmS16Be
+                | AudioCodec::PcmS24Le
+                | AudioCodec::PcmS24Be
+                | AudioCodec::PcmS32Le
+                | AudioCodec::PcmS32Be
+                | AudioCodec::PcmF32Le
+                | AudioCodec::PcmF32Be
+                | AudioCodec::PcmF64Le
+                | AudioCodec::PcmF64Be
+                | AudioCodec::PcmALaw
+                | AudioCodec::PcmMuLaw
+        );
+        let sample_rate = first.params.sample_rate.unwrap_or(0);
         let packet_iter = inner
             .track_packets(selected_id)
             .map_err(|err| Error::invalid(format!("{err}")))?;
@@ -65,6 +95,11 @@ impl<R: Read + Seek> M4aDemuxer<R> {
             tracks,
             packet_iter,
             selected_id,
+            pending: None,
+            tb_num,
+            tb_den,
+            sample_rate,
+            coalesce_pcm: is_pcm,
         })
     }
 
@@ -73,15 +108,36 @@ impl<R: Read + Seek> M4aDemuxer<R> {
         &self.tracks
     }
 
+    fn next_raw_packet(&mut self) -> Result<Option<fc_containr::Packet>> {
+        if let Some(pkt) = self.pending.take() {
+            return Ok(Some(pkt));
+        }
+        match self.packet_iter.next() {
+            Some(Ok(pkt)) => Ok(Some(pkt)),
+            Some(Err(err)) => Err(Error::invalid(format!("{err}"))),
+            None => Ok(None),
+        }
+    }
+
+    fn ticks_to_frames(&self, ticks: u64) -> u64 {
+        if self.tb_den == 0 || self.sample_rate == 0 || self.tb_num == 0 {
+            return ticks;
+        }
+        let frames = u128::from(ticks)
+            .checked_mul(u128::from(self.tb_num))
+            .and_then(|v| v.checked_mul(u128::from(self.sample_rate)))
+            .map(|v| v / u128::from(self.tb_den));
+        frames.and_then(|v| u64::try_from(v).ok()).unwrap_or(ticks)
+    }
+
     /// Reads the next packet from the default audio track.
     ///
     /// # Errors
     /// Returns [`Error`] if payload reading fails.
     pub fn next_packet(&mut self) -> Result<Option<Packet>> {
-        let Some(pkt_res) = self.packet_iter.next() else {
+        let Some(mut pkt) = self.next_raw_packet()? else {
             return Ok(None);
         };
-        let pkt = pkt_res.map_err(|err| Error::invalid(format!("{err}")))?;
         if pkt.data_len() > crate::model::MAX_PACKET_BYTES as u64 {
             return Err(Error::limit("MP4 audio packet exceeds cap"));
         }
@@ -89,12 +145,37 @@ impl<R: Read + Seek> M4aDemuxer<R> {
         self.inner
             .read_packet_into(&pkt, &mut data)
             .map_err(|err| Error::invalid(format!("{err}")))?;
-        let pts = u64::try_from(pkt.pts.max(0)).unwrap_or(0);
-        let duration = pkt.duration.unwrap_or(0);
+        let first_pts = pkt.pts;
+        let mut duration_ticks = pkt.duration.unwrap_or(0);
+        // Coalesce contiguous PCM samples (often 4-byte items) into bounded
+        // packets instead of one allocation + seek/read per sample.
+        if self.coalesce_pcm {
+            let mut end_offset = pkt.data_offset().saturating_add(pkt.data_len());
+            while (data.len() as u64) < 65_536 {
+                let Some(next_pkt) = self.next_raw_packet()? else {
+                    break;
+                };
+                if next_pkt.data_offset() != end_offset
+                    || next_pkt.data_len()
+                        > crate::model::MAX_PACKET_BYTES as u64 - data.len() as u64
+                {
+                    self.pending = Some(next_pkt);
+                    break;
+                }
+                end_offset = end_offset.saturating_add(next_pkt.data_len());
+                duration_ticks = duration_ticks.saturating_add(next_pkt.duration.unwrap_or(0));
+                self.inner
+                    .read_packet_into(&next_pkt, &mut data)
+                    .map_err(|err| Error::invalid(format!("{err}")))?;
+                pkt = next_pkt;
+            }
+        }
+        let _ = &pkt;
+        let pts_ticks = u64::try_from(first_pts.max(0)).unwrap_or(0);
         Ok(Some(Packet {
             track_id: self.selected_id,
-            pts,
-            duration,
+            pts: self.ticks_to_frames(pts_ticks),
+            duration: self.ticks_to_frames(duration_ticks),
             data,
         }))
     }

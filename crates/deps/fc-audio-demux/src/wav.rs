@@ -41,6 +41,7 @@ pub struct WavDemuxer<R> {
     frame_bytes: u64,
     data_remaining: u64,
     pts: u64,
+    short_eof: bool,
 }
 
 impl<R: Read + Seek> WavDemuxer<R> {
@@ -49,6 +50,10 @@ impl<R: Read + Seek> WavDemuxer<R> {
     /// # Errors
     /// Returns [`Error`] for malformed headers, missing `fmt `/`data`, or
     /// unsupported format tags.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "sequential RIFF/RF64 chunk walk with ds64 size resolution"
+    )]
     pub fn open(mut reader: R) -> Result<Self> {
         let file_len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
@@ -57,13 +62,15 @@ impl<R: Read + Seek> WavDemuxer<R> {
         if (&riff[..4] != b"RIFF" && &riff[..4] != b"RF64") || &riff[8..12] != b"WAVE" {
             return Err(Error::invalid("not a RIFF/WAVE stream"));
         }
-        let riff_end = u64::from(u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]))
+        let riff_size32 = u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]);
+        let mut riff_end = u64::from(riff_size32)
             .checked_add(8)
             .ok_or_else(|| Error::invalid("RIFF chunk size overflow"))?
             .min(file_len);
 
         let mut fmt: Option<ParsedFmt> = None;
         let mut data_span: Option<(u64, u64)> = None;
+        let mut ds64: Option<(u64, u64)> = None;
         let mut pos = 12_u64;
         for _ in 0..MAX_CHUNKS {
             if pos.saturating_add(8) > riff_end {
@@ -80,7 +87,19 @@ impl<R: Read + Seek> WavDemuxer<R> {
                 .checked_add(8)
                 .ok_or_else(|| Error::invalid("WAV chunk offset overflow"))?;
             let available = file_len.saturating_sub(payload_start);
-            if &id == b"fmt " {
+            if &id == b"ds64" {
+                if size >= 16 && available >= 16 {
+                    let mut ds = [0_u8; 16];
+                    if read_some_retry(&mut reader, &mut ds)? == 16 {
+                        let riff64 = u64::from_le_bytes(ds[0..8].try_into().unwrap_or([0; 8]));
+                        let data64 = u64::from_le_bytes(ds[8..16].try_into().unwrap_or([0; 8]));
+                        ds64 = Some((riff64, data64));
+                        if riff_size32 == 0xFFFF_FFFF {
+                            riff_end = riff64.saturating_add(8).min(file_len);
+                        }
+                    }
+                }
+            } else if &id == b"fmt " {
                 let len = usize::try_from(size)
                     .map_err(|_| Error::limit("WAV fmt chunk size overflow"))?;
                 let bytes = alloc_bytes(len, MAX_FMT_BYTES, "WAV fmt chunk")?;
@@ -88,13 +107,35 @@ impl<R: Read + Seek> WavDemuxer<R> {
                 read_exact_retry(&mut reader, &mut buf)?;
                 fmt = Some(parse_fmt(&buf)?);
             } else if &id == b"data" {
-                let clamped = size.min(available);
-                data_span = Some((payload_start, clamped));
+                let effective = if size == 0xFFFF_FFFF {
+                    match ds64 {
+                        Some((_, data64)) => {
+                            if data64 > available {
+                                return Err(Error::invalid("RF64 data chunk extends past EOF"));
+                            }
+                            data64
+                        }
+                        None => available,
+                    }
+                } else if size > available {
+                    return Err(Error::invalid("WAV data chunk extends past EOF"));
+                } else {
+                    size
+                };
+                data_span = Some((payload_start, effective));
                 if fmt.is_some() {
                     break;
                 }
             }
-            let padded = size.saturating_add(size & 1);
+            let step_size = if &id == b"data" && size == 0xFFFF_FFFF {
+                match ds64 {
+                    Some((_, data64)) => data64,
+                    None => available,
+                }
+            } else {
+                size
+            };
+            let padded = step_size.saturating_add(step_size & 1);
             pos = payload_start
                 .checked_add(padded)
                 .ok_or_else(|| Error::invalid("WAV chunk traversal overflow"))?;
@@ -130,6 +171,7 @@ impl<R: Read + Seek> WavDemuxer<R> {
             frame_bytes,
             data_remaining: aligned_bytes,
             pts: 0,
+            short_eof: false,
         })
     }
 
@@ -146,6 +188,9 @@ impl<R: Read + Seek> WavDemuxer<R> {
         if self.data_remaining == 0 || self.frame_bytes == 0 {
             return Ok(None);
         }
+        if self.short_eof {
+            return Err(Error::invalid("truncated WAV data chunk at EOF"));
+        }
         let frames_by_cap = (crate::model::MAX_PACKET_BYTES as u64 / self.frame_bytes).max(1);
         let chunk_target = FRAMES_PER_PACKET
             .min(frames_by_cap)
@@ -155,10 +200,12 @@ impl<R: Read + Seek> WavDemuxer<R> {
         let len = usize::try_from(to_read).map_err(|_| Error::limit("WAV packet size overflow"))?;
         let mut data = alloc_bytes(len, crate::model::MAX_PACKET_BYTES, "WAV packet")?;
         let got = read_some_retry(&mut self.reader, &mut data)?;
+        if got < len {
+            self.short_eof = true;
+        }
         let whole_frames = (got as u64) / self.frame_bytes;
         if whole_frames == 0 {
-            self.data_remaining = 0;
-            return Ok(None);
+            return Err(Error::invalid("truncated WAV data chunk at EOF"));
         }
         let used = usize::try_from(whole_frames.saturating_mul(self.frame_bytes)).unwrap_or(0);
         data.truncate(used);

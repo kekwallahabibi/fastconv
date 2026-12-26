@@ -717,6 +717,9 @@ fn parse_codebooks(br: &mut BitReaderLsb<'_>) -> Result<Vec<Codebook>> {
             1 | 2 => {
                 let min_val = float32_unpack(br.read_u32(32)?);
                 let delta_val = float32_unpack(br.read_u32(32)?);
+                if !min_val.is_finite() || !delta_val.is_finite() {
+                    return Err(Error::invalid("Vorbis codebook VQ values are non-finite"));
+                }
                 let value_bits = br.read_u32(4)? + 1;
                 let sequence_p = br.read_bit()?;
                 let lookup_values = if lookup_type == 1 {
@@ -1581,6 +1584,26 @@ fn decode_residue(
         .try_reserve_exact(total_cls)
         .map_err(|_| Error::limit("failed to allocate Vorbis residue classification table"))?;
     classifications.resize(total_cls, 0_usize);
+    // Bound total VQ component work: a crafted book with dimension 65535
+    // would otherwise force hundreds of millions of component decodes from
+    // one small packet (per-partition cost is max(partition_size, dim)).
+    let max_dim = res
+        .books
+        .iter()
+        .flatten()
+        .filter(|&&idx| idx >= 0)
+        .map(|&idx| books[idx.cast_unsigned() as usize].dimensions)
+        .max()
+        .unwrap_or(0);
+    let worst_per_partition = res.partition_size.max(max_dim);
+    let work = 8_usize
+        .checked_mul(active_ch)
+        .and_then(|w| w.checked_mul(part_read))
+        .and_then(|w| w.checked_mul(worst_per_partition));
+    match work {
+        Some(w) if w <= 16_777_216 => {}
+        _ => return Err(Error::limit("Vorbis residue VQ work exceeds cap")),
+    }
     let mut tmp = Vec::new();
 
     for pass in 0..8_usize {

@@ -6,7 +6,7 @@ use crate::bits::BitReaderMsb;
 use crate::error::{Error, Result};
 use crate::model::{
     AudioBuffer, AudioCodec, AudioParams, AudioSampleFormat, Packet, Track, alloc_bytes,
-    id3v2_tag_len, read_some_retry,
+    id3v2_tag_len, read_some_retry, read_some_retry_partial,
 };
 
 const MAX_BLOCK_SIZE: usize = 65_535;
@@ -238,8 +238,11 @@ impl<R: Read + Seek> FlacDemuxer<R> {
             .try_reserve(want)
             .map_err(|_| Error::limit("failed to grow FLAC stream buffer"))?;
         self.buf.resize(old_len + want, 0);
-        let got = read_some_retry(&mut self.reader, &mut self.buf[old_len..])?;
+        let (got, read_err) = read_some_retry_partial(&mut self.reader, &mut self.buf[old_len..]);
         self.buf.truncate(old_len + got);
+        if let Some(err) = read_err {
+            return Err(Error::Io(err));
+        }
         if got == 0 {
             self.eof = true;
         }
@@ -258,6 +261,11 @@ impl<R: Read + Seek> FlacDemuxer<R> {
             let avail = &self.buf[self.buf_pos..];
             if avail.is_empty() {
                 if self.eof {
+                    if self.decoder.info.total_samples > 0
+                        && self.pts < self.decoder.info.total_samples
+                    {
+                        return Err(Error::invalid("premature EOF in FLAC stream"));
+                    }
                     return Ok(None);
                 }
                 if self.refill()? == 0 {

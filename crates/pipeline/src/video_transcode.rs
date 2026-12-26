@@ -1014,6 +1014,21 @@ where
                 decoder
                     .decode_packet(&packet.data, &mut audio_frame)
                     .map_err(|err| decode_error(path, format!("MP3 decode failed: {err}")))?;
+                if (audio_frame.sample_rate != 0
+                    && last_rate != 0
+                    && audio_frame.sample_rate != last_rate)
+                    || (audio_frame.channels != 0
+                        && last_channels != 0
+                        && audio_frame.channels != last_channels)
+                {
+                    return Err(decode_error(
+                        path,
+                        format!(
+                            "MP3 decoded format changed mid-stream: {} Hz/{} ch",
+                            audio_frame.sample_rate, audio_frame.channels
+                        ),
+                    ));
+                }
                 let count = audio_frame.samples_interleaved();
                 if count > MP3_FRAME_SAMPLE_CAP {
                     return Err(decode_error(
@@ -1041,6 +1056,21 @@ where
             decoder
                 .flush(&mut audio_frame)
                 .map_err(|err| decode_error(path, format!("MP3 flush failed: {err}")))?;
+            if (audio_frame.sample_rate != 0
+                && last_rate != 0
+                && audio_frame.sample_rate != last_rate)
+                || (audio_frame.channels != 0
+                    && last_channels != 0
+                    && audio_frame.channels != last_channels)
+            {
+                return Err(decode_error(
+                    path,
+                    format!(
+                        "MP3 decoded format changed mid-stream: {} Hz/{} ch",
+                        audio_frame.sample_rate, audio_frame.channels
+                    ),
+                ));
+            }
             let count = audio_frame.samples_interleaved();
             if count > MP3_FRAME_SAMPLE_CAP {
                 return Err(decode_error(

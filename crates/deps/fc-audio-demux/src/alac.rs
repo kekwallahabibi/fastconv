@@ -485,6 +485,14 @@ fn read_ag_code(br: &mut BitReaderMsb<'_>, k: u32, bits: u32) -> Result<u32> {
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "ALAC reference predictor coefficients wrap at signed 16-bit width"
+)]
+fn wrap_coeff_i16(v: i32) -> i32 {
+    i32::from(v as i16)
+}
+
 #[inline]
 fn sign_extend_alac(raw: u32, bits: u32) -> i32 {
     if bits >= 32 {
@@ -555,7 +563,7 @@ fn unpredict(
             for j in (0..num).rev() {
                 let d = top.wrapping_sub(out[i - 1 - j]);
                 let sign = d.signum();
-                coeffs[j] = coeffs[j].wrapping_sub(sign);
+                coeffs[j] = wrap_coeff_i16(coeffs[j].wrapping_sub(sign));
                 let weight = i32::try_from(num - j).unwrap_or(0);
                 e = e.wrapping_sub(weight.wrapping_mul((sign.wrapping_mul(d)) >> den_shift));
                 if e <= 0 {
@@ -567,7 +575,7 @@ fn unpredict(
             for j in (0..num).rev() {
                 let d = top.wrapping_sub(out[i - 1 - j]);
                 let sign = d.signum();
-                coeffs[j] = coeffs[j].wrapping_add(sign);
+                coeffs[j] = wrap_coeff_i16(coeffs[j].wrapping_add(sign));
                 let weight = i32::try_from(num - j).unwrap_or(0);
                 e = e.wrapping_sub(weight.wrapping_mul(((-sign).wrapping_mul(d)) >> den_shift));
                 if e >= 0 {

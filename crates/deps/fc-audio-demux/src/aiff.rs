@@ -19,6 +19,7 @@ pub struct AiffDemuxer<R> {
     frame_bytes: u64,
     data_remaining: u64,
     pts: u64,
+    short_eof: bool,
 }
 
 impl<R: Read + Seek> AiffDemuxer<R> {
@@ -118,6 +119,15 @@ impl<R: Read + Seek> AiffDemuxer<R> {
         } else {
             ssnd.ok_or_else(|| Error::invalid("AIFF stream missing SSND chunk"))?
         };
+        if comm.num_frames > 0 {
+            let want = comm
+                .num_frames
+                .checked_mul(frame_bytes)
+                .ok_or_else(|| Error::invalid("AIFF frame size overflow"))?;
+            if data_bytes < want {
+                return Err(Error::invalid("AIFF SSND chunk extends past EOF"));
+            }
+        }
         let avail_frames = data_bytes.checked_div(frame_bytes).unwrap_or(0);
         let num_frames = if comm.num_frames == 0 {
             avail_frames
@@ -147,6 +157,7 @@ impl<R: Read + Seek> AiffDemuxer<R> {
             frame_bytes,
             data_remaining,
             pts: 0,
+            short_eof: false,
         })
     }
 
@@ -163,6 +174,9 @@ impl<R: Read + Seek> AiffDemuxer<R> {
         if self.data_remaining == 0 || self.frame_bytes == 0 {
             return Ok(None);
         }
+        if self.short_eof {
+            return Err(Error::invalid("truncated AIFF SSND chunk at EOF"));
+        }
         let frames_by_cap = (crate::model::MAX_PACKET_BYTES as u64 / self.frame_bytes).max(1);
         let chunk_target = FRAMES_PER_PACKET
             .min(frames_by_cap)
@@ -173,10 +187,12 @@ impl<R: Read + Seek> AiffDemuxer<R> {
             usize::try_from(to_read).map_err(|_| Error::limit("AIFF packet size overflow"))?;
         let mut data = alloc_bytes(len, crate::model::MAX_PACKET_BYTES, "AIFF packet")?;
         let got = read_some_retry(&mut self.reader, &mut data)?;
+        if got < len {
+            self.short_eof = true;
+        }
         let whole_frames = (got as u64) / self.frame_bytes;
         if whole_frames == 0 {
-            self.data_remaining = 0;
-            return Ok(None);
+            return Err(Error::invalid("truncated AIFF SSND chunk at EOF"));
         }
         let used = usize::try_from(whole_frames.saturating_mul(self.frame_bytes)).unwrap_or(0);
         data.truncate(used);

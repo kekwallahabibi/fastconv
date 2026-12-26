@@ -2,6 +2,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use fc_ogg::StreamRead;
 use fc_ogg::reading::PacketReader;
 
 use crate::error::{Error, Result};
@@ -11,7 +12,6 @@ use crate::model::{
     read_some_retry,
 };
 
-const OGG_TAIL_SCAN_BYTES: u64 = 65_536;
 const OGG_HEADER_FIXED: usize = 27;
 const MAX_HEADER_PACKETS: usize = 16;
 
@@ -36,7 +36,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
     )]
     pub fn open(mut reader: R) -> Result<Self> {
         let file_len = reader.seek(SeekFrom::End(0))?;
-        let num_frames_tail = tail_granule(&mut reader, file_len);
+        let link_granules = scan_link_granules(&mut reader, file_len);
         reader.seek(SeekFrom::Start(0))?;
 
         let mut pkt_reader = PacketReader::new(reader);
@@ -87,7 +87,10 @@ impl<R: Read + Seek> OggDemuxer<R> {
                 comment.ok_or_else(|| Error::invalid("Ogg Vorbis missing comment header"))?;
             let setup = setup.ok_or_else(|| Error::invalid("Ogg Vorbis missing setup header"))?;
             let extra_data = pack_xiph_laced(&bos_data, &comment, &setup)?;
-            let num_frames = num_frames_tail.and_then(|(s, g)| (s == serial).then_some(g));
+            let num_frames = link_granules
+                .iter()
+                .find(|(s, _)| *s == serial)
+                .and_then(|(_, g)| *g);
             let params = AudioParams {
                 codec: AudioCodec::Vorbis,
                 sample_rate: Some(sample_rate),
@@ -149,7 +152,10 @@ impl<R: Read + Seek> OggDemuxer<R> {
             let num_frames = if info.total_samples > 0 {
                 Some(info.total_samples)
             } else {
-                num_frames_tail.and_then(|(s, g)| (s == serial).then_some(g))
+                link_granules
+                    .iter()
+                    .find(|(s, _)| *s == serial)
+                    .and_then(|(_, g)| *g)
             };
             let params = AudioParams {
                 codec: AudioCodec::Flac,
@@ -199,25 +205,29 @@ impl<R: Read + Seek> OggDemuxer<R> {
             return Ok(None);
         }
         loop {
-            let Some(pkt) = self.reader.read_packet()? else {
-                self.eos = true;
-                return Ok(None);
-            };
-            if pkt.stream_serial() != self.serial {
-                continue;
+            match self.reader.read_stream_packet(self.serial)? {
+                StreamRead::Packet(pkt) => {
+                    if pkt.last_in_stream() {
+                        self.eos = true;
+                    }
+                    if pkt.data.is_empty() {
+                        if self.eos {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    return Ok(Some(Packet {
+                        track_id: 0,
+                        pts: pkt.absgp_page(),
+                        duration: 0,
+                        data: pkt.data,
+                    }));
+                }
+                StreamRead::EndOfStream | StreamRead::UnexpectedEof => {
+                    self.eos = true;
+                    return Ok(None);
+                }
             }
-            if pkt.last_in_stream() {
-                self.eos = true;
-            }
-            if pkt.data.is_empty() {
-                continue;
-            }
-            return Ok(Some(Packet {
-                track_id: 0,
-                pts: pkt.absgp_page(),
-                duration: 0,
-                data: pkt.data,
-            }));
         }
     }
 }
@@ -336,49 +346,78 @@ pub fn unpack_xiph_laced(data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     Ok((&payloads[..end0], &payloads[end0..end1], &payloads[end1..]))
 }
 
-/// Scans the last 64 KiB of an Ogg file for the final CRC-validated page and
-/// returns `(serial, granule)` when valid and non-negative.
-fn tail_granule<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<(u32, u64)> {
-    let start = file_len.saturating_sub(OGG_TAIL_SCAN_BYTES);
-    reader.seek(SeekFrom::Start(start)).ok()?;
-    let to_read = usize::try_from(file_len.saturating_sub(start)).ok()?;
-    let mut tail = Vec::new();
-    tail.try_reserve_exact(to_read).ok()?;
-    tail.resize(to_read, 0);
-    let n = read_some_retry(reader, &mut tail).ok()?;
-    tail.truncate(n);
-    if tail.len() < OGG_HEADER_FIXED + 1 {
-        return None;
+/// Walks Ogg page headers (seeking over bodies) and returns, per logical
+/// link instance in file order, `(serial, granule)` where granule is the
+/// CRC-validated ending granule of that instance's EOS page. Serials may be
+/// reused by later chained links, so instances are tracked separately: a
+/// new BOS for a serial starts a new instance. Zero-segment EOS pages are
+/// accepted (their granule is validated by CRC like any other page).
+fn scan_link_granules<R: Read + Seek>(reader: &mut R, file_len: u64) -> Vec<(u32, Option<u64>)> {
+    let mut instances: Vec<(u32, Option<u64>)> = Vec::new();
+    let mut open: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut pos: u64 = 0;
+    let mut pages = 0_usize;
+    while pos.saturating_add(OGG_HEADER_FIXED as u64) <= file_len && pages < 10_000_000 {
+        pages += 1;
+        if reader.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut hdr = [0_u8; OGG_HEADER_FIXED];
+        if read_some_retry(reader, &mut hdr).unwrap_or(0) < OGG_HEADER_FIXED {
+            break;
+        }
+        if &hdr[..4] != b"OggS" || hdr[4] != 0 {
+            break;
+        }
+        let header_type = hdr[5];
+        let granule_i64 = i64::from_le_bytes(hdr[6..14].try_into().unwrap_or([0; 8]));
+        let serial = u32::from_le_bytes(hdr[14..18].try_into().unwrap_or([0; 4]));
+        let segs = usize::from(hdr[26]);
+        let mut table = [0_u8; 255];
+        if read_some_retry(reader, &mut table[..segs]).unwrap_or(0) < segs {
+            break;
+        }
+        let body_len: u64 = u64::try_from(
+            table[..segs]
+                .iter()
+                .fold(0_usize, |acc, &l| acc.saturating_add(usize::from(l))),
+        )
+        .unwrap_or(0);
+        let page_len = 27_u64.saturating_add(segs as u64).saturating_add(body_len);
+        if header_type & 0x02 != 0 {
+            instances.push((serial, None));
+            open.insert(serial, instances.len() - 1);
+        }
+        if header_type & 0x04 != 0
+            && let Some(&idx) = open.get(&serial)
+            && instances[idx].1.is_none()
+            && granule_i64 >= 0
+        {
+            // Validate this EOS page's CRC before trusting its granule.
+            let total = usize::try_from(page_len).unwrap_or(0);
+            if total > 0 && total <= 1_048_576 && reader.seek(SeekFrom::Start(pos)).is_ok() {
+                let mut page = vec![0_u8; total];
+                if read_some_retry(reader, &mut page).unwrap_or(0) == total {
+                    let stored_crc = u32::from_le_bytes(
+                        page.get(22..26)
+                            .and_then(|s| s.try_into().ok())
+                            .unwrap_or([0; 4]),
+                    );
+                    let mut crc = ogg_crc_update(0, &page[..22]);
+                    crc = ogg_crc_update(crc, &[0_u8; 4]);
+                    crc = ogg_crc_update(crc, &page[26..]);
+                    if crc == stored_crc {
+                        instances[idx].1 = u64::try_from(granule_i64).ok();
+                    }
+                }
+            }
+        }
+        pos = pos.saturating_add(page_len);
+        if page_len == 0 {
+            break;
+        }
     }
-    for at in (0..=tail.len() - OGG_HEADER_FIXED).rev() {
-        if &tail[at..at + 4] != b"OggS" || tail[at + 4] != 0 {
-            continue;
-        }
-        let segs = usize::from(tail[at + 26]);
-        if segs == 0 {
-            continue;
-        }
-        let table_end = at.checked_add(OGG_HEADER_FIXED)?.checked_add(segs)?;
-        let table = tail.get(at + OGG_HEADER_FIXED..table_end)?;
-        let body_len = table
-            .iter()
-            .try_fold(0_usize, |acc, &l| acc.checked_add(usize::from(l)))?;
-        let end = table_end.checked_add(body_len)?;
-        if end != tail.len() {
-            continue;
-        }
-        let granule_i64 = i64::from_le_bytes(tail.get(at + 6..at + 14)?.try_into().ok()?);
-        let granule = u64::try_from(granule_i64).ok()?;
-        let serial = u32::from_le_bytes(tail.get(at + 14..at + 18)?.try_into().ok()?);
-        let stored_crc = u32::from_le_bytes(tail.get(at + 22..at + 26)?.try_into().ok()?);
-        let mut crc = ogg_crc_update(0, &tail[at..at + 22]);
-        crc = ogg_crc_update(crc, &[0_u8; 4]);
-        crc = ogg_crc_update(crc, &tail[at + 26..end]);
-        if crc == stored_crc {
-            return Some((serial, granule));
-        }
-    }
-    None
+    instances
 }
 
 const OGG_CRC_TABLE: [u32; 256] = {

@@ -537,6 +537,12 @@ impl Packet {
     pub const fn data_len(&self) -> u64 {
         self.data_len
     }
+
+    /// Absolute payload offset used by the owning demuxer's reader.
+    #[must_use]
+    pub const fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
 }
 
 /// One demuxed track with validated container facts.

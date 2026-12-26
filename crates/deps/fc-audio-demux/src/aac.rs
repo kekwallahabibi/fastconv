@@ -7,7 +7,7 @@ use fc_aac::{AacDecoder, parse_adts};
 use crate::error::{Error, Result};
 use crate::model::{
     AudioBuffer, AudioCodec, AudioParams, Packet, PcmSamples, Track, alloc_bytes, id3v2_tag_len,
-    read_some_retry,
+    read_some_retry, read_some_retry_partial,
 };
 
 const MAX_ADTS_FRAME_BYTES: usize = 8192;
@@ -69,7 +69,7 @@ impl<R: Read + Seek> AdtsDemuxer<R> {
             bits_per_sample: None,
             sample_format: None,
             extra_data: Vec::new(),
-            frames_per_packet: Some(1024),
+            frames_per_packet: None,
         };
         Ok(Self {
             reader,
@@ -110,8 +110,11 @@ impl<R: Read + Seek> AdtsDemuxer<R> {
             .try_reserve(want)
             .map_err(|_| Error::limit("failed to grow ADTS read buffer"))?;
         self.buf.resize(old_len + want, 0);
-        let got = read_some_retry(&mut self.reader, &mut self.buf[old_len..])?;
+        let (got, read_err) = read_some_retry_partial(&mut self.reader, &mut self.buf[old_len..]);
         self.buf.truncate(old_len + got);
+        if let Some(err) = read_err {
+            return Err(Error::Io(err));
+        }
         if got == 0 {
             self.eof = true;
         }
@@ -147,12 +150,14 @@ impl<R: Read + Seek> AdtsDemuxer<R> {
                 .map_err(|_| Error::limit("failed to allocate ADTS packet"))?;
             data.extend_from_slice(&avail[..hdr.frame_length]);
             self.buf_pos += hdr.frame_length;
+            let raw_blocks = u64::from(avail[6] & 0x03);
+            let duration = 1024_u64.saturating_mul(raw_blocks.saturating_add(1));
             let pts = self.pts;
-            self.pts = self.pts.saturating_add(1024);
+            self.pts = self.pts.saturating_add(duration);
             return Ok(Some(Packet {
                 track_id: 0,
                 pts,
-                duration: 1024,
+                duration,
                 data,
             }));
         }

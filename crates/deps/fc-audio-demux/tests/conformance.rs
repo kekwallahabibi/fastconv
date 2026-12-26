@@ -9,6 +9,12 @@ type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 type DecodedTrack<T> = (AudioCodec, u32, u16, Option<u64>, usize, Vec<T>);
 
 fn fixture_dir() -> Option<PathBuf> {
+    // `cargo xtask gen-fixtures` writes <checkout>/fixtures/audio_batch;
+    // resolve relative to this crate first, then the NAS shared clone.
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/audio_batch");
+    if local.is_dir() {
+        return Some(local);
+    }
     let home = std::env::var_os("HOME")?;
     let dir = PathBuf::from(home).join("NASDaten/Bo/Code/fastconv/fixtures/audio_batch");
     dir.is_dir().then_some(dir)
@@ -95,6 +101,7 @@ fn decode_all_f32(path: &Path) -> TestResult<DecodedTrack<f32>> {
 #[test]
 fn phase_ab_lossless_bit_exact_across_containers() -> TestResult {
     let Some(dir) = fixture_dir() else {
+        eprintln!("skipping: audio_batch fixtures not found (run `cargo xtask gen-fixtures`)");
         return Ok(());
     };
     let (wav_codec, wav_rate, wav_ch, wav_frames, wav_pkts, reference) =
@@ -144,6 +151,7 @@ fn phase_ab_lossless_bit_exact_across_containers() -> TestResult {
 #[test]
 fn phase_ab_lossy_parity_against_reference_wav() -> TestResult {
     let Some(dir) = fixture_dir() else {
+        eprintln!("skipping: audio_batch fixtures not found (run `cargo xtask gen-fixtures`)");
         return Ok(());
     };
     let (_, _, _, _, _, ref_i16) = decode_all_i16(&dir.join("wav_track.wav"))?;
@@ -171,6 +179,13 @@ fn phase_ab_lossy_parity_against_reference_wav() -> TestResult {
         assert!(
             actual.iter().all(|s| s.is_finite()),
             "{name} produced non-finite samples"
+        );
+        // Reject an early stop: decoded duration must cover the reference
+        // (480_000 frames) within codec priming/padding allowance.
+        let decoded_frames = actual.len() / usize::from(ch);
+        assert!(
+            (471_808..=488_192).contains(&decoded_frames),
+            "{name} decoded {decoded_frames} frames, expected ~480000 (missing tail or excess padding)"
         );
         let (lag, snr) = best_aligned_snr_db(&reference, &actual, usize::from(ch), max_lag);
         assert!(
@@ -376,6 +391,7 @@ fn adversarial_inputs_return_typed_errors() {
 #[test]
 fn disabled_aiff_feature_returns_unsupported() -> TestResult {
     let Some(dir) = fixture_dir() else {
+        eprintln!("skipping: audio_batch fixtures not found (run `cargo xtask gen-fixtures`)");
         return Ok(());
     };
     let file = File::open(dir.join("aiff_track.aiff"))?;
@@ -390,6 +406,7 @@ fn disabled_aiff_feature_returns_unsupported() -> TestResult {
 #[test]
 fn disabled_alac_feature_returns_unsupported() -> TestResult {
     let Some(dir) = fixture_dir() else {
+        eprintln!("skipping: audio_batch fixtures not found (run `cargo xtask gen-fixtures`)");
         return Ok(());
     };
     let file = File::open(dir.join("alac_track.m4a"))?;

@@ -2420,12 +2420,15 @@ mod tests {
         truncated.truncate(truncated.len() - 2);
         let path = dir.join("truncated.wav");
         fs::write(&path, &truncated).map_err(|err| err.to_string())?;
-        assert_eq!(
-            probe_audio(&path)
-                .map_err(|err| err.to_string())?
-                .stream
-                .pcm_wav_layout(),
-            None
+        // The generic demuxer now rejects a declared payload extending past
+        // EOF instead of silently clamping to the shorter file, so probing
+        // fails outright rather than handing the pipeline a short decode.
+        let probe_err = probe_audio(&path)
+            .err()
+            .ok_or("truncated WAV unexpectedly probed")?;
+        assert!(
+            probe_err.to_string().contains("extends past EOF"),
+            "unexpected probe error: {probe_err}"
         );
 
         let _ = fs::remove_dir_all(&dir);

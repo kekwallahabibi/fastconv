@@ -72,24 +72,43 @@ impl PcmDecoder {
         match self.codec {
             AudioCodec::PcmU8 => {
                 let dst = out.reset_u8(self.sample_rate, self.channels, sample_count)?;
-                dst.copy_from_slice(data);
+                if (1..8).contains(&self.bits_per_sample) {
+                    let mask = !0_u8 << (8 - self.bits_per_sample);
+                    for (slot, &b) in dst.iter_mut().zip(data.iter()) {
+                        *slot = b & mask;
+                    }
+                } else {
+                    dst.copy_from_slice(data);
+                }
             }
             AudioCodec::PcmS8 => {
                 let dst = out.reset_i16(self.sample_rate, self.channels, sample_count)?;
                 for (slot, &b) in dst.iter_mut().zip(data.iter()) {
-                    *slot = i16::from(b.cast_signed()) << 8;
+                    let mut v = i16::from(b.cast_signed());
+                    if (1..8).contains(&self.bits_per_sample) {
+                        v &= !0_i16 << (8 - self.bits_per_sample);
+                    }
+                    *slot = v << 8;
                 }
             }
             AudioCodec::PcmS16Le => {
                 let dst = out.reset_i16(self.sample_rate, self.channels, sample_count)?;
                 for (slot, &chunk) in dst.iter_mut().zip(data.as_chunks::<2>().0.iter()) {
-                    *slot = i16::from_le_bytes(chunk);
+                    let mut v = i16::from_le_bytes(chunk);
+                    if (1..16).contains(&self.bits_per_sample) {
+                        v &= !0_i16 << (16 - self.bits_per_sample);
+                    }
+                    *slot = v;
                 }
             }
             AudioCodec::PcmS16Be => {
                 let dst = out.reset_i16(self.sample_rate, self.channels, sample_count)?;
                 for (slot, &chunk) in dst.iter_mut().zip(data.as_chunks::<2>().0.iter()) {
-                    *slot = i16::from_be_bytes(chunk);
+                    let mut v = i16::from_be_bytes(chunk);
+                    if (1..16).contains(&self.bits_per_sample) {
+                        v &= !0_i16 << (16 - self.bits_per_sample);
+                    }
+                    *slot = v;
                 }
             }
             AudioCodec::PcmS24Le => {

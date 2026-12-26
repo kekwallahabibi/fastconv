@@ -528,6 +528,25 @@ pub(crate) fn read_exact_retry<R: std::io::Read + ?Sized>(
     Ok(())
 }
 
+/// Like [`read_some_retry`], but reports how many bytes were consumed before
+/// an error so callers can keep the valid prefix instead of exposing the
+/// zero-filled spare capacity they resized into.
+pub(crate) fn read_some_retry_partial<R: std::io::Read + ?Sized>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> (usize, Option<std::io::Error>) {
+    let mut filled = 0_usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return (filled, Some(err)),
+        }
+    }
+    (filled, None)
+}
+
 /// Reads up to `buf.len()` bytes without failing on EOF.
 pub(crate) fn read_some_retry<R: std::io::Read + ?Sized>(
     reader: &mut R,

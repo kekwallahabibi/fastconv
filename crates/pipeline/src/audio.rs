@@ -879,6 +879,17 @@ pub(crate) fn decode_audio_demux_from_file(
         if count == 0 {
             return Ok(());
         }
+        if (frame.sample_rate != 0 && sample_rate != 0 && frame.sample_rate != sample_rate)
+            || (frame.channels != 0 && channels != 0 && usize::from(frame.channels) != channels)
+        {
+            return Err(PipelineError::DecodeFailed {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "decoded format changed mid-stream: {} Hz/{} ch (expected {} Hz/{} ch)",
+                    frame.sample_rate, frame.channels, sample_rate, channels
+                ),
+            });
+        }
         let start = if direct_i16 {
             buf.samples_i16.len()
         } else if direct_i32 {

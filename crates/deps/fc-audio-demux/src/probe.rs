@@ -177,6 +177,10 @@ pub fn open<R: Read + Seek + Send + 'static>(reader: R) -> Result<FormatReader> 
 /// # Errors
 /// Returns [`Error`] if the format is unrecognized, disabled by Cargo features,
 /// or malformed.
+#[allow(
+    clippy::too_many_lines,
+    reason = "container sniffing dispatch across all supported audio formats"
+)]
 pub fn open_with_extension<R: Read + Seek + Send + 'static>(
     mut reader: R,
     ext_hint: Option<&str>,
@@ -230,11 +234,31 @@ pub fn open_with_extension<R: Read + Seek + Send + 'static>(
     }
 
     // Handle leading ID3v2 tags (may precede FLAC, ADTS AAC, or MP3).
-    if let Some(tag_len) = id3v2_tag_len(head) {
+    if let Some(mut tag_len) = id3v2_tag_len(head) {
         let mut r = boxed;
-        if let Ok(len) = r.seek(SeekFrom::End(0))
-            && tag_len < len
-        {
+        let len = r.seek(SeekFrom::End(0)).unwrap_or(0);
+        if len > 0 {
+            // Walk up to eight consecutive leading tags before probing.
+            for _ in 0..8 {
+                if tag_len >= len {
+                    break;
+                }
+                let mut hdr = [0_u8; 10];
+                r.seek(SeekFrom::Start(tag_len))?;
+                if read_some_retry(&mut r, &mut hdr)? < 10 {
+                    break;
+                }
+                match id3v2_tag_len(&hdr) {
+                    Some(next_len) => {
+                        tag_len = tag_len
+                            .checked_add(next_len)
+                            .ok_or_else(|| Error::invalid("ID3v2 tag offset overflow"))?;
+                    }
+                    None => break,
+                }
+            }
+        }
+        if tag_len < len {
             r.seek(SeekFrom::Start(tag_len))?;
             let mut after = [0_u8; 16];
             let n = read_some_retry(&mut r, &mut after)?;
