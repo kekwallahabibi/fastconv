@@ -36,7 +36,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
     )]
     pub fn open(mut reader: R) -> Result<Self> {
         let file_len = reader.seek(SeekFrom::End(0))?;
-        let link_granules = scan_link_granules(&mut reader, file_len);
+        let link_granules = scan_link_granules(&mut reader, file_len)?;
         reader.seek(SeekFrom::Start(0))?;
 
         let mut pkt_reader = PacketReader::new(reader);
@@ -352,7 +352,14 @@ pub fn unpack_xiph_laced(data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
 /// reused by later chained links, so instances are tracked separately: a
 /// new BOS for a serial starts a new instance. Zero-segment EOS pages are
 /// accepted (their granule is validated by CRC like any other page).
-fn scan_link_granules<R: Read + Seek>(reader: &mut R, file_len: u64) -> Vec<(u32, Option<u64>)> {
+fn scan_link_granules<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> Result<Vec<(u32, Option<u64>)>> {
+    // Charge each retained BOS instance against an explicit byte budget
+    // before inserting (entry + index map slot, rounded up).
+    const INSTANCE_BYTES: u64 = 64;
+    const MAX_INDEX_BYTES: u64 = 1_048_576;
     let mut instances: Vec<(u32, Option<u64>)> = Vec::new();
     let mut open: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut pos: u64 = 0;
@@ -385,7 +392,19 @@ fn scan_link_granules<R: Read + Seek>(reader: &mut R, file_len: u64) -> Vec<(u32
         .unwrap_or(0);
         let page_len = 27_u64.saturating_add(segs as u64).saturating_add(body_len);
         if header_type & 0x02 != 0 {
+            let charged = u64::try_from(instances.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(INSTANCE_BYTES)
+                .saturating_add(INSTANCE_BYTES);
+            if charged > MAX_INDEX_BYTES {
+                return Err(Error::limit("Ogg link instance index exceeds cap"));
+            }
+            instances
+                .try_reserve(1)
+                .map_err(|_| Error::limit("failed to allocate Ogg link index"))?;
             instances.push((serial, None));
+            open.try_reserve(1)
+                .map_err(|_| Error::limit("failed to allocate Ogg link index"))?;
             open.insert(serial, instances.len() - 1);
         }
         if header_type & 0x04 != 0
@@ -417,7 +436,7 @@ fn scan_link_granules<R: Read + Seek>(reader: &mut R, file_len: u64) -> Vec<(u32
             break;
         }
     }
-    instances
+    Ok(instances)
 }
 
 const OGG_CRC_TABLE: [u32; 256] = {

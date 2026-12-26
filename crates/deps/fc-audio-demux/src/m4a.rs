@@ -155,7 +155,10 @@ impl<R: Read + Seek> M4aDemuxer<R> {
                 let Some(next_pkt) = self.next_raw_packet()? else {
                     break;
                 };
+                let expected_pts =
+                    first_pts.checked_add(i64::try_from(duration_ticks).unwrap_or(i64::MAX));
                 if next_pkt.data_offset() != end_offset
+                    || Some(next_pkt.pts) != expected_pts
                     || next_pkt.data_len()
                         > crate::model::MAX_PACKET_BYTES as u64 - data.len() as u64
                 {
@@ -164,9 +167,12 @@ impl<R: Read + Seek> M4aDemuxer<R> {
                 }
                 end_offset = end_offset.saturating_add(next_pkt.data_len());
                 duration_ticks = duration_ticks.saturating_add(next_pkt.duration.unwrap_or(0));
+                // `read_packet_into` clears its buffer, so append via a temp.
+                let mut chunk = Vec::new();
                 self.inner
-                    .read_packet_into(&next_pkt, &mut data)
+                    .read_packet_into(&next_pkt, &mut chunk)
                     .map_err(|err| Error::invalid(format!("{err}")))?;
+                data.extend_from_slice(&chunk);
                 pkt = next_pkt;
             }
         }

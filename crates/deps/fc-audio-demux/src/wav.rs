@@ -95,7 +95,13 @@ impl<R: Read + Seek> WavDemuxer<R> {
                         let data64 = u64::from_le_bytes(ds[8..16].try_into().unwrap_or([0; 8]));
                         ds64 = Some((riff64, data64));
                         if riff_size32 == 0xFFFF_FFFF {
-                            riff_end = riff64.saturating_add(8).min(file_len);
+                            // A zeroed ds64 (non-seekable RF64 capture) means
+                            // unknown length: keep the EOF bound.
+                            riff_end = if riff64 == 0 {
+                                file_len
+                            } else {
+                                riff64.saturating_add(8).min(file_len)
+                            };
                         }
                     }
                 }
@@ -109,13 +115,15 @@ impl<R: Read + Seek> WavDemuxer<R> {
             } else if &id == b"data" {
                 let effective = if size == 0xFFFF_FFFF {
                     match ds64 {
-                        Some((_, data64)) => {
+                        Some((_, data64)) if data64 > 0 => {
                             if data64 > available {
                                 return Err(Error::invalid("RF64 data chunk extends past EOF"));
                             }
                             data64
                         }
-                        None => available,
+                        // Zero ds64 data size is the same unknown-length
+                        // placeholder as a missing ds64: clamp to EOF.
+                        _ => available,
                     }
                 } else if size > available {
                     return Err(Error::invalid("WAV data chunk extends past EOF"));
@@ -129,8 +137,8 @@ impl<R: Read + Seek> WavDemuxer<R> {
             }
             let step_size = if &id == b"data" && size == 0xFFFF_FFFF {
                 match ds64 {
-                    Some((_, data64)) => data64,
-                    None => available,
+                    Some((_, data64)) if data64 > 0 => data64,
+                    _ => available,
                 }
             } else {
                 size
