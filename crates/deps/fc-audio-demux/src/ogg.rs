@@ -421,8 +421,17 @@ fn scan_link_granules<R: Read + Seek>(
                 .map_err(|_| Error::limit("failed to allocate Ogg link index"))?;
             open.insert(serial, instances.len() - 1);
         }
-        if header_type & 0x04 != 0
-            && let Some(&idx) = open.get(&serial)
+        // The first EOS page closes this instance: remove it from the open
+        // map so no later page can bind a granule to it, and only a valid
+        // granule on that closing page counts. A closed instance without a
+        // usable granule reports unknown length instead of borrowing a
+        // later link's count (which the pipeline trims decoded PCM to).
+        let eos_idx = if header_type & 0x04 != 0 {
+            open.remove(&serial)
+        } else {
+            None
+        };
+        if let Some(idx) = eos_idx
             && instances[idx].1.is_none()
             && granule_i64 >= 0
         {
