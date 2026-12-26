@@ -1,0 +1,20 @@
+[package]
+name = "fc-audio-demux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+aiff = []
+alac = []
+
+[dependencies]
+fc-aac.workspace = true
+fc-containr.workspace = true
+fc-mp3.workspace = true
+fc-ogg.workspace = true
+fc-vorbis.workspace = true
+
+[lints]
+workspace = true

@@ -138,7 +138,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-vorbis]
 opt-level = 3
-[profile.release-mobile.package.symphonia]
+[profile.release-mobile.package.fc-audio-demux]
 opt-level = 3
 [profile.release-mobile.package.jxl]
 opt-level = 3

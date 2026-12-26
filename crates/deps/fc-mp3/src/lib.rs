@@ -26,7 +26,7 @@ mod test_fixture;
 #[cfg(test)]
 mod tests;
 
-pub use decode::{DecodedFrame, Header, Mp3Decoder};
+pub use decode::{DecodedFrame, Header, Mp3Decoder, parse_header};
 pub use encode::{Mp3Encoder, Mp3EncoderConfig, vbr_quality_index};
 
 use std::fmt;

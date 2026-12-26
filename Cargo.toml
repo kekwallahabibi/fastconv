@@ -30,6 +30,7 @@ members = [
     "crates/deps/fc-alac",
     "crates/deps/fc-aac",
     "crates/deps/fc-mp3",
+    "crates/deps/fc-audio-demux",
     "crates/deps/fc-containr",
     "xtask",
 ]
@@ -91,14 +92,14 @@ rusty_vp9 = "0.3.0"
 # rav1e (BSD-2-Clause) encodes AV1 frames. flate2 stays zlib-rs based via png/tiff.
 rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
 fc-aac = { path = "crates/deps/fc-aac" }
+fc-audio-demux = { path = "crates/deps/fc-audio-demux" }
 # AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
 # (AGPL-3.0-only OR LicenseRef-Imazen-Commercial). ISOBMFF/AVIF parsing is the
 # in-tree `fc-avif-parse` leaf crate above; the `zenavif` crate still pulls the
 # external `zenavif-parse` transitively until its own queue entry replaces it.
 zenavif = "0.1.6"
 # `aiff`/`alac` are NOT enabled here: the `audio-aiff`/`audio-alac` features
-# in each crate turn on `symphonia/aiff` and `symphonia/alac` individually.
-symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "pcm", "wav", "flac", "vorbis", "mp3", "ogg", "aac", "isomp4", "id3v2"] }
+# in each crate turn on `fc-audio-demux/aiff` and `fc-audio-demux/alac` individually.
 fc-tiff = { path = "crates/deps/fc-tiff" }
 fc-webp = { path = "crates/deps/fc-webp" }
 [profile.release]
@@ -166,7 +167,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-vorbis]
 opt-level = 3
-[profile.release-mobile.package.symphonia]
+[profile.release-mobile.package.fc-audio-demux]
 opt-level = 3
 [profile.release-mobile.package.jxl]
 opt-level = 3
@@ -218,6 +219,8 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-vorbis]
+opt-level = 3
+[profile.dev.package.fc-audio-demux]
 opt-level = 3
 
 [profile.dev.package.fc-opus]

@@ -17,6 +17,10 @@ use fastconv_domain::{
     AudioRateControl, AudioSampleFormat, AudioStreamInfo, AudioTargetCodec, HardwareBackend,
     TrimRange, VideoAudioContainer, VideoCodec, aac_frame_capacity_bps, fnv1a64,
 };
+use fc_audio_demux::{
+    AudioBuffer as DemuxAudioBuffer, AudioSampleFormat as DemuxSampleFormat, make_audio_decoder,
+    open_with_extension,
+};
 use fc_flac::bitsink::ByteSink;
 use fc_flac::component::{BitRepr, Stream};
 use fc_flac::error::{SourceError, Verify};
@@ -28,16 +32,6 @@ use fc_opus::{
 use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
 use fc_resample::{Fft, FixedSync, Indexing, Resampler};
 use fc_wav::{SampleFormat, WavSpec, WavWriter};
-use symphonia::core::audio::sample::SampleFormat as SymphoniaSampleFormat;
-use symphonia::core::codecs::audio::{
-    AudioDecoderOptions,
-    well_known::{CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE},
-};
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::TrackType;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
 
 use crate::PipelineError;
 use crate::filter_hook::{AudioPcmFilter, NoopAudioPcmFilter};
@@ -760,7 +754,7 @@ fn decode_adts_aac(
 // The decode loop and buffer reservation must stay together to keep the direct-i16
 // and direct-i32 decisions and their borrows of `buf` in one place.
 #[allow(clippy::too_many_lines)]
-fn decode_symphonia(
+fn decode_audio_demux(
     path: &Path,
     format: AudioInputFormat,
     codec: AudioTargetCodec,
@@ -771,17 +765,17 @@ fn decode_symphonia(
         path: path.to_path_buf(),
         source,
     })?;
-    decode_symphonia_from_file(file, path, format, codec, options, buf)
+    decode_audio_demux_from_file(file, path, format, codec, options, buf)
 }
 
-/// Same bounded Symphonia decode as [`decode_symphonia`], consuming a caller's
-/// already-opened handle. `path` is only a diagnostic label for error messages;
-/// no path is opened here.
+/// Same bounded `fc-audio-demux` decode as [`decode_audio_demux`], consuming a
+/// caller's already-opened handle. `path` is only a diagnostic label for error
+/// messages; no path is opened here.
 #[allow(
     clippy::too_many_lines,
     reason = "one explicit bounded decode loop shared by the path and FD entry points"
 )]
-pub(crate) fn decode_symphonia_from_file(
+pub(crate) fn decode_audio_demux_from_file(
     file: File,
     path: &Path,
     format: AudioInputFormat,
@@ -789,83 +783,55 @@ pub(crate) fn decode_symphonia_from_file(
     options: &AudioEncodingOptions,
     buf: &mut AudioWorkerBuffer,
 ) -> Result<(u32, usize, usize, AudioSampleFormat), PipelineError> {
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    hint.with_extension(format.extension());
-    let mut reader = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|err| PipelineError::DecodeFailed {
+    let mut reader = open_with_extension(file, Some(format.extension())).map_err(|err| {
+        PipelineError::DecodeFailed {
             path: path.to_path_buf(),
             reason: format!("failed to read audio container: {err}"),
-        })?;
-    let track =
-        reader
-            .default_track(TrackType::Audio)
-            .ok_or_else(|| PipelineError::DecodeFailed {
-                path: path.to_path_buf(),
-                reason: "no audio track found".to_owned(),
-            })?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
+        }
+    })?;
+    let track = reader
+        .default_audio_track()
         .ok_or_else(|| PipelineError::DecodeFailed {
             path: path.to_path_buf(),
-            reason: "audio track has no codec parameters".to_owned(),
+            reason: "no audio track found".to_owned(),
         })?
         .clone();
+    let params = &track.params;
     let sample_rate = params.sample_rate.unwrap_or(0);
-    let channels = params
-        .channels
-        .as_ref()
-        .map_or(0, symphonia::core::audio::Channels::count);
+    let channels = usize::from(params.channels.unwrap_or(0));
     if sample_rate == 0 || channels == 0 {
         return Err(PipelineError::DecodeFailed {
             path: path.to_path_buf(),
             reason: format!("invalid decoded stream format: {sample_rate} Hz, {channels} channels"),
         });
     }
-    // Symphonia 0.6.1 leaves `bits_per_sample` and `sample_format` unset for
-    // plain IEEE-float WAV (0x0003) and AIFC `fl32`; only the codec id is set.
-    // Extensible IEEE float does set both, so consult every available signal.
-    let f32_codec = matches!(params.codec, CODEC_ID_PCM_F32LE | CODEC_ID_PCM_F32BE);
-    let f64_codec = matches!(params.codec, CODEC_ID_PCM_F64LE | CODEC_ID_PCM_F64BE);
-    let f32_samples = matches!(params.sample_format, Some(SymphoniaSampleFormat::F32));
-    let f64_samples = matches!(params.sample_format, Some(SymphoniaSampleFormat::F64));
-    let is_float = f32_codec || f64_codec || f32_samples || f64_samples;
+    let is_float = params.codec.is_float()
+        || params
+            .sample_format
+            .is_some_and(DemuxSampleFormat::is_float);
     let sample_format = if is_float {
         AudioSampleFormat::Float
     } else {
         AudioSampleFormat::Int
     };
-    let inferred_bits = if f32_codec || f32_samples {
-        32
-    } else if f64_codec || f64_samples {
-        64
-    } else {
-        0
-    };
-    let bits = params
-        .bits_per_sample
-        .and_then(|bits| usize::try_from(bits).ok())
-        .unwrap_or(inferred_bits);
+    let inferred_bits = params
+        .codec
+        .implied_bits_per_sample()
+        .or(match params.sample_format {
+            Some(DemuxSampleFormat::F32) => Some(32),
+            Some(DemuxSampleFormat::F64) => Some(64),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let bits = usize::from(params.bits_per_sample.unwrap_or(inferred_bits));
     let track_id = track.id;
     let total_samples = track.num_frames;
-    // A resample or channel remix needs the normalized f32 path: the direct integer
-    // copies are bit-exact only when samples pass through untouched.
     let rate_channel_change = options
         .sample_rate()
         .is_some_and(|rate| rate.hz() != sample_rate)
         || options
             .channels()
             .is_some_and(|channels_opt| usize::from(channels_opt.get()) != channels);
-    // Symphonia left-aligns 16-bit integer samples when converting to i32 (i16 << 16),
-    // so a direct i16 copy is both faster and bit-exact for lossless targets.
     let direct_i16 = matches!(
         codec,
         AudioTargetCodec::Pcm | AudioTargetCodec::Flac | AudioTargetCodec::Alac
@@ -875,8 +841,6 @@ pub(crate) fn decode_symphonia_from_file(
         && options
             .bit_depth()
             .is_none_or(|depth| depth == AudioBitDepth::Int16);
-    // Going from i32 through f32 truncates the low eight bits, so 32-bit integer
-    // WAV/AIFF conversions copy the decoded i32 samples straight through.
     let direct_i32 = codec == AudioTargetCodec::Pcm
         && bits == 32
         && !is_float
@@ -905,37 +869,16 @@ pub(crate) fn decode_symphonia_from_file(
         buf.samples_f32
             .reserve(reserve.saturating_sub(buf.samples_f32.len()));
     }
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&params, &AudioDecoderOptions::default())
-        .map_err(|err| PipelineError::DecodeFailed {
-            path: path.to_path_buf(),
-            reason: format!("failed to create audio decoder: {err}"),
-        })?;
-
-    loop {
-        let packet = match reader.next_packet() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(err) => {
-                return Err(PipelineError::DecodeFailed {
-                    path: path.to_path_buf(),
-                    reason: format!("failed to read audio packet: {err}"),
-                });
-            }
-        };
-        if packet.track_id != track_id {
-            continue;
+    let mut decoder = make_audio_decoder(params).map_err(|err| PipelineError::DecodeFailed {
+        path: path.to_path_buf(),
+        reason: format!("failed to create audio decoder: {err}"),
+    })?;
+    let mut audio_frame = DemuxAudioBuffer::new();
+    let mut append_frame = |frame: &DemuxAudioBuffer| -> Result<(), PipelineError> {
+        let count = frame.samples_interleaved();
+        if count == 0 {
+            return Ok(());
         }
-        let audio_frame = match decoder.decode(&packet) {
-            Ok(frame) => frame,
-            Err(err) => {
-                return Err(PipelineError::DecodeFailed {
-                    path: path.to_path_buf(),
-                    reason: format!("failed to decode audio packet: {err}"),
-                });
-            }
-        };
-        let count = audio_frame.samples_interleaved();
         let start = if direct_i16 {
             buf.samples_i16.len()
         } else if direct_i32 {
@@ -953,18 +896,63 @@ pub(crate) fn decode_symphonia_from_file(
         if direct_i16 {
             buf.samples_i16.resize(end, 0);
             if let Some(slot) = buf.samples_i16.get_mut(start..end) {
-                audio_frame.copy_to_slice_interleaved::<i16, _>(slot);
+                frame.copy_to_i16(slot);
             }
         } else if direct_i32 {
             buf.samples_i32.resize(end, 0);
             if let Some(slot) = buf.samples_i32.get_mut(start..end) {
-                audio_frame.copy_to_slice_interleaved::<i32, _>(slot);
+                frame.copy_to_i32(slot);
             }
         } else {
             buf.samples_f32.resize(end, 0.0);
             if let Some(slot) = buf.samples_f32.get_mut(start..end) {
-                audio_frame.copy_to_slice_interleaved(slot);
+                frame.copy_to_f32(slot);
             }
+        }
+        Ok(())
+    };
+
+    loop {
+        let packet = match reader.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(err) => {
+                return Err(PipelineError::DecodeFailed {
+                    path: path.to_path_buf(),
+                    reason: format!("failed to read audio packet: {err}"),
+                });
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        decoder
+            .decode_packet(&packet.data, &mut audio_frame)
+            .map_err(|err| PipelineError::DecodeFailed {
+                path: path.to_path_buf(),
+                reason: format!("failed to decode audio packet: {err}"),
+            })?;
+        append_frame(&audio_frame)?;
+    }
+    decoder
+        .flush(&mut audio_frame)
+        .map_err(|err| PipelineError::DecodeFailed {
+            path: path.to_path_buf(),
+            reason: format!("failed to flush audio decoder: {err}"),
+        })?;
+    append_frame(&audio_frame)?;
+
+    // Trim trailing Ogg Vorbis overlap padding past the EOS granule position.
+    if format == AudioInputFormat::Vorbis
+        && let Some(max_frames) = total_samples
+        && let Ok(limit_samples) = usize::try_from(max_frames.saturating_mul(channels as u64))
+    {
+        if direct_i16 {
+            buf.samples_i16.truncate(limit_samples);
+        } else if direct_i32 {
+            buf.samples_i32.truncate(limit_samples);
+        } else {
+            buf.samples_f32.truncate(limit_samples);
         }
     }
     Ok((sample_rate, channels, bits, sample_format))
@@ -1353,7 +1341,7 @@ fn decode_audio<O: ExecutionObserver>(
                 progress,
             )?
         }
-        _ => decode_symphonia(item.source(), item.input_format(), codec, options, buf)?,
+        _ => decode_audio_demux(item.source(), item.input_format(), codec, options, buf)?,
     };
 
     if channels == 0 {
@@ -1374,7 +1362,7 @@ fn decode_audio<O: ExecutionObserver>(
 ///
 /// Every existing bounded decoder is reused: Opus and ADTS AAC have dedicated
 /// native paths, video-container tracks go through the shared chunk decoder,
-/// and all other formats go through the symphonia path. The lossy codec selector
+/// and all other formats go through the fc-audio-demux path. The lossy codec selector
 /// forces the normalized `f32` path so no bit-exact integer shortcut can leak an
 /// `i16`/`i32` buffer into a caller that expects `f32`.
 pub(crate) fn decode_audio_source_f32(
@@ -1408,7 +1396,7 @@ pub(crate) fn decode_audio_source_f32(
             &mut buf,
             None::<&ThrottledProgress<'_, crate::observer::NoopObserver>>,
         )?,
-        _ => decode_symphonia(
+        _ => decode_audio_demux(
             path,
             input_format,
             AudioTargetCodec::Vorbis,
@@ -3859,7 +3847,7 @@ fn convert_pcm_wav_to_vorbis<O: ExecutionObserver>(
 }
 
 /// Encodes a canonical 16-bit WAV directly into planar `f32`, avoiding both
-/// symphonia's WAV decode and the encoder's interleaved-to-planar pass.
+/// fc-audio-demux's WAV decode and the encoder's interleaved-to-planar pass.
 fn convert_pcm_wav_to_aac<O: ExecutionObserver>(
     item: &AudioBatchItem,
     stream: PcmWavStream,
@@ -4283,7 +4271,7 @@ struct PcmEstimate {
 }
 
 /// Whether an item quantizes live `f32` samples into a second full-file integer
-/// array. Mirrors the direct-copy conditions in `decode_symphonia` using already
+/// array. Mirrors the direct-copy conditions in `decode_audio_demux` using already
 /// validated probe metadata, so the batch budget charges the transient buffer
 /// only when a quantizing path is actually taken.
 fn quantizes_to_second_array(
@@ -6456,7 +6444,7 @@ mod tests {
         assert_eq!(previous_granule, u64::try_from(FRAMES).unwrap_or(u64::MAX));
 
         let mut decoded_buf = AudioWorkerBuffer::new();
-        let (rate, channels, _, _) = decode_symphonia(
+        let (rate, channels, _, _) = decode_audio_demux(
             &ogg,
             AudioInputFormat::Vorbis,
             AudioTargetCodec::Pcm,
@@ -6513,7 +6501,7 @@ mod tests {
             &AudioEncodingOptions::default(),
         )?;
         let mut decoded = AudioWorkerBuffer::new();
-        let (rate, channels, _, _) = decode_symphonia(
+        let (rate, channels, _, _) = decode_audio_demux(
             &mono,
             AudioInputFormat::Vorbis,
             AudioTargetCodec::Pcm,
@@ -6536,7 +6524,7 @@ mod tests {
             &AudioEncodingOptions::default(),
         )?;
         let mut decoded_short = AudioWorkerBuffer::new();
-        let (rate, channels, _, _) = decode_symphonia(
+        let (rate, channels, _, _) = decode_audio_demux(
             &short,
             AudioInputFormat::Vorbis,
             AudioTargetCodec::Pcm,
@@ -6690,7 +6678,7 @@ mod tests {
         let decoded = read_wav(&back);
         assert_eq!(decoded.len(), samples.len());
         // WAV 5.1 is FL, FR, FC, LFE, BL, BR; Vorbis writes FL, FC, FR, BL, BR, LFE.
-        // Symphonia's Vorbis decoder maps those planes back to WAV order, so a correct
+        // `fc-audio-demux`'s Vorbis decoder maps those planes back to WAV order, so a correct
         // encoder permutation makes this round trip preserve the original placement.
         for (plane, expected) in (0..CHANNELS).enumerate() {
             let mut scores: Vec<(f64, usize)> = references
@@ -8689,7 +8677,7 @@ mod tests {
         if input == AudioInputFormat::Opus {
             decode_opus(path, &mut buf)?;
         } else {
-            decode_symphonia(
+            decode_audio_demux(
                 path,
                 input,
                 codec,

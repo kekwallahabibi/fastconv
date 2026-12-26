@@ -26,8 +26,8 @@ img-heic-enc = ["img-heic-dec", "heifer/encoder"]
 img-heic = ["img-heic-dec", "img-heic-enc"]
 
 # Granular audio/container codecs.
-audio-aiff = ["symphonia/aiff"]
-audio-alac = ["dep:fc-alac", "symphonia/alac"]
+audio-aiff = ["fc-audio-demux/aiff"]
+audio-alac = ["dep:fc-alac", "fc-audio-demux/alac"]
 container-avi = []
 container-mpegts = []
 
@@ -92,7 +92,7 @@ fc-png.workspace = true
 fc-resample.workspace = true
 fc-aac.workspace = true
 fc-mp3.workspace = true
-symphonia.workspace = true
+fc-audio-demux.workspace = true
 fc-avif-mux = { workspace = true, optional = true }
 fc-gif.workspace = true
 fc-ico = { workspace = true, optional = true }
