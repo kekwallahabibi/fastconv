@@ -21,6 +21,7 @@ pub struct OggDemuxer<R: Read + Seek> {
     tracks: [Track; 1],
     serial: u32,
     pending_first_audio: Option<Packet>,
+    pending_eos: bool,
     eos: bool,
 }
 
@@ -55,6 +56,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
             let mut comment: Option<Vec<u8>> = None;
             let mut setup: Option<Vec<u8>> = None;
             let mut pending_first_audio: Option<Packet> = None;
+            let mut pending_eos = false;
             for _ in 0..MAX_HEADER_PACKETS {
                 let Some(pkt) = pkt_reader.read_packet()? else {
                     break;
@@ -74,6 +76,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
                     setup = Some(pkt.data);
                     break;
                 } else {
+                    pending_eos = pkt.last_in_stream();
                     pending_first_audio = Some(Packet {
                         track_id: 0,
                         pts: pkt.absgp_page(),
@@ -109,6 +112,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
                 }],
                 serial,
                 pending_first_audio,
+                pending_eos,
                 eos: false,
             });
         }
@@ -126,6 +130,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
             // Skip remaining Ogg FLAC metadata header packets (MSB of byte 0 == 0
             // until the last metadata block has MSB 1).
             let mut pending_first_audio: Option<Packet> = None;
+            let mut pending_eos = false;
             let mut saw_last = (bos_data.get(13).copied().unwrap_or(0) & 0x80) != 0;
             while !saw_last {
                 let Some(pkt) = pkt_reader.read_packet()? else {
@@ -135,6 +140,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
                     continue;
                 }
                 if pkt.data.len() >= 2 && pkt.data[0] == 0xFF && (pkt.data[1] & 0xFE) == 0xF8 {
+                    pending_eos = pkt.last_in_stream();
                     pending_first_audio = Some(Packet {
                         track_id: 0,
                         pts: pkt.absgp_page(),
@@ -175,6 +181,7 @@ impl<R: Read + Seek> OggDemuxer<R> {
                 }],
                 serial,
                 pending_first_audio,
+                pending_eos,
                 eos: false,
             });
         }
@@ -199,6 +206,9 @@ impl<R: Read + Seek> OggDemuxer<R> {
     /// Returns [`Error::Io`] on malformed pages or underlying read errors.
     pub fn next_packet(&mut self) -> Result<Option<Packet>> {
         if let Some(pkt) = self.pending_first_audio.take() {
+            if self.pending_eos {
+                self.eos = true;
+            }
             return Ok(Some(pkt));
         }
         if self.eos {
