@@ -336,10 +336,10 @@ pub fn run(root: &Path) -> Result<(), String> {
         AudioWorkload {
             name: "audio_60s_wav_to_opus",
             fastconv_format: "opus",
-            fastconv_label: "opus-pure",
+            fastconv_label: "fc-opus",
             output_file: "wav_to_opus.opus",
             codec: "opus",
-            ffmpeg_codec_args: &["-c:a", "libopus", "-b:a", "128k"],
+            ffmpeg_codec_args: &["-c:a", "libopus", "-b:a", "128k", "-vbr", "constrained"],
             content: ContentKind::Lossy {
                 max_lag_frames: 2048,
             },
@@ -404,9 +404,8 @@ pub fn run(root: &Path) -> Result<(), String> {
     };
     content_checks.push(ContentCheck {
         check: "opus complexity".to_owned(),
-        detail:
-            "opus-pure default complexity=9; libopus default complexity=10 (both 128 kbps, VBR)"
-                .to_owned(),
+        detail: "fc-opus default complexity=9; libopus default complexity=10 (both 128 kbps, CVBR)"
+            .to_owned(),
         passed: true,
     });
     for spec in &workloads {

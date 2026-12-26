@@ -23,7 +23,7 @@ mod crc;
 mod reader;
 mod writer;
 
-pub use reader::Packet;
+pub use reader::{Packet, StreamRead};
 pub use writer::{PacketWriteEndInfo, PacketWriter};
 
 /// Reading half of the API, mirroring `ogg::reading`.

@@ -53,7 +53,7 @@ fc-gif.workspace = true
 heifer = { workspace = true, optional = true }
 fc-ico = { workspace = true, optional = true }
 fc-avif-parse = { workspace = true, optional = true }
-opus-pure.workspace = true
+fc-opus.workspace = true
 fc-png.workspace = true
 fc-aac.workspace = true
 symphonia.workspace = true

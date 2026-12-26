@@ -1103,6 +1103,7 @@ dependencies = [
  "fc-jpeg-enc",
  "fc-mp3",
  "fc-ogg",
+ "fc-opus",
  "fc-png",
  "fc-resample",
  "fc-tiff",
@@ -1115,7 +1116,6 @@ dependencies = [
  "jxl",
  "jxl-encoder",
  "nvidia-video-codec-sdk",
- "opus-pure",
  "rav1d-safe 0.6.0",
  "rav1e",
  "rusty_h264",
@@ -1136,11 +1136,11 @@ dependencies = [
  "fc-gif",
  "fc-ico",
  "fc-jpeg-dec",
+ "fc-opus",
  "fc-png",
  "fc-tiff",
  "heifer",
  "jxl",
- "opus-pure",
  "symphonia",
 ]
 
@@ -1211,6 +1211,13 @@ version = "0.1.0"
 [[package]]
 name = "fc-ogg"
 version = "0.1.0"
+
+[[package]]
+name = "fc-opus"
+version = "0.1.0"
+dependencies = [
+ "fc-ogg",
+]
 
 [[package]]
 name = "fc-png"
@@ -3071,12 +3078,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "opus-pure"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5698f600b1e6ade6b0122e8de6f94c30cb2d15cd74df2e0e34ebaeca3c6ba7f7"
 
 [[package]]
 name = "orbclient"
