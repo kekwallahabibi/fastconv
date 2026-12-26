@@ -172,6 +172,8 @@ impl<R: Read + Seek> M4aDemuxer<R> {
                 self.inner
                     .read_packet_into(&next_pkt, &mut chunk)
                     .map_err(|err| Error::invalid(format!("{err}")))?;
+                data.try_reserve(chunk.len())
+                    .map_err(|_| Error::limit("failed to grow coalesced MP4 PCM packet"))?;
                 data.extend_from_slice(&chunk);
                 pkt = next_pkt;
             }

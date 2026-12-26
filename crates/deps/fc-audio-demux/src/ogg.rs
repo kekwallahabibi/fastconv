@@ -223,9 +223,13 @@ impl<R: Read + Seek> OggDemuxer<R> {
                         data: pkt.data,
                     }));
                 }
-                StreamRead::EndOfStream | StreamRead::UnexpectedEof => {
+                StreamRead::EndOfStream => {
                     self.eos = true;
                     return Ok(None);
+                }
+                StreamRead::UnexpectedEof => {
+                    self.eos = true;
+                    return Err(Error::invalid("truncated Ogg stream: EOF before EOS page"));
                 }
             }
         }

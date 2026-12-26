@@ -121,8 +121,10 @@ impl<R: Read + Seek> WavDemuxer<R> {
                             }
                             data64
                         }
-                        // Zero ds64 data size is the same unknown-length
-                        // placeholder as a missing ds64: clamp to EOF.
+                        // Finalized ds64 (nonzero riffSize) with dataSize 0
+                        // is an explicit empty data chunk; only the fully
+                        // zeroed capture placeholder falls back to EOF.
+                        Some((riff64, 0)) if riff64 > 0 => 0,
                         _ => available,
                     }
                 } else if size > available {
@@ -138,6 +140,7 @@ impl<R: Read + Seek> WavDemuxer<R> {
             let step_size = if &id == b"data" && size == 0xFFFF_FFFF {
                 match ds64 {
                     Some((_, data64)) if data64 > 0 => data64,
+                    Some((riff64, 0)) if riff64 > 0 => 0,
                     _ => available,
                 }
             } else {
