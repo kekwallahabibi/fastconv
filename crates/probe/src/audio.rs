@@ -775,7 +775,14 @@ fn probe_adts_aac(path: &Path, mut file: File) -> Result<AudioStreamInfo, ProbeE
             "AAC frame length is shorter than its header",
         ));
     }
-    let channels = NonZeroU16::new(header.channels)
+    if header.channels > 7 {
+        return Err(invalid_audio(path, "reserved AAC channel configuration"));
+    }
+    let mapped_channels = match header.channels {
+        7 => 8,
+        n => n,
+    };
+    let channels = NonZeroU16::new(mapped_channels)
         .ok_or_else(|| invalid_audio(path, "AAC channel count must not be zero"))?;
     let sample_rate = NonZeroU32::new(header.sample_rate)
         .ok_or_else(|| invalid_audio(path, "AAC sample rate must not be zero"))?;

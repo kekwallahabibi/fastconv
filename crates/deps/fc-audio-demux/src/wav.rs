@@ -54,7 +54,7 @@ impl<R: Read + Seek> WavDemuxer<R> {
         reader.seek(SeekFrom::Start(0))?;
         let mut riff = [0_u8; 12];
         read_exact_retry(&mut reader, &mut riff)?;
-        if &riff[..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        if (&riff[..4] != b"RIFF" && &riff[..4] != b"RF64") || &riff[8..12] != b"WAVE" {
             return Err(Error::invalid("not a RIFF/WAVE stream"));
         }
         let riff_end = u64::from(u32::from_le_bytes([riff[4], riff[5], riff[6], riff[7]]))
@@ -146,7 +146,9 @@ impl<R: Read + Seek> WavDemuxer<R> {
         if self.data_remaining == 0 || self.frame_bytes == 0 {
             return Ok(None);
         }
+        let frames_by_cap = (crate::model::MAX_PACKET_BYTES as u64 / self.frame_bytes).max(1);
         let chunk_target = FRAMES_PER_PACKET
+            .min(frames_by_cap)
             .checked_mul(self.frame_bytes)
             .ok_or_else(|| Error::invalid("WAV packet size overflow"))?;
         let to_read = self.data_remaining.min(chunk_target);
@@ -219,11 +221,12 @@ fn parse_fmt(bytes: &[u8]) -> Result<ParsedFmt> {
                 "unsupported WAVE_FORMAT_EXTENSIBLE sub-format GUID",
             ));
         };
-        let eff_bits = if valid > 0 && valid <= bits {
-            valid
-        } else {
-            bits
-        };
+        if valid > bits {
+            return Err(Error::invalid(
+                "WAVE_FORMAT_EXTENSIBLE valid bits exceed container bits",
+            ));
+        }
+        let eff_bits = if valid > 0 { valid } else { bits };
         (mapped, eff_bits)
     } else {
         (tag, bits)

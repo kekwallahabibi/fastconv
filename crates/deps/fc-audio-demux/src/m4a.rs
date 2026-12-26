@@ -30,22 +30,32 @@ impl<R: Read + Seek> M4aDemuxer<R> {
     pub fn open(reader: R) -> Result<Self> {
         let inner = Demuxer::open(reader).map_err(|err| Error::invalid(format!("{err}")))?;
         let mut tracks = Vec::new();
+        let mut first_error: Option<Error> = None;
         for track in inner.tracks() {
             if track.kind != TrackKind::Audio {
                 continue;
             }
-            if let Ok(params) = track_audio_params(track) {
-                let num_frames = total_frames_from_track(track, &params);
-                tracks.push(Track {
-                    id: track.id,
-                    params,
-                    num_frames,
-                });
+            match track_audio_params(track) {
+                Ok(params) => {
+                    let num_frames = total_frames_from_track(track, &params);
+                    tracks.push(Track {
+                        id: track.id,
+                        params,
+                        num_frames,
+                    });
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
         }
-        let first = tracks
-            .first()
-            .ok_or_else(|| Error::invalid("ISO-BMFF container has no supported audio track"))?;
+        let first = tracks.first().ok_or_else(|| {
+            first_error.unwrap_or_else(|| {
+                Error::invalid("ISO-BMFF container has no supported audio track")
+            })
+        })?;
         let selected_id = first.id;
         let packet_iter = inner
             .track_packets(selected_id)
@@ -72,6 +82,9 @@ impl<R: Read + Seek> M4aDemuxer<R> {
             return Ok(None);
         };
         let pkt = pkt_res.map_err(|err| Error::invalid(format!("{err}")))?;
+        if pkt.data_len() > crate::model::MAX_PACKET_BYTES as u64 {
+            return Err(Error::limit("MP4 audio packet exceeds cap"));
+        }
         let mut data = Vec::new();
         self.inner
             .read_packet_into(&pkt, &mut data)
@@ -124,10 +137,13 @@ fn track_audio_params(track: &fc_containr::Track) -> Result<AudioParams> {
                 0x40 => {
                     let asc = fc_aac::parse_audio_specific_config(&esds.decoder_specific_info)
                         .map_err(|err| Error::invalid(format!("invalid AAC ASC in esds: {err}")))?;
+                    if asc.channels > 7 {
+                        return Err(Error::unsupported("reserved AAC channel configuration"));
+                    }
                     Ok(AudioParams {
                         codec: AudioCodec::Aac,
                         sample_rate: Some(asc.sample_rate),
-                        channels: (asc.channels > 0).then_some(asc.channels).or(channels),
+                        channels: crate::model::aac_channel_count(asc.channels).or(channels),
                         bits_per_sample: None,
                         sample_format: None,
                         extra_data: esds.decoder_specific_info,
@@ -166,7 +182,7 @@ fn track_audio_params(track: &fc_containr::Track) -> Result<AudioParams> {
             // followed by the 24-byte ALACSpecificConfig.
             let cookie = if raw.len() >= 28 {
                 &raw[4..28]
-            } else if raw.len() >= 24 {
+            } else if raw.len() == 24 {
                 &raw[..24]
             } else {
                 return Err(Error::invalid("MP4 alac magic cookie truncated"));
@@ -374,14 +390,21 @@ fn read_descriptor(data: &[u8]) -> Result<(u8, &[u8], &[u8])> {
 
 /// Walks an `fLaC` sample entry's child boxes for `dfLa` and returns STREAMINFO.
 fn find_dfla_streaminfo(raw: &[u8]) -> Option<[u8; 34]> {
-    let mut pos = 36_usize;
+    let version = u16::from_be_bytes(raw.get(16..18)?.try_into().ok()?);
+    let mut pos = 8_usize
+        + match version {
+            1 => 44_usize,
+            2 => 64_usize,
+            _ => 28_usize,
+        };
     while pos + 8 <= raw.len() {
         let size = usize::try_from(u32::from_be_bytes(raw[pos..pos + 4].try_into().ok()?)).ok()?;
         let kind = &raw[pos + 4..pos + 8];
-        if size < 8 || pos + size > raw.len() {
+        let end = pos.checked_add(size)?;
+        if size < 8 || end > raw.len() {
             break;
         }
-        let body = &raw[pos + 8..pos + size];
+        let body = &raw[pos + 8..end];
         if kind == b"dfLa" && body.len() >= 4 + 4 + 34 && body[4].trailing_zeros() >= 7 {
             let len = (u32::from(body[5]) << 16) | (u32::from(body[6]) << 8) | u32::from(body[7]);
             if len == 34 {

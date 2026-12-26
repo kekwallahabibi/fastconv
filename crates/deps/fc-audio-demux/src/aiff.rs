@@ -119,7 +119,11 @@ impl<R: Read + Seek> AiffDemuxer<R> {
             ssnd.ok_or_else(|| Error::invalid("AIFF stream missing SSND chunk"))?
         };
         let avail_frames = data_bytes.checked_div(frame_bytes).unwrap_or(0);
-        let num_frames = comm.num_frames.min(avail_frames);
+        let num_frames = if comm.num_frames == 0 {
+            avail_frames
+        } else {
+            comm.num_frames.min(avail_frames)
+        };
         let data_remaining = num_frames.saturating_mul(frame_bytes);
         if data_remaining > 0 {
             reader.seek(SeekFrom::Start(data_start))?;
@@ -159,7 +163,9 @@ impl<R: Read + Seek> AiffDemuxer<R> {
         if self.data_remaining == 0 || self.frame_bytes == 0 {
             return Ok(None);
         }
+        let frames_by_cap = (crate::model::MAX_PACKET_BYTES as u64 / self.frame_bytes).max(1);
         let chunk_target = FRAMES_PER_PACKET
+            .min(frames_by_cap)
             .checked_mul(self.frame_bytes)
             .ok_or_else(|| Error::invalid("AIFF packet size overflow"))?;
         let to_read = self.data_remaining.min(chunk_target);

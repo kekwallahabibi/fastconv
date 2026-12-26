@@ -75,6 +75,9 @@ pub fn parse_alac_cookie(raw: &[u8]) -> Result<AlacConfig> {
     if cfg.frame_length == 0 || cfg.frame_length as usize > MAX_ALAC_FRAME_SAMPLES {
         return Err(Error::invalid("ALAC frame length out of range"));
     }
+    if cfg.kb == 0 {
+        return Err(Error::invalid("ALAC Rice history limit (kb) is zero"));
+    }
     Ok(cfg)
 }
 
@@ -180,7 +183,7 @@ impl AlacDecoder {
                 ID_FIL => {
                     let mut count = br.read_u32(4)? as usize;
                     if count == 15 {
-                        count += br.read_u32(8)? as usize - 1;
+                        count = count + br.read_u32(8)? as usize - 1;
                     }
                     for _ in 0..count {
                         let _ = br.read_u32(8)?;
@@ -375,14 +378,17 @@ impl AlacDecoder {
 
         // Stereo inverse mixing (unmix).
         if ch_count == 2 && mix_res != 0 {
+            if mix_bits >= 32 {
+                return Err(Error::invalid("ALAC stereo mix shift out of range"));
+            }
             let (left_slice, right_slice) = self.ch_bufs[ch_base..ch_base + 2].split_at_mut(1);
             let ch0 = &mut left_slice[0];
             let ch1 = &mut right_slice[0];
             for (a, b) in ch0.iter_mut().zip(ch1.iter_mut()) {
-                let right = *a - ((*b * mix_res) >> mix_bits);
-                let left = right + *b;
-                *a = left;
-                *b = right;
+                let right = i64::from(*a) - ((i64::from(*b) * i64::from(mix_res)) >> mix_bits);
+                let left = right + i64::from(*b);
+                *a = i32::try_from(left).unwrap_or(if left < 0 { i32::MIN } else { i32::MAX });
+                *b = i32::try_from(right).unwrap_or(if right < 0 { i32::MIN } else { i32::MAX });
             }
         }
 
@@ -569,5 +575,23 @@ fn unpredict(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_alac_cookie;
+
+    #[test]
+    fn zero_rice_limit_cookie_is_rejected() {
+        // 24-byte cookie with kb (byte 8) == 0 underflows the Rice decoder.
+        let mut cookie = [0_u8; 24];
+        cookie[0..4].copy_from_slice(&4096_u32.to_be_bytes());
+        cookie[5] = 16;
+        cookie[9] = 2;
+        cookie[20..24].copy_from_slice(&44_100_u32.to_be_bytes());
+        assert!(parse_alac_cookie(&cookie).is_err());
+        cookie[8] = 14;
+        assert!(parse_alac_cookie(&cookie).is_ok());
     }
 }

@@ -117,6 +117,7 @@ const VORBIS_CHUNK_FRAMES: usize = 4_096;
 const VORBIS_CONFIG_CAP: usize = 1_048_576;
 /// Cap on a single decoded FLAC frame (65 535 samples, up to 8 channels).
 const FLAC_FRAME_SAMPLE_CAP: usize = 65_535 * 8;
+const MP3_FRAME_SAMPLE_CAP: usize = 1_048_576;
 /// Number of FLAC/PCM frames encoded per block before flushing a packet.
 const FLAC_CHUNK_FRAMES: usize = 4_096;
 const PCM_CHUNK_FRAMES: usize = 1_024;
@@ -1014,6 +1015,12 @@ where
                     .decode_packet(&packet.data, &mut audio_frame)
                     .map_err(|err| decode_error(path, format!("MP3 decode failed: {err}")))?;
                 let count = audio_frame.samples_interleaved();
+                if count > MP3_FRAME_SAMPLE_CAP {
+                    return Err(decode_error(
+                        path,
+                        format!("MP3 frame of {count} samples exceeds the allocation cap"),
+                    ));
+                }
                 if count > 0 {
                     if frame.len() < count {
                         frame.resize(count, 0.0_f32);
@@ -1035,6 +1042,12 @@ where
                 .flush(&mut audio_frame)
                 .map_err(|err| decode_error(path, format!("MP3 flush failed: {err}")))?;
             let count = audio_frame.samples_interleaved();
+            if count > MP3_FRAME_SAMPLE_CAP {
+                return Err(decode_error(
+                    path,
+                    format!("MP3 frame of {count} samples exceeds the allocation cap"),
+                ));
+            }
             if count > 0 {
                 if frame.len() < count {
                     frame.resize(count, 0.0_f32);

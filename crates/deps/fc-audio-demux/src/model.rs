@@ -545,6 +545,18 @@ pub(crate) fn read_some_retry<R: std::io::Read + ?Sized>(
     Ok(filled)
 }
 
+/// Maps an AAC `channelConfiguration` to a plane count (ISO/IEC 14496-3
+/// Table 1.19): 1..=6 are identity, 7 is 7.1 (8 planes), 0 is PCE-defined
+/// (unknown here), and 8..=15 are reserved.
+#[must_use]
+pub(crate) const fn aac_channel_count(config: u16) -> Option<u16> {
+    match config {
+        1..=6 => Some(config),
+        7 => Some(8),
+        _ => None,
+    }
+}
+
 /// Allocates a `Vec<u8>` of exact `len` with `try_reserve_exact`, capped by `cap`.
 pub(crate) fn alloc_bytes(len: usize, cap: usize, label: &str) -> Result<Vec<u8>> {
     if len > cap {
@@ -578,4 +590,19 @@ pub fn id3v2_tag_len(header: &[u8]) -> Option<u64> {
         | u64::from(header[9]);
     let footer = if header[5] & 0x10 != 0 { 10_u64 } else { 0_u64 };
     10_u64.checked_add(payload)?.checked_add(footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aac_channel_count;
+
+    #[test]
+    fn aac_channel_configuration_maps_to_plane_count() {
+        assert_eq!(aac_channel_count(1), Some(1));
+        assert_eq!(aac_channel_count(6), Some(6));
+        // Configuration 7 is 7.1 surround: SCE + 3xCPE + LFE = 8 planes.
+        assert_eq!(aac_channel_count(7), Some(8));
+        assert_eq!(aac_channel_count(0), None);
+        assert_eq!(aac_channel_count(15), None);
+    }
 }

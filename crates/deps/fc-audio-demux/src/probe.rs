@@ -188,7 +188,10 @@ pub fn open_with_extension<R: Read + Seek + Send + 'static>(
     reader.seek(SeekFrom::Start(0))?;
     let boxed: Box<dyn ReadSeek> = Box::new(reader);
 
-    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+    if head.len() >= 12
+        && (&head[..4] == b"RIFF" || &head[..4] == b"RF64")
+        && &head[8..12] == b"WAVE"
+    {
         return Ok(FormatReader {
             inner: InnerReader::Wav(WavDemuxer::open(boxed)?),
         });
@@ -242,7 +245,7 @@ pub fn open_with_extension<R: Read + Seek + Send + 'static>(
                     inner: InnerReader::Flac(FlacDemuxer::open(r)?),
                 });
             }
-            if fc_aac::is_adts(slice) {
+            if fc_aac::is_adts(slice) && fc_aac::parse_adts(slice).is_ok() {
                 return Ok(FormatReader {
                     inner: InnerReader::Aac(AdtsDemuxer::open(r)?),
                 });

@@ -157,8 +157,13 @@ impl Codebook {
             let mut idx_div = 1_usize;
             for slot in &mut out[..dim] {
                 let offset = (entry / idx_div) % vq.lookup_values;
+                let mult = vq
+                    .multiplicands
+                    .get(offset)
+                    .copied()
+                    .ok_or_else(|| Error::invalid("Vorbis VQ multiplicand index OOB"))?;
                 #[allow(clippy::cast_precision_loss)]
-                let val = vq.multiplicands[offset] as f32 * vq.delta_val + vq.min_val + last;
+                let val = mult as f32 * vq.delta_val + vq.min_val + last;
                 *slot = val;
                 if vq.sequence_p {
                     last = val;
@@ -643,6 +648,7 @@ fn parse_codebooks(br: &mut BitReaderLsb<'_>) -> Result<Vec<Codebook>> {
         .try_reserve_exact(count)
         .map_err(|_| Error::limit("failed to allocate Vorbis codebooks"))?;
     let mut total_entries = 0_usize;
+    let mut total_multiplicands = 0_usize;
 
     for _ in 0..count {
         let sync = br.read_u32(24)?;
@@ -727,6 +733,17 @@ fn parse_codebooks(br: &mut BitReaderLsb<'_>) -> Result<Vec<Codebook>> {
                 if lookup_values > MAX_CODEBOOK_ENTRIES {
                     return Err(Error::limit("Vorbis VQ multiplicands exceed cap"));
                 }
+                total_multiplicands = total_multiplicands
+                    .checked_add(lookup_values)
+                    .ok_or_else(|| Error::limit("Vorbis VQ multiplicands overflow"))?;
+                if total_multiplicands > MAX_TOTAL_CODEBOOK_ENTRIES {
+                    return Err(Error::limit(
+                        "Vorbis cumulative VQ multiplicands exceed cap",
+                    ));
+                }
+                if lookup_values == 0 && dimensions > 0 {
+                    return Err(Error::invalid("Vorbis VQ lookup has no values"));
+                }
                 let mut multiplicands = Vec::new();
                 multiplicands
                     .try_reserve_exact(lookup_values)
@@ -779,6 +796,26 @@ fn build_huffman_tree(lengths: &[u8]) -> Result<HuffTree> {
     }
     if used == 1 {
         return Ok((Vec::new(), single));
+    }
+    // Kraft equality: a complete prefix code over depth <=32 sums to 2^32.
+    // Underspecified trees are invalid (Vorbis I §3.2.1) and would make the
+    // builder allocate unbounded backtracking nodes on crafted headers.
+    let mut kraft: u64 = 0;
+    for &len_u8 in lengths {
+        let len = u32::from(len_u8);
+        if len == 0 {
+            continue;
+        }
+        if len > 32 {
+            return Err(Error::invalid("Vorbis codeword length > 32"));
+        }
+        kraft += 1_u64 << (32 - len);
+        if kraft > (1_u64 << 32) {
+            return Err(Error::invalid("Vorbis overspecified Huffman tree"));
+        }
+    }
+    if kraft != (1_u64 << 32) {
+        return Err(Error::invalid("Vorbis underspecified Huffman tree"));
     }
 
     let mut nodes = vec![HuffNode {
@@ -961,6 +998,9 @@ fn parse_floors(br: &mut BitReaderLsb<'_>, num_books: usize) -> Result<Vec<Floor
                 let order = br.read_u32(8)? as usize;
                 let rate = br.read_u32(16)?;
                 let bark_map_size = br.read_u32(16)? as usize;
+                if order == 0 || rate == 0 || bark_map_size == 0 {
+                    return Err(Error::invalid("Vorbis Floor0 order/rate/bark map is zero"));
+                }
                 let amp_bits = br.read_u32(6)?;
                 let amp_offset = br.read_u32(8)? as f32;
                 let num_floor_books = br.read_u32(4)? as usize + 1;
@@ -1024,7 +1064,7 @@ fn parse_floors(br: &mut BitReaderLsb<'_>, num_books: usize) -> Result<Vec<Floor
                 let mut x_list = vec![0_i32, 1_i32 << rangebits];
                 for &cls in &partition_class_list {
                     for _ in 0..class_dimensions[cls] {
-                        if x_list.len() > 65 {
+                        if x_list.len() >= 65 {
                             return Err(Error::invalid("Vorbis Floor1 x_list exceeds 65 points"));
                         }
                         x_list.push(i32::try_from(br.read_u32(rangebits)?).unwrap_or(0));
@@ -1441,12 +1481,16 @@ fn render_floor(floor: &Floor, data: &FloorData, curve: &mut [f32]) {
 }
 
 fn render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
-    let dy = y1 - y0;
-    let adx = x1 - x0;
-    let ady = dy.abs();
-    let err = ady * (x - x0);
+    let dy = i64::from(y1) - i64::from(y0);
+    let adx = i64::from(x1) - i64::from(x0);
+    let err = dy.abs() * (i64::from(x) - i64::from(x0));
     let off = if adx > 0 { err / adx } else { 0 };
-    if dy < 0 { y0 - off } else { y0 + off }
+    let result = if dy < 0 {
+        i64::from(y0) - off
+    } else {
+        i64::from(y0) + off
+    };
+    i32::try_from(result).unwrap_or(if result < 0 { i32::MIN } else { i32::MAX })
 }
 
 fn render_line(x0: i32, y0: i32, x1: i32, y1: i32, out: &mut [f32], n: usize) {
@@ -1524,6 +1568,14 @@ fn decode_residue(
     let total_cls = active_ch
         .checked_mul(row_len)
         .ok_or_else(|| Error::limit("Vorbis residue classification table overflow"))?;
+    if total_cls
+        .checked_mul(std::mem::size_of::<usize>())
+        .is_none_or(|bytes| bytes > crate::model::MAX_PACKET_BYTES)
+    {
+        return Err(Error::limit(
+            "Vorbis residue classification table exceeds cap",
+        ));
+    }
     let mut classifications = Vec::new();
     classifications
         .try_reserve_exact(total_cls)
@@ -1621,4 +1673,26 @@ fn decode_residue(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_huffman_tree;
+
+    #[test]
+    fn underspecified_codebook_is_rejected() {
+        // Two length-32 leaves occupy 2^-31 of the code space: Kraft << 1.
+        assert!(build_huffman_tree(&[32, 32]).is_err());
+    }
+
+    #[test]
+    fn overspecified_codebook_is_rejected() {
+        assert!(build_huffman_tree(&[1, 1, 1]).is_err());
+    }
+
+    #[test]
+    fn complete_codebook_builds() {
+        assert!(build_huffman_tree(&[2, 2, 2, 2]).is_ok());
+        assert!(build_huffman_tree(&[1, 2, 2]).is_ok());
+    }
 }

@@ -59,10 +59,13 @@ impl<R: Read + Seek> AdtsDemuxer<R> {
             return Err(Error::invalid("ADTS AAC stream truncated"));
         }
         let hdr = parse_adts(&buf).map_err(|err| Error::invalid(format!("{err}")))?;
+        if hdr.channels > 7 {
+            return Err(Error::unsupported("reserved AAC channel configuration"));
+        }
         let params = AudioParams {
             codec: AudioCodec::Aac,
             sample_rate: Some(hdr.sample_rate),
-            channels: Some(hdr.channels),
+            channels: crate::model::aac_channel_count(hdr.channels),
             bits_per_sample: None,
             sample_format: None,
             extra_data: Vec::new(),

@@ -297,6 +297,13 @@ impl<R: Read + Seek> FlacDemuxer<R> {
     }
 }
 
+fn truncated_or_fatal(err: Error) -> FlacFrameErr {
+    match &err {
+        Error::InvalidData(msg) if msg.contains("EOF") => FlacFrameErr::Truncated,
+        _ => FlacFrameErr::Fatal(err),
+    }
+}
+
 enum FlacFrameErr {
     Truncated,
     Fatal(Error),
@@ -453,6 +460,15 @@ impl FlacDecoder {
             }
         };
 
+        if channels != usize::from(self.info.channels)
+            || sample_rate != self.info.sample_rate
+            || usize::from(bps) != usize::from(self.info.bits_per_sample)
+        {
+            return Err(FlacFrameErr::Fatal(Error::invalid(
+                "FLAC frame header differs from STREAMINFO",
+            )));
+        }
+
         let hdr_end = br.byte_pos();
         let stored_crc8 =
             u8::try_from(br.read_u32(8).map_err(|_| FlacFrameErr::Truncated)?).unwrap_or(0);
@@ -474,8 +490,7 @@ impl FlacDecoder {
         }
 
         // Zero-padded byte alignment before the CRC-16 footer.
-        br.align_to_byte_zero()
-            .map_err(|_| FlacFrameErr::Truncated)?;
+        br.align_to_byte_zero().map_err(truncated_or_fatal)?;
         let crc16_pos = br.byte_pos();
         let stored_crc16 =
             u16::try_from(br.read_u32(16).map_err(|_| FlacFrameErr::Truncated)?).unwrap_or(0);
@@ -600,9 +615,7 @@ fn decode_subframe(
     let kind = br.read_u32(6).map_err(|_| FlacFrameErr::Truncated)?;
     let has_wasted = br.read_bit().map_err(|_| FlacFrameErr::Truncated)?;
     let wasted_bits = if has_wasted {
-        br.read_unary_zeros(sub_bps)
-            .map_err(|_| FlacFrameErr::Truncated)?
-            + 1
+        br.read_unary_zeros(sub_bps).map_err(truncated_or_fatal)? + 1
     } else {
         0
     };
@@ -762,9 +775,7 @@ fn decode_residuals(
             }
         } else {
             for _ in 0..count {
-                let msbs = br
-                    .read_unary_zeros(1_000_000)
-                    .map_err(|_| FlacFrameErr::Truncated)?;
+                let msbs = br.read_unary_zeros(1_000_000).map_err(truncated_or_fatal)?;
                 let lsbs = if rice_param > 0 {
                     u64::from(
                         br.read_u32(rice_param)

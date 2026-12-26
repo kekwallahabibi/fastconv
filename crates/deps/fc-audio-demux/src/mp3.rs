@@ -288,6 +288,9 @@ impl Mp3PacketDecoder {
         {
             self.sample_rate = frame.sample_rate;
             self.channels = frame.channels;
+            if collected.len() + frame.samples.len() > crate::model::MAX_FRAME_SAMPLES {
+                return Err(Error::limit("decoded MP3 PCM exceeds sample cap"));
+            }
             collected
                 .try_reserve(frame.samples.len())
                 .map_err(|_| Error::limit("failed to reserve decoded MP3 PCM buffer"))?;
