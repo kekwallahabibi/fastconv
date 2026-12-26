@@ -450,7 +450,7 @@ pub fn execute_image_fd_with_filter<F: SpatialFilter, O: ExecutionObserver>(
 
 /// Converts one audio stream directly between two caller-supplied file descriptors.
 ///
-/// The shared bounded Symphonia decoder reads the caller's input handle; the
+/// The shared bounded `fc-audio-demux` decoder reads the caller's input handle; the
 /// PCM encoder writes into the caller's output handle. No staging file is used.
 ///
 /// # Errors
@@ -532,7 +532,7 @@ pub fn execute_audio_fd_with_filter<F: AudioPcmFilter, O: ExecutionObserver>(
         | AudioInputFormat::Vorbis
         | AudioInputFormat::OggFlac
         | AudioInputFormat::M4a
-        | AudioInputFormat::Opus => crate::audio::decode_symphonia_from_file(
+        | AudioInputFormat::Opus => crate::audio::decode_audio_demux_from_file(
             input.try_clone().map_err(|source| PipelineError::Io {
                 path: label.clone(),
                 source,

@@ -532,12 +532,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::formats::TrackType;
-    use symphonia::core::formats::probe::Hint;
-    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-    use symphonia::core::meta::MetadataOptions;
+    use fc_audio_demux::{AudioBuffer, FormatReader, make_audio_decoder, open_with_extension};
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -548,55 +543,34 @@ mod tests {
         path
     }
 
-    fn probe(
-        path: &Path,
-    ) -> Result<Box<dyn symphonia::core::formats::FormatReader>, PipelineError> {
+    fn probe(path: &Path) -> Result<FormatReader, PipelineError> {
         let file = fs::File::open(path).map_err(|source| PipelineError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-        let mut hint = Hint::new();
-        hint.with_extension("m4a");
-        symphonia::default::get_probe()
-            .probe(
-                &hint,
-                stream,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|err| PipelineError::DecodeFailed {
-                path: path.to_path_buf(),
-                reason: format!("failed to probe M4A: {err}"),
-            })
+        open_with_extension(file, Some("m4a")).map_err(|err| PipelineError::DecodeFailed {
+            path: path.to_path_buf(),
+            reason: format!("failed to probe M4A: {err}"),
+        })
     }
 
     fn decode_alac(path: &Path) -> Result<Vec<i16>, PipelineError> {
         let mut reader = probe(path)?;
-        let track =
-            reader
-                .default_track(TrackType::Audio)
-                .ok_or_else(|| PipelineError::DecodeFailed {
-                    path: path.to_path_buf(),
-                    reason: "no audio track".to_owned(),
-                })?;
-        let params = track
-            .codec_params
-            .as_ref()
-            .and_then(|params| params.audio())
+        let track = reader
+            .default_audio_track()
             .ok_or_else(|| PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
-                reason: "no audio parameters".to_owned(),
+                reason: "no audio track".to_owned(),
             })?
             .clone();
         let track_id = track.id;
-        let mut decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .map_err(|err| PipelineError::DecodeFailed {
+        let mut decoder =
+            make_audio_decoder(&track.params).map_err(|err| PipelineError::DecodeFailed {
                 path: path.to_path_buf(),
                 reason: format!("failed to create ALAC decoder: {err}"),
             })?;
         let mut out = Vec::new();
+        let mut frame = AudioBuffer::new();
         loop {
             let packet = match reader.next_packet() {
                 Ok(Some(packet)) => packet,
@@ -611,17 +585,18 @@ mod tests {
             if packet.track_id != track_id {
                 continue;
             }
-            let frame = decoder
-                .decode(&packet)
+            decoder
+                .decode_packet(&packet.data, &mut frame)
                 .map_err(|err| PipelineError::DecodeFailed {
                     path: path.to_path_buf(),
                     reason: format!("failed to decode ALAC packet: {err}"),
                 })?;
+            let count = frame.samples_interleaved();
             let start = out.len();
-            let end = start.saturating_add(frame.samples_interleaved());
+            let end = start.saturating_add(count);
             out.resize(end, 0);
             if let Some(slot) = out.get_mut(start..end) {
-                frame.copy_to_slice_interleaved::<i16, _>(slot);
+                frame.copy_to_i16(slot);
             }
         }
         Ok(out)
@@ -652,14 +627,15 @@ mod tests {
     }
 
     fn muxed_max_packet(path: &Path) -> Result<usize, PipelineError> {
-        let mut reader = probe(path)?;
-        let track =
-            reader
-                .default_track(TrackType::Audio)
-                .ok_or_else(|| PipelineError::DecodeFailed {
-                    path: path.to_path_buf(),
-                    reason: "no audio track".to_owned(),
-                })?;
+        let reader = probe(path)?;
+        let track = reader
+            .default_audio_track()
+            .ok_or_else(|| PipelineError::DecodeFailed {
+                path: path.to_path_buf(),
+                reason: "no audio track".to_owned(),
+            })?
+            .clone();
+        let mut reader = reader;
         let track_id = track.id;
         let mut max = 0_usize;
         loop {

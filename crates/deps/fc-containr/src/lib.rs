@@ -531,6 +531,20 @@ pub struct Packet {
     pub(crate) data_len: u64,
 }
 
+impl Packet {
+    /// Payload length in bytes.
+    #[must_use]
+    pub const fn data_len(&self) -> u64 {
+        self.data_len
+    }
+
+    /// Absolute payload offset used by the owning demuxer's reader.
+    #[must_use]
+    pub const fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+}
+
 /// One demuxed track with validated container facts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {

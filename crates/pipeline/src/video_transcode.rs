@@ -35,18 +35,13 @@ use fastconv_domain::{
     VideoTrackAction, VideoTranscodeItem, VideoTranscodePlan, VideoTranscodeReport,
     aac_frame_capacity_bps,
 };
+use fc_audio_demux::{
+    AudioBuffer as DemuxAudioBuffer, FlacDecoder, VorbisDecoder, make_audio_decoder,
+    open_with_extension,
+};
 use fc_opus::{Application, MAX_PACKET_BYTES, OpusEncoder};
 use fc_resample::audioadapter_buffers::owned::InterleavedOwned;
 use fc_resample::{Fft, FixedSync, Indexing, Resampler};
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_VORBIS};
-use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::TrackType;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::packet::PacketRef;
-use symphonia::core::units::{Duration, Timestamp};
 
 use crate::PipelineError;
 use crate::filter_hook::{
@@ -122,6 +117,7 @@ const VORBIS_CHUNK_FRAMES: usize = 4_096;
 const VORBIS_CONFIG_CAP: usize = 1_048_576;
 /// Cap on a single decoded FLAC frame (65 535 samples, up to 8 channels).
 const FLAC_FRAME_SAMPLE_CAP: usize = 65_535 * 8;
+const MP3_FRAME_SAMPLE_CAP: usize = 1_048_576;
 /// Number of FLAC/PCM frames encoded per block before flushing a packet.
 const FLAC_CHUNK_FRAMES: usize = 4_096;
 const PCM_CHUNK_FRAMES: usize = 1_024;
@@ -987,43 +983,19 @@ where
             for packet in ordered {
                 bytes.extend_from_slice(&packet.data);
             }
-            let mss = MediaSourceStream::new(
-                Box::new(Cursor::new(bytes)),
-                MediaSourceStreamOptions::default(),
-            );
-            let mut hint = Hint::new();
-            hint.with_extension("mp3");
-            let mut reader = symphonia::default::get_probe()
-                .probe(
-                    &hint,
-                    mss,
-                    FormatOptions::default(),
-                    MetadataOptions::default(),
-                )
+            let mut reader = open_with_extension(Cursor::new(bytes), Some("mp3"))
                 .map_err(|err| decode_error(path, format!("failed to probe MP3 audio: {err}")))?;
             let audio_track = reader
-                .default_track(TrackType::Audio)
-                .ok_or_else(|| decode_error(path, "MP3 track has no audio stream"))?;
-            let params = audio_track
-                .codec_params
-                .as_ref()
-                .and_then(|p| p.audio())
-                .ok_or_else(|| decode_error(path, "MP3 track has no codec parameters"))?
+                .default_audio_track()
+                .ok_or_else(|| decode_error(path, "MP3 track has no audio stream"))?
                 .clone();
-            last_rate = params.sample_rate.unwrap_or(0);
-            last_channels = u16::try_from(
-                params
-                    .channels
-                    .as_ref()
-                    .map_or(0, symphonia::core::audio::Channels::count),
-            )
-            .unwrap_or(0);
+            last_rate = audio_track.params.sample_rate.unwrap_or(0);
+            last_channels = audio_track.params.channels.unwrap_or(0);
             let track_id = audio_track.id;
-            let mut decoder = symphonia::default::get_codecs()
-                .make_audio_decoder(&params, &AudioDecoderOptions::default())
-                .map_err(|err| {
-                    decode_error(path, format!("failed to create MP3 decoder: {err}"))
-                })?;
+            let mut decoder = make_audio_decoder(&audio_track.params).map_err(|err| {
+                decode_error(path, format!("failed to create MP3 decoder: {err}"))
+            })?;
+            let mut audio_frame = DemuxAudioBuffer::new();
             let mut frame = Vec::new();
             loop {
                 if cancelled.load(Ordering::Acquire) {
@@ -1039,15 +1011,79 @@ where
                 if packet.track_id != track_id {
                     continue;
                 }
-                let audio_frame = decoder
-                    .decode(&packet)
+                decoder
+                    .decode_packet(&packet.data, &mut audio_frame)
                     .map_err(|err| decode_error(path, format!("MP3 decode failed: {err}")))?;
+                if (audio_frame.sample_rate != 0
+                    && last_rate != 0
+                    && audio_frame.sample_rate != last_rate)
+                    || (audio_frame.channels != 0
+                        && last_channels != 0
+                        && audio_frame.channels != last_channels)
+                {
+                    return Err(decode_error(
+                        path,
+                        format!(
+                            "MP3 decoded format changed mid-stream: {} Hz/{} ch",
+                            audio_frame.sample_rate, audio_frame.channels
+                        ),
+                    ));
+                }
                 let count = audio_frame.samples_interleaved();
+                if count > MP3_FRAME_SAMPLE_CAP {
+                    return Err(decode_error(
+                        path,
+                        format!("MP3 frame of {count} samples exceeds the allocation cap"),
+                    ));
+                }
+                if count > 0 {
+                    if frame.len() < count {
+                        frame.resize(count, 0.0_f32);
+                    }
+                    if let Some(slot) = frame.get_mut(..count) {
+                        audio_frame.copy_to_f32(slot);
+                        chunk.extend_from_slice(&slot[..count]);
+                    }
+                    emit_ready(
+                        &mut chunk,
+                        &mut cursor,
+                        last_rate,
+                        last_channels,
+                        &mut on_chunk,
+                    )?;
+                }
+            }
+            decoder
+                .flush(&mut audio_frame)
+                .map_err(|err| decode_error(path, format!("MP3 flush failed: {err}")))?;
+            if (audio_frame.sample_rate != 0
+                && last_rate != 0
+                && audio_frame.sample_rate != last_rate)
+                || (audio_frame.channels != 0
+                    && last_channels != 0
+                    && audio_frame.channels != last_channels)
+            {
+                return Err(decode_error(
+                    path,
+                    format!(
+                        "MP3 decoded format changed mid-stream: {} Hz/{} ch",
+                        audio_frame.sample_rate, audio_frame.channels
+                    ),
+                ));
+            }
+            let count = audio_frame.samples_interleaved();
+            if count > MP3_FRAME_SAMPLE_CAP {
+                return Err(decode_error(
+                    path,
+                    format!("MP3 frame of {count} samples exceeds the allocation cap"),
+                ));
+            }
+            if count > 0 {
                 if frame.len() < count {
                     frame.resize(count, 0.0_f32);
                 }
                 if let Some(slot) = frame.get_mut(..count) {
-                    audio_frame.copy_to_slice_interleaved(&mut *slot);
+                    audio_frame.copy_to_f32(slot);
                     chunk.extend_from_slice(&slot[..count]);
                 }
                 emit_ready(
@@ -1064,34 +1100,21 @@ where
                 .map_err(|reason| decode_error(path, format!("invalid Vorbis header: {reason}")))?;
             let (ident_channels, ident_rate, _, _) = vorbis_ident_info(ident)
                 .map_err(|reason| decode_error(path, format!("invalid Vorbis header: {reason}")))?;
-            let mut params = AudioCodecParameters::new();
-            params
-                .for_codec(CODEC_ID_VORBIS)
-                .with_sample_rate(ident_rate)
-                .with_extra_data(track.config.clone().into_boxed_slice());
-            // `gapless: true` (symphonia's default) silences the first packet,
-            // which is the Vorbis priming block.
-            let mut decoder = symphonia::default::get_codecs()
-                .make_audio_decoder(&params, &AudioDecoderOptions::default())
-                .map_err(|err| {
-                    decode_error(path, format!("failed to create Vorbis decoder: {err}"))
-                })?;
+            let mut decoder = VorbisDecoder::from_xiph_headers(&track.config).map_err(|err| {
+                decode_error(path, format!("failed to create Vorbis decoder: {err}"))
+            })?;
+            let mut audio_buf = DemuxAudioBuffer::new();
             let mut frame: Vec<f32> = Vec::new();
             for packet in ordered {
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let audio_buf = decoder
-                    .decode_ref(&PacketRef::new(
-                        0,
-                        Timestamp::ZERO,
-                        Duration::ZERO,
-                        &packet.data,
-                    ))
+                decoder
+                    .decode_packet(&packet.data, &mut audio_buf)
                     .map_err(|err| decode_error(path, format!("Vorbis decode failed: {err}")))?;
                 let count = audio_buf.samples_interleaved();
                 if count == 0 {
-                    // The gapless priming packet decodes to an empty buffer.
+                    // The priming packet produces an empty buffer.
                     continue;
                 }
                 if count > VORBIS_FRAME_SAMPLE_CAP {
@@ -1104,7 +1127,7 @@ where
                     frame.resize(count, 0.0_f32);
                 }
                 if let Some(slot) = frame.get_mut(..count) {
-                    audio_buf.copy_to_slice_interleaved(&mut *slot);
+                    audio_buf.copy_to_f32(slot);
                     chunk.extend_from_slice(&slot[..count]);
                 }
                 last_rate = ident_rate;
@@ -1136,29 +1159,17 @@ where
             };
             let (flac_channels, flac_rate, _) =
                 parse_flac_streaminfo(&streaminfo).map_err(|reason| decode_error(path, reason))?;
-            let mut params = AudioCodecParameters::new();
-            params.for_codec(CODEC_ID_FLAC).with_sample_rate(flac_rate);
-            // The decoder amends channels/bit depth from STREAMINFO itself.
-            // `symphonia-bundle-flac` reads the raw 34-byte STREAMINFO directly,
-            // so pass only the validated body, never the whole metadata chain.
-            params.with_extra_data(streaminfo.to_vec().into_boxed_slice());
-            let mut decoder = symphonia::default::get_codecs()
-                .make_audio_decoder(&params, &AudioDecoderOptions::default())
-                .map_err(|err| {
-                    decode_error(path, format!("failed to create FLAC decoder: {err}"))
-                })?;
+            let mut decoder = FlacDecoder::new(&streaminfo).map_err(|err| {
+                decode_error(path, format!("failed to create FLAC decoder: {err}"))
+            })?;
+            let mut audio_buf = DemuxAudioBuffer::new();
             let mut frame: Vec<f32> = Vec::new();
             for packet in ordered {
                 if cancelled.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let audio_buf = decoder
-                    .decode_ref(&PacketRef::new(
-                        0,
-                        Timestamp::ZERO,
-                        Duration::ZERO,
-                        &packet.data,
-                    ))
+                decoder
+                    .decode_packet(&packet.data, &mut audio_buf)
                     .map_err(|err| decode_error(path, format!("FLAC decode failed: {err}")))?;
                 let count = audio_buf.samples_interleaved();
                 if count > FLAC_FRAME_SAMPLE_CAP {
@@ -1171,7 +1182,7 @@ where
                     frame.resize(count, 0.0_f32);
                 }
                 if let Some(slot) = frame.get_mut(..count) {
-                    audio_buf.copy_to_slice_interleaved(&mut *slot);
+                    audio_buf.copy_to_f32(slot);
                     chunk.extend_from_slice(&slot[..count]);
                 }
                 last_rate = flac_rate;

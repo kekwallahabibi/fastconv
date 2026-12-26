@@ -11,19 +11,10 @@ use fastconv_domain::{
     AudioTargetCodec, DomainError, HardwareBackend, PathRole, PcmWavLayout, VideoAudioContainer,
     VideoCodec, VideoContainerFormat, VideoStreamInfo, VideoStreamKind, fnv1a64,
 };
-use symphonia::core::audio::sample::SampleFormat as SymphoniaSampleFormat;
-use symphonia::core::codecs::audio::{
-    AudioDecoderOptions,
-    well_known::{
-        CODEC_ID_ALAC, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE,
-        CODEC_ID_PCM_F64LE,
-    },
+use fc_audio_demux::{
+    AudioCodec as DemuxAudioCodec, AudioSampleFormat as DemuxSampleFormat, make_audio_decoder,
+    open_with_extension,
 };
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::TrackType;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
 
 use crate::{
     ProbeError, canonical_or_parent,
@@ -784,7 +775,14 @@ fn probe_adts_aac(path: &Path, mut file: File) -> Result<AudioStreamInfo, ProbeE
             "AAC frame length is shorter than its header",
         ));
     }
-    let channels = NonZeroU16::new(header.channels)
+    if header.channels > 7 {
+        return Err(invalid_audio(path, "reserved AAC channel configuration"));
+    }
+    let mapped_channels = match header.channels {
+        7 => 8,
+        n => n,
+    };
+    let channels = NonZeroU16::new(mapped_channels)
         .ok_or_else(|| invalid_audio(path, "AAC channel count must not be zero"))?;
     let sample_rate = NonZeroU32::new(header.sample_rate)
         .ok_or_else(|| invalid_audio(path, "AAC sample rate must not be zero"))?;
@@ -926,78 +924,54 @@ fn probe_pcm_wav_layout(file: &mut File) -> Option<PcmWavLayout> {
     .ok()
 }
 
-fn probe_symphonia(
+fn probe_audio_demux(
     path: &Path,
     format: AudioInputFormat,
     file: File,
 ) -> Result<(AudioInputFormat, AudioStreamInfo), ProbeError> {
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    hint.with_extension(format.extension());
-    let probed = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
+    let probed = open_with_extension(file, Some(format.extension()))
         .map_err(|err| invalid_audio(path, format!("failed to read audio headers: {err}")))?;
     let track = probed
-        .default_track(TrackType::Audio)
+        .default_audio_track()
         .ok_or_else(|| invalid_audio(path, "no audio track found"))?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| invalid_audio(path, "audio track has no codec parameters"))?;
-    symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
+    let params = &track.params;
+    make_audio_decoder(params)
         .map_err(|err| invalid_audio(path, format!("unsupported audio codec: {err}")))?;
-    let detected_format = if format == AudioInputFormat::M4a && params.codec == CODEC_ID_ALAC {
-        AudioInputFormat::Alac
-    } else {
-        format
-    };
+    let detected_format =
+        if format == AudioInputFormat::M4a && params.codec == DemuxAudioCodec::Alac {
+            AudioInputFormat::Alac
+        } else {
+            format
+        };
     let channels = params
         .channels
-        .as_ref()
-        .and_then(|c| NonZeroU16::new(u16::try_from(c.count()).unwrap_or(u16::MAX)))
+        .and_then(NonZeroU16::new)
         .ok_or_else(|| invalid_audio(path, "audio channel count must not be zero"))?;
     let sample_rate = params
         .sample_rate
         .and_then(NonZeroU32::new)
         .ok_or_else(|| invalid_audio(path, "audio sample rate must not be zero"))?;
-    // Symphonia 0.6.1's RIFF demuxer leaves both `bits_per_sample` and
-    // `sample_format` unset for the plain IEEE-float WAV tag (0x0003) and for
-    // AIFF-C `fl32`; the codec id is the only reliable float signal there.
-    let float_codec = matches!(
-        params.codec,
-        CODEC_ID_PCM_F32LE | CODEC_ID_PCM_F32BE | CODEC_ID_PCM_F64LE | CODEC_ID_PCM_F64BE
-    );
-    let float_samples = matches!(
-        params.sample_format,
-        Some(SymphoniaSampleFormat::F32 | SymphoniaSampleFormat::F64)
-    );
+    let float_codec = params.codec.is_float();
+    let float_samples = params
+        .sample_format
+        .is_some_and(DemuxSampleFormat::is_float);
     let sample_format = if float_codec || float_samples {
         AudioSampleFormat::Float
     } else {
         AudioSampleFormat::Int
     };
-    let inferred_bits = if matches!(params.codec, CODEC_ID_PCM_F32LE | CODEC_ID_PCM_F32BE) {
-        Some(32)
-    } else if matches!(params.codec, CODEC_ID_PCM_F64LE | CODEC_ID_PCM_F64BE) {
-        Some(64)
-    } else {
-        match params.sample_format {
-            Some(SymphoniaSampleFormat::F32) => Some(32),
-            Some(SymphoniaSampleFormat::F64) => Some(64),
+    let inferred_bits = params
+        .codec
+        .implied_bits_per_sample()
+        .or(match params.sample_format {
+            Some(DemuxSampleFormat::F32) => Some(32),
+            Some(DemuxSampleFormat::F64) => Some(64),
             _ => None,
-        }
-    };
+        });
     let bits_per_sample = params
         .bits_per_sample
         .or(inferred_bits)
-        .and_then(|bits| NonZeroU16::new(u16::try_from(bits).unwrap_or(u16::MAX)));
+        .and_then(NonZeroU16::new);
     let stream = AudioStreamInfo::with_sample_format(
         channels,
         sample_rate,
@@ -1068,7 +1042,7 @@ fn probe_audio_direct(
         AudioInputFormat::Wav => {
             // WAV headers are parsed exactly once. A canonical signed PCM file
             // yields both the validated layout and its stream metadata from the
-            // same parse; anything else falls back to symphonia on the same
+            // same parse; anything else falls back to fc-audio-demux on the same
             // handle, which stays open and is rewound first.
             let mut wav_file = file;
             if let Some(layout) = probe_pcm_wav_layout(&mut wav_file) {
@@ -1087,10 +1061,10 @@ fn probe_audio_direct(
                         path: path.to_path_buf(),
                         source,
                     })?;
-                probe_symphonia(path, format, wav_file)?
+                probe_audio_demux(path, format, wav_file)?
             }
         }
-        _ => probe_symphonia(path, format, file)?,
+        _ => probe_audio_demux(path, format, file)?,
     };
 
     Ok(ProbedAudio {
@@ -1195,7 +1169,7 @@ fn probe_video_audio_track(
     })?;
     let probed_video = probe_video_opened(path, probe_file, file_len)?;
     // `try_clone` shares the file offset; restore it for the audio-only path
-    // below, which hands this same handle to Symphonia.
+    // below, which hands this same handle to fc-audio-demux.
     file.seek(SeekFrom::Start(0))
         .map_err(|source| ProbeError::Io {
             path: path.to_path_buf(),
@@ -1232,9 +1206,9 @@ fn probe_video_audio_track(
     // `fastconv`'s own audio-only .m4a files use the generic `isom` brand, so
     // they are not claimed by `detect_audio_magic`. When the container has no
     // video track and exactly one audio track, keep them on the same fast
-    // Symphonia path as `ftypM4A` files so ALAC/AAC still probe as audio. Do
+    // fc-audio-demux path as `ftypM4A` files so ALAC/AAC still probe as audio. Do
     // this before codec validation: `fc-containr` reports ALAC in an audio-only
-    // ISOBMFF file as an unknown sample entry, while Symphonia decodes it.
+    // ISOBMFF file as an unknown sample entry, while fc-audio-demux decodes it.
     let has_video_track = probed_video
         .streams
         .iter()
@@ -1249,7 +1223,7 @@ fn probe_video_audio_track(
                 path: path.to_path_buf(),
                 source,
             })?;
-        let (format, stream) = probe_symphonia(path, AudioInputFormat::M4a, file)?;
+        let (format, stream) = probe_audio_demux(path, AudioInputFormat::M4a, file)?;
         return Ok(ProbedAudio {
             path: path.to_path_buf(),
             format,
@@ -2446,12 +2420,15 @@ mod tests {
         truncated.truncate(truncated.len() - 2);
         let path = dir.join("truncated.wav");
         fs::write(&path, &truncated).map_err(|err| err.to_string())?;
-        assert_eq!(
-            probe_audio(&path)
-                .map_err(|err| err.to_string())?
-                .stream
-                .pcm_wav_layout(),
-            None
+        // The generic demuxer now rejects a declared payload extending past
+        // EOF instead of silently clamping to the shorter file, so probing
+        // fails outright rather than handing the pipeline a short decode.
+        let probe_err = probe_audio(&path)
+            .err()
+            .ok_or("truncated WAV unexpectedly probed")?;
+        assert!(
+            probe_err.to_string().contains("extends past EOF"),
+            "unexpected probe error: {probe_err}"
         );
 
         let _ = fs::remove_dir_all(&dir);

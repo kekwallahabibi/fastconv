@@ -11,13 +11,7 @@ use crate::json::{FromJson, JsonValue, JsonValueAccess as _, ToJson};
 use fastconv_domain::{
     BenchmarkMetrics, BenchmarkSample, HostHardware, MediaKind, PeakMemory, WorkloadUnit,
 };
-use symphonia::core::codecs::audio::AudioDecoderOptions;
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::formats::TrackType;
-use symphonia::core::formats::probe::Hint;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
+use fc_audio_demux::{AudioBuffer, AudioCodec, make_audio_decoder, open_with_extension};
 
 use crate::bench::format_baseline_table;
 use crate::fixtures::{self, VIDEO_FPS, audio_batch_inputs, audio_wav_path, video_mp4_path};
@@ -493,7 +487,7 @@ pub fn run(root: &Path) -> Result<(), String> {
             entry.duration_secs
         );
     }
-    println!("Audio content checks (native Symphonia decode):");
+    println!("Audio content checks (native fc-audio-demux decode):");
     for check in &content_checks {
         println!(
             "  [{}] {:<28} {}",
@@ -529,38 +523,25 @@ pub fn run(root: &Path) -> Result<(), String> {
 fn decode_i16(path: &Path) -> Result<Vec<i16>, String> {
     let file =
         File::open(path).map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let mut reader = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
+    let ext = path.extension().and_then(|e| e.to_str());
+    let mut reader = open_with_extension(file, ext)
         .map_err(|err| format!("failed to probe '{}': {err}", path.display()))?;
     let track = reader
-        .default_track(TrackType::Audio)
-        .ok_or_else(|| format!("no audio track in '{}'", path.display()))?;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| format!("no audio params in '{}'", path.display()))?
+        .default_audio_track()
+        .ok_or_else(|| format!("no audio track in '{}'", path.display()))?
         .clone();
     let track_id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+    let is_vorbis = track.params.codec == AudioCodec::Vorbis;
+    let channels = usize::from(track.params.channels.unwrap_or(0));
+    let total_frames = track.num_frames;
+    let mut decoder = make_audio_decoder(&track.params)
         .map_err(|err| format!("failed to create decoder for '{}': {err}", path.display()))?;
     let mut samples = Vec::new();
+    let mut frame = AudioBuffer::new();
     loop {
         let packet = match reader.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
-            Err(SymphoniaError::DecodeError(_)) => continue,
             Err(err) => {
                 return Err(format!(
                     "failed to read packet from '{}': {err}",
@@ -571,17 +552,40 @@ fn decode_i16(path: &Path) -> Result<Vec<i16>, String> {
         if packet.track_id != track_id {
             continue;
         }
-        let frame = match decoder.decode(&packet) {
-            Ok(frame) => frame,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(err) => return Err(format!("failed to decode '{}': {err}", path.display())),
-        };
-        let start = samples.len();
+        decoder
+            .decode_packet(&packet.data, &mut frame)
+            .map_err(|err| format!("failed to decode '{}': {err}", path.display()))?;
         let count = frame.samples_interleaved();
+        if count > 0 {
+            let start = samples.len();
+            samples
+                .try_reserve(count)
+                .map_err(|_| format!("failed to reserve decoded PCM for '{}'", path.display()))?;
+            samples.resize(start.saturating_add(count), 0);
+            if let Some(slot) = samples.get_mut(start..start.saturating_add(count)) {
+                frame.copy_to_i16(slot);
+            }
+        }
+    }
+    decoder
+        .flush(&mut frame)
+        .map_err(|err| format!("failed to flush '{}': {err}", path.display()))?;
+    let count = frame.samples_interleaved();
+    if count > 0 {
+        let start = samples.len();
+        samples
+            .try_reserve(count)
+            .map_err(|_| format!("failed to reserve decoded PCM for '{}'", path.display()))?;
         samples.resize(start.saturating_add(count), 0);
         if let Some(slot) = samples.get_mut(start..start.saturating_add(count)) {
-            frame.copy_to_slice_interleaved(slot);
+            frame.copy_to_i16(slot);
         }
+    }
+    if is_vorbis
+        && let Some(frames) = total_frames
+        && let Ok(limit) = usize::try_from(frames.saturating_mul(channels as u64))
+    {
+        samples.truncate(limit);
     }
     if samples.is_empty() {
         return Err(format!(
@@ -747,7 +751,7 @@ fn check_batch_samples(source: &Path, output: &Path, label: &str) -> Result<Cont
         extension.as_str(),
         "wav" | "wave" | "flac" | "aiff" | "aif" | "aifc"
     ) || label.starts_with("alac");
-    // FFmpeg handles decoder priming for lossy containers; Symphonia is the bit-exact reference
+    // FFmpeg handles decoder priming for lossy containers; fc-audio-demux is the in-tree reference
     // for the lossless inputs (including our own ALAC muxer).
     let source_samples = if lossless {
         decode_i16(source)?

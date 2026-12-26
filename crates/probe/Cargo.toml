@@ -21,8 +21,8 @@ img-heic = ["dep:heifer"]
 # heifer's encoder. Presets stay decode-only; `all-codecs` opts in so standalone
 # `-p fastconv-probe` runs the same fixtures as a full workspace build.
 img-heic-enc = ["img-heic", "heifer/encoder"]
-audio-aiff = ["symphonia/aiff"]
-audio-alac = ["symphonia/alac"]
+audio-aiff = ["fc-audio-demux/aiff"]
+audio-alac = ["fc-audio-demux/alac"]
 container-avi = []
 container-mpegts = []
 
@@ -56,7 +56,7 @@ fc-avif-parse = { workspace = true, optional = true }
 fc-opus.workspace = true
 fc-png.workspace = true
 fc-aac.workspace = true
-symphonia.workspace = true
+fc-audio-demux.workspace = true
 fastconv-domain.workspace = true
 jxl = { workspace = true, optional = true }
 fc-tiff = { workspace = true, optional = true }
