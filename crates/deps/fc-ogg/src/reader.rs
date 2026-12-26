@@ -221,6 +221,17 @@ struct StreamState {
     next_sequence: Option<u32>,
 }
 
+/// Result of reading one packet for a selected logical bitstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamRead {
+    /// Next packet belonging to the selected stream.
+    Packet(Packet),
+    /// The selected stream closed with an EOS page (including zero-segment EOS).
+    EndOfStream,
+    /// Physical EOF was reached before any EOS page for the selected stream.
+    UnexpectedEof,
+}
+
 /// Streaming Ogg packet reader over any [`Read`] source.
 pub struct PacketReader<R: Read> {
     input: ByteInput<R>,
@@ -228,10 +239,8 @@ pub struct PacketReader<R: Read> {
     queue: VecDeque<Packet>,
     /// Per-serial reassembly state, dropped when a stream ends.
     streams: HashMap<u32, StreamState>,
-    /// Serials that have closed via a valid EOS page and not yet been queried
-    /// via [`Self::take_eos`], covering zero-segment EOS pages that emit no
-    /// packet. Bounded to [`MAX_STREAMS`] entries.
-    ended_streams: VecDeque<u32>,
+    /// Serial closed by the most recently parsed EOS page, if any.
+    last_page_eos_serial: Option<u32>,
     /// Bytes held across every pending packet buffer.
     pending_total: usize,
 }
@@ -243,29 +252,33 @@ impl<R: Read> PacketReader<R> {
             input: ByteInput::new(reader),
             queue: VecDeque::new(),
             streams: HashMap::new(),
-            ended_streams: VecDeque::new(),
+            last_page_eos_serial: None,
             pending_total: 0,
         }
     }
 
-    /// Consumes and returns whether `serial` reached a valid EOS page since
-    /// the last query. Covers zero-segment EOS pages that emit no packet.
-    #[must_use]
-    pub fn take_eos(&mut self, serial: u32) -> bool {
-        if let Some(pos) = self.ended_streams.iter().position(|&s| s == serial) {
-            self.ended_streams.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn record_eos(&mut self, serial: u32) {
-        if !self.ended_streams.contains(&serial) {
-            if self.ended_streams.len() >= MAX_STREAMS {
-                self.ended_streams.pop_front();
+    /// Reads the next packet belonging to `serial`, stopping immediately on a
+    /// zero-segment EOS page for `serial` without scanning past it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the same page-validation and IO errors as [`Self::read_packet`].
+    pub fn read_stream_packet(&mut self, serial: u32) -> io::Result<StreamRead> {
+        loop {
+            while let Some(packet) = self.queue.pop_front() {
+                if packet.stream_serial() == serial {
+                    return Ok(StreamRead::Packet(packet));
+                }
             }
-            self.ended_streams.push_back(serial);
+            if !self.read_page()? {
+                if self.streams.values().any(|stream| stream.assembling) {
+                    return Err(invalid("Ogg stream ended in the middle of a packet"));
+                }
+                return Ok(StreamRead::UnexpectedEof);
+            }
+            if self.last_page_eos_serial == Some(serial) && self.queue.is_empty() {
+                return Ok(StreamRead::EndOfStream);
+            }
         }
     }
 
@@ -294,6 +307,7 @@ impl<R: Read> PacketReader<R> {
     /// Reads and validates one page, queuing the packets it completes.
     /// Returns `false` if the input ended before the next capture pattern.
     fn read_page(&mut self) -> io::Result<bool> {
+        self.last_page_eos_serial = None;
         if !self.input.scan_for_magic()? {
             return Ok(false);
         }
@@ -390,10 +404,10 @@ impl<R: Read> PacketReader<R> {
 
         if eos {
             // A finished stream frees its state; a later BOS page with the
-            // same serial starts a chained link. Record EOS so callers can
-            // distinguish a zero-segment EOS page from physical truncation.
+            // same serial starts a chained link. Record the page's serial so
+            // read_stream_packet can stop immediately on a zero-segment EOS.
             self.streams.remove(&serial);
-            self.record_eos(serial);
+            self.last_page_eos_serial = Some(serial);
         }
         Ok(true)
     }
@@ -728,16 +742,32 @@ mod tests {
     fn ogg_records_zero_segment_eos_page() -> io::Result<()> {
         let mut bytes = page(FLAG_BOS, 0, 9, 0, &[1], b"x");
         bytes.extend(page(FLAG_EOS, 480, 9, 1, &[], b""));
+        // Trailing corrupt OggS page must never be scanned after serial 9 EOS.
+        bytes.extend_from_slice(b"OggS\x00\x00bad-trailing-page");
         let mut reader = PacketReader::new(Cursor::new(bytes));
-        let pkt = reader
-            .read_packet()?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing packet"))?;
-        assert_eq!(pkt.data.as_slice(), b"x");
-        assert!(!pkt.last_in_stream());
-        assert!(!reader.take_eos(9));
-        assert!(reader.read_packet()?.is_none());
-        assert!(reader.take_eos(9));
-        assert!(!reader.take_eos(9));
+        assert!(matches!(
+            reader.read_stream_packet(9)?,
+            super::StreamRead::Packet(pkt) if pkt.data.as_slice() == b"x" && !pkt.last_in_stream()
+        ));
+        assert_eq!(
+            reader.read_stream_packet(9)?,
+            super::StreamRead::EndOfStream
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ogg_stream_packet_reports_unexpected_eof_without_eos() -> io::Result<()> {
+        let bytes = page(FLAG_BOS, 0, 9, 0, &[1], b"x");
+        let mut reader = PacketReader::new(Cursor::new(bytes));
+        assert!(matches!(
+            reader.read_stream_packet(9)?,
+            super::StreamRead::Packet(pkt) if pkt.data.as_slice() == b"x"
+        ));
+        assert_eq!(
+            reader.read_stream_packet(9)?,
+            super::StreamRead::UnexpectedEof
+        );
         Ok(())
     }
 }

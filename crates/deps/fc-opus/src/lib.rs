@@ -872,6 +872,8 @@ mod tests {
         let eos_crc = ogg_page_crc(&eos_page);
         eos_page[22..26].copy_from_slice(&eos_crc.to_le_bytes());
         bytes.extend_from_slice(&eos_page);
+        // Trailing corrupt OggS page after EOS must not be read.
+        bytes.extend_from_slice(b"OggS\x00\x00corrupt-trailing");
 
         let mut reader = OggOpusReader::new(Cursor::new(bytes))?;
         let mut count = 0_usize;
