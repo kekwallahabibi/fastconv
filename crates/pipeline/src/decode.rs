@@ -5,15 +5,15 @@ use std::path::Path;
 
 use fastconv_domain::{ImageBatchItem, ImageDimensions, ImageInputFormat};
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
+#[cfg(feature = "img-jxl")]
+use fc_jxl_dec::api::{
+    Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
+    JxlPixelFormat,
+};
 #[cfg(feature = "img-tiff")]
 use fc_tiff::decoder::Decoder as TiffDecoder;
 #[cfg(feature = "img-tiff")]
 use fc_tiff::tags::Tag;
-#[cfg(feature = "img-jxl")]
-use jxl::api::{
-    Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
-    JxlPixelFormat,
-};
 
 use crate::PipelineError;
 #[cfg(feature = "img-avif-dec")]
@@ -1492,7 +1492,7 @@ fn decode_jxl_slice_into(
 ) -> Result<DecodedFrameMeta, PipelineError> {
     let mut options = JxlDecoderOptions::default();
     options.sample_limit = Some(512 * 1024 * 1024);
-    options.alpha_mode = jxl::api::AlphaMode::Unpremultiplied;
+    options.alpha_mode = fc_jxl_dec::api::AlphaMode::Unpremultiplied;
     let mut decoder = JxlDecoder::new(options);
 
     let mut input = file_bytes;
@@ -1544,7 +1544,7 @@ fn decode_jxl_slice_into(
                 let has_alpha = info
                     .extra_channels
                     .iter()
-                    .any(|channel| channel.ec_type == jxl::api::ExtraChannel::Alpha)
+                    .any(|channel| channel.ec_type == fc_jxl_dec::api::ExtraChannel::Alpha)
                     || decoder
                         .current_pixel_format()
                         .is_some_and(|format| format.color_type.has_alpha());

@@ -32,6 +32,7 @@ members = [
     "crates/deps/fc-mp3",
     "crates/deps/fc-audio-demux",
     "crates/deps/fc-containr",
+    "crates/deps/fc-jxl-dec",
     "xtask",
 ]
 
@@ -59,6 +60,8 @@ fc-jpeg-dec = { path = "crates/deps/fc-jpeg-dec" }
 fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 fc-yuv = { path = "crates/deps/fc-yuv" }
 fc-alac = { path = "crates/deps/fc-alac" }
+fc-jxl-dec = { path = "crates/deps/fc-jxl-dec" }
+flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
 # default feature (`heifer-av1-dec`) out of the dependency tree.
@@ -67,9 +70,7 @@ fc-alac = { path = "crates/deps/fc-alac" }
 heifer = { version = "0.10.2", default-features = false }
 fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
 fc-mp3 = { path = "crates/deps/fc-mp3" }
-# JPEG XL decode is the pure-Rust `jxl` (jxl-rs) port; encode is the pure-Rust
-# Decode keeps AVX2/SSE4.2/NEON at full speed; drop unused AVX-512/WASM SIMD.
-jxl = { version = "0.8.0", default-features = false, features = ["avx", "sse42", "neon"] }
+# JPEG XL decode is the in-tree `fc-jxl-dec` crate (see workspace deps above).
 # `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
 # LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
 # `std` + `parallel` are all the animation path needs.
@@ -169,7 +170,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-audio-demux]
 opt-level = 3
-[profile.release-mobile.package.jxl]
+[profile.release-mobile.package.fc-jxl-dec]
 opt-level = 3
 [profile.release-mobile.package.jxl-encoder]
 opt-level = 3
@@ -250,7 +251,7 @@ opt-level = 3
 [profile.dev.package.fc-jpeg-enc]
 opt-level = 3
 
-[profile.dev.package.jxl]
+[profile.dev.package.fc-jxl-dec]
 opt-level = 3
 
 [profile.dev.package.jxl-encoder]

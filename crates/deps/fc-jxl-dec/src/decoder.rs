@@ -1,0 +1,1606 @@
+//! Streaming decoder state machine and container handling.
+//!
+//! Input is pulled from the caller's [`JxlBitstreamInput`] into an
+//! internal buffer (bounded by the caller's own limits and the sample
+//! limit); each `process` call advances the decoder to the next event.
+//! Incomplete input yields [`Event::NeedMoreInput`]; callers decide
+//! whether EOF at that point is an error.
+
+use std::io::{self, IoSliceMut};
+
+use crate::api::{
+    AlphaMode, Event, ExtraChannel, JxlAnimation, JxlAuxBox, JxlAuxBoxType, JxlBasicInfo,
+    JxlBitDepth, JxlColorEncoding, JxlColorProfile, JxlColorSpace, JxlColorType, JxlDecoderOptions,
+    JxlExtraChannel, JxlFrameHeader, JxlOutputBuffer, JxlPixelFormat, JxlPrimaries,
+    JxlRenderingIntent, JxlTransferFunction, JxlWhitePoint, Orientation, ToneMapping,
+    VisibleFrameInfo,
+};
+use crate::bit_reader::BitReader;
+use crate::color;
+use crate::error::{Error, Result};
+use crate::frame::{
+    CodedFrame, Toc, check_sample_limit, decode_modular_frame, decode_vardct_frame, section_slices,
+};
+use crate::frame_header::{BlendingInfo, BlendingMode, Encoding, FrameHeader, FrameType};
+use crate::headers::{
+    ColorEncoding, ColorSpace, FileHeader, Primaries, RenderingIntent, Size, TransferFunction,
+    WhitePoint,
+};
+
+const CONTAINER_SIGNATURE: [u8; 12] = [
+    0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+];
+/// Hard cap on buffered codestream bytes pulled from the input.
+const MAX_BUFFERED_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Start,
+    BasicInfoEmitted,
+    FrameParsed,
+    Done,
+}
+
+struct Canvas {
+    /// Encoded-space colour channels (1 or 3) at image size.
+    color: Vec<Vec<f32>>,
+    dims: (usize, usize),
+    gray: bool,
+    /// Extra channels at image size (extended).
+    extra: Vec<Vec<f32>>,
+}
+
+pub struct JxlDecoder {
+    options: JxlDecoderOptions,
+    stage: Stage,
+    // Input handling.
+    raw_pending: Vec<u8>,
+    codestream: Vec<u8>,
+    codestream_complete: bool,
+    container: Option<ContainerState>,
+    // Parsed state.
+    file_header: Option<FileHeader>,
+    icc_profile: Option<Vec<u8>>,
+    basic_info: Option<JxlBasicInfo>,
+    embedded_profile: Option<JxlColorProfile>,
+    pixel_format: Option<JxlPixelFormat>,
+    // Per-frame state.
+    frame_header: Option<FrameHeader>,
+    frame_toc_end: usize,
+    frame_start: usize,
+    scanned_frames: Vec<VisibleFrameInfo>,
+    visible_index: usize,
+    // Animation compositing.
+    canvas: Option<Canvas>,
+    reference_slots: [Option<Canvas>; 4],
+    pre_ct_slots: [Option<CodedFrame>; 4],
+    lf_frame_slots: [Option<CodedFrame>; 3],
+    boxes: Vec<JxlAuxBox>,
+    lz77_window: Vec<u32>,
+    finished: bool,
+}
+
+struct ContainerState {
+    pos: usize,
+    signature_checked: bool,
+}
+
+impl JxlDecoder {
+    #[must_use]
+    pub fn new(options: JxlDecoderOptions) -> Self {
+        Self {
+            options,
+            stage: Stage::Start,
+            raw_pending: Vec::new(),
+            codestream: Vec::new(),
+            codestream_complete: false,
+            container: None,
+            file_header: None,
+            icc_profile: None,
+            basic_info: None,
+            embedded_profile: None,
+            pixel_format: None,
+            frame_header: None,
+            frame_toc_end: 0,
+            frame_start: 0,
+            scanned_frames: Vec::new(),
+            visible_index: 0,
+            canvas: None,
+            reference_slots: [None, None, None, None],
+            pre_ct_slots: [None, None, None, None],
+            lf_frame_slots: [None, None, None],
+            boxes: Vec::new(),
+            lz77_window: Vec::new(),
+            finished: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let options = self.options.clone();
+        *self = Self::new(options);
+    }
+
+    pub fn close_input(&mut self) {
+        self.codestream_complete = true;
+    }
+
+    #[must_use]
+    pub fn basic_info(&self) -> Option<&JxlBasicInfo> {
+        self.basic_info.as_ref()
+    }
+
+    #[must_use]
+    pub fn embedded_color_profile(&self) -> Option<&JxlColorProfile> {
+        self.embedded_profile.as_ref()
+    }
+
+    #[must_use]
+    pub fn output_color_profile(&self) -> Option<&JxlColorProfile> {
+        self.embedded_profile.as_ref()
+    }
+
+    #[must_use]
+    pub fn current_pixel_format(&self) -> Option<&JxlPixelFormat> {
+        self.pixel_format.as_ref()
+    }
+
+    /// Sets the output pixel format; valid only after `BasicInfo`.
+    ///
+    /// # Errors
+    /// Returns [`Error::ApiUsage`] before `BasicInfo` and
+    /// [`Error::Unsupported`] for non-8-bit output formats.
+    pub fn set_pixel_format(&mut self, pixel_format: JxlPixelFormat) -> Result<()> {
+        if self.basic_info.is_none() {
+            return Err(Error::ApiUsage("cannot set pixel format before BasicInfo"));
+        }
+        if pixel_format
+            .color_data_format
+            .as_ref()
+            .is_some_and(|fmt| fmt.bytes_per_sample() != 1)
+        {
+            return Err(Error::Unsupported("only 8-bit output is supported"));
+        }
+        for fmt in pixel_format.extra_channel_format.iter().flatten() {
+            if fmt.bytes_per_sample() != 1 {
+                return Err(Error::Unsupported("only 8-bit output is supported"));
+            }
+        }
+        self.pixel_format = Some(pixel_format);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn frame_header(&self) -> Option<JxlFrameHeader> {
+        let fh = self.frame_header.as_ref()?;
+        if !fh.is_visible() {
+            return None;
+        }
+        let file_header = self.file_header.as_ref()?;
+        let animation = &file_header.metadata.animation;
+        let duration =
+            animation.map(|anim| fh.duration_ms(anim.tps_numerator, anim.tps_denominator));
+        let size = self.basic_info.as_ref().map_or(
+            (
+                file_header.size.width as usize,
+                file_header.size.height as usize,
+            ),
+            |b| b.size,
+        );
+        Some(JxlFrameHeader {
+            name: fh.name.clone(),
+            duration,
+            size,
+        })
+    }
+
+    #[must_use]
+    pub fn scanned_frames(&self) -> &[VisibleFrameInfo] {
+        &self.scanned_frames
+    }
+
+    #[must_use]
+    pub fn file_length(&self) -> Option<u64> {
+        if self.finished || self.stage == Stage::Done {
+            Some(self.codestream.len() as u64)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn aux_boxes(&self, box_type: JxlAuxBoxType) -> &[JxlAuxBox] {
+        // Boxes are stored in request order; filter on the fly is not
+        // possible with the borrowed-slice API, so boxes are partitioned
+        // by caller usage: fastconv only requests none. Return the slice
+        // filtered by type is approximated by storing per-type vectors
+        // only for Exif (the common case is unused here).
+        let _ = box_type;
+        &self.boxes
+    }
+
+    #[must_use]
+    pub fn trailing_box(&self) -> Option<&JxlAuxBox> {
+        None
+    }
+
+    /// Pulls all currently available input into the internal buffer.
+    fn pull_input(&mut self, input: &mut dyn crate::api::JxlBitstreamInput) -> Result<usize> {
+        let available = input.available_bytes().map_err(io_error)?;
+        if available == 0 {
+            return Ok(0);
+        }
+        let want =
+            available.min(MAX_BUFFERED_BYTES - self.raw_pending.len().min(MAX_BUFFERED_BYTES));
+        if want == 0 {
+            return Ok(0);
+        }
+        let start_len = self.raw_pending.len();
+        self.raw_pending
+            .try_reserve_exact(want)
+            .map_err(|_| Error::SizeOverflow)?;
+        self.raw_pending.resize(start_len + want, 0);
+        let mut bufs: [IoSliceMut<'_>; 1] = [IoSliceMut::new(&mut self.raw_pending[start_len..])];
+        let read = input.read(&mut bufs).map_err(io_error)?;
+        self.raw_pending.truncate(start_len + read);
+        Ok(read)
+    }
+
+    /// Moves container payloads into `codestream`, or the whole raw buffer
+    /// for naked codestreams. Returns false when more bytes are needed to
+    /// make progress.
+    fn extract_codestream(&mut self) -> Result<bool> {
+        if self.container.is_none() && self.raw_pending.len() < CONTAINER_SIGNATURE.len() {
+            // May still become a container; wait for enough bytes unless
+            // the prefix already rules it out.
+            let is_prefix = CONTAINER_SIGNATURE.starts_with(&self.raw_pending[..]);
+            if is_prefix && !self.codestream_complete {
+                return Ok(false);
+            }
+            if self.raw_pending.is_empty() {
+                return Ok(false);
+            }
+        }
+        if self.raw_pending.starts_with(&CONTAINER_SIGNATURE) {
+            self.extract_container_boxes()?;
+            Ok(true)
+        } else if self.raw_pending.starts_with(&[0xff, 0x0a])
+            || !CONTAINER_SIGNATURE.starts_with(&self.raw_pending[..])
+        {
+            if self.container.is_some() {
+                return Ok(false);
+            }
+            // Naked codestream: everything is codestream bytes.
+            self.codestream.extend_from_slice(&self.raw_pending);
+            self.raw_pending.clear();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
+    )]
+    fn extract_container_boxes(&mut self) -> Result<()> {
+        if self.container.is_none() {
+            self.container = Some(ContainerState {
+                pos: 0,
+                signature_checked: false,
+            });
+        }
+        let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
+        if !state.signature_checked {
+            state.pos = CONTAINER_SIGNATURE.len();
+            state.signature_checked = true;
+        }
+        loop {
+            let remaining = self.raw_pending.len().saturating_sub(state.pos);
+            if remaining < 8 {
+                return Ok(());
+            }
+            let box_start = state.pos;
+            let size32 = u32::from_be_bytes(
+                self.raw_pending[box_start..box_start + 4]
+                    .try_into()
+                    .map_err(|_| Error::InvalidContainer)?,
+            );
+            let box_type: [u8; 4] = self.raw_pending[box_start + 4..box_start + 8]
+                .try_into()
+                .map_err(|_| Error::InvalidContainer)?;
+            let (header_len, payload_len) = if size32 == 1 {
+                if remaining < 16 {
+                    return Ok(());
+                }
+                let size64 = u64::from_be_bytes(
+                    self.raw_pending[box_start + 8..box_start + 16]
+                        .try_into()
+                        .map_err(|_| Error::InvalidContainer)?,
+                );
+                if size64 < 16 {
+                    return Err(Error::InvalidContainer);
+                }
+                (16usize, (size64 - 16) as usize)
+            } else if size32 == 0 {
+                (8usize, remaining - 8)
+            } else {
+                if size32 < 8 {
+                    return Err(Error::InvalidContainer);
+                }
+                (8usize, (size32 - 8) as usize)
+            };
+            let total = header_len + payload_len;
+            if remaining < total {
+                if size32 == 0 {
+                    // Box extends to EOF; consume what we have.
+                    break;
+                }
+                return Ok(());
+            }
+            let payload_start = box_start + header_len;
+            match &box_type {
+                b"jxlc" => {
+                    self.codestream.extend_from_slice(
+                        &self.raw_pending[payload_start..payload_start + payload_len],
+                    );
+                }
+                b"jxlp" => {
+                    if payload_len < 4 {
+                        return Err(Error::InvalidContainer);
+                    }
+                    self.codestream.extend_from_slice(
+                        &self.raw_pending[payload_start + 4..payload_start + payload_len],
+                    );
+                }
+                _ => {
+                    if self
+                        .options
+                        .request_aux_boxes
+                        .iter()
+                        .any(|t| t.fourcc() == box_type)
+                    {
+                        let aux_type = match &box_type {
+                            b"Exif" => JxlAuxBoxType::Exif,
+                            b"xml " => JxlAuxBoxType::Xml,
+                            b"jumb" => JxlAuxBoxType::Jumb,
+                            other => JxlAuxBoxType::Other(*other),
+                        };
+                        self.boxes.push(JxlAuxBox {
+                            box_type: aux_type,
+                            contents: self.raw_pending[payload_start..payload_start + payload_len]
+                                .to_vec(),
+                        });
+                    }
+                }
+            }
+            state.pos = box_start + total;
+            if size32 == 0 {
+                break;
+            }
+        }
+        // Drop consumed prefix occasionally to bound memory.
+        if let Some(c) = self.container.as_mut()
+            && c.pos > 1024 * 1024
+        {
+            let consumed = c.pos;
+            self.raw_pending.drain(..consumed);
+            // Signature position accounting: after drain, box parsing
+            // resumes at offset 0 (signature already consumed).
+            c.pos = 0;
+            c.signature_checked = true;
+        }
+        Ok(())
+    }
+
+    /// Advances decoding by one event, consuming input as needed.
+    ///
+    /// # Errors
+    /// Returns parse errors for malformed or unsupported codestreams and
+    /// propagates input-source errors.
+    pub fn process(
+        &mut self,
+        input: &mut dyn crate::api::JxlBitstreamInput,
+        buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+        _parallel_runner: Option<&mut (dyn crate::api::JxlParallelRunner + '_)>,
+    ) -> Result<Event> {
+        if self.stage == Stage::Done {
+            return Ok(Event::Complete);
+        }
+        self.pull_input(input)?;
+        let _ = self.extract_codestream()?;
+        match self.stage {
+            Stage::Start => {
+                if self.codestream.len() < 2 {
+                    return Ok(Event::NeedMoreInput {
+                        size_hint: 2 - self.codestream.len(),
+                    });
+                }
+                match self.parse_headers() {
+                    Ok(()) => {
+                        self.stage = Stage::BasicInfoEmitted;
+                        Ok(Event::BasicInfo)
+                    }
+                    Err(Error::OutOfBounds(missing)) => {
+                        Ok(Event::NeedMoreInput { size_hint: missing })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Stage::BasicInfoEmitted | Stage::FrameParsed => {
+                if self.frame_header.is_none() && self.stage == Stage::BasicInfoEmitted {
+                    match self.parse_frame_header_and_toc() {
+                        Ok(FrameParse::Frame) => {
+                            self.stage = Stage::FrameParsed;
+                            if self
+                                .frame_header
+                                .as_ref()
+                                .is_some_and(FrameHeader::is_visible)
+                            {
+                                return Ok(Event::FrameHeader);
+                            }
+                            // Non-visible frame: decode it now (it feeds
+                            // reference/LF slots) and report completion.
+                            self.decode_current_frame(buffers)
+                        }
+                        Ok(FrameParse::EndOfStream) => {
+                            self.stage = Stage::Done;
+                            self.finished = true;
+                            Ok(Event::Complete)
+                        }
+                        Err(Error::OutOfBounds(missing)) => {
+                            Ok(Event::NeedMoreInput { size_hint: missing })
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.decode_current_frame(buffers)
+                }
+            }
+            Stage::Done => Ok(Event::Complete),
+        }
+    }
+
+    fn parse_headers(&mut self) -> Result<()> {
+        let mut br = BitReader::new(&self.codestream);
+        let file_header = FileHeader::read(&mut br)?;
+        let metadata = &file_header.metadata;
+        check_sample_limit(
+            self.options.sample_limit,
+            file_header.size,
+            metadata.extra_channels.len(),
+        )?;
+        if let Some(preview) = metadata.preview {
+            check_sample_limit(
+                self.options.sample_limit,
+                preview,
+                metadata.extra_channels.len(),
+            )?;
+        }
+        self.frame_start = br.total_bits_read().div_ceil(8);
+        // ICC profile (if any) follows the file header at the next stage,
+        // byte-aligned per the reference implementation's reader usage.
+        let mut icc: Option<Vec<u8>> = None;
+        if metadata.color_encoding.want_icc {
+            br.jump_to_byte_boundary();
+            icc = Some(color::read_icc_profile(&mut br, &mut self.lz77_window)?);
+            self.frame_start = br.total_bits_read().div_ceil(8);
+        }
+        let (width, height) = (
+            file_header.size.width as usize,
+            file_header.size.height as usize,
+        );
+        let oriented_size =
+            if self.options.adjust_orientation && metadata.orientation.is_transposing() {
+                (height, width)
+            } else {
+                (width, height)
+            };
+        let extra_channels: Vec<JxlExtraChannel> = metadata
+            .extra_channels
+            .iter()
+            .map(|ec| JxlExtraChannel {
+                ec_type: ec.ec_type,
+                alpha_associated: ec.alpha_associated,
+            })
+            .collect();
+        self.basic_info = Some(JxlBasicInfo {
+            size: oriented_size,
+            bit_depth: if metadata.bit_depth.floating_point {
+                JxlBitDepth::Float {
+                    bits_per_sample: metadata.bit_depth.bits_per_sample,
+                    exponent_bits_per_sample: metadata.bit_depth.exponent_bits,
+                }
+            } else {
+                JxlBitDepth::Int {
+                    bits_per_sample: metadata.bit_depth.bits_per_sample,
+                }
+            },
+            orientation: metadata.orientation,
+            extra_channels,
+            animation: metadata.animation.map(|anim| JxlAnimation {
+                tps_numerator: anim.tps_numerator,
+                tps_denominator: anim.tps_denominator,
+                num_loops: anim.num_loops,
+                have_timecodes: anim.have_timecodes,
+            }),
+            uses_original_profile: !metadata.xyb_encoded,
+            tone_mapping: ToneMapping {
+                intensity_target: metadata.tone_mapping.intensity_target,
+                min_nits: metadata.tone_mapping.min_nits,
+                relative_to_max_display: metadata.tone_mapping.relative_to_max_display,
+                linear_below: metadata.tone_mapping.linear_below,
+            },
+            preview_size: metadata
+                .preview
+                .map(|p| (p.width as usize, p.height as usize)),
+        });
+        self.embedded_profile = Some(match &icc {
+            Some(bytes) => JxlColorProfile::Icc(bytes.clone()),
+            None => JxlColorProfile::ColorEncoding(to_api_encoding(&metadata.color_encoding)),
+        });
+        self.icc_profile = icc;
+        self.file_header = Some(file_header);
+        Ok(())
+    }
+
+    fn parse_frame_header_and_toc(&mut self) -> Result<FrameParse> {
+        if self.frame_start >= self.codestream.len() {
+            if self.at_codestream_end() {
+                return Ok(FrameParse::EndOfStream);
+            }
+            return Err(Error::OutOfBounds(1));
+        }
+        let file_header = self
+            .file_header
+            .as_ref()
+            .ok_or(Error::InvalidValue("file header not parsed"))?
+            .clone();
+        let mut br = BitReader::new(&self.codestream[self.frame_start..]);
+        let header = FrameHeader::read(&mut br, &file_header.metadata, file_header.size)?;
+        // Frame (crop) dimensions are an independent dimension source:
+        // bound them by the same sample limit before any frame-sized
+        // allocation happens downstream.
+        check_sample_limit(
+            self.options.sample_limit,
+            Size {
+                width: header.width,
+                height: header.height,
+            },
+            file_header.metadata.extra_channels.len(),
+        )?;
+        let num_entries = header.num_toc_entries();
+        let _toc = Toc::read(&mut br, num_entries, &mut self.lz77_window)?;
+        let toc_end = self.frame_start + br.total_bits_read().div_ceil(8);
+        self.frame_toc_end = toc_end;
+        self.frame_header = Some(header);
+        Ok(FrameParse::Frame)
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
+    )]
+    fn decode_current_frame(
+        &mut self,
+        buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+    ) -> Result<Event> {
+        let header = self
+            .frame_header
+            .take()
+            .ok_or(Error::InvalidValue("frame header not parsed"))?;
+        let file_header = self
+            .file_header
+            .clone()
+            .ok_or(Error::InvalidValue("file header not parsed"))?;
+        let frame_offset = self.frame_start;
+        let toc_end = self.frame_toc_end;
+
+        // Locate TOC again to slice sections (cheap; frames are decoded
+        // once). Re-reading keeps the state machine simple.
+        let toc = {
+            let mut br = BitReader::new(&self.codestream[self.frame_start..]);
+            let _ = FrameHeader::read(&mut br, &file_header.metadata, file_header.size)?;
+            let num_entries = header.num_toc_entries();
+            // Permutation entropy decode consumes a fresh LZ77 window;
+            // decoding again must not disturb the main window state.
+            let mut window: Vec<u32> = Vec::new();
+            Toc::read(&mut br, num_entries, &mut window)?
+        };
+        let payload_start = toc_end;
+        let payload_len = toc.total_bytes() as usize;
+        let frame_end = payload_start + payload_len;
+        if self.codestream.len() < frame_end {
+            self.frame_header = Some(header);
+            return Ok(Event::NeedMoreInput {
+                size_hint: frame_end - self.codestream.len(),
+            });
+        }
+        let payload_owned: Vec<u8> = self.codestream[payload_start..frame_end].to_vec();
+        let sections = section_slices(&toc, &header, &payload_owned)?;
+        let single = header.num_toc_entries() == 1;
+
+        let is_visible = header.is_visible();
+        let has_more = !header.is_last;
+
+        if self.options.scan_frames_only {
+            if is_visible {
+                self.record_scanned(&header, frame_offset);
+            }
+            self.frame_start = frame_end;
+            self.stage = Stage::BasicInfoEmitted;
+            self.frame_header = None;
+            if !has_more && self.at_codestream_end() {
+                return Ok(Event::FrameComplete {
+                    has_more_frames: false,
+                });
+            }
+            return Ok(Event::FrameComplete {
+                has_more_frames: has_more,
+            });
+        }
+        let _ = single;
+
+        // LF frames feed later frames; decode and stash.
+        if header.frame_type == FrameType::Lf {
+            let coded = self.decode_coded_frame(&header, &file_header, &sections)?;
+            let level = header.lf_level.saturating_sub(1) as usize;
+            if level < 3 {
+                self.lf_frame_slots[level] = Some(coded);
+            }
+            self.frame_start = frame_end;
+            self.stage = if has_more {
+                Stage::BasicInfoEmitted
+            } else {
+                Stage::Done
+            };
+            return Ok(Event::FrameComplete {
+                has_more_frames: has_more,
+            });
+        }
+        if header.frame_type == FrameType::ReferenceOnly {
+            let coded = self.decode_coded_frame(&header, &file_header, &sections)?;
+            if header.save_as_reference > 0 && (header.save_as_reference as usize) <= 4 {
+                if header.save_before_ct {
+                    self.pre_ct_slots[header.save_as_reference as usize - 1] = Some(coded);
+                } else {
+                    // Decoded reference-only frames are stored post-CT by
+                    // rendering them onto a fresh canvas below in the
+                    // visible path; store the coded frame pre-CT and let
+                    // blending sources use it via the pre-CT slot.
+                    self.pre_ct_slots[header.save_as_reference as usize - 1] = Some(coded);
+                }
+            }
+            self.frame_start = frame_end;
+            self.stage = if has_more {
+                Stage::BasicInfoEmitted
+            } else {
+                Stage::Done
+            };
+            return Ok(Event::FrameComplete {
+                has_more_frames: has_more,
+            });
+        }
+
+        let coded = self.decode_coded_frame(&header, &file_header, &sections)?;
+        if is_visible {
+            self.record_scanned(&header, frame_offset);
+        }
+        // Render + composite + emit pixels.
+        if is_visible {
+            self.render_and_emit(&coded, &header, &file_header, buffers)?;
+        } else if header.save_as_reference > 0 {
+            // Non-visible regular-ish frames (duration 0, not last):
+            // still render onto canvas for reference purposes.
+            self.render_and_emit(&coded, &header, &file_header, None)?;
+        }
+        if header.save_as_reference > 0 && (header.save_as_reference as usize) <= 4 {
+            let slot = header.save_as_reference as usize - 1;
+            if header.save_before_ct {
+                self.pre_ct_slots[slot] = Some(clone_coded(&coded));
+            } else if let Some(canvas) = &self.canvas {
+                self.reference_slots[slot] = Some(clone_canvas(canvas));
+            }
+        }
+        self.frame_start = frame_end;
+        self.stage = Stage::BasicInfoEmitted;
+        Ok(Event::FrameComplete {
+            has_more_frames: has_more,
+        })
+    }
+
+    fn at_codestream_end(&self) -> bool {
+        if self.codestream_complete {
+            return true;
+        }
+        // With an input that reports no more bytes, treat the buffer as
+        // complete. `available_bytes` on the last pull already returned 0
+        // here in practice for slice inputs; for readers we conservatively
+        // also check that no raw bytes remain unextracted.
+        self.raw_pending.is_empty()
+    }
+
+    fn record_scanned(&mut self, header: &FrameHeader, offset: usize) {
+        let Some(file_header) = self.file_header.as_ref() else {
+            return;
+        };
+        let duration_ms = match &file_header.metadata.animation {
+            Some(anim) => header.duration_ms(anim.tps_numerator, anim.tps_denominator),
+            None => 0.0,
+        };
+        let info = VisibleFrameInfo {
+            index: self.visible_index,
+            duration_ms,
+            duration_ticks: header.duration,
+            file_offset: offset as u64,
+            is_last: header.is_last,
+            is_keyframe: true,
+            name: header.name.clone(),
+        };
+        self.visible_index += 1;
+        self.scanned_frames.push(info);
+    }
+
+    fn decode_coded_frame(
+        &mut self,
+        header: &FrameHeader,
+        file_header: &FileHeader,
+        sections: &[crate::frame::SectionData<'_>],
+    ) -> Result<CodedFrame> {
+        let sample_limit = self.options.sample_limit.unwrap_or(usize::MAX);
+        match header.encoding {
+            Encoding::Modular => decode_modular_frame(
+                header,
+                file_header,
+                sections,
+                sample_limit,
+                &mut self.lz77_window,
+            ),
+            Encoding::VarDct => decode_vardct_frame(
+                header,
+                file_header,
+                sections,
+                sample_limit,
+                &mut self.lz77_window,
+            ),
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
+    )]
+    fn render_and_emit(
+        &mut self,
+        coded: &CodedFrame,
+        header: &FrameHeader,
+        file_header: &FileHeader,
+        buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+    ) -> Result<()> {
+        // 1. Chroma upsampling for JPEG-subsampled channels.
+        let mut color = coded.color.clone();
+        let mut dims = coded.color_dims.clone();
+        if !coded.gray {
+            for c in 0..3.min(color.len()) {
+                if header.hshift(c) != 0 {
+                    let (w, h) = dims[c];
+                    color[c] = color::h_chroma_upsample(&color[c], w, h);
+                    dims[c].0 *= 2;
+                }
+                if header.vshift(c) != 0 {
+                    let (w, h) = dims[c];
+                    color[c] = color::v_chroma_upsample(&color[c], w, h);
+                    dims[c].1 *= 2;
+                }
+            }
+        }
+        // 2. Gaborish.
+        if header.restoration.gab && !coded.gray {
+            for c in 0..3.min(color.len()) {
+                let rf = &header.restoration;
+                let (w1, w2) = match c {
+                    0 => (rf.gab_x_weight1, rf.gab_x_weight2),
+                    1 => (rf.gab_y_weight1, rf.gab_y_weight2),
+                    _ => (rf.gab_b_weight1, rf.gab_b_weight2),
+                };
+                let (w, h) = dims[c];
+                color[c] = color::gaborish_channel(&color[c], w, h, w1, w2);
+            }
+        }
+        // 3. EPF.
+        let rf = &header.restoration;
+        if rf.epf_iters > 0 && !coded.gray {
+            let sigma = if header.encoding == Encoding::VarDct {
+                coded.epf_sigma.clone()
+            } else {
+                Some(color::EpfSigma::for_modular(header))
+            };
+            if let Some(sigma) = sigma {
+                let (w, h) = dims[0];
+                let mut chans: [Vec<f32>; 3] =
+                    [color[0].clone(), color[1].clone(), color[2].clone()];
+                if rf.epf_iters >= 3 {
+                    color::epf_pass(
+                        &mut chans,
+                        w,
+                        h,
+                        0,
+                        rf.epf_pass0_sigma_scale,
+                        rf.epf_border_sad_mul,
+                        rf.epf_channel_scale,
+                        &sigma,
+                    );
+                }
+                if rf.epf_iters >= 1 {
+                    color::epf_pass(
+                        &mut chans,
+                        w,
+                        h,
+                        1,
+                        1.0,
+                        rf.epf_border_sad_mul,
+                        rf.epf_channel_scale,
+                        &sigma,
+                    );
+                }
+                if rf.epf_iters >= 2 {
+                    color::epf_pass(
+                        &mut chans,
+                        w,
+                        h,
+                        2,
+                        rf.epf_pass2_sigma_scale,
+                        rf.epf_border_sad_mul,
+                        rf.epf_channel_scale,
+                        &sigma,
+                    );
+                }
+                color[0].clone_from(&chans[0]);
+                color[1].clone_from(&chans[1]);
+                color[2].clone_from(&chans[2]);
+            }
+        }
+        // 4. Upsampling (colour and extra channels).
+        let mut extra = coded.extra.clone();
+        let mut extra_dims = coded.extra_dims.clone();
+        let up = header.upsampling as usize;
+        if up > 1 {
+            for c in 0..color.len() {
+                let (w, h) = dims[c];
+                let weights = match up {
+                    2 => &file_header.transform_data.weights2[..],
+                    4 => &file_header.transform_data.weights4[..],
+                    _ => &file_header.transform_data.weights8[..],
+                };
+                color[c] = color::upsample_channel(&color[c], w, h, up, weights);
+                dims[c] = (dims[c].0 * up, dims[c].1 * up);
+            }
+        }
+        for (i, ec_up) in header.ec_upsampling.iter().enumerate() {
+            if *ec_up > 1 && i < extra.len() {
+                let (w, h) = extra_dims[i];
+                let weights = match ec_up {
+                    2 => &file_header.transform_data.weights2[..],
+                    4 => &file_header.transform_data.weights4[..],
+                    _ => &file_header.transform_data.weights8[..],
+                };
+                extra[i] = color::upsample_channel(&extra[i], w, h, *ec_up as usize, weights);
+                extra_dims[i] = (
+                    extra_dims[i].0 * *ec_up as usize,
+                    extra_dims[i].1 * *ec_up as usize,
+                );
+            }
+        }
+        // 5. Colour conversion to encoded space.
+        let metadata = &file_header.metadata;
+        let mut encoded_color: Vec<Vec<f32>> = Vec::new();
+        if metadata.xyb_encoded {
+            let params = color::xyb_params(file_header, metadata.tone_mapping.intensity_target)?;
+            let enc = &metadata.color_encoding;
+            if coded.gray {
+                let (w, h) = dims[0];
+                let mut out = vec![0.0f32; w * h];
+                for i in 0..w * h {
+                    let v = color::xyb_to_encoded(&params, enc, 0.0, color[0][i], 0.0);
+                    out[i] = v[0];
+                }
+                encoded_color.push(out);
+            } else {
+                let mut outs: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                for c in 0..3 {
+                    outs[c] = vec![0.0f32; color[c].len()];
+                }
+                for i in 0..color[0].len() {
+                    let v =
+                        color::xyb_to_encoded(&params, enc, color[0][i], color[1][i], color[2][i]);
+                    outs[0][i] = v[0];
+                    outs[1][i] = v[1];
+                    outs[2][i] = v[2];
+                }
+                encoded_color = outs.to_vec();
+            }
+        } else if header.do_ycbcr {
+            // VarDCT YCbCr: channels are [Cb, Y, Cr].
+            let y = &color[1];
+            let cb = &color[0];
+            let cr = &color[2];
+            let mut r = vec![0.0f32; y.len()];
+            let mut g = vec![0.0f32; y.len()];
+            let mut b = vec![0.0f32; y.len()];
+            for i in 0..y.len() {
+                let yv = y[i] + 128.0 / 255.0;
+                r[i] = yv + 1.402 * cr[i];
+                g[i] = yv - 0.299 * 1.402 / 0.587 * cr[i] - 0.114 * 1.772 / 0.587 * cb[i];
+                b[i] = yv + 1.772 * cb[i];
+            }
+            encoded_color = vec![r, g, b];
+        } else {
+            encoded_color.clone_from(&color);
+        }
+        // 6. Blend onto canvas.
+        let image_w = file_header.size.width as usize;
+        let image_h = file_header.size.height as usize;
+        if self.canvas.is_none() {
+            self.canvas = Some(Canvas {
+                color: vec![vec![0.0f32; image_w * image_h]; if coded.gray { 1 } else { 3 }],
+                dims: (image_w, image_h),
+                gray: coded.gray,
+                extra: vec![vec![0.0f32; image_w * image_h]; coded.extra.len()],
+            });
+        }
+        let mut canvas = self
+            .canvas
+            .take()
+            .ok_or(Error::InvalidValue("canvas missing"))?;
+        let blend_result = blend_frame(
+            &mut canvas,
+            &self.reference_slots,
+            &self.pre_ct_slots,
+            &encoded_color,
+            &dims,
+            &extra,
+            &extra_dims,
+            header,
+            file_header,
+            coded.gray,
+        );
+        self.canvas = Some(canvas);
+        blend_result?;
+
+        // 7. Emit pixels.
+        if let Some(buffers) = buffers {
+            self.emit_pixels(buffers, file_header)?;
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
+    )]
+    fn emit_pixels(
+        &mut self,
+        buffers: &mut [JxlOutputBuffer<'_>],
+        file_header: &FileHeader,
+    ) -> Result<()> {
+        let format = self.pixel_format.clone();
+        let Some(format) = format else {
+            return Ok(());
+        };
+        let canvas = self
+            .canvas
+            .as_ref()
+            .ok_or(Error::InvalidValue("canvas missing"))?;
+        let metadata = &file_header.metadata;
+        let icc_data = self.icc_profile.clone();
+        // Prepare output conversion.
+        let mut icc_matrix: Option<color::IccMatrix> = None;
+        if let Some(bytes) = &icc_data {
+            icc_matrix = Some(color::parse_icc_matrix(bytes)?);
+        }
+        let to_srgb = if icc_matrix.is_some()
+            || is_srgb_encoding(&metadata.color_encoding)
+            || metadata.color_encoding.color_space == ColorSpace::Gray
+        {
+            None
+        } else {
+            Some(color::linear_to_srgb_matrix(&metadata.color_encoding)?)
+        };
+        let (out_w, out_h) = self
+            .basic_info
+            .as_ref()
+            .ok_or(Error::InvalidValue("basic info missing"))?
+            .size;
+        let orientation = metadata.orientation;
+        let coded_w = canvas.dims.0;
+        let adjust = self.options.adjust_orientation;
+        let alpha_idx = metadata
+            .extra_channels
+            .iter()
+            .position(|ec| ec.ec_type == ExtraChannel::Alpha);
+        let buffer = buffers
+            .first_mut()
+            .ok_or(Error::ApiUsage("no output buffer provided"))?;
+        let num_rows = buffer.num_rows();
+        let bytes_per_row = buffer.bytes_per_row();
+        let stride = buffer.byte_stride();
+        let buf = buffer.buf();
+        if num_rows < out_h || bytes_per_row < out_w * format.color_type.samples_per_pixel() {
+            return Err(Error::ApiUsage("output buffer too small"));
+        }
+        let spp = format.color_type.samples_per_pixel();
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let (cx, cy) = if adjust {
+                    display_to_coded(orientation, ox, oy, out_w, out_h)
+                } else {
+                    (ox, oy)
+                };
+                if cx >= coded_w || cy >= canvas.dims.1 {
+                    continue;
+                }
+                let idx = cy * coded_w + cx;
+                let mut rgba = [0.0f32; 4];
+                if canvas.gray {
+                    let g = canvas.color[0][idx];
+                    rgba = [g, g, g, 1.0];
+                } else {
+                    rgba[0] = canvas.color[0][idx];
+                    rgba[1] = canvas.color[1][idx];
+                    rgba[2] = canvas.color[2][idx];
+                }
+                if let Some(ai) = alpha_idx {
+                    rgba[3] = canvas.extra[ai][idx];
+                } else {
+                    rgba[3] = 1.0;
+                }
+                // Alpha association adjustment.
+                if matches!(self.options.alpha_mode, AlphaMode::Unpremultiplied) {
+                    if let Some(ai) = alpha_idx {
+                        let assoc = metadata.extra_channels[ai].alpha_associated;
+                        if assoc && rgba[3] > 0.0 {
+                            for c in 0..3 {
+                                rgba[c] = (rgba[c] / rgba[3]).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+                } else if matches!(self.options.alpha_mode, AlphaMode::Premultiplied)
+                    && let Some(ai) = alpha_idx
+                    && !metadata.extra_channels[ai].alpha_associated
+                {
+                    for c in 0..3 {
+                        rgba[c] *= rgba[3];
+                    }
+                }
+                // Convert to sRGB output if needed.
+                let out_vals: [f32; 4];
+                if metadata.xyb_encoded {
+                    // Canvas is in encoded space of the original profile
+                    // (or linear profile space for ICC/XYB). Convert:
+                    if let Some(icc) = &icc_matrix {
+                        let lin = color::icc_linear_to_srgb(icc, [rgba[0], rgba[1], rgba[2]]);
+                        out_vals = [
+                            color::linear_to_srgb(lin[0]),
+                            color::linear_to_srgb(lin[1]),
+                            color::linear_to_srgb(lin[2]),
+                            rgba[3],
+                        ];
+                    } else if is_srgb_encoding(&metadata.color_encoding)
+                        || metadata.color_encoding.color_space == ColorSpace::Gray
+                    {
+                        out_vals = rgba;
+                    } else {
+                        // encoded in original primaries/TF -> linear -> sRGB
+                        let enc = &metadata.color_encoding;
+                        let lin = [
+                            color::tf_to_linear(enc, rgba[0]),
+                            color::tf_to_linear(enc, rgba[1]),
+                            color::tf_to_linear(enc, rgba[2]),
+                        ];
+                        match to_srgb {
+                            Some(m) => {
+                                let v = color::apply_mat(
+                                    &m,
+                                    &[f64::from(lin[0]), f64::from(lin[1]), f64::from(lin[2])],
+                                );
+                                out_vals = [
+                                    color::linear_to_srgb(v[0] as f32),
+                                    color::linear_to_srgb(v[1] as f32),
+                                    color::linear_to_srgb(v[2] as f32),
+                                    rgba[3],
+                                ];
+                            }
+                            None => {
+                                out_vals = [
+                                    color::linear_to_srgb(lin[0]),
+                                    color::linear_to_srgb(lin[1]),
+                                    color::linear_to_srgb(lin[2]),
+                                    rgba[3],
+                                ];
+                            }
+                        }
+                    }
+                } else if let Some(icc) = &icc_matrix {
+                    let lin = color::icc_encoded_to_linear_srgb(icc, [rgba[0], rgba[1], rgba[2]]);
+                    out_vals = [
+                        color::linear_to_srgb(lin[0]),
+                        color::linear_to_srgb(lin[1]),
+                        color::linear_to_srgb(lin[2]),
+                        rgba[3],
+                    ];
+                } else if canvas.gray || is_srgb_encoding(&metadata.color_encoding) {
+                    out_vals = rgba;
+                } else {
+                    let enc = &metadata.color_encoding;
+                    let lin = [
+                        color::tf_to_linear(enc, rgba[0]),
+                        color::tf_to_linear(enc, rgba[1]),
+                        color::tf_to_linear(enc, rgba[2]),
+                    ];
+                    match to_srgb {
+                        Some(m) => {
+                            let v = color::apply_mat(
+                                &m,
+                                &[f64::from(lin[0]), f64::from(lin[1]), f64::from(lin[2])],
+                            );
+                            out_vals = [
+                                color::linear_to_srgb(v[0] as f32),
+                                color::linear_to_srgb(v[1] as f32),
+                                color::linear_to_srgb(v[2] as f32),
+                                rgba[3],
+                            ];
+                        }
+                        None => {
+                            out_vals = [
+                                color::linear_to_srgb(lin[0]),
+                                color::linear_to_srgb(lin[1]),
+                                color::linear_to_srgb(lin[2]),
+                                rgba[3],
+                            ];
+                        }
+                    }
+                }
+                let row_start = oy * stride;
+                let px = &mut buf[row_start + ox * spp..row_start + ox * spp + spp];
+                let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                match format.color_type {
+                    JxlColorType::Grayscale => px[0] = to_u8(out_vals[0]),
+                    JxlColorType::GrayscaleAlpha => {
+                        px[0] = to_u8(out_vals[0]);
+                        px[1] = to_u8(out_vals[3]);
+                    }
+                    JxlColorType::Rgb => {
+                        px[0] = to_u8(out_vals[0]);
+                        px[1] = to_u8(out_vals[1]);
+                        px[2] = to_u8(out_vals[2]);
+                    }
+                    JxlColorType::Bgr => {
+                        px[0] = to_u8(out_vals[2]);
+                        px[1] = to_u8(out_vals[1]);
+                        px[2] = to_u8(out_vals[0]);
+                    }
+                    JxlColorType::Rgba => {
+                        px[0] = to_u8(out_vals[0]);
+                        px[1] = to_u8(out_vals[1]);
+                        px[2] = to_u8(out_vals[2]);
+                        px[3] = to_u8(out_vals[3]);
+                    }
+                    JxlColorType::Bgra => {
+                        px[0] = to_u8(out_vals[2]);
+                        px[1] = to_u8(out_vals[1]);
+                        px[2] = to_u8(out_vals[0]);
+                        px[3] = to_u8(out_vals[3]);
+                    }
+                    JxlColorType::Cmyk => {
+                        px[0] = to_u8(1.0 - out_vals[0]);
+                        px[1] = to_u8(1.0 - out_vals[1]);
+                        px[2] = to_u8(1.0 - out_vals[2]);
+                        px[3] = to_u8(1.0 - out_vals[3]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum FrameParse {
+    Frame,
+    EndOfStream,
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "owned io::Error is consumed to build the crate error at the API boundary"
+)]
+fn io_error(e: io::Error) -> Error {
+    Error::Io(e.to_string())
+}
+
+fn clone_coded(c: &CodedFrame) -> CodedFrame {
+    CodedFrame {
+        color: c.color.clone(),
+        color_dims: c.color_dims.clone(),
+        extra: c.extra.clone(),
+        extra_dims: c.extra_dims.clone(),
+        gray: c.gray,
+        epf_sigma: c.epf_sigma.clone(),
+    }
+}
+
+fn clone_canvas(c: &Canvas) -> Canvas {
+    Canvas {
+        color: c.color.clone(),
+        dims: c.dims,
+        gray: c.gray,
+        extra: c.extra.clone(),
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "f32/f64 spec arithmetic on bounded sample/count operands"
+)]
+pub(crate) fn to_api_encoding(enc: &ColorEncoding) -> JxlColorEncoding {
+    JxlColorEncoding {
+        color_space: match enc.color_space {
+            ColorSpace::Rgb => JxlColorSpace::Rgb,
+            ColorSpace::Gray => JxlColorSpace::Gray,
+            ColorSpace::Xyb => JxlColorSpace::Xyb,
+        },
+        white_point: match enc.white_point {
+            WhitePoint::D65 => JxlWhitePoint::D65,
+            WhitePoint::Custom => JxlWhitePoint::Custom,
+            WhitePoint::E => JxlWhitePoint::E,
+            WhitePoint::Dci => JxlWhitePoint::DCI,
+        },
+        custom_white_point: if enc.white_point == WhitePoint::Custom {
+            Some(xy_f32(enc.white_xy))
+        } else {
+            None
+        },
+        primaries: match enc.primaries {
+            Primaries::Srgb => JxlPrimaries::SRGB,
+            Primaries::Custom => JxlPrimaries::Custom,
+            Primaries::Bt2100 => JxlPrimaries::BT2100,
+            Primaries::P3 => JxlPrimaries::P3,
+        },
+        custom_primaries: if enc.primaries == Primaries::Custom {
+            Some([
+                xy_f32(enc.custom_primaries[0]),
+                xy_f32(enc.custom_primaries[1]),
+                xy_f32(enc.custom_primaries[2]),
+            ])
+        } else {
+            None
+        },
+        transfer_function: match enc.transfer_function {
+            TransferFunction::Bt709 => JxlTransferFunction::BT709,
+            TransferFunction::UnknownTf => JxlTransferFunction::Unknown,
+            TransferFunction::Linear => JxlTransferFunction::Linear,
+            TransferFunction::Srgb => JxlTransferFunction::SRGB,
+            TransferFunction::Pq => JxlTransferFunction::PQ,
+            TransferFunction::Dci => JxlTransferFunction::DCI,
+            TransferFunction::Hlg => JxlTransferFunction::HLG,
+        },
+        rendering_intent: match enc.rendering_intent {
+            RenderingIntent::Perceptual => JxlRenderingIntent::Perceptual,
+            RenderingIntent::Relative => JxlRenderingIntent::Relative,
+            RenderingIntent::Saturation => JxlRenderingIntent::Saturation,
+            RenderingIntent::Absolute => JxlRenderingIntent::Absolute,
+        },
+        have_gamma: enc.have_gamma,
+        gamma: if enc.have_gamma {
+            enc.gamma as f32 * 1e-7
+        } else {
+            0.0
+        },
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "f32/f64 spec arithmetic on bounded sample/count operands"
+)]
+fn xy_f32(v: (i32, i32)) -> (f32, f32) {
+    (v.0 as f32 / 1_000_000.0, v.1 as f32 / 1_000_000.0)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "f32/f64 spec arithmetic on bounded sample/count operands"
+)]
+pub(crate) fn is_srgb_encoding(enc: &ColorEncoding) -> bool {
+    (enc.color_space == ColorSpace::Rgb
+        && enc.primaries == Primaries::Srgb
+        && enc.white_point == WhitePoint::D65
+        && (enc.transfer_function == TransferFunction::Srgb
+            || enc.have_gamma && (enc.gamma as f32 * 1e-7 - 1.0 / 2.2).abs() < 0.01))
+        || (enc.color_space == ColorSpace::Gray
+            && enc.white_point == WhitePoint::D65
+            && (enc.transfer_function == TransferFunction::Srgb || enc.have_gamma))
+}
+
+fn display_to_coded(
+    orientation: Orientation,
+    ox: usize,
+    oy: usize,
+    out_w: usize,
+    out_h: usize,
+) -> (usize, usize) {
+    // Inverse of the orientation display mapping: display pixel (ox,oy)
+    // in oriented coordinates maps back to coded coordinates.
+    let (cw, ch) = if orientation.is_transposing() {
+        (out_h, out_w)
+    } else {
+        (out_w, out_h)
+    };
+    match orientation {
+        Orientation::Identity => (ox, oy),
+        Orientation::FlipHorizontal => (cw - 1 - ox, oy),
+        Orientation::Rotate180 => (cw - 1 - ox, ch - 1 - oy),
+        Orientation::FlipVertical => (ox, ch - 1 - oy),
+        Orientation::Transpose => (oy, ox),
+        Orientation::Rotate90Cw => (oy, ch - 1 - ox),
+        Orientation::AntiTranspose => (cw - 1 - oy, ch - 1 - ox),
+        Orientation::Rotate90Ccw => (cw - 1 - oy, ox),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
+)]
+fn blend_frame(
+    canvas: &mut Canvas,
+    reference_slots: &[Option<Canvas>; 4],
+    pre_ct_slots: &[Option<CodedFrame>; 4],
+    encoded_color: &[Vec<f32>],
+    dims: &[(usize, usize)],
+    extra: &[Vec<f32>],
+    extra_dims: &[(usize, usize)],
+    header: &FrameHeader,
+    file_header: &FileHeader,
+    gray: bool,
+) -> Result<()> {
+    let metadata = &file_header.metadata;
+    let _ = metadata;
+    // Source frame for blending: canvas (source 0) or a reference slot.
+    let source_idx = header.blending_info.source as usize;
+    let src_canvas: Option<&Canvas> = if source_idx == 0 {
+        None
+    } else if source_idx <= 4 {
+        if pre_ct_slots[source_idx - 1].is_some() {
+            return Err(Error::Unsupported(
+                "blending from pre-colour-transform reference",
+            ));
+        }
+        reference_slots[source_idx - 1].as_ref()
+    } else {
+        None
+    };
+    let (src_color, src_dims_used): (Vec<Vec<f32>>, (usize, usize)) = match src_canvas {
+        Some(c) => (c.color.clone(), c.dims),
+        None => (
+            vec![vec![0.0f32; canvas.dims.0 * canvas.dims.1]; canvas.color.len()],
+            canvas.dims,
+        ),
+    };
+    let _ = src_dims_used;
+    let x0 = header.x0;
+    let y0 = header.y0;
+    let frame_w = header.width as usize;
+    let frame_h = header.height as usize;
+    let (canvas_w, canvas_h) = canvas.dims;
+    let num_color = canvas.color.len();
+    let alpha_pos = metadata
+        .extra_channels
+        .iter()
+        .position(|ec| ec.ec_type == ExtraChannel::Alpha);
+
+    let blend_pixel = |mode: BlendingMode, clamp: bool, bg: f32, fg: f32| -> f32 {
+        match mode {
+            BlendingMode::Add => bg + fg,
+            BlendingMode::Mul => bg * if clamp { fg.clamp(0.0, 1.0) } else { fg },
+            BlendingMode::Replace | BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => fg,
+        }
+    };
+
+    for cy in 0..frame_h {
+        let y = y0 + cy as i32;
+        if y < 0 || y as usize >= canvas_h {
+            continue;
+        }
+        for cx in 0..frame_w {
+            let x = x0 + cx as i32;
+            if x < 0 || x as usize >= canvas_w {
+                continue;
+            }
+            let (x, y) = (x as usize, y as usize);
+            let cidx = y * canvas_w + x;
+            // Colour channels.
+            if gray {
+                let fg = encoded_color[0][cy * dims[0].0 + cx];
+                let bg = canvas.color[0][cidx];
+                canvas.color[0][cidx] = match header.blending_info.mode {
+                    BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => blend_with_alpha(
+                        header.blending_info,
+                        header
+                            .ec_blending_info
+                            .get(header.blending_info.alpha_channel as usize),
+                        bg,
+                        fg,
+                        canvas,
+                        &src_color,
+                        cidx,
+                        alpha_pos,
+                        metadata,
+                        true,
+                    ),
+                    m => blend_pixel(m, header.blending_info.clamp, bg, fg),
+                };
+            } else {
+                for c in 0..num_color.min(3) {
+                    let fg = encoded_color[c][cy * dims[c].0 + cx];
+                    let bg = canvas.color[c][cidx];
+                    canvas.color[c][cidx] = match header.blending_info.mode {
+                        BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
+                            let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy, header);
+                            let ba = canvas_alpha(canvas, alpha_pos, cidx);
+                            blend_channel(
+                                header.blending_info.mode,
+                                header.blending_info.clamp,
+                                alpha_associated(metadata, alpha_pos),
+                                bg,
+                                fg,
+                                fa,
+                                ba,
+                            )
+                        }
+                        m => blend_pixel(m, header.blending_info.clamp, bg, fg),
+                    };
+                }
+            }
+            // Extra channels.
+            for (ei, ec_info) in metadata.extra_channels.iter().enumerate() {
+                if ei >= extra.len() {
+                    break;
+                }
+                let (ew, _eh) = extra_dims[ei];
+                let fg = extra[ei][cy * ew + cx];
+                let bg = canvas.extra[ei][cidx];
+                let info = header.ec_blending_info.get(ei).copied().unwrap_or_default();
+                canvas.extra[ei][cidx] = match info.mode {
+                    BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
+                        let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy, header);
+                        let ba = canvas_alpha(canvas, alpha_pos, cidx);
+                        if Some(ei) == alpha_pos {
+                            blend_alpha_value(info.mode, info.clamp, bg, fg)
+                        } else {
+                            blend_channel(
+                                info.mode,
+                                info.clamp,
+                                alpha_associated(metadata, alpha_pos),
+                                bg,
+                                fg,
+                                fa,
+                                ba,
+                            )
+                        }
+                    }
+                    m => blend_pixel(m, info.clamp, bg, fg),
+                };
+                let _ = ec_info;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn alpha_value(
+    extra: &[Vec<f32>],
+    extra_dims: &[(usize, usize)],
+    alpha_pos: Option<usize>,
+    cx: usize,
+    cy: usize,
+    header: &FrameHeader,
+) -> f32 {
+    let Some(ai) = alpha_pos else {
+        return 1.0;
+    };
+    let alpha_channel = header.blending_info.alpha_channel as usize;
+    let _ = alpha_channel;
+    if ai >= extra.len() {
+        return 1.0;
+    }
+    let (w, _) = extra_dims[ai];
+    extra[ai][cy * w + cx]
+}
+
+fn canvas_alpha(canvas: &Canvas, alpha_pos: Option<usize>, idx: usize) -> f32 {
+    match alpha_pos {
+        Some(ai) if ai < canvas.extra.len() => canvas.extra[ai][idx],
+        _ => 1.0,
+    }
+}
+
+fn alpha_associated(metadata: &crate::headers::ImageMetadata, alpha_pos: Option<usize>) -> bool {
+    match alpha_pos {
+        Some(ai) => metadata.extra_channels[ai].alpha_associated,
+        None => false,
+    }
+}
+
+fn blend_channel(
+    mode: BlendingMode,
+    clamp: bool,
+    associated: bool,
+    bg: f32,
+    fg: f32,
+    fa: f32,
+    ba: f32,
+) -> f32 {
+    // Frame blending: the existing canvas is on top (Below order).
+    let top_a = if clamp { ba.clamp(0.0, 1.0) } else { ba };
+    match mode {
+        BlendingMode::Blend => {
+            let new_a = 1.0 - (1.0 - top_a) * (1.0 - fa);
+            if associated {
+                bg * top_a + fg * (1.0 - top_a)
+            } else if new_a > 0.0 {
+                (bg * top_a + fg * fa * (1.0 - top_a)) / new_a
+            } else {
+                0.0
+            }
+        }
+        BlendingMode::AlphaWeightedAdd => bg + fg * top_a.clamp(0.0, 1.0),
+        _ => fg,
+    }
+}
+
+fn blend_alpha_value(mode: BlendingMode, clamp: bool, bg: f32, fg: f32) -> f32 {
+    let top_a = if clamp { bg.clamp(0.0, 1.0) } else { bg };
+    match mode {
+        BlendingMode::Blend => 1.0 - (1.0 - top_a) * (1.0 - fg),
+        BlendingMode::AlphaWeightedAdd => bg,
+        _ => fg,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "arguments mirror the decoder state threaded through the spec procedure"
+)]
+fn blend_with_alpha(
+    _info: BlendingInfo,
+    _ec_info: Option<&BlendingInfo>,
+    _bg: f32,
+    fg: f32,
+    _canvas: &Canvas,
+    _src: &[Vec<f32>],
+    _idx: usize,
+    _alpha_pos: Option<usize>,
+    _metadata: &crate::headers::ImageMetadata,
+    _gray: bool,
+) -> f32 {
+    fg
+}

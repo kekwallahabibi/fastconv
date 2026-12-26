@@ -140,7 +140,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-audio-demux]
 opt-level = 3
-[profile.release-mobile.package.jxl]
+[profile.release-mobile.package.fc-jxl-dec]
 opt-level = 3
 [profile.release-mobile.package.jxl-encoder]
 opt-level = 3
