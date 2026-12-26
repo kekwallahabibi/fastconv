@@ -228,6 +228,10 @@ pub struct PacketReader<R: Read> {
     queue: VecDeque<Packet>,
     /// Per-serial reassembly state, dropped when a stream ends.
     streams: HashMap<u32, StreamState>,
+    /// Serials that have closed via a valid EOS page and not yet been queried
+    /// via [`Self::take_eos`], covering zero-segment EOS pages that emit no
+    /// packet. Bounded to [`MAX_STREAMS`] entries.
+    ended_streams: VecDeque<u32>,
     /// Bytes held across every pending packet buffer.
     pending_total: usize,
 }
@@ -239,7 +243,29 @@ impl<R: Read> PacketReader<R> {
             input: ByteInput::new(reader),
             queue: VecDeque::new(),
             streams: HashMap::new(),
+            ended_streams: VecDeque::new(),
             pending_total: 0,
+        }
+    }
+
+    /// Consumes and returns whether `serial` reached a valid EOS page since
+    /// the last query. Covers zero-segment EOS pages that emit no packet.
+    #[must_use]
+    pub fn take_eos(&mut self, serial: u32) -> bool {
+        if let Some(pos) = self.ended_streams.iter().position(|&s| s == serial) {
+            self.ended_streams.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_eos(&mut self, serial: u32) {
+        if !self.ended_streams.contains(&serial) {
+            if self.ended_streams.len() >= MAX_STREAMS {
+                self.ended_streams.pop_front();
+            }
+            self.ended_streams.push_back(serial);
         }
     }
 
@@ -364,8 +390,10 @@ impl<R: Read> PacketReader<R> {
 
         if eos {
             // A finished stream frees its state; a later BOS page with the
-            // same serial starts a chained link.
+            // same serial starts a chained link. Record EOS so callers can
+            // distinguish a zero-segment EOS page from physical truncation.
             self.streams.remove(&serial);
+            self.record_eos(serial);
         }
         Ok(true)
     }
@@ -694,5 +722,22 @@ mod tests {
         let mut bytes = page(FLAG_BOS, 0, 1, 0, &[1], b"x");
         bytes.extend(page(FLAG_CONTINUED, 0, 1, 1, &[], b""));
         expect_invalid(&bytes);
+    }
+
+    #[test]
+    fn ogg_records_zero_segment_eos_page() -> io::Result<()> {
+        let mut bytes = page(FLAG_BOS, 0, 9, 0, &[1], b"x");
+        bytes.extend(page(FLAG_EOS, 480, 9, 1, &[], b""));
+        let mut reader = PacketReader::new(Cursor::new(bytes));
+        let pkt = reader
+            .read_packet()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing packet"))?;
+        assert_eq!(pkt.data.as_slice(), b"x");
+        assert!(!pkt.last_in_stream());
+        assert!(!reader.take_eos(9));
+        assert!(reader.read_packet()?.is_none());
+        assert!(reader.take_eos(9));
+        assert!(!reader.take_eos(9));
+        Ok(())
     }
 }

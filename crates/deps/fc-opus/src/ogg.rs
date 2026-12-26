@@ -112,12 +112,21 @@ impl<R: Read> OggOpusReader<R> {
                 }
             };
             let Some(pkt) = next else {
-                // EOF before any EOS page is a truncated stream, not a
-                // successful shorter decode (R-CODEC-05).
+                // Honor page-level EOS (including zero-segment EOS pages that
+                // emit no packet). EOF without EOS is a truncated stream
+                // (R-CODEC-05).
+                if self.inner.take_eos(self.serial) {
+                    self.eos = true;
+                    return Ok(None);
+                }
                 self.failed = true;
                 return Err(Error::InvalidData("Ogg Opus stream ended before EOS"));
             };
             if pkt.stream_serial() != self.serial {
+                if self.inner.take_eos(self.serial) {
+                    self.eos = true;
+                    return Ok(None);
+                }
                 continue;
             }
             let last_in_stream = pkt.last_in_stream();

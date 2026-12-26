@@ -802,6 +802,87 @@ mod tests {
         Ok(())
     }
 
+    fn ogg_page_crc(bytes: &[u8]) -> u32 {
+        let mut crc = 0_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                if crc & 0x8000_0000 != 0 {
+                    crc = (crc << 1) ^ 0x04C1_1DB7;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    #[test]
+    fn ogg_reader_accepts_zero_segment_eos_and_rejects_truncation() -> Result<()> {
+        let head = OpusHead::new(1, 48_000)?;
+        let mut enc = OpusEncoder::new(48_000, 1, Application::Audio)?;
+        let mut pkt = vec![0_u8; 256];
+        let n = enc.encode(&vec![0.0_f32; 960], 960, &mut pkt)?;
+
+        let mut writer = OggOpusWriter::new(Vec::new(), head)?;
+        writer.set_page_target(1);
+        writer.write_packet(&pkt[..n])?;
+        let mut bytes = writer.finish()?;
+
+        // Locate the last OggS page and strip its EOS flag (recompute CRC).
+        let last_pos = bytes
+            .windows(4)
+            .rposition(|w| w == b"OggS")
+            .ok_or(Error::InvalidData("missing OggS"))?;
+        bytes[last_pos + 5] &= !0x04;
+        bytes[last_pos + 22..last_pos + 26].fill(0);
+        let crc = ogg_page_crc(&bytes[last_pos..]);
+        bytes[last_pos + 22..last_pos + 26].copy_from_slice(&crc.to_le_bytes());
+
+        // Truncated (no EOS page): must fail with InvalidData.
+        let mut reader = OggOpusReader::new(Cursor::new(bytes.clone()))?;
+        let mut seen = 0_usize;
+        let mut saw_invalid = false;
+        for item in reader.packets() {
+            match item {
+                Ok(_) => seen += 1,
+                Err(Error::InvalidData(_)) => saw_invalid = true,
+                Err(err) => return Err(err),
+            }
+        }
+        assert_eq!(seen, 1);
+        assert!(saw_invalid);
+
+        // Append a valid zero-segment EOS page on the same serial (seq 3).
+        let seq = u32::from_le_bytes([
+            bytes[last_pos + 18],
+            bytes[last_pos + 19],
+            bytes[last_pos + 20],
+            bytes[last_pos + 21],
+        ]) + 1;
+        let mut eos_page = Vec::with_capacity(27);
+        eos_page.extend_from_slice(b"OggS");
+        eos_page.push(0); // version
+        eos_page.push(0x04); // EOS
+        eos_page.extend_from_slice(&960_u64.to_le_bytes()); // granule
+        eos_page.extend_from_slice(&0_u32.to_le_bytes()); // serial
+        eos_page.extend_from_slice(&seq.to_le_bytes());
+        eos_page.extend_from_slice(&[0; 4]); // CRC placeholder
+        eos_page.push(0); // zero segments
+        let eos_crc = ogg_page_crc(&eos_page);
+        eos_page[22..26].copy_from_slice(&eos_crc.to_le_bytes());
+        bytes.extend_from_slice(&eos_page);
+
+        let mut reader = OggOpusReader::new(Cursor::new(bytes))?;
+        let mut count = 0_usize;
+        for item in reader.packets() {
+            assert_ne!(item?.data, [] as [u8; 0]);
+            count += 1;
+        }
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
     #[test]
     fn encoder_validates_exact_length_and_cbr_buffer_size() -> Result<()> {
         let mut enc = OpusEncoder::new(48_000, 2, Application::Audio)?;
