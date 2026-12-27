@@ -230,7 +230,8 @@ impl<'a> BitReader<'a> {
             }
         }
         let total = usize::try_from(total).map_err(|_| Error::SizeOverflow)?;
-        self.skip_bits(total * 8)
+        let total_bits = total.checked_mul(8).ok_or(Error::SizeOverflow)?;
+        self.skip_bits(total_bits)
     }
 }
 

@@ -584,6 +584,9 @@ pub(crate) fn decode_modular_frame(
     lz77_window: &mut Vec<u32>,
 ) -> Result<CodedFrame> {
     let metadata = &file_header.metadata;
+    if header.has_lf_frame() {
+        return Err(Error::Unsupported("LF frame reconstruction"));
+    }
     let single = header.num_toc_entries() == 1;
     let mut single_reader: Option<BitReader<'_>> = None;
     // LF global: prefix + global header/init + section0.
@@ -883,12 +886,29 @@ pub(crate) fn decode_vardct_frame(
     let padded = header.size_padded();
     let mut pixel_dims = [(0usize, 0usize); 3];
     let mut pixels: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // Charge padded geometry against the sample limit with checked
+    // arithmetic before allocating: padding a 1px-high frame to a full
+    // block row must not multiply the working set past the caller's cap.
+    let mut total_padded_samples: usize = 0;
     for c in 0..3 {
         pixel_dims[c] = (
             (padded.0 >> header.hshift(c)),
             (padded.1 >> header.vshift(c)),
         );
-        pixels[c] = vec![0.0f32; pixel_dims[c].0 * pixel_dims[c].1];
+        let samples = pixel_dims[c]
+            .0
+            .checked_mul(pixel_dims[c].1)
+            .ok_or(Error::SizeOverflow)?;
+        total_padded_samples = total_padded_samples
+            .checked_add(samples)
+            .ok_or(Error::SizeOverflow)?;
+        if total_padded_samples > sample_limit {
+            return Err(Error::LimitExceeded("padded VarDCT pixels"));
+        }
+        pixels[c]
+            .try_reserve_exact(samples)
+            .map_err(|_| Error::SizeOverflow)?;
+        pixels[c].resize(samples, 0.0);
     }
     let num_passes = header.passes.num_passes as usize;
     for pass in 0..num_passes {

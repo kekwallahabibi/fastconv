@@ -1024,7 +1024,10 @@ pub(crate) fn meta_apply(
     sample_limit: usize,
 ) -> Result<Vec<TransformStep>> {
     let mut steps: Vec<TransformStep> = Vec::new();
-    let mut cumulative_palette_samples: usize = 0;
+    // Every pool channel allocated by RCT/squeeze/palette transforms is
+    // charged against the caller's one sample limit before it is pushed,
+    // so a global header cannot stack unbounded full-size copies.
+    let mut cumulative_transform_samples: usize = 0;
     for transform in transforms {
         match transform.id {
             TransformId::Rct => {
@@ -1037,6 +1040,11 @@ pub(crate) fn meta_apply(
                     buf_out[i] = infos[begin + i].0;
                     let mut info = infos[begin + i].1;
                     info.output_idx = None;
+                    cumulative_transform_samples = cumulative_transform_samples
+                        .saturating_add(info.size.0.saturating_mul(info.size.1));
+                    if cumulative_transform_samples > sample_limit {
+                        return Err(Error::LimitExceeded("transform pool size"));
+                    }
                     pool_infos.push(info);
                     let new_buf = pool_infos.len() - 1;
                     buf_in[i] = new_buf;
@@ -1099,6 +1107,12 @@ pub(crate) fn meta_apply(
                             output_idx: None,
                             followed_by_palette: chan.followed_by_palette,
                         };
+                        cumulative_transform_samples = cumulative_transform_samples
+                            .saturating_add(first_info.size.0.saturating_mul(first_info.size.1))
+                            .saturating_add(second_info.size.0.saturating_mul(second_info.size.1));
+                        if cumulative_transform_samples > sample_limit {
+                            return Err(Error::LimitExceeded("transform pool size"));
+                        }
                         pool_infos.push(first_info);
                         let buf_first = pool_infos.len() - 1;
                         pool_infos.push(second_info);
@@ -1138,9 +1152,9 @@ pub(crate) fn meta_apply(
                     num_ch,
                 )
                 .map_err(|_| Error::InvalidTransform("palette channels"))?;
-                cumulative_palette_samples = cumulative_palette_samples
+                cumulative_transform_samples = cumulative_transform_samples
                     .saturating_add(num_colors.saturating_add(num_deltas) * num_ch);
-                if cumulative_palette_samples > sample_limit {
+                if cumulative_transform_samples > sample_limit {
                     return Err(Error::LimitExceeded("palette size"));
                 }
                 let bit_depth = infos[begin].1.bit_depth;
@@ -1818,7 +1832,15 @@ pub(crate) fn decode_substream(
             pool_buffers.push(chan);
         }
         let mut pool_infos: Vec<ChannelInfo> = pool_buffers.iter().map(|c| c.info).collect();
-        let coded = meta_apply(&mut infos, &mut pool_infos, &header.transforms, usize::MAX)?;
+        // Local (per-group) transforms duplicate rect-sized targets; bound
+        // the pool by a multiple of the already-allocated target samples
+        // instead of leaving it unlimited.
+        let target_samples: usize = targets
+            .iter()
+            .map(|&(_, rect)| rect.2.saturating_mul(rect.3))
+            .fold(0usize, usize::saturating_add);
+        let pool_limit = target_samples.saturating_mul(16).max(1);
+        let coded = meta_apply(&mut infos, &mut pool_infos, &header.transforms, pool_limit)?;
         local_steps = coded;
         // Patch palette steps with this header's weighted params.
         for step in &mut local_steps {

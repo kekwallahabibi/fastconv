@@ -542,7 +542,10 @@ fn decompress_icc_inner(command_stream: &[u8]) -> Result<Vec<u8>> {
     };
     let output_size = stream.read_varint()?;
     let commands_size = stream.read_varint()?;
-    if output_size > (1 << 28) {
+    // Bound expansion before allocating: decompressed ICC is at most a
+    // small multiple of the entropy-coded command stream (and an absolute
+    // ceiling), never the raw 256 MiB a crafted varint could claim.
+    if output_size > (1 << 24) || output_size > command_stream.len() as u64 * 8 + 4096 {
         return Err(Error::InvalidValue("ICC profile too large"));
     }
     let bytes_read = stream.pos as u64;
@@ -580,6 +583,9 @@ fn decompress_icc_inner(command_stream: &[u8]) -> Result<Vec<u8>> {
             return Err(Error::InvalidValue("ICC tag count"));
         }
         let num_tags = num_tags as u32;
+        if write_pos + 4 > profile.len() {
+            return Err(Error::InvalidValue("ICC tag table overflow"));
+        }
         profile[write_pos..write_pos + 4].copy_from_slice(&num_tags.to_be_bytes());
         write_pos += 4;
         let mut prev_tagstart = num_tags
@@ -621,32 +627,25 @@ fn decompress_icc_inner(command_stream: &[u8]) -> Result<Vec<u8>> {
             }
             prev_tagstart = tagstart;
             prev_tagsize = tagsize;
-            let write_entry =
-                |profile: &mut Vec<u8>, wp: &mut usize, tag: &[u8; 4], start: u32, size: u32| {
-                    profile[*wp..*wp + 4].copy_from_slice(tag);
-                    profile[*wp + 4..*wp + 8].copy_from_slice(&start.to_be_bytes());
-                    profile[*wp + 8..*wp + 12].copy_from_slice(&size.to_be_bytes());
-                    *wp += 12;
-                };
-            write_entry(&mut profile, &mut write_pos, &tag, tagstart, tagsize);
+            icc_write_entry(&mut profile, &mut write_pos, tag, tagstart, tagsize)?;
             if tagcode == 2 {
-                write_entry(&mut profile, &mut write_pos, b"gTRC", tagstart, tagsize);
-                write_entry(&mut profile, &mut write_pos, b"bTRC", tagstart, tagsize);
+                icc_write_entry(&mut profile, &mut write_pos, *b"gTRC", tagstart, tagsize)?;
+                icc_write_entry(&mut profile, &mut write_pos, *b"bTRC", tagstart, tagsize)?;
             } else if tagcode == 3 {
-                write_entry(
+                icc_write_entry(
                     &mut profile,
                     &mut write_pos,
-                    b"gXYZ",
+                    *b"gXYZ",
                     tagstart + tagsize,
                     tagsize,
-                );
-                write_entry(
+                )?;
+                icc_write_entry(
                     &mut profile,
                     &mut write_pos,
-                    b"bXYZ",
+                    *b"bXYZ",
                     tagstart + tagsize * 2,
                     tagsize,
-                );
+                )?;
             }
         }
     }
@@ -674,9 +673,30 @@ fn decompress_icc_inner(command_stream: &[u8]) -> Result<Vec<u8>> {
     Ok(profile)
 }
 
+fn icc_write_entry(
+    profile: &mut [u8],
+    wp: &mut usize,
+    tag: [u8; 4],
+    start: u32,
+    size: u32,
+) -> Result<()> {
+    if *wp + 12 > profile.len() {
+        return Err(Error::InvalidValue("ICC tag table overflow"));
+    }
+    profile[*wp..*wp + 4].copy_from_slice(&tag);
+    profile[*wp + 4..*wp + 8].copy_from_slice(&start.to_be_bytes());
+    profile[*wp + 8..*wp + 12].copy_from_slice(&size.to_be_bytes());
+    *wp += 12;
+    Ok(())
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single spec command-dispatch procedure; splitting would obscure the command table"
 )]
 fn icc_single_command(
     stream: &mut ByteCursor<'_>,
@@ -692,6 +712,12 @@ fn icc_single_command(
         1 => {
             let num = commands.read_varint()? as usize;
             let bytes = stream.read_exact(num)?.to_vec();
+            if write_pos
+                .checked_add(num)
+                .is_none_or(|end| end > profile.len())
+            {
+                return Err(Error::InvalidValue("ICC command overruns profile"));
+            }
             profile[*write_pos..*write_pos + num].copy_from_slice(&bytes);
             *write_pos += num;
         }
@@ -703,6 +729,12 @@ fn icc_single_command(
             } else {
                 shuffle_w4(&bytes)
             };
+            if write_pos
+                .checked_add(num)
+                .is_none_or(|end| end > profile.len())
+            {
+                return Err(Error::InvalidValue("ICC command overruns profile"));
+            }
             profile[*write_pos..*write_pos + num].copy_from_slice(&bytes);
             *write_pos += num;
         }
@@ -751,6 +783,9 @@ fn icc_single_command(
                 };
                 let take = width.min(num - i);
                 for j in 0..take {
+                    if *write_pos >= profile.len() {
+                        return Err(Error::InvalidValue("ICC command overruns profile"));
+                    }
                     let val =
                         u32::from(bytes[i + j]).wrapping_add(predicted >> (8 * (width - 1 - j)));
                     profile[*write_pos] = val as u8;
@@ -761,6 +796,9 @@ fn icc_single_command(
         }
         10 => {
             let start = *write_pos;
+            if start + 20 > profile.len() {
+                return Err(Error::InvalidValue("ICC command overruns profile"));
+            }
             profile[start..start + 4].copy_from_slice(b"XYZ ");
             let rest = stream.read_exact(12)?.to_vec();
             profile[start + 8..start + 20].copy_from_slice(&rest);
@@ -768,6 +806,9 @@ fn icc_single_command(
         }
         16..=23 => {
             let start = *write_pos;
+            if start + 8 > profile.len() {
+                return Err(Error::InvalidValue("ICC command overruns profile"));
+            }
             profile[start..start + 4].copy_from_slice(COMMON_DATA[(command - 16) as usize]);
             *write_pos += 8;
         }
@@ -963,7 +1004,16 @@ fn parse_trc(data: &[u8], offset: usize) -> Result<Trc> {
                 let v = f32::from(be_u16(data, offset + 12)?) / 256.0;
                 return Ok(Trc::Gamma(v));
             }
-            let mut table = Vec::with_capacity(count);
+            // `count` is untrusted: never capacity-size from it before
+            // proving the entries exist in the input slice.
+            let avail_bytes = data.len().saturating_sub(offset + 12);
+            if count > avail_bytes / 2 {
+                return Err(Error::InvalidValue("truncated ICC tag"));
+            }
+            let mut table = Vec::new();
+            table
+                .try_reserve_exact(count)
+                .map_err(|_| Error::SizeOverflow)?;
             for off in (offset + 12..offset + 12 + count * 2).step_by(2) {
                 table.push(f32::from(be_u16(data, off)?) / 65535.0);
             }

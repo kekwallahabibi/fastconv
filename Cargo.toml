@@ -61,7 +61,6 @@ fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 fc-yuv = { path = "crates/deps/fc-yuv" }
 fc-alac = { path = "crates/deps/fc-alac" }
 fc-jxl-dec = { path = "crates/deps/fc-jxl-dec" }
-flacenc = { version = "0.5.1", default-features = false }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
 # default feature (`heifer-av1-dec`) out of the dependency tree.
