@@ -32,6 +32,8 @@ struct SliceHeader {
     /// boundaries, 1 = disabled, 2 = disabled across slice boundaries).
     deblocking_idc: u32,
     redundant_pic_cnt: u32,
+    /// `delta_pic_order_cnt_bottom` (0 when not signalled).
+    poc_bottom_delta: i32,
     alpha_offset: i32,
     beta_offset: i32,
     weight_table0: Vec<crate::mb::WeightSet>,
@@ -198,8 +200,18 @@ impl Decoder {
                         || cur.idr != header.idr)
             }
         };
-        if boundary && let Some(flushed) = self.finish_picture()? {
-            self.frame_queue.push_back(flushed);
+        if boundary {
+            // A replaced picture must be complete; never emit a partial
+            // picture (undecoded macroblocks) as a normal frame.
+            if let Some(cur) = &self.cur {
+                let mb_total = u64::from(cur.sps.mb_width) * u64::from(cur.sps.mb_height);
+                if u64::from(cur.mb_decoded) < mb_total {
+                    return Err(DecodeError::Invalid("incomplete picture at boundary"));
+                }
+            }
+            if let Some(flushed) = self.finish_picture()? {
+                self.frame_queue.push_back(flushed);
+            }
         }
         if self.cur.is_none() {
             // Access the SPS for geometry via pps_sps.
@@ -522,6 +534,7 @@ impl Decoder {
             slice_qp_delta,
             deblocking_idc,
             redundant_pic_cnt,
+            poc_bottom_delta: delta_poc_bottom,
             alpha_offset: alpha_off,
             beta_offset: beta_off,
             weight_table0: wt0,
@@ -679,6 +692,12 @@ impl Decoder {
                     st.mb_beta_off[mb_idx] = header.beta_offset;
                     mb_idx += 1;
                 }
+                // The slice must end with rbsp_trailing_bits (a real stop
+                // bit at the current position), whether the loop ended
+                // at mb_total or via the trailing-bits break above.
+                if !r.at_trailing_only() {
+                    return Err(DecodeError::Invalid("rbsp_stop_one_bit"));
+                }
                 cur_pic.mb_decoded = cur_pic
                     .mb_decoded
                     .saturating_add(u32::try_from(mb_idx - start_mb).unwrap_or(0));
@@ -784,11 +803,26 @@ impl Decoder {
         filtered.is_ref = is_ref;
         let carries_mmco5 = hdr.marking.commands.iter().any(|&(op, _, _)| op == 5);
         self.insert_dpb(filtered, &hdr, &sps);
-        // MMCO 5 rebases POC derivation state for subsequent pictures
-        // (prev lsb/msb, prev frame_num/offset all reset; see §8.2.5.4).
-        self.last_finished_poc = if carries_mmco5 { 0 } else { hdr.poc };
         if carries_mmco5 {
-            self.poc_state.reset_idr();
+            // MMCO 5 rebases POCs so the minimum field POC becomes 0:
+            // prevPicOrderCntLsb = TopFieldOrderCnt − min(top, bottom),
+            // MSB/frame-number state zeroed (spec §8.2.5.4).
+            let bottom = hdr.poc.saturating_add(hdr.poc_bottom_delta);
+            let rebased_top = hdr.poc.saturating_sub(hdr.poc.min(bottom));
+            if let Some(last) = self.dpb.last_mut()
+                && last.frame_num == 0
+                && last.poc == hdr.poc
+            {
+                last.poc = rebased_top;
+            }
+            self.poc_state.prev_poc_lsb = rebased_top;
+            self.poc_state.prev_poc_msb = 0;
+            self.poc_state.prev_frame_num = 0;
+            self.poc_state.prev_frame_num_offset = 0;
+            self.poc_state.prev_poc = rebased_top;
+            self.last_finished_poc = rebased_top;
+        } else {
+            self.last_finished_poc = hdr.poc;
         }
         drop(st);
         Ok(Some(frame))
@@ -926,11 +960,11 @@ impl Decoder {
                         }
                     }
                     // The current picture is renumbered to frame_num 0
-                    // (and rebased POC 0) for all subsequent PicNum/POC
-                    // computations (spec §8.2.5.4 MMCO 5 semantics).
+                    // for all subsequent PicNum computations (spec
+                    // §8.2.5.4 MMCO 5 semantics). Its stored POC is
+                    // rebased by finish_picture (top-field aware).
                     if let Some(last) = self.dpb.last_mut() {
                         last.frame_num = 0;
-                        last.poc = 0;
                     }
                 }
                 // Mark the current picture as long-term with idx arg1;

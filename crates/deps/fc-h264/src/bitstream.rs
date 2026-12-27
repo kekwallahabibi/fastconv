@@ -32,6 +32,13 @@ impl<'a> BitReader<'a> {
     /// bits — it means the slice data ran out (truncated), since every
     /// encoded slice carries its stop bit.
     pub(crate) fn at_trailing_only(&self) -> bool {
+        // The stop bit directly follows the last syntax element: the
+        // first remaining bit must be that 1 (leading zeros are data
+        // that was never consumed, i.e. a truncated/invalid slice).
+        let total0 = self.data.len().saturating_mul(8);
+        if self.pos >= total0 || (self.data[self.pos / 8] >> (7 - (self.pos % 8))) & 1 == 0 {
+            return false;
+        }
         let mut seen_stop = false;
         let mut pos = self.pos;
         let total = self.data.len().saturating_mul(8);
