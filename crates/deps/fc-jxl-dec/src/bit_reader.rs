@@ -293,7 +293,9 @@ mod peek_tests {
 
     #[test]
     fn peek_matches_read_including_truncated_tail() {
-        let data: Vec<u8> = (0..64u32).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let data: Vec<u8> = (0..64u32)
+            .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap_or(0))
+            .collect();
         for pos in 0..data.len() * 8 {
             for n in [1usize, 3, 4, 7, 8, 13, 16] {
                 let mut br = BitReader::new(&data);
