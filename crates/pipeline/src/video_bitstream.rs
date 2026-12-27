@@ -532,14 +532,15 @@ pub(crate) fn hvcc_to_annex_b(
         .map_err(|err| err.to_string())
 }
 
-pub(crate) fn annex_b_to_hvcc(annex_b: &[u8]) -> Vec<u8> {
-    annex_b_to_hvcc_with_keyframe(annex_b).0
+pub(crate) fn annex_b_to_hvcc(annex_b: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(annex_b_to_hvcc_with_keyframe(annex_b)?.0)
 }
 
 /// Converts an Annex-B HEVC access unit to length-prefixed HVCC and reports
 /// whether it contains an IRAP slice (NALU types 16..=21) in a single pass.
-pub(crate) fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
-    fc_h265::hvcc::annex_b_to_hvcc_with_keyframe(annex_b)
+/// Allocation failure is an error, never an empty sample.
+pub(crate) fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    fc_h265::hvcc::annex_b_to_hvcc_with_keyframe(annex_b).map_err(|err| err.to_string())
 }
 
 pub(crate) fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
@@ -2028,7 +2029,7 @@ mod tests {
         assert_eq!(config.len(), 60);
         assert_eq!(config[21] & 3, 3);
         assert_eq!(config[22], 3);
-        let hvcc_sample = annex_b_to_hvcc(&annex_b);
+        let hvcc_sample = annex_b_to_hvcc(&annex_b)?;
         let out = hvcc_to_annex_b(&config, &hvcc_sample, false)?;
         assert!(out.ends_with(&[0, 0, 0, 1, 0x26, 0x01, 0x02]));
         assert!(extract_hvcc_from_annex_b(&[0, 0, 1, 0x26, 0x01]).is_none());

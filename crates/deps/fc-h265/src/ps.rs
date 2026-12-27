@@ -875,9 +875,11 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     {
         return Err(Error::Invalid("transform block size constraints"));
     }
-    s.max_transform_hierarchy_depth_inter = u8::try_from(r.read_ue_max(4)?)
+    // §7.4.3.2.1: hierarchy depths are at most CtbLog2SizeY - MinTbLog2SizeY.
+    let max_transform_depth = u32::from(s.log2_ctb_size - s.log2_min_tb_size);
+    s.max_transform_hierarchy_depth_inter = u8::try_from(r.read_ue_max(max_transform_depth)?)
         .map_err(|_| Error::Invalid("max transform depth overflow"))?;
-    s.max_transform_hierarchy_depth_intra = u8::try_from(r.read_ue_max(4)?)
+    s.max_transform_hierarchy_depth_intra = u8::try_from(r.read_ue_max(max_transform_depth)?)
         .map_err(|_| Error::Invalid("max transform depth overflow"))?;
     s.scaling_list_enabled = r.read_flag()?;
     if s.scaling_list_enabled && r.read_flag()? {

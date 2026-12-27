@@ -164,8 +164,14 @@ pub fn hvcc_to_annex_b(
 /// Converts an Annex-B HEVC access unit to a length-prefixed `hvcC` sample
 /// (AUD units dropped), reporting whether it contains an IRAP slice
 /// (NAL types 16..=21) in a single pass.
-#[must_use]
-pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] when the output size overflows and
+/// [`Error::Allocation`] when the output buffer cannot be reserved — an
+/// allocation failure is distinct from a genuinely empty or AUD-only input,
+/// so callers fail the encode instead of silently dropping the frame.
+pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> Result<(Vec<u8>, bool)> {
     let nalus = annex_b_nalus(annex_b);
     // Exact checked size (3-byte start codes grow by 1 byte under a 4-byte
     // length prefix per NAL): reserve once instead of infallible growth.
@@ -174,15 +180,14 @@ pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
         if hevc_nalu_type(nalu) == Some(35) || u32::try_from(nalu.len()).is_err() {
             continue;
         }
-        match total.checked_add(4).and_then(|t| t.checked_add(nalu.len())) {
-            Some(t) => total = t,
-            None => return (Vec::new(), false),
-        }
+        total = total
+            .checked_add(4)
+            .and_then(|t| t.checked_add(nalu.len()))
+            .ok_or(Error::Overflow("hvcC sample size"))?;
     }
     let mut out: Vec<u8> = Vec::new();
-    if out.try_reserve_exact(total).is_err() {
-        return (Vec::new(), false);
-    }
+    out.try_reserve_exact(total)
+        .map_err(|_| Error::Allocation("hvcC sample buffer"))?;
     let mut keyframe = false;
     for nalu in nalus {
         let kind = hevc_nalu_type(nalu);
@@ -198,13 +203,16 @@ pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(nalu);
     }
-    (out, keyframe)
+    Ok((out, keyframe))
 }
 
 /// Converts an Annex-B HEVC access unit to a length-prefixed `hvcC` sample.
-#[must_use]
-pub fn annex_b_to_hvcc(annex_b: &[u8]) -> Vec<u8> {
-    annex_b_to_hvcc_with_keyframe(annex_b).0
+///
+/// # Errors
+///
+/// Same allocation/overflow contract as [`annex_b_to_hvcc_with_keyframe`].
+pub fn annex_b_to_hvcc(annex_b: &[u8]) -> Result<Vec<u8>> {
+    Ok(annex_b_to_hvcc_with_keyframe(annex_b)?.0)
 }
 
 /// Builds an `hvcC` configuration record from the parameter sets found in an
@@ -296,6 +304,12 @@ pub fn build_hvcc_config(
             .checked_add(3)
             .ok_or(Error::Overflow("hvcC record size"))?;
         for nal in nals {
+            // The reader rejects parameter NALs shorter than the 2-byte
+            // header; the writer must not report success for a record the
+            // reader necessarily rejects.
+            if nal.len() < 2 {
+                return Err(Error::Invalid("hvcC parameter NAL too short"));
+            }
             total = total
                 .checked_add(2)
                 .and_then(|t| t.checked_add(nal.len()))
@@ -386,12 +400,12 @@ mod tests {
         assert_eq!(config.len(), 60);
         assert_eq!(config[21] & 3, 3);
         assert_eq!(config[22], 3);
-        let (hvcc_sample, keyframe) = annex_b_to_hvcc_with_keyframe(&annex_b);
+        let (hvcc_sample, keyframe) = annex_b_to_hvcc_with_keyframe(&annex_b)?;
         assert!(keyframe);
         let out = hvcc_to_annex_b(&config, &hvcc_sample, false)?;
         assert!(out.ends_with(&[0, 0, 0, 1, 0x26, 0x01, 0x02]));
         assert!(extract_hvcc_from_annex_b(&[0, 0, 1, 0x26, 0x01]).is_none());
-        let _ = annex_b_to_hvcc(&annex_b);
+        assert_eq!(annex_b_to_hvcc(&annex_b)?.len(), hvcc_sample.len());
         Ok(())
     }
 

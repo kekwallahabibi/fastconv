@@ -557,7 +557,9 @@ impl StreamPacketAssembler {
         }
         let payload = match self.codec {
             VideoCodec::H264 => annex_b_to_avcc(&data),
-            VideoCodec::Hevc => annex_b_to_hvcc(&data),
+            VideoCodec::Hevc => {
+                annex_b_to_hvcc(&data).map_err(|reason| encode_error(&self.path, &reason))?
+            }
             _ => data,
         };
         if payload.is_empty() {

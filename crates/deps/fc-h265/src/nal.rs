@@ -104,8 +104,9 @@ pub fn rbsp_from_nal(nalu: &[u8]) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// Returns [`Error::Truncated`] when a length prefix or payload runs past
-/// the sample, [`Error::Invalid`] for a length size outside 1..=4, and
-/// [`Error::Overflow`] when offsets overflow.
+/// the sample, [`Error::Invalid`] for a length size outside 1..=4,
+/// [`Error::Overflow`] when offsets overflow, and [`Error::Allocation`]
+/// when the view list cannot grow.
 pub fn length_prefixed_nalus(sample: &[u8], length_size: usize) -> Result<Vec<&[u8]>> {
     if !(1..=4).contains(&length_size) {
         return Err(Error::Invalid("unsupported NALU length size"));
@@ -133,6 +134,9 @@ pub fn length_prefixed_nalus(sample: &[u8], length_size: usize) -> Result<Vec<&[
             .get(idx..end)
             .ok_or(Error::Truncated("truncated NALU payload"))?;
         if !nalu.is_empty() {
+            nalus
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation("NALU view list"))?;
             nalus.push(nalu);
         }
         idx = end;

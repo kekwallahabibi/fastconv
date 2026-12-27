@@ -1137,7 +1137,7 @@ impl MediaCodecPacketAssembler {
         let keyframe_hint = flags & BUFFER_FLAG_KEY_FRAME != 0;
         let (sample, bitstream_keyframe) = match self.codec {
             VideoCodec::H264 => annex_b_to_avcc_with_keyframe(data),
-            VideoCodec::Hevc => annex_b_to_hvcc_with_keyframe(data),
+            VideoCodec::Hevc => annex_b_to_hvcc_with_keyframe(data).map_err(pack_error)?,
             VideoCodec::Av1 => (data.to_vec(), is_av1_keyframe(data)),
             _ => (data.to_vec(), false),
         };

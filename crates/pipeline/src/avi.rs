@@ -510,7 +510,8 @@ pub(crate) fn demux_avi(path: &Path) -> Result<DemuxedMedia, PipelineError> {
                     };
                     let (canonical, sync) = crate::video_container::video_packet_from_annex_b(
                         &mut proxy, data, keyframe,
-                    );
+                    )
+                    .map_err(|reason| avi_error(path, reason))?;
                     streams[number].config = proxy.config;
                     (canonical, sync)
                 } else {

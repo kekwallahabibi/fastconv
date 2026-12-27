@@ -88,7 +88,7 @@ fn libx265_hvcc_extract_and_build_round_trip() -> Result<(), Error> {
     assert_eq!(built_sets, sets, "both flavours carry identical NAL arrays");
 
     // Sample conversion round-trips the parameter sets as a sample.
-    let (sample, keyframe) = annex_b_to_hvcc_with_keyframe(PARAM_SETS);
+    let (sample, keyframe) = annex_b_to_hvcc_with_keyframe(PARAM_SETS)?;
     assert!(!keyframe, "parameter sets alone are no IRAP picture");
     let back = hvcc_to_annex_b(&extracted, &sample, false)?;
     assert_eq!(annex_b_nalus(&back), nalus);

@@ -2453,7 +2453,7 @@ pub(crate) fn video_packet_from_annex_b(
     track: &mut ContainerTrack,
     data: &[u8],
     keyframe: bool,
-) -> (Vec<u8>, bool) {
+) -> Result<(Vec<u8>, bool), String> {
     match track.codec {
         VideoCodec::H264 => {
             if track.config.is_empty()
@@ -2462,10 +2462,10 @@ pub(crate) fn video_packet_from_annex_b(
             {
                 track.config = config;
             }
-            (
+            Ok((
                 annex_b_to_avcc(data),
                 is_h264_keyframe_annex_b(data) || keyframe,
-            )
+            ))
         }
         VideoCodec::Hevc => {
             if track.config.is_empty()
@@ -2474,10 +2474,10 @@ pub(crate) fn video_packet_from_annex_b(
             {
                 track.config = config;
             }
-            (
-                annex_b_to_hvcc(data),
+            Ok((
+                annex_b_to_hvcc(data)?,
                 is_hevc_keyframe_annex_b(data) || keyframe,
-            )
+            ))
         }
         VideoCodec::Av1 => {
             if track.config.is_empty()
@@ -2486,9 +2486,9 @@ pub(crate) fn video_packet_from_annex_b(
             {
                 track.config = config;
             }
-            (data.to_vec(), is_av1_keyframe(data) || keyframe)
+            Ok((data.to_vec(), is_av1_keyframe(data) || keyframe))
         }
-        _ => (data.to_vec(), keyframe),
+        _ => Ok((data.to_vec(), keyframe)),
     }
 }
 
