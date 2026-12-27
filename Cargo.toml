@@ -34,6 +34,7 @@ members = [
     "crates/deps/fc-containr",
     "crates/deps/fc-jxl-dec",
     "crates/deps/fc-h265",
+    "crates/deps/fc-jxl-enc",
     "xtask",
 ]
 
@@ -175,6 +176,8 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-jxl-dec]
 opt-level = 3
+[profile.release-mobile.package.fc-jxl-enc]
+opt-level = 3
 [profile.release-mobile.package.jxl-encoder]
 opt-level = 3
 [profile.release-mobile.package.jixel]
@@ -258,6 +261,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-h265]
+opt-level = 3
+
+[profile.dev.package.fc-jxl-enc]
 opt-level = 3
 
 [profile.dev.package.jxl-encoder]
