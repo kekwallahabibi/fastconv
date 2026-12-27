@@ -1087,6 +1087,7 @@ dependencies = [
  "fc-containr",
  "fc-flac",
  "fc-gif",
+ "fc-h265",
  "fc-ico",
  "fc-jpeg-dec",
  "fc-jpeg-enc",
@@ -1183,6 +1184,10 @@ version = "0.1.0"
 dependencies = [
  "fc-lzw",
 ]
+
+[[package]]
+name = "fc-h265"
+version = "0.1.0"
 
 [[package]]
 name = "fc-ico"

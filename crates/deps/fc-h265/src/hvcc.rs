@@ -1,0 +1,376 @@
+//! `hvcC` configuration-record parsing and generation plus Annex-B sample
+//! conversion (ISO/IEC 14496-15 §8.3.3).
+//!
+//! Two generation flavours exist on purpose, matching the two producers the
+//! pipeline has always had:
+//!
+//! * [`extract_hvcc_from_annex_b`] copies the first SPS's raw
+//!   `profile_tier_level` bytes and writes the fixed header fields
+//!   (chroma/bit-depth/temporal-layers zeroed, arrays without the
+//!   completeness bit). It never requires a fully valid SPS.
+//! * [`build_hvcc_config`] writes the real header fields taken from a parsed
+//!   [`crate::ps::SpsHeader`] and sets the array-completeness bit — the
+//!   flavour HEIF muxing needs.
+
+use crate::nal::{annex_b_nalus, copy_nal, hevc_nalu_type, length_prefixed_nalus, push_annex_b};
+use crate::ps::SpsHeader;
+use crate::{Error, Result};
+
+fn be_u16(bytes: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?))
+}
+
+/// Parses an `hvcC` record: returns the sample length-field size and the
+/// VPS/SPS/PPS parameter-set NAL units (types 32..=34) it carries.
+///
+/// # Errors
+///
+/// Returns [`Error::Truncated`] on a short record, [`Error::Overflow`] on
+/// checked-offset overflow, and [`Error::Allocation`] when a copied
+/// parameter set cannot be reserved.
+pub fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
+    let length_size = usize::from(
+        *hvcc
+            .get(21)
+            .ok_or(Error::Truncated("truncated hvcC header"))?
+            & 3,
+    )
+    .checked_add(1)
+    .ok_or(Error::Overflow("hvcC length size overflow"))?;
+    let arrays = usize::from(
+        *hvcc
+            .get(22)
+            .ok_or(Error::Truncated("truncated hvcC array count"))?,
+    );
+    let mut idx = 23_usize;
+    let mut sets: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..arrays {
+        let kind = *hvcc
+            .get(idx)
+            .ok_or(Error::Truncated("truncated hvcC array header"))?
+            & 0x3F;
+        let count = usize::from(
+            be_u16(
+                hvcc.get(idx + 1..)
+                    .ok_or(Error::Truncated("truncated hvcC array count"))?,
+            )
+            .ok_or(Error::Truncated("truncated hvcC array count"))?,
+        );
+        idx = idx
+            .checked_add(3)
+            .ok_or(Error::Overflow("hvcC offset overflow"))?;
+        for _ in 0..count {
+            let len = usize::from(
+                be_u16(
+                    hvcc.get(idx..)
+                        .ok_or(Error::Truncated("truncated hvcC NALU length"))?,
+                )
+                .ok_or(Error::Truncated("truncated hvcC NALU length"))?,
+            );
+            idx = idx
+                .checked_add(2)
+                .ok_or(Error::Overflow("hvcC offset overflow"))?;
+            let end = idx
+                .checked_add(len)
+                .ok_or(Error::Overflow("hvcC NALU overflow"))?;
+            let nal = hvcc
+                .get(idx..end)
+                .ok_or(Error::Truncated("truncated hvcC NALU"))?;
+            if matches!(kind, 32..=34) {
+                sets.push(copy_nal(nal)?);
+            }
+            idx = end;
+        }
+    }
+    Ok((length_size, sets))
+}
+
+/// Converts an `hvcC` sample to Annex-B. With `prepend_param_sets`, missing
+/// VPS/SPS/PPS units from the configuration record are emitted first.
+///
+/// # Errors
+///
+/// Propagates the [`hvcc_param_sets`] and sample-splitting errors.
+pub fn hvcc_to_annex_b(
+    hvcc_config: &[u8],
+    hvcc_sample: &[u8],
+    prepend_param_sets: bool,
+) -> Result<Vec<u8>> {
+    let (length_size, params) = hvcc_param_sets(hvcc_config)?;
+    let sample_nalus = length_prefixed_nalus(hvcc_sample, length_size)?;
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve(hvcc_sample.len() + params.len() * 8)
+        .map_err(|_| Error::Allocation("Annex-B output buffer"))?;
+    if prepend_param_sets {
+        let present: Vec<u8> = sample_nalus
+            .iter()
+            .filter_map(|n| hevc_nalu_type(n))
+            .collect();
+        for nalu in &params {
+            let kind = hevc_nalu_type(nalu);
+            if matches!(kind, Some(32..=34)) && !present.contains(&kind.unwrap_or(0)) {
+                push_annex_b(&mut out, nalu);
+            }
+        }
+    }
+    for nalu in sample_nalus {
+        push_annex_b(&mut out, nalu);
+    }
+    Ok(out)
+}
+
+/// Converts an Annex-B HEVC access unit to a length-prefixed `hvcC` sample
+/// (AUD units dropped), reporting whether it contains an IRAP slice
+/// (NAL types 16..=21) in a single pass.
+#[must_use]
+pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
+    let mut out: Vec<u8> = Vec::new();
+    // The input already lives in memory; growing to its size plus the
+    // length-prefix slack cannot exceed roughly 2x the caller's buffer.
+    if out.try_reserve(annex_b.len() + 16).is_err() {
+        return (Vec::new(), false);
+    }
+    let mut keyframe = false;
+    for nalu in annex_b_nalus(annex_b) {
+        let kind = hevc_nalu_type(nalu);
+        if matches!(kind, Some(16..=21)) {
+            keyframe = true;
+        }
+        if kind == Some(35) {
+            continue;
+        }
+        let Ok(len) = u32::try_from(nalu.len()) else {
+            continue;
+        };
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(nalu);
+    }
+    (out, keyframe)
+}
+
+/// Converts an Annex-B HEVC access unit to a length-prefixed `hvcC` sample.
+#[must_use]
+pub fn annex_b_to_hvcc(annex_b: &[u8]) -> Vec<u8> {
+    annex_b_to_hvcc_with_keyframe(annex_b).0
+}
+
+/// Builds an `hvcC` configuration record from the parameter sets found in an
+/// Annex-B stream, copying the first SPS's raw `profile_tier_level` bytes
+/// (zero-padded when the SPS is short) and writing fixed header fields.
+/// Returns `None` without both SPS and PPS units.
+#[must_use]
+pub fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
+    let mut vps: Vec<Vec<u8>> = Vec::new();
+    let mut sps: Vec<Vec<u8>> = Vec::new();
+    let mut pps: Vec<Vec<u8>> = Vec::new();
+    for nalu in annex_b_nalus(annex_b) {
+        match hevc_nalu_type(nalu) {
+            Some(32) => vps.push(copy_nal(nalu).ok()?),
+            Some(33) => sps.push(copy_nal(nalu).ok()?),
+            Some(34) => pps.push(copy_nal(nalu).ok()?),
+            _ => {}
+        }
+    }
+    if sps.is_empty() || pps.is_empty() {
+        return None;
+    }
+    let first_sps = sps.first()?;
+    // The two-byte NAL header is not part of the RBSP. The first RBSP byte
+    // holds sps_video_parameter_set_id / max_sub_layers / nesting flag;
+    // profile_tier_level follows it and ends with general_level_idc.
+    let rbsp = crate::nal::strip_emulation_prevention(first_sps.get(2..).unwrap_or(&[])).ok()?;
+    let mut profile_tier_level = [0_u8; 12];
+    if let Some(bytes) = rbsp.get(1..) {
+        let copied = bytes.len().min(profile_tier_level.len());
+        profile_tier_level[..copied].copy_from_slice(&bytes[..copied]);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve(23 + vps.len() * 8 + sps.len() * 8 + pps.len() * 8)
+        .ok()?;
+    out.push(1);
+    out.extend_from_slice(&profile_tier_level);
+    out.extend_from_slice(&[0xF0, 0x00, 0xFC, 0xFC, 0xF8, 0xF8, 0x00, 0x00, 0x03, 3]);
+    for (kind, sets) in [(32_u8, &vps), (33, &sps), (34, &pps)] {
+        let count = u16::try_from(sets.len()).ok()?;
+        out.push(kind);
+        out.extend_from_slice(&count.to_be_bytes());
+        for nalu in sets {
+            let len = u16::try_from(nalu.len()).ok()?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(nalu);
+        }
+    }
+    Some(out)
+}
+
+/// Builds an `hvcC` configuration record with real header fields from a
+/// parsed SPS header (array-completeness bit set, `lengthSizeMinusOne = 3`).
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] when a NAL count or length exceeds the
+/// 16-bit `hvcC` fields and [`Error::Allocation`] when the record buffer
+/// cannot be reserved.
+pub fn build_hvcc_config(
+    header: &SpsHeader,
+    vps_nals: &[&[u8]],
+    sps_nals: &[&[u8]],
+    pps_nals: &[&[u8]],
+) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve(128)
+        .map_err(|_| Error::Allocation("hvcC record buffer"))?;
+    // configurationVersion = 1 (ISO/IEC 14496-15 §8.3.3.1.2)
+    out.push(1);
+    out.push(header.ptl.profile_space_tier_idc);
+    out.extend_from_slice(&header.ptl.profile_compatibility_flags);
+    out.extend_from_slice(&header.ptl.constraint_indicator_flags);
+    out.push(header.ptl.level_idc);
+    // reserved(4)=1111 | min_spatial_segmentation_idc(12)=0
+    out.extend_from_slice(&0xF000_u16.to_be_bytes());
+    // reserved(6)=111111 | parallelismType(2)=0
+    out.push(0xFC);
+    // reserved(6)=111111 | chromaFormat(2)
+    out.push(0xFC | u8::try_from(header.chroma_format_idc & 0x03).unwrap_or(0));
+    // reserved(5)=11111 | bitDepthLumaMinus8(3)
+    out.push(0xF8 | u8::try_from(header.bit_depth_luma_minus8 & 0x07).unwrap_or(0));
+    // reserved(5)=11111 | bitDepthChromaMinus8(3)
+    out.push(0xF8 | u8::try_from(header.bit_depth_chroma_minus8 & 0x07).unwrap_or(0));
+    // avgFrameRate(16)=0
+    out.extend_from_slice(&0_u16.to_be_bytes());
+    // constantFrameRate(2)=0 | numTemporalLayers(3) | temporalIdNested(1) | lengthSizeMinusOne(2)=3
+    let num_temporal_layers = (u32::from(header.max_sub_layers_minus1) + 1) & 0x07;
+    let packed_flags = u8::try_from(
+        (num_temporal_layers << 3)
+            | (u32::from(u8::from(header.temporal_id_nesting_flag)) << 2)
+            | 3,
+    )
+    .unwrap_or(3);
+    out.push(packed_flags);
+    // numOfArrays = 3 (VPS, SPS, PPS)
+    out.push(3);
+
+    for (nal_type, nals) in [(32_u8, vps_nals), (33, sps_nals), (34, pps_nals)] {
+        // array_completeness(1)=1 | reserved(1)=0 | NAL_unit_type(6)
+        out.push(0x80 | (nal_type & 0x3F));
+        let count_u16 = u16::try_from(nals.len()).map_err(|_| Error::Overflow("hvcC NAL count"))?;
+        out.extend_from_slice(&count_u16.to_be_bytes());
+        for nal in nals {
+            let nal_len_u16 = u16::try_from(nal.len())
+                .map_err(|_| Error::Overflow("hvcC parameter NAL length"))?;
+            out.extend_from_slice(&nal_len_u16.to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        annex_b_to_hvcc, annex_b_to_hvcc_with_keyframe, build_hvcc_config,
+        extract_hvcc_from_annex_b, hvcc_param_sets, hvcc_to_annex_b,
+    };
+    use crate::Error;
+    use crate::ps::{ProfileTierLevel, SpsHeader, parse_sps_header};
+
+    fn sample_annex_b() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
+        out.extend_from_slice(&[0, 0, 1, 0x42, 0x01, 0x01, 0x01]);
+        out.extend_from_slice(&[0, 0, 1, 0x44, 0x01, 0xC0]);
+        out.extend_from_slice(&[0, 0, 1, 0x26, 0x01, 0x02]);
+        out
+    }
+
+    #[test]
+    fn annex_b_hvcc_round_trip() -> Result<(), Error> {
+        let annex_b = sample_annex_b();
+        let config = extract_hvcc_from_annex_b(&annex_b).ok_or(Error::Invalid("hvcC expected"))?;
+        assert_eq!(config.len(), 49);
+        assert_eq!(config[21] & 3, 3);
+        assert_eq!(config[22], 3);
+        let (hvcc_sample, keyframe) = annex_b_to_hvcc_with_keyframe(&annex_b);
+        assert!(keyframe);
+        let out = hvcc_to_annex_b(&config, &hvcc_sample, false)?;
+        assert!(out.ends_with(&[0, 0, 0, 1, 0x26, 0x01, 0x02]));
+        assert!(extract_hvcc_from_annex_b(&[0, 0, 1, 0x26, 0x01]).is_none());
+        let _ = annex_b_to_hvcc(&annex_b);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_copies_profile_tier_level_without_emulation_bytes() -> Result<(), Error> {
+        // SPS: header, one prefix byte, then a 12-byte profile_tier_level
+        // whose compatibility flags contain an emulation-prevention byte.
+        let mut annex_b = vec![
+            0, 0, 1, 0x42, 0x01, 0x01, 0x42, 0x00, 0x00, 0x03, 0xFF, 0xAA, 0x11, 0x22, 0x33, 0x44,
+            0x55, 0x66, 0x5A,
+        ];
+        annex_b.extend_from_slice(&[0, 0, 1, 0x40, 0x01, 0x01, 0x01]);
+        annex_b.extend_from_slice(&[0, 0, 1, 0x44, 0x01, 0xC0]);
+        let config = extract_hvcc_from_annex_b(&annex_b).ok_or(Error::Invalid("hvcC expected"))?;
+        assert_eq!(config[1], 0x42, "general_profile_space/tier/idc");
+        assert_eq!(&config[2..6], &[0x00, 0x00, 0xFF, 0xAA]);
+        assert_eq!(config[12], 0x5A, "general_level_idc");
+        assert_eq!(
+            &config[13..23],
+            &[0xF0, 0x00, 0xFC, 0xFC, 0xF8, 0xF8, 0x00, 0x00, 0x03, 3]
+        );
+        // The NALU arrays still carry the raw, unmodified SPS bytes.
+        assert!(config.windows(16).any(|w| w
+            == [
+                0x42, 0x01, 0x01, 0x42, 0x00, 0x00, 0x03, 0xFF, 0xAA, 0x11, 0x22, 0x33, 0x44, 0x55,
+                0x66, 0x5A
+            ]));
+        Ok(())
+    }
+
+    #[test]
+    fn build_config_writes_real_header_fields() -> Result<(), Error> {
+        let header = SpsHeader {
+            max_sub_layers_minus1: 2,
+            temporal_id_nesting_flag: true,
+            ptl: ProfileTierLevel {
+                profile_space_tier_idc: 0x01,
+                profile_compatibility_flags: [0x60, 0x00, 0x00, 0x00],
+                constraint_indicator_flags: [0x90, 0, 0, 0, 0, 0],
+                level_idc: 120,
+            },
+            chroma_format_idc: 1,
+            bit_depth_luma_minus8: 2,
+            bit_depth_chroma_minus8: 2,
+            ..SpsHeader::default()
+        };
+        let vps: &[&[u8]] = &[&[0x40, 0x01, 0x0C]];
+        let sps: &[&[u8]] = &[&[0x42, 0x01, 0x01]];
+        let pps: &[&[u8]] = &[&[0x44, 0x01, 0xC0]];
+        let config = build_hvcc_config(&header, vps, sps, pps)?;
+        assert_eq!(config[0], 1);
+        assert_eq!(config[1], 0x01);
+        assert_eq!(&config[2..6], &[0x60, 0, 0, 0]);
+        assert_eq!(config[6], 0x90);
+        assert_eq!(config[12], 120);
+        assert_eq!(config[16], 0xFC | 1, "chromaFormat");
+        assert_eq!(config[17], 0xF8 | 2, "bitDepthLumaMinus8");
+        assert_eq!(config[18], 0xF8 | 2, "bitDepthChromaMinus8");
+        // numTemporalLayers=(2+1), temporalIdNested=1, lengthSizeMinusOne=3.
+        assert_eq!(config[21], (3 << 3) | (1 << 2) | 3);
+        assert_eq!(config[22], 3);
+        assert_eq!(config[23], 0x80 | 32, "array completeness + VPS");
+        let (length_size, sets) = hvcc_param_sets(&config)?;
+        assert_eq!(length_size, 4);
+        assert_eq!(sets.len(), 3);
+        assert_eq!(sets[1], [0x42, 0x01, 0x01]);
+        // The header used for qbus must round-trip through the SPS parser.
+        let parsed = parse_sps_header(&crate::nal::rbsp_from_nal(&[0x42, 0x01, 0x01, 0x01, 0x60])?);
+        assert!(parsed.is_err(), "truncated SPS header must not parse");
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_records_are_errors() {
+        assert!(hvcc_param_sets(&[1, 2, 3]).is_err());
+        assert!(hvcc_to_annex_b(&[1_u8; 23], &[0, 0], false).is_err());
+    }
+}

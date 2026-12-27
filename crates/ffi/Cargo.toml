@@ -98,6 +98,8 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-enc]
 opt-level = 3
+[profile.release-mobile.package.fc-h265]
+opt-level = 3
 [profile.release-mobile.package.fc-png]
 opt-level = 3
 [profile.release-mobile.package.fdeflate]
