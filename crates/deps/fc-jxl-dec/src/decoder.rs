@@ -1680,19 +1680,23 @@ fn blend_frame(
     let metadata = &file_header.metadata;
     let _ = metadata;
     // Source frame for blending: canvas (source 0) or a reference slot.
-    let source_idx = header.blending_info.source as usize;
-    let src_canvas: Option<&Canvas> = if source_idx == 0 {
-        None
-    } else if source_idx <= 4 {
-        if pre_ct_slots[source_idx - 1].is_some() {
-            return Err(Error::Unsupported(
-                "blending from pre-colour-transform reference",
-            ));
+    // Each channel descriptor (colour and every extra channel) selects its
+    // own background source.
+    let resolve_src = |source: usize| -> Result<Option<&Canvas>> {
+        if source == 0 {
+            Ok(None)
+        } else if source <= 4 {
+            if pre_ct_slots[source - 1].is_some() {
+                return Err(Error::Unsupported(
+                    "blending from pre-colour-transform reference",
+                ));
+            }
+            Ok(reference_slots[source - 1].as_ref())
+        } else {
+            Ok(None)
         }
-        reference_slots[source_idx - 1].as_ref()
-    } else {
-        None
     };
+    let src_canvas: Option<&Canvas> = resolve_src(header.blending_info.source as usize)?;
     let (src_color, src_dims_used): (Vec<Vec<f32>>, (usize, usize)) = match src_canvas {
         Some(c) => (c.color.clone(), c.dims),
         None => (
@@ -1811,20 +1815,21 @@ fn blend_frame(
                 }
                 let (ew, _eh) = extra_dims[ei];
                 let fg = extra[ei][cy * ew + cx];
-                let bg = match src_canvas {
+                let info = header.ec_blending_info.get(ei).copied().unwrap_or_default();
+                let ec_src_canvas = resolve_src(info.source as usize)?;
+                let bg = match ec_src_canvas {
                     Some(sc) if ei < sc.extra.len() && cidx < sc.extra[ei].len() => {
                         sc.extra[ei][cidx]
                     }
                     _ => canvas.extra[ei][cidx],
                 };
-                let info = header.ec_blending_info.get(ei).copied().unwrap_or_default();
                 canvas.extra[ei][cidx] = match info.mode {
                     BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
                         // Each extra channel blends against ITS descriptor's
                         // selected alpha channel, not the colour descriptor's.
                         let ec_alpha = Some(info.alpha_channel as usize);
                         let fa = alpha_value(extra, extra_dims, ec_alpha, cx, cy);
-                        let ba = match src_canvas {
+                        let ba = match ec_src_canvas {
                             Some(sc) => canvas_alpha(sc, ec_alpha, cidx),
                             None => canvas_alpha(canvas, ec_alpha, cidx),
                         };
