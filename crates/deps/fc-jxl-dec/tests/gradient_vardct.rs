@@ -75,3 +75,31 @@ fn gradient_vardct_decodes_matching_libjxl() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+/// Regression: scanning through a `BufReader<Take<File>>` must terminate.
+/// `available_bytes` on take-limited readers reports the take limit at EOF
+/// (seek-to-end), never 0, so exhaustion must come from zero-length reads —
+/// otherwise `process` returns `NeedMoreInput` forever after the last frame.
+#[test]
+fn scan_via_take_reader_reaches_complete() -> Result<(), Box<dyn Error>> {
+    use fc_jxl_dec::api::JxlBitstreamInput;
+    use std::io::Read;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/gradient-320x240-vardct.jxl"
+    );
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file.take(512 * 1024 * 1024));
+    let mut opts = JxlDecoderOptions::default();
+    opts.scan_frames_only = true;
+    let mut dec = JxlDecoder::new(opts);
+    for _ in 0..100 {
+        match dec.process(&mut reader, None, None) {
+            Ok(Event::Complete) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(format!("scan failed: {e:?}").into()),
+        }
+        let _ = reader.available_bytes();
+    }
+    Err("scan did not reach Complete within 100 process calls".into())
+}

@@ -10,9 +10,9 @@ use std::io::{self, IoSliceMut};
 
 use crate::api::{
     AlphaMode, Event, ExtraChannel, JxlAnimation, JxlAuxBox, JxlAuxBoxType, JxlBasicInfo,
-    JxlBitDepth, JxlColorEncoding, JxlColorProfile, JxlColorSpace, JxlColorType, JxlDecoderOptions,
-    JxlExtraChannel, JxlFrameHeader, JxlOutputBuffer, JxlPixelFormat, JxlPrimaries,
-    JxlRenderingIntent, JxlTransferFunction, JxlWhitePoint, Orientation, ToneMapping,
+    JxlBitDepth, JxlColorEncoding, JxlColorProfile, JxlColorSpace, JxlColorType, JxlDataFormat,
+    JxlDecoderOptions, JxlExtraChannel, JxlFrameHeader, JxlOutputBuffer, JxlPixelFormat,
+    JxlPrimaries, JxlRenderingIntent, JxlTransferFunction, JxlWhitePoint, Orientation, ToneMapping,
     VisibleFrameInfo,
 };
 use crate::bit_reader::BitReader;
@@ -37,6 +37,8 @@ const MAX_BUFFERED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PULL_BYTES: usize = 8 * 1024 * 1024;
 const FLAG_INPUT_EXHAUSTED: u8 = 1;
 const FLAG_PARSED_FIRST_FRAME: u8 = 2;
+/// Preview frame header/TOC parsed, but its payload has not been skipped yet.
+const FLAG_SKIP_PENDING_PREVIEW: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -70,11 +72,14 @@ pub struct JxlDecoder {
     icc_profile: Option<Vec<u8>>,
     basic_info: Option<JxlBasicInfo>,
     embedded_profile: Option<JxlColorProfile>,
+    output_profile: Option<JxlColorProfile>,
     pixel_format: Option<JxlPixelFormat>,
     // Per-frame state.
     frame_header: Option<FrameHeader>,
     frame_toc_end: usize,
     frame_start: usize,
+    /// Set once a frame with `is_last` has finished decoding/scanning.
+    is_last_completed: bool,
     scanned_frames: Vec<VisibleFrameInfo>,
     visible_index: usize,
     // Animation compositing.
@@ -90,6 +95,9 @@ pub struct JxlDecoder {
 struct ContainerState {
     pos: usize,
     signature_checked: bool,
+    /// A box with size32 == 0 extends to EOF; store its type and any carried
+    /// partial payload (e.g. the 4-byte `jxlp` index) across input pulls.
+    eof_box: Option<([u8; 4], Vec<u8>)>,
 }
 
 impl JxlDecoder {
@@ -108,10 +116,12 @@ impl JxlDecoder {
             icc_profile: None,
             basic_info: None,
             embedded_profile: None,
+            output_profile: None,
             pixel_format: None,
             frame_header: None,
             frame_toc_end: 0,
             frame_start: 0,
+            is_last_completed: false,
             scanned_frames: Vec::new(),
             visible_index: 0,
             canvas: None,
@@ -143,9 +153,13 @@ impl JxlDecoder {
         self.embedded_profile.as_ref()
     }
 
+    /// Profile of the pixels emitted by [`Self::emit_pixels`].
+    ///
+    /// Non-sRGB structured encodings and embedded ICC profiles are converted
+    /// to sRGB on output, so this can differ from [`Self::embedded_color_profile`].
     #[must_use]
     pub fn output_color_profile(&self) -> Option<&JxlColorProfile> {
-        self.embedded_profile.as_ref()
+        self.output_profile.as_ref()
     }
 
     #[must_use]
@@ -157,22 +171,26 @@ impl JxlDecoder {
     ///
     /// # Errors
     /// Returns [`Error::ApiUsage`] before `BasicInfo` and
-    /// [`Error::Unsupported`] for non-8-bit output formats.
+    /// [`Error::Unsupported`] for formats other than 8-bit interleaved colour
+    /// output or when extra-channel output planes are requested.
     pub fn set_pixel_format(&mut self, pixel_format: JxlPixelFormat) -> Result<()> {
-        if self.basic_info.is_none() {
+        let Some(basic) = self.basic_info.as_ref() else {
             return Err(Error::ApiUsage("cannot set pixel format before BasicInfo"));
+        };
+        if pixel_format.color_data_format != Some(JxlDataFormat::U8 { bit_depth: 8 }) {
+            return Err(Error::Unsupported(
+                "only 8-bit interleaved colour output is supported",
+            ));
         }
-        if pixel_format
-            .color_data_format
-            .as_ref()
-            .is_some_and(|fmt| fmt.bytes_per_sample() != 1)
+        if pixel_format.extra_channel_format.len() > basic.extra_channels.len()
+            || pixel_format
+                .extra_channel_format
+                .iter()
+                .any(Option::is_some)
         {
-            return Err(Error::Unsupported("only 8-bit output is supported"));
-        }
-        for fmt in pixel_format.extra_channel_format.iter().flatten() {
-            if fmt.bytes_per_sample() != 1 {
-                return Err(Error::Unsupported("only 8-bit output is supported"));
-            }
+            return Err(Error::Unsupported(
+                "extra channel output planes are not supported",
+            ));
         }
         self.pixel_format = Some(pixel_format);
         Ok(())
@@ -239,10 +257,17 @@ impl JxlDecoder {
             self.flags |= FLAG_INPUT_EXHAUSTED;
             return Ok(0);
         }
+        let combined = self
+            .codestream
+            .len()
+            .checked_add(self.raw_pending.len())
+            .unwrap_or(MAX_BUFFERED_BYTES);
         let want = available
-            .min(MAX_BUFFERED_BYTES - self.raw_pending.len().min(MAX_BUFFERED_BYTES))
+            .min(MAX_BUFFERED_BYTES.saturating_sub(combined))
             .min(MAX_PULL_BYTES);
         if want == 0 {
+            // Buffered codestream is at the cap; let decoding drain existing
+            // frames before pulling more, instead of spinning or exceeding it.
             return Ok(0);
         }
         let start_len = self.raw_pending.len();
@@ -252,6 +277,12 @@ impl JxlDecoder {
         self.raw_pending.resize(start_len + want, 0);
         let mut bufs: [IoSliceMut<'_>; 1] = [IoSliceMut::new(&mut self.raw_pending[start_len..])];
         let read = input.read(&mut bufs).map_err(io_error)?;
+        if read == 0 {
+            // `available_bytes` on some readers (e.g. `Take<File>`) never
+            // reports 0 at EOF because seek-to-end returns the take limit;
+            // a zero read is the reliable exhaustion signal.
+            self.flags |= FLAG_INPUT_EXHAUSTED;
+        }
         self.raw_pending.truncate(start_len + read);
         Ok(read)
     }
@@ -260,7 +291,13 @@ impl JxlDecoder {
     /// for naked codestreams. Returns false when more bytes are needed to
     /// make progress.
     fn extract_codestream(&mut self) -> Result<bool> {
-        if self.container.is_none() && self.raw_pending.len() < CONTAINER_SIGNATURE.len() {
+        if self.container.is_some() {
+            // Container state is already established; never require the raw
+            // buffer to start with the signature again after a prefix drain.
+            self.extract_container_boxes()?;
+            return Ok(true);
+        }
+        if self.raw_pending.len() < CONTAINER_SIGNATURE.len() {
             // May still become a container; wait for enough bytes unless
             // the prefix already rules it out.
             let is_prefix = CONTAINER_SIGNATURE.starts_with(&self.raw_pending[..]);
@@ -277,12 +314,8 @@ impl JxlDecoder {
         } else if self.raw_pending.starts_with(&[0xff, 0x0a])
             || !CONTAINER_SIGNATURE.starts_with(&self.raw_pending[..])
         {
-            if self.container.is_some() {
-                return Ok(false);
-            }
-            // Naked codestream: everything is codestream bytes.
-            self.codestream.extend_from_slice(&self.raw_pending);
-            self.raw_pending.clear();
+            let raw = std::mem::take(&mut self.raw_pending);
+            append_codestream(&mut self.codestream, &raw)?;
             Ok(true)
         } else {
             Ok(false)
@@ -302,12 +335,34 @@ impl JxlDecoder {
             self.container = Some(ContainerState {
                 pos: 0,
                 signature_checked: false,
+                eof_box: None,
             });
         }
         let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
         if !state.signature_checked {
             state.pos = CONTAINER_SIGNATURE.len();
             state.signature_checked = true;
+        }
+        // A zero-size box runs to EOF: every subsequent byte belongs to it,
+        // regardless of input chunk boundaries.
+        if state.eof_box.is_some() {
+            let (box_type, mut carried) = state.eof_box.take().ok_or(Error::InvalidContainer)?;
+            let raw = std::mem::take(&mut self.raw_pending);
+            feed_eof_box_payload(
+                &mut self.codestream,
+                &self.options,
+                box_type,
+                &mut carried,
+                &raw,
+            )?;
+            if self.codestream_complete {
+                finish_eof_box(&self.options, &mut self.boxes, box_type, carried);
+            } else {
+                let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
+                state.eof_box = Some((box_type, carried));
+                state.pos = 0;
+            }
+            return Ok(());
         }
         loop {
             let remaining = self.raw_pending.len().saturating_sub(state.pos);
@@ -326,6 +381,27 @@ impl JxlDecoder {
             let box_type: [u8; 4] = self.raw_pending[box_start + 4..box_start + 8]
                 .try_into()
                 .map_err(|_| Error::InvalidContainer)?;
+            if size32 == 0 {
+                // Box payload extends to EOF: open it and keep it open across pulls.
+                let mut carried = Vec::new();
+                let chunk = &self.raw_pending[box_start + 8..];
+                feed_eof_box_payload(
+                    &mut self.codestream,
+                    &self.options,
+                    box_type,
+                    &mut carried,
+                    chunk,
+                )?;
+                self.raw_pending.clear();
+                if self.codestream_complete {
+                    finish_eof_box(&self.options, &mut self.boxes, box_type, carried);
+                } else {
+                    let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
+                    state.eof_box = Some((box_type, carried));
+                    state.pos = 0;
+                }
+                return Ok(());
+            }
             let (header_len, payload_len) = if size32 == 1 {
                 if remaining < 16 {
                     return Ok(());
@@ -338,21 +414,20 @@ impl JxlDecoder {
                 if size64 < 16 {
                     return Err(Error::InvalidContainer);
                 }
-                (16usize, (size64 - 16) as usize)
-            } else if size32 == 0 {
-                (8usize, remaining - 8)
+                (
+                    16usize,
+                    usize::try_from(size64 - 16).map_err(|_| Error::SizeOverflow)?,
+                )
             } else {
                 if size32 < 8 {
                     return Err(Error::InvalidContainer);
                 }
                 (8usize, (size32 - 8) as usize)
             };
-            let total = header_len + payload_len;
+            let total = header_len
+                .checked_add(payload_len)
+                .ok_or(Error::SizeOverflow)?;
             if remaining < total {
-                if size32 == 0 {
-                    // Box extends to EOF; consume what we have.
-                    break;
-                }
                 if self.raw_pending.len() >= MAX_BUFFERED_BYTES {
                     // Buffered at the cap with an incomplete box: pulling
                     // can never progress, so fail instead of spinning on
@@ -364,17 +439,19 @@ impl JxlDecoder {
             let payload_start = box_start + header_len;
             match &box_type {
                 b"jxlc" => {
-                    self.codestream.extend_from_slice(
+                    append_codestream(
+                        &mut self.codestream,
                         &self.raw_pending[payload_start..payload_start + payload_len],
-                    );
+                    )?;
                 }
                 b"jxlp" => {
                     if payload_len < 4 {
                         return Err(Error::InvalidContainer);
                     }
-                    self.codestream.extend_from_slice(
+                    append_codestream(
+                        &mut self.codestream,
                         &self.raw_pending[payload_start + 4..payload_start + payload_len],
-                    );
+                    )?;
                 }
                 _ => {
                     if self
@@ -398,22 +475,16 @@ impl JxlDecoder {
                 }
             }
             state.pos = box_start + total;
-            if size32 == 0 {
-                break;
+            // Drop consumed prefix occasionally to bound memory.
+            if state.pos > 1024 * 1024 {
+                let consumed = state.pos;
+                self.raw_pending.drain(..consumed);
+                // Signature position accounting: after drain, box parsing
+                // resumes at offset 0 (signature already consumed).
+                state.pos = 0;
+                state.signature_checked = true;
             }
         }
-        // Drop consumed prefix occasionally to bound memory.
-        if let Some(c) = self.container.as_mut()
-            && c.pos > 1024 * 1024
-        {
-            let consumed = c.pos;
-            self.raw_pending.drain(..consumed);
-            // Signature position accounting: after drain, box parsing
-            // resumes at offset 0 (signature already consumed).
-            c.pos = 0;
-            c.signature_checked = true;
-        }
-        Ok(())
     }
 
     /// Advances decoding by one event, consuming input as needed.
@@ -424,7 +495,7 @@ impl JxlDecoder {
     pub fn process(
         &mut self,
         input: &mut dyn crate::api::JxlBitstreamInput,
-        buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+        mut buffers: Option<&mut [JxlOutputBuffer<'_>]>,
         _parallel_runner: Option<&mut (dyn crate::api::JxlParallelRunner + '_)>,
     ) -> Result<Event> {
         if self.stage == Stage::Done {
@@ -451,24 +522,30 @@ impl JxlDecoder {
                 }
             }
             Stage::BasicInfoEmitted | Stage::FrameParsed => loop {
+                // A preview whose header parsed before its payload arrived
+                // must keep skipping on re-entry instead of being decoded.
+                if self.flags & FLAG_SKIP_PENDING_PREVIEW != 0 {
+                    let frame_end = self.frame_toc_end + self.frame_payload_len;
+                    if self.codestream.len() < frame_end {
+                        return Ok(Event::NeedMoreInput {
+                            size_hint: frame_end - self.codestream.len(),
+                        });
+                    }
+                    self.frame_header = None;
+                    self.flags &= !FLAG_SKIP_PENDING_PREVIEW;
+                    self.flags |= FLAG_PARSED_FIRST_FRAME;
+                    self.advance_past_frame(frame_end);
+                    continue;
+                }
                 if self.frame_header.is_none() && self.stage == Stage::BasicInfoEmitted {
                     match self.parse_frame_header_and_toc() {
                         Ok(FrameParse::Frame) => {
                             let is_first_frame = self.flags & FLAG_PARSED_FIRST_FRAME == 0;
-                            self.flags |= FLAG_PARSED_FIRST_FRAME;
                             if is_first_frame && self.should_skip_preview() {
-                                let frame_end = self.frame_toc_end + self.frame_payload_len;
-                                if self.codestream.len() < frame_end {
-                                    return Ok(Event::NeedMoreInput {
-                                        size_hint: frame_end - self.codestream.len(),
-                                    });
-                                }
-                                // Preview frame: skip without emitting or
-                                // counting it as a visible frame.
-                                self.frame_header = None;
-                                self.advance_past_frame(frame_end);
+                                self.flags |= FLAG_SKIP_PENDING_PREVIEW;
                                 continue;
                             }
+                            self.flags |= FLAG_PARSED_FIRST_FRAME;
                             self.stage = Stage::FrameParsed;
                             if self
                                 .frame_header
@@ -477,9 +554,12 @@ impl JxlDecoder {
                             {
                                 return Ok(Event::FrameHeader);
                             }
-                            // Non-visible frame: decode it now (it feeds
-                            // reference/LF slots) and report completion.
-                            return self.decode_current_frame(buffers);
+                            // Non-visible frame: consume it now (it feeds
+                            // reference/LF slots) without emitting an event.
+                            match self.decode_current_frame(buffers.as_deref_mut())? {
+                                Some(event) => return Ok(event),
+                                None => continue,
+                            }
                         }
                         Ok(FrameParse::EndOfStream) => {
                             self.stage = Stage::Done;
@@ -492,7 +572,9 @@ impl JxlDecoder {
                         Err(e) => return Err(e),
                     }
                 }
-                return self.decode_current_frame(buffers);
+                if let Some(event) = self.decode_current_frame(buffers.as_deref_mut())? {
+                    return Ok(event);
+                }
             },
             Stage::Done => Ok(Event::Complete),
         }
@@ -595,6 +677,18 @@ impl JxlDecoder {
             Some(bytes) => JxlColorProfile::Icc(bytes.clone()),
             None => JxlColorProfile::ColorEncoding(to_api_encoding(&metadata.color_encoding)),
         });
+        // `emit_pixels` converts ICC and non-sRGB structured encodings to
+        // sRGB; report the profile of those emitted pixels here.
+        self.output_profile = if icc.is_some()
+            || (metadata.color_encoding.color_space != ColorSpace::Gray
+                && !is_srgb_encoding(&metadata.color_encoding))
+        {
+            Some(JxlColorProfile::ColorEncoding(JxlColorEncoding::srgb(
+                false,
+            )))
+        } else {
+            self.embedded_profile.clone()
+        };
         self.icc_profile = icc;
         self.file_header = Some(file_header);
         Ok(())
@@ -603,7 +697,10 @@ impl JxlDecoder {
     fn parse_frame_header_and_toc(&mut self) -> Result<FrameParse> {
         if self.frame_start >= self.codestream.len() {
             if self.at_codestream_end() {
-                return Ok(FrameParse::EndOfStream);
+                return self
+                    .is_last_completed
+                    .then_some(FrameParse::EndOfStream)
+                    .ok_or(Error::OutOfBounds(1));
             }
             return Err(Error::OutOfBounds(1));
         }
@@ -643,10 +740,12 @@ impl JxlDecoder {
         clippy::too_many_lines,
         reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
     )]
+    /// Decodes the parsed frame. Returns `None` for internal frames that must
+    /// be consumed before the next caller-visible event.
     fn decode_current_frame(
         &mut self,
         buffers: Option<&mut [JxlOutputBuffer<'_>]>,
-    ) -> Result<Event> {
+    ) -> Result<Option<Event>> {
         let header = self
             .frame_header
             .take()
@@ -679,17 +778,18 @@ impl JxlDecoder {
             Toc::read(&mut br, num_entries, &mut window)?
         };
         let payload_start = toc_end;
-        let payload_len = toc.total_bytes() as usize;
-        let frame_end = payload_start + payload_len;
+        let payload_len = usize::try_from(toc.total_bytes()).map_err(|_| Error::SizeOverflow)?;
+        let frame_end = payload_start
+            .checked_add(payload_len)
+            .ok_or(Error::SizeOverflow)?;
         if self.codestream.len() < frame_end {
             self.frame_header = Some(header);
-            return Ok(Event::NeedMoreInput {
+            return Ok(Some(Event::NeedMoreInput {
                 size_hint: frame_end - self.codestream.len(),
-            });
+            }));
         }
         let payload_owned: Vec<u8> = self.codestream[payload_start..frame_end].to_vec();
         let sections = section_slices(&toc, &header, &payload_owned)?;
-        let single = header.num_toc_entries() == 1;
 
         let is_visible = header.is_visible();
         let has_more = !header.is_last;
@@ -700,17 +800,20 @@ impl JxlDecoder {
             }
             self.advance_past_frame(frame_end);
             self.stage = Stage::BasicInfoEmitted;
-            self.frame_header = None;
-            if !has_more && self.at_codestream_end() {
-                return Ok(Event::FrameComplete {
-                    has_more_frames: false,
-                });
+            if header.is_last {
+                self.is_last_completed = true;
             }
-            return Ok(Event::FrameComplete {
-                has_more_frames: has_more,
-            });
+            if !is_visible {
+                return Ok(None);
+            }
+            return Ok(Some(Event::FrameComplete {
+                has_more_frames: if !has_more && self.at_codestream_end() {
+                    false
+                } else {
+                    has_more
+                },
+            }));
         }
-        let _ = single;
 
         // LF frames feed later frames; decode and stash.
         if header.frame_type == FrameType::Lf {
@@ -720,63 +823,63 @@ impl JxlDecoder {
                 self.lf_frame_slots[level] = Some(coded);
             }
             self.advance_past_frame(frame_end);
-            self.stage = if has_more {
-                Stage::BasicInfoEmitted
-            } else {
-                Stage::Done
-            };
-            return Ok(Event::FrameComplete {
-                has_more_frames: has_more,
-            });
+            self.stage = Stage::BasicInfoEmitted;
+            return Ok(None);
         }
         if header.frame_type == FrameType::ReferenceOnly {
             let coded = self.decode_coded_frame(&header, &file_header, &sections)?;
             if header.save_as_reference > 0 && (header.save_as_reference as usize) <= 4 {
+                let slot = header.save_as_reference as usize - 1;
                 if header.save_before_ct {
-                    self.pre_ct_slots[header.save_as_reference as usize - 1] = Some(coded);
+                    self.pre_ct_slots[slot] = Some(clone_coded(&coded));
+                    self.reference_slots[slot] = None;
                 } else {
-                    // Decoded reference-only frames are stored post-CT by
-                    // rendering them onto a fresh canvas below in the
-                    // visible path; store the coded frame pre-CT and let
-                    // blending sources use it via the pre-CT slot.
-                    self.pre_ct_slots[header.save_as_reference as usize - 1] = Some(coded);
+                    // Post-CT reference: render the frame onto a canvas
+                    // without touching the visible canvas or emitting pixels.
+                    let mut target = self
+                        .canvas
+                        .as_ref()
+                        .map_or_else(|| Self::blank_canvas(&coded, &file_header), clone_canvas);
+                    self.render_canvas_into(&coded, &header, &file_header, &mut target)?;
+                    self.reference_slots[slot] = Some(target);
+                    self.pre_ct_slots[slot] = None;
                 }
             }
             self.advance_past_frame(frame_end);
-            self.stage = if has_more {
-                Stage::BasicInfoEmitted
-            } else {
-                Stage::Done
-            };
-            return Ok(Event::FrameComplete {
-                has_more_frames: has_more,
-            });
+            self.stage = Stage::BasicInfoEmitted;
+            return Ok(None);
         }
 
         let coded = self.decode_coded_frame(&header, &file_header, &sections)?;
         if is_visible {
             self.record_scanned(&header, frame_offset);
-        }
-        // Render + composite + emit pixels.
-        if is_visible {
             self.render_and_emit(&coded, &header, &file_header, buffers)?;
-        } else if header.save_as_reference > 0 {
-            // Non-visible regular-ish frames (duration 0, not last):
-            // still render onto canvas for reference purposes.
-            self.render_and_emit(&coded, &header, &file_header, None)?;
+        } else {
+            // Hidden regular frame (duration 0, not last): still apply it to
+            // the canvas, but emit neither pixels nor a completion event.
+            self.render_canvas(&coded, &header, &file_header)?;
         }
         if header.save_as_reference > 0 && (header.save_as_reference as usize) <= 4 {
             let slot = header.save_as_reference as usize - 1;
             if header.save_before_ct {
                 self.pre_ct_slots[slot] = Some(clone_coded(&coded));
+                self.reference_slots[slot] = None;
             } else if let Some(canvas) = &self.canvas {
                 self.reference_slots[slot] = Some(clone_canvas(canvas));
+                self.pre_ct_slots[slot] = None;
             }
         }
         self.advance_past_frame(frame_end);
         self.stage = Stage::BasicInfoEmitted;
-        Ok(Event::FrameComplete {
-            has_more_frames: has_more,
+        if header.is_last {
+            self.is_last_completed = true;
+        }
+        Ok(if is_visible {
+            Some(Event::FrameComplete {
+                has_more_frames: has_more,
+            })
+        } else {
+            None
         })
     }
 
@@ -836,16 +939,65 @@ impl JxlDecoder {
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
-    )]
+    fn blank_canvas(coded: &CodedFrame, file_header: &FileHeader) -> Canvas {
+        let image_w = file_header.size.width as usize;
+        let image_h = file_header.size.height as usize;
+        Canvas {
+            color: vec![vec![0.0f32; image_w * image_h]; if coded.gray { 1 } else { 3 }],
+            dims: (image_w, image_h),
+            gray: coded.gray,
+            extra: vec![vec![0.0f32; image_w * image_h]; coded.extra.len()],
+        }
+    }
+
+    fn ensure_canvas(&mut self, coded: &CodedFrame, file_header: &FileHeader) {
+        if self.canvas.is_none() {
+            self.canvas = Some(Self::blank_canvas(coded, file_header));
+        }
+    }
+
+    /// Applies a frame to the visible canvas without emitting pixels.
+    fn render_canvas(
+        &mut self,
+        coded: &CodedFrame,
+        header: &FrameHeader,
+        file_header: &FileHeader,
+    ) -> Result<()> {
+        self.ensure_canvas(coded, file_header);
+        let mut canvas = self
+            .canvas
+            .take()
+            .ok_or(Error::InvalidValue("canvas missing"))?;
+        let result = self.render_canvas_into(coded, header, file_header, &mut canvas);
+        self.canvas = Some(canvas);
+        result
+    }
+
+    /// Applies a frame to the visible canvas and emits its pixels.
     fn render_and_emit(
         &mut self,
         coded: &CodedFrame,
         header: &FrameHeader,
         file_header: &FileHeader,
         buffers: Option<&mut [JxlOutputBuffer<'_>]>,
+    ) -> Result<()> {
+        self.render_canvas(coded, header, file_header)?;
+        if let Some(buffers) = buffers {
+            self.emit_pixels(buffers, file_header)?;
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass spec decode procedure; splitting would obscure the normative step order"
+    )]
+    fn render_canvas_into(
+        &mut self,
+        coded: &CodedFrame,
+        header: &FrameHeader,
+        file_header: &FileHeader,
+        canvas: &mut Canvas,
     ) -> Result<()> {
         // 1. Chroma upsampling for JPEG-subsampled channels.
         let mut color = coded.color.clone();
@@ -1007,23 +1159,9 @@ impl JxlDecoder {
         } else {
             encoded_color.clone_from(&color);
         }
-        // 6. Blend onto canvas.
-        let image_w = file_header.size.width as usize;
-        let image_h = file_header.size.height as usize;
-        if self.canvas.is_none() {
-            self.canvas = Some(Canvas {
-                color: vec![vec![0.0f32; image_w * image_h]; if coded.gray { 1 } else { 3 }],
-                dims: (image_w, image_h),
-                gray: coded.gray,
-                extra: vec![vec![0.0f32; image_w * image_h]; coded.extra.len()],
-            });
-        }
-        let mut canvas = self
-            .canvas
-            .take()
-            .ok_or(Error::InvalidValue("canvas missing"))?;
-        let blend_result = blend_frame(
-            &mut canvas,
+        // 6. Blend onto the target canvas.
+        blend_frame(
+            canvas,
             &self.reference_slots,
             &self.pre_ct_slots,
             &encoded_color,
@@ -1033,15 +1171,7 @@ impl JxlDecoder {
             header,
             file_header,
             coded.gray,
-        );
-        self.canvas = Some(canvas);
-        blend_result?;
-
-        // 7. Emit pixels.
-        if let Some(buffers) = buffers {
-            self.emit_pixels(buffers, file_header)?;
-        }
-        Ok(())
+        )
     }
 
     #[allow(
@@ -1093,6 +1223,10 @@ impl JxlDecoder {
             .extra_channels
             .iter()
             .position(|ec| ec.ec_type == ExtraChannel::Alpha);
+        let black_idx = metadata
+            .extra_channels
+            .iter()
+            .position(|ec| ec.ec_type == ExtraChannel::Black);
         let buffer = buffers
             .first_mut()
             .ok_or(Error::ApiUsage("no output buffer provided"))?;
@@ -1270,7 +1404,11 @@ impl JxlDecoder {
                         px[0] = to_u8(1.0 - out_vals[0]);
                         px[1] = to_u8(1.0 - out_vals[1]);
                         px[2] = to_u8(1.0 - out_vals[2]);
-                        px[3] = to_u8(1.0 - out_vals[3]);
+                        // K is the Black extra channel, never inverse alpha.
+                        px[3] = match black_idx {
+                            Some(bi) if bi < canvas.extra.len() => to_u8(canvas.extra[bi][idx]),
+                            _ => 0,
+                        };
                     }
                 }
             }
@@ -1282,6 +1420,101 @@ impl JxlDecoder {
 enum FrameParse {
     Frame,
     EndOfStream,
+}
+
+/// Appends codestream bytes while enforcing [`MAX_BUFFERED_BYTES`] on the
+/// retained codestream, not just on one pull.
+fn append_codestream(codestream: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let new_len = codestream
+        .len()
+        .checked_add(bytes.len())
+        .ok_or(Error::SizeOverflow)?;
+    if new_len > MAX_BUFFERED_BYTES {
+        return Err(Error::LimitExceeded("buffered codestream"));
+    }
+    codestream
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| Error::SizeOverflow)?;
+    codestream.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Feeds payload bytes of a size-0 (to-EOF) box, carrying partial state
+/// such as the `jxlp` index across pulls.
+fn feed_eof_box_payload(
+    codestream: &mut Vec<u8>,
+    options: &JxlDecoderOptions,
+    box_type: [u8; 4],
+    carried: &mut Vec<u8>,
+    chunk: &[u8],
+) -> Result<()> {
+    match &box_type {
+        b"jxlc" => {
+            append_codestream(codestream, carried)?;
+            carried.clear();
+            append_codestream(codestream, chunk)?;
+        }
+        b"jxlp" => {
+            let mut consumed = 0;
+            if carried.len() < 4 {
+                let take = (4 - carried.len()).min(chunk.len());
+                carried
+                    .try_reserve_exact(take)
+                    .map_err(|_| Error::SizeOverflow)?;
+                carried.extend_from_slice(&chunk[..take]);
+                consumed = take;
+            }
+            if carried.len() == 4 {
+                append_codestream(codestream, &carried[4..])?;
+                carried.clear();
+                append_codestream(codestream, &chunk[consumed..])?;
+            }
+        }
+        _ => {
+            if options
+                .request_aux_boxes
+                .iter()
+                .any(|t| t.fourcc() == box_type)
+            {
+                let new_len = carried
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or(Error::SizeOverflow)?;
+                if new_len > MAX_BUFFERED_BYTES {
+                    return Err(Error::LimitExceeded("aux box"));
+                }
+                carried
+                    .try_reserve_exact(chunk.len())
+                    .map_err(|_| Error::SizeOverflow)?;
+                carried.extend_from_slice(chunk);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish_eof_box(
+    options: &JxlDecoderOptions,
+    boxes: &mut Vec<JxlAuxBox>,
+    box_type: [u8; 4],
+    carried: Vec<u8>,
+) {
+    if options
+        .request_aux_boxes
+        .iter()
+        .any(|t| t.fourcc() == box_type)
+    {
+        let aux_type = match &box_type {
+            b"Exif" => JxlAuxBoxType::Exif,
+            b"xml " => JxlAuxBoxType::Xml,
+            b"jumb" => JxlAuxBoxType::Jumb,
+            other => JxlAuxBoxType::Other(*other),
+        };
+        boxes.push(JxlAuxBox {
+            box_type: aux_type,
+            contents: carried,
+        });
+    }
 }
 
 #[allow(
@@ -1386,14 +1619,13 @@ fn xy_f32(v: (i32, i32)) -> (f32, f32) {
     reason = "f32/f64 spec arithmetic on bounded sample/count operands"
 )]
 pub(crate) fn is_srgb_encoding(enc: &ColorEncoding) -> bool {
-    (enc.color_space == ColorSpace::Rgb
-        && enc.primaries == Primaries::Srgb
+    // `have_gamma` overrides `transfer_function` (which stays at its default
+    // `Srgb`), so an explicit power curve must take the conversion path.
+    !enc.have_gamma
         && enc.white_point == WhitePoint::D65
-        && (enc.transfer_function == TransferFunction::Srgb
-            || enc.have_gamma && (enc.gamma as f32 * 1e-7 - 1.0 / 2.2).abs() < 0.01))
-        || (enc.color_space == ColorSpace::Gray
-            && enc.white_point == WhitePoint::D65
-            && (enc.transfer_function == TransferFunction::Srgb || enc.have_gamma))
+        && enc.transfer_function == TransferFunction::Srgb
+        && (enc.color_space == ColorSpace::Gray
+            || (enc.color_space == ColorSpace::Rgb && enc.primaries == Primaries::Srgb))
 }
 
 fn display_to_coded(
@@ -1475,10 +1707,21 @@ fn blend_frame(
     let frame_h = header.height as usize;
     let (canvas_w, canvas_h) = canvas.dims;
     let num_color = canvas.color.len();
-    let alpha_pos = metadata
-        .extra_channels
-        .iter()
-        .position(|ec| ec.ec_type == ExtraChannel::Alpha);
+    // Foreground/background alpha channels are the ones selected by the
+    // blending descriptor, not merely the first Alpha extra channel.
+    let alpha_pos = {
+        let selected = header.blending_info.alpha_channel as usize;
+        if selected < metadata.extra_channels.len()
+            && metadata.extra_channels[selected].ec_type == ExtraChannel::Alpha
+        {
+            Some(selected)
+        } else {
+            metadata
+                .extra_channels
+                .iter()
+                .position(|ec| ec.ec_type == ExtraChannel::Alpha)
+        }
+    };
 
     let blend_pixel = |mode: BlendingMode, clamp: bool, bg: f32, fg: f32| -> f32 {
         match mode {
@@ -1519,7 +1762,7 @@ fn blend_frame(
                     };
                 canvas.color[0][cidx] = match header.blending_info.mode {
                     BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
-                        let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy, header);
+                        let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy);
                         let ba = src_ba(canvas);
                         blend_channel(
                             header.blending_info.mode,
@@ -1545,7 +1788,7 @@ fn blend_frame(
                         };
                     canvas.color[c][cidx] = match header.blending_info.mode {
                         BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
-                            let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy, header);
+                            let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy);
                             let ba = src_ba(canvas);
                             blend_channel(
                                 header.blending_info.mode,
@@ -1577,15 +1820,21 @@ fn blend_frame(
                 let info = header.ec_blending_info.get(ei).copied().unwrap_or_default();
                 canvas.extra[ei][cidx] = match info.mode {
                     BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
-                        let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy, header);
-                        let ba = src_ba(canvas);
-                        if Some(ei) == alpha_pos {
+                        // Each extra channel blends against ITS descriptor's
+                        // selected alpha channel, not the colour descriptor's.
+                        let ec_alpha = Some(info.alpha_channel as usize);
+                        let fa = alpha_value(extra, extra_dims, ec_alpha, cx, cy);
+                        let ba = match src_canvas {
+                            Some(sc) => canvas_alpha(sc, ec_alpha, cidx),
+                            None => canvas_alpha(canvas, ec_alpha, cidx),
+                        };
+                        if Some(ei) == ec_alpha {
                             blend_alpha_value(info.mode, info.clamp, bg, fg)
                         } else {
                             blend_channel(
                                 info.mode,
                                 info.clamp,
-                                alpha_associated(metadata, alpha_pos),
+                                alpha_associated(metadata, ec_alpha),
                                 bg,
                                 fg,
                                 fa,
@@ -1608,13 +1857,10 @@ fn alpha_value(
     alpha_pos: Option<usize>,
     cx: usize,
     cy: usize,
-    header: &FrameHeader,
 ) -> f32 {
     let Some(ai) = alpha_pos else {
         return 1.0;
     };
-    let alpha_channel = header.blending_info.alpha_channel as usize;
-    let _ = alpha_channel;
     if ai >= extra.len() {
         return 1.0;
     }
@@ -1631,8 +1877,10 @@ fn canvas_alpha(canvas: &Canvas, alpha_pos: Option<usize>, idx: usize) -> f32 {
 
 fn alpha_associated(metadata: &crate::headers::ImageMetadata, alpha_pos: Option<usize>) -> bool {
     match alpha_pos {
-        Some(ai) => metadata.extra_channels[ai].alpha_associated,
-        None => false,
+        Some(ai) if ai < metadata.extra_channels.len() => {
+            metadata.extra_channels[ai].alpha_associated
+        }
+        _ => false,
     }
 }
 
@@ -1645,20 +1893,24 @@ fn blend_channel(
     fa: f32,
     ba: f32,
 ) -> f32 {
-    // Frame blending: the existing canvas is on top (Below order).
+    // Frame blending uses Below order (upstream `BlendBelow`): the
+    // existing canvas/source is on top and the incoming frame is below.
+    // Associated colours are premultiplied, so the top colour contributes
+    // unweighted and the bottom colour is attenuated by (1 - top_a).
     let top_a = if clamp { ba.clamp(0.0, 1.0) } else { ba };
     match mode {
         BlendingMode::Blend => {
             let new_a = 1.0 - (1.0 - top_a) * (1.0 - fa);
             if associated {
-                bg * top_a + fg * (1.0 - top_a)
+                bg + fg * (1.0 - top_a)
             } else if new_a > 0.0 {
                 (bg * top_a + fg * fa * (1.0 - top_a)) / new_a
             } else {
                 0.0
             }
         }
-        BlendingMode::AlphaWeightedAdd => bg + fg * top_a.clamp(0.0, 1.0),
+        // Below: dst = src + dst * weight (weight = background alpha).
+        BlendingMode::AlphaWeightedAdd => fg + bg * top_a,
         _ => fg,
     }
 }
@@ -1667,7 +1919,8 @@ fn blend_alpha_value(mode: BlendingMode, clamp: bool, bg: f32, fg: f32) -> f32 {
     let top_a = if clamp { bg.clamp(0.0, 1.0) } else { bg };
     match mode {
         BlendingMode::Blend => 1.0 - (1.0 - top_a) * (1.0 - fg),
-        BlendingMode::AlphaWeightedAdd => bg,
+        // AlphaWeightedAddBelow copies the incoming alpha (upstream);
+        // other modes fall through to the incoming alpha as well.
         _ => fg,
     }
 }

@@ -1500,6 +1500,7 @@ fn decode_jxl_slice_into(
     let mut width = 0_u32;
     let mut height = 0_u32;
     let mut channels = 0_usize;
+    let mut saw_visible_frame = false;
     let mut format = DecodedPixelFormat::Rgba8;
 
     loop {
@@ -1605,6 +1606,9 @@ fn decode_jxl_slice_into(
                             .to_owned(),
                     });
                 }
+                // Evidence this input actually wrote a visible frame into
+                // `pixel_buf`; `BasicInfo` alone only proves dimensions.
+                saw_visible_frame = true;
             }
             Event::Complete => break,
             Event::NeedMoreInput { .. } => {
@@ -1618,7 +1622,7 @@ fn decode_jxl_slice_into(
         }
     }
 
-    if channels == 0 {
+    if channels == 0 || !saw_visible_frame {
         return Err(PipelineError::DecodeFailed {
             path: source.to_path_buf(),
             reason: "JPEG XL decoder produced no image data".to_owned(),
