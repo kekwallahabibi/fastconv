@@ -317,7 +317,7 @@ pub(crate) fn parse_st_ref_pic_set(
     sets: &[ShortTermRps],
     in_slice_header: bool,
 ) -> Result<ShortTermRps> {
-    let inter_rps_pred = if idx != 0 { r.read_flag()? } else { false };
+    let inter_rps_pred = idx != 0 && r.read_flag()?;
     let mut rps = ShortTermRps::default();
     if inter_rps_pred {
         let delta_idx_minus1 = if in_slice_header {
