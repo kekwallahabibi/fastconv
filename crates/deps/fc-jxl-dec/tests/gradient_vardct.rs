@@ -1,14 +1,14 @@
-//! Regression fixture: `cjxl -d 1.0` VarDCT gradient (320x240, two HF
+//! Regression fixture: `cjxl -d 1.0` `VarDCT` gradient (320x240, two HF
 //! groups). Pins two bugs found by cjxl/djxl spot parity:
 //! 1. `BitReader::peek` anchoring chunk shifts at the requested bit count
 //!    instead of the available count corrupted the final ANS prefix read
 //!    near a section end (`AnsChecksumMismatch`).
-//! 2. VarDCT HF groups after the first were placed at group-local block
+//! 2. `VarDCT` HF groups after the first were placed at group-local block
 //!    coordinates (pixel origin + LF/DC lookup), overwriting group 0 and
 //!    leaving x >= 256 unwritten.
 use fc_jxl_dec::api::{
-    Event, JxlBitstreamInput, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions,
-    JxlOutputBuffer, JxlPixelFormat,
+    Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
+    JxlPixelFormat,
 };
 use std::error::Error;
 
@@ -21,7 +21,7 @@ fn gradient_vardct_decodes_matching_libjxl() -> Result<(), Box<dyn Error>> {
     let mut buffers: Option<[JxlOutputBuffer<'_>; 1]> = None;
     loop {
         let mut slice: Option<&mut [JxlOutputBuffer<'_>]> = buffers.as_mut().map(|b| &mut b[..]);
-        match dec.process(&mut input, slice.as_deref_mut(), None) {
+        match dec.process(&mut input, slice, None) {
             Ok(Event::BasicInfo) => {
                 let fmt = JxlPixelFormat {
                     color_type: JxlColorType::Rgb,
