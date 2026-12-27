@@ -150,9 +150,15 @@ fn parse_sub_layer_ordering(
     let mut out = [SubLayerOrdering::default(); 8];
     let start = if present { 0 } else { max_sub_layers_minus1 };
     for slot in &mut out[start as usize..=max_sub_layers_minus1 as usize] {
+        let buffering = r.read_ue_max(15)?;
+        let reorder = r.read_ue_max(16)?;
+        // §7.4.3.1/§7.4.3.2: reorder pics cannot exceed the DPB size.
+        if reorder > buffering {
+            return Err(Error::Invalid("max_num_reorder_pics exceeds buffering"));
+        }
         *slot = SubLayerOrdering {
-            max_dec_pic_buffering_minus1: r.read_ue_max(16)?,
-            max_num_reorder_pics: r.read_ue_max(16)?,
+            max_dec_pic_buffering_minus1: buffering,
+            max_num_reorder_pics: reorder,
             max_latency_increase_plus1: r.read_ue()?,
         };
     }
@@ -165,19 +171,28 @@ fn parse_sub_layer_ordering(
     Ok(out)
 }
 
+/// HRD presence flags carried across `hrd_parameters()` calls: with
+/// `cprms_present_flag[i] == 0` (i > 0) the previous entry's flags persist
+/// (Annex E.2.1), they are not reset.
+#[derive(Default)]
+struct HrdFlags {
+    nal_hrd: bool,
+    vcl_hrd: bool,
+    sub_pic_params_present: bool,
+}
+
 /// `hrd_parameters(commonInfPresentFlag, maxNumSubLayersMinus1)` (Annex E) —
 /// walked exactly, nothing retained.
 fn skip_hrd_parameters(
     r: &mut BitReader<'_>,
     common_inf_present: bool,
     max_sub_layers_minus1: u32,
+    flags: &mut HrdFlags,
 ) -> Result<()> {
-    let mut nal_hrd = false;
-    let mut vcl_hrd = false;
-    let mut sub_pic_params_present = false;
     if common_inf_present {
-        nal_hrd = r.read_flag()?;
-        vcl_hrd = r.read_flag()?;
+        let mut nal_hrd = r.read_flag()?;
+        let mut vcl_hrd = r.read_flag()?;
+        let mut sub_pic_params_present = false;
         if nal_hrd || vcl_hrd {
             sub_pic_params_present = r.read_flag()?;
             if sub_pic_params_present {
@@ -195,6 +210,9 @@ fn skip_hrd_parameters(
             r.read_bits(5)?; // au_cpb_removal_delay_length_minus1
             r.read_bits(5)?; // dpb_output_delay_length_minus1
         }
+        flags.nal_hrd = nal_hrd;
+        flags.vcl_hrd = vcl_hrd;
+        flags.sub_pic_params_present = sub_pic_params_present;
     }
     for _ in 0..=max_sub_layers_minus1 {
         let fixed_pic_rate_general = r.read_flag()?;
@@ -212,11 +230,11 @@ fn skip_hrd_parameters(
         if !low_delay {
             cpb_cnt = r.read_ue_max(31)? + 1;
         }
-        if nal_hrd {
-            skip_sub_layer_hrd(r, cpb_cnt, sub_pic_params_present)?;
+        if flags.nal_hrd {
+            skip_sub_layer_hrd(r, cpb_cnt, flags.sub_pic_params_present)?;
         }
-        if vcl_hrd {
-            skip_sub_layer_hrd(r, cpb_cnt, sub_pic_params_present)?;
+        if flags.vcl_hrd {
+            skip_sub_layer_hrd(r, cpb_cnt, flags.sub_pic_params_present)?;
         }
     }
     Ok(())
@@ -467,7 +485,7 @@ fn parse_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) -> Result<Vui> {
             r.read_ue()?; // vui_num_ticks_poc_diff_one_minus1
         }
         if r.read_flag()? {
-            skip_hrd_parameters(r, true, max_sub_layers_minus1)?;
+            skip_hrd_parameters(r, true, max_sub_layers_minus1, &mut HrdFlags::default())?;
         }
     }
     if r.read_flag()? {
@@ -541,10 +559,16 @@ pub fn parse_vps(rbsp: &[u8]) -> Result<Vps> {
             r.read_ue()?; // vps_num_ticks_poc_diff_one_minus1
         }
         let num_hrd = r.read_ue_max(1024)?;
+        let mut hrd_flags = HrdFlags::default();
         for i in 0..num_hrd {
             r.read_ue()?; // hrd_layer_set_idx
             let cprms_present = if i > 0 { r.read_flag()? } else { true };
-            skip_hrd_parameters(&mut r, cprms_present, u32::from(v.max_sub_layers_minus1))?;
+            skip_hrd_parameters(
+                &mut r,
+                cprms_present,
+                u32::from(v.max_sub_layers_minus1),
+                &mut hrd_flags,
+            )?;
         }
     }
     // vps_extension_flag and extensions beyond this slice are not read.
@@ -590,6 +614,9 @@ impl SpsHeader {
             .checked_sub(sub_height.checked_mul(
                 self.conformance_window[2].checked_add(self.conformance_window[3])?,
             )?)?;
+        if width == 0 || height == 0 {
+            return None;
+        }
         Some((width, height))
     }
 }
@@ -1050,10 +1077,13 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
         u8::try_from(r.read_ue_max(14)? + 1).map_err(|_| Error::Invalid("ref idx overflow"))?;
     p.num_ref_idx_l1_default_active =
         u8::try_from(r.read_ue_max(14)? + 1).map_err(|_| Error::Invalid("ref idx overflow"))?;
-    p.init_qp = 26 + r.read_se()?;
-    if !(-48..=51).contains(&p.init_qp) {
+    // Range-check the se value before adding: a crafted codeword can decode
+    // to i32::MAX, and `26 + i32::MAX` would overflow.
+    let init_qp_minus26 = r.read_se()?;
+    if !(-74..=25).contains(&init_qp_minus26) {
         return Err(Error::Invalid("init_qp_minus26"));
     }
+    p.init_qp = 26 + init_qp_minus26;
     p.constrained_intra_pred = r.read_flag()?;
     p.transform_skip_enabled = r.read_flag()?;
     p.cu_qp_delta_enabled = r.read_flag()?;
@@ -1080,13 +1110,27 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
         p.num_tile_rows = r.read_ue_max(21)? + 1;
         p.uniform_spacing = r.read_flag()?;
         if !p.uniform_spacing {
-            // Each entry costs at least one RBSP bit, so the vectors stay
-            // proportional to the (already in-memory) input size.
+            // Each entry costs at least one RBSP bit: reject counts the
+            // remaining RBSP cannot contain, then reserve fallibly. The
+            // 1055 bound is Level 6.2's max (16888 samples / 16px CTB - 1).
+            let columns = p.num_tile_columns - 1;
+            let rows = p.num_tile_rows - 1;
+            if usize::try_from(columns).unwrap_or(usize::MAX) > r.remaining_bits()
+                || usize::try_from(rows).unwrap_or(usize::MAX) > r.remaining_bits()
+            {
+                return Err(Error::Truncated("tile table exceeds RBSP"));
+            }
+            p.column_widths
+                .try_reserve_exact(usize::try_from(columns).unwrap_or(0))
+                .map_err(|_| Error::Allocation("tile column widths"))?;
+            p.row_heights
+                .try_reserve_exact(usize::try_from(rows).unwrap_or(0))
+                .map_err(|_| Error::Allocation("tile row heights"))?;
             for _ in 1..p.num_tile_columns {
-                p.column_widths.push(r.read_ue_max(1023)? + 1);
+                p.column_widths.push(r.read_ue_max(1055)? + 1);
             }
             for _ in 1..p.num_tile_rows {
-                p.row_heights.push(r.read_ue_max(1023)? + 1);
+                p.row_heights.push(r.read_ue_max(1055)? + 1);
             }
         }
         p.loop_filter_across_tiles_enabled = r.read_flag()?;
@@ -1183,10 +1227,17 @@ mod tests {
             self.write(code, width);
         }
         fn se(&mut self, value: i32) {
+            // §9.3: positive v maps to codeNum 2*v-1, zero/negative to -2*v.
             let code = if value <= 0 {
                 u32::try_from(value.checked_mul(-2).unwrap_or(0)).unwrap_or(0)
             } else {
-                u32::try_from(value).unwrap_or(0)
+                u32::try_from(
+                    value
+                        .checked_mul(2)
+                        .and_then(|v| v.checked_sub(1))
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0)
             };
             self.ue(code);
         }
@@ -1533,5 +1584,27 @@ mod tests {
     fn truncated_rbsp_is_an_error_not_zero_padding() {
         assert!(parse_sps(&[0x01, 0x01]).is_err());
         assert!(parse_sps_header(&[]).is_err());
+    }
+
+    #[test]
+    fn pps_init_qp_maximal_se_is_invalid_not_overflow() {
+        // Minimal PPS prefix up to init_qp_minus26, encoded as the maximal
+        // se codeword (codeNum 0xFFFFFFFD -> i32::MAX): must be a clean
+        // Invalid error, never an arithmetic panic.
+        let mut b = BitWriter::new();
+        b.ue(0);
+        b.ue(0);
+        b.write(0, 1);
+        b.write(0, 1);
+        b.write(0, 3);
+        b.write(0, 1);
+        b.write(0, 1);
+        b.ue(0);
+        b.ue(0);
+        b.ue(0xFFFF_FFFD);
+        assert!(matches!(
+            parse_pps(&b.bytes),
+            Err(Error::Invalid("init_qp_minus26"))
+        ));
     }
 }

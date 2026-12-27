@@ -31,7 +31,7 @@ impl<'a> BitReader<'a> {
             .bit_pos
             .checked_add(count_usize)
             .ok_or(Error::Overflow("bit offset overflow"))?;
-        if end > self.bytes.len().saturating_mul(8) {
+        if end.div_ceil(8) > self.bytes.len() {
             return Err(Error::Truncated("unexpected end of RBSP"));
         }
         let byte_idx = self.bit_pos / 8;
@@ -50,6 +50,15 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
+    /// Bits not yet consumed. Each further Exp-Golomb entry costs at least
+    /// one bit, so this bounds untrusted table sizes before allocating.
+    pub(crate) fn remaining_bits(&self) -> usize {
+        self.bytes
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
+    }
+
     /// Reads one bit as a flag.
     pub(crate) fn read_flag(&mut self) -> Result<bool> {
         Ok(self.read_bits(1)? != 0)
@@ -61,7 +70,7 @@ impl<'a> BitReader<'a> {
             .bit_pos
             .checked_add(count)
             .ok_or(Error::Overflow("bit offset overflow"))?;
-        if next > self.bytes.len().saturating_mul(8) {
+        if next.div_ceil(8) > self.bytes.len() {
             return Err(Error::Truncated("unexpected end of RBSP"));
         }
         self.bit_pos = next;

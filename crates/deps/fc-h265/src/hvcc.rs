@@ -29,6 +29,10 @@ fn be_u16(bytes: &[u8]) -> Option<u16> {
 /// checked-offset overflow, and [`Error::Allocation`] when a copied
 /// parameter set cannot be reserved.
 pub fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
+    // configurationVersion shall be 1 (ISO/IEC 14496-15 §8.3.3.1.2).
+    if hvcc.first() != Some(&1) {
+        return Err(Error::Invalid("hvcC configurationVersion"));
+    }
     let length_size = usize::from(
         *hvcc
             .get(21)
@@ -59,6 +63,13 @@ pub fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
         idx = idx
             .checked_add(3)
             .ok_or(Error::Overflow("hvcC offset overflow"))?;
+        if matches!(kind, 32..=34) {
+            // Fallible reserve for the declared count (each entry is at
+            // least a 2-byte length on the wire) instead of infallible push
+            // growth over up to 65,535 entries per array.
+            sets.try_reserve(count)
+                .map_err(|_| Error::Allocation("hvcC parameter sets"))?;
+        }
         for _ in 0..count {
             let len = usize::from(
                 be_u16(
@@ -77,6 +88,11 @@ pub fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
                 .get(idx..end)
                 .ok_or(Error::Truncated("truncated hvcC NALU"))?;
             if matches!(kind, 32..=34) {
+                // Parameter-set NALs carry a 2-byte header; shorter entries
+                // are empty-entry amplification, not parameter sets.
+                if nal.len() < 2 {
+                    return Err(Error::Invalid("hvcC parameter NAL too short"));
+                }
                 sets.push(copy_nal(nal)?);
             }
             idx = end;
@@ -98,17 +114,43 @@ pub fn hvcc_to_annex_b(
 ) -> Result<Vec<u8>> {
     let (length_size, params) = hvcc_param_sets(hvcc_config)?;
     let sample_nalus = length_prefixed_nalus(hvcc_sample, length_size)?;
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve(hvcc_sample.len() + params.len() * 8)
-        .map_err(|_| Error::Allocation("Annex-B output buffer"))?;
+    // Present parameter-set types as a bitmask: O(1) lookup, no allocation,
+    // no O(params x sample) scan on crafted records.
+    let mut present_mask: u64 = 0;
     if prepend_param_sets {
-        let present: Vec<u8> = sample_nalus
-            .iter()
-            .filter_map(|n| hevc_nalu_type(n))
-            .collect();
+        for nalu in &sample_nalus {
+            if let Some(kind) = hevc_nalu_type(nalu) {
+                present_mask |= 1_u64 << kind;
+            }
+        }
+    }
+    // Exact checked output size: emitted params plus every sample NAL,
+    // each prefixed by a 4-byte start code.
+    let mut total = 0_usize;
+    if prepend_param_sets {
         for nalu in &params {
             let kind = hevc_nalu_type(nalu);
-            if matches!(kind, Some(32..=34)) && !present.contains(&kind.unwrap_or(0)) {
+            if matches!(kind, Some(32..=34)) && present_mask & (1_u64 << kind.unwrap_or(0)) == 0 {
+                total = total
+                    .checked_add(4)
+                    .and_then(|t| t.checked_add(nalu.len()))
+                    .ok_or(Error::Overflow("Annex-B output size"))?;
+            }
+        }
+    }
+    for nalu in &sample_nalus {
+        total = total
+            .checked_add(4)
+            .and_then(|t| t.checked_add(nalu.len()))
+            .ok_or(Error::Overflow("Annex-B output size"))?;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| Error::Allocation("Annex-B output buffer"))?;
+    if prepend_param_sets {
+        for nalu in &params {
+            let kind = hevc_nalu_type(nalu);
+            if matches!(kind, Some(32..=34)) && present_mask & (1_u64 << kind.unwrap_or(0)) == 0 {
                 push_annex_b(&mut out, nalu);
             }
         }
@@ -124,14 +166,25 @@ pub fn hvcc_to_annex_b(
 /// (NAL types 16..=21) in a single pass.
 #[must_use]
 pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
+    let nalus = annex_b_nalus(annex_b);
+    // Exact checked size (3-byte start codes grow by 1 byte under a 4-byte
+    // length prefix per NAL): reserve once instead of infallible growth.
+    let mut total = 0_usize;
+    for nalu in &nalus {
+        if hevc_nalu_type(nalu) == Some(35) || u32::try_from(nalu.len()).is_err() {
+            continue;
+        }
+        match total.checked_add(4).and_then(|t| t.checked_add(nalu.len())) {
+            Some(t) => total = t,
+            None => return (Vec::new(), false),
+        }
+    }
     let mut out: Vec<u8> = Vec::new();
-    // The input already lives in memory; growing to its size plus the
-    // length-prefix slack cannot exceed roughly 2x the caller's buffer.
-    if out.try_reserve(annex_b.len() + 16).is_err() {
+    if out.try_reserve_exact(total).is_err() {
         return (Vec::new(), false);
     }
     let mut keyframe = false;
-    for nalu in annex_b_nalus(annex_b) {
+    for nalu in nalus {
         let kind = hevc_nalu_type(nalu);
         if matches!(kind, Some(16..=21)) {
             keyframe = true;
@@ -156,8 +209,8 @@ pub fn annex_b_to_hvcc(annex_b: &[u8]) -> Vec<u8> {
 
 /// Builds an `hvcC` configuration record from the parameter sets found in an
 /// Annex-B stream, copying the first SPS's raw `profile_tier_level` bytes
-/// (zero-padded when the SPS is short) and writing fixed header fields.
-/// Returns `None` without both SPS and PPS units.
+/// and writing fixed header fields. Returns `None` without both SPS and PPS
+/// units, or when the first SPS is too short to carry a full PTL.
 #[must_use]
 pub fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
     let mut vps: Vec<Vec<u8>> = Vec::new();
@@ -179,14 +232,22 @@ pub fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
     // holds sps_video_parameter_set_id / max_sub_layers / nesting flag;
     // profile_tier_level follows it and ends with general_level_idc.
     let rbsp = crate::nal::strip_emulation_prevention(first_sps.get(2..).unwrap_or(&[])).ok()?;
+    // 1 prefix byte + 12 profile_tier_level bytes are mandatory; a shorter
+    // SPS must not fabricate a record with zero-filled PTL fields.
+    let ptl_bytes = rbsp.get(1..13)?;
     let mut profile_tier_level = [0_u8; 12];
-    if let Some(bytes) = rbsp.get(1..) {
-        let copied = bytes.len().min(profile_tier_level.len());
-        profile_tier_level[..copied].copy_from_slice(&bytes[..copied]);
+    profile_tier_level.copy_from_slice(ptl_bytes);
+    // Exact checked size: 23-byte record header, then per array a 3-byte
+    // header plus per NAL a 2-byte length and the payload.
+    let mut total = 23_usize;
+    for sets in [&vps, &sps, &pps] {
+        total = total.checked_add(3)?;
+        for nalu in sets {
+            total = total.checked_add(2)?.checked_add(nalu.len())?;
+        }
     }
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve(23 + vps.len() * 8 + sps.len() * 8 + pps.len() * 8)
-        .ok()?;
+    out.try_reserve_exact(total).ok()?;
     out.push(1);
     out.extend_from_slice(&profile_tier_level);
     out.extend_from_slice(&[0xF0, 0x00, 0xFC, 0xFC, 0xF8, 0xF8, 0x00, 0x00, 0x03, 3]);
@@ -217,8 +278,32 @@ pub fn build_hvcc_config(
     sps_nals: &[&[u8]],
     pps_nals: &[&[u8]],
 ) -> Result<Vec<u8>> {
+    // Reject out-of-range header fields instead of masking them into
+    // different values (e.g. max_sub_layers_minus1=7 would wrap
+    // numTemporalLayers to 0, chroma 4 to monochrome).
+    if header.max_sub_layers_minus1 > 6
+        || header.chroma_format_idc > 3
+        || header.bit_depth_luma_minus8 > 7
+        || header.bit_depth_chroma_minus8 > 7
+    {
+        return Err(Error::Invalid("hvcC SPS header field out of range"));
+    }
+    // Exact checked size: 23-byte header, per array 3 bytes plus per NAL a
+    // 2-byte length and the payload.
+    let mut total = 23_usize;
+    for nals in [vps_nals, sps_nals, pps_nals] {
+        total = total
+            .checked_add(3)
+            .ok_or(Error::Overflow("hvcC record size"))?;
+        for nal in nals {
+            total = total
+                .checked_add(2)
+                .and_then(|t| t.checked_add(nal.len()))
+                .ok_or(Error::Overflow("hvcC record size"))?;
+        }
+    }
     let mut out: Vec<u8> = Vec::new();
-    out.try_reserve(128)
+    out.try_reserve_exact(total)
         .map_err(|_| Error::Allocation("hvcC record buffer"))?;
     // configurationVersion = 1 (ISO/IEC 14496-15 §8.3.3.1.2)
     out.push(1);
@@ -230,22 +315,31 @@ pub fn build_hvcc_config(
     out.extend_from_slice(&0xF000_u16.to_be_bytes());
     // reserved(6)=111111 | parallelismType(2)=0
     out.push(0xFC);
-    // reserved(6)=111111 | chromaFormat(2)
-    out.push(0xFC | u8::try_from(header.chroma_format_idc & 0x03).unwrap_or(0));
+    // reserved(6)=111111 | chromaFormat(2) (range-checked above)
+    out.push(
+        0xFC | u8::try_from(header.chroma_format_idc)
+            .map_err(|_| Error::Invalid("chroma_format_idc"))?,
+    );
     // reserved(5)=11111 | bitDepthLumaMinus8(3)
-    out.push(0xF8 | u8::try_from(header.bit_depth_luma_minus8 & 0x07).unwrap_or(0));
+    out.push(
+        0xF8 | u8::try_from(header.bit_depth_luma_minus8)
+            .map_err(|_| Error::Invalid("bit_depth_luma_minus8"))?,
+    );
     // reserved(5)=11111 | bitDepthChromaMinus8(3)
-    out.push(0xF8 | u8::try_from(header.bit_depth_chroma_minus8 & 0x07).unwrap_or(0));
+    out.push(
+        0xF8 | u8::try_from(header.bit_depth_chroma_minus8)
+            .map_err(|_| Error::Invalid("bit_depth_chroma_minus8"))?,
+    );
     // avgFrameRate(16)=0
     out.extend_from_slice(&0_u16.to_be_bytes());
     // constantFrameRate(2)=0 | numTemporalLayers(3) | temporalIdNested(1) | lengthSizeMinusOne(2)=3
-    let num_temporal_layers = (u32::from(header.max_sub_layers_minus1) + 1) & 0x07;
+    let num_temporal_layers = u32::from(header.max_sub_layers_minus1) + 1;
     let packed_flags = u8::try_from(
         (num_temporal_layers << 3)
             | (u32::from(u8::from(header.temporal_id_nesting_flag)) << 2)
             | 3,
     )
-    .unwrap_or(3);
+    .map_err(|_| Error::Invalid("numTemporalLayers"))?;
     out.push(packed_flags);
     // numOfArrays = 3 (VPS, SPS, PPS)
     out.push(3);
@@ -277,7 +371,9 @@ mod tests {
     fn sample_annex_b() -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&[0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
-        out.extend_from_slice(&[0, 0, 1, 0x42, 0x01, 0x01, 0x01]);
+        // SPS: 2-byte header + 1 prefix byte + full 12-byte profile_tier_level.
+        out.extend_from_slice(&[0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00]);
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78]);
         out.extend_from_slice(&[0, 0, 1, 0x44, 0x01, 0xC0]);
         out.extend_from_slice(&[0, 0, 1, 0x26, 0x01, 0x02]);
         out
@@ -287,7 +383,7 @@ mod tests {
     fn annex_b_hvcc_round_trip() -> Result<(), Error> {
         let annex_b = sample_annex_b();
         let config = extract_hvcc_from_annex_b(&annex_b).ok_or(Error::Invalid("hvcC expected"))?;
-        assert_eq!(config.len(), 49);
+        assert_eq!(config.len(), 60);
         assert_eq!(config[21] & 3, 3);
         assert_eq!(config[22], 3);
         let (hvcc_sample, keyframe) = annex_b_to_hvcc_with_keyframe(&annex_b);
@@ -372,5 +468,46 @@ mod tests {
     fn truncated_records_are_errors() {
         assert!(hvcc_param_sets(&[1, 2, 3]).is_err());
         assert!(hvcc_to_annex_b(&[1_u8; 23], &[0, 0], false).is_err());
+    }
+
+    #[test]
+    fn truncated_sps_is_not_fabricated_into_hvcc() {
+        // 2-byte SPS header only: no room for a profile_tier_level.
+        let mut annex_b = vec![0, 0, 1, 0x42, 0x01];
+        annex_b.extend_from_slice(&[0, 0, 1, 0x44, 0x01, 0xC0]);
+        assert!(extract_hvcc_from_annex_b(&annex_b).is_none());
+    }
+
+    #[test]
+    fn param_sets_reject_bad_version_and_empty_nals() {
+        let mut record = vec![2_u8];
+        record.extend_from_slice(&[0_u8; 20]); // bytes 1..=20
+        record.push(3); // lengthSizeMinusOne=3 at 21
+        record.push(1); // one array at 22
+        record.extend_from_slice(&[32, 0, 1]); // VPS array, count 1
+        record.extend_from_slice(&[0, 0]); // zero-length NAL
+        assert!(matches!(hvcc_param_sets(&record), Err(Error::Invalid(_))));
+        record[0] = 1;
+        record.extend_from_slice(&[0x40, 0x01]); // now a 2-byte NAL... len field still 0
+        assert!(hvcc_param_sets(&record).is_err());
+    }
+
+    #[test]
+    fn build_config_rejects_out_of_range_header_fields() {
+        let mut header = SpsHeader {
+            max_sub_layers_minus1: 7,
+            chroma_format_idc: 1,
+            ..SpsHeader::default()
+        };
+        let vps: &[&[u8]] = &[&[0x40, 0x01]];
+        let sps: &[&[u8]] = &[&[0x42, 0x01]];
+        let pps: &[&[u8]] = &[&[0x44, 0x01]];
+        assert!(matches!(
+            build_hvcc_config(&header, vps, sps, pps),
+            Err(Error::Invalid(_))
+        ));
+        header.max_sub_layers_minus1 = 6;
+        header.chroma_format_idc = 4;
+        assert!(build_hvcc_config(&header, vps, sps, pps).is_err());
     }
 }
