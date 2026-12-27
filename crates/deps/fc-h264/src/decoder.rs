@@ -240,7 +240,17 @@ impl Decoder {
                 // plus ≈4 per retained reference (planes + motion
                 // fields). Rejected before any allocation at this size.
                 let per_sample = 10_u64.saturating_add(u64::from(sps_snap.max_num_ref_frames) * 4);
-                let charge = coded_samples.saturating_mul(per_sample);
+                // Pictures already completed and queued in frame_queue
+                // stay allocated while later pictures are admitted:
+                // charge their plane capacities too.
+                let queued: u64 = self
+                    .frame_queue
+                    .iter()
+                    .map(|f| (f.y.capacity() + f.u.capacity() + f.v.capacity()) as u64)
+                    .sum();
+                let charge = coded_samples
+                    .saturating_mul(per_sample)
+                    .saturating_add(queued);
                 if charge > self.memory_budget_bytes {
                     return Err(DecodeError::Invalid("coded picture exceeds limit"));
                 }

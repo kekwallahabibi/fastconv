@@ -255,6 +255,16 @@ impl Encoder {
     fn encode_picture(&mut self, src: &Picture, is_idr: bool) -> Res<Vec<u8>> {
         let cfg = self.cfg.clone();
         let mut out: Vec<u8> = Vec::new();
+        // Reserve the whole access-unit assembly bound once (slice
+        // writer bound + SPS/PPS + start codes) so final assembly
+        // cannot abort the process on allocation failure.
+        out.try_reserve_exact(
+            src.coded_w
+                .saturating_mul(src.coded_h)
+                .saturating_mul(2)
+                .saturating_add(16384),
+        )
+        .map_err(|_| EncodeError::OutOfMemory)?;
         if is_idr {
             let mut w = BitWriter::new();
             w.reserve_bound(1024);

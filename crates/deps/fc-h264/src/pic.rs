@@ -170,37 +170,40 @@ impl PocState {
         } else {
             self.prev_frame_num_offset
         };
-        // AbsFrameNum and the cycle-sum expectedDeltaPoc (spec §8.2.1.2),
-        // accumulated in i64 so long streams cannot overflow i32.
-        let abs_frame_num = i64::from(frame_num_offset).saturating_add(i64::from(frame_num));
-        let expected_delta: i64 = if cycle.is_empty() || abs_frame_num == 0 {
+        // AbsFrameNum (spec §8.2.1.2): zero for an empty cycle, else
+        // FrameNumOffset + frame_num, decremented for non-reference
+        // pictures when positive. ExpectedPOC splits (AbsFrameNum − 1)
+        // by the cycle length: full cycles × cycle sum plus the
+        // inclusive prefix through the remainder — i.e. the cumulative
+        // cycle steps. Accumulated in i64 against overflow.
+        let abs_raw = i64::from(frame_num_offset).saturating_add(i64::from(frame_num));
+        let abs_frame_num = if cycle.is_empty() {
             0
+        } else if !is_ref && abs_raw > 0 {
+            abs_raw - 1
         } else {
-            let n = i64::try_from(cycle.len()).unwrap_or(0);
-            let cycle_sum: i64 = cycle.iter().map(|&v| i64::from(v)).sum();
-            let full = (abs_frame_num / n).saturating_mul(cycle_sum);
-            let rem = usize::try_from(abs_frame_num % n).unwrap_or(0);
-            let partial: i64 = cycle.iter().take(rem).map(|&v| i64::from(v)).sum();
-            full.saturating_add(partial)
+            abs_raw
         };
         let expected_poc: i64 = if abs_frame_num == 0 {
             0
         } else {
-            2_i64
-                .saturating_mul(abs_frame_num.saturating_sub(1))
-                .saturating_sub(expected_delta)
+            let n = i64::try_from(cycle.len()).unwrap_or(1).max(1);
+            let cycle_sum: i64 = cycle.iter().map(|&v| i64::from(v)).sum();
+            let q = (abs_frame_num - 1) / n;
+            let r = usize::try_from((abs_frame_num - 1) % n).unwrap_or(0);
+            let prefix: i64 = cycle.iter().take(r + 1).map(|&v| i64::from(v)).sum();
+            q.saturating_mul(cycle_sum).saturating_add(prefix)
         };
-        // delta_pic_order_always_zero_flag infers the deltas to zero; the
-        // expected POC itself still comes from the reference cycle.
-        let poc_i64 = if delta_always_zero {
-            expected_poc
-        } else if !is_ref && cycle.is_empty() {
-            expected_poc
-                .saturating_add(i64::from(offset_non_ref))
-                .saturating_add(i64::from(delta0))
-        } else {
-            expected_poc.saturating_add(i64::from(delta0))
-        };
+        // delta_pic_order_always_zero_flag only suppresses the signalled
+        // delta; offset_for_non_ref_pic applies to every non-reference
+        // picture regardless.
+        let poc_i64 = expected_poc
+            .saturating_add(if is_ref { 0 } else { i64::from(offset_non_ref) })
+            .saturating_add(if delta_always_zero {
+                0
+            } else {
+                i64::from(delta0)
+            });
         let poc = i32::try_from(poc_i64).unwrap_or(if poc_i64 < 0 { i32::MIN } else { i32::MAX });
         self.prev_frame_num = frame_num;
         self.prev_poc = poc;
@@ -306,4 +309,40 @@ pub(crate) fn default_ref_lists(
         l0.extend(long);
     }
     (l0, l1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PocState;
+
+    #[test]
+    fn poc_type1_cycle_prefix_sums() {
+        // Cycle [2,4]: reference frame_nums 1..=5 → 2,6,8,12,14.
+        let mut st = PocState::default();
+        let cycle = [2, 4];
+        for (fn_, want) in [(1, 2), (2, 6), (3, 8), (4, 12), (5, 14)] {
+            assert_eq!(st.poc_type1(fn_, 256, false, 0, &cycle, 0, true), want);
+        }
+    }
+
+    #[test]
+    fn poc_type1_nonref_decrement_and_offset() {
+        // Refs fn1,2 then non-ref fn3 (offset −1, delta 0, cycle [2,4]) → 5.
+        let mut st = PocState::default();
+        let cycle = [2, 4];
+        assert_eq!(st.poc_type1(1, 256, false, -1, &cycle, 0, true), 2);
+        assert_eq!(st.poc_type1(2, 256, false, -1, &cycle, 0, true), 6);
+        assert_eq!(st.poc_type1(3, 256, false, -1, &cycle, 0, false), 5);
+        // delta_always_zero suppresses only the signalled delta.
+        let mut st2 = PocState::default();
+        assert_eq!(st2.poc_type1(3, 256, true, -1, &cycle, 99, false), 5);
+    }
+
+    #[test]
+    fn poc_type1_empty_cycle() {
+        // Empty cycle: AbsFrameNum = 0, POC = delta (or offset for non-ref).
+        let mut st = PocState::default();
+        assert_eq!(st.poc_type1(1, 256, false, -1, &[], 4, true), 4);
+        assert_eq!(st.poc_type1(2, 256, false, -1, &[], 6, false), 5);
+    }
 }
