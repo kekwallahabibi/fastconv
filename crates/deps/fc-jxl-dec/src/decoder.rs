@@ -358,6 +358,7 @@ impl JxlDecoder {
                 box_type,
                 &mut carried,
                 &mut header_done,
+                self.aux_bytes_total,
                 &raw,
             )?;
             if self.codestream_complete || self.flags & FLAG_INPUT_EXHAUSTED != 0 {
@@ -411,6 +412,7 @@ impl JxlDecoder {
                     box_type,
                     &mut carried,
                     &mut header_done,
+                    self.aux_bytes_total,
                     chunk,
                 )?;
                 self.raw_pending.clear();
@@ -1564,6 +1566,7 @@ fn feed_eof_box_payload(
     box_type: [u8; 4],
     carried: &mut Vec<u8>,
     header_done: &mut bool,
+    aux_bytes_total: usize,
     chunk: &[u8],
 ) -> Result<()> {
     match &box_type {
@@ -1603,7 +1606,7 @@ fn feed_eof_box_payload(
                     .len()
                     .checked_add(chunk.len())
                     .ok_or(Error::SizeOverflow)?;
-                if new_len > MAX_AUX_BOX_BYTES {
+                if aux_bytes_total.saturating_add(new_len) > MAX_AUX_BOX_BYTES {
                     return Err(Error::LimitExceeded("aux box"));
                 }
                 carried
@@ -1894,10 +1897,10 @@ fn blend_frame(
                 _ => canvas.color[c].fill(0.0),
             }
         }
-        for (ei, info) in header.ec_blending_info.iter().enumerate() {
-            if ei >= canvas.extra.len() {
-                break;
-            }
+        for ei in 0..canvas.extra.len() {
+            // ReferenceOnly frames carry no EC descriptors; fall back to
+            // the default (Replace, source 0) per channel index.
+            let info = header.ec_blending_info.get(ei).copied().unwrap_or_default();
             match resolve_src(info.source as usize)? {
                 Some(sc) if ei < sc.extra.len() && sc.extra[ei].len() == canvas.extra[ei].len() => {
                     canvas.extra[ei].clone_from(&sc.extra[ei]);
