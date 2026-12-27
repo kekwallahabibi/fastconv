@@ -22,13 +22,23 @@ use fc_jxl_enc::toc::write_toc;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    Ok(())
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("fc-jxl-enc-core-{tag}-{}-{id}", process::id()));
-        fs::create_dir_all(&dir)?;
+        fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 
@@ -196,7 +206,7 @@ fn minimal_modular_huffman_and_ans_match_djxl_bit_exactly() -> Result<(), Box<dy
         let jxl = build_minimal_modular_jxl(width, height, &rgb, use_ans)?;
         let jxl_path = dir.path().join(format!("{label}.jxl"));
         let ppm_path = dir.path().join(format!("{label}.ppm"));
-        fs::write(&jxl_path, &jxl)?;
+        write_new(&jxl_path, &jxl)?;
 
         let info = Command::new("jxlinfo").arg(&jxl_path).output()?;
         assert!(
@@ -241,7 +251,7 @@ fn minimal_modular_huffman_and_ans_match_djxl_bit_exactly() -> Result<(), Box<dy
         let jxl = build_minimal_modular_jxl(sw, sh, &srgb, false)?;
         let jxl_path = dir.path().join("sparse_huffman.jxl");
         let ppm_path = dir.path().join("sparse_huffman.ppm");
-        fs::write(&jxl_path, &jxl)?;
+        write_new(&jxl_path, &jxl)?;
         let dec = Command::new("djxl")
             .arg(&jxl_path)
             .arg(&ppm_path)
@@ -258,6 +268,7 @@ fn minimal_modular_huffman_and_ans_match_djxl_bit_exactly() -> Result<(), Box<dy
             "sparse_huffman pixels did not roundtrip bit-exactly via djxl"
         );
     }
+
     Ok(())
 }
 
@@ -280,7 +291,7 @@ fn non_default_headers_parse_in_jxlinfo() -> Result<(), Box<dyn Error>> {
         let meta = ImageMetadata::still(gray, alpha, false);
         write_file_header(size, &meta, &mut bw)?;
         let jxl_path = dir.path().join(format!("{name}.jxl"));
-        fs::write(&jxl_path, bw.into_bytes()?)?;
+        write_new(&jxl_path, &bw.into_bytes()?)?;
         let info = Command::new("jxlinfo").arg(&jxl_path).output()?;
         let stdout = String::from_utf8_lossy(&info.stdout);
         assert!(

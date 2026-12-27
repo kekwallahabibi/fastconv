@@ -1,6 +1,6 @@
 //! Frame header writer (ISO/IEC 18181-1 Annex A).
 
-use crate::bit_writer::{BitWriter, U2s, pack_signed};
+use crate::bit_writer::{BitWriter, U2s, f32_to_f16, pack_signed};
 use crate::error::{EncodeError, Result};
 use crate::headers::{ImageMetadata, SizeHeader};
 
@@ -130,7 +130,9 @@ impl RestorationFilter {
         if encoding == FrameEncoding::Modular
             && self.epf_iters > 0
             && !self.is_all_default()
-            && !(self.epf_sigma_for_modular.is_finite() && self.epf_sigma_for_modular > 0.0)
+            && !(self.epf_sigma_for_modular.is_finite()
+                && self.epf_sigma_for_modular > 0.0
+                && f32_to_f16(self.epf_sigma_for_modular).is_ok_and(|b| b != 0))
         {
             return Err(EncodeError::UnrepresentableValue("epf_sigma_for_modular"));
         }
@@ -283,29 +285,7 @@ impl FrameHeader {
     /// # Errors
     /// Returns [`EncodeError`] on unrepresentable field values or writer limits.
     pub fn write(&self, metadata: &ImageMetadata, bw: &mut BitWriter) -> Result<()> {
-        // Pre-validate before the first write so errors never corrupt `bw`.
-        if self.frame_type == FrameType::Lf {
-            return Err(EncodeError::Unsupported("LF frame encoding"));
-        }
-        if self.flags & 0x20 != 0 {
-            // USE_LF_FRAME: decoder omits upsampling fields; unsupported here.
-            return Err(EncodeError::Unsupported("USE_LF_FRAME flag"));
-        }
-        if self.encoding == FrameEncoding::VarDct && self.group_size_shift != 1 {
-            return Err(EncodeError::UnrepresentableValue("group_size_shift"));
-        }
-        if self.restoration.epf_iters > 3 {
-            return Err(EncodeError::UnrepresentableValue("epf_iters"));
-        }
-        if self.group_size_shift > 3 {
-            return Err(EncodeError::UnrepresentableValue("group_size_shift"));
-        }
-        if self.x_qm_scale > 7 || self.b_qm_scale > 7 {
-            return Err(EncodeError::UnrepresentableValue("qm_scale"));
-        }
-        if self.save_as_reference > 3 {
-            return Err(EncodeError::UnrepresentableValue("save_as_reference"));
-        }
+        self.validate(metadata)?;
         bw.zero_pad_to_byte();
         if self.is_all_default(metadata) {
             bw.write_bool(true);
@@ -373,9 +353,16 @@ impl FrameHeader {
         if self.frame_type != FrameType::Lf && !effective_is_last {
             bw.write_bits(u64::from(self.save_as_reference), 2);
         }
+        // Duration is serialized only for regularish frames with animation
+        // metadata; decoders otherwise use zero.
+        let effective_duration = if is_regularish && metadata.animation.is_some() {
+            self.duration
+        } else {
+            0
+        };
         let can_be_referenced = !effective_is_last
             && self.frame_type != FrameType::Lf
-            && (self.duration == 0 || self.save_as_reference != 0);
+            && (effective_duration == 0 || self.save_as_reference != 0);
         let save_before_ct_default =
             can_be_referenced && self.blending_info.mode == BlendingMode::Replace && is_regularish;
         if self.frame_type == FrameType::ReferenceOnly || save_before_ct_default {
@@ -385,6 +372,60 @@ impl FrameHeader {
         self.restoration.write(bw, self.encoding)?;
         bw.write_u64_varlen(0); // extensions
         bw.check()
+    }
+
+    fn validate(&self, metadata: &ImageMetadata) -> Result<()> {
+        // Pre-validate before the first write so errors never corrupt `bw`.
+        if self.frame_type == FrameType::Lf {
+            return Err(EncodeError::Unsupported("LF frame encoding"));
+        }
+        if self.flags & 0x20 != 0 {
+            // USE_LF_FRAME: decoder omits upsampling fields; unsupported here.
+            return Err(EncodeError::Unsupported("USE_LF_FRAME flag"));
+        }
+        if self.encoding == FrameEncoding::VarDct && self.group_size_shift != 1 {
+            return Err(EncodeError::UnrepresentableValue("group_size_shift"));
+        }
+        if self.restoration.epf_iters > 3 {
+            return Err(EncodeError::UnrepresentableValue("epf_iters"));
+        }
+        if self.encoding == FrameEncoding::Modular
+            && self.restoration.epf_iters > 0
+            && !self.restoration.is_all_default()
+            && !(self.restoration.epf_sigma_for_modular.is_finite()
+                && self.restoration.epf_sigma_for_modular > 0.0
+                && f32_to_f16(self.restoration.epf_sigma_for_modular).is_ok_and(|b| b != 0))
+        {
+            return Err(EncodeError::UnrepresentableValue("epf_sigma_for_modular"));
+        }
+        if self.name.len() > 1071 {
+            return Err(EncodeError::UnrepresentableValue("name length"));
+        }
+        {
+            let num_ec = metadata.extra_channels.len();
+            let needs_alpha = num_ec > 0
+                && matches!(
+                    self.blending_info.mode,
+                    BlendingMode::Blend | BlendingMode::AlphaWeightedAdd
+                );
+            if needs_alpha && self.blending_info.alpha_channel > 10 {
+                return Err(EncodeError::UnrepresentableValue("alpha_channel"));
+            }
+            let writes_source = !(self.blending_info.mode == BlendingMode::Replace);
+            if writes_source && self.blending_info.source > 3 {
+                return Err(EncodeError::UnrepresentableValue("blending source"));
+            }
+        }
+        if self.group_size_shift > 3 {
+            return Err(EncodeError::UnrepresentableValue("group_size_shift"));
+        }
+        if self.x_qm_scale > 7 || self.b_qm_scale > 7 {
+            return Err(EncodeError::UnrepresentableValue("qm_scale"));
+        }
+        if self.save_as_reference > 3 {
+            return Err(EncodeError::UnrepresentableValue("save_as_reference"));
+        }
+        Ok(())
     }
 }
 

@@ -37,9 +37,9 @@ pub const fn ceil_log2(x: usize) -> usize {
 /// Hybrid uint tokenizing configuration (exact inverse of decoder `HybridUint`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HybridUintConfig {
-    pub split_exponent: u32,
-    pub msb_in_token: u32,
-    pub lsb_in_token: u32,
+    split_exponent: u32,
+    msb_in_token: u32,
+    lsb_in_token: u32,
 }
 
 impl Default for HybridUintConfig {
@@ -78,7 +78,38 @@ impl HybridUintConfig {
         })
     }
 
+    /// Split exponent accessor.
+    #[must_use]
+    pub const fn split_exponent(self) -> u32 {
+        self.split_exponent
+    }
+
+    /// MSB-in-token accessor.
+    #[must_use]
+    pub const fn msb_in_token(self) -> u32 {
+        self.msb_in_token
+    }
+
+    /// LSB-in-token accessor.
+    #[must_use]
+    pub const fn lsb_in_token(self) -> u32 {
+        self.lsb_in_token
+    }
+
+    /// Re-validates invariants (defense for internal callers).
+    pub(crate) fn validate(self) -> Result<()> {
+        if self.split_exponent > 15
+            || self.msb_in_token.saturating_add(self.lsb_in_token) > self.split_exponent
+        {
+            return Err(EncodeError::InvalidEntropy("invalid HybridUintConfig"));
+        }
+        Ok(())
+    }
+
     /// Encodes `value` into `(token, nbits, extra_bits)`.
+    ///
+    /// Precondition: config was built via [`HybridUintConfig::new`] or
+    /// `Default` (`split_exponent <= 15`), so shifts cannot overflow.
     #[must_use]
     pub const fn encode(self, value: u32) -> (u32, u8, u32) {
         let split_token = 1u32 << self.split_exponent;
@@ -448,6 +479,17 @@ fn write_varint16(value: u16, bw: &mut BitWriter) {
 /// # Errors
 /// Returns [`EncodeError`] if `freqs` cannot form a valid table or writer fails.
 pub fn write_huffman_histogram(freqs: &[u64], bw: &mut BitWriter) -> Result<HuffmanEncoder> {
+    write_huffman_alphabet_size(freqs, bw)?;
+    let encoder = write_huffman_table_for_freqs(freqs, bw)?;
+    bw.check()?;
+    Ok(encoder)
+}
+
+/// Writes only the Huffman alphabet-size prefix (`al_size - 1`).
+///
+/// Multi-cluster writers must emit every alphabet size before any table
+/// (decoder `HuffmanCodes::decode` reads sizes first, then tables).
+pub(crate) fn write_huffman_alphabet_size(freqs: &[u64], bw: &mut BitWriter) -> Result<()> {
     let al_size = freqs.len();
     if al_size == 0 || al_size > (1 << HUFFMAN_MAX_BITS) {
         return Err(EncodeError::InvalidEntropy("Huffman alphabet size"));
@@ -455,7 +497,7 @@ pub fn write_huffman_histogram(freqs: &[u64], bw: &mut BitWriter) -> Result<Huff
     let al_u16 = u16::try_from(al_size - 1)
         .map_err(|_| EncodeError::InvalidEntropy("Huffman alphabet size overflow"))?;
     write_varint16(al_u16, bw);
-    write_huffman_table_for_freqs(freqs, bw)
+    Ok(())
 }
 
 fn write_huffman_table_for_freqs(freqs: &[u64], bw: &mut BitWriter) -> Result<HuffmanEncoder> {
@@ -990,7 +1032,8 @@ impl AnsEncoderTable {
 ///
 /// # Errors
 /// Returns [`EncodeError`] on empty maps, non-contiguous clusters, or writer failure.
-pub fn write_context_map(ctx_map: &[u8], bw: &mut BitWriter) -> Result<usize> {
+/// Validates non-emptiness and cluster contiguity without touching a writer.
+pub(crate) fn validate_context_map(ctx_map: &[u8]) -> Result<usize> {
     if ctx_map.is_empty() {
         return Err(EncodeError::InvalidEntropy("empty context map"));
     }
@@ -1003,6 +1046,17 @@ pub fn write_context_map(ctx_map: &[u8], bw: &mut BitWriter) -> Result<usize> {
     if distinct != usize::from(max_cluster) + 1 {
         return Err(EncodeError::InvalidEntropy("context map has cluster holes"));
     }
+    Ok(distinct)
+}
+
+/// Writes a context map mapping `0..num_contexts` to contiguous clusters
+/// `0..num_clusters`, returning `num_clusters`.
+///
+/// # Errors
+/// Returns [`EncodeError`] on empty maps, non-contiguous clusters, or writer failure.
+pub fn write_context_map(ctx_map: &[u8], bw: &mut BitWriter) -> Result<usize> {
+    let distinct = validate_context_map(ctx_map)?;
+    let max_cluster = ctx_map.iter().copied().max().unwrap_or(0);
     if ctx_map.len() == 1 {
         return Ok(1);
     }
@@ -1072,9 +1126,12 @@ impl PreparedHuffman {
         }
         // Validate everything before the first write so errors never leave a
         // partially emitted header in `bw`.
-        let num_clusters = usize::from(ctx_map.iter().copied().max().unwrap_or(0)) + 1;
+        let num_clusters = validate_context_map(ctx_map)?;
         if uint_configs.len() != num_clusters {
             return Err(EncodeError::InvalidEntropy("uint config count mismatch"));
+        }
+        for &cfg in uint_configs {
+            cfg.validate()?;
         }
         let mut max_token = try_vec_filled(num_clusters, 0u32, "huffman max token")?;
         for &tok in tokens {
@@ -1108,10 +1165,16 @@ impl PreparedHuffman {
             let (sym, _, _) = uint_configs[c].encode(tok.value);
             all_freqs[c][sym as usize] += 1;
         }
+        // Decoder reads every alphabet size first, then every table.
+        for freqs in &all_freqs {
+            write_huffman_alphabet_size(freqs, bw)?;
+        }
         let mut encoders: Vec<HuffmanEncoder> = Vec::new();
         try_reserve_exact(&mut encoders, num_clusters, "huffman encoders")?;
         for freqs in &all_freqs {
-            encoders.push(write_huffman_histogram(freqs, bw)?);
+            let encoder = write_huffman_table_for_freqs(freqs, bw)?;
+            bw.check()?;
+            encoders.push(encoder);
         }
         bw.check()?;
         Ok(Self {
@@ -1165,10 +1228,12 @@ impl PreparedAns {
         if ctx_map.len() != num_contexts {
             return Err(EncodeError::InvalidEntropy("context map length mismatch"));
         }
-        let max_c = ctx_map.iter().copied().max().unwrap_or(0);
-        let num_clusters = usize::from(max_c) + 1;
+        let num_clusters = validate_context_map(ctx_map)?;
         if uint_configs.len() != num_clusters {
             return Err(EncodeError::InvalidEntropy("uint config count mismatch"));
+        }
+        for &cfg in uint_configs {
+            cfg.validate()?;
         }
         let mut max_sym = 0u32;
         for &tok in tokens {
@@ -1182,7 +1247,22 @@ impl PreparedAns {
             }
             max_sym = max_sym.max(sym);
         }
-        let log_alpha_size = ceil_log2(max_sym as usize + 1).clamp(5, 8);
+        // Alphabet must also cover every config's split exponent (tokens for
+        // values >= 2^split reach that token), not just observed symbols.
+        let split_requirement = uint_configs
+            .iter()
+            .map(|c| c.split_exponent as usize)
+            .max()
+            .unwrap_or(0);
+        let required_log_alpha = ceil_log2(max_sym as usize + 1)
+            .max(split_requirement)
+            .max(5);
+        if required_log_alpha > 8 {
+            return Err(EncodeError::InvalidEntropy(
+                "uint config requires ANS log_alpha_size > 8",
+            ));
+        }
+        let log_alpha_size = required_log_alpha.clamp(5, 8);
         // Pre-validate uint configs against the alphabet before any write.
         let log_alpha_u32 = u32::try_from(log_alpha_size)
             .map_err(|_| EncodeError::InvalidEntropy("log_alpha_size overflow"))?;

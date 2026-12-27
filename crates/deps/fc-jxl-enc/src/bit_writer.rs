@@ -26,7 +26,10 @@ impl U2s {
         match self {
             Self::Val(v) => (value == v).then_some((0, 0)),
             Self::Bits(n) => {
-                if n >= 32 {
+                if n > 32 {
+                    return None;
+                }
+                if n == 32 {
                     return Some((32, u64::from(value)));
                 }
                 let max = (1u32 << n) - 1;
@@ -34,7 +37,10 @@ impl U2s {
             }
             Self::BitsOffset { n, off } => {
                 let delta = value.checked_sub(off)?;
-                if n >= 32 {
+                if n > 32 {
+                    return None;
+                }
+                if n == 32 {
                     return Some((32, u64::from(delta)));
                 }
                 let max = (1u32 << n) - 1;
