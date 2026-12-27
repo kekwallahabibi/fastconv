@@ -38,6 +38,14 @@ impl TempDir {
     fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("fc-jxl-enc-core-{tag}-{}-{id}", process::id()));
+        // Exclusive creation with owner-only mode so djxl/jxlinfo output files
+        // inside cannot be pre-planted via symlinks by another local user.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
