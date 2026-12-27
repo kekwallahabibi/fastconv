@@ -21,9 +21,11 @@ impl SizeHeader {
     /// dimensions are multiples of 8 in `8..=256`, otherwise the general form.
     ///
     /// # Errors
-    /// Returns [`EncodeError`] if dimensions are zero, above `2^30`, or writing fails.
+    /// Returns [`EncodeError`] if dimensions are zero, above `2^28` (the
+    /// decoder ceiling), or writing fails.
     pub fn write(self, bw: &mut BitWriter) -> Result<()> {
-        if self.width == 0 || self.height == 0 {
+        if self.width == 0 || self.height == 0 || self.width > (1 << 28) || self.height > (1 << 28)
+        {
             return Err(EncodeError::InvalidDimensions {
                 width: self.width as usize,
                 height: self.height as usize,

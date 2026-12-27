@@ -222,6 +222,42 @@ fn minimal_modular_huffman_and_ans_match_djxl_bit_exactly() -> Result<(), Box<dy
             "{label} pixels did not roundtrip bit-exactly via djxl"
         );
     }
+
+    // Sparse-alphabet Huffman case: residuals jump between tiny diffs and
+    // +-255, leaving >=13 unused token symbols between active ones in the
+    // complex Huffman length table (exercises the code-17 zero-run path).
+    {
+        let (sw, sh) = (32usize, 8usize);
+        let row: [u8; 32] = [
+            0, 0, 1, 0, 2, 0, 255, 0, 1, 0, 2, 0, 128, 0, 255, 0, 0, 1, 0, 2, 0, 255, 0, 1, 0, 2,
+            0, 128, 0, 255, 0, 0,
+        ];
+        let mut srgb = Vec::with_capacity(sw * sh * 3);
+        for _ in 0..sh {
+            for &v in &row {
+                srgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let jxl = build_minimal_modular_jxl(sw, sh, &srgb, false)?;
+        let jxl_path = dir.path().join("sparse_huffman.jxl");
+        let ppm_path = dir.path().join("sparse_huffman.ppm");
+        fs::write(&jxl_path, &jxl)?;
+        let dec = Command::new("djxl")
+            .arg(&jxl_path)
+            .arg(&ppm_path)
+            .output()?;
+        assert!(
+            dec.status.success(),
+            "djxl failed for sparse_huffman: {}",
+            String::from_utf8_lossy(&dec.stderr)
+        );
+        let (dw, dh, decoded) = parse_ppm_p6(&fs::read(&ppm_path)?)?;
+        assert_eq!((dw, dh), (sw, sh), "sparse_huffman dimensions mismatch");
+        assert_eq!(
+            decoded, srgb,
+            "sparse_huffman pixels did not roundtrip bit-exactly via djxl"
+        );
+    }
     Ok(())
 }
 

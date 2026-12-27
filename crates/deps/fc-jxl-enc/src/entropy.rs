@@ -60,6 +60,12 @@ impl HybridUintConfig {
     /// # Errors
     /// Returns [`EncodeError::InvalidEntropy`] if constraints are violated.
     pub fn new(split_exponent: u32, msb_in_token: u32, lsb_in_token: u32) -> Result<Self> {
+        if split_exponent > 15 {
+            // HUFFMAN_MAX_BITS bound (log_alpha_size <= 15)
+            return Err(EncodeError::InvalidEntropy(
+                "split_exponent exceeds 15 (log_alpha_size bound)",
+            ));
+        }
         if msb_in_token.saturating_add(lsb_in_token) > split_exponent {
             return Err(EncodeError::InvalidEntropy(
                 "msb_in_token + lsb_in_token exceeds split_exponent",
@@ -321,7 +327,7 @@ fn package_merge_lengths(sorted: &[(usize, u64)], max_bits: usize) -> Result<Vec
 #[derive(Clone, Debug)]
 pub struct HuffmanEncoder {
     codes: Vec<(u32, u8)>,
-    single_symbol: bool,
+    single_symbol: Option<u32>,
 }
 
 impl HuffmanEncoder {
@@ -335,17 +341,44 @@ impl HuffmanEncoder {
             return Err(EncodeError::InvalidEntropy("empty Huffman table"));
         }
         if nonzero == 1 {
+            let sole = u32::try_from(
+                code_lengths
+                    .iter()
+                    .position(|&l| l != 0)
+                    .ok_or(EncodeError::InvalidEntropy("empty Huffman table"))?,
+            )
+            .map_err(|_| EncodeError::InvalidEntropy("Huffman symbol overflow"))?;
+            if code_lengths[sole as usize] as usize > HUFFMAN_MAX_BITS {
+                return Err(EncodeError::InvalidEntropy("Huffman code length > 15"));
+            }
             let codes = try_vec_filled(code_lengths.len(), (0u32, 0u8), "huffman codes")?;
             return Ok(Self {
                 codes,
-                single_symbol: true,
+                single_symbol: Some(sole),
             });
+        }
+        // Kraft completeness: lengths must exactly fill the code space.
+        {
+            let mut space: i64 = 1 << HUFFMAN_MAX_BITS;
+            for &len in code_lengths {
+                if len as usize > HUFFMAN_MAX_BITS {
+                    return Err(EncodeError::InvalidEntropy("Huffman code length > 15"));
+                }
+                if len != 0 {
+                    space -= 1i64 << (HUFFMAN_MAX_BITS - len as usize);
+                    if space < 0 {
+                        return Err(EncodeError::InvalidEntropy(
+                            "Huffman lengths oversubscribed",
+                        ));
+                    }
+                }
+            }
+            if space != 0 {
+                return Err(EncodeError::InvalidEntropy("Huffman lengths incomplete"));
+            }
         }
         let mut counts = [0u32; HUFFMAN_MAX_BITS + 1];
         for &len in code_lengths {
-            if len as usize > HUFFMAN_MAX_BITS {
-                return Err(EncodeError::InvalidEntropy("Huffman code length > 15"));
-            }
             counts[len as usize] += 1;
         }
         counts[0] = 0;
@@ -366,7 +399,7 @@ impl HuffmanEncoder {
         }
         Ok(Self {
             codes,
-            single_symbol: false,
+            single_symbol: None,
         })
     }
 
@@ -375,8 +408,13 @@ impl HuffmanEncoder {
     /// # Errors
     /// Returns [`EncodeError`] if `symbol` has zero code length or is out of range.
     pub fn encode(&self, symbol: u32, bw: &mut BitWriter) -> Result<()> {
-        if self.single_symbol {
-            return Ok(());
+        if let Some(sole) = self.single_symbol {
+            if symbol == sole {
+                return Ok(());
+            }
+            return Err(EncodeError::InvalidEntropy(
+                "Huffman symbol not in single-symbol table",
+            ));
         }
         let &(bits, len) = self
             .codes
@@ -483,8 +521,8 @@ fn write_simple_huffman(
         }
         4 => {
             // Use (1, 2, 3, 3) when the heaviest symbol dominates.
-            let total = sorted.iter().map(|&(_, f)| f).sum::<u64>();
-            if sorted[0].1.saturating_mul(2) > total {
+            let total: u128 = sorted.iter().map(|&(_, f)| u128::from(f)).sum();
+            if u128::from(sorted[0].1) * 2 > total {
                 special_4 = true;
                 symbols[0] = sorted[0].0;
                 symbols[1] = sorted[1].0;
@@ -543,15 +581,14 @@ fn write_complex_huffman(lengths: &[u8], bw: &mut BitWriter) -> Result<()> {
                 run += 1;
             }
             if run >= 3 {
-                // Split into valid code-17 chunks (3..=10 bits).
-                let mut left = run;
-                while left >= 3 {
-                    let take = left.min(10);
-                    seq.push((17, 3, (take - 3) as u64));
-                    cl_freqs[17] += 1;
-                    left -= take;
-                }
-                for _ in 0..left {
+                // One code-17 chunk (3..=10 zeros) followed by literal zeros.
+                // Consecutive code-17 symbols would be expanded cumulatively
+                // by the decoder repeat state machine (`repeat = ((repeat - 2) << 3) + extra + 3`),
+                // while a literal code resets `repeat = 0`.
+                let take = run.min(10);
+                seq.push((17, 3, (take - 3) as u64));
+                cl_freqs[17] += 1;
+                for _ in take..run {
                     seq.push((0, 0, 0));
                     cl_freqs[0] += 1;
                 }
@@ -713,6 +750,9 @@ pub fn normalize_ans_counts(freqs: &[u64]) -> Result<Vec<u16>> {
 /// # Errors
 /// Returns [`EncodeError`] on invalid histogram invariants or writer failure.
 pub fn write_ans_histogram(dist: &[u16], bw: &mut BitWriter) -> Result<()> {
+    if dist.len() > 256 {
+        return Err(EncodeError::InvalidEntropy("ANS alphabet size > 256"));
+    }
     let active: Vec<(usize, u16)> = dist
         .iter()
         .enumerate()
@@ -1030,14 +1070,11 @@ impl PreparedHuffman {
         if ctx_map.len() != num_contexts {
             return Err(EncodeError::InvalidEntropy("context map length mismatch"));
         }
-        bw.write_bool(false); // lz77 disabled
-        let num_clusters = write_context_map(ctx_map, bw)?;
+        // Validate everything before the first write so errors never leave a
+        // partially emitted header in `bw`.
+        let num_clusters = usize::from(ctx_map.iter().copied().max().unwrap_or(0)) + 1;
         if uint_configs.len() != num_clusters {
             return Err(EncodeError::InvalidEntropy("uint config count mismatch"));
-        }
-        bw.write_bool(true); // use_prefix_code = Huffman
-        for &cfg in uint_configs {
-            cfg.write(HUFFMAN_MAX_BITS, bw)?;
         }
         let mut max_token = try_vec_filled(num_clusters, 0u32, "huffman max token")?;
         for &tok in tokens {
@@ -1051,18 +1088,30 @@ impl PreparedHuffman {
             }
             max_token[cluster] = max_token[cluster].max(sym);
         }
+        bw.write_bool(false); // lz77 disabled
+        let written_clusters = write_context_map(ctx_map, bw)?;
+        if written_clusters != num_clusters {
+            return Err(EncodeError::InvalidEntropy("context map cluster mismatch"));
+        }
+        bw.write_bool(true); // use_prefix_code = Huffman
+        for &cfg in uint_configs {
+            cfg.write(HUFFMAN_MAX_BITS, bw)?;
+        }
+        // Single pass over tokens filling every cluster's frequency table.
+        let mut all_freqs: Vec<Vec<u64>> = Vec::new();
+        try_reserve_exact(&mut all_freqs, num_clusters, "huffman freqs")?;
+        for &max_tok in &max_token {
+            all_freqs.push(try_vec_filled(max_tok as usize + 1, 0u64, "huffman freqs")?);
+        }
+        for &tok in tokens {
+            let c = ctx_map[tok.context as usize] as usize;
+            let (sym, _, _) = uint_configs[c].encode(tok.value);
+            all_freqs[c][sym as usize] += 1;
+        }
         let mut encoders: Vec<HuffmanEncoder> = Vec::new();
         try_reserve_exact(&mut encoders, num_clusters, "huffman encoders")?;
-        for (cluster, &max_tok) in max_token.iter().enumerate() {
-            let mut freqs = try_vec_filled(max_tok as usize + 1, 0u64, "huffman freqs")?;
-            for &tok in tokens {
-                let c = ctx_map[tok.context as usize] as usize;
-                if c == cluster {
-                    let (sym, _, _) = uint_configs[c].encode(tok.value);
-                    freqs[sym as usize] += 1;
-                }
-            }
-            encoders.push(write_huffman_histogram(&freqs, bw)?);
+        for freqs in &all_freqs {
+            encoders.push(write_huffman_histogram(freqs, bw)?);
         }
         bw.check()?;
         Ok(Self {
@@ -1134,6 +1183,18 @@ impl PreparedAns {
             max_sym = max_sym.max(sym);
         }
         let log_alpha_size = ceil_log2(max_sym as usize + 1).clamp(5, 8);
+        // Pre-validate uint configs against the alphabet before any write.
+        let log_alpha_u32 = u32::try_from(log_alpha_size)
+            .map_err(|_| EncodeError::InvalidEntropy("log_alpha_size overflow"))?;
+        for &cfg in uint_configs {
+            if cfg.split_exponent > log_alpha_u32
+                || cfg.msb_in_token.saturating_add(cfg.lsb_in_token) > cfg.split_exponent
+            {
+                return Err(EncodeError::InvalidEntropy(
+                    "uint config exceeds log_alpha_size",
+                ));
+            }
+        }
         bw.write_bool(false); // lz77 disabled
         let written_clusters = write_context_map(ctx_map, bw)?;
         if written_clusters != num_clusters {
@@ -1144,18 +1205,21 @@ impl PreparedAns {
         for &cfg in uint_configs {
             cfg.write(log_alpha_size, bw)?;
         }
+        // Single pass over tokens filling every cluster's frequency table.
+        let mut all_freqs: Vec<Vec<u64>> = Vec::new();
+        try_reserve_exact(&mut all_freqs, num_clusters, "ANS freqs")?;
+        for _ in 0..num_clusters {
+            all_freqs.push(try_vec_filled(max_sym as usize + 1, 0u64, "ANS freqs")?);
+        }
+        for &tok in tokens {
+            let c = ctx_map[tok.context as usize] as usize;
+            let (sym, _, _) = uint_configs[c].encode(tok.value);
+            all_freqs[c][sym as usize] += 1;
+        }
         let mut tables: Vec<AnsEncoderTable> = Vec::new();
         try_reserve_exact(&mut tables, num_clusters, "ANS tables")?;
-        for cluster in 0..num_clusters {
-            let mut freqs = try_vec_filled(max_sym as usize + 1, 0u64, "ANS freqs")?;
-            for &tok in tokens {
-                let c = ctx_map[tok.context as usize] as usize;
-                if c == cluster {
-                    let (sym, _, _) = uint_configs[c].encode(tok.value);
-                    freqs[sym as usize] += 1;
-                }
-            }
-            let dist = normalize_ans_counts(&freqs)?;
+        for freqs in &all_freqs {
+            let dist = normalize_ans_counts(freqs)?;
             write_ans_histogram(&dist, bw)?;
             tables.push(AnsEncoderTable::build(&dist, log_alpha_size)?);
         }

@@ -2,8 +2,8 @@
 
 use crate::error::{EncodeError, Result};
 
-/// Maximum dimension accepted by `fc-jxl-enc` (matches the decoder's `2^28` ceiling
-/// while keeping frame math cleanly within `u32`).
+/// Maximum dimension accepted by `fc-jxl-enc`'s own encoder API (stricter than
+/// the decoder's `2^28` ceiling, keeping frame math cleanly within `u32`).
 pub const MAX_DIMENSION: usize = 1 << 24;
 
 /// Default hard cap for encoded output bytes (512 MiB).

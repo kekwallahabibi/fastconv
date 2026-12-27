@@ -120,12 +120,19 @@ impl RestorationFilter {
     }
 
     fn is_all_default(self) -> bool {
-        self.gab && self.epf_iters == 2
+        self.gab && self.epf_iters == 2 && self.epf_sigma_for_modular.to_bits() == 1.0f32.to_bits()
     }
 
     fn write(self, bw: &mut BitWriter, encoding: FrameEncoding) -> Result<()> {
         if self.epf_iters > 3 {
             return Err(EncodeError::UnrepresentableValue("epf_iters"));
+        }
+        if encoding == FrameEncoding::Modular
+            && self.epf_iters > 0
+            && !self.is_all_default()
+            && !(self.epf_sigma_for_modular.is_finite() && self.epf_sigma_for_modular > 0.0)
+        {
+            return Err(EncodeError::UnrepresentableValue("epf_sigma_for_modular"));
         }
         if self.is_all_default() {
             bw.write_bool(true);
@@ -276,6 +283,20 @@ impl FrameHeader {
     /// # Errors
     /// Returns [`EncodeError`] on unrepresentable field values or writer limits.
     pub fn write(&self, metadata: &ImageMetadata, bw: &mut BitWriter) -> Result<()> {
+        // Pre-validate before the first write so errors never corrupt `bw`.
+        if self.frame_type == FrameType::Lf {
+            return Err(EncodeError::Unsupported("LF frame encoding"));
+        }
+        if self.flags & 0x20 != 0 {
+            // USE_LF_FRAME: decoder omits upsampling fields; unsupported here.
+            return Err(EncodeError::Unsupported("USE_LF_FRAME flag"));
+        }
+        if self.encoding == FrameEncoding::VarDct && self.group_size_shift != 1 {
+            return Err(EncodeError::UnrepresentableValue("group_size_shift"));
+        }
+        if self.restoration.epf_iters > 3 {
+            return Err(EncodeError::UnrepresentableValue("epf_iters"));
+        }
         if self.group_size_shift > 3 {
             return Err(EncodeError::UnrepresentableValue("group_size_shift"));
         }
@@ -323,9 +344,6 @@ impl FrameHeader {
                 ],
             )?;
         }
-        if self.frame_type == FrameType::Lf {
-            return Err(EncodeError::Unsupported("LF frame encoding"));
-        }
         bw.write_bool(false); // have_crop
         let is_regularish = matches!(
             self.frame_type,
@@ -346,13 +364,16 @@ impl FrameHeader {
                 bw.write_bits(0, 32);
             }
         }
+        // Decoders derive `is_last = false` for non-regularish frame types
+        // (e.g. ReferenceOnly) and always read `save_as_reference` there.
+        let effective_is_last = is_regularish && self.is_last;
         if is_regularish {
             bw.write_bool(self.is_last);
         }
-        if self.frame_type != FrameType::Lf && !self.is_last {
+        if self.frame_type != FrameType::Lf && !effective_is_last {
             bw.write_bits(u64::from(self.save_as_reference), 2);
         }
-        let can_be_referenced = !self.is_last
+        let can_be_referenced = !effective_is_last
             && self.frame_type != FrameType::Lf
             && (self.duration == 0 || self.save_as_reference != 0);
         let save_before_ct_default =
