@@ -385,7 +385,7 @@ impl JxlDecoder {
                     return Err(Error::LimitExceeded("container box"));
                 }
                 if state.pos > 0 {
-                    let consumed = state.pos;
+                    let consumed = state.pos.min(self.raw_pending.len());
                     self.raw_pending.drain(..consumed);
                     state.pos = 0;
                 }
@@ -415,6 +415,10 @@ impl JxlDecoder {
                 )?;
                 self.raw_pending.clear();
                 if self.codestream_complete || self.flags & FLAG_INPUT_EXHAUSTED != 0 {
+                    // Buffer was cleared above; the container cursor must
+                    // not point past it on the next extraction.
+                    let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
+                    state.pos = 0;
                     finish_eof_box(
                         &self.options,
                         &mut self.aux_boxes,
@@ -465,7 +469,7 @@ impl JxlDecoder {
                     return Err(Error::LimitExceeded("container box"));
                 }
                 if state.pos > 0 {
-                    let consumed = state.pos;
+                    let consumed = state.pos.min(self.raw_pending.len());
                     self.raw_pending.drain(..consumed);
                     state.pos = 0;
                 }
@@ -501,6 +505,9 @@ impl JxlDecoder {
                             b"jumb" => JxlAuxBoxType::Jumb,
                             other => JxlAuxBoxType::Other(*other),
                         };
+                        if payload_len > MAX_AUX_BOX_BYTES {
+                            return Err(Error::LimitExceeded("aux box"));
+                        }
                         push_aux_box(
                             &mut self.aux_boxes,
                             &mut self.aux_bytes_total,
@@ -1596,7 +1603,7 @@ fn feed_eof_box_payload(
                     .len()
                     .checked_add(chunk.len())
                     .ok_or(Error::SizeOverflow)?;
-                if new_len > MAX_BUFFERED_BYTES {
+                if new_len > MAX_AUX_BOX_BYTES {
                     return Err(Error::LimitExceeded("aux box"));
                 }
                 carried
@@ -1847,7 +1854,24 @@ fn blend_frame(
             Ok(None)
         }
     };
-    let src_canvas: Option<&Canvas> = resolve_src(header.blending_info.source as usize)?;
+    let x0 = header.x0;
+    let y0 = header.y0;
+    let frame_w = header.width as usize;
+    let frame_h = header.height as usize;
+    let (canvas_w, canvas_h) = canvas.dims;
+    let num_color = canvas.color.len();
+    let full_cover = x0 <= 0
+        && y0 <= 0
+        && x0 + frame_w as i32 >= canvas_w as i32
+        && y0 + frame_h as i32 >= canvas_h as i32;
+    // A full-canvas Replace never reads its background; resolving it could
+    // spuriously reject a pre-CT reference that blending never touches.
+    let color_bg_needed = header.blending_info.mode != BlendingMode::Replace || !full_cover;
+    let src_canvas: Option<&Canvas> = if color_bg_needed {
+        resolve_src(header.blending_info.source as usize)?
+    } else {
+        None
+    };
     // Background planes come from the selected slot; an empty slot blends
     // over zeroed planes (upstream fg_buf defaults to zeros).
     let (src_color, src_dims_used): (Vec<Vec<f32>>, (usize, usize)) = match src_canvas {
@@ -1858,12 +1882,30 @@ fn blend_frame(
         ),
     };
     let _ = src_dims_used;
-    let x0 = header.x0;
-    let y0 = header.y0;
-    let frame_w = header.width as usize;
-    let frame_h = header.height as usize;
-    let (canvas_w, canvas_h) = canvas.dims;
-    let num_color = canvas.color.len();
+    // Outside the frame rectangle each plane keeps its selected source
+    // (upstream ExtendToImageDimensionsStage): colour from the colour
+    // descriptor's source, each extra channel from its own descriptor's.
+    if !full_cover {
+        for c in 0..canvas.color.len() {
+            match src_canvas {
+                Some(sc) if c < sc.color.len() && sc.color[c].len() == canvas.color[c].len() => {
+                    canvas.color[c].clone_from(&sc.color[c]);
+                }
+                _ => canvas.color[c].fill(0.0),
+            }
+        }
+        for (ei, info) in header.ec_blending_info.iter().enumerate() {
+            if ei >= canvas.extra.len() {
+                break;
+            }
+            match resolve_src(info.source as usize)? {
+                Some(sc) if ei < sc.extra.len() && sc.extra[ei].len() == canvas.extra[ei].len() => {
+                    canvas.extra[ei].clone_from(&sc.extra[ei]);
+                }
+                _ => canvas.extra[ei].fill(0.0),
+            }
+        }
+    }
     // Foreground/background alpha channels are the ones selected by the
     // blending descriptor, not merely the first Alpha extra channel.
     let alpha_pos = {
@@ -1967,7 +2009,11 @@ fn blend_frame(
                 let (ew, _eh) = extra_dims[ei];
                 let fg = extra[ei][cy * ew + cx];
                 let info = header.ec_blending_info.get(ei).copied().unwrap_or_default();
-                let ec_src_canvas = resolve_src(info.source as usize)?;
+                let ec_src_canvas = if info.mode == BlendingMode::Replace && full_cover {
+                    None
+                } else {
+                    resolve_src(info.source as usize)?
+                };
                 let bg = match ec_src_canvas {
                     Some(sc) if ei < sc.extra.len() && cidx < sc.extra[ei].len() => {
                         sc.extra[ei][cidx]
