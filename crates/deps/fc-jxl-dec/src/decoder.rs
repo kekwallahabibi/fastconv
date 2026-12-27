@@ -390,6 +390,11 @@ impl JxlDecoder {
                     self.raw_pending.drain(..consumed);
                     state.pos = 0;
                 }
+                if remaining > 0 && self.flags & FLAG_INPUT_EXHAUSTED != 0 {
+                    // Partial box header at EOF: terminal truncation, not
+                    // an endless wait for data that cannot arrive.
+                    return Err(Error::OutOfBounds(1));
+                }
                 return Ok(());
             }
             let box_start = state.pos;
@@ -438,6 +443,9 @@ impl JxlDecoder {
             }
             let (header_len, payload_len) = if size32 == 1 {
                 if remaining < 16 {
+                    if self.flags & FLAG_INPUT_EXHAUSTED != 0 {
+                        return Err(Error::OutOfBounds(1));
+                    }
                     return Ok(());
                 }
                 let size64 = u64::from_be_bytes(
@@ -475,6 +483,9 @@ impl JxlDecoder {
                     self.raw_pending.drain(..consumed);
                     state.pos = 0;
                 }
+                if self.flags & FLAG_INPUT_EXHAUSTED != 0 {
+                    return Err(Error::OutOfBounds(1));
+                }
                 return Ok(());
             }
             let payload_start = box_start + header_len;
@@ -507,7 +518,9 @@ impl JxlDecoder {
                             b"jumb" => JxlAuxBoxType::Jumb,
                             other => JxlAuxBoxType::Other(*other),
                         };
-                        if payload_len > MAX_AUX_BOX_BYTES {
+                        if self.aux_bytes_total.saturating_add(payload_len) > MAX_AUX_BOX_BYTES
+                            || self.aux_box_count >= MAX_AUX_BOXES
+                        {
                             return Err(Error::LimitExceeded("aux box"));
                         }
                         push_aux_box(
