@@ -67,13 +67,24 @@ impl EncoderConfig {
         let coded_w = self.width.div_ceil(16) * 16;
         let coded_h = self.height.div_ceil(16) * 16;
         let per_ref = coded_w.saturating_mul(coded_h) / 2 * 3;
+        // MbState byte size measured from its fields: ~60 B/MB of scalar
+        // arrays plus 36 B per 4x4 block (x16/MB) ≈ 640 B/MB.
+        let nmb = coded_w.saturating_mul(coded_h) / 256;
+        let mb_arrays = nmb.saturating_mul(640);
+        // Live set inside encode_picture: source + reconstruction +
+        // previous reference pictures (3 frames), one MbState, and the
+        // output access-unit buffer (charged as half a reference frame).
+        let scratch = per_ref / 2;
         MemoryEstimate {
             per_ref_frame: per_ref,
             ref_frames: 2,
-            mb_arrays: coded_w.saturating_mul(coded_h) / 16,
+            mb_arrays,
             hpel_cache: 0,
-            scratch: per_ref.saturating_mul(2),
-            total: per_ref.saturating_mul(3).saturating_add(per_ref / 2),
+            scratch,
+            total: per_ref
+                .saturating_mul(3)
+                .saturating_add(mb_arrays)
+                .saturating_add(scratch),
         }
     }
 }
@@ -124,7 +135,7 @@ impl Encoder {
         if cfg.qp > 51 {
             return Err(EncodeError::InvalidQp);
         }
-        if cfg.bitrate > 0 && cfg.framerate <= 0.0 {
+        if cfg.bitrate > 0 && (!cfg.framerate.is_finite() || cfg.framerate <= 0.0) {
             return Err(EncodeError::InvalidRateControl);
         }
         let mb_w = cfg.width.div_ceil(16);
@@ -183,6 +194,10 @@ impl Encoder {
             i32::from(self.cfg.qp)
         };
         let _ = &mut qp;
+        // IDR pictures must signal frame_num == 0 (spec §7.4.3).
+        if is_idr {
+            self.frame_num = 0;
+        }
         let out = self.encode_picture(&src, is_idr)?;
         self.prev_frame_bits = (out.len() as u64) * 8;
         if is_idr {
@@ -192,17 +207,19 @@ impl Encoder {
             self.since_idr = self.since_idr.saturating_add(1);
         }
         self.frame_num = self.frame_num.wrapping_add(1) % 256;
-        if self.frame_num == 0 {
-            // frame_num wrap at 256 is fine for POC type 2 tracking.
-        }
         Ok(out)
     }
 
-    /// Encode a owned frame (returns empty on parameter error).
-    pub fn encode(&mut self, frame: &crate::YuvFrame) -> Vec<u8> {
+    /// Encode an owned frame.
+    ///
+    /// # Errors
+    /// As [`Encoder::encode_planes`], plus
+    /// [`EncodeError::InvalidGeometry`] when the frame planes do not
+    /// satisfy the tight-stride geometry checks.
+    pub fn encode(&mut self, frame: &crate::YuvFrame) -> Res<Vec<u8>> {
         match YuvPlanes::tight(frame.width, frame.height, &frame.y, &frame.u, &frame.v) {
-            Some(p) => self.encode_planes(&p).unwrap_or_default(),
-            None => Vec::new(),
+            Some(p) => self.encode_planes(&p),
+            None => Err(EncodeError::InvalidGeometry),
         }
     }
 
@@ -252,9 +269,9 @@ impl Encoder {
             self.idr_pic_id,
             qp,
         );
-        let dpb_prev: Vec<Picture> = match &self.prev {
-            Some(p) => vec![p.clone()],
-            None => Vec::new(),
+        let dpb_prev: &[Picture] = match &self.prev {
+            Some(p) => std::slice::from_ref(p),
+            None => &[],
         };
         for mb_y in 0..i32::try_from(self.mb_h).unwrap_or(0) {
             for mb_x in 0..i32::try_from(self.mb_w).unwrap_or(0) {
@@ -263,7 +280,7 @@ impl Encoder {
                     src,
                     &mut recon,
                     &mut st,
-                    &dpb_prev,
+                    dpb_prev,
                     slice_kind,
                     qp,
                     mb_x,
@@ -724,8 +741,8 @@ fn me_search(
 )]
 fn decide_mb(
     src: &Picture,
-    recon: &Picture,
-    st: &MbState,
+    recon: &mut Picture,
+    st: &mut MbState,
     dpb: &[Picture],
     kind: SliceKind,
     mb_x: i32,
@@ -743,24 +760,47 @@ fn decide_mb(
                 parts,
             }
         };
-    // Intra NxN cost (simulate mode decisions on recon-so-far; modes are
-    // chosen greedily without writing recon — predictions for later blocks
-    // use the *source* of earlier blocks as approximation is wrong; exact
-    // greedy requires recon updates. We approximate by using src blocks as
-    // recon for already-decided blocks via a scratch picture clone.)
-    let mut scratch = recon.clone();
-    let mut sst = st.clone();
+    // Intra NxN cost: evaluate greedily against the live reconstruction
+    // (exact neighbour feedback), saving and restoring this MB's region
+    // and state entries afterwards. The previous implementation cloned
+    // the whole picture+state per MB (O(picture) per MB, quadratic).
     let mb_idx = (mb_y).cast_unsigned() as usize * st.mb_w + (mb_x).cast_unsigned() as usize;
-    sst.mb_is_intra[mb_idx] = true;
-    sst.mb_intra4x4[mb_idx] = true;
+    let (saved_is_intra, saved_intra4x4) = (st.mb_is_intra[mb_idx], st.mb_intra4x4[mb_idx]);
+    st.mb_is_intra[mb_idx] = true;
+    st.mb_intra4x4[mb_idx] = true;
+    let mut saved_intra4 = [0_i8; 16];
+    let mut intra4_idxs = [0_usize; 16];
+    for (n, &(bx, by)) in crate::mb::BLOCK4_ORDER.iter().enumerate() {
+        let idx = st.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0);
+        intra4_idxs[n] = idx;
+        saved_intra4[n] = st.intra4[idx];
+    }
+    let (ox0, oy0) = (
+        (mb_x).cast_unsigned() as usize * 16,
+        (mb_y).cast_unsigned() as usize * 16,
+    );
+    let mut saved_y = [0_u8; 256];
+    for y in 0..16_usize {
+        for x in 0..16_usize {
+            saved_y[y * 16 + x] = recon.y[(oy0 + y) * recon.stride + ox0 + x];
+        }
+    }
+    let mut saved_u = [0_u8; 64];
+    let mut saved_v = [0_u8; 64];
+    for y in 0..8_usize {
+        for x in 0..8_usize {
+            saved_u[y * 8 + x] = recon.u[(oy0 / 2 + y) * recon.stride_c + ox0 / 2 + x];
+            saved_v[y * 8 + x] = recon.v[(oy0 / 2 + y) * recon.stride_c + ox0 / 2 + x];
+        }
+    }
     let mut modes = [2_i32; 16];
     let mut cost_nxn: i64 = 0;
     let mut tmp = [0_u8; 16];
     for &(bx, by) in &crate::mb::BLOCK4_ORDER {
-        let (mode, _c, pred) = best_intra4_mode(src, &scratch, &sst, mb_x, mb_y, bx, by, &mut tmp);
+        let (mode, _c, pred) = best_intra4_mode(src, recon, st, mb_x, mb_y, bx, by, &mut tmp);
         modes[(by * 4 + bx).cast_unsigned() as usize] = mode;
-        let idx = sst.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0);
-        sst.intra4[idx] = i8::try_from(mode).unwrap_or(-1);
+        let idx = st.block4_index(mb_x * 4 + bx, mb_y * 4 + by).unwrap_or(0);
+        st.intra4[idx] = i8::try_from(mode).unwrap_or(-1);
         // Exact reconstruction feedback: quantize the residual and write
         // the reconstructed block (not just the prediction) into scratch,
         // so later blocks decide against the same neighbours the decoder
@@ -776,26 +816,39 @@ fn decide_mb(
         let mut deq = crate::reconstruct::dequant4(&levels, qp, &flat);
         let ox = (mb_x).cast_unsigned() as usize * 16 + (bx).cast_unsigned() as usize * 4;
         let oy = (mb_y).cast_unsigned() as usize * 16 + (by).cast_unsigned() as usize * 4;
-        crate::reconstruct::add_residual4_to_pic(&mut scratch, ox, oy, &mut deq, &pred, 0, false);
+        crate::reconstruct::add_residual4_to_pic(recon, ox, oy, &mut deq, &pred, 0, false);
         let mut recon_blk = [0_u8; 16];
         for y in 0..4_usize {
             for x in 0..4_usize {
-                recon_blk[y * 4 + x] = scratch.y[(oy + y) * scratch.stride + ox + x];
+                recon_blk[y * 4 + x] = recon.y[(oy + y) * recon.stride + ox + x];
             }
         }
         cost_nxn += sad_block(&tmp, 4, &recon_blk, 4, 4);
+    }
+    // Restore this MB's region/state: the chosen encoding replays the
+    // decision into recon itself.
+    for y in 0..16_usize {
+        for x in 0..16_usize {
+            recon.y[(oy0 + y) * recon.stride + ox0 + x] = saved_y[y * 16 + x];
+        }
+    }
+    for y in 0..8_usize {
+        for x in 0..8_usize {
+            recon.u[(oy0 / 2 + y) * recon.stride_c + ox0 / 2 + x] = saved_u[y * 8 + x];
+            recon.v[(oy0 / 2 + y) * recon.stride_c + ox0 / 2 + x] = saved_v[y * 8 + x];
+        }
+    }
+    st.mb_is_intra[mb_idx] = saved_is_intra;
+    st.mb_intra4x4[mb_idx] = saved_intra4x4;
+    for (n, &idx) in intra4_idxs.iter().enumerate() {
+        st.intra4[idx] = saved_intra4[n];
     }
     let (cmode, ccost) = best_chroma_mode(src, recon, st, mb_x, mb_y);
     cost_nxn += ccost;
     let (mode16, cost16raw) = best_intra16_mode(src, recon, st, mb_x, mb_y);
     let cost16 = cost16raw + ccost;
     let lambda = i64::from(qp) + 8;
-    let force = std::env::var("FC_FORCE").unwrap_or_default();
-    let intra_choice = if force == "nxn" {
-        (EncShape::IntraNxN, cost_nxn)
-    } else if force == "i16" {
-        (EncShape::Intra16, cost16)
-    } else if cost_nxn + lambda < cost16 {
+    let intra_choice = if cost_nxn + lambda < cost16 {
         (EncShape::IntraNxN, cost_nxn)
     } else {
         (EncShape::Intra16, cost16)

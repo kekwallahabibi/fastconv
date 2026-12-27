@@ -57,6 +57,9 @@ pub struct Decoder {
     cur: Option<CurPicture>,
     cur_state: Option<MbState>,
     slice_counter: u32,
+    /// Completed pictures not yet handed to the caller (more than one
+    /// picture can complete inside a single `decode` call).
+    frame_queue: std::collections::VecDeque<YuvFrame>,
 }
 
 struct CurPicture {
@@ -67,6 +70,10 @@ struct CurPicture {
     slices: u32,
     mb_decoded: u32,
     header: SliceHeader,
+    /// Parameter sets snapshot at the first slice: mid-picture SPS/PPS
+    /// replacement must not change the geometry of the picture in progress.
+    sps: SeqParams,
+    pps: PicParams,
 }
 
 impl Decoder {
@@ -88,13 +95,12 @@ impl Decoder {
     /// required parameter set, uses an unsupported feature, or violates a
     /// bitstream invariant.
     pub fn decode(&mut self, annex_b: &[u8]) -> Res<Option<YuvFrame>> {
-        let mut output: Option<YuvFrame> = None;
         for nal in split_annex_b(annex_b) {
             if let Some(frame) = self.decode_nal(nal.header, nal.payload)? {
-                output = Some(frame);
+                self.frame_queue.push_back(frame);
             }
         }
-        Ok(output)
+        Ok(self.frame_queue.pop_front())
     }
 
     fn decode_nal(&mut self, header: u8, payload: &[u8]) -> Res<Option<YuvFrame>> {
@@ -161,27 +167,19 @@ impl Decoder {
                         || cur.idr != header.idr)
             }
         };
-        let mut flushed: Option<YuvFrame> = None;
-        if boundary {
-            flushed = self.finish_picture()?;
+        if boundary && let Some(flushed) = self.finish_picture()? {
+            self.frame_queue.push_back(flushed);
         }
         if self.cur.is_none() {
             // Access the SPS for geometry via pps_sps.
-            let sps_idx = *self
-                .pps_sps
-                .get(header.pps_id as usize)
-                .and_then(Option::as_ref)
-                .ok_or(DecodeError::MissingParameterSet)?;
-            let sps = self.sps_list[sps_idx]
-                .as_ref()
-                .ok_or(DecodeError::MissingParameterSet)?;
-            if !sps.frame_mbs_only && sps.mb_adaptive_frame_field {
+            let (pps_snap, sps_snap) = self.lookup_pps_sps(header.pps_id)?;
+            if !sps_snap.frame_mbs_only && sps_snap.mb_adaptive_frame_field {
                 return Err(DecodeError::Unsupported("MBAFF"));
             }
-            let coded_w = sps.mb_width as usize * 16;
-            let coded_h = sps.mb_height as usize * 16;
+            let coded_w = sps_snap.mb_width as usize * 16;
+            let coded_h = sps_snap.mb_height as usize * 16;
             let pic = Picture::new(coded_w, coded_h)?;
-            let st = MbState::new(sps.mb_width as usize, sps.mb_height as usize)?;
+            let st = MbState::new(sps_snap.mb_width as usize, sps_snap.mb_height as usize)?;
             self.cur = Some(CurPicture {
                 pic,
                 frame_num: header.frame_num,
@@ -190,14 +188,32 @@ impl Decoder {
                 slices: 0,
                 mb_decoded: 0,
                 header: header.clone(),
+                sps: sps_snap,
+                pps: pps_snap,
             });
             self.cur_state = Some(st);
+        } else {
+            // Continuation slice: its parameter sets must describe the
+            // same geometry as the picture already in progress.
+            let (_pps_now, sps_now) = self.lookup_pps_sps(header.pps_id)?;
+            let cur = self
+                .cur
+                .as_ref()
+                .ok_or(DecodeError::Invalid("no picture"))?;
+            if sps_now.mb_width != cur.sps.mb_width
+                || sps_now.mb_height != cur.sps.mb_height
+                || sps_now.width != cur.sps.width
+                || sps_now.height != cur.sps.height
+                || sps_now.crop_left != cur.sps.crop_left
+                || sps_now.crop_right != cur.sps.crop_right
+                || sps_now.crop_top != cur.sps.crop_top
+                || sps_now.crop_bottom != cur.sps.crop_bottom
+            {
+                return Err(DecodeError::Invalid("parameter sets changed mid-picture"));
+            }
         }
         let frame = self.decode_slice_data(&mut r, &header)?;
-        if let Some(f) = frame {
-            return Ok(Some(f));
-        }
-        Ok(flushed)
+        Ok(frame)
     }
 
     #[allow(
@@ -213,6 +229,9 @@ impl Decoder {
     ) -> Res<SliceHeader> {
         let first_mb = r.ue()?;
         let slice_type_raw = r.ue()?;
+        if slice_type_raw > 9 {
+            return Err(DecodeError::Invalid("slice_type"));
+        }
         let pps_id = r.ue()?;
         let (pps, sps) = self.lookup_pps_sps(pps_id)?;
         let kind = SliceKind::from_raw(slice_type_raw);
@@ -259,9 +278,17 @@ impl Decoder {
         }
         let (mut num_l0_ovr, mut num_l1_ovr) = (None, None);
         if matches!(kind, SliceKind::P | SliceKind::B) && r.read_bit()? == 1 {
-            num_l0_ovr = Some(r.ue()?.saturating_add(1));
+            let n0 = r.ue()?.saturating_add(1);
+            if n0 > 32 {
+                return Err(DecodeError::Invalid("num_ref_idx_l0_override"));
+            }
+            num_l0_ovr = Some(n0);
             if kind == SliceKind::B {
-                num_l1_ovr = Some(r.ue()?.saturating_add(1));
+                let n1 = r.ue()?.saturating_add(1);
+                if n1 > 32 {
+                    return Err(DecodeError::Invalid("num_ref_idx_l1_override"));
+                }
+                num_l1_ovr = Some(n1);
             }
         }
         // Reference picture list modification.
@@ -274,7 +301,13 @@ impl Decoder {
                     match idc {
                         0..=2 => {
                             let v = r.ue()?;
+                            if idc <= 1 && v >= (1_u32 << sps.log2_max_frame_num) {
+                                return Err(DecodeError::Invalid("modification value"));
+                            }
                             mods0.push((idc, v));
+                            if mods0.len() > 32 {
+                                return Err(DecodeError::Invalid("modifications_l0"));
+                            }
                         }
                         _ => break,
                     }
@@ -286,7 +319,13 @@ impl Decoder {
                     match idc {
                         0..=2 => {
                             let v = r.ue()?;
+                            if idc <= 1 && v >= (1_u32 << sps.log2_max_frame_num) {
+                                return Err(DecodeError::Invalid("modification value"));
+                            }
                             mods1.push((idc, v));
+                            if mods1.len() > 32 {
+                                return Err(DecodeError::Invalid("modifications_l1"));
+                            }
                         }
                         _ => break,
                     }
@@ -299,6 +338,9 @@ impl Decoder {
         {
             let luma_log2wd = r.ue()?;
             let chroma_log2wd = r.ue()?;
+            if luma_log2wd > 7 || chroma_log2wd > 7 {
+                return Err(DecodeError::Invalid("log2_weight_denom"));
+            }
             let n0 = num_l0_ovr.unwrap_or(pps.num_ref_l0_default) as usize;
             let mut t0 = Vec::new();
             for _ in 0..n0 {
@@ -358,6 +400,9 @@ impl Decoder {
             }
         }
         let slice_qp_delta = r.se()?;
+        if !(-26..=25).contains(&slice_qp_delta) {
+            return Err(DecodeError::Invalid("slice_qp_delta"));
+        }
         let mut disable_deblock = false;
         let (mut alpha_off, mut beta_off) = (0_i32, 0_i32);
         if pps.deblocking_control_present {
@@ -367,27 +412,40 @@ impl Decoder {
             }
             disable_deblock = idc == 1;
             if idc != 1 {
-                alpha_off = r.se()?;
-                beta_off = r.se()?;
+                // FilterOffsetA/B = slice_*_offset_div2 << 1 (spec §8.7.2).
+                let a = r.se()?;
+                let b = r.se()?;
+                if !(-6..=6).contains(&a) || !(-6..=6).contains(&b) {
+                    return Err(DecodeError::Invalid("deblocking offsets"));
+                }
+                alpha_off = a * 2;
+                beta_off = b * 2;
             }
         }
-        // POC.
+        // POC. State advances once per picture (first slice only);
+        // continuation slices compute against a throwaway clone so a
+        // multi-slice picture cannot advance the POC state repeatedly.
         let max_frame_num = 1_u32 << sps.log2_max_frame_num;
+        let mut poc_state = if first_mb == 0 {
+            std::mem::take(&mut self.poc_state)
+        } else {
+            self.poc_state.clone()
+        };
         let poc = match sps.poc_type {
             0 => {
-                if idr {
-                    self.poc_state.reset_idr();
+                if idr && first_mb == 0 {
+                    poc_state.reset_idr();
                 }
                 let max_lsb = 1_i32 << sps.log2_max_poc_lsb;
-                let p = self.poc_state.poc_type0(poc_lsb, max_lsb);
+                let p = poc_state.poc_type0(poc_lsb, max_lsb, nal_ref_idc != 0);
                 let _ = delta_poc_bottom;
                 p
             }
             1 => {
-                if idr {
-                    self.poc_state.reset_idr();
+                if idr && first_mb == 0 {
+                    poc_state.reset_idr();
                 }
-                self.poc_state.poc_type1(
+                poc_state.poc_type1(
                     frame_num,
                     max_frame_num,
                     sps.delta_pic_order_always_zero,
@@ -397,8 +455,11 @@ impl Decoder {
                     nal_ref_idc != 0,
                 )
             }
-            _ => self.poc_state.poc_type2(frame_num, max_frame_num, idr),
+            _ => poc_state.poc_type2(frame_num, max_frame_num, idr && first_mb == 0),
         };
+        if first_mb == 0 {
+            self.poc_state = poc_state;
+        }
         Ok(SliceHeader {
             first_mb,
             kind,
@@ -451,7 +512,16 @@ impl Decoder {
         r: &mut BitReader<'_>,
         header: &SliceHeader,
     ) -> Res<Option<YuvFrame>> {
-        let (pps, sps) = self.lookup_pps_sps(header.pps_id)?;
+        // Snapshot params from the picture in progress (not a fresh
+        // lookup): mid-picture SPS/PPS replacement must not resize the
+        // slice loop against the existing picture/state.
+        let (pps, sps) = {
+            let cur = self
+                .cur
+                .as_ref()
+                .ok_or(DecodeError::Invalid("no picture"))?;
+            (cur.pps.clone(), cur.sps.clone())
+        };
         // Build slice context with reference lists.
         let slice_qp = (pps.pic_init_qp + header.slice_qp_delta).clamp(0, 51);
         let (refs0, refs1) = self.build_ref_lists(header, &pps, header.poc);
@@ -514,18 +584,24 @@ impl Decoder {
                     start_mb,
                     poc_curr,
                 )?;
-                cur_pic.mb_decoded = u32::try_from(pos).unwrap_or(0);
+                cur_pic.mb_decoded = cur_pic
+                    .mb_decoded
+                    .saturating_add(u32::try_from(pos - start_mb).unwrap_or(0));
             } else {
                 let mut mb_idx = start_mb;
                 while mb_idx < mb_total {
+                    // Slice end at an MB boundary: only RBSP trailing bits
+                    // remain in this NAL. (Checked only near the end of
+                    // the RBSP so the scan stays O(1) per MB.)
+                    if mb_idx > start_mb && r.bits_left() <= 64 && r.at_trailing_only() {
+                        break;
+                    }
                     let mb_x = i32::try_from(mb_idx % mb_w).unwrap_or(0);
                     let mb_y = i32::try_from(mb_idx / mb_w).unwrap_or(0);
-                    // A slice ends when its MBs are done or the NAL's bits
-                    // run out (rbsp trailing bits): a Truncated error after
-                    // at least one MB in this slice marks that boundary.
-                    // (A popcount heuristic on the remaining bits misfires
-                    // on tiny trailing MBs whose syntax looks like padding.)
-                    match decode_mb_cavlc(
+                    // A Truncated error mid-MB is a genuinely truncated
+                    // slice: propagate it instead of emitting a partial
+                    // picture as if complete.
+                    decode_mb_cavlc(
                         r,
                         &mut cur_pic.pic,
                         &self.dpb,
@@ -540,17 +616,13 @@ impl Decoder {
                         mb_y,
                         poc_curr,
                         true,
-                    ) {
-                        Ok(()) => {}
-                        Err(DecodeError::Truncated) if mb_idx > start_mb => {
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    )?;
                     st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
                     mb_idx += 1;
                 }
-                cur_pic.mb_decoded = u32::try_from(mb_idx).unwrap_or(0);
+                cur_pic.mb_decoded = cur_pic
+                    .mb_decoded
+                    .saturating_add(u32::try_from(mb_idx - start_mb).unwrap_or(0));
             }
         }
         self.slice_counter = self.slice_counter.saturating_add(1);
@@ -619,8 +691,7 @@ impl Decoder {
             .take()
             .ok_or(DecodeError::Invalid("finish without state"))?;
         let hdr = cur.header.clone();
-        let (pps, sps) = self.lookup_pps_sps(hdr.pps_id)?;
-        let _ = &pps;
+        let (pps, sps) = (cur.pps.clone(), cur.sps.clone());
         // Store motion fields for temporal direct.
         cur.pic.mv_l0.clone_from(&st.mv_l0);
         cur.pic.mv_l1.clone_from(&st.mv_l1);
@@ -653,6 +724,10 @@ impl Decoder {
     }
 
     fn insert_dpb(&mut self, mut pic: Picture, hdr: &SliceHeader, sps: &SeqParams) {
+        // Hard ceiling: adaptive marking (especially op 6 marking every
+        // picture long-term, or max_num_ref_frames == 0) must never grow
+        // the DPB without bound. 32 exceeds every level's MaxDpbFrames.
+        const MAX_DPB_PICS: usize = 32;
         if hdr.idr {
             self.dpb.clear();
             pic.is_long_term = hdr.marking.long_term_ref_flag;
@@ -664,6 +739,15 @@ impl Decoder {
             return;
         }
         let max_refs = sps.max_num_ref_frames as usize;
+        // Capture this picture's reference POC lists before any eviction
+        // below: temporal-direct mapping must see the lists the picture
+        // was actually decoded with.
+        pic.used_for_ref = true;
+        if let Ok((pps2, _sps2)) = self.lookup_pps_sps(hdr.pps_id) {
+            let (l0, l1) = self.build_ref_lists(hdr, &pps2, hdr.poc);
+            pic.ref_pocs_l0 = l0.iter().map(|e| e.poc).collect();
+            pic.ref_pocs_l1 = l1.iter().map(|e| e.poc).collect();
+        }
         if !hdr.marking.adaptive && !hdr.idr {
             // Sliding window: count short-term refs (including current).
             loop {
@@ -673,7 +757,7 @@ impl Decoder {
                     .filter(|p| p.used_for_ref && !p.is_long_term)
                     .count()
                     + usize::from(!pic.is_long_term);
-                if short_count <= max_refs || max_refs == 0 {
+                if short_count <= max_refs {
                     break;
                 }
                 // Remove oldest short-term (largest frame_num distance).
@@ -696,29 +780,62 @@ impl Decoder {
                 }
             }
         }
-        pic.used_for_ref = true;
-        // Reference POC lists used to decode this picture (captured before
-        // insertion, for temporal-direct mapping by later pictures).
-        if let Ok((pps2, _sps2)) = self.lookup_pps_sps(hdr.pps_id) {
-            let (l0, l1) = self.build_ref_lists(hdr, &pps2, hdr.poc);
-            pic.ref_pocs_l0 = l0.iter().map(|e| e.poc).collect();
-            pic.ref_pocs_l1 = l1.iter().map(|e| e.poc).collect();
-        }
         self.dpb.push(pic);
         if hdr.marking.adaptive {
             let max_fn = 1_u32 << sps.log2_max_frame_num;
             self.apply_mmco(&hdr.marking.commands, hdr.frame_num, max_fn);
         }
+        while self.dpb.iter().filter(|p| p.used_for_ref).count() > MAX_DPB_PICS {
+            let oldest_short = self
+                .dpb
+                .iter()
+                .position(|p| p.used_for_ref && !p.is_long_term);
+            let victim = oldest_short.or_else(|| self.dpb.iter().position(|p| p.used_for_ref));
+            match victim {
+                Some(i) => {
+                    self.dpb.remove(i);
+                }
+                None => break,
+            }
+        }
+        self.dpb.retain(|p| p.used_for_ref);
     }
 
     fn apply_mmco(&mut self, commands: &[(u32, u32, u32)], curr_frame_num: u32, max_fn: u32) {
+        // Spec Table 7-9 / §8.2.5.4. `pred` (CurrPicNum) chains across
+        // ops 1/3 in order. Runs after the current picture was pushed,
+        // so op 6 targets `dpb.last()`.
         let mut pred = i64::from(curr_frame_num);
-        let maxf = i64::from(max_fn);
+        let maxf = i64::from(max_fn.max(1));
         for &(op, arg1, arg2) in commands {
             match op {
+                // Mark short-term picture unused_for_ref.
                 1 => {
                     pred = (pred - i64::from(arg1) - 1).rem_euclid(maxf);
                     let target = u32::try_from(pred).unwrap_or(0);
+                    for p in &mut self.dpb {
+                        if p.used_for_ref && !p.is_long_term && p.frame_num == target {
+                            p.used_for_ref = false;
+                        }
+                    }
+                }
+                // Mark long-term picture (long_term_pic_num == arg1) unused.
+                2 => {
+                    for p in &mut self.dpb {
+                        if p.used_for_ref && p.is_long_term && p.long_term_idx == arg1 {
+                            p.used_for_ref = false;
+                        }
+                    }
+                }
+                // Mark short-term picture as long-term with arg2.
+                3 => {
+                    pred = (pred - i64::from(arg1) - 1).rem_euclid(maxf);
+                    let target = u32::try_from(pred).unwrap_or(0);
+                    for p in &mut self.dpb {
+                        if p.is_long_term && p.long_term_idx == arg2 {
+                            p.used_for_ref = false;
+                        }
+                    }
                     for p in &mut self.dpb {
                         if p.used_for_ref && !p.is_long_term && p.frame_num == target {
                             p.is_long_term = true;
@@ -726,21 +843,7 @@ impl Decoder {
                         }
                     }
                 }
-                2 => {
-                    if let Some(last) = self.dpb.last_mut() {
-                        last.is_long_term = true;
-                        last.long_term_idx = arg1;
-                    }
-                }
-                3 => {
-                    pred = (pred - i64::from(arg1) - 1).rem_euclid(maxf);
-                    let target = u32::try_from(pred).unwrap_or(0);
-                    for p in &mut self.dpb {
-                        if p.used_for_ref && p.is_long_term && p.frame_num == target {
-                            p.is_long_term = false;
-                        }
-                    }
-                }
+                // All long-term pictures with idx >= arg1 become unused.
                 4 => {
                     for p in &mut self.dpb {
                         if p.is_long_term && p.long_term_idx >= arg1 {
@@ -748,16 +851,24 @@ impl Decoder {
                         }
                     }
                 }
+                // All pictures become unused_for_ref.
                 5 => {
                     for p in &mut self.dpb {
                         p.used_for_ref = false;
                     }
                 }
+                // Mark the current picture as long-term with idx arg1;
+                // a previous holder of that idx becomes unused.
                 6 => {
-                    for p in &mut self.dpb {
-                        if p.is_long_term && p.long_term_idx == arg1 {
+                    let last_idx = self.dpb.len().saturating_sub(1);
+                    for (i, p) in self.dpb.iter_mut().enumerate() {
+                        if i != last_idx && p.is_long_term && p.long_term_idx == arg1 {
                             p.used_for_ref = false;
                         }
+                    }
+                    if let Some(last) = self.dpb.last_mut() {
+                        last.is_long_term = true;
+                        last.long_term_idx = arg1;
                     }
                 }
                 _ => {}
@@ -773,20 +884,24 @@ fn read_weight_set(
     chroma_log2wd: u32,
     has_chroma: bool,
 ) -> Res<crate::mb::WeightSet> {
-    let (luma_weight, luma_offset) = if r.read_bit()? == 1 {
-        // Spec pred_weight_table order: weight first, then offset.
+    fn checked_pair(r: &mut BitReader<'_>) -> Res<(i32, i32)> {
         let w = r.se()?;
         let off = r.se()?;
-        (w, off)
+        if !(-128..=127).contains(&w) || !(-128..=127).contains(&off) {
+            return Err(DecodeError::Invalid("pred weight/offset"));
+        }
+        Ok((w, off))
+    }
+    let (luma_weight, luma_offset) = if r.read_bit()? == 1 {
+        // Spec pred_weight_table order: weight first, then offset.
+        checked_pair(r)?
     } else {
         (1_i32 << luma_log2wd.min(31), 0)
     };
     let (chroma_weight_u, chroma_weight_v, chroma_offset_u, chroma_offset_v) =
         if has_chroma && r.read_bit()? == 1 {
-            let wu = r.se()?;
-            let ou = r.se()?;
-            let wv = r.se()?;
-            let ov = r.se()?;
+            let (wu, ou) = checked_pair(r)?;
+            let (wv, ov) = checked_pair(r)?;
             (wu, wv, ou, ov)
         } else {
             (
@@ -889,14 +1004,23 @@ fn crop_frame(pic: &Picture, sps: &SeqParams) -> YuvFrame {
     let mut y = Vec::with_capacity(width * height);
     for row in 0..height {
         let start = (top + row) * pic.stride + left;
-        y.extend_from_slice(&pic.y[start..start + width]);
+        match row_or_zeros(&pic.y, start, width) {
+            Some(bytes) => y.extend_from_slice(bytes),
+            None => y.extend(std::iter::repeat_n(0, width)),
+        }
     }
     let mut u = Vec::with_capacity(cw * ch);
     let mut v = Vec::with_capacity(cw * ch);
     for row in 0..ch {
         let start = (top / 2 + row) * pic.stride_c + left / 2;
-        u.extend_from_slice(&pic.u[start..start + cw]);
-        v.extend_from_slice(&pic.v[start..start + cw]);
+        match row_or_zeros(&pic.u, start, cw) {
+            Some(bytes) => u.extend_from_slice(bytes),
+            None => u.extend(std::iter::repeat_n(0, cw)),
+        }
+        match row_or_zeros(&pic.v, start, cw) {
+            Some(bytes) => v.extend_from_slice(bytes),
+            None => v.extend(std::iter::repeat_n(0, cw)),
+        }
     }
     YuvFrame {
         width,
@@ -905,4 +1029,10 @@ fn crop_frame(pic: &Picture, sps: &SeqParams) -> YuvFrame {
         u,
         v,
     }
+}
+
+/// Bounds-checked row slice for `crop_frame`: a mismatched snapshot must
+/// degrade to zero-fill, never panic on slicing.
+fn row_or_zeros(plane: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+    plane.get(start..start.saturating_add(len))
 }

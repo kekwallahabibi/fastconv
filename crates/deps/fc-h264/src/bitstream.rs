@@ -26,6 +26,27 @@ impl<'a> BitReader<'a> {
         self.data.len().saturating_mul(8).saturating_sub(self.pos)
     }
 
+    /// True when every remaining bit is RBSP trailing bits
+    /// (`rbsp_stop_one_bit` + alignment zeros, possibly followed by zero
+    /// padding bytes) — i.e. no further slice data is present.
+    pub(crate) fn at_trailing_only(&self) -> bool {
+        let mut seen_stop = false;
+        let mut pos = self.pos;
+        let total = self.data.len().saturating_mul(8);
+        while pos < total {
+            let byte = self.data[pos / 8];
+            let bit = (byte >> (7 - (pos % 8))) & 1;
+            if bit == 1 {
+                if seen_stop {
+                    return false;
+                }
+                seen_stop = true;
+            }
+            pos += 1;
+        }
+        true
+    }
+
     pub(crate) fn read_bit(&mut self) -> Result<u32, DecodeError> {
         let byte_idx = self.pos / 8;
         let byte = self
@@ -267,13 +288,13 @@ pub(crate) fn split_annex_b(data: &[u8]) -> Vec<Nal<'_>> {
             continue;
         }
         let end = starts.get(idx + 1).map_or(data.len(), |(pos, _)| *pos);
-        // Trim trailing zero bytes that belong to the next start code's
-        // leading zero (00 00 00 01) — at most the zeros immediately before
-        // `end` that are not RBSP data. The encoder never emits a payload
-        // ending in 00 00, and decoders tolerate trailing zeros in CABAC
-        // refill, so trimming zeros here is safe for conformance streams.
+        // Trim at most one trailing zero byte: the extra leading zero of
+        // a 00 00 00 01 start code. Never trim the header byte itself
+        // (a 0x00 header would otherwise invert the payload range), and
+        // never trim more than one byte — further zeros may be payload
+        // (CABAC zero bytes / CAVLC trailing bits).
         let mut trimmed_end = end;
-        while trimmed_end > header_pos && data[trimmed_end - 1] == 0 {
+        if trimmed_end > header_pos + 1 && data[trimmed_end - 1] == 0 {
             trimmed_end -= 1;
         }
         // But keep at least the header byte.

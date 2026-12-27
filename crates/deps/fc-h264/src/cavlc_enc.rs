@@ -292,18 +292,24 @@ pub(crate) fn quantize4(coeff: &[i32; 16], qp: i32, scaling: &[u8; 16]) -> [i32;
     let shift = qp.div_euclid(6);
     let mut out = [0_i32; 16];
     for i in 0..16 {
-        let d = (crate::mb::level_scale4(qp, i) * i32::from(scaling[i])) << shift;
-        // Level = round(coeff * 64 / d): the forward/inverse 4x4 pair has
-        // a uniform gain product of 16 per position, and one dequantized
-        // level step is d/1024 pixels, so coeff*64/d levels reconstructs
-        // the coefficient magnitude through dequant4 + idct4.
-        let v = coeff[i] * 64;
-        let q = if v >= 0 {
-            (v + (d >> 1)) / d
-        } else {
-            -((-v + (d >> 1)) / d)
+        let d = i64::from((crate::mb::level_scale4(qp, i) * i32::from(scaling[i])) << shift);
+        // Forward/inverse gain products (decoder pipeline dequant4+idct4)
+        // are position-class dependent: (even,even) 16/64, mixed 20/64,
+        // (odd,odd) 25/64 — row norms 4/10 with the odd-row 1/2 factors of
+        // the spec butterfly. The numerator therefore scales by class:
+        // 64, 256/5, 1024/25 respectively, so level*d reconstructs coeff.
+        let (num, den) = match ((i & 1) + ((i >> 2) & 1),) {
+            (0,) => (64_i64, d),
+            (1,) => (256_i64, d * 5),
+            _ => (1024_i64, d * 25),
         };
-        out[i] = q.clamp(-2047, 2047);
+        let v = i64::from(coeff[i]) * num;
+        let q = if v >= 0 {
+            (v + den / 2) / den
+        } else {
+            -((-v + den / 2) / den)
+        };
+        out[i] = i32::try_from(q).unwrap_or(0).clamp(-2047, 2047);
     }
     out
 }

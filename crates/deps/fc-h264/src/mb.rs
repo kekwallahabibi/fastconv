@@ -1880,8 +1880,10 @@ pub(crate) fn predict_plane(nb: &Neighbours, n: usize, sixteen: bool, out: &mut 
     let _ = (h_raw, v_raw);
     for y in 0..n {
         for x in 0..n {
-            let val =
-                (a + i32::try_from(x).unwrap_or(0) * h + i32::try_from(y).unwrap_or(0) * v) >> 5;
+            // Spec plane form: Clip1((a + (x+1)·H + (y+1)·V + 16) >> 5).
+            let xi = i32::try_from(x).unwrap_or(0);
+            let yi = i32::try_from(y).unwrap_or(0);
+            let val = (a + (xi + 1) * h + (yi + 1) * v + 16) >> 5;
             out[y * n + x] = u8::try_from(val.clamp(0, 255)).unwrap_or(0);
         }
     }
@@ -2116,8 +2118,9 @@ pub(crate) fn hadamard4_dc(dc: &[i32; 16]) -> [i32; 16] {
 
 /// Median of three values.
 pub(crate) fn mid_pred(a: i32, b: i32, c: i32) -> i32 {
-    // Component-wise median (spec §8.4.1.3): a + b + c − min − max.
-    a + b + c - a.min(b).min(c) - a.max(b).max(c)
+    // Component-wise median (spec §8.4.1.3) as a clamp: identical result
+    // to a+b+c−min−max without the overflow that form risks on extremes.
+    c.clamp(a.min(b), a.max(b))
 }
 
 /// Neighbour block MV/ref with availability (same slice, ref >= 0 usable).
@@ -2244,18 +2247,19 @@ pub(crate) fn direct_scale_factor(
     poc_ref: i32,
     col_ref_is_long: bool,
 ) -> i32 {
-    let td = (poc_col - poc_ref).clamp(-128, 127);
+    let td = poc_col.saturating_sub(poc_ref).clamp(-128, 127);
     if td == 0 || col_ref_is_long {
         return 256;
     }
-    let tb = (poc_curr - poc_ref).clamp(-128, 127);
+    let tb = poc_curr.saturating_sub(poc_ref).clamp(-128, 127);
     let tx = (16384 + (td.abs() >> 1)) / td;
     ((tb * tx + 32) >> 6).clamp(-1024, 1024)
 }
 
 /// Scale a colocated MV component by a direct scale factor.
-pub(crate) const fn scale_mv_col(scale: i32, mv: i32) -> i32 {
-    (scale * mv + 128) >> 8
+pub(crate) fn scale_mv_col(scale: i32, mv: i32) -> i32 {
+    let v = (i64::from(scale) * i64::from(mv) + 128) >> 8;
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
 }
 
 #[cfg(test)]

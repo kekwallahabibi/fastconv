@@ -90,8 +90,10 @@ impl CabacState {
     fn refill2(&mut self, data: &[u8]) {
         // Insertion point below the lowest set bit (reference formulation).
         let x = self.low ^ self.low.wrapping_sub(1);
-        let idx = ((x >> 15) as usize).min(crate::tables::CABAC_TABLES_ALL.len() - 1);
-        let i = 7_i32 - i32::from(crate::tables::CABAC_TABLES_ALL[idx]);
+        // NORM_SHIFT has 512 entries; indexing the concatenated tables
+        // past 512 yields range bytes (up to 240) and a negative shift.
+        let idx = ((x >> 15) as usize).min(crate::tables::CABAC_NORM_SHIFT.len() - 1);
+        let i = 7_i32 - i32::from(crate::tables::CABAC_NORM_SHIFT[idx]);
         let b0 = i32::from(data.get(self.bytestream).copied().unwrap_or(0));
         let b1 = i32::from(data.get(self.bytestream + 1).copied().unwrap_or(0));
         let add = (-0xFFFF_i32).wrapping_add((b0 << 9) + (b1 << 1));
@@ -489,16 +491,18 @@ fn decode_residual_block_cabac(
                 let mut j: u32 = 0;
                 while cab.bypass(data) == 1 {
                     j = j.saturating_add(1);
-                    if j > 31 {
+                    if j > 20 {
                         return Err(DecodeError::Invalid("coeff_abs escape"));
                     }
                 }
-                let mut v: i32 = 1;
+                let mut v: i64 = 1;
                 while j > 0 {
                     j -= 1;
-                    v = (v << 1) | cab.bypass(data).cast_signed();
+                    v = (v << 1) | i64::from(cab.bypass(data));
                 }
-                coeff_abs = v + 14;
+                let escaped = v + 14;
+                coeff_abs =
+                    i32::try_from(escaped).map_err(|_| DecodeError::Invalid("coeff_abs escape"))?;
             }
             cab.bypass_sign(data, coeff_abs)
         };
@@ -786,6 +790,11 @@ pub(crate) fn decode_slice_cabac(
     let mut state = CabacSliceState::new(ctx.qp);
     let mut mb_idx = start_mb;
     while mb_idx < mb_total {
+        // Refill zero-pads past EOF forever; without this guard a short
+        // truncated slice decodes the whole picture size in garbage MBs.
+        if mb_idx > start_mb && cab.bytestream > data.len().saturating_add(8) {
+            return Err(DecodeError::Truncated);
+        }
         let mb_x = i32::try_from(mb_idx % mb_w).unwrap_or(0);
         let mb_y = i32::try_from(mb_idx / mb_w).unwrap_or(0);
         decode_mb_cabac(
@@ -1052,7 +1061,23 @@ fn decode_mb_cabac(
         }
         // Reinitialise CABAC after PCM bytes (per spec flush/align).
         w.cab.init(data, pos);
+        // I_PCM state (spec §7.4.5): QPY = 0 and full non-zero counts/CBP
+        // for neighbour derivation.
         st.mb_qp[mb_idx] = 0;
+        state.qscale = 0;
+        let w4v = st.w4();
+        for i in 0..16 {
+            st.nz_luma4[((mb_y).cast_unsigned() as usize * 4 + i / 4) * w4v
+                + ((mb_x).cast_unsigned() as usize * 4 + i % 4)] = 16;
+        }
+        st.nz_luma_dc[mb_idx] = 16;
+        st.nz_chroma_dc_u[mb_idx] = 4;
+        st.nz_chroma_dc_v[mb_idx] = 4;
+        for i in 0..8 {
+            st.nz_chroma_ac[mb_idx * 8 + i] = 8;
+        }
+        st.cbp_luma[mb_idx] = 15;
+        st.cbp_chroma[mb_idx] = 2;
         st.mb_skipped[mb_idx] = false;
         state.last_qscale_diff = 0;
         st.mark_mb_coded(mb_x, mb_y);
@@ -1266,15 +1291,12 @@ fn decode_mb_cabac(
                         mb_y,
                         part,
                         list,
-                        (pred.0 + dmv_x, pred.1 + dmv_y),
+                        (pred.0.saturating_add(dmv_x), pred.1.saturating_add(dmv_y)),
                         (abs_mv_x, abs_mv_y),
                         cur_ref,
                     );
                 }
             }
-        }
-        if ctx.kind == SliceKind::B && shape != MbShape::Inter8x8 {
-            transform8_allowed = pps.transform_8x8 && sps.direct_8x8_inference;
         }
     }
     if shape == MbShape::Direct {

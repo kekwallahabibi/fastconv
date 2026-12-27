@@ -67,6 +67,9 @@ fn parse_scaling_list(r: &mut BitReader<'_>, size: usize) -> Result<(Vec<u8>, bo
     for (j, slot) in list.iter_mut().enumerate() {
         if next_scale != 0 {
             let delta = r.se()?;
+            if !(-128..=127).contains(&delta) {
+                return Err(DecodeError::Invalid("scaling delta"));
+            }
             next_scale = (last_scale + delta + 256) % 256;
             if j == 0 && next_scale == 0 {
                 use_default = true;
@@ -130,6 +133,9 @@ impl SeqParams {
         let _constraint_flags = r.read_bits(8)?;
         let level_idc = r.read_bits(8)?;
         let sps_id = r.ue()?;
+        if sps_id > 31 {
+            return Err(DecodeError::Invalid("sps_id"));
+        }
         let mut chroma_format_idc = 1_u32;
         let mut separate_colour = false;
         let mut bit_depth_luma = 0_u32;
@@ -146,7 +152,10 @@ impl SeqParams {
             }
             bit_depth_luma = r.ue()?;
             bit_depth_chroma = r.ue()?;
-            let _qpprime_bypass = r.read_bit()? == 1;
+            let qpprime_bypass = r.read_bit()? == 1;
+            if qpprime_bypass {
+                return Err(DecodeError::Unsupported("qpprime_y_zero_transform_bypass"));
+            }
             seq_scaling_present = r.read_bit()? == 1;
         }
         if separate_colour {
@@ -256,11 +265,20 @@ impl SeqParams {
         } else {
             (0, 0, 0, 0)
         };
+        // PicHeightInMbs = (2 - frame_mbs_only_flag) * PicHeightInMapUnits.
         let mb_height = if frame_mbs_only {
             mb_height_map
         } else {
-            mb_height_map / 2
+            mb_height_map.saturating_mul(2)
         };
+        // Cap the coded area, not just the cropped display size: a tiny
+        // crop window over a huge coded picture must not allocate first.
+        let coded_samples = u64::from(mb_width)
+            .saturating_mul(u64::from(mb_height))
+            .saturating_mul(256);
+        if coded_samples > u64::try_from(MAX_PICTURE_SAMPLES).unwrap_or(u64::MAX) {
+            return Err(DecodeError::Invalid("coded picture too large"));
+        }
         let coded_w = mb_width.saturating_mul(16);
         let coded_h = mb_height.saturating_mul(16);
         // 4:2:0 crop units: X = 2, Y = 2 * (2 - frame_mbs_only).
@@ -319,7 +337,24 @@ impl SeqParams {
     ) {
         w.write_bits(66, 8); // profile_idc = Baseline
         w.write_bits(0xC0, 8); // constraint_set0/1 (CAVLC, no B slices)
-        w.write_bits(30, 8); // level 3.0
+        // Pick the smallest level whose MaxFS (luma samples) covers the
+        // coded size (level MB-rate limits are framerate-dependent, so
+        // this is a floor, never below the size requirement).
+        let coded_mbs = (width / 16).saturating_mul(height / 16);
+        let level_idc: u32 = if coded_mbs <= 1_620 {
+            30
+        } else if coded_mbs <= 3_600 {
+            31
+        } else if coded_mbs <= 8_192 {
+            40
+        } else if coded_mbs <= 8_704 {
+            41
+        } else if coded_mbs <= 22_080 {
+            50
+        } else {
+            51
+        };
+        w.write_bits(level_idc, 8);
         w.ue(0); // sps_id
         w.ue(4); // log2_max_frame_num_minus4 (=> 8 bits)
         w.ue(2); // pic_order_cnt_type = 2
@@ -374,8 +409,15 @@ pub(crate) struct PicParams {
 
 impl PicParams {
     #[cfg(feature = "decoder")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single-pass syntax process kept in spec order; splitting would obscure the mirrored element sequence"
+    )]
     pub(crate) fn parse(r: &mut BitReader<'_>, sps: &SeqParams) -> Result<Self, DecodeError> {
         let pps_id = r.ue()?;
+        if pps_id > 255 {
+            return Err(DecodeError::Invalid("pps_id"));
+        }
         let sps_id = r.ue()?;
         if sps_id != sps.sps_id {
             return Err(DecodeError::Invalid("pps references unknown sps"));
@@ -393,9 +435,16 @@ impl PicParams {
         }
         let weighted_pred = r.read_bit()? == 1;
         let weighted_bipred_idc = r.read_bits(2)?;
-        let pic_init_qp = r.se()?.saturating_add(26);
+        let pic_init_qp_minus26 = r.se()?;
+        if !(-26..=25).contains(&pic_init_qp_minus26) {
+            return Err(DecodeError::Invalid("pic_init_qp_minus26"));
+        }
+        let pic_init_qp = pic_init_qp_minus26.saturating_add(26);
         let _pic_init_qs = r.se()?;
         let chroma_qp_offset = r.se()?;
+        if !(-12..=12).contains(&chroma_qp_offset) {
+            return Err(DecodeError::Invalid("chroma_qp_index_offset"));
+        }
         let deblocking_control_present = r.read_bit()? == 1;
         let constrained_intra_pred = r.read_bit()? == 1;
         let redundant_pic_cnt_present = r.read_bit()? == 1;
@@ -458,6 +507,9 @@ impl PicParams {
             }
             if more_rbsp_data(r) {
                 second_chroma_qp_offset = r.se()?;
+                if !(-12..=12).contains(&second_chroma_qp_offset) {
+                    return Err(DecodeError::Invalid("second_chroma_qp_index_offset"));
+                }
             }
         }
         Ok(Self {

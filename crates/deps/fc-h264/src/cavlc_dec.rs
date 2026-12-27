@@ -690,12 +690,18 @@ pub(crate) fn decode_mb_cavlc(
             }
         }
         st.mb_qp[mb_idx] = 0;
+        state.qscale = 0;
         let w4v = st.w4();
         for i in 0..16 {
             st.nz_luma4[((mb_y).cast_unsigned() as usize * 4 + i / 4) * w4v
                 + ((mb_x).cast_unsigned() as usize * 4 + i % 4)] = 16;
         }
         st.nz_luma_dc[mb_idx] = 16;
+        st.nz_chroma_dc_u[mb_idx] = 4;
+        st.nz_chroma_dc_v[mb_idx] = 4;
+        for i in 0..8 {
+            st.nz_chroma_ac[mb_idx * 8 + i] = 8;
+        }
         st.cbp_luma[mb_idx] = 15;
         st.cbp_chroma[mb_idx] = 2;
         st.mark_mb_coded(mb_x, mb_y);
@@ -908,13 +914,10 @@ pub(crate) fn decode_mb_cavlc(
                     let _ = cur_mv;
                     let mvd_x = r.se()?;
                     let mvd_y = r.se()?;
-                    let mv = (pred.0 + mvd_x, pred.1 + mvd_y);
+                    let mv = (pred.0.saturating_add(mvd_x), pred.1.saturating_add(mvd_y));
                     fill_partition_mv(st, part, mb_x * 4, mb_y * 4, list, mv, cur_ref);
                 }
             }
-        }
-        if ctx.kind == SliceKind::B && shape != MbShape::Inter8x8 {
-            transform8_allowed = pps.transform_8x8 && sps.direct_8x8_inference;
         }
     }
     if shape == MbShape::Direct {
@@ -962,7 +965,10 @@ pub(crate) fn decode_mb_cavlc(
     let prev_qp = state.qscale;
     let qp = if cbp_luma != 0 || cbp_chroma != 0 || shape == MbShape::Intra16 {
         let dq = r.se()?;
-        (prev_qp + dq).rem_euclid(52)
+        if !(-26..=25).contains(&dq) {
+            return Err(DecodeError::Invalid("mb_qp_delta"));
+        }
+        prev_qp.saturating_add(dq).rem_euclid(52)
     } else {
         prev_qp
     };
@@ -1856,7 +1862,8 @@ pub(crate) fn reconstruct_mb_cavlc(
         for i in 0..16_usize {
             let (bx, by) = (i % 4, i / 4);
             let mut deq = dequant4(&luma_levels[i], qp, &scaling.list4[0]);
-            deq[0] = ((had[i] * qmul) + 128) >> 8;
+            deq[0] = i32::try_from(((i64::from(had[i]) * i64::from(qmul)) + 128) >> 8)
+                .unwrap_or(if had[i] < 0 { i32::MIN } else { i32::MAX });
             let mut block_pred = [0_u8; 16];
             for y in 0..4_usize {
                 for x in 0..4_usize {
@@ -2033,16 +2040,24 @@ fn reconstruct_chroma(
         let list_idx = scaling_list4_index(intra, comp + 1);
         let qmul = (crate::mb::level_scale4(qp_comp, 0) * i32::from(scaling.list4[list_idx][0]))
             << (qp_comp.div_euclid(6) + 2);
-        let (a, b, c, d) = (dc[0], dc[1], dc[2], dc[3]);
+        let (a, b, c, d) = (
+            i64::from(dc[0]),
+            i64::from(dc[1]),
+            i64::from(dc[2]),
+            i64::from(dc[3]),
+        );
+        let qmul = i64::from(qmul);
         let e = a - b;
         let aa = a + b;
         let bb = c - d;
         let cc = c + d;
+        let clamp_i32 =
+            |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
         let dc_out = [
-            ((aa + cc) * qmul) >> 7,
-            ((e + bb) * qmul) >> 7,
-            ((aa - cc) * qmul) >> 7,
-            ((e - bb) * qmul) >> 7,
+            clamp_i32(((aa + cc) * qmul) >> 7),
+            clamp_i32(((e + bb) * qmul) >> 7),
+            clamp_i32(((aa - cc) * qmul) >> 7),
+            clamp_i32(((e - bb) * qmul) >> 7),
         ];
         let pred = if comp == 0 { pred_u } else { pred_v };
         for bi in 0..4_usize {

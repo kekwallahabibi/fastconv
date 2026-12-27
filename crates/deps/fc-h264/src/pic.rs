@@ -124,8 +124,9 @@ impl PocState {
         self.prev_poc = 0;
     }
 
-    /// POC type 0.
-    pub(crate) fn poc_type0(&mut self, lsb: u32, max_lsb: i32) -> i32 {
+    /// POC type 0. `prev_poc_lsb/msb` advance only for reference pictures
+    /// (spec §8.2.1.1); the POC value itself is computed for every picture.
+    pub(crate) fn poc_type0(&mut self, lsb: u32, max_lsb: i32, is_ref: bool) -> i32 {
         let lsb = i32::try_from(lsb).unwrap_or(i32::MAX);
         let mut msb = self.prev_poc_msb;
         if lsb < self.prev_poc_lsb && (self.prev_poc_lsb - lsb) >= max_lsb / 2 {
@@ -133,8 +134,10 @@ impl PocState {
         } else if lsb > self.prev_poc_lsb && (lsb - self.prev_poc_lsb) > max_lsb / 2 {
             msb = self.prev_poc_msb.saturating_sub(max_lsb);
         }
-        self.prev_poc_lsb = lsb;
-        self.prev_poc_msb = msb;
+        if is_ref {
+            self.prev_poc_lsb = lsb;
+            self.prev_poc_msb = msb;
+        }
         let poc = msb.saturating_add(lsb);
         self.prev_poc = poc;
         poc
@@ -161,31 +164,36 @@ impl PocState {
         } else {
             self.prev_frame_num_offset
         };
-        let expected_delta: i32 = if cycle.is_empty() {
+        // AbsFrameNum and the cycle-sum expectedDeltaPoc (spec §8.2.1.2),
+        // accumulated in i64 so long streams cannot overflow i32.
+        let abs_frame_num = i64::from(frame_num_offset).saturating_add(i64::from(frame_num));
+        let expected_delta: i64 = if cycle.is_empty() || abs_frame_num == 0 {
             0
         } else {
-            let n = (self.prev_frame_num_offset % u32::try_from(cycle.len()).unwrap_or(1)) as usize;
-            cycle.iter().take(n).sum()
+            let n = i64::try_from(cycle.len()).unwrap_or(0);
+            let cycle_sum: i64 = cycle.iter().map(|&v| i64::from(v)).sum();
+            let full = (abs_frame_num / n).saturating_mul(cycle_sum);
+            let rem = usize::try_from(abs_frame_num % n).unwrap_or(0);
+            let partial: i64 = cycle.iter().take(rem).map(|&v| i64::from(v)).sum();
+            full.saturating_add(partial)
         };
-        let expected_poc = if self.prev_frame_num == 0 && self.prev_frame_num_offset == 0 {
+        let expected_poc: i64 = if abs_frame_num == 0 {
             0
         } else {
-            2_i32
-                .saturating_mul(
-                    i32::try_from(self.prev_frame_num_offset)
-                        .unwrap_or(i32::MAX)
-                        .saturating_add(i32::try_from(self.prev_frame_num).unwrap_or(i32::MAX)),
-                )
-                .saturating_sub(2)
+            2_i64
+                .saturating_mul(abs_frame_num.saturating_sub(1))
                 .saturating_sub(expected_delta)
         };
-        let poc = if delta_always_zero {
+        let poc_i64 = if delta_always_zero {
             0
         } else if !is_ref && cycle.is_empty() {
-            expected_poc.saturating_add(offset_non_ref)
+            expected_poc
+                .saturating_add(i64::from(offset_non_ref))
+                .saturating_add(i64::from(delta0))
         } else {
-            expected_poc.saturating_add(delta0)
+            expected_poc.saturating_add(i64::from(delta0))
         };
+        let poc = i32::try_from(poc_i64).unwrap_or(if poc_i64 < 0 { i32::MIN } else { i32::MAX });
         self.prev_frame_num = frame_num;
         self.prev_poc = poc;
         self.prev_frame_num_offset = frame_num_offset;

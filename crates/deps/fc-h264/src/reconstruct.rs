@@ -64,11 +64,11 @@ pub(crate) fn predict_inter_mb(
                     let (mvx, mvy) = st.mv_l0[blk];
                     let mut tmp = [0_u8; 16];
                     mc_luma_block(pic, ox, oy, mvx, mvy, 4, 4, &mut tmp);
-                    // Explicit weights: P via weighted_pred, B via
-                    // weighted_bipred_idc == 1 (idc 2 is implicit, applied
-                    // at the blend below).
-                    let apply_w0 =
-                        (ctx.weighted_pred && !has_l1) || (has_l1 && ctx.weighted_bipred == 1);
+                    // Explicit weights: P via weighted_pred applies here.
+                    // B explicit biprediction (weighted_bipred_idc == 1) is
+                    // deferred to the combine phase (Eq. 8-281 blends the
+                    // unclamped weighted samples in one rounding step).
+                    let apply_w0 = ctx.weighted_pred && !has_l1;
                     if apply_w0 && let Some(ws) = ctx.pred_weight0.get(ridx) {
                         apply_weight_luma(&mut tmp, ws);
                     }
@@ -103,11 +103,6 @@ pub(crate) fn predict_inter_mb(
                     let (mvx, mvy) = st.mv_l1[blk];
                     let mut tmp = [0_u8; 16];
                     mc_luma_block(pic, ox, oy, mvx, mvy, 4, 4, &mut tmp);
-                    if ctx.weighted_bipred == 1
-                        && let Some(ws) = ctx.pred_weight1.get(ridx)
-                    {
-                        apply_weight_luma(&mut tmp, ws);
-                    }
                     copy_block4(&mut luma_l1, bx, by, &tmp);
                     let (chroma_mv_x, chroma_mv_y) = (mvx, mvy);
                     let mut cu = [0_u8; 4];
@@ -123,11 +118,6 @@ pub(crate) fn predict_inter_mb(
                         &mut cu,
                         &mut cv,
                     );
-                    if ctx.weighted_bipred == 1
-                        && let Some(ws) = ctx.pred_weight1.get(ridx)
-                    {
-                        apply_weight_chroma(&mut cu, &mut cv, ws);
-                    }
                     copy_block2(&mut chroma_l1_u, bx, by, cu);
                     copy_block2(&mut chroma_l1_v, bx, by, cv);
                 }
@@ -155,10 +145,53 @@ pub(crate) fn predict_inter_mb(
                 } else {
                     None
                 };
+                // Explicit weighted biprediction: single Eq. 8-281 blend
+                // over the raw samples (no intermediate rounding/clipping).
+                let mut exp_blend = |ws0: &crate::mb::WeightSet, ws1: &crate::mb::WeightSet| {
+                    let lwd = ws0.luma_log2wd.min(7);
+                    let round = 1_i32 << lwd;
+                    let off = (ws0.luma_offset + ws1.luma_offset + 1) >> 1;
+                    for i in 0..16 {
+                        let v = ((ws0.luma_weight * i32::from(a[i])
+                            + ws1.luma_weight * i32::from(b[i])
+                            + round)
+                            >> (lwd + 1))
+                            + off;
+                        out[i] = u8::try_from(v.clamp(0, 255)).unwrap_or(0);
+                    }
+                };
+                let wset0 = if ctx.weighted_bipred == 1 && use0 {
+                    ctx.pred_weight0
+                        .get((st.ref_l0[blk].max(0)).cast_unsigned() as usize)
+                } else {
+                    None
+                };
+                let wset1 = if ctx.weighted_bipred == 1 && use1 {
+                    ctx.pred_weight1
+                        .get((st.ref_l1[blk].max(0)).cast_unsigned() as usize)
+                } else {
+                    None
+                };
                 match (use0, use1) {
-                    (true, true) => blend_blocks(&mut out, &a, &b, imp_w),
-                    (true, false) => out.copy_from_slice(&a),
-                    (false, true) => out.copy_from_slice(&b),
+                    (true, true) => {
+                        if let (Some(ws0), Some(ws1)) = (wset0, wset1) {
+                            exp_blend(ws0, ws1);
+                        } else {
+                            blend_blocks(&mut out, &a, &b, imp_w);
+                        }
+                    }
+                    (true, false) => {
+                        out.copy_from_slice(&a);
+                        if let Some(ws0) = wset0 {
+                            apply_weight_luma(&mut out, ws0);
+                        }
+                    }
+                    (false, true) => {
+                        out.copy_from_slice(&b);
+                        if let Some(ws1) = wset1 {
+                            apply_weight_luma(&mut out, ws1);
+                        }
+                    }
                     (false, false) => {}
                 }
                 copy_block4(&mut pred.luma, bx, by, &out);
@@ -171,16 +204,43 @@ pub(crate) fn predict_inter_mb(
                 extract_block2(&chroma_l1_v, bx, by, &mut bv);
                 match (use0, use1) {
                     (true, true) => {
-                        blend_blocks(&mut ou, &au, &bu, imp_w);
-                        blend_blocks(&mut ov, &av, &bv, imp_w);
+                        if let (Some(ws0), Some(ws1)) = (wset0, wset1) {
+                            let cwd = ws0.chroma_log2wd.min(7);
+                            let round = 1_i32 << cwd;
+                            let off_u = (ws0.chroma_offset_u + ws1.chroma_offset_u + 1) >> 1;
+                            let off_v = (ws0.chroma_offset_v + ws1.chroma_offset_v + 1) >> 1;
+                            for i in 0..4 {
+                                let vu = ((ws0.chroma_weight_u * i32::from(au[i])
+                                    + ws1.chroma_weight_u * i32::from(bu[i])
+                                    + round)
+                                    >> (cwd + 1))
+                                    + off_u;
+                                let vv = ((ws0.chroma_weight_v * i32::from(av[i])
+                                    + ws1.chroma_weight_v * i32::from(bv[i])
+                                    + round)
+                                    >> (cwd + 1))
+                                    + off_v;
+                                ou[i] = u8::try_from(vu.clamp(0, 255)).unwrap_or(0);
+                                ov[i] = u8::try_from(vv.clamp(0, 255)).unwrap_or(0);
+                            }
+                        } else {
+                            blend_blocks(&mut ou, &au, &bu, imp_w);
+                            blend_blocks(&mut ov, &av, &bv, imp_w);
+                        }
                     }
                     (true, false) => {
                         ou = au;
                         ov = av;
+                        if let Some(ws0) = wset0 {
+                            apply_weight_chroma(&mut ou, &mut ov, ws0);
+                        }
                     }
                     (false, true) => {
                         ou = bu;
                         ov = bv;
+                        if let Some(ws1) = wset1 {
+                            apply_weight_chroma(&mut ou, &mut ov, ws1);
+                        }
                     }
                     (false, false) => {}
                 }
@@ -205,11 +265,11 @@ fn implicit_bipred_weights(ctx: &SliceCtx, ref0: i8, ref1: i8) -> Option<(i32, i
     if e0.is_long_term || e1.is_long_term {
         return None;
     }
-    let td = (e1.poc - e0.poc).clamp(-128, 127);
+    let td = e1.poc.saturating_sub(e0.poc).clamp(-128, 127);
     if td == 0 {
         return None;
     }
-    let tb = (ctx.poc_curr - e0.poc).clamp(-128, 127);
+    let tb = ctx.poc_curr.saturating_sub(e0.poc).clamp(-128, 127);
     let tx = (16384 + td.abs() / 2) / td;
     let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
     let w1 = dsf >> 2;
