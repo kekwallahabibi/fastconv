@@ -2011,7 +2011,10 @@ mod tests {
     fn hevc_annex_b() -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&[0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
-        out.extend_from_slice(&[0, 0, 1, 0x42, 0x01, 0x01, 0x01]);
+        out.extend_from_slice(&[
+            0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x78,
+        ]);
         out.extend_from_slice(&[0, 0, 1, 0x44, 0x01, 0xC0]);
         out.extend_from_slice(&[0, 0, 1, 0x26, 0x01, 0x02]);
         out
@@ -2022,7 +2025,7 @@ mod tests {
         let annex_b = hevc_annex_b();
         assert!(is_hevc_keyframe_annex_b(&annex_b));
         let config = extract_hvcc_from_annex_b(&annex_b).ok_or("hvcC")?;
-        assert_eq!(config.len(), 49);
+        assert_eq!(config.len(), 60);
         assert_eq!(config[21] & 3, 3);
         assert_eq!(config[22], 3);
         let hvcc_sample = annex_b_to_hvcc(&annex_b);

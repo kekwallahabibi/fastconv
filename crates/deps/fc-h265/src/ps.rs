@@ -190,8 +190,8 @@ fn skip_hrd_parameters(
     flags: &mut HrdFlags,
 ) -> Result<()> {
     if common_inf_present {
-        let mut nal_hrd = r.read_flag()?;
-        let mut vcl_hrd = r.read_flag()?;
+        let nal_hrd = r.read_flag()?;
+        let vcl_hrd = r.read_flag()?;
         let mut sub_pic_params_present = false;
         if nal_hrd || vcl_hrd {
             sub_pic_params_present = r.read_flag()?;
