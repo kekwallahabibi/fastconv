@@ -356,6 +356,13 @@ pub(crate) fn split_annex_b(data: &[u8]) -> Result<Vec<Nal<'_>>, DecodeError> {
         if header_pos >= data.len() {
             continue;
         }
+        // Adjacent start codes produce an empty entry (end == header_pos
+        // or even header_pos+1 with a zero header trimmed to inversion):
+        // skip it instead of slicing an inverted range.
+        let raw_end = starts.get(idx + 1).map_or(data.len(), |(pos, _)| *pos);
+        if raw_end <= header_pos {
+            continue;
+        }
         let end = starts.get(idx + 1).map_or(data.len(), |(pos, _)| *pos);
         // Trim trailing zero bytes that belong to the next start code's
         // leading_zero_8bits framing (possibly several in padded

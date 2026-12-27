@@ -34,6 +34,9 @@ struct SliceHeader {
     redundant_pic_cnt: u32,
     /// `delta_pic_order_cnt_bottom` (0 when not signalled).
     poc_bottom_delta: i32,
+    /// Frame POC: field minimum of top/bottom POCs (spec §8.2.1) used
+    /// for reference-list ordering and DPB storage.
+    frame_poc: i32,
     alpha_offset: i32,
     beta_offset: i32,
     weight_table0: Vec<crate::mb::WeightSet>,
@@ -97,7 +100,9 @@ impl Decoder {
         Self::default()
     }
 
-    /// Cap coded (pre-crop) picture samples allocated by this decoder.
+    /// Cap coded (pre-crop) picture samples allocated by this decoder,
+    /// charged as `(max_num_ref_frames + 2) × coded samples` so retained
+    /// reference pictures count against the same ceiling.
     /// `0` restores the crate default. Callers with a byte budget should
     /// set this before feeding data so coded-picture, macroblock-state
     /// and reference allocations are charged before they happen.
@@ -229,7 +234,13 @@ impl Decoder {
             } else {
                 self.max_coded_samples
             };
-            if (coded_w as u64).saturating_mul(coded_h as u64) > limit as u64 {
+            // Charge retained references too: peak planes ≈ incoming
+            // picture + up to max_num_ref_frames retained pictures of
+            // the same coded geometry (plus current working state,
+            // covered by the +2 margin factor below).
+            let coded_samples = (coded_w as u64).saturating_mul(coded_h as u64);
+            let charge = coded_samples.saturating_mul(u64::from(sps_snap.max_num_ref_frames) + 2);
+            if charge > limit as u64 {
                 return Err(DecodeError::Invalid("coded picture exceeds limit"));
             }
             let pic = Picture::new(coded_w, coded_h)?;
@@ -547,6 +558,7 @@ impl Decoder {
             deblocking_idc,
             redundant_pic_cnt,
             poc_bottom_delta: delta_poc_bottom,
+            frame_poc: poc.min(poc.saturating_add(delta_poc_bottom)),
             alpha_offset: alpha_off,
             beta_offset: beta_off,
             weight_table0: wt0,
@@ -595,7 +607,7 @@ impl Decoder {
         };
         // Build slice context with reference lists.
         let slice_qp = (pps.pic_init_qp + header.slice_qp_delta).clamp(0, 51);
-        let (refs0, refs1) = self.build_ref_lists(header, &pps, header.poc);
+        let (refs0, refs1) = self.build_ref_lists(header, &pps, header.frame_poc);
         let ctx = SliceCtx {
             kind: header.kind,
             qp: slice_qp,
@@ -608,7 +620,7 @@ impl Decoder {
             direct_spatial: header.direct_spatial,
             num_ref_l0: header.num_ref_l0_override.unwrap_or(pps.num_ref_l0_default),
             num_ref_l1: header.num_ref_l1_override.unwrap_or(pps.num_ref_l1_default),
-            poc_curr: header.poc,
+            poc_curr: header.frame_poc,
             direct_8x8_inference: sps.direct_8x8_inference,
         };
         let mb_total = (sps.mb_width * sps.mb_height) as usize;
@@ -618,7 +630,7 @@ impl Decoder {
             return Err(DecodeError::Invalid("first_mb_in_slice"));
         }
         let mut state = CavlcSliceState::new(slice_qp);
-        let poc_curr = header.poc;
+        let poc_curr = header.frame_poc;
         let slice_id = self.slice_counter;
         // CABAC: align to byte boundary after header, skip alignment bits.
         if pps.entropy_cabac {
@@ -683,6 +695,12 @@ impl Decoder {
                     }
                     let mb_x = i32::try_from(mb_idx % mb_w).unwrap_or(0);
                     let mb_y = i32::try_from(mb_idx / mb_w).unwrap_or(0);
+                    // Reject already-covered macroblocks before writing
+                    // them (post-decode checks would leave the rejected
+                    // samples in the picture being reconstructed).
+                    if cur_pic.coverage.get(mb_idx).copied().unwrap_or(true) {
+                        return Err(DecodeError::Invalid("overlapping slice macroblocks"));
+                    }
                     // A Truncated error mid-MB is a genuinely truncated
                     // slice: propagate it instead of emitting a partial
                     // picture as if complete.
@@ -702,9 +720,6 @@ impl Decoder {
                         poc_curr,
                         true,
                     )?;
-                    if cur_pic.coverage.get(mb_idx).copied().unwrap_or(true) {
-                        return Err(DecodeError::Invalid("overlapping slice macroblocks"));
-                    }
                     cur_pic.coverage[mb_idx] = true;
                     st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
                     st.mb_deblock_idc[mb_idx] = u8::try_from(header.deblocking_idc).unwrap_or(0);
@@ -818,7 +833,7 @@ impl Decoder {
         let frame = crop_frame(&filtered, &sps);
         // DPB insertion.
         let is_ref = hdr.nal_ref_idc != 0;
-        filtered.poc = hdr.poc;
+        filtered.poc = hdr.frame_poc;
         filtered.frame_num = hdr.frame_num;
         filtered.is_ref = is_ref;
         let carries_mmco5 = hdr.marking.commands.iter().any(|&(op, _, _)| op == 5);
@@ -833,7 +848,7 @@ impl Decoder {
             // value survives only in the POC derivation state.
             if let Some(last) = self.dpb.last_mut()
                 && last.frame_num == 0
-                && last.poc == hdr.poc
+                && last.poc == hdr.frame_poc
             {
                 last.poc = 0;
             }
@@ -844,7 +859,7 @@ impl Decoder {
             self.poc_state.prev_poc = rebased_top;
             self.last_finished_poc = 0;
         } else {
-            self.last_finished_poc = hdr.poc;
+            self.last_finished_poc = hdr.frame_poc;
         }
         drop(st);
         Ok(Some(frame))

@@ -1893,12 +1893,13 @@ mod streaming {
         ) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let mut decoder = H264Decoder::new();
-        // Charge coded-picture/state allocations against the streaming
-        // budget before allocation (coded geometry can exceed the
-        // display size via cropping; ~16 B/sample covers planes,
-        // macroblock state and amortised reference storage).
+        // Charge coded-picture/state/reference allocations against the
+        // streaming budget before allocation: the decoder multiplies
+        // coded samples by (max_num_ref_frames + 2), so ~4 B/sample of
+        // budget covers planes (1.5 B/sample), per-picture state and
+        // retained reference storage at the charged multiplicity.
         decoder.set_max_coded_samples(
-            usize::try_from(super::STREAMING_VIDEO_MEMORY_CAP_BYTES / 16).unwrap_or(usize::MAX),
+            usize::try_from(super::STREAMING_VIDEO_MEMORY_CAP_BYTES / 4).unwrap_or(usize::MAX),
         );
         let needs_reorder = has_b_frame_reordering(ordered);
         let future_mins = if needs_reorder {
