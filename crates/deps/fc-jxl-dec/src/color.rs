@@ -1083,11 +1083,11 @@ pub(crate) fn parse_icc_matrix(data: &[u8]) -> Result<IccMatrix> {
             tags.get(tag)
                 .copied()
                 .ok_or(Error::Unsupported("ICC profile without matrix tags"))? as usize;
-        Ok([
-            s15fixed16(data, off + 8)?,
-            s15fixed16(data, off + 12)?,
-            s15fixed16(data, off + 16)?,
-        ])
+        let comp = |add: usize| -> Result<f64> {
+            let at = off.checked_add(add).ok_or(Error::SizeOverflow)?;
+            s15fixed16(data, at)
+        };
+        Ok([comp(8)?, comp(12)?, comp(16)?])
     };
     let gray = data.get(16..20) == Some(b"GRAY");
     if gray {

@@ -631,6 +631,14 @@ impl FrameHeader {
         Ok(header)
     }
 
+    /// Whether this frame is stored into a reference slot after decoding
+    /// (upstream `stored_slot` condition).
+    pub(crate) fn can_be_referenced(&self) -> bool {
+        !self.is_last
+            && self.frame_type != FrameType::Lf
+            && (self.duration == 0 || self.save_as_reference != 0)
+    }
+
     pub(crate) fn has_patches(&self) -> bool {
         self.flags & flags::ENABLE_PATCHES != 0
     }

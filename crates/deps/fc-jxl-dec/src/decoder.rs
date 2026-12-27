@@ -89,6 +89,8 @@ pub struct JxlDecoder {
     pre_ct_slots: [Option<CodedFrame>; 4],
     lf_frame_slots: [Option<CodedFrame>; 3],
     aux_boxes: Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>,
+    aux_bytes_total: usize,
+    aux_box_count: usize,
     lz77_window: Vec<u32>,
     finished: bool,
 }
@@ -131,6 +133,8 @@ impl JxlDecoder {
             pre_ct_slots: [None, None, None, None],
             lf_frame_slots: [None, None, None],
             aux_boxes: Vec::new(),
+            aux_bytes_total: 0,
+            aux_box_count: 0,
             lz77_window: Vec::new(),
             finished: false,
         }
@@ -356,8 +360,15 @@ impl JxlDecoder {
                 &mut header_done,
                 &raw,
             )?;
-            if self.codestream_complete {
-                finish_eof_box(&self.options, &mut self.aux_boxes, box_type, carried)?;
+            if self.codestream_complete || self.flags & FLAG_INPUT_EXHAUSTED != 0 {
+                finish_eof_box(
+                    &self.options,
+                    &mut self.aux_boxes,
+                    &mut self.aux_bytes_total,
+                    &mut self.aux_box_count,
+                    box_type,
+                    carried,
+                )?;
             } else {
                 let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
                 state.eof_box = Some((box_type, carried, header_done));
@@ -372,6 +383,11 @@ impl JxlDecoder {
                     >= MAX_BUFFERED_BYTES
                 {
                     return Err(Error::LimitExceeded("container box"));
+                }
+                if state.pos > 0 {
+                    let consumed = state.pos;
+                    self.raw_pending.drain(..consumed);
+                    state.pos = 0;
                 }
                 return Ok(());
             }
@@ -398,8 +414,15 @@ impl JxlDecoder {
                     chunk,
                 )?;
                 self.raw_pending.clear();
-                if self.codestream_complete {
-                    finish_eof_box(&self.options, &mut self.aux_boxes, box_type, carried)?;
+                if self.codestream_complete || self.flags & FLAG_INPUT_EXHAUSTED != 0 {
+                    finish_eof_box(
+                        &self.options,
+                        &mut self.aux_boxes,
+                        &mut self.aux_bytes_total,
+                        &mut self.aux_box_count,
+                        box_type,
+                        carried,
+                    )?;
                 } else {
                     let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
                     state.eof_box = Some((box_type, carried, header_done));
@@ -441,6 +464,11 @@ impl JxlDecoder {
                     // NeedMoreInput forever.
                     return Err(Error::LimitExceeded("container box"));
                 }
+                if state.pos > 0 {
+                    let consumed = state.pos;
+                    self.raw_pending.drain(..consumed);
+                    state.pos = 0;
+                }
                 return Ok(());
             }
             let payload_start = box_start + header_len;
@@ -475,6 +503,8 @@ impl JxlDecoder {
                         };
                         push_aux_box(
                             &mut self.aux_boxes,
+                            &mut self.aux_bytes_total,
+                            &mut self.aux_box_count,
                             JxlAuxBox {
                                 box_type: aux_type,
                                 contents: self.raw_pending
@@ -861,8 +891,8 @@ impl JxlDecoder {
         }
         if header.frame_type == FrameType::ReferenceOnly {
             let coded = self.decode_coded_frame(&header, &file_header, &sections)?;
-            if header.save_as_reference > 0 && (header.save_as_reference as usize) <= 4 {
-                let slot = header.save_as_reference as usize - 1;
+            if header.can_be_referenced() && (header.save_as_reference as usize) < 4 {
+                let slot = header.save_as_reference as usize;
                 if header.save_before_ct {
                     self.pre_ct_slots[slot] = Some(clone_coded(&coded));
                     self.reference_slots[slot] = None;
@@ -892,8 +922,8 @@ impl JxlDecoder {
             // the canvas, but emit neither pixels nor a completion event.
             self.render_canvas(&coded, &header, &file_header)?;
         }
-        if header.save_as_reference > 0 && (header.save_as_reference as usize) <= 4 {
-            let slot = header.save_as_reference as usize - 1;
+        if header.can_be_referenced() && (header.save_as_reference as usize) < 4 {
+            let slot = header.save_as_reference as usize;
             if header.save_before_ct {
                 self.pre_ct_slots[slot] = Some(clone_coded(&coded));
                 self.reference_slots[slot] = None;
@@ -1581,16 +1611,22 @@ fn feed_eof_box_payload(
 
 /// Cumulative ceiling for retained auxiliary boxes across all types.
 const MAX_AUX_BOX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_AUX_BOXES: usize = 10_000;
 
-fn push_aux_box(aux_boxes: &mut Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>, bx: JxlAuxBox) -> Result<()> {
-    let total: usize = aux_boxes
-        .iter()
-        .flat_map(|(_, boxes)| boxes.iter())
-        .map(|b| b.contents.len())
-        .fold(0usize, usize::saturating_add);
-    if total.saturating_add(bx.contents.len()) > MAX_AUX_BOX_BYTES {
+fn push_aux_box(
+    aux_boxes: &mut Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>,
+    total_bytes: &mut usize,
+    box_count: &mut usize,
+    bx: JxlAuxBox,
+) -> Result<()> {
+    if *box_count >= MAX_AUX_BOXES {
         return Err(Error::LimitExceeded("aux boxes"));
     }
+    if total_bytes.saturating_add(bx.contents.len()) > MAX_AUX_BOX_BYTES {
+        return Err(Error::LimitExceeded("aux boxes"));
+    }
+    *total_bytes = total_bytes.saturating_add(bx.contents.len());
+    *box_count += 1;
     if let Some((_, boxes)) = aux_boxes
         .iter_mut()
         .find(|(t, _)| t.fourcc() == bx.box_type.fourcc())
@@ -1605,6 +1641,8 @@ fn push_aux_box(aux_boxes: &mut Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>, bx: JxlAux
 fn finish_eof_box(
     options: &JxlDecoderOptions,
     aux_boxes: &mut Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>,
+    total_bytes: &mut usize,
+    box_count: &mut usize,
     box_type: [u8; 4],
     carried: Vec<u8>,
 ) -> Result<()> {
@@ -1621,6 +1659,8 @@ fn finish_eof_box(
         };
         push_aux_box(
             aux_boxes,
+            total_bytes,
+            box_count,
             JxlAuxBox {
                 box_type: aux_type,
                 contents: carried,
@@ -1791,29 +1831,31 @@ fn blend_frame(
 ) -> Result<()> {
     let metadata = &file_header.metadata;
     let _ = metadata;
-    // Source frame for blending: canvas (source 0) or a reference slot.
+    // Source frame for blending: encoded indices 0-3 select reference
+    // slots directly (slot 0 included); an empty slot blends over zeros.
     // Each channel descriptor (colour and every extra channel) selects its
     // own background source.
     let resolve_src = |source: usize| -> Result<Option<&Canvas>> {
-        if source == 0 {
-            Ok(None)
-        } else if source <= 4 {
-            if pre_ct_slots[source - 1].is_some() {
+        if source < 4 {
+            if pre_ct_slots[source].is_some() {
                 return Err(Error::Unsupported(
                     "blending from pre-colour-transform reference",
                 ));
             }
-            Ok(reference_slots[source - 1].as_ref())
+            Ok(reference_slots[source].as_ref())
         } else {
             Ok(None)
         }
     };
     let src_canvas: Option<&Canvas> = resolve_src(header.blending_info.source as usize)?;
-    // Clone the source plane only when a reference slot actually supplies
-    // the background; the canvas-source case reads `canvas` directly.
+    // Background planes come from the selected slot; an empty slot blends
+    // over zeroed planes (upstream fg_buf defaults to zeros).
     let (src_color, src_dims_used): (Vec<Vec<f32>>, (usize, usize)) = match src_canvas {
         Some(c) => (c.color.clone(), c.dims),
-        None => (Vec::new(), canvas.dims),
+        None => (
+            vec![vec![0.0f32; canvas.dims.0 * canvas.dims.1]; canvas.color.len()],
+            canvas.dims,
+        ),
     };
     let _ = src_dims_used;
     let x0 = header.x0;
@@ -1858,23 +1900,23 @@ fn blend_frame(
             }
             let (x, y) = (x as usize, y as usize);
             let cidx = y * canvas_w + x;
-            // Blend background: the referenced source slot when the frame
-            // blends from one, otherwise the current canvas.
-            let src_ba = |canvas: &Canvas| -> f32 {
+            // Blend background alpha comes from the selected source slot
+            // (zero when the slot is empty), never from the live canvas
+            // being written by this loop.
+            let src_ba = |_canvas: &Canvas| -> f32 {
                 match src_canvas {
                     Some(sc) => canvas_alpha(sc, alpha_pos, cidx),
-                    None => canvas_alpha(canvas, alpha_pos, cidx),
+                    None => 0.0,
                 }
             };
             // Colour channels.
             if gray {
                 let fg = encoded_color[0][cy * dims[0].0 + cx];
-                let bg =
-                    if src_canvas.is_some() && !src_color.is_empty() && cidx < src_color[0].len() {
-                        src_color[0][cidx]
-                    } else {
-                        canvas.color[0][cidx]
-                    };
+                let bg = if !src_color.is_empty() && cidx < src_color[0].len() {
+                    src_color[0][cidx]
+                } else {
+                    0.0
+                };
                 canvas.color[0][cidx] = match header.blending_info.mode {
                     BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
                         let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy);
@@ -1894,13 +1936,11 @@ fn blend_frame(
             } else {
                 for c in 0..num_color.min(3) {
                     let fg = encoded_color[c][cy * dims[c].0 + cx];
-                    let bg =
-                        if src_canvas.is_some() && c < src_color.len() && cidx < src_color[c].len()
-                        {
-                            src_color[c][cidx]
-                        } else {
-                            canvas.color[c][cidx]
-                        };
+                    let bg = if c < src_color.len() && cidx < src_color[c].len() {
+                        src_color[c][cidx]
+                    } else {
+                        0.0
+                    };
                     canvas.color[c][cidx] = match header.blending_info.mode {
                         BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
                             let fa = alpha_value(extra, extra_dims, alpha_pos, cx, cy);
@@ -1932,7 +1972,7 @@ fn blend_frame(
                     Some(sc) if ei < sc.extra.len() && cidx < sc.extra[ei].len() => {
                         sc.extra[ei][cidx]
                     }
-                    _ => canvas.extra[ei][cidx],
+                    _ => 0.0,
                 };
                 canvas.extra[ei][cidx] = match info.mode {
                     BlendingMode::Blend | BlendingMode::AlphaWeightedAdd => {
@@ -1942,7 +1982,7 @@ fn blend_frame(
                         let fa = alpha_value(extra, extra_dims, ec_alpha, cx, cy);
                         let ba = match ec_src_canvas {
                             Some(sc) => canvas_alpha(sc, ec_alpha, cidx),
-                            None => canvas_alpha(canvas, ec_alpha, cidx),
+                            None => 0.0,
                         };
                         if Some(ei) == ec_alpha {
                             blend_alpha_value(info.mode, info.clamp, bg, fg)
@@ -2009,34 +2049,38 @@ fn blend_channel(
     fa: f32,
     ba: f32,
 ) -> f32 {
-    // Frame blending uses Below order (upstream `BlendBelow`): the
-    // existing canvas/source is on top and the incoming frame is below.
-    // Associated colours are premultiplied, so the top colour contributes
-    // unweighted and the bottom colour is attenuated by (1 - top_a).
-    let top_a = if clamp { ba.clamp(0.0, 1.0) } else { ba };
+    // The incoming frame is the foreground on top of the selected
+    // background source (upstream `BlendBelow` naming is from the
+    // in-place pipeline's perspective, where its bg buffer holds the
+    // incoming frame). Associated colours are premultiplied.
+    let fa_c = if clamp { fa.clamp(0.0, 1.0) } else { fa };
     match mode {
         BlendingMode::Blend => {
-            let new_a = 1.0 - (1.0 - top_a) * (1.0 - fa);
             if associated {
-                bg + fg * (1.0 - top_a)
-            } else if new_a > 0.0 {
-                (bg * top_a + fg * fa * (1.0 - top_a)) / new_a
+                fg + bg * (1.0 - fa_c)
             } else {
-                0.0
+                let new_a = fa_c + ba * (1.0 - fa_c);
+                if new_a > 0.0 {
+                    (fg * fa_c + bg * ba * (1.0 - fa_c)) / new_a
+                } else {
+                    0.0
+                }
             }
         }
-        // Below: dst = src + dst * weight (weight = background alpha).
-        BlendingMode::AlphaWeightedAdd => fg + bg * top_a,
+        // dst = bg + fg * fg_alpha (incoming weighted by its own alpha).
+        BlendingMode::AlphaWeightedAdd => bg + fg * fa_c,
         _ => fg,
     }
 }
 
 fn blend_alpha_value(mode: BlendingMode, clamp: bool, bg: f32, fg: f32) -> f32 {
-    let top_a = if clamp { bg.clamp(0.0, 1.0) } else { bg };
+    // Incoming alpha is on top; union alpha is symmetric apart from clamp.
+    let top_a = if clamp { fg.clamp(0.0, 1.0) } else { fg };
     match mode {
-        BlendingMode::Blend => 1.0 - (1.0 - top_a) * (1.0 - fg),
-        // AlphaWeightedAddBelow copies the incoming alpha (upstream);
-        // other modes fall through to the incoming alpha as well.
+        BlendingMode::Blend => 1.0 - (1.0 - top_a) * (1.0 - bg),
+        // AlphaWeightedAdd leaves the alpha channel itself unchanged
+        // (upstream keeps the incoming alpha plane for the alpha EC);
+        // other modes likewise take the incoming alpha.
         _ => fg,
     }
 }
