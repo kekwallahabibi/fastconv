@@ -514,7 +514,7 @@ impl HuffmanCodes {
             alphabet_sizes.push(decode_varint16(br)? as usize + 1);
         }
         let max = alphabet_sizes.iter().copied().max().unwrap_or(0);
-        if max >= (1 << HUFFMAN_MAX_BITS) {
+        if max > (1 << HUFFMAN_MAX_BITS) {
             return Err(Error::InvalidHuffman);
         }
         let mut tables = Vec::new();

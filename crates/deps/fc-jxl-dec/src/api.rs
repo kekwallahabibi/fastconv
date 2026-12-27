@@ -626,19 +626,15 @@ impl<R: Read + Seek> JxlBitstreamInput for io::BufReader<R> {
         self.read_vectored(bufs)
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
-    )]
     fn skip(&mut self, bytes: usize) -> Result<usize, io::Error> {
-        let cur = self.stream_position()?;
-        if let Ok(offset) = i64::try_from(bytes) {
-            self.seek(SeekFrom::Current(offset))
-                .map(|x| x.saturating_sub(cur) as usize)
-        } else {
-            self.seek(SeekFrom::End(0))
-                .map(|x| x.saturating_sub(cur) as usize)
-        }
+        // `SeekFrom::Current` can move past EOF; clamp to the remaining bytes
+        // so the returned count matches the `JxlBitstreamInput::skip` contract.
+        let skipped = bytes.min(self.available_bytes()?);
+        let offset = i64::try_from(skipped).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "skip exceeds seekable range")
+        })?;
+        self.seek(SeekFrom::Current(offset))?;
+        Ok(skipped)
     }
 }
 

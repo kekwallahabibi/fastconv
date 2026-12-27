@@ -219,7 +219,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Skips an extension block list: a variable-length selector bitmask, a
-    /// size per set bit, then that many bytes of payload.
+    /// bit count per set bit, then that many bits of payload.
     pub(crate) fn read_extensions(&mut self) -> Result<()> {
         let selector = self.read_u64_varlen()?;
         let mut total: u64 = 0;
@@ -230,8 +230,7 @@ impl<'a> BitReader<'a> {
             }
         }
         let total = usize::try_from(total).map_err(|_| Error::SizeOverflow)?;
-        let total_bits = total.checked_mul(8).ok_or(Error::SizeOverflow)?;
-        self.skip_bits(total_bits)
+        self.skip_bits(total)
     }
 }
 

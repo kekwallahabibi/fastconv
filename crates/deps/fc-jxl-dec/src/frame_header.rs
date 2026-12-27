@@ -395,6 +395,16 @@ impl FrameHeader {
     ) -> Result<Self> {
         br.jump_to_byte_boundary();
         let num_ec = metadata.extra_channels.len() as u32;
+        // Upstream postprocess shifts every serialized extra-channel upsampling
+        // factor by dim_shift; store the effective factor directly so modular
+        // channel sizing and render upsampling agree.
+        let mut default_ec_upsampling: Vec<u32> = Vec::new();
+        default_ec_upsampling
+            .try_reserve_exact(num_ec as usize)
+            .map_err(|_| Error::SizeOverflow)?;
+        for ec in &metadata.extra_channels {
+            default_ec_upsampling.push(1u32 << ec.dim_shift);
+        }
         if bool_(br)? {
             return Ok(Self {
                 frame_type: FrameType::Regular,
@@ -403,7 +413,7 @@ impl FrameHeader {
                 do_ycbcr: false,
                 jpeg_upsampling: [0, 0, 0],
                 upsampling: 1,
-                ec_upsampling: vec![1; num_ec as usize],
+                ec_upsampling: default_ec_upsampling,
                 group_size_shift: 1,
                 x_qm_scale: 3,
                 b_qm_scale: 2,
@@ -456,16 +466,16 @@ impl FrameHeader {
             ec_upsampling
                 .try_reserve_exact(num_ec as usize)
                 .map_err(|_| Error::SizeOverflow)?;
-            for i in 0..num_ec {
+            for ec in &metadata.extra_channels {
                 let v = u2s(br, &[U2s::Val(1), U2s::Val(2), U2s::Val(4), U2s::Val(8)])?;
-                if v < upsampling {
+                let effective = v << ec.dim_shift;
+                if effective < upsampling || effective > 8 {
                     return Err(Error::InvalidValue("extra channel upsampling"));
                 }
-                let _ = i;
-                ec_upsampling.push(v);
+                ec_upsampling.push(effective);
             }
         } else {
-            ec_upsampling.resize(num_ec as usize, 1);
+            ec_upsampling = default_ec_upsampling;
         }
         let group_size_shift = if encoding == Encoding::Modular {
             bits(br, 2)?
@@ -581,7 +591,7 @@ impl FrameHeader {
         let name = br.read_string()?;
         let restoration = RestorationFilter::read(br, encoding)?;
         br.read_extensions()?;
-        Ok(Self {
+        let header = Self {
             frame_type,
             encoding,
             flags,
@@ -606,7 +616,19 @@ impl FrameHeader {
             save_before_ct,
             name,
             restoration,
-        })
+        };
+        // Group grids are multiplied before the TOC entry cap runs; reject
+        // overflowing products here rather than wrapping or panicking on
+        // 32-bit targets.
+        let (gx, gy) = header.size_groups();
+        if gx.checked_mul(gy).is_none() {
+            return Err(Error::SizeOverflow);
+        }
+        let (lx, ly) = header.size_lf_groups();
+        if lx.checked_mul(ly).is_none() {
+            return Err(Error::SizeOverflow);
+        }
+        Ok(header)
     }
 
     pub(crate) fn has_patches(&self) -> bool {
@@ -656,7 +678,7 @@ impl FrameHeader {
     /// Number of groups covering the coded frame.
     pub(crate) fn num_groups(&self) -> usize {
         let (gx, gy) = self.size_groups();
-        gx * gy
+        gx.saturating_mul(gy)
     }
 
     pub(crate) fn size_groups(&self) -> (usize, usize) {
@@ -667,7 +689,7 @@ impl FrameHeader {
 
     pub(crate) fn num_lf_groups(&self) -> usize {
         let (gx, gy) = self.size_lf_groups();
-        gx * gy
+        gx.saturating_mul(gy)
     }
 
     pub(crate) fn size_lf_groups(&self) -> (usize, usize) {
@@ -717,7 +739,9 @@ impl FrameHeader {
         if num_groups == 1 && self.passes.num_passes == 1 {
             1
         } else {
-            2 + num_dc_groups + num_groups * self.passes.num_passes as usize
+            2usize
+                .saturating_add(num_dc_groups)
+                .saturating_add(num_groups.saturating_mul(self.passes.num_passes as usize))
         }
     }
 

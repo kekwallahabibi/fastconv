@@ -403,19 +403,11 @@ pub(crate) fn init_modular_image(
 pub(crate) fn stream_id_for(section: LogicalSection, header: &FrameHeader) -> usize {
     match section {
         LogicalSection::LfGlobal | LogicalSection::HfGlobal => 0,
-        LogicalSection::Lf(g) => {
-            if header.encoding == Encoding::VarDct {
-                1 + g
-            } else {
-                1 + header.num_lf_groups() + g
-            }
-        }
+        // Modular streams also carry VarDCT extra-channel LF/HF data; the IDs
+        // follow upstream's ModularStreamId::get_id regardless of frame encoding.
+        LogicalSection::Lf(g) => 1 + header.num_lf_groups() + g,
         LogicalSection::Hf { pass, group } => {
-            if header.encoding == Encoding::VarDct {
-                usize::MAX
-            } else {
-                1 + header.num_lf_groups() * 3 + 17 + header.num_groups() * pass + group
-            }
+            1 + header.num_lf_groups() * 3 + 17 + header.num_groups() * pass + group
         }
     }
 }
@@ -777,6 +769,9 @@ pub(crate) fn decode_vardct_frame(
     lz77_window: &mut Vec<u32>,
 ) -> Result<CodedFrame> {
     let metadata = &file_header.metadata;
+    if header.has_lf_frame() {
+        return Err(Error::Unsupported("LF frame reconstruction"));
+    }
     let single = header.num_toc_entries() == 1;
     let mut single_reader: Option<BitReader<'_>> = None;
     // LF global.
@@ -812,20 +807,18 @@ pub(crate) fn decode_vardct_frame(
     for g in 0..header.num_lf_groups() {
         let mut br =
             next_section_reader(&mut single_reader, sections, LogicalSection::Lf(g), single);
-        if !header.has_lf_frame() {
-            crate::vardct::decode_vardct_lf_group(
-                g,
-                header,
-                &lf_params,
-                prefix.quant_factors,
-                prefix.global_tree.as_ref(),
-                &mut lf_image,
-                &mut quant_lf_map,
-                blocks.0,
-                &mut br,
-                lz77_window,
-            )?;
-        }
+        crate::vardct::decode_vardct_lf_group(
+            g,
+            header,
+            &lf_params,
+            prefix.quant_factors,
+            prefix.global_tree.as_ref(),
+            &mut lf_image,
+            &mut quant_lf_map,
+            blocks.0,
+            &mut br,
+            lz77_window,
+        )?;
         decode_modular_group_stream(
             &mut modular_state,
             header,
