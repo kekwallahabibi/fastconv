@@ -2460,6 +2460,104 @@ mod tests {
         Ok(())
     }
 
+    // Regression: VarDCT HF groups after the first must land at their global
+    // block coordinates (pixel origin and LF/DC lookup). A group-local
+    // origin overwrote group 0 and left x >= group_dim unwritten/black,
+    // with group 1 DCs read from group 0 blocks — invisible on single-group
+    // (<=256px) and solid-color fixtures.
+    #[cfg(feature = "img-jxl")]
+    #[test]
+    fn jxl_lossy_roundtrip_places_second_group_at_global_coordinates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::encode_jxl_into;
+        use crate::decode::{DecodeTargetHint, decode_image_into};
+        use fastconv_domain::{
+            ImageBatchItem, ImageCompression, ImageDimensions, ImageInputFormat, ImageQuality,
+        };
+
+        let id = CPU_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("fastconv-cpu-jxl-groups-{}-{id}", process::id()));
+        fs::create_dir_all(&dir)?;
+
+        let (width, height) = (320_usize, 32_usize);
+        let pixels: Vec<u8> = (0..height * width * 3)
+            .map(|i| {
+                let x = (i / 3) % width;
+                let y = i / (width * 3);
+                let c = i % 3;
+                let v = if x < 256 {
+                    30 + c * 12 + y
+                } else {
+                    190 - c * 12 - y
+                };
+                u8::try_from(v.min(255)).unwrap_or(255)
+            })
+            .collect();
+        let meta = DecodedFrameMeta {
+            width: u32::try_from(width)?,
+            height: u32::try_from(height)?,
+            format: DecodedPixelFormat::Rgb8,
+            byte_len: pixels.len(),
+            input_file_bytes: 1,
+            has_non_opaque_native_alpha: false,
+        };
+        let target = dir.join("wide_lossy.jxl");
+        let encoded = encode_jxl_into(
+            &target,
+            ImageCompression::Lossy {
+                quality: ImageQuality::new(90)?,
+            },
+            CompressionLevel::Balanced,
+            &pixels,
+            meta,
+            1,
+        )?;
+        fs::write(&target, &encoded)?;
+
+        let item = ImageBatchItem::new(
+            target,
+            dir.join("wide_lossy.out.png"),
+            ImageInputFormat::Jxl,
+            ImageDimensions::new(u32::try_from(width)?, u32::try_from(height)?)?,
+        )?;
+        let mut file_bytes = Vec::new();
+        let mut decoded_buf = Vec::new();
+        let roundtrip = decode_image_into(
+            &item,
+            DecodeTargetHint::Native,
+            &mut file_bytes,
+            &mut decoded_buf,
+        )?;
+        assert_eq!(roundtrip.width, u32::try_from(width)?);
+        assert_eq!(roundtrip.format, DecodedPixelFormat::Rgb8);
+
+        // Per-region mean absolute error stays small in BOTH group columns:
+        // group 1 (x >= 256) must neither be black nor carry group 0 DCs.
+        for region in [0..256_usize, 256..320_usize] {
+            let mut err_sum = 0_u64;
+            let mut count = 0_u64;
+            for y in 0..height {
+                for x in region.clone() {
+                    for c in 0..3 {
+                        let idx = (y * width + x) * 3 + c;
+                        let got = i32::from(decoded_buf[idx]);
+                        let want = i32::from(pixels[idx]);
+                        err_sum += u64::try_from((got - want).abs()).unwrap_or(0);
+                        count += 1;
+                    }
+                }
+            }
+            let mean_err = err_sum / count.max(1);
+            assert!(
+                mean_err <= 12,
+                "region {region:?} mean abs error {mean_err} exceeds lossy tolerance"
+            );
+        }
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     #[test]
     fn png_levels_roundtrip_exactly_and_spend_more_effort_for_smaller_output()
     -> Result<(), Box<dyn std::error::Error>> {

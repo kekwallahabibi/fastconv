@@ -85,7 +85,10 @@ impl<'a> BitReader<'a> {
                 (1u64 << take) - 1
             };
             let bits = u64::from(self.data[byte_idx] >> bit_idx) & mask;
-            let shift = n - remaining;
+            // Chunk positions are relative to `avail`, not the requested
+            // `n`: near the end of the slice fewer than `n` bits remain,
+            // and anchoring at `n` would left-shift the peeked value.
+            let shift = avail - remaining;
             value |= bits << shift;
             base += take;
             remaining -= take;
@@ -282,4 +285,26 @@ pub(crate) const fn f16_to_f32(bits: u16) -> f32 {
         _ => ((sign as u32) << 31) | (((exp as u32) + 112) << 23) | ((frac as u32) << 13),
     };
     f32::from_bits(out)
+}
+
+#[cfg(test)]
+mod peek_tests {
+    use super::BitReader;
+
+    #[test]
+    fn peek_matches_read_including_truncated_tail() {
+        let data: Vec<u8> = (0..64u32).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        for pos in 0..data.len() * 8 {
+            for n in [1usize, 3, 4, 7, 8, 13, 16] {
+                let mut br = BitReader::new(&data);
+                br.pos = pos;
+                let peeked = br.peek(n);
+                let avail = (data.len() * 8 - pos).min(n);
+                let mut br2 = BitReader::new(&data);
+                br2.pos = pos;
+                let readv = br2.read_unchecked(avail);
+                assert_eq!(peeked, readv, "pos={pos} n={n}");
+            }
+        }
+    }
 }

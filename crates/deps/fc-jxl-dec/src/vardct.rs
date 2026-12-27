@@ -1551,7 +1551,12 @@ pub(crate) fn decode_hf_group(
                     )?;
                 }
             }
-            // Dequantize + inverse transform + add DC.
+            // Dequantize + inverse transform + add DC. The LF (DC) lookup
+            // needs global subsampled block coordinates: `sbx`/`sby` are
+            // group-local, so groups after the first would read DCs from
+            // group 0's blocks.
+            let gsx = [gbx >> hshift[0], gbx >> hshift[1], gbx >> hshift[2]];
+            let gsy = [gby >> vshift[0], gby >> vshift[1], gby >> vshift[2]];
             dequant_and_transform_block(
                 transform_type,
                 header,
@@ -1569,10 +1574,10 @@ pub(crate) fn decode_hf_group(
                 b_cc_mul,
                 quant_biases,
                 hf_global,
-                bx,
-                by,
-                sbx,
-                sby,
+                gbx,
+                gby,
+                gsx,
+                gsy,
                 num_blocks,
                 num_coeffs,
             );
