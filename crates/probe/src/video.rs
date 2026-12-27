@@ -2457,12 +2457,13 @@ fn probe_apng_video(
 /// Probes animated and still JPEG XL streams. Frame scanning reads headers
 /// only (`scan_frames_only`), never allocating decoded pixel buffers.
 #[cfg(feature = "img-jxl")]
+#[allow(clippy::too_many_lines)]
 fn probe_jxl_video(
     path: &Path,
     file: File,
     file_len: u64,
 ) -> Result<Vec<VideoStreamInfo>, ProbeError> {
-    use jxl::api::JxlBitstreamInput;
+    use fc_jxl_dec::api::JxlBitstreamInput;
     if file_len > ANIMATION_PROBE_BYTE_LIMIT {
         return Err(invalid_video(
             path,
@@ -2470,17 +2471,17 @@ fn probe_jxl_video(
         ));
     }
     let mut reader = BufReader::new(file.take(ANIMATION_PROBE_BYTE_LIMIT));
-    let mut options = jxl::api::JxlDecoderOptions::default();
+    let mut options = fc_jxl_dec::api::JxlDecoderOptions::default();
     options.sample_limit = Some(usize::try_from(ANIMATION_PROBE_PIXEL_LIMIT).unwrap_or(usize::MAX));
     options.scan_frames_only = true;
-    let mut decoder = jxl::api::JxlDecoder::new(options);
+    let mut decoder = fc_jxl_dec::api::JxlDecoder::new(options);
     let mut basic = None;
     loop {
         match decoder.process(&mut reader, None, None) {
-            Ok(jxl::api::Event::BasicInfo) => {
+            Ok(fc_jxl_dec::api::Event::BasicInfo) => {
                 basic = decoder.basic_info().cloned();
             }
-            Ok(jxl::api::Event::NeedMoreInput { .. }) => {
+            Ok(fc_jxl_dec::api::Event::NeedMoreInput { .. }) => {
                 let remaining = reader.available_bytes().map_err(|source| ProbeError::Io {
                     path: path.to_path_buf(),
                     source,
@@ -2489,8 +2490,10 @@ fn probe_jxl_video(
                     return Err(invalid_video(path, "truncated JPEG XL stream"));
                 }
             }
-            Ok(jxl::api::Event::Complete) => break,
-            Ok(jxl::api::Event::FrameHeader | jxl::api::Event::FrameComplete { .. }) => {}
+            Ok(fc_jxl_dec::api::Event::Complete) => break,
+            Ok(
+                fc_jxl_dec::api::Event::FrameHeader | fc_jxl_dec::api::Event::FrameComplete { .. },
+            ) => {}
             Err(err) => {
                 return Err(invalid_video(
                     path,
@@ -2501,6 +2504,17 @@ fn probe_jxl_video(
     }
     let basic =
         basic.ok_or_else(|| invalid_video(path, "JPEG XL has no basic image information"))?;
+    // Probe and decode must agree on spot-colour support.
+    if basic
+        .extra_channels
+        .iter()
+        .any(|ec| ec.ec_type == fc_jxl_dec::api::ExtraChannel::SpotColor)
+    {
+        return Err(invalid_video(
+            path,
+            "JPEG XL spot-colour channels are not supported",
+        ));
+    }
     let (width, height) = basic.size;
     let width = u32::try_from(width)
         .map_err(|_| invalid_video(path, format!("JPEG XL width {width} is too large")))?;
@@ -2510,7 +2524,7 @@ fn probe_jxl_video(
     let has_alpha = basic
         .extra_channels
         .iter()
-        .any(|channel| channel.ec_type == jxl::api::ExtraChannel::Alpha)
+        .any(|channel| channel.ec_type == fc_jxl_dec::api::ExtraChannel::Alpha)
         || decoder
             .current_pixel_format()
             .is_some_and(|format| format.color_type.has_alpha());
