@@ -31,6 +31,7 @@ struct SliceHeader {
     /// Raw `disable_deblocking_filter_idc` (0 = filter across slice
     /// boundaries, 1 = disabled, 2 = disabled across slice boundaries).
     deblocking_idc: u32,
+    redundant_pic_cnt: u32,
     alpha_offset: i32,
     beta_offset: i32,
     weight_table0: Vec<crate::mb::WeightSet>,
@@ -66,6 +67,9 @@ pub struct Decoder {
     /// Charged against coded (pre-crop) geometry at picture creation so
     /// a streaming caller's byte budget bounds decoder allocations.
     max_coded_samples: usize,
+    /// POC of the most recently finished picture (not parser state,
+    /// which may already have advanced to the next picture).
+    last_finished_poc: i32,
 }
 
 struct CurPicture {
@@ -99,7 +103,15 @@ impl Decoder {
     /// POC of the most recently completed picture (for caller reordering).
     #[must_use]
     pub fn last_poc(&self) -> i32 {
-        self.poc_state.prev_poc
+        self.last_finished_poc
+    }
+
+    /// Whether a picture is still in progress (started but not completed).
+    /// Callers draining at end-of-stream can treat a still-open picture
+    /// as a truncated stream instead of silently dropping it.
+    #[must_use]
+    pub fn has_unfinished_picture(&self) -> bool {
+        self.cur.is_some()
     }
 
     /// Decode one access unit; returns the frame if a picture completed.
@@ -171,6 +183,11 @@ impl Decoder {
         let rbsp = rbsp_from_nal(payload)?;
         let mut r = BitReader::new(&rbsp);
         let header = self.parse_slice_header(&mut r, idr, nal_ref_idc, &rbsp)?;
+        if header.redundant_pic_cnt > 0 {
+            // Redundant slices repeat primary macroblocks; the primary
+            // slices carry the picture (and its MB count/bookkeeping).
+            return Ok(None);
+        }
         // Picture boundary: new picture if key differs from current.
         let boundary = match &self.cur {
             None => false,
@@ -291,8 +308,9 @@ impl Decoder {
             }
             _ => {}
         }
+        let mut redundant_pic_cnt = 0_u32;
         if pps.redundant_pic_cnt_present {
-            let _redundant = r.ue()?;
+            redundant_pic_cnt = r.ue()?;
         }
         let mut direct_spatial = false;
         if kind == SliceKind::B {
@@ -451,14 +469,16 @@ impl Decoder {
         // continuation slices compute against a throwaway clone so a
         // multi-slice picture cannot advance the POC state repeatedly.
         let max_frame_num = 1_u32 << sps.log2_max_frame_num;
-        let mut poc_state = if first_mb == 0 {
+        // Redundant slices never commit POC state (their primary does).
+        let commit_poc = first_mb == 0 && redundant_pic_cnt == 0;
+        let mut poc_state = if commit_poc {
             std::mem::take(&mut self.poc_state)
         } else {
             self.poc_state.clone()
         };
         let poc = match sps.poc_type {
             0 => {
-                if idr && first_mb == 0 {
+                if idr && commit_poc {
                     poc_state.reset_idr();
                 }
                 let max_lsb = 1_i32 << sps.log2_max_poc_lsb;
@@ -467,7 +487,7 @@ impl Decoder {
                 p
             }
             1 => {
-                if idr && first_mb == 0 {
+                if idr && commit_poc {
                     poc_state.reset_idr();
                 }
                 poc_state.poc_type1(
@@ -480,9 +500,9 @@ impl Decoder {
                     nal_ref_idc != 0,
                 )
             }
-            _ => poc_state.poc_type2(frame_num, max_frame_num, idr && first_mb == 0),
+            _ => poc_state.poc_type2(frame_num, max_frame_num, idr && commit_poc),
         };
-        if first_mb == 0 {
+        if commit_poc {
             self.poc_state = poc_state;
         }
         Ok(SliceHeader {
@@ -501,6 +521,7 @@ impl Decoder {
             cabac_init_idc,
             slice_qp_delta,
             deblocking_idc,
+            redundant_pic_cnt,
             alpha_offset: alpha_off,
             beta_offset: beta_off,
             weight_table0: wt0,
@@ -761,7 +782,14 @@ impl Decoder {
         filtered.poc = hdr.poc;
         filtered.frame_num = hdr.frame_num;
         filtered.is_ref = is_ref;
+        let carries_mmco5 = hdr.marking.commands.iter().any(|&(op, _, _)| op == 5);
         self.insert_dpb(filtered, &hdr, &sps);
+        // MMCO 5 rebases POC derivation state for subsequent pictures
+        // (prev lsb/msb, prev frame_num/offset all reset; see §8.2.5.4).
+        self.last_finished_poc = if carries_mmco5 { 0 } else { hdr.poc };
+        if carries_mmco5 {
+            self.poc_state.reset_idr();
+        }
         drop(st);
         Ok(Some(frame))
     }
@@ -898,10 +926,11 @@ impl Decoder {
                         }
                     }
                     // The current picture is renumbered to frame_num 0
-                    // for all subsequent PicNum computations (spec
-                    // §8.2.5.4 MMCO 5 semantics).
+                    // (and rebased POC 0) for all subsequent PicNum/POC
+                    // computations (spec §8.2.5.4 MMCO 5 semantics).
                     if let Some(last) = self.dpb.last_mut() {
                         last.frame_num = 0;
+                        last.poc = 0;
                     }
                 }
                 // Mark the current picture as long-term with idx arg1;

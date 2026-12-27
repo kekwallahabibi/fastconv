@@ -26,9 +26,11 @@ impl<'a> BitReader<'a> {
         self.data.len().saturating_mul(8).saturating_sub(self.pos)
     }
 
-    /// True when every remaining bit is RBSP trailing bits
-    /// (`rbsp_stop_one_bit` + alignment zeros, possibly followed by zero
-    /// padding bytes) — i.e. no further slice data is present.
+    /// True when every remaining bit is RBSP trailing bits: exactly one
+    /// `rbsp_stop_one_bit` followed by alignment zeros (possibly zero
+    /// padding bytes). An empty or all-zero remainder is NOT trailing
+    /// bits — it means the slice data ran out (truncated), since every
+    /// encoded slice carries its stop bit.
     pub(crate) fn at_trailing_only(&self) -> bool {
         let mut seen_stop = false;
         let mut pos = self.pos;
@@ -44,7 +46,7 @@ impl<'a> BitReader<'a> {
             }
             pos += 1;
         }
-        true
+        seen_stop
     }
 
     pub(crate) fn read_bit(&mut self) -> Result<u32, DecodeError> {

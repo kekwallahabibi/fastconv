@@ -929,6 +929,12 @@ pub(crate) fn decode_video_track(
             if needs_reorder {
                 flush_h264_reorder_vec(&mut reorder, &mut frames);
             }
+            if decoder.has_unfinished_picture() {
+                return Err(decode_error(
+                    path,
+                    "H.264 decode failed: truncated stream (incomplete final picture)",
+                ));
+            }
             Ok(frames)
         }
         #[cfg(feature = "video-cpu-h265-dec")]
@@ -1948,6 +1954,12 @@ mod streaming {
         }
         if needs_reorder {
             flush_stream_h264_reorder(path, &mut reorder, on_frame)?;
+        }
+        if decoder.has_unfinished_picture() {
+            return Err(decode_error(
+                path,
+                "H.264 decode failed: truncated stream (incomplete final picture)",
+            ));
         }
         Ok(())
     }
