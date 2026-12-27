@@ -170,6 +170,16 @@ impl BitWriter {
         Self::default()
     }
 
+    /// Reserve a checked packet bound once, before emitting bits
+    /// (R-MEM-02: writers never allocate per byte while writing).
+    /// Writes past the bound fall back to amortized chunk growth and
+    /// latch `oom` only if that fails too.
+    pub(crate) fn reserve_bound(&mut self, cap: usize) {
+        if self.buf.try_reserve_exact(cap).is_err() {
+            self.oom = true;
+        }
+    }
+
     fn push_byte_raw(&mut self, byte: u8) {
         if self.oom {
             return;
@@ -177,15 +187,13 @@ impl BitWriter {
         // Emulation prevention: after two zero bytes, a byte <= 0x03 would
         // look like a start code / forbidden sequence; insert 0x03 before it.
         if self.zeros >= 2 && byte <= 0x03 {
-            if self.buf.try_reserve_exact(1).is_err() {
-                self.oom = true;
+            if !self.grow_once() {
                 return;
             }
             self.buf.push(0x03);
             self.zeros = 0;
         }
-        if self.buf.try_reserve_exact(1).is_err() {
-            self.oom = true;
+        if !self.grow_once() {
             return;
         }
         self.buf.push(byte);
@@ -199,6 +207,18 @@ impl BitWriter {
     /// Whether any buffer growth failed while writing.
     pub(crate) fn failed(&self) -> bool {
         self.oom
+    }
+
+    /// Amortized chunk growth (only when the reserved bound is exceeded).
+    fn grow_once(&mut self) -> bool {
+        if self.buf.len() < self.buf.capacity() {
+            return true;
+        }
+        if self.buf.try_reserve(8192).is_err() {
+            self.oom = true;
+            return false;
+        }
+        true
     }
 
     pub(crate) fn write_bit(&mut self, bit: u32) {
@@ -291,10 +311,25 @@ pub(crate) struct Nal<'a> {
 /// which matches how encoders frame units).
 #[cfg(feature = "decoder")]
 pub(crate) fn split_annex_b(data: &[u8]) -> Result<Vec<Nal<'_>>, DecodeError> {
+    // Count start codes first so the reservation is sized by the actual
+    // descriptor count, not by input length (a 16 MiB single-NAL access
+    // unit must not pre-allocate an 85 MiB descriptor table).
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_code_pos, header_pos)
-    starts
-        .try_reserve_exact(data.len() / 3 + 1)
-        .map_err(|_| DecodeError::Invalid("allocation"))?;
+    {
+        let mut count = 0_usize;
+        let mut i = 0_usize;
+        while i + 2 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                count += 1;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        starts
+            .try_reserve_exact(count)
+            .map_err(|_| DecodeError::Invalid("allocation"))?;
+    }
     let mut i = 0_usize;
     while i + 2 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {

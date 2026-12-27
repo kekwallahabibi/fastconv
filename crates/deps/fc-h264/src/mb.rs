@@ -161,6 +161,12 @@ pub(crate) struct MbState {
     /// `constrained_intra_pred_flag` of the picture being decoded:
     /// inter-coded neighbours are then unavailable for intra prediction.
     pub constrained_intra: bool,
+    /// Per-MB `disable_deblocking_filter_idc` of the coding slice
+    /// (deblocking boundary control is per-slice, spec §8.7.2).
+    pub mb_deblock_idc: Vec<u8>,
+    /// Per-MB deblocking offset pair of the coding slice.
+    pub mb_alpha_off: Vec<i32>,
+    pub mb_beta_off: Vec<i32>,
 }
 
 /// Fallible fixed-size allocation (R-MEM-02) for state arrays sized from
@@ -214,6 +220,9 @@ impl MbState {
             coded4: fallible_vec(false, n4)?,
             coded4_l1: fallible_vec(false, n4)?,
             constrained_intra: false,
+            mb_deblock_idc: fallible_vec(0, nmb)?,
+            mb_alpha_off: fallible_vec(0, nmb)?,
+            mb_beta_off: fallible_vec(0, nmb)?,
         };
         st.mb_qp.iter_mut().for_each(|v| *v = 0);
         Ok(st)
@@ -812,24 +821,11 @@ pub(crate) fn chroma_qp(qp_y: i32, offset: i32) -> i32 {
 pub(crate) fn deblock_picture(
     pic: &mut Picture,
     st: &MbState,
-    alpha_offset: i32,
-    beta_offset: i32,
     chroma_offset: i32,
     second_chroma_offset: i32,
     is_b: bool,
-    filter_across_slices: bool,
 ) {
-    deblock_range(
-        pic,
-        st,
-        alpha_offset,
-        beta_offset,
-        chroma_offset,
-        second_chroma_offset,
-        is_b,
-        filter_across_slices,
-        None,
-    );
+    deblock_range(pic, st, chroma_offset, second_chroma_offset, is_b, None);
 }
 
 /// Boundary strength (spec §8.7.4): intra-adjacent edges are strong (4)
@@ -920,12 +916,9 @@ fn mv_differs(st: &MbState, p: usize, q: usize, _is_b: bool) -> bool {
 pub(crate) fn deblock_range(
     pic: &mut Picture,
     st: &MbState,
-    alpha_offset: i32,
-    beta_offset: i32,
     chroma_offset: i32,
     second_chroma_offset: i32,
     is_b: bool,
-    filter_across_slices: bool,
     row_filter: Option<(usize, usize, usize)>,
 ) {
     let (mb_w, mb_h) = (st.mb_w, st.mb_h);
@@ -938,10 +931,17 @@ pub(crate) fn deblock_range(
         for mbx in xf..xt {
             let mb = mby * mb_w + mbx;
             let qp = i32::from(st.mb_qp[mb]);
+            // Per-slice deblocking control (spec §8.7.2): the Q-side
+            // slice's idc governs each edge — 1 disables filtering in
+            // that slice, 2 suppresses only cross-slice boundaries,
+            // 0 filters everywhere.
+            let q_idc = st.mb_deblock_idc[mb];
+            let alpha_offset = st.mb_alpha_off[mb];
+            let beta_offset = st.mb_beta_off[mb];
             // Vertical edges: boundary (if mbx > 0) then internal.
             if mbx > 0 {
                 let p_mb = mby * mb_w + (mbx - 1);
-                if filter_across_slices || st.mb_slice[p_mb] == st.mb_slice[mb] {
+                if q_idc == 0 || (q_idc == 2 && st.mb_slice[p_mb] == st.mb_slice[mb]) {
                     filter_vertical_luma_mb(
                         pic,
                         st,
@@ -971,7 +971,7 @@ pub(crate) fn deblock_range(
             for k in 1..4_i32 {
                 // 8x8-transform MBs: edges inside an 8x8 block (k=1,3) are
                 // not filtered (spec §8.7.2.1, bS=0 there).
-                if !(st.transform8[mb] && k != 2) {
+                if q_idc != 1 && !(st.transform8[mb] && k != 2) {
                     let edge_x = i32::try_from(mbx * 16).unwrap_or(0) + 4 * k;
                     filter_vertical_luma_mb(
                         pic,
@@ -987,7 +987,7 @@ pub(crate) fn deblock_range(
                 }
                 // 4:2:0 chroma: internal edges filtered only at the centre
                 // (chroma offset 4); offsets 2 and 6 are not filtered.
-                if k == 2 {
+                if q_idc != 1 && k == 2 {
                     filter_vertical_chroma_mb(
                         pic,
                         st,
@@ -1006,7 +1006,7 @@ pub(crate) fn deblock_range(
             // Horizontal edges: boundary (if mby > 0) then internal.
             if mby > 0 {
                 let p_mb = (mby - 1) * mb_w + mbx;
-                if filter_across_slices || st.mb_slice[p_mb] == st.mb_slice[mb] {
+                if q_idc == 0 || (q_idc == 2 && st.mb_slice[p_mb] == st.mb_slice[mb]) {
                     filter_horizontal_luma_mb(
                         pic,
                         st,
@@ -1034,7 +1034,7 @@ pub(crate) fn deblock_range(
                 }
             }
             for k in 1..4_i32 {
-                if !(st.transform8[mb] && k != 2) {
+                if q_idc != 1 && !(st.transform8[mb] && k != 2) {
                     let edge_y = i32::try_from(mby * 16).unwrap_or(0) + 4 * k;
                     filter_horizontal_luma_mb(
                         pic,
@@ -1048,7 +1048,7 @@ pub(crate) fn deblock_range(
                         is_b,
                     );
                 }
-                if k == 2 {
+                if q_idc != 1 && k == 2 {
                     filter_horizontal_chroma_mb(
                         pic,
                         st,
@@ -2051,21 +2051,18 @@ pub(crate) fn idct4(coeff: &mut [i32; 16], out: &mut [i32; 16]) {
 /// 8x8 inverse core transform (spec §8.5.12 procedural form).
 pub(crate) fn idct8(coeff: &mut [i32; 64], out: &mut [i32; 64]) {
     // Rounding is the final (v + 32) >> 6 (spec §8.5.13.4), unlike the 4x4
-    // transform's coeff[0] += 32 pre-add.
-    let mut tmp = [0_i32; 64];
+    // transform's coeff[0] += 32 pre-add. Intermediates are i64: with
+    // dequant-clamped inputs (±2^27) the 8-tap butterfly gains overflow
+    // i32 in the second pass on malformed levels; outputs clamp back to
+    // ±2^27 (valid coefficients are far below this).
+    let mut tmp = [0_i64; 64];
+    let clamp =
+        |v: i64| -> i32 { i32::try_from(v.clamp(-(1_i64 << 27), 1_i64 << 27)).unwrap_or(0) };
     // First pass over rows (each row of 8).
     for row in 0..8 {
         let b = row * 8;
-        let (d0, d1, d2, d3, d4, d5, d6, d7) = (
-            coeff[b],
-            coeff[b + 1],
-            coeff[b + 2],
-            coeff[b + 3],
-            coeff[b + 4],
-            coeff[b + 5],
-            coeff[b + 6],
-            coeff[b + 7],
-        );
+        let c: [i64; 8] = core::array::from_fn(|k| i64::from(coeff[b + k]));
+        let (d0, d1, d2, d3, d4, d5, d6, d7) = (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
         let a0 = d0 + d4;
         let a2 = d0 - d4;
         let a4 = (d2 >> 1) - d6;
@@ -2093,8 +2090,14 @@ pub(crate) fn idct8(coeff: &mut [i32; 64], out: &mut [i32; 64]) {
     }
     // Second pass over columns with output shift.
     for col in 0..8 {
-        let d: Vec<i32> = (0..8).map(|r| tmp[r * 8 + col]).collect();
-        let (d0, d1, d2, d3, d4, d5, d6, d7) = (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+        let d0 = tmp[col];
+        let d1 = tmp[8 + col];
+        let d2 = tmp[16 + col];
+        let d3 = tmp[24 + col];
+        let d4 = tmp[32 + col];
+        let d5 = tmp[40 + col];
+        let d6 = tmp[48 + col];
+        let d7 = tmp[56 + col];
         let a0 = d0 + d4;
         let a2 = d0 - d4;
         let a4 = (d2 >> 1) - d6;
@@ -2111,14 +2114,14 @@ pub(crate) fn idct8(coeff: &mut [i32; 64], out: &mut [i32; 64]) {
         let b3 = a3 + (a5 >> 2);
         let b5 = (a3 >> 2) - a5;
         let b7 = a7 - (a1 >> 2);
-        out[col] = (b0 + b7 + 32) >> 6;
-        out[8 + col] = (b2 + b5 + 32) >> 6;
-        out[16 + col] = (b4 + b3 + 32) >> 6;
-        out[24 + col] = (b6 + b1 + 32) >> 6;
-        out[32 + col] = (b6 - b1 + 32) >> 6;
-        out[40 + col] = (b4 - b3 + 32) >> 6;
-        out[48 + col] = (b2 - b5 + 32) >> 6;
-        out[56 + col] = (b0 - b7 + 32) >> 6;
+        out[col] = clamp((b0 + b7 + 32) >> 6);
+        out[8 + col] = clamp((b2 + b5 + 32) >> 6);
+        out[16 + col] = clamp((b4 + b3 + 32) >> 6);
+        out[24 + col] = clamp((b6 + b1 + 32) >> 6);
+        out[32 + col] = clamp((b6 - b1 + 32) >> 6);
+        out[40 + col] = clamp((b4 - b3 + 32) >> 6);
+        out[48 + col] = clamp((b2 - b5 + 32) >> 6);
+        out[56 + col] = clamp((b0 - b7 + 32) >> 6);
     }
 }
 

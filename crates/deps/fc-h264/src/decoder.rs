@@ -28,7 +28,6 @@ struct SliceHeader {
     marking: Marking,
     cabac_init_idc: u32,
     slice_qp_delta: i32,
-    disable_deblock: bool,
     /// Raw `disable_deblocking_filter_idc` (0 = filter across slice
     /// boundaries, 1 = disabled, 2 = disabled across slice boundaries).
     deblocking_idc: u32,
@@ -429,7 +428,6 @@ impl Decoder {
         if !(0..=51).contains(&slice_qpy) {
             return Err(DecodeError::Invalid("slice_qp"));
         }
-        let mut disable_deblock = false;
         let mut deblocking_idc = 0_u32;
         let (mut alpha_off, mut beta_off) = (0_i32, 0_i32);
         if pps.deblocking_control_present {
@@ -438,7 +436,6 @@ impl Decoder {
                 return Err(DecodeError::Invalid("disable_deblocking_filter_idc"));
             }
             deblocking_idc = idc;
-            disable_deblock = idc == 1;
             if idc != 1 {
                 // FilterOffsetA/B = slice_*_offset_div2 << 1 (spec §8.7.2).
                 let a = r.se()?;
@@ -503,7 +500,6 @@ impl Decoder {
             marking,
             cabac_init_idc,
             slice_qp_delta,
-            disable_deblock,
             deblocking_idc,
             alpha_offset: alpha_off,
             beta_offset: beta_off,
@@ -614,6 +610,11 @@ impl Decoder {
                     start_mb,
                     poc_curr,
                 )?;
+                for idx in start_mb..pos {
+                    st.mb_deblock_idc[idx] = u8::try_from(header.deblocking_idc).unwrap_or(0);
+                    st.mb_alpha_off[idx] = header.alpha_offset;
+                    st.mb_beta_off[idx] = header.beta_offset;
+                }
                 cur_pic.mb_decoded = cur_pic
                     .mb_decoded
                     .saturating_add(u32::try_from(pos - start_mb).unwrap_or(0));
@@ -624,7 +625,7 @@ impl Decoder {
                     // remain in this NAL. (Checked only near the end of
                     // the RBSP so the scan stays O(1) per MB.)
                     if mb_idx > start_mb
-                        && state.skip_run_left == 0
+                        && state.skip_run_left <= 0
                         && r.bits_left() <= 64
                         && r.at_trailing_only()
                     {
@@ -652,6 +653,9 @@ impl Decoder {
                         true,
                     )?;
                     st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
+                    st.mb_deblock_idc[mb_idx] = u8::try_from(header.deblocking_idc).unwrap_or(0);
+                    st.mb_alpha_off[mb_idx] = header.alpha_offset;
+                    st.mb_beta_off[mb_idx] = header.beta_offset;
                     mb_idx += 1;
                 }
                 cur_pic.mb_decoded = cur_pic
@@ -741,18 +745,16 @@ impl Decoder {
         // Deblock a clone for output/DPB: intra prediction uses the raw
         // (pre-filter) samples, motion compensation uses filtered refs.
         let mut filtered = cur.pic.clone();
-        if !hdr.disable_deblock {
-            crate::mb::deblock_picture(
-                &mut filtered,
-                &st,
-                hdr.alpha_offset,
-                hdr.beta_offset,
-                pps.chroma_qp_offset,
-                pps.second_chroma_qp_offset,
-                hdr.kind == SliceKind::B,
-                hdr.deblocking_idc == 0,
-            );
-        }
+        // Per-slice deblocking control lives in MbState (mb_deblock_idc +
+        // offsets recorded per MB at decode time); edges whose Q slice
+        // disables filtering are skipped inside deblock_range.
+        crate::mb::deblock_picture(
+            &mut filtered,
+            &st,
+            pps.chroma_qp_offset,
+            pps.second_chroma_qp_offset,
+            hdr.kind == SliceKind::B,
+        );
         let frame = crop_frame(&filtered, &sps);
         // DPB insertion.
         let is_ref = hdr.nal_ref_idc != 0;
@@ -894,6 +896,12 @@ impl Decoder {
                         if i != last_idx {
                             p.used_for_ref = false;
                         }
+                    }
+                    // The current picture is renumbered to frame_num 0
+                    // for all subsequent PicNum computations (spec
+                    // §8.2.5.4 MMCO 5 semantics).
+                    if let Some(last) = self.dpb.last_mut() {
+                        last.frame_num = 0;
                     }
                 }
                 // Mark the current picture as long-term with idx arg1;

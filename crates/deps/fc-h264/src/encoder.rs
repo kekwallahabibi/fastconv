@@ -257,6 +257,7 @@ impl Encoder {
         let mut out: Vec<u8> = Vec::new();
         if is_idr {
             let mut w = BitWriter::new();
+            w.reserve_bound(1024);
             SeqParams::write_encoder_sps(
                 &mut w,
                 src.coded_w,
@@ -270,6 +271,7 @@ impl Encoder {
             }
             push_nal(&mut out, 0x67, &w.into_bytes());
             let mut w = BitWriter::new();
+            w.reserve_bound(1024);
             PicParams::write_encoder_pps(&mut w);
             w.rbsp_trailing();
             if w.failed() {
@@ -291,6 +293,15 @@ impl Encoder {
         let sps_dummy = encoder_sps_stub(src.coded_w, src.coded_h);
         let pps_dummy = encoder_pps_stub();
         let mut w = BitWriter::new();
+        // Reserve the whole slice packet bound once (CAVLC output is
+        // well under 1 byte/sample plus emulation-prevention overhead).
+        w.reserve_bound(
+            src.coded_w
+                .saturating_mul(src.coded_h)
+                .saturating_mul(4)
+                .saturating_div(3)
+                .saturating_add(8192),
+        );
         write_slice_header(
             &mut w,
             self.frame_num,
