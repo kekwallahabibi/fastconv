@@ -10,9 +10,10 @@ use fc_jxl_dec::api::{
     Event, JxlBitstreamInput, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions,
     JxlOutputBuffer, JxlPixelFormat,
 };
+use std::error::Error;
 
 #[test]
-fn gradient_vardct_decodes_matching_libjxl() {
+fn gradient_vardct_decodes_matching_libjxl() -> Result<(), Box<dyn Error>> {
     let bytes = include_bytes!("fixtures/gradient-320x240-vardct.jxl");
     let mut dec = JxlDecoder::new(JxlDecoderOptions::default());
     let mut input: &[u8] = bytes;
@@ -27,12 +28,13 @@ fn gradient_vardct_decodes_matching_libjxl() {
                     color_data_format: Some(JxlDataFormat::U8 { bit_depth: 8 }),
                     extra_channel_format: vec![],
                 };
-                dec.set_pixel_format(fmt).expect("set pixel format");
+                dec.set_pixel_format(fmt)
+                    .map_err(|e| format!("set pixel format: {e:?}"))?;
                 buffers = Some([JxlOutputBuffer::new(&mut out, 240, 320 * 3)]);
             }
             Ok(Event::Complete) => break,
             Ok(_) => {}
-            Err(e) => panic!("decode failed: {e:?}"),
+            Err(e) => return Err(format!("decode failed: {e:?}").into()),
         }
     }
 
@@ -71,4 +73,5 @@ fn gradient_vardct_decodes_matching_libjxl() {
         right_r_mean > 200,
         "right-group red mean {right_r_mean}, want > 200 (djxl: 229)"
     );
+    Ok(())
 }
