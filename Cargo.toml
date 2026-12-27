@@ -33,6 +33,7 @@ members = [
     "crates/deps/fc-audio-demux",
     "crates/deps/fc-containr",
     "crates/deps/fc-jxl-dec",
+    "crates/deps/fc-h265",
     "xtask",
 ]
 
@@ -69,6 +70,7 @@ fc-jxl-dec = { path = "crates/deps/fc-jxl-dec" }
 heifer = { version = "0.10.2", default-features = false }
 fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
 fc-mp3 = { path = "crates/deps/fc-mp3" }
+fc-h265 = { path = "crates/deps/fc-h265" }
 # JPEG XL decode is the in-tree `fc-jxl-dec` crate (see workspace deps above).
 # `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
 # LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
@@ -124,6 +126,8 @@ opt-level = 3
 [profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-enc]
+opt-level = 3
+[profile.release-mobile.package.fc-h265]
 opt-level = 3
 [profile.release-mobile.package.fc-png]
 opt-level = 3
@@ -251,6 +255,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-jxl-dec]
+opt-level = 3
+
+[profile.dev.package.fc-h265]
 opt-level = 3
 
 [profile.dev.package.jxl-encoder]

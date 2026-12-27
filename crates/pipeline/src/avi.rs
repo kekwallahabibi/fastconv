@@ -510,7 +510,8 @@ pub(crate) fn demux_avi(path: &Path) -> Result<DemuxedMedia, PipelineError> {
                     };
                     let (canonical, sync) = crate::video_container::video_packet_from_annex_b(
                         &mut proxy, data, keyframe,
-                    );
+                    )
+                    .map_err(|reason| avi_error(path, reason))?;
                     streams[number].config = proxy.config;
                     (canonical, sync)
                 } else {
@@ -1062,8 +1063,8 @@ mod tests {
 
     fn hevc_config() -> Vec<u8> {
         crate::video_bitstream::extract_hvcc_from_annex_b(&[
-            0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0, 0, 1, 0x44, 0x01,
-            0xC0,
+            0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0, 0, 1, 0x44, 0x01, 0xC0,
         ])
         .unwrap_or_default()
     }

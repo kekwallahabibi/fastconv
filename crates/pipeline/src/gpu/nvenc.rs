@@ -1498,9 +1498,9 @@ mod enabled {
             }
         }
 
-        fn to_sample_and_keyframe(self, data: &[u8]) -> (Vec<u8>, bool) {
+        fn to_sample_and_keyframe(self, data: &[u8]) -> Result<(Vec<u8>, bool), String> {
             match self {
-                Self::H264 => annex_b_to_avcc_with_keyframe(data),
+                Self::H264 => Ok(annex_b_to_avcc_with_keyframe(data)),
                 Self::Hevc => annex_b_to_hvcc_with_keyframe(data),
             }
         }
@@ -2223,7 +2223,9 @@ mod enabled {
             free_inputs.push_back(finished_in_slot);
             free_bitstreams.push_back(bs_slot);
 
-            let (payload, keyframe) = codec.to_sample_and_keyframe(bitstream_scratch);
+            let (payload, keyframe) = codec
+                .to_sample_and_keyframe(bitstream_scratch)
+                .map_err(video_error)?;
             if track.config.is_empty()
                 && keyframe
                 && let Some(config) = codec.extract_config(bitstream_scratch)

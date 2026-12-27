@@ -68,7 +68,7 @@ pub fn mux_annex_b_hevc_to_heic(
     let mut picture_nals: Vec<&[u8]> = Vec::new();
     let mut has_vcl = false;
 
-    for nal in split_annex_b_nals(annex_b) {
+    for nal in fc_h265::nal::annex_b_nalus(annex_b) {
         let (Some(&hdr0), true) = (nal.first(), nal.len() >= 2) else {
             return Err(HeicMuxError::InvalidNal(
                 "HEVC NAL shorter than 2-byte header",
@@ -102,16 +102,15 @@ pub fn mux_annex_b_hevc_to_heic(
         return Err(HeicMuxError::MissingNal("VCL/IDR"));
     }
 
-    let sps_info = parse_sps_config(first_sps)?;
-    let hvcc_payload = build_hvcc_payload(&sps_info, &vps_nals, &sps_nals, &pps_nals)?;
+    let sps_header = parse_heic_sps_header(first_sps)?;
+    let hvcc_payload =
+        fc_h265::hvcc::build_hvcc_config(&sps_header, &vps_nals, &sps_nals, &pps_nals)
+            .map_err(heic_hvcc_error)?;
 
     // Each picture NAL is prefixed by its 4-byte length inside `mdat`. Computing
     // the length first lets us size the final container once and stream NALs
     // straight into it instead of assembling (and copying) an intermediate mdat.
-    let mdat_len = picture_nals.iter().try_fold(0_usize, |acc, nal| {
-        acc.checked_add(4).and_then(|n| n.checked_add(nal.len()))
-    });
-    let mdat_len = mdat_len.ok_or(HeicMuxError::SizeOverflow("mdat payload"))?;
+    let mdat_len = heic_mdat_len(&picture_nals)?;
     let mdat_len_u32 =
         u32::try_from(mdat_len).map_err(|_| HeicMuxError::SizeOverflow("mdat payload"))?;
 
@@ -179,269 +178,41 @@ pub fn mux_annex_b_hevc_to_heic(
     Ok(output)
 }
 
-fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0_usize;
-    while i + 2 < data.len() {
-        if data.get(i..i + 4) == Some(&[0, 0, 0, 1]) {
-            starts.push((i, i + 4));
-            i += 4;
-        } else if data.get(i..i + 3) == Some(&[0, 0, 1]) {
-            starts.push((i, i + 3));
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-
-    let mut nals = Vec::with_capacity(starts.len());
-    for (idx, &(_, nal_start)) in starts.iter().enumerate() {
-        let nal_end = starts
-            .get(idx + 1)
-            .map_or(data.len(), |&(next_code_start, _)| next_code_start);
-        if let Some(slice) = data.get(nal_start..nal_end)
-            && !slice.is_empty()
-        {
-            nals.push(slice);
-        }
-    }
-    nals
-}
-
-struct SpsConfig {
-    general_profile_space_tier_idc: u8,
-    general_profile_compatibility_flags: [u8; 4],
-    general_constraint_indicator_flags: [u8; 6],
-    general_level_idc: u8,
-    max_sub_layers_minus1: u8,
-    temporal_id_nested: u8,
-    chroma_format_idc: u8,
-    bit_depth_luma_minus8: u8,
-    bit_depth_chroma_minus8: u8,
-}
-
-fn parse_sps_config(sps_nal: &[u8]) -> Result<SpsConfig, HeicMuxError> {
-    let payload = sps_nal.get(2..).ok_or(HeicMuxError::InvalidSps(
-        "SPS shorter than 2-byte NAL header",
-    ))?;
-    let rbsp = unescape_rbsp(payload);
-    let mut reader = BitReader::new(&rbsp);
-
-    let _vps_id = reader.read_bits(4)?;
-    let max_sub_layers_minus1 = u8::try_from(reader.read_bits(3)?)
-        .map_err(|_| HeicMuxError::InvalidSps("max_sub_layers_minus1 overflow"))?;
-    let temporal_id_nested = u8::try_from(reader.read_bits(1)?)
-        .map_err(|_| HeicMuxError::InvalidSps("temporal_id_nested overflow"))?;
-
-    let general_profile_space_tier_idc = u8::try_from(reader.read_bits(8)?)
-        .map_err(|_| HeicMuxError::InvalidSps("profile byte overflow"))?;
-    let mut general_profile_compatibility_flags = [0_u8; 4];
-    for slot in &mut general_profile_compatibility_flags {
-        *slot = u8::try_from(reader.read_bits(8)?)
-            .map_err(|_| HeicMuxError::InvalidSps("compatibility flags overflow"))?;
-    }
-    let mut general_constraint_indicator_flags = [0_u8; 6];
-    for slot in &mut general_constraint_indicator_flags {
-        *slot = u8::try_from(reader.read_bits(8)?)
-            .map_err(|_| HeicMuxError::InvalidSps("constraint flags overflow"))?;
-    }
-    let general_level_idc = u8::try_from(reader.read_bits(8)?)
-        .map_err(|_| HeicMuxError::InvalidSps("level idc overflow"))?;
-
-    if max_sub_layers_minus1 > 0 {
-        let mut sub_layer_flags = [(false, false); 8];
-        let Some(active_flags) = sub_layer_flags.get_mut(..usize::from(max_sub_layers_minus1))
-        else {
-            return Err(HeicMuxError::InvalidSps(
-                "max_sub_layers_minus1 out of bounds",
-            ));
-        };
-        for (profile_present, level_present) in active_flags.iter_mut() {
-            *profile_present = reader.read_bits(1)? != 0;
-            *level_present = reader.read_bits(1)? != 0;
-        }
-        for _ in max_sub_layers_minus1..8 {
-            let _ = reader.read_bits(2)?;
-        }
-        for &(profile_present, level_present) in active_flags.iter() {
-            if profile_present {
-                reader.skip_bits(88)?;
-            }
-            if level_present {
-                reader.skip_bits(8)?;
-            }
-        }
-    }
-
-    let _sps_id = reader.read_ue()?;
-    let chroma_format_u32 = reader.read_ue()?;
-    let chroma_format_idc = u8::try_from(chroma_format_u32)
-        .map_err(|_| HeicMuxError::InvalidSps("chroma_format_idc"))?;
-    if chroma_format_idc > 3 {
+/// Parses the SPS header `fc-h265` must supply for `hvcC` generation and
+/// applies the HEIF-side range checks (chroma <= 3, 8..=15-bit depths).
+fn parse_heic_sps_header(sps_nal: &[u8]) -> Result<fc_h265::ps::SpsHeader, HeicMuxError> {
+    let rbsp = fc_h265::nal::rbsp_from_nal(sps_nal)
+        .map_err(|err| HeicMuxError::InvalidSps(err.reason()))?;
+    let header = fc_h265::ps::parse_sps_header(&rbsp)
+        .map_err(|err| HeicMuxError::InvalidSps(err.reason()))?;
+    if header.chroma_format_idc > 3 {
         return Err(HeicMuxError::InvalidSps("chroma_format_idc out of 0..=3"));
     }
-    if chroma_format_idc == 3 {
-        let _separate_colour_plane = reader.read_bits(1)?;
-    }
-
-    let _pic_width = reader.read_ue()?;
-    let _pic_height = reader.read_ue()?;
-    let conformance_window = reader.read_bits(1)?;
-    if conformance_window != 0 {
-        for _ in 0..4 {
-            let _ = reader.read_ue()?;
-        }
-    }
-
-    let bit_depth_luma_minus8 = u8::try_from(reader.read_ue()?)
-        .map_err(|_| HeicMuxError::InvalidSps("bit_depth_luma_minus8"))?;
-    let bit_depth_chroma_minus8 = u8::try_from(reader.read_ue()?)
-        .map_err(|_| HeicMuxError::InvalidSps("bit_depth_chroma_minus8"))?;
-    if bit_depth_luma_minus8 > 7 || bit_depth_chroma_minus8 > 7 {
+    if header.bit_depth_luma_minus8 > 7 || header.bit_depth_chroma_minus8 > 7 {
         return Err(HeicMuxError::InvalidSps("bit depth out of 8..=15 range"));
     }
-
-    Ok(SpsConfig {
-        general_profile_space_tier_idc,
-        general_profile_compatibility_flags,
-        general_constraint_indicator_flags,
-        general_level_idc,
-        max_sub_layers_minus1,
-        temporal_id_nested,
-        chroma_format_idc,
-        bit_depth_luma_minus8,
-        bit_depth_chroma_minus8,
-    })
+    Ok(header)
 }
 
-fn unescape_rbsp(nal_payload: &[u8]) -> Vec<u8> {
-    let mut rbsp = Vec::with_capacity(nal_payload.len());
-    let mut zeros = 0_usize;
-    for &byte in nal_payload {
-        if zeros == 2 && byte == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        rbsp.push(byte);
-        if byte == 0x00 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-    }
-    rbsp
+/// Payload size of the `mdat` box for length-prefixed picture NALs
+/// (box header excluded — callers add it where the box size is needed).
+fn heic_mdat_len(picture_nals: &[&[u8]]) -> Result<usize, HeicMuxError> {
+    picture_nals
+        .iter()
+        .try_fold(0_usize, |acc, nal| {
+            acc.checked_add(4)
+                .and_then(|total| total.checked_add(nal.len()))
+        })
+        .ok_or(HeicMuxError::SizeOverflow("mdat payload"))
 }
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    const fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
+/// Maps `fc-h265` `hvcC` generation failures onto the mux error enum:
+/// size overflows stay size errors, everything else is an invalid SPS.
+fn heic_hvcc_error(err: fc_h265::Error) -> HeicMuxError {
+    match err {
+        fc_h265::Error::Overflow(reason) => HeicMuxError::SizeOverflow(reason),
+        other => HeicMuxError::InvalidSps(other.reason()),
     }
-
-    fn read_bits(&mut self, count: u32) -> Result<u32, HeicMuxError> {
-        let mut value = 0_u32;
-        for _ in 0..count {
-            let byte_idx = self.bit_pos / 8;
-            let bit_in_byte = 7 - (self.bit_pos % 8);
-            let byte = *self
-                .data
-                .get(byte_idx)
-                .ok_or(HeicMuxError::InvalidSps("unexpected end of SPS RBSP"))?;
-            value = (value << 1) | u32::from((byte >> bit_in_byte) & 1);
-            self.bit_pos += 1;
-        }
-        Ok(value)
-    }
-
-    fn skip_bits(&mut self, count: usize) -> Result<(), HeicMuxError> {
-        let total_bits = self.data.len().saturating_mul(8);
-        let next = self
-            .bit_pos
-            .checked_add(count)
-            .ok_or(HeicMuxError::InvalidSps("bit offset overflow"))?;
-        if next > total_bits {
-            return Err(HeicMuxError::InvalidSps("unexpected end of SPS RBSP"));
-        }
-        self.bit_pos = next;
-        Ok(())
-    }
-
-    fn read_ue(&mut self) -> Result<u32, HeicMuxError> {
-        let mut leading_zeros = 0_u32;
-        while self.read_bits(1)? == 0 {
-            leading_zeros += 1;
-            if leading_zeros > 31 {
-                return Err(HeicMuxError::InvalidSps("Exp-Golomb code exceeds 31 bits"));
-            }
-        }
-        if leading_zeros == 0 {
-            return Ok(0);
-        }
-        let suffix = self.read_bits(leading_zeros)?;
-        let base = 1_u32
-            .checked_shl(leading_zeros)
-            .and_then(|v| v.checked_sub(1))
-            .ok_or(HeicMuxError::InvalidSps("Exp-Golomb shift overflow"))?;
-        base.checked_add(suffix)
-            .ok_or(HeicMuxError::InvalidSps("Exp-Golomb value overflow"))
-    }
-}
-
-fn build_hvcc_payload(
-    sps: &SpsConfig,
-    vps_nals: &[&[u8]],
-    sps_nals: &[&[u8]],
-    pps_nals: &[&[u8]],
-) -> Result<Vec<u8>, HeicMuxError> {
-    let mut out = Vec::with_capacity(128);
-    // configurationVersion = 1 (ISO/IEC 14496-15 §8.3.3.1.2)
-    out.push(1);
-    out.push(sps.general_profile_space_tier_idc);
-    out.extend_from_slice(&sps.general_profile_compatibility_flags);
-    out.extend_from_slice(&sps.general_constraint_indicator_flags);
-    out.push(sps.general_level_idc);
-    // reserved(4)=1111 | min_spatial_segmentation_idc(12)=0
-    out.extend_from_slice(&0xF000_u16.to_be_bytes());
-    // reserved(6)=111111 | parallelismType(2)=0
-    out.push(0xFC);
-    // reserved(6)=111111 | chromaFormat(2)
-    out.push(0xFC | (sps.chroma_format_idc & 0x03));
-    // reserved(5)=11111 | bitDepthLumaMinus8(3)
-    out.push(0xF8 | (sps.bit_depth_luma_minus8 & 0x07));
-    // reserved(5)=11111 | bitDepthChromaMinus8(3)
-    out.push(0xF8 | (sps.bit_depth_chroma_minus8 & 0x07));
-    // avgFrameRate(16)=0
-    out.extend_from_slice(&0_u16.to_be_bytes());
-    // constantFrameRate(2)=0 | numTemporalLayers(3) | temporalIdNested(1) | lengthSizeMinusOne(2)=3
-    let num_temporal_layers = (sps.max_sub_layers_minus1.saturating_add(1)) & 0x07;
-    let packed_flags = (num_temporal_layers << 3) | ((sps.temporal_id_nested & 1) << 2) | 3;
-    out.push(packed_flags);
-    // numOfArrays = 3 (VPS, SPS, PPS)
-    out.push(3);
-
-    for (nal_type, nals) in [
-        (NAL_VPS, vps_nals),
-        (NAL_SPS, sps_nals),
-        (NAL_PPS, pps_nals),
-    ] {
-        // array_completeness(1)=1 | reserved(1)=0 | NAL_unit_type(6)
-        out.push(0x80 | (nal_type & 0x3F));
-        let count_u16 =
-            u16::try_from(nals.len()).map_err(|_| HeicMuxError::SizeOverflow("hvcC NAL count"))?;
-        out.extend_from_slice(&count_u16.to_be_bytes());
-        for nal in nals {
-            let nal_len_u16 = u16::try_from(nal.len())
-                .map_err(|_| HeicMuxError::SizeOverflow("hvcC parameter NAL length"))?;
-            out.extend_from_slice(&nal_len_u16.to_be_bytes());
-            out.extend_from_slice(nal);
-        }
-    }
-
-    Ok(out)
 }
 
 fn build_ftyp_box() -> Result<Vec<u8>, HeicMuxError> {
@@ -588,7 +359,7 @@ fn wrap_full_box(
     reason = "test helpers are shared across feature-gated test modules in granular mobile profiles"
 )]
 mod tests {
-    use super::{HeicColorInfo, HeicMuxError, mux_annex_b_hevc_to_heic, split_annex_b_nals};
+    use super::{HeicColorInfo, HeicMuxError, mux_annex_b_hevc_to_heic};
 
     // Minimal valid HEVC Main Profile 8-bit 4:2:0 Annex-B stream (VPS + SPS + PPS + IDR stub).
     fn sample_hevc_annex_b() -> Vec<u8> {
@@ -618,7 +389,7 @@ mod tests {
     #[test]
     fn muxes_valid_hevc_annex_b_into_well_formed_heic_boxes() -> Result<(), HeicMuxError> {
         let annex_b = sample_hevc_annex_b();
-        assert_eq!(split_annex_b_nals(&annex_b).len(), 4);
+        assert_eq!(fc_h265::nal::annex_b_nalus(&annex_b).len(), 4);
 
         let heic = mux_annex_b_hevc_to_heic(&annex_b, 256, 256, HeicColorInfo::BT601_LIMITED)?;
         assert_eq!(heic.get(4..8), Some(b"ftyp".as_slice()));

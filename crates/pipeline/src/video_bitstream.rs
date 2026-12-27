@@ -211,7 +211,8 @@ impl LengthPrefixedConfig {
     }
 
     pub(crate) fn hvcc(config: &[u8]) -> Result<Self, String> {
-        let (length_size, params) = hvcc_param_sets(config)?;
+        let (length_size, params) =
+            fc_h265::hvcc::hvcc_param_sets(config).map_err(|err| err.to_string())?;
         Ok(Self {
             length_size,
             params,
@@ -522,142 +523,41 @@ fn h264_vui_color(bits: &mut BitReader<'_>) -> Option<BitstreamColor> {
 
 // ---- HEVC ----------------------------------------------------------------
 
-fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>), String> {
-    let length_size = usize::from(*hvcc.get(21).ok_or("truncated hvcC header")? & 3)
-        .checked_add(1)
-        .ok_or("hvcC length size overflow")?;
-    let arrays = usize::from(*hvcc.get(22).ok_or("truncated hvcC array count")?);
-    let mut idx = 23_usize;
-    let mut sets = Vec::new();
-    for _ in 0..arrays {
-        let kind = *hvcc.get(idx).ok_or("truncated hvcC array header")? & 0x3F;
-        let count = usize::from(
-            be_u16(hvcc.get(idx + 1..).ok_or("truncated hvcC array count")?)
-                .ok_or("truncated hvcC array count")?,
-        );
-        idx = idx.checked_add(3).ok_or("hvcC offset overflow")?;
-        for _ in 0..count {
-            let len = usize::from(
-                be_u16(hvcc.get(idx..).ok_or("truncated hvcC NALU length")?)
-                    .ok_or("truncated hvcC NALU length")?,
-            );
-            idx = idx.checked_add(2).ok_or("hvcC offset overflow")?;
-            let end = idx.checked_add(len).ok_or("hvcC NALU overflow")?;
-            let nal = hvcc.get(idx..end).ok_or("truncated hvcC NALU")?;
-            if matches!(kind, 32..=34) {
-                sets.push(nal.to_vec());
-            }
-            idx = end;
-        }
-    }
-    Ok((length_size, sets))
-}
-
 pub(crate) fn hvcc_to_annex_b(
     hvcc_config: &[u8],
     hvcc_sample: &[u8],
     prepend_param_sets: bool,
 ) -> Result<Vec<u8>, String> {
-    let (length_size, params) = hvcc_param_sets(hvcc_config)?;
-    let sample_nalus = length_prefixed_nalus(hvcc_sample, length_size)?;
-    let mut out = Vec::with_capacity(hvcc_sample.len() + params.len() * 8);
-    if prepend_param_sets {
-        let present: Vec<u8> = sample_nalus
-            .iter()
-            .filter_map(|n| hevc_nalu_type(n))
-            .collect();
-        for nalu in &params {
-            let kind = hevc_nalu_type(nalu);
-            if matches!(kind, Some(32..=34)) && !present.contains(&kind.unwrap_or(0)) {
-                push_annex_b(&mut out, nalu);
-            }
-        }
-    }
-    for nalu in sample_nalus {
-        push_annex_b(&mut out, nalu);
-    }
-    Ok(out)
+    fc_h265::hvcc::hvcc_to_annex_b(hvcc_config, hvcc_sample, prepend_param_sets)
+        .map_err(|err| err.to_string())
 }
 
-pub(crate) fn annex_b_to_hvcc(annex_b: &[u8]) -> Vec<u8> {
-    annex_b_to_hvcc_with_keyframe(annex_b).0
+pub(crate) fn annex_b_to_hvcc(annex_b: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(annex_b_to_hvcc_with_keyframe(annex_b)?.0)
 }
 
 /// Converts an Annex-B HEVC access unit to length-prefixed HVCC and reports
 /// whether it contains an IRAP slice (NALU types 16..=21) in a single pass.
-pub(crate) fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> (Vec<u8>, bool) {
-    let mut out = Vec::with_capacity(annex_b.len() + 16);
-    let mut keyframe = false;
-    for nalu in annex_b_nalus(annex_b) {
-        let kind = hevc_nalu_type(nalu);
-        if matches!(kind, Some(16..=21)) {
-            keyframe = true;
-        }
-        if kind == Some(35) {
-            continue;
-        }
-        let Ok(len) = u32::try_from(nalu.len()) else {
-            continue;
-        };
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(nalu);
-    }
-    (out, keyframe)
+/// Allocation failure is an error, never an empty sample.
+pub(crate) fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    fc_h265::hvcc::annex_b_to_hvcc_with_keyframe(annex_b).map_err(|err| err.to_string())
 }
 
 pub(crate) fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
-    let mut vps = Vec::new();
-    let mut sps = Vec::new();
-    let mut pps = Vec::new();
-    for nalu in annex_b_nalus(annex_b) {
-        match hevc_nalu_type(nalu) {
-            Some(32) => vps.push(nalu.to_vec()),
-            Some(33) => sps.push(nalu.to_vec()),
-            Some(34) => pps.push(nalu.to_vec()),
-            _ => {}
-        }
-    }
-    if sps.is_empty() || pps.is_empty() {
-        return None;
-    }
-    let first_sps = sps.first()?;
-    // The two-byte NAL header is not part of the RBSP. The first RBSP byte
-    // holds sps_video_parameter_set_id / max_sub_layers / nesting flag;
-    // profile_tier_level follows it and ends with general_level_idc.
-    let rbsp = strip_emulation_prevention(first_sps.get(2..).unwrap_or(&[]));
-    let mut profile_tier_level = [0_u8; 12];
-    if let Some(bytes) = rbsp.get(1..) {
-        let copied = bytes.len().min(profile_tier_level.len());
-        profile_tier_level[..copied].copy_from_slice(&bytes[..copied]);
-    }
-    let mut out = Vec::with_capacity(23 + vps.len() * 8 + sps.len() * 8 + pps.len() * 8);
-    out.push(1);
-    out.extend_from_slice(&profile_tier_level);
-    out.extend_from_slice(&[0xF0, 0x00, 0xFC, 0xFC, 0xF8, 0xF8, 0x00, 0x00, 0x03, 3]);
-    for (kind, sets) in [(32_u8, &vps), (33, &sps), (34, &pps)] {
-        let count = u16::try_from(sets.len()).ok()?;
-        out.push(kind);
-        out.extend_from_slice(&count.to_be_bytes());
-        for nalu in sets {
-            let len = u16::try_from(nalu.len()).ok()?;
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(nalu);
-        }
-    }
-    Some(out)
+    fc_h265::hvcc::extract_hvcc_from_annex_b(annex_b)
 }
 
 /// Colour metadata from the first HEVC SPS VUI. `None` means the source did
-/// not signal colour range or matrix.
-#[cfg(feature = "video-cpu-h265-dec")]
+/// not signal colour range or matrix. Parameter-set parsing lives in
+/// `fc-h265`, so this works in builds without the pixel decoder too.
 pub(crate) fn hevc_color_from_annex_b(data: &[u8]) -> Option<BitstreamColor> {
     let sps = annex_b_nalus(data)
         .into_iter()
         .find(|nalu| hevc_nalu_type(nalu) == Some(33))?;
-    let rbsp = strip_emulation_prevention(sps.get(2..)?);
-    let parsed = rusty_h265::ps::parse_sps(&rbsp).ok()?;
+    let rbsp = fc_h265::nal::strip_emulation_prevention(sps.get(2..)?).ok()?;
+    let parsed = fc_h265::ps::parse_sps(&rbsp).ok()?;
     let vui = parsed.vui?;
-    // `rusty_h265::ps::Vui` leaves `matrix_coeffs` at 0 when colour_description
+    // `fc_h265::ps::Vui` leaves `matrix_coeffs` at 0 when colour_description
     // is absent; preserve `video_full_range_flag` even without a matrix.
     if vui.matrix_coeffs == 0 && !vui.video_full_range_flag {
         return None;
@@ -666,11 +566,6 @@ pub(crate) fn hevc_color_from_annex_b(data: &[u8]) -> Option<BitstreamColor> {
         matrix: (vui.matrix_coeffs != 0).then_some(vui.matrix_coeffs),
         full_range: vui.video_full_range_flag,
     })
-}
-
-#[cfg(not(feature = "video-cpu-h265-dec"))]
-pub(crate) fn hevc_color_from_annex_b(_data: &[u8]) -> Option<BitstreamColor> {
-    None
 }
 
 #[allow(
@@ -696,58 +591,8 @@ pub(crate) fn hevc_dimensions_from_annex_b(data: &[u8]) -> Option<(u16, u16)> {
     let sps = annex_b_nalus(data)
         .into_iter()
         .find(|nalu| hevc_nalu_type(nalu) == Some(33))?;
-    let rbsp = strip_emulation_prevention(sps.get(2..)?);
-    let mut bits = BitReader::new(&rbsp);
-    let _vps_id = bits.read(4)?;
-    let max_sub_layers_minus1 = bits.read(3)?;
-    let _nesting = bits.read(1)?;
-    // profile_tier_level: profile_space/tier/profile_idc, 32 compatibility
-    // flags, 48 constraint bits and the level byte.
-    let _profile = bits.read(8)?;
-    let _compat = bits.read(32)?;
-    let _constraints_high = bits.read(32)?;
-    let _constraints_low = bits.read(16)?;
-    let _level = bits.read(8)?;
-    // ITU-T H.265 §7.3.3 profile_tier_level(1, maxNumSubLayersMinus1): all
-    // presence flags come first, then the reserved bits, then one pass over
-    // the sublayers for their profile and level payloads in sublayer order.
-    let mut sub_layers = Vec::with_capacity(usize::try_from(max_sub_layers_minus1).unwrap_or(0));
-    for _ in 0..max_sub_layers_minus1 {
-        sub_layers.push((bits.read(1)?, bits.read(1)?));
-    }
-    if max_sub_layers_minus1 > 0 {
-        for _ in max_sub_layers_minus1..8 {
-            let _reserved = bits.read(2)?;
-        }
-    }
-    for (sub_layer_profile_present_flag, sub_layer_level_present_flag) in &sub_layers {
-        if *sub_layer_profile_present_flag == 1 {
-            let _sub_profile = bits.read(8)?;
-            let _sub_compat = bits.read(32)?;
-            let _sub_constraints_high = bits.read(32)?;
-            let _sub_constraints_low = bits.read(16)?;
-        }
-        if *sub_layer_level_present_flag == 1 {
-            let _sub_level_idc = bits.read(8)?;
-        }
-    }
-    let _sps_id = bits.ue()?;
-    let chroma_format = bits.ue()?;
-    if chroma_format == 3 {
-        let _separate_colour_plane = bits.read(1)?;
-    }
-    let width = bits.ue()?;
-    let height = bits.ue()?;
-    let sub_width = u32::from(matches!(chroma_format, 1 | 2)) + 1;
-    let sub_height = u32::from(chroma_format == 1) + 1;
-    let mut crop = [0_u32; 4];
-    if bits.read(1)? == 1 {
-        for value in &mut crop {
-            *value = bits.ue()?;
-        }
-    }
-    let width = width.checked_sub(crop[0].checked_add(crop[1])?.checked_mul(sub_width)?)?;
-    let height = height.checked_sub(crop[2].checked_add(crop[3])?.checked_mul(sub_height)?)?;
+    let rbsp = fc_h265::nal::strip_emulation_prevention(sps.get(2..)?).ok()?;
+    let (width, height) = fc_h265::ps::sps_output_dimensions(&rbsp).ok()?;
     u16::try_from(width).ok().zip(u16::try_from(height).ok())
 }
 
@@ -2167,7 +2012,10 @@ mod tests {
     fn hevc_annex_b() -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&[0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
-        out.extend_from_slice(&[0, 0, 1, 0x42, 0x01, 0x01, 0x01]);
+        out.extend_from_slice(&[
+            0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x78,
+        ]);
         out.extend_from_slice(&[0, 0, 1, 0x44, 0x01, 0xC0]);
         out.extend_from_slice(&[0, 0, 1, 0x26, 0x01, 0x02]);
         out
@@ -2178,10 +2026,10 @@ mod tests {
         let annex_b = hevc_annex_b();
         assert!(is_hevc_keyframe_annex_b(&annex_b));
         let config = extract_hvcc_from_annex_b(&annex_b).ok_or("hvcC")?;
-        assert_eq!(config.len(), 49);
+        assert_eq!(config.len(), 60);
         assert_eq!(config[21] & 3, 3);
         assert_eq!(config[22], 3);
-        let hvcc_sample = annex_b_to_hvcc(&annex_b);
+        let hvcc_sample = annex_b_to_hvcc(&annex_b)?;
         let out = hvcc_to_annex_b(&config, &hvcc_sample, false)?;
         assert!(out.ends_with(&[0, 0, 0, 1, 0x26, 0x01, 0x02]));
         assert!(extract_hvcc_from_annex_b(&[0, 0, 1, 0x26, 0x01]).is_none());

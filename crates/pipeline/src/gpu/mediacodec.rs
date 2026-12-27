@@ -1137,7 +1137,7 @@ impl MediaCodecPacketAssembler {
         let keyframe_hint = flags & BUFFER_FLAG_KEY_FRAME != 0;
         let (sample, bitstream_keyframe) = match self.codec {
             VideoCodec::H264 => annex_b_to_avcc_with_keyframe(data),
-            VideoCodec::Hevc => annex_b_to_hvcc_with_keyframe(data),
+            VideoCodec::Hevc => annex_b_to_hvcc_with_keyframe(data).map_err(pack_error)?,
             VideoCodec::Av1 => (data.to_vec(), is_av1_keyframe(data)),
             _ => (data.to_vec(), false),
         };
@@ -2129,8 +2129,9 @@ mod tests {
 
     fn hevc_key_annex_b() -> Vec<u8> {
         vec![
-            0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0, 0, 1, 0x44, 0x01,
-            0xC0, 0, 0, 1, 0x26, 0x01, 0x02,
+            0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0, 0, 1, 0x44, 0x01, 0xC0, 0, 0, 1,
+            0x26, 0x01, 0x02,
         ]
     }
 

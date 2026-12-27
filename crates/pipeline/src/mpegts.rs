@@ -826,9 +826,10 @@ pub(crate) fn demux_ts(path: &Path) -> Result<DemuxedMedia, PipelineError> {
                  dts: Option<u64>,
                  media: &mut ContainerMedia,
                  tracks: &HashMap<u16, usize>,
-                 path: &Path| {
+                 path: &Path|
+     -> Result<(), PipelineError> {
         let Some(&track) = tracks.get(&pid) else {
-            return;
+            return Ok(());
         };
         let codec = media.tracks[track].codec;
         let pts_us = from_90k(pts.unwrap_or(0));
@@ -870,7 +871,7 @@ pub(crate) fn demux_ts(path: &Path) -> Result<DemuxedMedia, PipelineError> {
                 let canonical = if codec == VideoCodec::H264 {
                     annex_b_to_avcc(&data)
                 } else {
-                    annex_b_to_hvcc(&data)
+                    annex_b_to_hvcc(&data).map_err(|reason| ts_error(path, reason))?
                 };
                 push(media, track, pts_us, dts_us, canonical, keyframe);
             }
@@ -937,10 +938,9 @@ pub(crate) fn demux_ts(path: &Path) -> Result<DemuxedMedia, PipelineError> {
                     frame_pts = frame_pts.saturating_add(step);
                 }
             }
-            _ => {
-                let _ = path;
-            }
+            _ => {}
         }
+        Ok(())
     };
     for packet in &packets {
         let Some(parsed) = parse_ts_packet(packet) else {
@@ -982,7 +982,7 @@ pub(crate) fn demux_ts(path: &Path) -> Result<DemuxedMedia, PipelineError> {
                 &mut media,
                 &pid_to_track,
                 path,
-            );
+            )?;
         }
         let Some(PesPayload {
             data,
@@ -1020,7 +1020,7 @@ pub(crate) fn demux_ts(path: &Path) -> Result<DemuxedMedia, PipelineError> {
     let mut ordered: Vec<PendingPes> = pending;
     ordered.sort_by_key(|(pid, _, _, _)| *pid);
     for (pid, data, pts, dts) in ordered {
-        flush(pid, data, pts, dts, &mut media, &pid_to_track, path);
+        flush(pid, data, pts, dts, &mut media, &pid_to_track, path)?;
     }
     fix_durations(&mut media);
     Ok(media)
@@ -1614,8 +1614,8 @@ mod tests {
 
     fn hevc_config() -> Vec<u8> {
         crate::video_bitstream::extract_hvcc_from_annex_b(&[
-            0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0, 0, 1, 0x44, 0x01,
-            0xC0,
+            0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0, 0, 1, 0x44, 0x01, 0xC0,
         ])
         .unwrap_or_default()
     }
