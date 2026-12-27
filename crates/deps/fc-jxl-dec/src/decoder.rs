@@ -873,9 +873,6 @@ impl JxlDecoder {
                 size_hint: frame_end - self.codestream.len(),
             }));
         }
-        let payload_owned: Vec<u8> = self.codestream[payload_start..frame_end].to_vec();
-        let sections = section_slices(&toc, &header, &payload_owned)?;
-
         let is_visible = header.is_visible();
         let has_more = !header.is_last;
 
@@ -899,6 +896,9 @@ impl JxlDecoder {
                 },
             }));
         }
+
+        let payload_owned: Vec<u8> = self.codestream[payload_start..frame_end].to_vec();
+        let sections = section_slices(&toc, &header, &payload_owned)?;
 
         // LF frames feed later frames; decode and stash.
         if header.frame_type == FrameType::Lf {
