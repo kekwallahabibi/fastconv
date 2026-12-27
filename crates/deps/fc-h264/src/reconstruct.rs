@@ -475,7 +475,10 @@ pub(crate) fn dequant4(levels: &[i32; 16], qp: i32, scaling: &[u8; 16]) -> [i32;
     for i in 0..16 {
         let v = (i64::from(levels[i]) * i64::from(level_scale4(qp, i)) * i64::from(scaling[i]))
             << shift;
-        out[i] = i32::try_from((v + 32) >> 6).unwrap_or(0);
+        // Clamp magnitude so downstream inverse-transform additions
+        // cannot overflow on malformed levels (valid levels are far
+        // below 2^27).
+        out[i] = i32::try_from(((v + 32) >> 6).clamp(-(1_i64 << 27), 1_i64 << 27)).unwrap_or(0);
     }
     out
 }
@@ -487,7 +490,7 @@ pub(crate) fn dequant8(levels: &[i32; 64], qp: i32, scaling: &[u8; 64]) -> [i32;
     for i in 0..64 {
         let v = (i64::from(levels[i]) * i64::from(level_scale8(qp, i)) * i64::from(scaling[i]))
             << shift;
-        out[i] = i32::try_from((v + 32) >> 6).unwrap_or(0);
+        out[i] = i32::try_from(((v + 32) >> 6).clamp(-(1_i64 << 27), 1_i64 << 27)).unwrap_or(0);
     }
     out
 }
@@ -520,8 +523,8 @@ pub(crate) fn add_residual4_to_pic(
     }
 }
 
-/// Scaling-list selection indices.
+/// Scaling-list selection indices (Table 7-2 order).
 pub(crate) fn scaling_list4_index(intra: bool, comp: usize) -> usize {
-    // Transmission order: [I_Y, P_Y, I_Cb, P_Cb, I_Cr, P_Cr].
-    comp * 2 + usize::from(!intra)
+    // [I_Y, I_Cb, I_Cr, P_Y, P_Cb, P_Cr]; comp: 0=Y, 1=Cb, 2=Cr.
+    comp + if intra { 0 } else { 3 }
 }

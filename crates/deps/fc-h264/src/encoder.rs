@@ -166,6 +166,28 @@ impl Encoder {
         if planes.width != self.cfg.width || planes.height != self.cfg.height {
             return Err(EncodeError::InvalidGeometry);
         }
+        // YuvPlanes fields are public: re-validate lengths/strides here
+        // (mirroring YuvPlanes::new) so a directly constructed value
+        // cannot reach copy_planes with short buffers and panic.
+        {
+            let (w, h) = (planes.width, planes.height);
+            let (cw, ch) = (w / 2, h / 2);
+            let need_y = planes
+                .stride_y
+                .checked_mul(h.saturating_sub(1))
+                .and_then(|v| v.checked_add(w));
+            let need_c = planes
+                .stride_c
+                .checked_mul(ch.saturating_sub(1))
+                .and_then(|v| v.checked_add(cw));
+            let valid = planes.stride_y >= w
+                && planes.stride_c >= cw
+                && need_y.is_some_and(|n| planes.y.len() >= n)
+                && need_c.is_some_and(|n| planes.u.len() >= n && planes.v.len() >= n);
+            if !valid {
+                return Err(EncodeError::InvalidGeometry);
+            }
+        }
         // Materialise coded-size source planes.
         let (sw, _sh) = (self.cfg.width, self.cfg.height);
         let mut src = Picture::new(sw.div_ceil(16) * 16, self.cfg.height.div_ceil(16) * 16)
@@ -175,8 +197,9 @@ impl Encoder {
         // Rate control: adjust QP from previous frame size.
         let mut qp = if self.cfg.bitrate > 0 {
             if self.prev_frame_bits > 0 {
-                let target =
-                    (f64::from(self.cfg.bitrate) / f64::from(self.cfg.framerate.max(1.0))) / 8.0;
+                // Bits per frame (bitrate is bps; framerate was validated
+                // finite and positive in new() whenever bitrate > 0).
+                let target = f64::from(self.cfg.bitrate) / f64::from(self.cfg.framerate);
                 #[allow(
                     clippy::cast_precision_loss,
                     reason = "prev_frame_bits is bounded by coded picture size (far below 2^52), so the f64 conversion is exact"
@@ -201,8 +224,9 @@ impl Encoder {
         let out = self.encode_picture(&src, is_idr)?;
         self.prev_frame_bits = (out.len() as u64) * 8;
         if is_idr {
-            self.since_idr = 0;
-            self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
+            // The IDR picture itself counts toward the GOP size.
+            self.since_idr = 1;
+            self.idr_pic_id = self.idr_pic_id.wrapping_add(1) & 0xffff;
         } else {
             self.since_idr = self.since_idr.saturating_add(1);
         }
@@ -241,10 +265,16 @@ impl Encoder {
                 self.cfg.height,
             );
             w.rbsp_trailing();
+            if w.failed() {
+                return Err(EncodeError::OutOfMemory);
+            }
             push_nal(&mut out, 0x67, &w.into_bytes());
             let mut w = BitWriter::new();
             PicParams::write_encoder_pps(&mut w);
             w.rbsp_trailing();
+            if w.failed() {
+                return Err(EncodeError::OutOfMemory);
+            }
             push_nal(&mut out, 0x68, &w.into_bytes());
         }
         let qp = if cfg.bitrate > 0 {
@@ -293,6 +323,9 @@ impl Encoder {
             }
         }
         w.rbsp_trailing();
+        if w.failed() {
+            return Err(EncodeError::OutOfMemory);
+        }
         let header = if is_idr { 0x65 } else { 0x41 };
         push_nal(&mut out, header, &w.into_bytes());
         // Keep reconstruction as next reference (post-processed by caller
@@ -1215,7 +1248,7 @@ fn simulate_mb(
                 }
             }
             let coeff = forward_transform4(&resid);
-            let levels = quantize4(&coeff, qp, &scaling.list4[1]);
+            let levels = quantize4(&coeff, qp, &scaling.list4[scaling_list4_index(false, 0)]);
             out.luma_levels[i] = levels;
             let idx = st
                 .block4_index(
@@ -1234,7 +1267,11 @@ fn simulate_mb(
                     pb[y * 4 + x] = pred.luma[(by * 4 + y) * 16 + bx * 4 + x];
                 }
             }
-            let mut deq = crate::reconstruct::dequant4(&levels, qp, &scaling.list4[1]);
+            let mut deq = crate::reconstruct::dequant4(
+                &levels,
+                qp,
+                &scaling.list4[scaling_list4_index(false, 0)],
+            );
             crate::reconstruct::add_residual4_to_pic(
                 recon,
                 x0 + bx * 4,

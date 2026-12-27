@@ -890,10 +890,20 @@ pub(crate) fn decode_video_track(
             for (index, packet) in ordered.iter().enumerate() {
                 let annex_b = avcc_to_annex_b(&track.config, &packet.data, true)
                     .map_err(|reason| decode_error(path, reason))?;
-                let frame = decoder
+                let mut completed: Vec<H264YuvFrame> = Vec::new();
+                if let Some(frame) = decoder
                     .decode(&annex_b)
-                    .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?;
-                if let Some(frame) = frame {
+                    .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+                {
+                    completed.push(frame);
+                }
+                while let Some(frame) = decoder
+                    .decode(&[])
+                    .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+                {
+                    completed.push(frame);
+                }
+                for frame in completed {
                     let yuv = h264_frame(frame, packet.pts, packet.duration);
                     if needs_reorder {
                         reorder.push(yuv);
@@ -902,6 +912,18 @@ pub(crate) fn decode_video_track(
                     } else {
                         frames.push(yuv);
                     }
+                }
+            }
+            while let Some(frame) = decoder
+                .decode(&[])
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                let (pts, duration) = ordered.last().map_or((0, 0), |p| (p.pts, p.duration));
+                let yuv = h264_frame(frame, pts, duration);
+                if needs_reorder {
+                    reorder.push(yuv);
+                } else {
+                    frames.push(yuv);
                 }
             }
             if needs_reorder {
@@ -1865,6 +1887,13 @@ mod streaming {
         ) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let mut decoder = H264Decoder::new();
+        // Charge coded-picture/state allocations against the streaming
+        // budget before allocation (coded geometry can exceed the
+        // display size via cropping; ~16 B/sample covers planes,
+        // macroblock state and amortised reference storage).
+        decoder.set_max_coded_samples(
+            usize::try_from(super::STREAMING_VIDEO_MEMORY_CAP_BYTES / 16).unwrap_or(usize::MAX),
+        );
         let needs_reorder = has_b_frame_reordering(ordered);
         let future_mins = if needs_reorder {
             super::suffix_min_pts(ordered)
@@ -1873,19 +1902,47 @@ mod streaming {
         };
         let mut reorder: Vec<(H264YuvFrame, i64, u64)> =
             Vec::with_capacity(if needs_reorder { 16 } else { 0 });
+        let mut last_stamp: Option<(i64, u64)> = None;
         for (index, packet) in ordered.iter().enumerate() {
             let annex_b = avcc_to_annex_b(&track.config, &packet.data, true)
                 .map_err(|reason| decode_error(path, reason))?;
-            let frame = decoder
+            // Drain every completed picture from this access unit (the
+            // decoder queues any extras for later calls).
+            let mut frames: Vec<H264YuvFrame> = Vec::new();
+            if let Some(frame) = decoder
                 .decode(&annex_b)
-                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?;
-            if let Some(frame) = frame {
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                frames.push(frame);
+            }
+            while let Some(frame) = decoder
+                .decode(&[])
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                frames.push(frame);
+            }
+            last_stamp = Some((packet.pts, packet.duration));
+            for frame in frames {
                 if needs_reorder {
                     reorder.push((frame, packet.pts, packet.duration));
                     let future_min = future_mins.get(index + 1).copied();
                     drain_ready_stream_h264_reorder(path, &mut reorder, future_min, on_frame)?;
                 } else {
                     emit_h264_frame(path, &frame, packet.pts, packet.duration, on_frame)?;
+                }
+            }
+        }
+        // End-of-stream drain: queued pictures still belong to the last
+        // access unit's timestamp.
+        if let Some((pts, duration)) = last_stamp {
+            while let Some(frame) = decoder
+                .decode(&[])
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                if needs_reorder {
+                    reorder.push((frame, pts, duration));
+                } else {
+                    emit_h264_frame(path, &frame, pts, duration, on_frame)?;
                 }
             }
         }

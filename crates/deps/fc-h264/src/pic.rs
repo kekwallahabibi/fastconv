@@ -31,6 +31,10 @@ pub(crate) struct Picture {
     /// direct mapping).
     pub ref_pocs_l0: Vec<i32>,
     pub ref_pocs_l1: Vec<i32>,
+    /// Per-4x4-block reference POCs from each coding slice's own list
+    /// (temporal-direct identity; see `MbState::ref0_pic`).
+    pub ref_poc_blk_l0: Vec<i32>,
+    pub ref_poc_blk_l1: Vec<i32>,
 }
 
 impl Picture {
@@ -76,6 +80,8 @@ impl Picture {
             mb_is_intra: Vec::new(),
             ref_pocs_l0: Vec::new(),
             ref_pocs_l1: Vec::new(),
+            ref_poc_blk_l0: Vec::new(),
+            ref_poc_blk_l1: Vec::new(),
         })
     }
 
@@ -184,8 +190,10 @@ impl PocState {
                 .saturating_mul(abs_frame_num.saturating_sub(1))
                 .saturating_sub(expected_delta)
         };
+        // delta_pic_order_always_zero_flag infers the deltas to zero; the
+        // expected POC itself still comes from the reference cycle.
         let poc_i64 = if delta_always_zero {
-            0
+            expected_poc
         } else if !is_ref && cycle.is_empty() {
             expected_poc
                 .saturating_add(i64::from(offset_non_ref))

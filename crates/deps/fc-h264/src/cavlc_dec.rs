@@ -228,8 +228,11 @@ pub(crate) fn decode_block(
     for &level in &levels[1..total as usize] {
         if zeros_remaining > 0 {
             let run = decode_run(r, zeros_remaining)?;
-            zeros_remaining = zeros_remaining.saturating_sub(run);
-            scan_pos = scan_pos.saturating_sub(1 + run as usize);
+            if run > zeros_remaining || (run as usize) + 1 > scan_pos {
+                return Err(DecodeError::Invalid("coefficient run"));
+            }
+            zeros_remaining -= run;
+            scan_pos -= 1 + run as usize;
         } else {
             scan_pos = scan_pos.saturating_sub(1);
         }
@@ -400,6 +403,7 @@ fn fill_partition_mv(
                     st.ref_l0[idx] = i8::try_from(ref_idx).unwrap_or(-1);
                 }
                 List::L1 => {
+                    st.coded4_l1[idx] = true;
                     st.mv_l1[idx] = mv;
                     st.ref_l1[idx] = i8::try_from(ref_idx).unwrap_or(-1);
                 }
@@ -690,7 +694,9 @@ pub(crate) fn decode_mb_cavlc(
             }
         }
         st.mb_qp[mb_idx] = 0;
-        state.qscale = 0;
+        // NOTE: the running QP predictor is preserved across I_PCM (the
+        // zero above is only this MB's deblocking QP); the next MB's
+        // mb_qp_delta derives from the pre-PCM running QP.
         let w4v = st.w4();
         for i in 0..16 {
             st.nz_luma4[((mb_y).cast_unsigned() as usize * 4 + i / 4) * w4v
@@ -700,7 +706,7 @@ pub(crate) fn decode_mb_cavlc(
         st.nz_chroma_dc_u[mb_idx] = 4;
         st.nz_chroma_dc_v[mb_idx] = 4;
         for i in 0..8 {
-            st.nz_chroma_ac[mb_idx * 8 + i] = 8;
+            st.nz_chroma_ac[mb_idx * 8 + i] = 16;
         }
         st.cbp_luma[mb_idx] = 15;
         st.cbp_chroma[mb_idx] = 2;
@@ -937,9 +943,9 @@ pub(crate) fn decode_mb_cavlc(
         }
         transform8_allowed = pps.transform_8x8 && sps.direct_8x8_inference;
     }
-    if is_intra && shape == MbShape::IntraNxN {
-        transform8_mb = st_flag_transform8(st, mb_idx);
-    }
+    // The parsed IntraNxN transform_size_8x8_flag (read with the modes
+    // above) is kept; st_flag_transform8 only reports stale picture state
+    // from a previous picture at this index before it is stored below.
     // CBP + QP.
     let (cbp_luma, cbp_chroma) = if shape == MbShape::Intra16 {
         (cbp_from_type & 15, cbp_from_type >> 4)
@@ -1029,10 +1035,6 @@ pub(crate) fn decode_mb_cavlc(
         st.mark_mb_coded(mb_x, mb_y);
     }
     Ok(())
-}
-
-fn st_flag_transform8(st: &MbState, mb_idx: usize) -> bool {
-    st.transform8[mb_idx]
 }
 
 #[allow(
@@ -1375,6 +1377,7 @@ pub(crate) fn decode_direct_partition(
             let by = mb_y * 4 + yy;
             let idx = st.w4() * (by).cast_unsigned() as usize + (bx).cast_unsigned() as usize;
             st.coded4[idx] = true;
+            st.coded4_l1[idx] = true;
             if let Some((mv0_base, ref0, mv1_base, ref1, direct_zero)) = spatial_derived {
                 let cz = !direct_zero && col_zero_flag(ctx, dpb, mb_x, mb_y, xx, yy);
                 let mv0 = if cz && ref0 == 0 { (0, 0) } else { mv0_base };
@@ -1538,9 +1541,19 @@ fn temporal_direct_block(
         col.ref_l1[blk]
     };
     let _ = col_refs;
-    let old_poc = col_pocs
-        .get((old_ref.max(0)).cast_unsigned() as usize)
-        .copied();
+    // Per-block POC recorded against the coding slice's own reference
+    // list; fall back to the picture-level list only for pictures whose
+    // block vectors were never populated (encoder-side stubs).
+    let blk_poc = if col.ref_l0.get(blk).copied().unwrap_or(-1) >= 0 {
+        col.ref_poc_blk_l0.get(blk).copied()
+    } else {
+        col.ref_poc_blk_l1.get(blk).copied()
+    };
+    let old_poc = blk_poc.or_else(|| {
+        col_pocs
+            .get((old_ref.max(0)).cast_unsigned() as usize)
+            .copied()
+    });
     let ref0 = old_poc
         .and_then(|p| ctx.refs0.iter().position(|e| e.poc == p))
         .unwrap_or(0);
@@ -1862,8 +1875,11 @@ pub(crate) fn reconstruct_mb_cavlc(
         for i in 0..16_usize {
             let (bx, by) = (i % 4, i / 4);
             let mut deq = dequant4(&luma_levels[i], qp, &scaling.list4[0]);
-            deq[0] = i32::try_from(((i64::from(had[i]) * i64::from(qmul)) + 128) >> 8)
-                .unwrap_or(if had[i] < 0 { i32::MIN } else { i32::MAX });
+            deq[0] = i32::try_from(
+                (((i64::from(had[i]) * i64::from(qmul)) + 128) >> 8)
+                    .clamp(-(1_i64 << 27), 1_i64 << 27),
+            )
+            .unwrap_or(0);
             let mut block_pred = [0_u8; 16];
             for y in 0..4_usize {
                 for x in 0..4_usize {
@@ -2051,8 +2067,7 @@ fn reconstruct_chroma(
         let aa = a + b;
         let bb = c - d;
         let cc = c + d;
-        let clamp_i32 =
-            |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
+        let clamp_i32 = |v: i64| i32::try_from(v.clamp(-(1_i64 << 27), 1_i64 << 27)).unwrap_or(0);
         let dc_out = [
             clamp_i32(((aa + cc) * qmul) >> 7),
             clamp_i32(((e + bb) * qmul) >> 7),

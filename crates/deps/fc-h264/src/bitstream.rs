@@ -159,6 +159,9 @@ pub(crate) struct BitWriter {
     zeros: u32,
     cur: u8,
     cur_bits: u32,
+    /// Latched allocation failure: writes become no-ops and the caller
+    /// must check `failed()` (or the empty `into_bytes`) before use.
+    oom: bool,
 }
 
 #[cfg(feature = "encoder")]
@@ -168,11 +171,22 @@ impl BitWriter {
     }
 
     fn push_byte_raw(&mut self, byte: u8) {
+        if self.oom {
+            return;
+        }
         // Emulation prevention: after two zero bytes, a byte <= 0x03 would
         // look like a start code / forbidden sequence; insert 0x03 before it.
         if self.zeros >= 2 && byte <= 0x03 {
+            if self.buf.try_reserve_exact(1).is_err() {
+                self.oom = true;
+                return;
+            }
             self.buf.push(0x03);
             self.zeros = 0;
+        }
+        if self.buf.try_reserve_exact(1).is_err() {
+            self.oom = true;
+            return;
         }
         self.buf.push(byte);
         if byte == 0 {
@@ -180,6 +194,11 @@ impl BitWriter {
         } else {
             self.zeros = 0;
         }
+    }
+
+    /// Whether any buffer growth failed while writing.
+    pub(crate) fn failed(&self) -> bool {
+        self.oom
     }
 
     pub(crate) fn write_bit(&mut self, bit: u32) {
@@ -231,16 +250,17 @@ impl BitWriter {
     }
 
     pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.buf
+        if self.oom { Vec::new() } else { self.buf }
     }
 }
 
 /// Strip emulation-prevention bytes from a NAL payload (after the header
-/// byte), returning the RBSP. Allocation is fallible-bounded by the caller
-/// through the input slice length (already capped upstream).
+/// byte), returning the RBSP with fallible allocation (R-MEM-02).
 #[cfg(feature = "decoder")]
-pub(crate) fn rbsp_from_nal(payload_after_header: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload_after_header.len());
+pub(crate) fn rbsp_from_nal(payload_after_header: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(payload_after_header.len())
+        .map_err(|_| DecodeError::Invalid("allocation"))?;
     let mut zeros = 0_u32;
     for &byte in payload_after_header {
         if zeros >= 2 && byte == 0x03 {
@@ -254,7 +274,7 @@ pub(crate) fn rbsp_from_nal(payload_after_header: &[u8]) -> Vec<u8> {
             0
         };
     }
-    out
+    Ok(out)
 }
 
 /// One Annex-B NAL unit view (header byte plus payload).
@@ -270,8 +290,11 @@ pub(crate) struct Nal<'a> {
 /// zeros (they are dropped: payload ends right before the 0x000001 prefix,
 /// which matches how encoders frame units).
 #[cfg(feature = "decoder")]
-pub(crate) fn split_annex_b(data: &[u8]) -> Vec<Nal<'_>> {
+pub(crate) fn split_annex_b(data: &[u8]) -> Result<Vec<Nal<'_>>, DecodeError> {
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_code_pos, header_pos)
+    starts
+        .try_reserve_exact(data.len() / 3 + 1)
+        .map_err(|_| DecodeError::Invalid("allocation"))?;
     let mut i = 0_usize;
     while i + 2 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
@@ -282,7 +305,9 @@ pub(crate) fn split_annex_b(data: &[u8]) -> Vec<Nal<'_>> {
         }
     }
     // Include the 4-byte form naturally: 00 00 00 01 matches at the second 00.
-    let mut nals = Vec::with_capacity(starts.len());
+    let mut nals: Vec<Nal<'_>> = Vec::new();
+    nals.try_reserve_exact(starts.len())
+        .map_err(|_| DecodeError::Invalid("allocation"))?;
     for (idx, &(_, header_pos)) in starts.iter().enumerate() {
         if header_pos >= data.len() {
             continue;
@@ -303,7 +328,7 @@ pub(crate) fn split_annex_b(data: &[u8]) -> Vec<Nal<'_>> {
             payload: &data[header_pos + 1..trimmed_end],
         });
     }
-    nals
+    Ok(nals)
 }
 
 /// Append a NAL unit (header + payload-with-emulation-prevention already

@@ -541,6 +541,7 @@ fn set_partition_mv_ref(
                     st.ref_l0[idx] = i8::try_from(ref_idx).unwrap_or(-1);
                 }
                 List::L1 => {
+                    st.coded4_l1[idx] = true;
                     st.mv_l1[idx] = mv;
                     st.mvd_abs_l1[idx] = mvd_abs;
                     st.ref_l1[idx] = i8::try_from(ref_idx).unwrap_or(-1);
@@ -1064,7 +1065,7 @@ fn decode_mb_cabac(
         // I_PCM state (spec §7.4.5): QPY = 0 and full non-zero counts/CBP
         // for neighbour derivation.
         st.mb_qp[mb_idx] = 0;
-        state.qscale = 0;
+        // Running QP predictor preserved across I_PCM (see CAVLC path).
         let w4v = st.w4();
         for i in 0..16 {
             st.nz_luma4[((mb_y).cast_unsigned() as usize * 4 + i / 4) * w4v
@@ -1074,7 +1075,7 @@ fn decode_mb_cabac(
         st.nz_chroma_dc_u[mb_idx] = 4;
         st.nz_chroma_dc_v[mb_idx] = 4;
         for i in 0..8 {
-            st.nz_chroma_ac[mb_idx * 8 + i] = 8;
+            st.nz_chroma_ac[mb_idx * 8 + i] = 16;
         }
         st.cbp_luma[mb_idx] = 15;
         st.cbp_chroma[mb_idx] = 2;
@@ -1245,6 +1246,7 @@ fn decode_mb_cabac(
                                 let idx = st.w4() * (mb_y * 4 + yy).cast_unsigned() as usize
                                     + (mb_x * 4 + xx).cast_unsigned() as usize;
                                 st.coded4[idx] = true;
+                                st.coded4_l1[idx] = true;
                             }
                         }
                     }
@@ -1607,7 +1609,11 @@ fn amvd_of(
         let Some(idx) = st.block4_index(gx, gy) else {
             return (0, 0);
         };
-        if !st.coded4[idx] {
+        let coded = match list {
+            List::L0 => st.coded4[idx],
+            List::L1 => st.coded4_l1[idx],
+        };
+        if !coded {
             return (0, 0);
         }
         match list {

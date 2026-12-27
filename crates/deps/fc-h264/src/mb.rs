@@ -154,6 +154,23 @@ pub(crate) struct MbState {
     /// not-yet-decoded partition (e.g. the top-right quadrant while predicting
     /// the bottom-left) is unavailable even though its slice matches.
     pub coded4: Vec<bool>,
+    /// L1 counterpart of `coded4`: the bitstream completes the L0 pass
+    /// before L1, so L0-coded blocks must not read as L1-coded when their
+    /// L1 motion vectors have not been decoded yet.
+    pub coded4_l1: Vec<bool>,
+    /// `constrained_intra_pred_flag` of the picture being decoded:
+    /// inter-coded neighbours are then unavailable for intra prediction.
+    pub constrained_intra: bool,
+}
+
+/// Fallible fixed-size allocation (R-MEM-02) for state arrays sized from
+/// untrusted SPS geometry.
+fn fallible_vec<T: Clone>(elem: T, n: usize) -> Result<Vec<T>, DecodeError> {
+    let mut v: Vec<T> = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| DecodeError::Invalid("allocation"))?;
+    v.resize(n, elem);
+    Ok(v)
 }
 
 impl MbState {
@@ -167,34 +184,36 @@ impl MbState {
         let mut st = Self {
             mb_w,
             mb_h,
-            mb_qp: vec![0; nmb],
-            mb_is_intra: vec![false; nmb],
-            mb_intra4x4: vec![false; nmb],
-            mb_type: vec![0; nmb],
-            mb_slice: vec![u32::MAX; nmb],
-            intra4: vec![-1; n4],
-            intra16: vec![-1; nmb],
-            chroma_mode: vec![-1; nmb],
-            transform8: vec![false; nmb],
-            nz_luma4: vec![0; n4],
-            nz_luma_dc: vec![0; nmb],
-            nz_luma_ac: vec![0; nmb.saturating_mul(16)],
-            nz_chroma_ac: vec![0; nmb.saturating_mul(8)],
-            nz_chroma_dc_u: vec![0; nmb],
-            nz_chroma_dc_v: vec![0; nmb],
-            mv_l0: vec![(0, 0); n4],
-            mv_l1: vec![(0, 0); n4],
-            ref_l0: vec![-1; n4],
-            ref_l1: vec![-1; n4],
-            ref0_pic: vec![NO_REF_PIC; n4],
-            ref1_pic: vec![NO_REF_PIC; n4],
-            cbp_luma: vec![0; nmb],
-            cbp_chroma: vec![0; nmb],
-            mb_skipped: vec![false; nmb],
-            mb_direct: vec![false; nmb],
-            mvd_abs_l0: vec![(0, 0); n4],
-            mvd_abs_l1: vec![(0, 0); n4],
-            coded4: vec![false; n4],
+            mb_qp: fallible_vec(0, nmb)?,
+            mb_is_intra: fallible_vec(false, nmb)?,
+            mb_intra4x4: fallible_vec(false, nmb)?,
+            mb_type: fallible_vec(0, nmb)?,
+            mb_slice: fallible_vec(u32::MAX, nmb)?,
+            intra4: fallible_vec(-1, n4)?,
+            intra16: fallible_vec(-1, nmb)?,
+            chroma_mode: fallible_vec(-1, nmb)?,
+            transform8: fallible_vec(false, nmb)?,
+            nz_luma4: fallible_vec(0, n4)?,
+            nz_luma_dc: fallible_vec(0, nmb)?,
+            nz_luma_ac: fallible_vec(0, nmb.saturating_mul(16))?,
+            nz_chroma_ac: fallible_vec(0, nmb.saturating_mul(8))?,
+            nz_chroma_dc_u: fallible_vec(0, nmb)?,
+            nz_chroma_dc_v: fallible_vec(0, nmb)?,
+            mv_l0: fallible_vec((0, 0), n4)?,
+            mv_l1: fallible_vec((0, 0), n4)?,
+            ref_l0: fallible_vec(-1, n4)?,
+            ref_l1: fallible_vec(-1, n4)?,
+            ref0_pic: fallible_vec(NO_REF_PIC, n4)?,
+            ref1_pic: fallible_vec(NO_REF_PIC, n4)?,
+            cbp_luma: fallible_vec(0, nmb)?,
+            cbp_chroma: fallible_vec(0, nmb)?,
+            mb_skipped: fallible_vec(false, nmb)?,
+            mb_direct: fallible_vec(false, nmb)?,
+            mvd_abs_l0: fallible_vec((0, 0), n4)?,
+            mvd_abs_l1: fallible_vec((0, 0), n4)?,
+            coded4: fallible_vec(false, n4)?,
+            coded4_l1: fallible_vec(false, n4)?,
+            constrained_intra: false,
         };
         st.mb_qp.iter_mut().for_each(|v| *v = 0);
         Ok(st)
@@ -282,6 +301,7 @@ impl MbState {
             for bx in 0..4_i32 {
                 if let Some(idx) = self.block4_index(mb_x * 4 + bx, mb_y * 4 + by) {
                     self.coded4[idx] = true;
+                    self.coded4_l1[idx] = true;
                 }
             }
         }
@@ -785,6 +805,10 @@ pub(crate) fn chroma_qp(qp_y: i32, offset: i32) -> i32 {
 /// of a picture share them in practice; the first slice's values win if
 /// they differ — decoders re-derive per slice, but filtering is a
 /// picture-level process in the reference model).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "spec decoding-process inputs are passed explicitly (picture/state/context/coordinate arguments mirror the H.264 process variables)"
+)]
 pub(crate) fn deblock_picture(
     pic: &mut Picture,
     st: &MbState,
@@ -793,6 +817,7 @@ pub(crate) fn deblock_picture(
     chroma_offset: i32,
     second_chroma_offset: i32,
     is_b: bool,
+    filter_across_slices: bool,
 ) {
     deblock_range(
         pic,
@@ -802,6 +827,7 @@ pub(crate) fn deblock_picture(
         chroma_offset,
         second_chroma_offset,
         is_b,
+        filter_across_slices,
         None,
     );
 }
@@ -899,6 +925,7 @@ pub(crate) fn deblock_range(
     chroma_offset: i32,
     second_chroma_offset: i32,
     is_b: bool,
+    filter_across_slices: bool,
     row_filter: Option<(usize, usize, usize)>,
 ) {
     let (mb_w, mb_h) = (st.mb_w, st.mb_h);
@@ -914,7 +941,7 @@ pub(crate) fn deblock_range(
             // Vertical edges: boundary (if mbx > 0) then internal.
             if mbx > 0 {
                 let p_mb = mby * mb_w + (mbx - 1);
-                if st.mb_slice[p_mb] == st.mb_slice[mb] {
+                if filter_across_slices || st.mb_slice[p_mb] == st.mb_slice[mb] {
                     filter_vertical_luma_mb(
                         pic,
                         st,
@@ -979,7 +1006,7 @@ pub(crate) fn deblock_range(
             // Horizontal edges: boundary (if mby > 0) then internal.
             if mby > 0 {
                 let p_mb = (mby - 1) * mb_w + mbx;
-                if st.mb_slice[p_mb] == st.mb_slice[mb] {
+                if filter_across_slices || st.mb_slice[p_mb] == st.mb_slice[mb] {
                     filter_horizontal_luma_mb(
                         pic,
                         st,
@@ -1425,7 +1452,9 @@ fn sample_available(
         let cur_block = block4_order_index(clx, cly);
         return sample_block < cur_block;
     }
-    true
+    // Constrained intra prediction: inter-coded neighbours (other MBs)
+    // are unavailable even in the same slice.
+    !st.constrained_intra || st.mb_is_intra[mb_idx]
 }
 
 /// Gather neighbours for an `n`x`n` block whose origin (in plane samples)
@@ -1880,10 +1909,13 @@ pub(crate) fn predict_plane(nb: &Neighbours, n: usize, sixteen: bool, out: &mut 
     let _ = (h_raw, v_raw);
     for y in 0..n {
         for x in 0..n {
-            // Spec plane form: Clip1((a + (x+1)·H + (y+1)·V + 16) >> 5).
+            // `a` already carries the −7(H+V) / −3(H+V) centring and +16
+            // neighbour sum, so the sample form is (a + x·H + y·V) >> 5
+            // (identical to the centred (x−7)/(x−3) formulation; a flat
+            // neighbourhood reproduces its constant exactly).
             let xi = i32::try_from(x).unwrap_or(0);
             let yi = i32::try_from(y).unwrap_or(0);
-            let val = (a + (xi + 1) * h + (yi + 1) * v + 16) >> 5;
+            let val = (a + xi * h + yi * v) >> 5;
             out[y * n + x] = u8::try_from(val.clamp(0, 255)).unwrap_or(0);
         }
     }
@@ -2093,9 +2125,19 @@ pub(crate) fn idct8(coeff: &mut [i32; 64], out: &mut [i32; 64]) {
 /// 4x4 Hadamard inverse over raw DC levels (I16 luma DC), returning the
 /// per-block DC values before dequant scaling.
 pub(crate) fn hadamard4_dc(dc: &[i32; 16]) -> [i32; 16] {
-    let mut tmp = [0_i32; 16];
+    // i64 intermediates + output clamp: malformed DC levels near i32
+    // extremes must not overflow the butterfly (valid levels are far
+    // below the clamp).
+    let clamp =
+        |v: i64| -> i32 { i32::try_from(v.clamp(-(1_i64 << 27), 1_i64 << 27)).unwrap_or(0) };
+    let mut tmp = [0_i64; 16];
     for i in 0..4 {
-        let (a, b, c, d) = (dc[4 * i], dc[4 * i + 1], dc[4 * i + 2], dc[4 * i + 3]);
+        let (a, b, c, d) = (
+            i64::from(dc[4 * i]),
+            i64::from(dc[4 * i + 1]),
+            i64::from(dc[4 * i + 2]),
+            i64::from(dc[4 * i + 3]),
+        );
         tmp[4 * i] = a + b + c + d;
         tmp[4 * i + 1] = a + b - c - d;
         tmp[4 * i + 2] = a - b - c + d;
@@ -2104,10 +2146,10 @@ pub(crate) fn hadamard4_dc(dc: &[i32; 16]) -> [i32; 16] {
     let mut out = [0_i32; 16];
     for i in 0..4 {
         let (a, b, c, d) = (tmp[i], tmp[4 + i], tmp[8 + i], tmp[12 + i]);
-        out[i] = a + b + c + d;
-        out[4 + i] = a + b - c - d;
-        out[8 + i] = a - b - c + d;
-        out[12 + i] = a - b + c - d;
+        out[i] = clamp(a + b + c + d);
+        out[4 + i] = clamp(a + b - c - d);
+        out[8 + i] = clamp(a - b - c + d);
+        out[12 + i] = clamp(a - b + c - d);
     }
     out
 }
@@ -2144,7 +2186,11 @@ pub(crate) fn neighbour_mv(
     let Some(idx) = st.block4_index(bx, by) else {
         return ((0, 0), -1);
     };
-    if !st.coded4[idx] {
+    let coded = match list {
+        List::L0 => st.coded4[idx],
+        List::L1 => st.coded4_l1[idx],
+    };
+    if !coded {
         return ((0, 0), -1);
     }
     let (mv, r) = match list {

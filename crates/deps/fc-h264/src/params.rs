@@ -16,8 +16,8 @@ pub(crate) const MAX_MBS: u32 = 8192;
 pub(crate) const MAX_PICTURE_SAMPLES: usize = 1 << 26;
 
 /// Effective (post-prediction) scaling lists, stored in raster order and
-/// indexed in signalling (transmission) order: list4 = [`I_Y`, `P_Y`,
-/// `I_Cb`, `P_Cb`, `I_Cr`, `P_Cr`], list8 = [`I_Y`, `P_Y`]
+/// indexed in signalling (transmission) order: list4 = [`I_Y`, `I_Cb`,
+/// `I_Cr`, `P_Y`, `P_Cb`, `P_Cr`] (spec Table 7-2), list8 = [`I_Y`, `P_Y`]
 /// (spec §7.3.2.1.1.2 / §8.5.9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScalingLists {
@@ -169,14 +169,13 @@ impl SeqParams {
         }
         let mut scaling = ScalingLists::default();
         if seq_scaling_present {
-            // Transmission order: 0=I_Y, 1=P_Y, 2=I_Cb, 3=P_Cb, 4=I_Cr,
-            // 5=P_Cr (4x4), then I_Y/P_Y (8x8). Absent lists fall back per
-            // spec §7.3.2.1.1.2; use-default lists take Table 7-6/7-7.
+            // Transmission order (Table 7-2): 0=I_Y, 1=I_Cb, 2=I_Cr,
+            // 3=P_Y, 4=P_Cb, 5=P_Cr (4x4), then I_Y/P_Y (8x8).
             for idx in 0..6_usize {
                 if r.read_bit()? == 1 {
                     let (scan, use_default) = parse_scaling_list(r, 16)?;
                     scaling.list4[idx] = if use_default {
-                        default4_raster(idx % 2 == 0)
+                        default4_raster(idx < 3)
                     } else {
                         let mut raster = [0_u8; 16];
                         for (i, &v) in scan.iter().enumerate() {
@@ -185,13 +184,13 @@ impl SeqParams {
                         raster
                     };
                 } else {
-                    // Fallback rule A (spec §7.3.2.1.1.2): list 0/1 take the
-                    // Table 7-6 defaults; later lists take the list two
-                    // transmission slots back (the previous same-kind list).
+                    // Fallback rule A (spec §7.3.2.1.2): list 0 takes the
+                    // intra default, list 3 the inter default, every
+                    // other absent list takes the previous list.
                     scaling.list4[idx] = match idx {
                         0 => default4_raster(true),
-                        1 => default4_raster(false),
-                        _ => scaling.list4[idx - 2],
+                        3 => default4_raster(false),
+                        _ => scaling.list4[idx - 1],
                     };
                 }
             }
@@ -456,15 +455,15 @@ impl PicParams {
             if r.read_bit()? == 1 {
                 // pic_scaling_matrix_present_flag: 6 (+2) lists in
                 // transmission order. Absent lists resolve by fallback
-                // rule B against the SPS lists (spec §8.5.9): list 0/3
-                // take the SPS list when SPS scaling is signalled, else
-                // the Table 7-6 default; other lists take the previous
-                // effective list.
+                // rule B against the SPS lists (spec §8.5.9): lists 0/1
+                // take the SPS list when SPS scaling is signalled, list
+                // 3 takes the inter default, other lists take the
+                // previous effective list.
                 for idx in 0..6_usize {
                     if r.read_bit()? == 1 {
                         let (scan, use_default) = parse_scaling_list(r, 16)?;
                         scaling.list4[idx] = if use_default {
-                            default4_raster(idx % 2 == 0)
+                            default4_raster(idx < 3)
                         } else {
                             let mut raster = [0_u8; 16];
                             for (i, &v) in scan.iter().enumerate() {
@@ -473,16 +472,16 @@ impl PicParams {
                             raster
                         };
                     } else {
-                        // Fallback rule B: first two lists take the SPS list
-                        // (or the Table 7-6 default when SPS scaling is
-                        // absent); later lists take the previous effective
-                        // same-kind list.
+                        // Fallback rule B (spec §7.3.2.1.2): lists 0/1 take
+                        // the SPS list when SPS scaling is signalled;
+                        // list 0/3 take the Table 7-6 defaults otherwise;
+                        // later lists take the previous effective list.
                         scaling.list4[idx] = match idx {
                             0 if sps.has_scaling => scaling.list4[0],
                             0 => default4_raster(true),
                             1 if sps.has_scaling => scaling.list4[1],
-                            1 => default4_raster(false),
-                            _ => scaling.list4[idx - 2],
+                            3 => default4_raster(false),
+                            _ => scaling.list4[idx - 1],
                         };
                     }
                 }
