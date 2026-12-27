@@ -2457,6 +2457,7 @@ fn probe_apng_video(
 /// Probes animated and still JPEG XL streams. Frame scanning reads headers
 /// only (`scan_frames_only`), never allocating decoded pixel buffers.
 #[cfg(feature = "img-jxl")]
+#[allow(clippy::too_many_lines)]
 fn probe_jxl_video(
     path: &Path,
     file: File,
@@ -2503,6 +2504,17 @@ fn probe_jxl_video(
     }
     let basic =
         basic.ok_or_else(|| invalid_video(path, "JPEG XL has no basic image information"))?;
+    // Probe and decode must agree on spot-colour support.
+    if basic
+        .extra_channels
+        .iter()
+        .any(|ec| ec.ec_type == fc_jxl_dec::api::ExtraChannel::SpotColor)
+    {
+        return Err(invalid_video(
+            path,
+            "JPEG XL spot-colour channels are not supported",
+        ));
+    }
     let (width, height) = basic.size;
     let width = u32::try_from(width)
         .map_err(|_| invalid_video(path, format!("JPEG XL width {width} is too large")))?;

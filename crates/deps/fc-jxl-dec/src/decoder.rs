@@ -80,6 +80,7 @@ pub struct JxlDecoder {
     frame_start: usize,
     /// Set once a frame with `is_last` has finished decoding/scanning.
     is_last_completed: bool,
+    codestream_base_offset: u64,
     scanned_frames: Vec<VisibleFrameInfo>,
     visible_index: usize,
     // Animation compositing.
@@ -87,7 +88,7 @@ pub struct JxlDecoder {
     reference_slots: [Option<Canvas>; 4],
     pre_ct_slots: [Option<CodedFrame>; 4],
     lf_frame_slots: [Option<CodedFrame>; 3],
-    boxes: Vec<JxlAuxBox>,
+    aux_boxes: Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>,
     lz77_window: Vec<u32>,
     finished: bool,
 }
@@ -97,7 +98,7 @@ struct ContainerState {
     signature_checked: bool,
     /// A box with size32 == 0 extends to EOF; store its type and any carried
     /// partial payload (e.g. the 4-byte `jxlp` index) across input pulls.
-    eof_box: Option<([u8; 4], Vec<u8>)>,
+    eof_box: Option<([u8; 4], Vec<u8>, bool)>,
 }
 
 impl JxlDecoder {
@@ -122,13 +123,14 @@ impl JxlDecoder {
             frame_toc_end: 0,
             frame_start: 0,
             is_last_completed: false,
+            codestream_base_offset: 0,
             scanned_frames: Vec::new(),
             visible_index: 0,
             canvas: None,
             reference_slots: [None, None, None, None],
             pre_ct_slots: [None, None, None, None],
             lf_frame_slots: [None, None, None],
-            boxes: Vec::new(),
+            aux_boxes: Vec::new(),
             lz77_window: Vec::new(),
             finished: false,
         }
@@ -236,13 +238,10 @@ impl JxlDecoder {
 
     #[must_use]
     pub fn aux_boxes(&self, box_type: JxlAuxBoxType) -> &[JxlAuxBox] {
-        // Boxes are stored in request order; filter on the fly is not
-        // possible with the borrowed-slice API, so boxes are partitioned
-        // by caller usage: fastconv only requests none. Return the slice
-        // filtered by type is approximated by storing per-type vectors
-        // only for Exif (the common case is unused here).
-        let _ = box_type;
-        &self.boxes
+        self.aux_boxes
+            .iter()
+            .find(|(t, _)| t.fourcc() == box_type.fourcc())
+            .map_or(&[], |(_, boxes)| boxes.as_slice())
     }
 
     #[must_use]
@@ -272,7 +271,7 @@ impl JxlDecoder {
         }
         let start_len = self.raw_pending.len();
         self.raw_pending
-            .try_reserve_exact(want)
+            .try_reserve(want)
             .map_err(|_| Error::SizeOverflow)?;
         self.raw_pending.resize(start_len + want, 0);
         let mut bufs: [IoSliceMut<'_>; 1] = [IoSliceMut::new(&mut self.raw_pending[start_len..])];
@@ -301,7 +300,7 @@ impl JxlDecoder {
             // May still become a container; wait for enough bytes unless
             // the prefix already rules it out.
             let is_prefix = CONTAINER_SIGNATURE.starts_with(&self.raw_pending[..]);
-            if is_prefix && !self.codestream_complete {
+            if is_prefix && !self.at_codestream_end() {
                 return Ok(false);
             }
             if self.raw_pending.is_empty() {
@@ -346,20 +345,22 @@ impl JxlDecoder {
         // A zero-size box runs to EOF: every subsequent byte belongs to it,
         // regardless of input chunk boundaries.
         if state.eof_box.is_some() {
-            let (box_type, mut carried) = state.eof_box.take().ok_or(Error::InvalidContainer)?;
+            let (box_type, mut carried, mut header_done) =
+                state.eof_box.take().ok_or(Error::InvalidContainer)?;
             let raw = std::mem::take(&mut self.raw_pending);
             feed_eof_box_payload(
                 &mut self.codestream,
                 &self.options,
                 box_type,
                 &mut carried,
+                &mut header_done,
                 &raw,
             )?;
             if self.codestream_complete {
-                finish_eof_box(&self.options, &mut self.boxes, box_type, carried);
+                finish_eof_box(&self.options, &mut self.aux_boxes, box_type, carried)?;
             } else {
                 let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
-                state.eof_box = Some((box_type, carried));
+                state.eof_box = Some((box_type, carried, header_done));
                 state.pos = 0;
             }
             return Ok(());
@@ -367,7 +368,9 @@ impl JxlDecoder {
         loop {
             let remaining = self.raw_pending.len().saturating_sub(state.pos);
             if remaining < 8 {
-                if self.raw_pending.len() >= MAX_BUFFERED_BYTES {
+                if self.codestream.len().saturating_add(self.raw_pending.len())
+                    >= MAX_BUFFERED_BYTES
+                {
                     return Err(Error::LimitExceeded("container box"));
                 }
                 return Ok(());
@@ -384,20 +387,22 @@ impl JxlDecoder {
             if size32 == 0 {
                 // Box payload extends to EOF: open it and keep it open across pulls.
                 let mut carried = Vec::new();
+                let mut header_done = false;
                 let chunk = &self.raw_pending[box_start + 8..];
                 feed_eof_box_payload(
                     &mut self.codestream,
                     &self.options,
                     box_type,
                     &mut carried,
+                    &mut header_done,
                     chunk,
                 )?;
                 self.raw_pending.clear();
                 if self.codestream_complete {
-                    finish_eof_box(&self.options, &mut self.boxes, box_type, carried);
+                    finish_eof_box(&self.options, &mut self.aux_boxes, box_type, carried)?;
                 } else {
                     let state = self.container.as_mut().ok_or(Error::InvalidContainer)?;
-                    state.eof_box = Some((box_type, carried));
+                    state.eof_box = Some((box_type, carried, header_done));
                     state.pos = 0;
                 }
                 return Ok(());
@@ -428,7 +433,9 @@ impl JxlDecoder {
                 .checked_add(payload_len)
                 .ok_or(Error::SizeOverflow)?;
             if remaining < total {
-                if self.raw_pending.len() >= MAX_BUFFERED_BYTES {
+                if self.codestream.len().saturating_add(self.raw_pending.len())
+                    >= MAX_BUFFERED_BYTES
+                {
                     // Buffered at the cap with an incomplete box: pulling
                     // can never progress, so fail instead of spinning on
                     // NeedMoreInput forever.
@@ -466,11 +473,15 @@ impl JxlDecoder {
                             b"jumb" => JxlAuxBoxType::Jumb,
                             other => JxlAuxBoxType::Other(*other),
                         };
-                        self.boxes.push(JxlAuxBox {
-                            box_type: aux_type,
-                            contents: self.raw_pending[payload_start..payload_start + payload_len]
-                                .to_vec(),
-                        });
+                        push_aux_box(
+                            &mut self.aux_boxes,
+                            JxlAuxBox {
+                                box_type: aux_type,
+                                contents: self.raw_pending
+                                    [payload_start..payload_start + payload_len]
+                                    .to_vec(),
+                            },
+                        )?;
                     }
                 }
             }
@@ -506,6 +517,9 @@ impl JxlDecoder {
         match self.stage {
             Stage::Start => {
                 if self.codestream.len() < 2 {
+                    if self.input_cannot_progress() {
+                        return Err(Error::OutOfBounds(1));
+                    }
                     return Ok(Event::NeedMoreInput {
                         size_hint: 2 - self.codestream.len(),
                     });
@@ -516,7 +530,11 @@ impl JxlDecoder {
                         Ok(Event::BasicInfo)
                     }
                     Err(Error::OutOfBounds(missing)) => {
-                        Ok(Event::NeedMoreInput { size_hint: missing })
+                        if self.input_cannot_progress() {
+                            Err(Error::OutOfBounds(missing))
+                        } else {
+                            Ok(Event::NeedMoreInput { size_hint: missing })
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -525,8 +543,14 @@ impl JxlDecoder {
                 // A preview whose header parsed before its payload arrived
                 // must keep skipping on re-entry instead of being decoded.
                 if self.flags & FLAG_SKIP_PENDING_PREVIEW != 0 {
-                    let frame_end = self.frame_toc_end + self.frame_payload_len;
+                    let frame_end = self
+                        .frame_toc_end
+                        .checked_add(self.frame_payload_len)
+                        .ok_or(Error::SizeOverflow)?;
                     if self.codestream.len() < frame_end {
+                        if self.input_cannot_progress() {
+                            return Err(Error::OutOfBounds(1));
+                        }
                         return Ok(Event::NeedMoreInput {
                             size_hint: frame_end - self.codestream.len(),
                         });
@@ -567,6 +591,9 @@ impl JxlDecoder {
                             return Ok(Event::Complete);
                         }
                         Err(Error::OutOfBounds(missing)) => {
+                            if self.input_cannot_progress() {
+                                return Err(Error::OutOfBounds(missing));
+                            }
                             return Ok(Event::NeedMoreInput { size_hint: missing });
                         }
                         Err(e) => return Err(e),
@@ -593,6 +620,9 @@ impl JxlDecoder {
     fn advance_past_frame(&mut self, frame_end: usize) {
         self.frame_start = frame_end;
         if frame_end > MAX_PULL_BYTES {
+            self.codestream_base_offset = self
+                .codestream_base_offset
+                .saturating_add(u64::try_from(frame_end).unwrap_or(u64::MAX));
             self.codestream.drain(..frame_end);
             self.frame_start = 0;
             self.frame_toc_end = 0;
@@ -783,6 +813,9 @@ impl JxlDecoder {
             .checked_add(payload_len)
             .ok_or(Error::SizeOverflow)?;
         if self.codestream.len() < frame_end {
+            if self.input_cannot_progress() {
+                return Err(Error::OutOfBounds(1));
+            }
             self.frame_header = Some(header);
             return Ok(Some(Event::NeedMoreInput {
                 size_hint: frame_end - self.codestream.len(),
@@ -883,6 +916,14 @@ impl JxlDecoder {
         })
     }
 
+    /// True when no future `process` call can make progress: the input is
+    /// exhausted, or the retained buffers sit at the hard cap with a parse
+    /// step still needing bytes that can never be pulled.
+    fn input_cannot_progress(&self) -> bool {
+        self.at_codestream_end()
+            || self.codestream.len().saturating_add(self.raw_pending.len()) >= MAX_BUFFERED_BYTES
+    }
+
     fn at_codestream_end(&self) -> bool {
         if self.codestream_complete {
             return true;
@@ -905,7 +946,9 @@ impl JxlDecoder {
             index: self.visible_index,
             duration_ms,
             duration_ticks: header.duration,
-            file_offset: offset as u64,
+            file_offset: self
+                .codestream_base_offset
+                .saturating_add(u64::try_from(offset).unwrap_or(u64::MAX)),
             is_last: header.is_last,
             is_keyframe: true,
             name: header.name.clone(),
@@ -1128,6 +1171,11 @@ impl JxlDecoder {
                 }
                 encoded_color.push(out);
             } else {
+                if color.len() < 3 {
+                    return Err(Error::InvalidValue(
+                        "XYB colour conversion requires three colour channels",
+                    ));
+                }
                 let mut outs: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                 for c in 0..3 {
                     outs[c] = vec![0.0f32; color[c].len()];
@@ -1142,6 +1190,11 @@ impl JxlDecoder {
                 encoded_color = outs.to_vec();
             }
         } else if header.do_ycbcr {
+            if coded.gray || color.len() < 3 {
+                return Err(Error::InvalidValue(
+                    "YCbCr colour conversion requires three colour channels",
+                ));
+            }
             // VarDCT YCbCr: channels are [Cb, Y, Cr].
             let y = &color[1];
             let cb = &color[0];
@@ -1234,7 +1287,24 @@ impl JxlDecoder {
         let bytes_per_row = buffer.bytes_per_row();
         let stride = buffer.byte_stride();
         let buf = buffer.buf();
-        if num_rows < out_h || bytes_per_row < out_w * format.color_type.samples_per_pixel() {
+        let spp_check = format.color_type.samples_per_pixel();
+        let row_bytes = out_w
+            .checked_mul(spp_check)
+            .ok_or(Error::ApiUsage("output buffer dimensions overflow"))?;
+        if num_rows < out_h || bytes_per_row < row_bytes {
+            return Err(Error::ApiUsage("output buffer too small"));
+        }
+        // The caller-supplied slice must actually cover every row at the
+        // declared stride; otherwise the pixel writes below would panic.
+        let needed_bytes = if out_h == 0 {
+            0
+        } else {
+            (out_h - 1)
+                .checked_mul(stride)
+                .and_then(|last| last.checked_add(row_bytes))
+                .ok_or(Error::ApiUsage("output buffer dimensions overflow"))?
+        };
+        if buf.len() < needed_bytes {
             return Err(Error::ApiUsage("output buffer too small"));
         }
         let spp = format.color_type.samples_per_pixel();
@@ -1292,6 +1362,16 @@ impl JxlDecoder {
                             color::linear_to_srgb(lin[0]),
                             color::linear_to_srgb(lin[1]),
                             color::linear_to_srgb(lin[2]),
+                            rgba[3],
+                        ];
+                    } else if metadata.color_encoding.color_space == ColorSpace::Xyb {
+                        // `xyb_to_encoded` already returned linear samples
+                        // for explicit XYB encodings; applying the (default
+                        // sRGB) transfer function again would double-linearize.
+                        out_vals = [
+                            color::linear_to_srgb(rgba[0]),
+                            color::linear_to_srgb(rgba[1]),
+                            color::linear_to_srgb(rgba[2]),
                             rgba[3],
                         ];
                     } else if is_srgb_encoding(&metadata.color_encoding)
@@ -1446,6 +1526,7 @@ fn feed_eof_box_payload(
     options: &JxlDecoderOptions,
     box_type: [u8; 4],
     carried: &mut Vec<u8>,
+    header_done: &mut bool,
     chunk: &[u8],
 ) -> Result<()> {
     match &box_type {
@@ -1455,18 +1536,23 @@ fn feed_eof_box_payload(
             append_codestream(codestream, chunk)?;
         }
         b"jxlp" => {
+            // The 4-byte sequence header is stripped exactly once; later
+            // chunks are pure codestream payload even when `carried` was
+            // cleared after the header completed.
             let mut consumed = 0;
-            if carried.len() < 4 {
+            if !*header_done {
                 let take = (4 - carried.len()).min(chunk.len());
                 carried
                     .try_reserve_exact(take)
                     .map_err(|_| Error::SizeOverflow)?;
                 carried.extend_from_slice(&chunk[..take]);
                 consumed = take;
+                if carried.len() == 4 {
+                    *header_done = true;
+                    carried.clear();
+                }
             }
-            if carried.len() == 4 {
-                append_codestream(codestream, &carried[4..])?;
-                carried.clear();
+            if *header_done {
                 append_codestream(codestream, &chunk[consumed..])?;
             }
         }
@@ -1493,12 +1579,35 @@ fn feed_eof_box_payload(
     Ok(())
 }
 
+/// Cumulative ceiling for retained auxiliary boxes across all types.
+const MAX_AUX_BOX_BYTES: usize = 64 * 1024 * 1024;
+
+fn push_aux_box(aux_boxes: &mut Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>, bx: JxlAuxBox) -> Result<()> {
+    let total: usize = aux_boxes
+        .iter()
+        .flat_map(|(_, boxes)| boxes.iter())
+        .map(|b| b.contents.len())
+        .fold(0usize, usize::saturating_add);
+    if total.saturating_add(bx.contents.len()) > MAX_AUX_BOX_BYTES {
+        return Err(Error::LimitExceeded("aux boxes"));
+    }
+    if let Some((_, boxes)) = aux_boxes
+        .iter_mut()
+        .find(|(t, _)| t.fourcc() == bx.box_type.fourcc())
+    {
+        boxes.push(bx);
+    } else {
+        aux_boxes.push((bx.box_type, vec![bx]));
+    }
+    Ok(())
+}
+
 fn finish_eof_box(
     options: &JxlDecoderOptions,
-    boxes: &mut Vec<JxlAuxBox>,
+    aux_boxes: &mut Vec<(JxlAuxBoxType, Vec<JxlAuxBox>)>,
     box_type: [u8; 4],
     carried: Vec<u8>,
-) {
+) -> Result<()> {
     if options
         .request_aux_boxes
         .iter()
@@ -1510,13 +1619,16 @@ fn finish_eof_box(
             b"jumb" => JxlAuxBoxType::Jumb,
             other => JxlAuxBoxType::Other(*other),
         };
-        boxes.push(JxlAuxBox {
-            box_type: aux_type,
-            contents: carried,
-        });
+        push_aux_box(
+            aux_boxes,
+            JxlAuxBox {
+                box_type: aux_type,
+                contents: carried,
+            },
+        )?;
     }
+    Ok(())
 }
-
 #[allow(
     clippy::needless_pass_by_value,
     reason = "owned io::Error is consumed to build the crate error at the API boundary"
@@ -1697,12 +1809,11 @@ fn blend_frame(
         }
     };
     let src_canvas: Option<&Canvas> = resolve_src(header.blending_info.source as usize)?;
+    // Clone the source plane only when a reference slot actually supplies
+    // the background; the canvas-source case reads `canvas` directly.
     let (src_color, src_dims_used): (Vec<Vec<f32>>, (usize, usize)) = match src_canvas {
         Some(c) => (c.color.clone(), c.dims),
-        None => (
-            vec![vec![0.0f32; canvas.dims.0 * canvas.dims.1]; canvas.color.len()],
-            canvas.dims,
-        ),
+        None => (Vec::new(), canvas.dims),
     };
     let _ = src_dims_used;
     let x0 = header.x0;

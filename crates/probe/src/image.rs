@@ -3024,6 +3024,18 @@ fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
                         "animated JPEG XL is not supported by the still-image pipeline; use `fastconv video` or `fastconv frames`",
                     ));
                 }
+                // Probe and decode must agree: spot-colour rendering is
+                // unsupported by the decoder (default render_spot_colors).
+                if info
+                    .extra_channels
+                    .iter()
+                    .any(|ec| ec.ec_type == fc_jxl_dec::api::ExtraChannel::SpotColor)
+                {
+                    return Err(invalid_image(
+                        path,
+                        "JPEG XL spot-colour channels are not supported",
+                    ));
+                }
                 let has_alpha = info
                     .extra_channels
                     .iter()

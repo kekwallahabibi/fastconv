@@ -13,7 +13,7 @@
 | `fastconv-cli` (`fastconv`) | `crates/cli` | Thin binary orchestrating `probe` → `domain` → `pipeline` | `fastconv-domain`, `fastconv-probe`, `fastconv-pipeline` |
 | `fastconv-fx` | `crates/fx-cli` | Filter-extended CLI binary (`probe` → `domain` → `filters` → `pipeline`) | `fastconv-domain`, `fastconv-probe`, `fastconv-pipeline`, `fastconv-filters`, `fc-*` leaf foundations |
 | `fastconv-ffi` | `crates/ffi` | Workspace-excluded UniFFI bridge for mobile/external callers | `fastconv-domain`, `fastconv-probe`, `fastconv-pipeline`, `fastconv-filters`, `fc-*` leaf foundations |
-| `fc-*` leaf crates | `crates/deps/fc-<slug>` | Zero-external-dependency foundations (e.g. `fc-wav`, `fc-png`, `fc-jpeg-dec`) | only lower `fc-*` foundations; never `fastconv-*`, `ffi` or `xtask` |
+| `fc-*` leaf crates | `crates/deps/fc-<slug>` | Zero-external-dependency foundations (e.g. `fc-wav`, `fc-png`, `fc-jpeg-dec`, `fc-jxl-dec`) | only lower `fc-*` foundations; never `fastconv-*`, `ffi` or `xtask` |
 | `xtask` | `xtask` | Local automation (`cargo xtask verify`, `gen-fixtures`, `bench`) | `fastconv-domain`, `fastconv-probe`, `fc-*` leaf foundations |
 
 ## Hard invariants

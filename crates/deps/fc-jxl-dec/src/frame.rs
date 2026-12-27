@@ -111,15 +111,53 @@ pub(crate) fn decode_permutation(
         lehmer.push(val);
         prev_val = val;
     }
-    // Naive removal construction: repeatedly take the element at the
-    // Lehmer-code index from the not-yet-taken suffix, then append the
-    // remaining elements in order.
-    let mut available: Vec<u32> = (skip..size).collect();
-    let mut slice: Vec<u32> = Vec::with_capacity((size - skip) as usize);
-    for &code in &lehmer {
-        slice.push(available.remove(code as usize));
+    // Lehmer-code expansion with a Fenwick tree over the not-yet-taken
+    // suffix: O(n log n) instead of O(n^2) Vec::remove shifts, which a
+    // crafted permuted TOC with ~1M entries could otherwise turn into a
+    // CPU hang during header scans.
+    let n = (size - skip) as usize;
+    // BIT over positions 0..n, initially all-present (ones).
+    let mut bit: Vec<u32> = vec![0; n + 1];
+    for (i, slot) in bit.iter_mut().enumerate().skip(1) {
+        *slot = u32::try_from(i.isolate_lowest_one()).unwrap_or(u32::MAX);
     }
-    slice.extend(available);
+    // Decrement position `idx` (only removals are needed).
+    let fenwick_remove = |bit: &mut [u32], mut idx: usize| {
+        idx += 1;
+        while idx <= n {
+            bit[idx] -= 1;
+            idx += idx.isolate_lowest_one();
+        }
+    };
+    // 0-based position of the k-th still-present element (k < remaining).
+    let fenwick_kth = |bit: &[u32], mut k: u32| -> usize {
+        let mut idx = 0usize;
+        let mut step = 1usize << n.bit_width();
+        while step > 0 {
+            let next = idx + step;
+            if next <= n && bit[next] <= k {
+                idx = next;
+                k -= bit[next];
+            }
+            step >>= 1;
+        }
+        idx
+    };
+    let mut slice: Vec<u32> = Vec::with_capacity(n);
+    let mut taken = vec![false; n];
+    for &code in &lehmer {
+        let pos = fenwick_kth(&bit, code);
+        let pos_u32 = u32::try_from(pos).map_err(|_| Error::SizeOverflow)?;
+        slice.push(skip + pos_u32);
+        taken[pos] = true;
+        fenwick_remove(&mut bit, pos);
+    }
+    for (off, &was_taken) in taken.iter().enumerate() {
+        if !was_taken {
+            let off_u32 = u32::try_from(off).map_err(|_| Error::SizeOverflow)?;
+            slice.push(skip + off_u32);
+        }
+    }
     let mut permutation: Vec<u32> = (0..size).collect();
     permutation[skip as usize..].copy_from_slice(&slice);
     Ok(permutation)
@@ -318,12 +356,10 @@ pub(crate) fn read_lf_global_prefix(
         } else {
             3
         };
-        let size_limit = (1024
-            + header.width as usize
-                * header.height as usize
-                * (color_channels + metadata.extra_channels.len())
-                / 16)
-            .min(1 << 22);
+        let samples = (header.width as usize)
+            .saturating_mul(header.height as usize)
+            .saturating_mul(color_channels + metadata.extra_channels.len());
+        let size_limit = 1024usize.saturating_add(samples / 16).min(1 << 22);
         let _ = gd;
         Some(Tree::read(br, size_limit, lz77_window)?)
     } else {
@@ -685,7 +721,7 @@ pub(crate) fn coded_from_modular_channels(
             let b: Vec<f32> = cb
                 .iter()
                 .zip(cy.iter())
-                .map(|(&bv, &yv)| (bv + yv) as f32 * quant_factors[2])
+                .map(|(&bv, &yv)| (i64::from(bv) + i64::from(yv)) as f32 * quant_factors[2])
                 .collect();
             color = vec![x, yv, b];
             color_dims = vec![
@@ -798,6 +834,24 @@ pub(crate) fn decode_vardct_frame(
         single_reader = Some(br);
     }
 
+    // Reject padded-geometry overflow before allocating LF/metadata
+    // planes: a 1px-high frame padded to a full block row would otherwise
+    // allocate hundreds of MiB of LF state before the pixel check fires.
+    {
+        let padded = header.size_padded();
+        let mut total_padded: usize = 0;
+        for c in 0..3 {
+            let samples = (padded.0 >> header.hshift(c))
+                .checked_mul(padded.1 >> header.vshift(c))
+                .ok_or(Error::SizeOverflow)?;
+            total_padded = total_padded
+                .checked_add(samples)
+                .ok_or(Error::SizeOverflow)?;
+            if total_padded > sample_limit {
+                return Err(Error::LimitExceeded("padded VarDCT pixels"));
+            }
+        }
+    }
     let blocks = header.size_blocks();
     let mut lf_image = crate::vardct::LfImage::new(header);
     let mut hf_meta = crate::vardct::HfMetadata::new(blocks.0, blocks.1);

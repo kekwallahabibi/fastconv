@@ -710,7 +710,7 @@ fn icc_single_command(
     ];
     match command {
         1 => {
-            let num = commands.read_varint()? as usize;
+            let num = usize::try_from(commands.read_varint()?).map_err(|_| Error::SizeOverflow)?;
             let bytes = stream.read_exact(num)?.to_vec();
             if write_pos
                 .checked_add(num)
@@ -722,7 +722,7 @@ fn icc_single_command(
             *write_pos += num;
         }
         2 | 3 => {
-            let num = commands.read_varint()? as usize;
+            let num = usize::try_from(commands.read_varint()?).map_err(|_| Error::SizeOverflow)?;
             let bytes = stream.read_exact(num)?.to_vec();
             let bytes = if command == 2 {
                 shuffle_w2(&bytes)
@@ -748,7 +748,8 @@ fn icc_single_command(
             let stride = if flags & 16 == 0 {
                 width
             } else {
-                let stride = commands.read_varint()? as usize;
+                let stride =
+                    usize::try_from(commands.read_varint()?).map_err(|_| Error::SizeOverflow)?;
                 if stride < width {
                     return Err(Error::InvalidValue("ICC predictor stride"));
                 }
@@ -757,7 +758,7 @@ fn icc_single_command(
             if stride.saturating_mul(4) >= *write_pos {
                 return Err(Error::InvalidValue("ICC predictor range"));
             }
-            let num = commands.read_varint()? as usize;
+            let num = usize::try_from(commands.read_varint()?).map_err(|_| Error::SizeOverflow)?;
             let bytes = stream.read_exact(num)?.to_vec();
             let bytes = match width {
                 1 => bytes,
@@ -968,8 +969,9 @@ impl Trc {
 }
 
 fn be_u32(data: &[u8], offset: usize) -> Result<u32> {
+    let end = offset.checked_add(4).ok_or(Error::SizeOverflow)?;
     let bytes = data
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or(Error::InvalidValue("truncated ICC profile"))?;
     let arr: [u8; 4] = bytes
         .try_into()
@@ -990,6 +992,11 @@ fn s15fixed16(data: &[u8], offset: usize) -> Result<f64> {
     reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
 )]
 fn parse_trc(data: &[u8], offset: usize) -> Result<Trc> {
+    // Every tag body read below stays within offset+40 (largest parametric
+    // curve); reject offsets whose additions could wrap on 32-bit targets.
+    if offset.checked_add(40).is_none() {
+        return Err(Error::SizeOverflow);
+    }
     let sig = data
         .get(offset..offset + 4)
         .ok_or(Error::InvalidValue("truncated ICC tag"))?;
@@ -1039,8 +1046,9 @@ fn parse_trc(data: &[u8], offset: usize) -> Result<Trc> {
 }
 
 fn be_u16(data: &[u8], offset: usize) -> Result<u16> {
+    let end = offset.checked_add(2).ok_or(Error::SizeOverflow)?;
     let bytes = data
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or(Error::InvalidValue("truncated ICC profile"))?;
     let arr: [u8; 2] = bytes
         .try_into()

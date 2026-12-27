@@ -1547,6 +1547,8 @@ fn apply_palette(
 ) -> Result<()> {
     let (w, h) = buffers[inp].info.size;
     let index_data = buffers[inp].data.clone();
+    // Palette snapshot is read-only during the loop; clone it once.
+    let pal_snapshot = buffers[pal].clone();
     for (c, &out_buf) in out.iter().enumerate() {
         let bit_depth = buffers[out_buf].info.bit_depth.bits_per_sample;
         let mut wp = if predictor == Predictor::Weighted {
@@ -1554,8 +1556,6 @@ fn apply_palette(
         } else {
             None
         };
-        // Previous output rows for prediction (full channel buffers).
-        let pal_snapshot = buffers[pal].clone();
         for y in 0..h {
             for x in 0..w {
                 let index = index_data[y * w + x];
@@ -1696,7 +1696,7 @@ fn precompute_references_row(
     reason = "operands are bounded by earlier validation (bit-reader widths, sample/table limits); casts cannot truncate or wrap on reachable paths"
 )]
 pub(crate) fn decode_channel_rect(
-    buffers: &[Channel],
+    buffers: &[&Channel],
     chan: usize,
     rect: (usize, usize, usize, usize),
     stream_id: usize,
@@ -1728,7 +1728,7 @@ pub(crate) fn decode_channel_rect(
         .filter(|&i| {
             buffers[i].info.size == target.info.size && buffers[i].info.shift == target.info.shift
         })
-        .map(|i| &buffers[i])
+        .map(|i| buffers[i])
         .collect();
     for y in 0..h {
         precompute_references_row(&prev_channels, &mut references.data, num_ref_props, rect, y);
@@ -1901,28 +1901,31 @@ pub(crate) fn decode_substream(
         .unwrap_or(0);
     let mut reader = SymbolReader::new(&tree.histograms, br, Some(image_width), lz77_window)?;
     if !header_in_present && !header.transforms.is_empty() {
-        let mut stream_buffers: Vec<Channel> = coded_targets
-            .iter()
-            .map(|&(idx, _)| local_pool[idx].clone())
-            .collect();
+        // Decode against borrowed pool references: rect-local predictors
+        // never read sibling groups, so cloning every target channel per
+        // group (doubling peak memory) is unnecessary. The reference slice
+        // is rebuilt per group so the write-back borrow can end.
         for (pos, &(idx, _rect)) in coded_targets.iter().enumerate() {
-            let (w, h) = stream_buffers[pos].info.size;
+            let (w, h) = local_pool[idx].info.size;
             if w == 0 || h == 0 {
                 continue;
             }
             let mut out = vec![0i32; w * h];
-            decode_channel_rect(
-                &stream_buffers,
-                pos,
-                (0, 0, w, h),
-                stream_id,
-                &header,
-                tree,
-                &mut reader,
-                br,
-                &mut out,
-            )?;
-            stream_buffers[pos].data.copy_from_slice(&out);
+            {
+                let refs: Vec<&Channel> =
+                    coded_targets.iter().map(|&(i, _)| &local_pool[i]).collect();
+                decode_channel_rect(
+                    &refs,
+                    pos,
+                    (0, 0, w, h),
+                    stream_id,
+                    &header,
+                    tree,
+                    &mut reader,
+                    br,
+                    &mut out,
+                )?;
+            }
             local_pool[idx].data.copy_from_slice(&out);
         }
         reader.reclaim_window(lz77_window);
@@ -1939,31 +1942,30 @@ pub(crate) fn decode_substream(
             }
         }
     } else {
-        let mut stream_buffers: Vec<Channel> = coded_targets
-            .iter()
-            .map(|&(idx, _)| buffers[idx].clone())
-            .collect();
+        // No per-group clones: decode each rect through borrowed
+        // references to the shared buffers (channel index/property 0 and
+        // the reference-channel set are positions within `coded_targets`,
+        // exactly like the previous cloned snapshot slice), then write
+        // the rect back in place.
         for (pos, &(idx, rect)) in coded_targets.iter().enumerate() {
             let (gx0, gy0, w, h) = rect;
             if w == 0 || h == 0 {
                 continue;
             }
             let mut out = vec![0i32; w * h];
-            decode_channel_rect(
-                &stream_buffers,
-                pos,
-                rect,
-                stream_id,
-                &header,
-                tree,
-                &mut reader,
-                br,
-                &mut out,
-            )?;
-            let full_w = stream_buffers[pos].info.size.0;
-            for y in 0..h {
-                stream_buffers[pos].data[(gy0 + y) * full_w + gx0..(gy0 + y) * full_w + gx0 + w]
-                    .copy_from_slice(&out[y * w..y * w + w]);
+            {
+                let refs: Vec<&Channel> = coded_targets.iter().map(|&(i, _)| &buffers[i]).collect();
+                decode_channel_rect(
+                    &refs,
+                    pos,
+                    rect,
+                    stream_id,
+                    &header,
+                    tree,
+                    &mut reader,
+                    br,
+                    &mut out,
+                )?;
             }
             let full_w = buffers[idx].info.size.0;
             for y in 0..h {
