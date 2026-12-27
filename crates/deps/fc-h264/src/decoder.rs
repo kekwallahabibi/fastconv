@@ -74,6 +74,9 @@ pub struct Decoder {
     /// POC of the most recently finished picture (not parser state,
     /// which may already have advanced to the next picture).
     last_finished_poc: i32,
+    /// Running total of plane capacities held in `frame_queue`
+    /// (maintained at enqueue/dequeue; admission must not rescan).
+    queued_bytes: u64,
 }
 
 struct CurPicture {
@@ -99,10 +102,9 @@ impl Decoder {
         Self::default()
     }
 
-    /// Set a peak-memory budget (bytes) charged at picture creation
-    /// from coded geometry: planes + filtered clone + cropped output +
-    /// MB state for the incoming picture, plus per-retained-reference
-    /// planes/motion storage for `max_num_ref_frames` references.
+    /// Set a peak-memory budget (bytes) charged at picture creation:
+    /// a per-sample working-set model for the incoming picture plus
+    /// the actual retained DPB and queued-frame capacities.
     /// `0` restores the crate default (per-picture geometry cap only).
     pub fn set_memory_budget_bytes(&mut self, budget: u64) {
         self.memory_budget_bytes = budget;
@@ -122,6 +124,32 @@ impl Decoder {
         self.cur.is_some()
     }
 
+    /// Actual retained DPB allocations (planes + motion fields).
+    fn dpb_retained_bytes(&self) -> u64 {
+        self.dpb
+            .iter()
+            .map(|p| {
+                (p.y.capacity()
+                    + p.u.capacity()
+                    + p.v.capacity()
+                    + p.mv_l0.capacity() * 8
+                    + p.mv_l1.capacity() * 8
+                    + p.ref_poc_blk_l0.capacity() * 4
+                    + p.ref_poc_blk_l1.capacity() * 4
+                    + p.ref_pocs_l0.capacity() * 4
+                    + p.ref_pocs_l1.capacity() * 4
+                    + p.ref_l0.capacity()
+                    + p.ref_l1.capacity()
+                    + p.mb_is_intra.capacity()) as u64
+            })
+            .sum()
+    }
+
+    fn enqueue_frame(&mut self, frame: YuvFrame) {
+        self.queued_bytes = self.queued_bytes.saturating_add(frame_plane_bytes(&frame));
+        self.frame_queue.push_back(frame);
+    }
+
     /// Decode one access unit; returns the frame if a picture completed.
     ///
     /// # Errors
@@ -131,10 +159,14 @@ impl Decoder {
     pub fn decode(&mut self, annex_b: &[u8]) -> Res<Option<YuvFrame>> {
         for nal in split_annex_b(annex_b)? {
             if let Some(frame) = self.decode_nal(nal.header, nal.payload)? {
-                self.frame_queue.push_back(frame);
+                self.enqueue_frame(frame);
             }
         }
-        Ok(self.frame_queue.pop_front())
+        let out = self.frame_queue.pop_front();
+        if let Some(frame) = &out {
+            self.queued_bytes = self.queued_bytes.saturating_sub(frame_plane_bytes(frame));
+        }
+        Ok(out)
     }
 
     fn decode_nal(&mut self, header: u8, payload: &[u8]) -> Res<Option<YuvFrame>> {
@@ -216,7 +248,7 @@ impl Decoder {
                 }
             }
             if let Some(flushed) = self.finish_picture()? {
-                self.frame_queue.push_back(flushed);
+                self.enqueue_frame(flushed);
             }
         }
         if self.cur.is_none() {
@@ -239,18 +271,16 @@ impl Decoder {
                 // + filtered clone + cropped output + MB state ≈ 10,
                 // plus ≈4 per retained reference (planes + motion
                 // fields). Rejected before any allocation at this size.
-                let per_sample = 10_u64.saturating_add(u64::from(sps_snap.max_num_ref_frames) * 4);
-                // Pictures already completed and queued in frame_queue
-                // stay allocated while later pictures are admitted:
-                // charge their plane capacities too.
-                let queued: u64 = self
-                    .frame_queue
-                    .iter()
-                    .map(|f| (f.y.capacity() + f.u.capacity() + f.v.capacity()) as u64)
-                    .sum();
+                // Incoming working set ≈10 B/sample (planes + filtered
+                // clone + MB state + cropped output); retained DPB and
+                // queued pictures are charged at their actual current
+                // capacities (DPB can exceed max_num_ref_frames under
+                // adaptive marking, up to the hard ceiling).
+                let dpb_bytes = self.dpb_retained_bytes();
                 let charge = coded_samples
-                    .saturating_mul(per_sample)
-                    .saturating_add(queued);
+                    .saturating_mul(10)
+                    .saturating_add(dpb_bytes)
+                    .saturating_add(self.queued_bytes);
                 if charge > self.memory_budget_bytes {
                     return Err(DecodeError::Invalid("coded picture exceeds limit"));
                 }
@@ -1201,6 +1231,11 @@ fn crop_frame(pic: &Picture, sps: &SeqParams) -> YuvFrame {
         u,
         v,
     }
+}
+
+/// Plane capacities of a completed frame (admission accounting).
+fn frame_plane_bytes(frame: &YuvFrame) -> u64 {
+    (frame.y.capacity() + frame.u.capacity() + frame.v.capacity()) as u64
 }
 
 /// Bounds-checked row slice for `crop_frame`: a mismatched snapshot must

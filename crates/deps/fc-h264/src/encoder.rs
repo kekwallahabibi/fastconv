@@ -72,9 +72,15 @@ impl EncoderConfig {
         let nmb = coded_w.saturating_mul(coded_h) / 256;
         let mb_arrays = nmb.saturating_mul(640);
         // Live set inside encode_picture: source + reconstruction +
-        // previous reference pictures (3 frames), one MbState, and the
-        // output access-unit buffer (charged as half a reference frame).
-        let scratch = per_ref / 2;
+        // previous reference pictures (3 frames), one MbState, the
+        // slice writer's reserved bound, and the final access-unit
+        // assembly buffer sized from actual payload lengths (charged
+        // at 2 bytes/sample + slack, its reservation bound).
+        let coded_pixels = coded_w.saturating_mul(coded_h);
+        let scratch = coded_pixels
+            .saturating_mul(2)
+            .saturating_add(16_384)
+            .saturating_add(coded_pixels.saturating_mul(4) / 3 + 8192);
         MemoryEstimate {
             per_ref_frame: per_ref,
             ref_frames: 2,
@@ -255,16 +261,9 @@ impl Encoder {
     fn encode_picture(&mut self, src: &Picture, is_idr: bool) -> Res<Vec<u8>> {
         let cfg = self.cfg.clone();
         let mut out: Vec<u8> = Vec::new();
-        // Reserve the whole access-unit assembly bound once (slice
-        // writer bound + SPS/PPS + start codes) so final assembly
-        // cannot abort the process on allocation failure.
-        out.try_reserve_exact(
-            src.coded_w
-                .saturating_mul(src.coded_h)
-                .saturating_mul(2)
-                .saturating_add(16384),
-        )
-        .map_err(|_| EncodeError::OutOfMemory)?;
+        // NAL payloads are collected first; the assembly buffer is
+        // reserved fallibly from their actual lengths before copying.
+        let mut nals: Vec<(u8, Vec<u8>)> = Vec::new();
         if is_idr {
             let mut w = BitWriter::new();
             w.reserve_bound(1024);
@@ -279,7 +278,7 @@ impl Encoder {
             if w.failed() {
                 return Err(EncodeError::OutOfMemory);
             }
-            push_nal(&mut out, 0x67, &w.into_bytes());
+            nals.push((0x67, w.into_bytes()));
             let mut w = BitWriter::new();
             w.reserve_bound(1024);
             PicParams::write_encoder_pps(&mut w);
@@ -287,7 +286,7 @@ impl Encoder {
             if w.failed() {
                 return Err(EncodeError::OutOfMemory);
             }
-            push_nal(&mut out, 0x68, &w.into_bytes());
+            nals.push((0x68, w.into_bytes()));
         }
         let qp = if cfg.bitrate > 0 {
             self.rc_qp
@@ -348,7 +347,20 @@ impl Encoder {
             return Err(EncodeError::OutOfMemory);
         }
         let header = if is_idr { 0x65 } else { 0x41 };
-        push_nal(&mut out, header, &w.into_bytes());
+        nals.push((header, w.into_bytes()));
+        // Reserve the exact assembly total (start code + header byte +
+        // payload per NAL) fallibly before copying anything.
+        let mut total = 0_usize;
+        for (_, payload) in &nals {
+            total = total
+                .checked_add(payload.len() + 5)
+                .ok_or(EncodeError::OutOfMemory)?;
+        }
+        out.try_reserve_exact(total)
+            .map_err(|_| EncodeError::OutOfMemory)?;
+        for (hdr, payload) in &nals {
+            push_nal(&mut out, *hdr, payload);
+        }
         // Keep reconstruction as next reference (post-processed by caller
         // deblocking? encoder disables deblocking in-stream).
         self.prev = Some(recon);

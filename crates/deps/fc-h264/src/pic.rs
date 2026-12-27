@@ -311,7 +311,7 @@ pub(crate) fn default_ref_lists(
     (l0, l1)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "decoder"))]
 mod tests {
     use super::PocState;
 
