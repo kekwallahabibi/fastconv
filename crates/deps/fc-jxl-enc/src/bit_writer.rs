@@ -227,7 +227,8 @@ impl BitWriter {
                 return self.check();
             }
         }
-        Err(EncodeError::UnrepresentableValue("u2s selector field"))
+        self.latch(EncodeError::UnrepresentableValue("u2s selector field"));
+        self.check()
     }
 
     /// Writes a variable-length `u64` matching ISO/IEC 18181-1 `U64()`.

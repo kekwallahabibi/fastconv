@@ -71,6 +71,15 @@ pub(crate) fn try_vec_filled<T: Clone>(
     Ok(vec)
 }
 
+/// Fallibly clones `slice` into a fresh `Vec` (reserved before filling).
+pub(crate) fn try_clone_slice<T: Clone>(slice: &[T], label: &'static str) -> Result<Vec<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(slice.len())
+        .map_err(|_| EncodeError::OutOfMemory(label))?;
+    vec.extend_from_slice(slice);
+    Ok(vec)
+}
+
 /// Reserves `additional` elements in `vec` fallibly.
 pub(crate) fn try_reserve_exact<T>(
     vec: &mut Vec<T>,

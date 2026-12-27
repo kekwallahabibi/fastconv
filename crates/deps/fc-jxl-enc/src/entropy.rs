@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::bit_writer::BitWriter;
-use crate::error::{EncodeError, Result, try_reserve_exact, try_vec_filled};
+use crate::error::{EncodeError, Result, try_clone_slice, try_reserve_exact, try_vec_filled};
 
 /// Maximum canonical Huffman code length permitted by ISO/IEC 18181-1.
 pub const HUFFMAN_MAX_BITS: usize = 15;
@@ -1079,13 +1079,14 @@ pub fn write_context_map(ctx_map: &[u8], bw: &mut BitWriter) -> Result<usize> {
     // Non-simple context map (up to 256 clusters): no MTF, single Huffman cluster.
     bw.write_bool(false); // is_simple = false
     bw.write_bool(false); // use_mtf = false
-    let tokens: Vec<Token> = ctx_map
-        .iter()
-        .map(|&c| Token {
+    let mut tokens: Vec<Token> = Vec::new();
+    try_reserve_exact(&mut tokens, ctx_map.len(), "context map tokens")?;
+    for &c in ctx_map {
+        tokens.push(Token {
             context: 0,
             value: u32::from(c),
-        })
-        .collect();
+        });
+    }
     let cfg = HybridUintConfig::new(4, 2, 0)?;
     encode_tokens_huffman(&tokens, 1, &[0], &[cfg], bw)?;
     Ok(distinct)
@@ -1178,8 +1179,8 @@ impl PreparedHuffman {
         }
         bw.check()?;
         Ok(Self {
-            ctx_map: ctx_map.to_vec(),
-            uint_configs: uint_configs.to_vec(),
+            ctx_map: try_clone_slice(ctx_map, "prepared ctx_map")?,
+            uint_configs: try_clone_slice(uint_configs, "prepared uint_configs")?,
             encoders,
         })
     }
@@ -1305,8 +1306,8 @@ impl PreparedAns {
         }
         bw.check()?;
         Ok(Self {
-            ctx_map: ctx_map.to_vec(),
-            uint_configs: uint_configs.to_vec(),
+            ctx_map: try_clone_slice(ctx_map, "prepared ctx_map")?,
+            uint_configs: try_clone_slice(uint_configs, "prepared uint_configs")?,
             tables,
         })
     }

@@ -408,7 +408,10 @@ impl FrameHeader {
                     self.blending_info.mode,
                     BlendingMode::Blend | BlendingMode::AlphaWeightedAdd
                 );
-            if needs_alpha && self.blending_info.alpha_channel > 10 {
+            if needs_alpha
+                && (self.blending_info.alpha_channel > 10
+                    || usize::try_from(self.blending_info.alpha_channel).is_ok_and(|a| a >= num_ec))
+            {
                 return Err(EncodeError::UnrepresentableValue("alpha_channel"));
             }
             let writes_source = !(self.blending_info.mode == BlendingMode::Replace);
