@@ -17,7 +17,7 @@ img-bmp = []
 img-pnm = []
 img-tiff = ["dep:fc-tiff"]
 img-qoi = []
-img-jxl = ["dep:jxl", "dep:jxl-encoder", "dep:jixel"]
+img-jxl = ["dep:fc-jxl-dec", "dep:jxl-encoder", "dep:jixel"]
 img-avif-dec = ["dep:zenavif", "dep:fc-avif-parse", "dep:rav1d-safe"]
 img-avif-enc = ["dep:fc-avif-mux", "dep:rav1e"]
 img-avif = ["img-avif-dec", "img-avif-enc"]
@@ -82,7 +82,7 @@ fc-flac = { workspace = true, features = ["par"] }
 heifer = { workspace = true, optional = true }
 fc-wav.workspace = true
 fc-jpeg-enc.workspace = true
-jxl = { workspace = true, optional = true }
+fc-jxl-dec = { workspace = true, optional = true }
 jxl-encoder = { workspace = true, optional = true }
 jixel = { workspace = true, optional = true }
 nvidia-video-codec-sdk = { workspace = true, optional = true }

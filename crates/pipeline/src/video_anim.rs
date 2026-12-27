@@ -16,6 +16,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoContainerFormat, VideoQuality};
+#[cfg(feature = "img-jxl")]
+use fc_jxl_dec::api::{
+    Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
+    JxlPixelFormat,
+};
 use fc_png::{
     BitDepth as PngBitDepth, BlendOp as PngBlendOp, ColorType as PngColorType,
     Compression as PngCompression, DecodeOptions as PngDecodeOptions, Decoder as PngDecoder,
@@ -25,11 +30,6 @@ use fc_png::{
 use fc_yuv::{
     BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
     YuvRange as SimdYuvRange, YuvStandardMatrix,
-};
-#[cfg(feature = "img-jxl")]
-use jxl::api::{
-    Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
-    JxlPixelFormat,
 };
 #[cfg(feature = "img-jxl")]
 use jxl_encoder::{
@@ -2874,7 +2874,7 @@ where
     let mut input = bytes.as_slice();
     let mut options = JxlDecoderOptions::default();
     options.sample_limit = Some(usize::try_from(ANIM_MEMORY_LIMIT).unwrap_or(usize::MAX));
-    options.alpha_mode = jxl::api::AlphaMode::Unpremultiplied;
+    options.alpha_mode = fc_jxl_dec::api::AlphaMode::Unpremultiplied;
     let mut decoder = JxlDecoder::new(options);
     let mut buffers: Option<[JxlOutputBuffer<'_>; 1]> = None;
     let mut pixel_buf: Vec<u8> = Vec::new();
@@ -2913,7 +2913,7 @@ where
                 let has_alpha = info
                     .extra_channels
                     .iter()
-                    .any(|channel| channel.ec_type == jxl::api::ExtraChannel::Alpha)
+                    .any(|channel| channel.ec_type == fc_jxl_dec::api::ExtraChannel::Alpha)
                     || decoder
                         .current_pixel_format()
                         .is_some_and(|format| format.color_type.has_alpha());

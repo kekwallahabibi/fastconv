@@ -14,12 +14,12 @@ use fastconv_domain::{
     PathRole,
 };
 use fc_jpeg_dec::{ColorSpace, JpegDecoder};
+#[cfg(feature = "img-jxl")]
+use fc_jxl_dec::api::JxlBitstreamInput;
 #[cfg(feature = "img-heic")]
 use heifer::heifer_isobmff::boxes::{ConstructionMethod, FileType, HevcConfig, Property};
 #[cfg(feature = "img-heic")]
 use heifer::heifer_isobmff::{BoxIter, HeifFile, Item, ItemId, read_box_header};
-#[cfg(feature = "img-jxl")]
-use jxl::api::JxlBitstreamInput;
 
 use crate::{ProbeError, available_cpu_threads, canonical_or_parent, detect_host_hardware};
 
@@ -3008,13 +3008,13 @@ fn probe_tiff(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeE
 #[cfg(feature = "img-jxl")]
 fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeError> {
     let mut reader = BufReader::new(file);
-    let mut options = jxl::api::JxlDecoderOptions::default();
+    let mut options = fc_jxl_dec::api::JxlDecoderOptions::default();
     options.sample_limit = Some(MAX_JXL_SAMPLES);
-    let mut decoder = jxl::api::JxlDecoder::new(options);
+    let mut decoder = fc_jxl_dec::api::JxlDecoder::new(options);
 
     loop {
         match decoder.process(&mut reader, None, None) {
-            Ok(jxl::api::Event::BasicInfo) => {
+            Ok(fc_jxl_dec::api::Event::BasicInfo) => {
                 let info = decoder.basic_info().ok_or_else(|| {
                     invalid_image(path, "missing JPEG XL basic image information")
                 })?;
@@ -3027,7 +3027,7 @@ fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
                 let has_alpha = info
                     .extra_channels
                     .iter()
-                    .any(|channel| channel.ec_type == jxl::api::ExtraChannel::Alpha)
+                    .any(|channel| channel.ec_type == fc_jxl_dec::api::ExtraChannel::Alpha)
                     || decoder
                         .current_pixel_format()
                         .is_some_and(|format| format.color_type.has_alpha());
@@ -3040,7 +3040,7 @@ fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
                 })?;
                 return Ok((ImageDimensions::new(width, height)?, has_alpha));
             }
-            Ok(jxl::api::Event::NeedMoreInput { .. }) => {
+            Ok(fc_jxl_dec::api::Event::NeedMoreInput { .. }) => {
                 let remaining = reader.available_bytes().map_err(|source| ProbeError::Io {
                     path: path.to_path_buf(),
                     source,
@@ -3049,13 +3049,15 @@ fn probe_jxl(file: File, path: &Path) -> Result<(ImageDimensions, bool), ProbeEr
                     return Err(invalid_image(path, "truncated JPEG XL stream"));
                 }
             }
-            Ok(jxl::api::Event::Complete) => {
+            Ok(fc_jxl_dec::api::Event::Complete) => {
                 return Err(invalid_image(
                     path,
                     "JPEG XL codestream contains no visible frame",
                 ));
             }
-            Ok(jxl::api::Event::FrameHeader | jxl::api::Event::FrameComplete { .. }) => {}
+            Ok(
+                fc_jxl_dec::api::Event::FrameHeader | fc_jxl_dec::api::Event::FrameComplete { .. },
+            ) => {}
             Err(err) => {
                 return Err(invalid_image(
                     path,
