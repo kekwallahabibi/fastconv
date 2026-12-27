@@ -20,7 +20,7 @@ fn gradient_vardct_decodes_matching_libjxl() -> Result<(), Box<dyn Error>> {
     let mut out = vec![0u8; 320 * 240 * 3];
     let mut buffers: Option<[JxlOutputBuffer<'_>; 1]> = None;
     loop {
-        let mut slice: Option<&mut [JxlOutputBuffer<'_>]> = buffers.as_mut().map(|b| &mut b[..]);
+        let slice: Option<&mut [JxlOutputBuffer<'_>]> = buffers.as_mut().map(|b| &mut b[..]);
         match dec.process(&mut input, slice, None) {
             Ok(Event::BasicInfo) => {
                 let fmt = JxlPixelFormat {
