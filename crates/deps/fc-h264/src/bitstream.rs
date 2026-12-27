@@ -357,13 +357,12 @@ pub(crate) fn split_annex_b(data: &[u8]) -> Result<Vec<Nal<'_>>, DecodeError> {
             continue;
         }
         let end = starts.get(idx + 1).map_or(data.len(), |(pos, _)| *pos);
-        // Trim at most one trailing zero byte: the extra leading zero of
-        // a 00 00 00 01 start code. Never trim the header byte itself
-        // (a 0x00 header would otherwise invert the payload range), and
-        // never trim more than one byte — further zeros may be payload
-        // (CABAC zero bytes / CAVLC trailing bits).
+        // Trim trailing zero bytes that belong to the next start code's
+        // leading_zero_8bits framing (possibly several in padded
+        // streams). Never trim the header byte itself (a 0x00 header
+        // would otherwise invert the payload range).
         let mut trimmed_end = end;
-        if trimmed_end > header_pos + 1 && data[trimmed_end - 1] == 0 {
+        while trimmed_end > header_pos + 1 && data[trimmed_end - 1] == 0 {
             trimmed_end -= 1;
         }
         // But keep at least the header byte.

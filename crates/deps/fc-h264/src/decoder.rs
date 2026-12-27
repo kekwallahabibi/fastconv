@@ -86,6 +86,9 @@ struct CurPicture {
     /// replacement must not change the geometry of the picture in progress.
     sps: SeqParams,
     pps: PicParams,
+    /// Per-MB coverage flags: completion counts unique covered
+    /// macroblocks, and overlapping slices are rejected.
+    coverage: Vec<bool>,
 }
 
 impl Decoder {
@@ -231,6 +234,14 @@ impl Decoder {
             }
             let pic = Picture::new(coded_w, coded_h)?;
             let st = MbState::new(sps_snap.mb_width as usize, sps_snap.mb_height as usize)?;
+            let mb_total = (sps_snap.mb_width as usize)
+                .checked_mul(sps_snap.mb_height as usize)
+                .ok_or(DecodeError::Invalid("mb count"))?;
+            let mut coverage: Vec<bool> = Vec::new();
+            coverage
+                .try_reserve_exact(mb_total)
+                .map_err(|_| DecodeError::Invalid("allocation"))?;
+            coverage.resize(mb_total, false);
             self.cur = Some(CurPicture {
                 pic,
                 frame_num: header.frame_num,
@@ -241,6 +252,7 @@ impl Decoder {
                 header: header.clone(),
                 sps: sps_snap,
                 pps: pps_snap,
+                coverage,
             });
             self.cur_state = Some(st);
         } else {
@@ -645,6 +657,10 @@ impl Decoder {
                     poc_curr,
                 )?;
                 for idx in start_mb..pos {
+                    if cur_pic.coverage.get(idx).copied().unwrap_or(true) {
+                        return Err(DecodeError::Invalid("overlapping slice macroblocks"));
+                    }
+                    cur_pic.coverage[idx] = true;
                     st.mb_deblock_idc[idx] = u8::try_from(header.deblocking_idc).unwrap_or(0);
                     st.mb_alpha_off[idx] = header.alpha_offset;
                     st.mb_beta_off[idx] = header.beta_offset;
@@ -686,6 +702,10 @@ impl Decoder {
                         poc_curr,
                         true,
                     )?;
+                    if cur_pic.coverage.get(mb_idx).copied().unwrap_or(true) {
+                        return Err(DecodeError::Invalid("overlapping slice macroblocks"));
+                    }
+                    cur_pic.coverage[mb_idx] = true;
                     st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
                     st.mb_deblock_idc[mb_idx] = u8::try_from(header.deblocking_idc).unwrap_or(0);
                     st.mb_alpha_off[mb_idx] = header.alpha_offset;
@@ -809,18 +829,20 @@ impl Decoder {
             // MSB/frame-number state zeroed (spec §8.2.5.4).
             let bottom = hdr.poc.saturating_add(hdr.poc_bottom_delta);
             let rebased_top = hdr.poc.saturating_sub(hdr.poc.min(bottom));
+            // Frame POC is the field minimum, rebased to 0; the top-field
+            // value survives only in the POC derivation state.
             if let Some(last) = self.dpb.last_mut()
                 && last.frame_num == 0
                 && last.poc == hdr.poc
             {
-                last.poc = rebased_top;
+                last.poc = 0;
             }
             self.poc_state.prev_poc_lsb = rebased_top;
             self.poc_state.prev_poc_msb = 0;
             self.poc_state.prev_frame_num = 0;
             self.poc_state.prev_frame_num_offset = 0;
             self.poc_state.prev_poc = rebased_top;
-            self.last_finished_poc = rebased_top;
+            self.last_finished_poc = 0;
         } else {
             self.last_finished_poc = hdr.poc;
         }
