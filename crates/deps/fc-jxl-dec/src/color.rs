@@ -73,9 +73,9 @@ pub(crate) fn pq_to_linear(c: f32) -> f32 {
     let c2 = 18.851_562_5_f32;
     let c3 = 18.6875f32;
     let cp = c.clamp(0.0, 1.0).powf(1.0 / m2);
-    let num = (cp.powf(1.0 / m1) - c1).max(0.0);
-    let den = c2 - c3 * cp.powf(1.0 / m1);
-    (num / den.max(1e-12)).powf(m1)
+    let num = (cp - c1).max(0.0);
+    let den = c2 - c3 * cp;
+    (num / den.max(1e-12)).powf(1.0 / m1)
 }
 
 /// Encoded -> linear for a structured transfer function (gamma stored as
@@ -877,7 +877,8 @@ pub(crate) fn read_icc_profile(
 
 /// Parsed matrix-based ICC profile used for colour conversion.
 pub(crate) struct IccMatrix {
-    /// Columns are the XYZ of R, G, B primaries (D50 PCS).
+    /// Columns are the XYZ of R, G, B primaries (D50 PCS); for grayscale
+    /// profiles column 0 holds `kXYZ` and the other columns are zero.
     pub xyz_columns: [[f64; 3]; 3],
     /// Tone reproduction curves as (gamma, table-or-parametric) closures
     /// are represented functionally by `trc` evaluators below.
@@ -891,7 +892,9 @@ pub(crate) enum Trc {
     Identity,
     Gamma(f32),
     Table(Vec<f32>),
-    Parametric(f32, [f32; 5]),
+    /// ICC `para` function type (0..=4) and the seven s15Fixed16 parameters
+    /// in the spec order `g, a, b, c, d, e, f` (unused slots are zero).
+    Parametric(u16, [f32; 7]),
 }
 
 impl Trc {
@@ -920,36 +923,32 @@ impl Trc {
                 let b = t[(i + 1).min(t.len() - 1)];
                 a + (b - a) * frac
             }
-            Trc::Parametric(kind, p) => {
-                let x = v;
-                match (*kind) as i32 {
-                    0 => x.powf(p[0]),
+            Trc::Parametric(func, p) => {
+                // ICC.1 parametricCurveType equations on the encoded domain [0, 1].
+                let x = v.clamp(0.0, 1.0);
+                let [g, a, b, c, d, e, f] = *p;
+                match *func {
+                    0 => x.powf(g),
                     1 => {
-                        if x >= -p[3] / p[4] {
-                            ((p[0] * x + p[1]) / (1.0 + p[2] * x)).powf(p[3])
-                        } else {
-                            x.powf(p[3])
-                        }
+                        let t = a * x + b;
+                        if t >= 0.0 { t.powf(g) } else { 0.0 }
                     }
                     2 => {
-                        if x >= p[3] {
-                            (p[0] * x + p[1]).powf(p[2])
-                        } else {
-                            x.powf(p[2])
-                        }
+                        let t = a * x + b;
+                        if t >= 0.0 { t.powf(g) + c } else { c }
                     }
                     3 => {
-                        if x >= p[4] {
-                            (p[0] * x + p[1]).powf(1.0 / p[3])
+                        if x >= d {
+                            (a * x + b).powf(g)
                         } else {
-                            p[2] * x
+                            c * x
                         }
                     }
                     _ => {
-                        if x >= p[4] {
-                            ((p[0] * x + p[1]) / (1.0 + p[2] * x)).powf(p[3])
+                        if x >= d {
+                            (a * x + b).powf(g) + e
                         } else {
-                            p[5.min(p.len() - 1)] * x
+                            c * x + f
                         }
                     }
                 }
@@ -1020,8 +1019,8 @@ fn parse_trc(data: &[u8], offset: usize) -> Result<Trc> {
             Ok(Trc::Table(table))
         }
         b"para" => {
-            let func = f32::from(be_u16(data, offset + 8)?);
-            let nparams = match func as i32 {
+            let func = be_u16(data, offset + 8)?;
+            let nparams = match func {
                 0 => 1,
                 1 => 3,
                 2 => 4,
@@ -1029,8 +1028,8 @@ fn parse_trc(data: &[u8], offset: usize) -> Result<Trc> {
                 4 => 7,
                 _ => return Err(Error::InvalidValue("ICC parametric curve type")),
             };
-            let mut p = [0.0f32; 5];
-            for (i, slot) in p.iter_mut().take(nparams.min(5)).enumerate() {
+            let mut p = [0.0f32; 7];
+            for (i, slot) in p.iter_mut().take(nparams).enumerate() {
                 *slot = s15fixed16(data, offset + 12 + i * 4)? as f32;
             }
             Ok(Trc::Parametric(func, p))
@@ -1084,11 +1083,18 @@ pub(crate) fn parse_icc_matrix(data: &[u8]) -> Result<IccMatrix> {
     };
     let gray = data.get(16..20) == Some(b"GRAY");
     if gray {
-        tags.get(b"kTRC")
-            .ok_or(Error::Unsupported("gray ICC without kTRC"))?;
+        // Matrix/TRC gray profile: kTRC linearizes the single channel and
+        // kXYZ is the D50 PCS XYZ of a unit gray sample. The remaining two
+        // columns are zero so the RGB-shaped conversion helpers do not triple
+        // the gray contribution when callers pass [gray, gray, gray].
+        let ktrc_off = *tags
+            .get(b"kTRC")
+            .ok_or(Error::Unsupported("gray ICC without kTRC"))? as usize;
+        let trc = parse_trc(data, ktrc_off)?;
+        let kxyz = xyz_of(data, b"kXYZ")?;
         return Ok(IccMatrix {
-            xyz_columns: [[0.0; 3]; 3],
-            trc_r: Trc::Identity,
+            xyz_columns: [kxyz, [0.0; 3], [0.0; 3]],
+            trc_r: trc,
             trc_g: Trc::Identity,
             trc_b: Trc::Identity,
         });
@@ -1113,6 +1119,15 @@ pub(crate) fn parse_icc_matrix(data: &[u8]) -> Result<IccMatrix> {
     })
 }
 
+/// XYZ in the ICC D50 PCS -> linear sRGB matrix. Equals
+/// `mat_inv(primaries_to_xyz_d50(sRGB primaries, D65))` with Bradford
+/// adaptation to D50, so a neutral D50 PCS white maps to (1, 1, 1).
+const XYZ_D50_TO_LINEAR_SRGB: Mat3 = [
+    [3.134_135_85, -1.617_386, -0.490_662_22],
+    [-0.978_795_48, 1.916_254_38, 0.033_442_87],
+    [0.071_955_39, -0.228_976_76, 1.405_386_04],
+];
+
 /// Linear RGB in ICC profile primaries -> linear sRGB (no TRC step).
 #[allow(
     clippy::cast_possible_truncation,
@@ -1130,14 +1145,7 @@ pub(crate) fn icc_linear_to_srgb(icc: &IccMatrix, lin: [f32; 3]) -> [f32; 3] {
             + icc.xyz_columns[1][2] * f64::from(lin[1])
             + icc.xyz_columns[2][2] * f64::from(lin[2]),
     ];
-    let adapted = adapt_to_xyz_d50((0.3457, 0.3585)).map_or(xyz_d50, |m| apply_mat(&m, &xyz_d50));
-    let (sr, sg, sb) = SRGB_PRIMARIES;
-    let from_xyz = mat_inv(&primaries_to_xyz(sr, sg, sb, D65)).unwrap_or([
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ]);
-    let lin_srgb = apply_mat(&from_xyz, &adapted);
+    let lin_srgb = apply_mat(&XYZ_D50_TO_LINEAR_SRGB, &xyz_d50);
     [lin_srgb[0] as f32, lin_srgb[1] as f32, lin_srgb[2] as f32]
 }
 
@@ -1163,27 +1171,7 @@ pub(crate) fn icc_encoded_to_linear_srgb(icc: &IccMatrix, rgb: [f32; 3]) -> [f32
             + icc.xyz_columns[1][2] * f64::from(lin[1])
             + icc.xyz_columns[2][2] * f64::from(lin[2]),
     ];
-    // D50 -> D65 adaptation, then XYZ -> linear sRGB.
-    let adapted = match adapt_to_xyz_d50((0.3457, 0.3585)) {
-        Ok(m) => apply_mat(&m, &xyz_d50),
-        Err(_) => xyz_d50,
-    };
-    let (sr, sg, sb) = SRGB_PRIMARIES;
-    let to_srgb = mat_inv(&primaries_to_xyz_d50(sr, sg, sb, D65).unwrap_or([
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ]))
-    .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-    // primaries_to_xyz_d50 returned D50-adapted matrix; we instead need
-    // XYZ(D65) -> sRGB: undo by using plain primaries matrix at D65.
-    let from_xyz = mat_inv(&primaries_to_xyz(sr, sg, sb, D65)).unwrap_or([
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-    ]);
-    let _ = to_srgb;
-    let lin_srgb = apply_mat(&from_xyz, &adapted);
+    let lin_srgb = apply_mat(&XYZ_D50_TO_LINEAR_SRGB, &xyz_d50);
     [lin_srgb[0] as f32, lin_srgb[1] as f32, lin_srgb[2] as f32]
 }
 
@@ -1383,25 +1371,23 @@ pub(crate) fn adaptive_lf_smoothing(
     dims: &[(usize, usize); 3],
     is_444: bool,
 ) {
-    let (w, h) = dims[0];
-    if w <= 2 || h <= 2 {
+    let (width, height) = dims[0];
+    if width <= 2 || height <= 2 {
         return;
     }
     let original = channels.clone();
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
             let get = |c: usize, gx: usize, gy: usize| -> f32 {
-                let (cw, ch) = dims[c];
-                let _ = ch;
-                original[c][gy.min(ch - 1) * cw + gx.min(cw - 1)]
+                let (chan_w, chan_h) = dims[c];
+                original[c][gy.min(chan_h - 1) * chan_w + gx.min(chan_w - 1)]
             };
             if is_444 {
                 let mut gap = 0.5f32;
-                let mut results = [0.0f32; 3];
+                let mut mc = [0.0f32; 3];
+                let mut sm = [0.0f32; 3];
                 for c in 0..3 {
-                    let cw = dims[c].0;
-                    let _ = cw;
-                    let (mc, sm, g) = lf_pixel(
+                    let (m, s, g) = lf_pixel(
                         lf_factors[c],
                         gap,
                         get(c, x - 1, y - 1),
@@ -1415,10 +1401,12 @@ pub(crate) fn adaptive_lf_smoothing(
                         get(c, x + 1, y + 1),
                     );
                     gap = g;
-                    results[c] = (sm - mc) * (3.0 - 4.0 * gap).max(0.0) + mc;
+                    mc[c] = m;
+                    sm[c] = s;
                 }
+                let factor = (3.0 - 4.0 * gap).max(0.0);
                 for c in 0..3 {
-                    channels[c][y * dims[c].0 + x] = results[c];
+                    channels[c][y * dims[c].0 + x] = (sm[c] - mc[c]) * factor + mc[c];
                 }
             } else {
                 for c in 0..3 {
