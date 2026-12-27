@@ -68,10 +68,9 @@ pub struct Decoder {
     /// Completed pictures not yet handed to the caller (more than one
     /// picture can complete inside a single `decode` call).
     frame_queue: std::collections::VecDeque<YuvFrame>,
-    /// Caller-imposed coded-sample ceiling (0 = crate default cap).
-    /// Charged against coded (pre-crop) geometry at picture creation so
-    /// a streaming caller's byte budget bounds decoder allocations.
-    max_coded_samples: usize,
+    /// Caller-imposed peak-memory budget in bytes (0 = crate default
+    /// per-picture geometry cap only, no aggregate charging).
+    memory_budget_bytes: u64,
     /// POC of the most recently finished picture (not parser state,
     /// which may already have advanced to the next picture).
     last_finished_poc: i32,
@@ -100,14 +99,13 @@ impl Decoder {
         Self::default()
     }
 
-    /// Cap coded (pre-crop) picture samples allocated by this decoder,
-    /// charged as `(max_num_ref_frames + 2) × coded samples` so retained
-    /// reference pictures count against the same ceiling.
-    /// `0` restores the crate default. Callers with a byte budget should
-    /// set this before feeding data so coded-picture, macroblock-state
-    /// and reference allocations are charged before they happen.
-    pub fn set_max_coded_samples(&mut self, limit: usize) {
-        self.max_coded_samples = limit;
+    /// Set a peak-memory budget (bytes) charged at picture creation
+    /// from coded geometry: planes + filtered clone + cropped output +
+    /// MB state for the incoming picture, plus per-retained-reference
+    /// planes/motion storage for `max_num_ref_frames` references.
+    /// `0` restores the crate default (per-picture geometry cap only).
+    pub fn set_memory_budget_bytes(&mut self, budget: u64) {
+        self.memory_budget_bytes = budget;
     }
 
     /// POC of the most recently completed picture (for caller reordering).
@@ -229,19 +227,23 @@ impl Decoder {
             }
             let coded_w = sps_snap.mb_width as usize * 16;
             let coded_h = sps_snap.mb_height as usize * 16;
-            let limit = if self.max_coded_samples == 0 {
-                crate::params::MAX_PICTURE_SAMPLES
-            } else {
-                self.max_coded_samples
-            };
-            // Charge retained references too: peak planes ≈ incoming
-            // picture + up to max_num_ref_frames retained pictures of
-            // the same coded geometry (plus current working state,
-            // covered by the +2 margin factor below).
             let coded_samples = (coded_w as u64).saturating_mul(coded_h as u64);
-            let charge = coded_samples.saturating_mul(u64::from(sps_snap.max_num_ref_frames) + 2);
-            if charge > limit as u64 {
-                return Err(DecodeError::Invalid("coded picture exceeds limit"));
+            if self.memory_budget_bytes == 0 {
+                // Default: per-picture geometry cap only (no aggregate
+                // charging) — the pre-existing advertised behaviour.
+                if coded_samples > crate::params::MAX_PICTURE_SAMPLES as u64 {
+                    return Err(DecodeError::Invalid("coded picture exceeds limit"));
+                }
+            } else {
+                // Peak working set model (bytes/sample): current planes
+                // + filtered clone + cropped output + MB state ≈ 10,
+                // plus ≈4 per retained reference (planes + motion
+                // fields). Rejected before any allocation at this size.
+                let per_sample = 10_u64.saturating_add(u64::from(sps_snap.max_num_ref_frames) * 4);
+                let charge = coded_samples.saturating_mul(per_sample);
+                if charge > self.memory_budget_bytes {
+                    return Err(DecodeError::Invalid("coded picture exceeds limit"));
+                }
             }
             let pic = Picture::new(coded_w, coded_h)?;
             let st = MbState::new(sps_snap.mb_width as usize, sps_snap.mb_height as usize)?;
@@ -557,8 +559,21 @@ impl Decoder {
             slice_qp_delta,
             deblocking_idc,
             redundant_pic_cnt,
-            poc_bottom_delta: delta_poc_bottom,
-            frame_poc: poc.min(poc.saturating_add(delta_poc_bottom)),
+            // Bottom-field POC difference: signalled delta plus, for
+            // POC type 1, the SPS offset_for_top_to_bottom_field
+            // (§8.2.1.2: bottom = top + offset + delta[1]).
+            poc_bottom_delta: delta_poc_bottom.saturating_add(if sps.poc_type == 1 {
+                sps.offset_for_top_to_bottom_field
+            } else {
+                0
+            }),
+            frame_poc: poc.min(poc.saturating_add(delta_poc_bottom.saturating_add(
+                if sps.poc_type == 1 {
+                    sps.offset_for_top_to_bottom_field
+                } else {
+                    0
+                },
+            ))),
             alpha_offset: alpha_off,
             beta_offset: beta_off,
             weight_table0: wt0,
