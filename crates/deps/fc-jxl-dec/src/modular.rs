@@ -427,37 +427,37 @@ pub(crate) struct PredictionData {
 
 impl PredictionData {
     /// Neighbour values at local position (x, y) within a rect whose values
-    /// are fetched through `value_at` in *global* channel coordinates.
-    /// `fill` supplies `(global_x, global_y)` -> sample for already-decoded
-    /// positions (current row left of x, rows above, and borders).
+    /// are fetched through `value_at` in *rect-local* coordinates.
+    /// `value_at` supplies `(local_x, local_y)` -> sample for already-decoded
+    /// positions (current row left of x and rows above).
     fn from_values<F: Fn(usize, usize) -> i32>(
-        gx: usize,
-        gy: usize,
+        x: usize,
+        y: usize,
         width: usize,
         value_at: &F,
     ) -> Self {
-        let left = if gx > 0 {
-            value_at(gx - 1, gy)
-        } else if gy > 0 {
-            value_at(0, gy - 1)
+        let left = if x > 0 {
+            value_at(x - 1, y)
+        } else if y > 0 {
+            value_at(0, y - 1)
         } else {
             0
         };
-        let top = if gy > 0 { value_at(gx, gy - 1) } else { left };
-        let topleft = if gx > 0 && gy > 0 {
-            value_at(gx - 1, gy - 1)
+        let top = if y > 0 { value_at(x, y - 1) } else { left };
+        let topleft = if x > 0 && y > 0 {
+            value_at(x - 1, y - 1)
         } else {
             left
         };
-        let topright = if gy > 0 && gx + 1 < width {
-            value_at(gx + 1, gy - 1)
+        let topright = if y > 0 && x + 1 < width {
+            value_at(x + 1, y - 1)
         } else {
             top
         };
-        let leftleft = if gx > 1 { value_at(gx - 2, gy) } else { left };
-        let toptop = if gy > 1 { value_at(gx, gy - 2) } else { top };
-        let toprightright = if gy > 0 && gx + 2 < width {
-            value_at(gx + 2, gy - 1)
+        let leftleft = if x > 1 { value_at(x - 2, y) } else { left };
+        let toptop = if y > 1 { value_at(x, y - 2) } else { top };
+        let toprightright = if y > 0 && x + 2 < width {
+            value_at(x + 2, y - 1)
         } else {
             topright
         };
@@ -1170,6 +1170,11 @@ pub(crate) fn meta_apply(
                 let mut in_info = infos[begin].1;
                 in_info.output_idx = None;
                 in_info.followed_by_palette = true;
+                cumulative_transform_samples = cumulative_transform_samples
+                    .saturating_add(in_info.size.0.saturating_mul(in_info.size.1));
+                if cumulative_transform_samples > sample_limit {
+                    return Err(Error::LimitExceeded("transform pool size"));
+                }
                 pool_infos.push(in_info);
                 let in_buf = pool_infos.len() - 1;
                 let out: Vec<usize> = (begin..begin + num_ch).map(|i| infos[i].0).collect();
@@ -1400,7 +1405,7 @@ fn apply_vsqueeze(buffers: &mut [Channel], inp: [usize; 2], out: usize) {
     if has_tail {
         let y = res_h;
         for x in 0..w {
-            buffers[out].data[y * ow + x] = avg_data[y * w + x];
+            buffers[out].data[2 * y * ow + x] = avg_data[y * w + x];
         }
     }
 }
@@ -1682,8 +1687,8 @@ fn precompute_references_row(
 }
 
 /// Decodes one rect of one channel. `buffers` holds already-decoded
-/// previous channels (references) plus the target channel whose border
-/// neighbours outside the rect may already contain values.
+/// previous channels (references) plus the target channel; predictor
+/// neighbours are strictly rect-local (matching upstream `get_rows`).
 #[allow(clippy::too_many_arguments)]
 #[allow(
     clippy::cast_possible_truncation,
@@ -1701,7 +1706,7 @@ pub(crate) fn decode_channel_rect(
     br: &mut BitReader<'_>,
     out: &mut [i32],
 ) -> Result<()> {
-    let (gx0, gy0, w, h) = rect;
+    let (_, _, w, h) = rect;
     if w == 0 || h == 0 {
         return Ok(());
     }
@@ -1729,21 +1734,15 @@ pub(crate) fn decode_channel_rect(
         precompute_references_row(&prev_channels, &mut references.data, num_ref_props, rect, y);
         property_buffer[9] = 0;
         for x in 0..w {
-            let gx = gx0 + x;
-            let gy = gy0 + y;
             let value_at = |vx: usize, vy: usize| -> i32 {
-                if vy == gy && vx < gx && vx >= gx0 {
-                    out[y * w + (vx - gx0)]
-                } else if vy < gy && vy >= gy0 && vx >= gx0 && vx < gx0 + w {
-                    out[(vy - gy0) * w + (vx - gx0)]
-                } else if vx < buffers[chan].info.size.0 && vy < buffers[chan].info.size.1 {
-                    buffers[chan].data[vy * buffers[chan].info.size.0 + vx]
+                if vy < y || (vy == y && vx < x) {
+                    out[vy * w + vx]
                 } else {
                     0
                 }
             };
-            let data = PredictionData::from_values(gx, gy, buffers[chan].info.size.0, &value_at);
-            // Properties (rect-local x/y, global neighbour values).
+            let data = PredictionData::from_values(x, y, w, &value_at);
+            // Properties (rect-local x/y and neighbour values).
             property_buffer[2] = y as i32;
             property_buffer[3] = x as i32;
             property_buffer[4] = data.top.wrapping_abs();
