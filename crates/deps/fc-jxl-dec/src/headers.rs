@@ -285,11 +285,7 @@ impl ExtraChannelInfo {
             return Err(Error::InvalidValue("extra channel dim_shift"));
         }
         let name = br.read_string()?;
-        let alpha_associated = if ec_type == ExtraChannel::Alpha {
-            bool_(br)?
-        } else {
-            false
-        };
+        let alpha_associated = ec_type == ExtraChannel::Alpha && bool_(br)?;
         let spot_color = if ec_type == ExtraChannel::SpotColor {
             let mut color = [0.0f32; 4];
             for slot in &mut color {

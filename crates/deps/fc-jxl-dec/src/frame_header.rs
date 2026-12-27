@@ -217,11 +217,7 @@ impl BlendingInfo {
         } else {
             0
         };
-        let clamp = if needs_alpha || mode == BlendingMode::Mul {
-            bool_(br)?
-        } else {
-            false
-        };
+        let clamp = (needs_alpha || mode == BlendingMode::Mul) && bool_(br)?;
         let source = if full_frame && mode == BlendingMode::Replace {
             0
         } else {
