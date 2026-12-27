@@ -63,13 +63,6 @@ pub fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
         idx = idx
             .checked_add(3)
             .ok_or(Error::Overflow("hvcC offset overflow"))?;
-        if matches!(kind, 32..=34) {
-            // Fallible reserve for the declared count (each entry is at
-            // least a 2-byte length on the wire) instead of infallible push
-            // growth over up to 65,535 entries per array.
-            sets.try_reserve(count)
-                .map_err(|_| Error::Allocation("hvcC parameter sets"))?;
-        }
         for _ in 0..count {
             let len = usize::from(
                 be_u16(
@@ -87,12 +80,14 @@ pub fn hvcc_param_sets(hvcc: &[u8]) -> Result<(usize, Vec<Vec<u8>>)> {
             let nal = hvcc
                 .get(idx..end)
                 .ok_or(Error::Truncated("truncated hvcC NALU"))?;
-            if matches!(kind, 32..=34) {
-                // Parameter-set NALs carry a 2-byte header; shorter entries
-                // are empty-entry amplification, not parameter sets.
-                if nal.len() < 2 {
-                    return Err(Error::Invalid("hvcC parameter NAL too short"));
-                }
+            if matches!(kind, 32..=34) && nal.len() >= 2 {
+                // Fallible reserve per real entry. Shorter legacy entries
+                // are skipped, not pushed: they cannot amplify memory, and
+                // usable parameter sets in the same record stay available
+                // (the writers reject short NALs, so new records never
+                // contain them).
+                sets.try_reserve(1)
+                    .map_err(|_| Error::Allocation("hvcC parameter sets"))?;
                 sets.push(copy_nal(nal)?);
             }
             idx = end;
@@ -177,9 +172,12 @@ pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> Result<(Vec<u8>, bool)> 
     // length prefix per NAL): reserve once instead of infallible growth.
     let mut total = 0_usize;
     for nalu in &nalus {
-        if hevc_nalu_type(nalu) == Some(35) || u32::try_from(nalu.len()).is_err() {
+        if hevc_nalu_type(nalu) == Some(35) {
             continue;
         }
+        // A NAL that does not fit the 4-byte length prefix is an error,
+        // never a silently dropped slice.
+        u32::try_from(nalu.len()).map_err(|_| Error::Overflow("hvcC NALU length"))?;
         total = total
             .checked_add(4)
             .and_then(|t| t.checked_add(nalu.len()))
@@ -197,9 +195,7 @@ pub fn annex_b_to_hvcc_with_keyframe(annex_b: &[u8]) -> Result<(Vec<u8>, bool)> 
         if kind == Some(35) {
             continue;
         }
-        let Ok(len) = u32::try_from(nalu.len()) else {
-            continue;
-        };
+        let len = u32::try_from(nalu.len()).map_err(|_| Error::Overflow("hvcC NALU length"))?;
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(nalu);
     }
@@ -225,6 +221,12 @@ pub fn extract_hvcc_from_annex_b(annex_b: &[u8]) -> Option<Vec<u8>> {
     let mut sps: Vec<Vec<u8>> = Vec::new();
     let mut pps: Vec<Vec<u8>> = Vec::new();
     for nalu in annex_b_nalus(annex_b) {
+        // Reject short parameter NALs in every arm: a record carrying one
+        // is rejected by hvcc_param_sets' consumers downstream, so it must
+        // not be installed as track configuration here.
+        if matches!(hevc_nalu_type(nalu), Some(32..=34)) && nalu.len() < 2 {
+            return None;
+        }
         match hevc_nalu_type(nalu) {
             Some(32) => vps.push(copy_nal(nalu).ok()?),
             Some(33) => sps.push(copy_nal(nalu).ok()?),
@@ -493,17 +495,31 @@ mod tests {
     }
 
     #[test]
-    fn param_sets_reject_bad_version_and_empty_nals() {
+    fn param_sets_reject_bad_version_and_skip_empty_nals() -> Result<(), Error> {
         let mut record = vec![2_u8];
         record.extend_from_slice(&[0_u8; 20]); // bytes 1..=20
         record.push(3); // lengthSizeMinusOne=3 at 21
         record.push(1); // one array at 22
-        record.extend_from_slice(&[32, 0, 1]); // VPS array, count 1
-        record.extend_from_slice(&[0, 0]); // zero-length NAL
+        record.extend_from_slice(&[32, 0, 2]); // VPS array, count 2
+        record.extend_from_slice(&[0, 0]); // zero-length entry
+        record.extend_from_slice(&[0, 2, 0x40, 0x01]); // one real 2-byte NAL
         assert!(matches!(hvcc_param_sets(&record), Err(Error::Invalid(_))));
+        // Legacy empty entries are skipped (never pushed, so they cannot
+        // amplify memory); the usable entry remains available.
         record[0] = 1;
-        record.extend_from_slice(&[0x40, 0x01]); // now a 2-byte NAL... len field still 0
-        assert!(hvcc_param_sets(&record).is_err());
+        let (_, sets) = hvcc_param_sets(&record)?;
+        assert_eq!(sets, [[0x40, 0x01]]);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_rejects_short_parameter_nals() {
+        // Complete SPS (full PTL) followed by a 1-byte PPS header: the
+        // extracted record must not be installed as track configuration.
+        let mut annex_b = vec![0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00];
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78]);
+        annex_b.extend_from_slice(&[0, 0, 1, 0x44]);
+        assert!(extract_hvcc_from_annex_b(&annex_b).is_none());
     }
 
     #[test]
