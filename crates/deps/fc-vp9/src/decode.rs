@@ -3058,6 +3058,13 @@ impl DecoderState {
         data: &[u8],
         pts: Option<i64>,
     ) -> Result<Option<crate::DecodedFrame>> {
+        fn fallible_clone<T: Copy>(src: &[T]) -> Result<Vec<T>> {
+            let mut v: Vec<T> = Vec::new();
+            v.try_reserve_exact(src.len())
+                .map_err(|_| Error::invalid("VP9 decoder snapshot allocation failed"))?;
+            v.extend_from_slice(src);
+            Ok(v)
+        }
         let snapshot = (
             self.probs.clone(),
             self.seg.clone(),
@@ -3065,10 +3072,10 @@ impl DecoderState {
             self.lf_ref_deltas,
             self.lf_mode_deltas,
             self.ref_sign_bias,
-            self.prev_segment_ids.clone(),
-            self.cur_segment_ids.clone(),
-            self.prev_mvs.clone(),
-            self.prev_ref_frames.clone(),
+            fallible_clone(&self.prev_segment_ids)?,
+            fallible_clone(&self.cur_segment_ids)?,
+            fallible_clone(&self.prev_mvs)?,
+            fallible_clone(&self.prev_ref_frames)?,
             self.have_prev_dims,
             self.prev_width,
             self.prev_height,

@@ -52,6 +52,18 @@ use crate::video_container::US_TIMESCALE;
 /// CPU video track. Chosen so four simultaneous full-HD tracks stay below 1 GiB.
 pub(crate) const STREAMING_VIDEO_MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Charged working set for one admitted fc-vp9 streaming encode at the
+/// pipeline's fixed speed preset (6, the fast partition path): the larger
+/// of the tight four-frame floor and fc-vp9's own workspace estimate,
+/// plus the shared codec headroom.
+#[cfg(feature = "video-cpu-vp9-enc")]
+fn vp9_streaming_working_bytes(width: u32, height: u32, frame_bytes: u64) -> u64 {
+    frame_bytes
+        .saturating_mul(4)
+        .max(encoder_workspace_bytes(width, height, 6))
+        .saturating_add(CODEC_WORKING_HEADROOM_BYTES)
+}
+
 /// Headroom reserved for codec-internal state that has no published estimator
 /// (`rav1e`, `fc-vp9`, `fc-jpeg-enc`). Keeping this explicit makes the cap
 /// check reproducible instead of relying on luck. Four megabytes is enough for
@@ -1812,11 +1824,11 @@ impl CpuVideoStreamEncoder {
                 // source/reconstruction planes, writer reserves, contexts,
                 // packed output) instead of a fixed allowance; the tight
                 // four-frame term remains as a floor for small frames.
-                let working = geometry
-                    .frame_bytes
-                    .saturating_mul(4)
-                    .max(encoder_workspace_bytes(geometry.width, geometry.height))
-                    .saturating_add(CODEC_WORKING_HEADROOM_BYTES);
+                let working = vp9_streaming_working_bytes(
+                    geometry.width,
+                    geometry.height,
+                    geometry.frame_bytes,
+                );
                 // Admit before the encoder is constructed so a tight cap fails
                 // without leaving an unjoined codec context.
                 let slots = self.admit_slots(geometry, working, &self.path)?;
@@ -2315,4 +2327,23 @@ pub(crate) fn encode_frames_cpu(
         encoder.push_frame(frame.as_ref())?;
     }
     encoder.finish()
+}
+
+#[cfg(all(test, feature = "video-cpu-vp9-enc"))]
+mod vp9_admission_tests {
+    use super::{STREAMING_VIDEO_MEMORY_CAP_BYTES, vp9_streaming_working_bytes};
+
+    /// The full admission sum (working set + at least one raw frame slot)
+    /// for a 2560x1440 VP9 streaming encode must fit the 256 MiB cap.
+    #[test]
+    fn vp9_1440p_admission_fits_streaming_cap() {
+        let (width, height) = (2560_u32, 1440_u32);
+        let frame_bytes = u64::from(width) * u64::from(height) * 3 / 2;
+        let working = vp9_streaming_working_bytes(width, height, frame_bytes);
+        let needed = working.saturating_add(frame_bytes);
+        assert!(
+            needed < STREAMING_VIDEO_MEMORY_CAP_BYTES,
+            "1440p VP9 admission sum {needed} must fit the streaming cap"
+        );
+    }
 }

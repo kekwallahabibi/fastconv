@@ -256,7 +256,7 @@ fn truncated_packet_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
 fn workspace_estimate_admits_1440p_under_streaming_cap() {
     // The streaming pipeline cap is 256 MiB; a 2560x1440 VP9 job must be
     // admittable under it (round-3 architecture finding).
-    let estimate = fc_vp9::encoder_workspace_bytes(2560, 1440);
+    let estimate = fc_vp9::encoder_workspace_bytes(2560, 1440, 6);
     assert!(
         estimate < 256 * 1024 * 1024,
         "1440p workspace estimate {estimate} must fit the 256 MiB streaming cap"

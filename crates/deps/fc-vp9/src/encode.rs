@@ -274,12 +274,21 @@ fn writer_bit_cap(mi_count: usize) -> usize {
 }
 
 /// Checked estimate of the encoder's peak working set for one frame of the
-/// given dimensions: source + reconstruction padded `u16` planes, mode
-/// context vectors, boolean-writer reserves, and the packed output packet.
-/// Pipelines charge this against their memory budget before admission
-/// instead of approximating the encoder workspace with a fixed allowance.
+/// given dimensions at the given speed preset: source + reconstruction
+/// padded `u16` planes, mode context vectors, boolean-writer caps, and the
+/// packed output packet. Pipelines charge this against their memory budget
+/// before admission instead of approximating the encoder workspace with a
+/// fixed allowance.
+///
+/// Speeds >= 4 use the fast fixed partition path (no work cloning). RD
+/// speeds (0..=3) clone the whole work state per partition candidate:
+/// along the 64->32->16->8 recursion each level retains its parent work,
+/// the best trial so far, and the candidate being evaluated, so up to 9
+/// work copies (reconstruction planes + writer + contexts each; the source
+/// planes are Arc-shared) can be live at once. The estimate charges that
+/// bound for RD speeds.
 #[must_use]
-pub fn encoder_workspace_bytes(width: u32, height: u32) -> u64 {
+pub fn encoder_workspace_bytes(width: u32, height: u32, speed: u32) -> u64 {
     let mi_cols = u64::from(width).div_ceil(8);
     let mi_rows = u64::from(height).div_ceil(8);
     let mi_count = mi_cols.saturating_mul(mi_rows);
@@ -300,11 +309,24 @@ pub fn encoder_workspace_bytes(width: u32, height: u32) -> u64 {
     // finish. Peak writer memory is therefore ~1.25x one cap; charge 1.5x
     // for transient trial-clone slack.
     let writer_cap = mi_count.saturating_mul(2048).saturating_add(4096);
-    let writers = writer_cap.saturating_add(writer_cap / 2);
-    frame_buf
-        .saturating_mul(2)
-        .saturating_add(contexts)
-        .saturating_add(writers)
+    if speed >= 4 {
+        // Fast path: one source (Arc-shared) + one reconstruction buffer,
+        // one live writer at ~1.25x cap peak (charged 1.5x), one contexts set.
+        let writers = writer_cap.saturating_add(writer_cap / 2);
+        frame_buf
+            .saturating_mul(2)
+            .saturating_add(contexts)
+            .saturating_add(writers)
+    } else {
+        // RD path: shared source once + up to 9 cloned work copies
+        // (reconstruction + writer cap + contexts each) + packed-output slack.
+        let per_copy = frame_buf
+            .saturating_add(writer_cap)
+            .saturating_add(contexts);
+        frame_buf
+            .saturating_add(per_copy.saturating_mul(9))
+            .saturating_add(writer_cap / 2)
+    }
 }
 
 #[derive(Debug)]
@@ -474,7 +496,7 @@ impl EncoderInner {
         let work = EncWork {
             enc: BoolEncoder::with_capacity(writer_bit_budget(mi_count), writer_bit_cap(mi_count))?,
             recon,
-            src,
+            src: std::sync::Arc::new(src),
             above_nonzero: vec![fallible(mi_cols.saturating_mul(2), 0)?; 3],
             left_nonzero: vec![fallible(mi_rows.saturating_mul(2), 0)?; 3],
             above_partition: fallible(((mi_cols + 7) >> 3).saturating_mul(8), 0)?,
@@ -704,7 +726,7 @@ fn write_uncompressed_header(
 struct EncWork<'a> {
     enc: BoolEncoder,
     recon: FrameBuf,
-    src: FrameBuf,
+    src: std::sync::Arc<FrameBuf>,
     above_nonzero: Vec<Vec<u8>>,
     left_nonzero: Vec<Vec<u8>>,
     above_partition: Vec<u8>,
