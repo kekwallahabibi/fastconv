@@ -13,8 +13,11 @@
 //!   `Gray8`/`GrayAlpha8`/`Rgb8`/`Rgba8`, RCT, palette, squeeze, all 14
 //!   predictors including the weighted predictor, MA trees, multi-group
 //!   encoding with bounded parallelism, and speed presets.
-//! - `VarDCT` lossy encoding, still-image pipeline wiring, and multi-frame
-//!   animation follow in subsequent slices.
+//! - `VarDCT` (PR 3): lossy XYB encoding with 8x8 DCT-II, adaptive block
+//!   quantization, chroma-from-luma (`cfL`), loop-filter metadata, multi-group
+//!   (`256x256`) global coordinates, ANS/Huffman AC coding, and alpha extra
+//!   channels.
+//! - Still-image pipeline wiring and multi-frame animation follow in subsequent slices.
 
 #![forbid(unsafe_code)]
 
@@ -29,9 +32,12 @@ pub mod headers;
 pub mod modular;
 pub mod modular_transforms;
 pub mod toc;
+pub mod vardct;
+pub mod vardct_math;
 
 pub use api::{EncodeConfig, PixelFormat, Speed, distance_from_quality, validate_image_input};
 pub use error::{EncodeError, Result};
 pub use modular::{
     EntropyMode, ModularOptions, Predictor, RctChoice, encode_modular, encode_modular_with_options,
 };
+pub use vardct::{VardctOptions, encode_vardct, encode_vardct_with_options};

@@ -1097,7 +1097,7 @@ impl JxlDecoder {
         // 1. Chroma upsampling for JPEG-subsampled channels.
         let mut color = coded.color.clone();
         let mut dims = coded.color_dims.clone();
-        if !coded.gray {
+        if !coded.gray || color.len() >= 3 {
             for c in 0..3.min(color.len()) {
                 if header.hshift(c) != 0 {
                     let (w, h) = dims[c];
@@ -1112,7 +1112,7 @@ impl JxlDecoder {
             }
         }
         // 2. Gaborish.
-        if header.restoration.gab && !coded.gray {
+        if header.restoration.gab && (!coded.gray || color.len() >= 3) {
             for c in 0..3.min(color.len()) {
                 let rf = &header.restoration;
                 let (w1, w2) = match c {
@@ -1126,7 +1126,7 @@ impl JxlDecoder {
         }
         // 3. EPF.
         let rf = &header.restoration;
-        if rf.epf_iters > 0 && !coded.gray {
+        if rf.epf_iters > 0 && (!coded.gray || color.len() >= 3) {
             let sigma = if header.encoding == Encoding::VarDct {
                 coded.epf_sigma.clone()
             } else {
@@ -1215,11 +1215,36 @@ impl JxlDecoder {
             let params = color::xyb_params(file_header, metadata.tone_mapping.intensity_target)?;
             let enc = &metadata.color_encoding;
             if coded.gray {
-                let (w, h) = dims[0];
+                let (w, h) = if color.len() >= 3 { dims[1] } else { dims[0] };
                 let mut out = vec![0.0f32; w * h];
-                for i in 0..w * h {
-                    let v = color::xyb_to_encoded(&params, enc, 0.0, color[0][i], 0.0);
-                    out[i] = v[0];
+                if color.len() >= 3 {
+                    // VarDCT grayscale still carries three XYB planes [X, Y, B].
+                    let expected = w
+                        .checked_mul(h)
+                        .ok_or(Error::InvalidValue("XYB grayscale plane overflow"))?;
+                    if color[0].len() < expected
+                        || color[1].len() < expected
+                        || color[2].len() < expected
+                    {
+                        return Err(Error::InvalidValue(
+                            "XYB grayscale planes have mismatched dimensions",
+                        ));
+                    }
+                    for i in 0..expected {
+                        let v = color::xyb_to_encoded(
+                            &params,
+                            enc,
+                            color[0][i],
+                            color[1][i],
+                            color[2][i],
+                        );
+                        out[i] = v[0];
+                    }
+                } else {
+                    for i in 0..w * h {
+                        let v = color::xyb_to_encoded(&params, enc, 0.0, color[0][i], 0.0);
+                        out[i] = v[0];
+                    }
                 }
                 encoded_color.push(out);
             } else {
