@@ -75,7 +75,7 @@ fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
 fc-mp3 = { path = "crates/deps/fc-mp3" }
 fc-h265 = { path = "crates/deps/fc-h265" }
 fc-h264 = { path = "crates/deps/fc-h264", default-features = false }
-fc-vp9 = { path = "crates/deps/fc-vp9" }
+fc-vp9 = { path = "crates/deps/fc-vp9", default-features = false }
 # JPEG XL decode is the in-tree `fc-jxl-dec` crate (see workspace deps above).
 # `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
 # LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;

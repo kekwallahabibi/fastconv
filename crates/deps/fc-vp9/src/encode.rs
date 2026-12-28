@@ -277,7 +277,10 @@ impl EncoderInner {
             .or(config.q)
             .unwrap_or(128)
             .min(255);
-        let fps = config.fps.filter(|f| *f > 0.0).unwrap_or(30.0);
+        let fps = config
+            .fps
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(30.0);
         let speed = config.speed.unwrap_or(6).min(6);
         let mut fwd = Vec::with_capacity(16);
         let mut fwd_lossless = Vec::with_capacity(4);
@@ -289,7 +292,7 @@ impl EncoderInner {
         }
         Self {
             qindex,
-            bitrate_bps: config.bitrate_bps.filter(|b| *b > 0.0),
+            bitrate_bps: config.bitrate_bps.filter(|b| b.is_finite() && *b > 0.0),
             fps,
             fast_partition: speed >= 4,
             queue: VecDeque::new(),
@@ -352,6 +355,16 @@ impl EncoderInner {
     ) -> Result<Vec<u8>> {
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(Error::invalid("VP9 encode dimensions are out of range"));
+        }
+        // The emitted header signals the spec-minimum tile-column count and
+        // the body is a single tile stream; above 4096 px that count is >1
+        // and a decoder would expect size-prefixed per-tile streams.
+        // Multi-tile emit is not implemented yet, so reject instead of
+        // producing an undecodable stream.
+        if width > 4096 {
+            return Err(Error::invalid(
+                "VP9 encode width above 4096 requires multi-tile output (not yet emitted)",
+            ));
         }
         let pixels = u64::from(width).saturating_mul(u64::from(height));
         if pixels > MAX_PIXELS {
@@ -1255,8 +1268,9 @@ impl EncWork<'_> {
         tokens: &[i32],
         y_mode: usize,
         sub_modes: &[usize; 4],
+        block_idx: usize,
     ) -> bool {
-        let (scan, _) = self.scan_and_type(plane, tx_sz, 0, y_mode, sub_modes);
+        let (scan, _) = self.scan_and_type(plane, tx_sz, block_idx, y_mode, sub_modes);
         let seg_eob = 16_usize << (tx_sz << 1);
         let plane_flag = usize::from(plane > 0);
         let mut token_cache = [0_usize; 1024];
@@ -1418,7 +1432,7 @@ impl EncWork<'_> {
                             if write_bits {
                                 nonzero = self.write_tokens(
                                     plane, start_x, start_y, tx_sz, tx_type, &tokens, y_mode,
-                                    sub_modes,
+                                    sub_modes, block_idx,
                                 );
                             } else {
                                 nonzero = tokens.iter().any(|&v| v != 0);

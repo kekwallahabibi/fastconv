@@ -1,6 +1,8 @@
 //! Stateful VP9 decoder: frame headers, tile decoding, reference-frame
 //! management, and the public push/pull surface.
 
+use std::sync::Arc;
+
 use crate::bits::{BitReader, BoolDecoder};
 use crate::consts::{
     ALTREF_FRAME, B_HEIGHT_LOG2, B_WIDTH_LOG2, BLOCK_8X8, BLOCK_64X64, BLOCK_INVALID,
@@ -41,7 +43,14 @@ pub(crate) struct DecoderState {
     pub(crate) probs: ProbTables,
     pub(crate) seg: SegState,
     pub(crate) counts: Counts,
-    ref_slots: [Option<FrameBuf>; NUM_REF_FRAMES],
+    ref_slots: [Option<Arc<FrameBuf>>; NUM_REF_FRAMES],
+    // Color/bit-depth state of the active sequence, set by key/intra-only
+    // frames and inherited by inter frames (they signal no color_config).
+    seq_bit_depth: u32,
+    seq_color_space: u32,
+    seq_color_range: u32,
+    seq_subsampling_x: u32,
+    seq_subsampling_y: u32,
     lf_ref_deltas: [i32; 4],
     lf_mode_deltas: [i32; 2],
     ref_sign_bias: [bool; 4],
@@ -70,6 +79,11 @@ impl DecoderState {
             seg: SegState::default(),
             counts: Counts::default(),
             ref_slots: Default::default(),
+            seq_bit_depth: 8,
+            seq_color_space: 0,
+            seq_color_range: 0,
+            seq_subsampling_x: 1,
+            seq_subsampling_y: 1,
             lf_ref_deltas: [1, 0, -1, -1],
             lf_mode_deltas: [0, 0],
             ref_sign_bias: [false; 4],
@@ -96,8 +110,32 @@ impl DecoderState {
     fn ref_frame(&self, slot: usize) -> Result<&FrameBuf> {
         self.ref_slots
             .get(slot)
-            .and_then(|s| s.as_ref())
+            .and_then(|s| s.as_deref())
             .ok_or_else(|| Error::invalid("VP9 reference slot is not initialized"))
+    }
+
+    /// Dimension/pixel caps, enforced before any geometry-sized allocation
+    /// (R-MEM-02/03): a header may signal up to 65536 per side, but segment
+    /// maps are allocated from these values during header parse.
+    fn validate_dimensions(width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(Error::invalid("VP9 frame dimensions are out of range"));
+        }
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        if pixels > MAX_PIXELS {
+            return Err(Error::invalid(
+                "VP9 frame pixel count exceeds the decoder cap",
+            ));
+        }
+        Ok(())
+    }
+
+    fn alloc_zeroed_usize(n: usize) -> Result<Vec<u8>> {
+        let mut v: Vec<u8> = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|_| Error::invalid("VP9 segment map allocation failed"))?;
+        v.resize(n, 0);
+        Ok(v)
     }
 
     /// `compute_image_size` side effects (§7.2.6).
@@ -106,7 +144,8 @@ impl DecoderState {
         hdr: &mut FrameHeader,
         show_frame: bool,
         error_resilient: bool,
-    ) {
+    ) -> Result<()> {
+        Self::validate_dimensions(hdr.width, hdr.height)?;
         let mi_cols = ((usize::try_from(hdr.width).unwrap_or(0)) + 7) >> 3;
         let mi_rows = ((usize::try_from(hdr.height).unwrap_or(0)) + 7) >> 3;
         hdr.mi_cols = mi_cols;
@@ -120,10 +159,10 @@ impl DecoderState {
             if self.cur_segment_ids.len() == n {
                 self.cur_segment_ids.fill(0);
             } else {
-                self.cur_segment_ids = vec![0; n];
+                self.cur_segment_ids = Self::alloc_zeroed_usize(n)?;
             }
             if self.prev_segment_ids.len() != n {
-                self.prev_segment_ids = vec![0; n];
+                self.prev_segment_ids = Self::alloc_zeroed_usize(n)?;
             }
         }
         hdr.use_prev_frame_mvs = self.have_prev_dims
@@ -135,22 +174,24 @@ impl DecoderState {
         self.prev_height = hdr.height;
         self.prev_show_frame_at_compute = show_frame;
         self.have_prev_dims = true;
+        Ok(())
     }
 
     /// `setup_past_independence` (§7.2.7): invoked when `FrameIsIntra` or
     /// error-resilient.
-    fn setup_past_independence(&mut self, mi_cols: usize, mi_rows: usize) {
+    fn setup_past_independence(&mut self, mi_cols: usize, mi_rows: usize) -> Result<()> {
         self.seg.reset_past_independence();
         let n = mi_cols.saturating_mul(mi_rows);
         if self.prev_segment_ids.len() == n {
             self.prev_segment_ids.fill(0);
         } else {
-            self.prev_segment_ids = vec![0; n];
+            self.prev_segment_ids = Self::alloc_zeroed_usize(n)?;
         }
         self.lf_ref_deltas = [1, 0, -1, -1];
         self.lf_mode_deltas = [0, 0];
         self.ref_sign_bias = [false; 4];
         self.probs.reset_defaults();
+        Ok(())
     }
 
     fn read_delta_q(rd: &mut BitReader<'_>) -> Result<i32> {
@@ -170,6 +211,14 @@ impl DecoderState {
         }
     }
 
+    fn persist_color_state(&mut self, hdr: &FrameHeader) {
+        self.seq_bit_depth = hdr.bit_depth;
+        self.seq_color_space = hdr.color_space;
+        self.seq_color_range = hdr.color_range;
+        self.seq_subsampling_x = hdr.subsampling_x;
+        self.seq_subsampling_y = hdr.subsampling_y;
+    }
+
     fn frame_size(
         &mut self,
         rd: &mut BitReader<'_>,
@@ -179,7 +228,7 @@ impl DecoderState {
     ) -> Result<()> {
         hdr.width = rd.read_bits(16)?.saturating_add(1);
         hdr.height = rd.read_bits(16)?.saturating_add(1);
-        self.compute_image_size(hdr, show_frame, error_resilient);
+        self.compute_image_size(hdr, show_frame, error_resilient)?;
         Ok(())
     }
 
@@ -199,6 +248,14 @@ impl DecoderState {
             hdr.bit_depth = 8;
         }
         hdr.color_space = rd.read_bits(3)?;
+        if hdr.color_space == 7 && (hdr.profile == 0 || hdr.profile == 2) {
+            // CS_RGB is only signalled by profiles 1/3, which are rejected
+            // before color_config; a profile 0/2 stream claiming it is
+            // malformed (VP9 §6.2.2).
+            return Err(Error::invalid(
+                "VP9 CS_RGB color space is invalid for profiles 0 and 2",
+            ));
+        }
         if hdr.color_space == 7 {
             // CS_RGB
             hdr.color_range = 1;
@@ -272,6 +329,7 @@ impl DecoderState {
         if hdr.is_key_frame {
             Self::frame_sync(&mut rd)?;
             Self::color_config(&mut rd, &mut hdr)?;
+            self.persist_color_state(&hdr);
             let (sf0, er0) = (hdr.show_frame, hdr.error_resilient);
             self.frame_size(&mut rd, &mut hdr, sf0, er0)?;
             Self::render_size(&mut rd, &hdr)?;
@@ -300,11 +358,19 @@ impl DecoderState {
                     hdr.subsampling_y = 1;
                     hdr.bit_depth = 8;
                 }
+                self.persist_color_state(&hdr);
                 hdr.refresh_flags = rd.read_bits(8)?;
                 let (sf0, er0) = (hdr.show_frame, hdr.error_resilient);
                 self.frame_size(&mut rd, &mut hdr, sf0, er0)?;
                 Self::render_size(&mut rd, &hdr)?;
             } else {
+                // Inter frames signal no color_config: inherit the active
+                // sequence's bit depth / color state (VP9 §6.2.2).
+                hdr.bit_depth = self.seq_bit_depth;
+                hdr.color_space = self.seq_color_space;
+                hdr.color_range = self.seq_color_range;
+                hdr.subsampling_x = self.seq_subsampling_x;
+                hdr.subsampling_y = self.seq_subsampling_y;
                 hdr.refresh_flags = rd.read_bits(8)?;
                 for i in 0..3 {
                     hdr.ref_frame_idx[i] = usize::try_from(rd.read_bits(3)?).unwrap_or(0);
@@ -321,7 +387,7 @@ impl DecoderState {
                         hdr.width = w;
                         hdr.height = h;
                         let (sf1, er1) = (hdr.show_frame, hdr.error_resilient);
-                        self.compute_image_size(&mut hdr, sf1, er1);
+                        self.compute_image_size(&mut hdr, sf1, er1)?;
                         found = true;
                         break;
                     }
@@ -352,8 +418,18 @@ impl DecoderState {
         hdr.frame_context_idx = usize::try_from(rd.read_bits(2)?).unwrap_or(0);
 
         if hdr.frame_is_intra || hdr.error_resilient {
-            self.setup_past_independence(hdr.mi_cols, hdr.mi_rows);
-            hdr.ref_sign_bias = self.ref_sign_bias;
+            // setup_past_independence resets the persisted RefSignBias
+            // (spec §7.2.7), but an error-resilient *inter* frame has just
+            // signalled its own biases above; clobbering them would desync
+            // the compressed header's compound-reference reads.
+            let signalled_bias = hdr.ref_sign_bias;
+            self.setup_past_independence(hdr.mi_cols, hdr.mi_rows)?;
+            if hdr.frame_is_intra {
+                hdr.ref_sign_bias = self.ref_sign_bias;
+            } else {
+                hdr.ref_sign_bias = signalled_bias;
+                self.ref_sign_bias = signalled_bias;
+            }
             if hdr.is_key_frame || hdr.error_resilient || hdr.reset_frame_context == 3 {
                 for i in 0..FRAME_CONTEXTS {
                     self.probs.save_probs(i);
@@ -757,19 +833,27 @@ struct ModeGrid {
 }
 
 impl ModeGrid {
-    fn new(n: usize) -> Self {
-        Self {
-            y_modes: vec![u16::try_from(DC_PRED).unwrap_or(0); n],
-            sub_modes: vec![[u8::try_from(DC_PRED).unwrap_or(0); 4]; n],
-            skips: vec![0; n],
-            tx_sizes: vec![0; n],
-            segment_ids: vec![0; n],
-            ref_frames: vec![[INTRA_FRAME, NONE_FRAME]; n],
-            interp_filters: vec![0; n],
-            mvs: vec![[[0, 0]; 2]; n],
-            sub_mvs: vec![[[[0, 0]; 4]; 2]; n],
-            mi_sizes: vec![u8::try_from(BLOCK_8X8).unwrap_or(0); n],
-        }
+    fn fallible<T: Clone>(n: usize, fill: T) -> Result<Vec<T>> {
+        let mut v: Vec<T> = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|_| Error::invalid("VP9 mode grid allocation failed"))?;
+        v.resize(n, fill);
+        Ok(v)
+    }
+
+    fn new(n: usize) -> Result<Self> {
+        Ok(Self {
+            y_modes: Self::fallible(n, u16::try_from(DC_PRED).unwrap_or(0))?,
+            sub_modes: Self::fallible(n, [u8::try_from(DC_PRED).unwrap_or(0); 4])?,
+            skips: Self::fallible(n, 0_u8)?,
+            tx_sizes: Self::fallible(n, 0_u8)?,
+            segment_ids: Self::fallible(n, 0_u8)?,
+            ref_frames: Self::fallible(n, [INTRA_FRAME, NONE_FRAME])?,
+            interp_filters: Self::fallible(n, 0_u8)?,
+            mvs: Self::fallible(n, [[0_i32, 0]; 2])?,
+            sub_mvs: Self::fallible(n, [[[0_i32, 0]; 4]; 2])?,
+            mi_sizes: Self::fallible(n, u8::try_from(BLOCK_8X8).unwrap_or(0))?,
+        })
     }
 }
 
@@ -779,7 +863,7 @@ struct TileCtx<'a> {
     probs: ProbTables,
     counts: Counts,
     seg: SegState,
-    ref_slots: &'a [Option<FrameBuf>; NUM_REF_FRAMES],
+    ref_slots: &'a [Option<Arc<FrameBuf>>; NUM_REF_FRAMES],
     prev_mvs: &'a [[[i32; 2]; 2]],
     prev_ref_frames: &'a [[u8; 2]],
     prev_segment_ids: Vec<u8>,
@@ -2529,11 +2613,11 @@ impl TileCtx<'_> {
         let refs: [&FrameBuf; 2] = [
             self.ref_slots
                 .get(slot0)
-                .and_then(|s| s.as_ref())
+                .and_then(|s| s.as_deref())
                 .ok_or_else(|| Error::invalid("VP9 reference slot is not initialized"))?,
             self.ref_slots
                 .get(slot1)
-                .and_then(|s| s.as_ref())
+                .and_then(|s| s.as_deref())
                 .ok_or_else(|| Error::invalid("VP9 reference slot is not initialized"))?,
         ];
         predict_inter_refs(
@@ -2904,7 +2988,7 @@ fn get_tile_offset(tile_num: usize, mis: usize, log2: u32) -> usize {
 }
 
 /// Narrow a decoded frame buffer into the public frame type.
-fn narrow_frame(frame: &FrameBuf, pts: Option<i64>) -> crate::DecodedFrame {
+fn narrow_frame(frame: &FrameBuf, pts: Option<i64>) -> Result<crate::DecodedFrame> {
     let bit_depth = frame.bit_depth;
     let mut planes: Vec<Vec<u8>> = Vec::with_capacity(3);
     let mut strides: Vec<usize> = Vec::with_capacity(3);
@@ -2914,11 +2998,7 @@ fn narrow_frame(frame: &FrameBuf, pts: Option<i64>) -> crate::DecodedFrame {
         if bit_depth <= 8 {
             let need = w.saturating_mul(h);
             if out.try_reserve_exact(need).is_err() {
-                // Allocation failure on a validated frame: fall back to an
-                // empty plane; the caller treats short planes as errors.
-                planes.push(Vec::new());
-                strides.push(w);
-                continue;
+                return Err(Error::invalid("VP9 output plane allocation failed"));
             }
             for yy in 0..h {
                 for xx in 0..w {
@@ -2930,9 +3010,7 @@ fn narrow_frame(frame: &FrameBuf, pts: Option<i64>) -> crate::DecodedFrame {
         } else {
             let need = w.saturating_mul(h).saturating_mul(2);
             if out.try_reserve_exact(need).is_err() {
-                planes.push(Vec::new());
-                strides.push(w.saturating_mul(2));
-                continue;
+                return Err(Error::invalid("VP9 output plane allocation failed"));
             }
             for yy in 0..h {
                 for xx in 0..w {
@@ -2944,7 +3022,7 @@ fn narrow_frame(frame: &FrameBuf, pts: Option<i64>) -> crate::DecodedFrame {
         }
         planes.push(out);
     }
-    crate::DecodedFrame {
+    Ok(crate::DecodedFrame {
         width: frame.width,
         height: frame.height,
         bit_depth,
@@ -2953,7 +3031,7 @@ fn narrow_frame(frame: &FrameBuf, pts: Option<i64>) -> crate::DecodedFrame {
         planes,
         strides,
         pts,
-    }
+    })
 }
 
 fn plane_dims(frame: &FrameBuf, plane: usize) -> (usize, usize) {
@@ -2990,7 +3068,7 @@ impl DecoderState {
                 slot.subsampling_y,
             );
             let _ = (w, h, bd, sx, sy);
-            return Ok(Some(narrow_frame(slot, pts)));
+            return Ok(Some(narrow_frame(slot, pts)?));
         }
         // Validate dimensions before allocating anything (R-MEM-02/03).
         if hdr.width == 0
@@ -3005,6 +3083,25 @@ impl DecoderState {
             return Err(Error::invalid(
                 "VP9 frame pixel count exceeds the decoder cap",
             ));
+        }
+        // Reference scaling bounds (VP9 §6.2.4 semantics): each referenced
+        // frame may be at most 16x and at least 1/2 of the current size per
+        // axis. Outside this range the resampling intermediate in
+        // predict_block_from_ref grows without bound (step_y >> 16).
+        if !hdr.frame_is_intra {
+            for i in 0..3 {
+                let (rw, rh) = self.ref_dims(hdr.ref_frame_idx[i]);
+                if rw == 0 || rh == 0 {
+                    continue;
+                }
+                let (cw, ch) = (u64::from(hdr.width), u64::from(hdr.height));
+                let (rw, rh) = (u64::from(rw), u64::from(rh));
+                if cw > 2 * rw || rw > 16 * cw || ch > 2 * rh || rh > 16 * ch {
+                    return Err(Error::invalid(
+                        "VP9 reference frame scaling ratio is out of range",
+                    ));
+                }
+            }
         }
         if hdr.header_size == 0 {
             return Err(Error::invalid("VP9 frame has an empty compressed header"));
@@ -3048,7 +3145,7 @@ impl DecoderState {
                 hdr: hdr.clone(),
                 frame: frame_buf,
                 dec: BoolDecoder::new(&[0_u8; 1])?,
-                grid: ModeGrid::new(n_mi),
+                grid: ModeGrid::new(n_mi)?,
                 above_nonzero: vec![vec![0; hdr.mi_cols.saturating_mul(2)]; 3],
                 left_nonzero: vec![vec![0; hdr.mi_rows.saturating_mul(2)]; 3],
                 above_partition: vec![0; hdr.sb64_cols.saturating_mul(8)],
@@ -3200,18 +3297,21 @@ impl DecoderState {
         }
 
         let output = if hdr.show_frame {
-            Some(narrow_frame(&frame, pts))
+            Some(narrow_frame(&frame, pts)?)
         } else {
             None
         };
 
-        // Reference frame update (spec section 8.10).
+        // Reference frame update (spec section 8.10). All slots refreshed by
+        // this frame share one Arc buffer instead of deep-cloning the planes
+        // into each slot (a keyframe refreshes all 8 slots).
         if hdr.refresh_flags != 0 {
+            let shared = Arc::new(frame);
             for i in 0..NUM_REF_FRAMES {
                 if (hdr.refresh_flags >> i) & 1 == 1
                     && let Some(slot) = self.ref_slots.get_mut(i)
                 {
-                    *slot = Some(frame.clone());
+                    *slot = Some(Arc::clone(&shared));
                 }
             }
         }
@@ -3268,6 +3368,30 @@ pub(crate) fn split_superframe(data: &[u8]) -> Vec<&[u8]> {
     frames
 }
 
+/// Peek whether a coded frame would be displayed (`show_frame` or
+/// `show_existing_frame`), reading only the leading uncompressed-header
+/// bits. Any parse shortfall defaults to `true` so a malformed frame still
+/// reaches the decoder's own error path instead of being silently dropped.
+fn peek_displayable(data: &[u8]) -> bool {
+    fn peek(data: &[u8]) -> Option<bool> {
+        let mut rd = BitReader::new(data);
+        if rd.read_bits(2).ok()? != FRAME_MARKER {
+            return Some(true);
+        }
+        let profile_low = rd.read_bits(1).ok()?;
+        let profile_high = rd.read_bits(1).ok()?;
+        if ((profile_high << 1) | profile_low) == 3 {
+            rd.read_bits(1).ok()?; // reserved_zero (profile 3)
+        }
+        if rd.read_bits(1).ok()? == 1 {
+            return Some(true); // show_existing_frame
+        }
+        rd.read_bits(1).ok()?; // frame_type (= key frame)
+        Some(rd.read_bits(1).ok()? == 1) // show_frame
+    }
+    peek(data).unwrap_or(true)
+}
+
 /// Stateful VP9 decoder with a push/pull API.
 #[derive(Debug, Default)]
 pub struct Vp9Decoder {
@@ -3289,8 +3413,24 @@ impl Vp9Decoder {
     /// Returns [`Error::Invalid`] for malformed bitstreams and
     /// propagates header-decode failures; see [`next_frame`](Self::next_frame).
     pub fn push(&mut self, data: &[u8], pts: Option<i64>) -> Result<()> {
-        for sub in split_superframe(data) {
-            self.pending.push_back((sub.to_vec(), pts));
+        let parts = split_superframe(data);
+        // Spatial-scalability superframes may carry several shown layers;
+        // only the last displayable frame is output, earlier shown layers
+        // still decode (they update references) but are suppressed.
+        let last_shown = parts.iter().rposition(|part| peek_displayable(part));
+        for (idx, sub) in parts.iter().enumerate() {
+            if let Some(last) = last_shown
+                && idx < last
+                && peek_displayable(sub)
+            {
+                continue;
+            }
+            let mut owned: Vec<u8> = Vec::new();
+            owned
+                .try_reserve_exact(sub.len())
+                .map_err(|_| Error::invalid("VP9 packet allocation failed"))?;
+            owned.extend_from_slice(sub);
+            self.pending.push_back((owned, pts));
         }
         Ok(())
     }

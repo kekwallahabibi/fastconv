@@ -18,8 +18,9 @@ pub(crate) const NUM_REF_FRAMES: usize = 8;
 /// 65536, but allocating ref slots at that size from an untrusted header is a
 /// memory bomb; 16384 still covers every real stream (8K UHD is 7680x4320).
 pub(crate) const MAX_DIMENSION: u32 = 16384;
-/// Maximum luma samples per frame (2^28 ≈ 268 Mpixel, > 8K UHD).
-pub(crate) const MAX_PIXELS: u64 = 1 << 28;
+/// Maximum luma samples per frame (2^26 ≈ 67 Mpixel, still covers 8K UHD at
+/// 7680x4320). Validated before any geometry-sized allocation (R-MEM-02/03).
+pub(crate) const MAX_PIXELS: u64 = 1 << 26;
 
 // Block-size indices (spec §7.4.3): 4X4, 4X8, 8X4, 8X8, 8X16, 16X8, 16X16,
 // 16X32, 32X16, 32X32, 32X64, 64X32, 64X64.

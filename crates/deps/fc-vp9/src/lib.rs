@@ -8,23 +8,36 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod bits;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod consts;
+#[cfg(feature = "decoder")]
 mod decode;
+#[cfg(feature = "encoder")]
 mod encode;
 mod error;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod header;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod loopfilter;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod predict;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod probs;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod tables;
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 mod transform;
 
+#[cfg(feature = "decoder")]
 pub use decode::Vp9Decoder;
+#[cfg(feature = "encoder")]
 pub use encode::{EncodedPacket, Vp9Encoder, Vp9EncoderConfig};
 pub use error::{Error, Result};
 
 /// One decoded 8-bit (or 10/12-bit little-endian u16) planar 4:2:0 frame.
+#[cfg(feature = "decoder")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedFrame {
     /// Visible width in samples.
