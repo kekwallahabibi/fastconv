@@ -694,6 +694,7 @@ pub(crate) fn decode_mb_cavlc(
             }
         }
         st.mb_qp[mb_idx] = 0;
+        st.chroma_mode[mb_idx] = 0;
         // NOTE: the running QP predictor is preserved across I_PCM (the
         // zero above is only this MB's deblocking QP); the next MB's
         // mb_qp_delta derives from the pre-PCM running QP.
@@ -1378,6 +1379,7 @@ pub(crate) fn decode_direct_partition(
             let idx = st.w4() * (by).cast_unsigned() as usize + (bx).cast_unsigned() as usize;
             st.coded4[idx] = true;
             st.coded4_l1[idx] = true;
+            st.direct4[idx] = true;
             if let Some((mv0_base, ref0, mv1_base, ref1, direct_zero)) = spatial_derived {
                 let cz = !direct_zero && col_zero_flag(ctx, dpb, mb_x, mb_y, xx, yy);
                 let mv0 = if cz && ref0 == 0 { (0, 0) } else { mv0_base };

@@ -158,6 +158,10 @@ pub(crate) struct MbState {
     /// before L1, so L0-coded blocks must not read as L1-coded when their
     /// L1 motion vectors have not been decoded yet.
     pub coded4_l1: Vec<bool>,
+    /// Per-4x4-block direct-mode flag (`B_Direct` sub-partitions inside
+    /// `B_8x8` MBs keep `mb_direct` false): `CABAC` `ref_idx` contexts must
+    /// exclude direct sub-blocks like whole direct macroblocks.
+    pub direct4: Vec<bool>,
     /// `constrained_intra_pred_flag` of the picture being decoded:
     /// inter-coded neighbours are then unavailable for intra prediction.
     pub constrained_intra: bool,
@@ -219,6 +223,7 @@ impl MbState {
             mvd_abs_l1: fallible_vec((0, 0), n4)?,
             coded4: fallible_vec(false, n4)?,
             coded4_l1: fallible_vec(false, n4)?,
+            direct4: fallible_vec(false, n4)?,
             constrained_intra: false,
             mb_deblock_idc: fallible_vec(0, nmb)?,
             mb_alpha_off: fallible_vec(0, nmb)?,

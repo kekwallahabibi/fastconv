@@ -281,15 +281,9 @@ fn decode_intra_mb_type_cabac(
         let mut ctx = 0_usize;
         let is16 = |mx: i32, my: i32| -> bool {
             match st.mb_available(mx, my, slice_id) {
-                Some(idx) => {
-                    let t = st.mb_type[idx];
-                    // I_16x16 mb_types are 1..=24 in a slice-local numbering
-                    // only for I slices; in P/B intra MBs the stored raw
-                    // ue/bin value differs. We track a dedicated flag via
-                    // intra16 >= 0 instead (see below).
-                    let _ = t;
-                    st.intra16[idx] >= 0
-                }
+                // In I slices, I_NxN is stored as mb_type 0; I_16x16 and
+                // I_PCM are stored nonzero (condTermFlag is 1 for both).
+                Some(idx) => st.mb_type[idx] != 0,
                 None => false,
             }
         };
@@ -343,15 +337,19 @@ fn decode_ref_cabac(
         if st.mb_slice[mb_idx] != slice_id {
             return -1;
         }
-        // Direct/skipped neighbours contribute no ref>0 term to the ref_idx
-        // ctxInc (their stored refIdx for neighbours is the unavailable
-        // marker, matching the reference cache behaviour).
+        // Direct/skipped neighbours contribute no ref>0 term to the
+        // ref_idx ctxInc (whole-MB direct/skip and per-block direct
+        // sub-partitions alike; their derived refIdx values must not
+        // leak into later partitions' contexts).
         if is_b && (st.mb_direct[mb_idx] || st.mb_skipped[mb_idx]) {
             return -1;
         }
         let Some(idx) = st.block4_index(gx, gy) else {
             return -1;
         };
+        if is_b && st.direct4[idx] {
+            return -1;
+        }
         let r = match list {
             List::L0 => st.ref_l0[idx],
             List::L1 => st.ref_l1[idx],
@@ -1077,6 +1075,7 @@ fn decode_mb_cabac(
         // I_PCM state (spec §7.4.5): QPY = 0 and full non-zero counts/CBP
         // for neighbour derivation.
         st.mb_qp[mb_idx] = 0;
+        st.chroma_mode[mb_idx] = 0;
         // Running QP predictor preserved across I_PCM (see CAVLC path).
         let w4v = st.w4();
         for i in 0..16 {

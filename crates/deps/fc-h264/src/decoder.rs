@@ -214,6 +214,28 @@ impl Decoder {
         }
     }
 
+    /// Continuation slices must describe the same geometry as the
+    /// picture already in progress (snapshot taken at its first slice).
+    fn check_continuation_geometry(&self, header: &SliceHeader) -> Res<()> {
+        let (_pps_now, sps_now) = self.lookup_pps_sps(header.pps_id)?;
+        let cur = self
+            .cur
+            .as_ref()
+            .ok_or(DecodeError::Invalid("no picture"))?;
+        if sps_now.mb_width != cur.sps.mb_width
+            || sps_now.mb_height != cur.sps.mb_height
+            || sps_now.width != cur.sps.width
+            || sps_now.height != cur.sps.height
+            || sps_now.crop_left != cur.sps.crop_left
+            || sps_now.crop_right != cur.sps.crop_right
+            || sps_now.crop_top != cur.sps.crop_top
+            || sps_now.crop_bottom != cur.sps.crop_bottom
+        {
+            return Err(DecodeError::Invalid("parameter sets changed mid-picture"));
+        }
+        Ok(())
+    }
+
     fn decode_slice(
         &mut self,
         idr: bool,
@@ -222,7 +244,16 @@ impl Decoder {
     ) -> Res<Option<YuvFrame>> {
         let rbsp = rbsp_from_nal(payload)?;
         let mut r = BitReader::new(&rbsp);
-        let header = self.parse_slice_header(&mut r, idr, nal_ref_idc, &rbsp)?;
+        // Snapshot POC state so a failed slice can roll back the commit
+        // made during header parsing (replacement pictures re-derive).
+        let poc_before = self.poc_state.clone();
+        let header = match self.parse_slice_header(&mut r, idr, nal_ref_idc, &rbsp) {
+            Ok(header) => header,
+            Err(err) => {
+                self.poc_state = poc_before;
+                return Err(err);
+            }
+        };
         if header.redundant_pic_cnt > 0 {
             // Redundant slices repeat primary macroblocks; the primary
             // slices carry the picture (and its MB count/bookkeeping).
@@ -309,24 +340,7 @@ impl Decoder {
             });
             self.cur_state = Some(st);
         } else {
-            // Continuation slice: its parameter sets must describe the
-            // same geometry as the picture already in progress.
-            let (_pps_now, sps_now) = self.lookup_pps_sps(header.pps_id)?;
-            let cur = self
-                .cur
-                .as_ref()
-                .ok_or(DecodeError::Invalid("no picture"))?;
-            if sps_now.mb_width != cur.sps.mb_width
-                || sps_now.mb_height != cur.sps.mb_height
-                || sps_now.width != cur.sps.width
-                || sps_now.height != cur.sps.height
-                || sps_now.crop_left != cur.sps.crop_left
-                || sps_now.crop_right != cur.sps.crop_right
-                || sps_now.crop_top != cur.sps.crop_top
-                || sps_now.crop_bottom != cur.sps.crop_bottom
-            {
-                return Err(DecodeError::Invalid("parameter sets changed mid-picture"));
-            }
+            self.check_continuation_geometry(&header)?;
         }
         // On slice error, discard the partial picture so coverage and
         // completion bookkeeping stay consistent for any caller that
@@ -336,6 +350,7 @@ impl Decoder {
             Err(err) => {
                 self.cur = None;
                 self.cur_state = None;
+                self.poc_state = poc_before;
                 return Err(err);
             }
         };
