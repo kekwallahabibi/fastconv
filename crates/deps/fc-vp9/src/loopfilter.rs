@@ -150,16 +150,13 @@ fn filter_masks(
         || (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2 > blimit_bd;
     let filter = !mask;
     let threshold_bd = 1_i32 << bd_shift;
-    let flat = if filter_size >= TX_8X8 {
-        !((p1 - p0).abs() > threshold_bd
+    let flat = filter_size >= TX_8X8
+        && !((p1 - p0).abs() > threshold_bd
             || (q1 - q0).abs() > threshold_bd
             || (p2 - p0).abs() > threshold_bd
             || (q2 - q0).abs() > threshold_bd
             || (p3 - p0).abs() > threshold_bd
-            || (q3 - q0).abs() > threshold_bd)
-    } else {
-        false
-    };
+            || (q3 - q0).abs() > threshold_bd);
     let flat2 = if filter_size >= TX_16X16 {
         let (q4, q5, q6, q7) = (q(4), q(5), q(6), q(7));
         let (p4, p5, p6, p7) = (p(4), p(5), p(6), p(7));
