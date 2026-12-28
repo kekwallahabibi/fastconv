@@ -1240,6 +1240,16 @@ fn assemble_modular_stream(
     out.into_bytes()
 }
 
+/// Fixed working-set overhead (bytes) charged on top of the per-sample peak:
+/// weighted-predictor scoring buffers, entropy-code metadata, and misc
+/// retained capacities that exist even for a 1x1 image.
+pub const WORKING_FIXED_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// Per-context working-set overhead (bytes): one ANS encoder table cluster
+/// (padded distribution, cumulative starts, inverse-slot and alias tables
+/// over 4096 slots) plus Huffman equivalents.
+pub const WORKING_PER_CONTEXT_OVERHEAD_BYTES: usize = 48 * 1024;
+
 fn check_working_budget(
     width: usize,
     height: usize,
@@ -1254,8 +1264,23 @@ fn check_working_budget(
     // + recon scratch copy (4) + retained tokens (8)
     // + ANS chunk staging allowance (16, worst-case single section).
     let per_sample = std::mem::size_of::<i32>() * 2 + std::mem::size_of::<Token>() + 16;
+    // Context count is bounded by channels after transforms (<= 5x the
+    // original channel count under two squeeze pairs; palette uses one).
+    let max_contexts = format
+        .channels()
+        .checked_mul(5)
+        .ok_or(EncodeError::SizeOverflow)?;
+    let overhead = WORKING_FIXED_OVERHEAD_BYTES
+        .checked_add(
+            max_contexts
+                .checked_mul(WORKING_PER_CONTEXT_OVERHEAD_BYTES)
+                .ok_or(EncodeError::SizeOverflow)?,
+        )
+        .ok_or(EncodeError::SizeOverflow)?;
     let working = samples
         .checked_mul(per_sample)
+        .ok_or(EncodeError::SizeOverflow)?
+        .checked_add(overhead)
         .ok_or(EncodeError::SizeOverflow)?;
     if working > max_working_bytes {
         return Err(EncodeError::LimitExceeded(

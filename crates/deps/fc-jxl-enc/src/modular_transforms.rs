@@ -99,14 +99,24 @@ impl Default for WeightedHeader {
 
 impl WeightedHeader {
     fn write(self, bw: &mut BitWriter) -> Result<()> {
+        // Fields are 5 bits (parameters) and 4 bits (weights); reject
+        // out-of-range values instead of letting write_bits truncate them.
+        let params = [
+            self.p1c, self.p2c, self.p3ca, self.p3cb, self.p3cc, self.p3cd, self.p3ce,
+        ];
+        if params.iter().any(|&v| v > 31)
+            || [self.w0, self.w1, self.w2, self.w3].iter().any(|&v| v > 15)
+        {
+            return Err(EncodeError::UnrepresentableValue(
+                "weighted predictor parameter out of range",
+            ));
+        }
         if self == Self::default() {
             bw.write_bool(true);
             return bw.check();
         }
         bw.write_bool(false);
-        for val in [
-            self.p1c, self.p2c, self.p3ca, self.p3cb, self.p3cc, self.p3cd, self.p3ce,
-        ] {
+        for val in params {
             bw.write_bits(u64::from(val), 5);
         }
         for val in [self.w0, self.w1, self.w2, self.w3] {
@@ -673,20 +683,22 @@ pub fn apply_squeeze_forward(
                 return Err(EncodeError::InvalidConfig("vsqueeze height <= 1"));
             }
         }
-        let mut residuals: Vec<ModularChannel> = Vec::new();
-        try_reserve_exact(&mut residuals, num, "squeeze residuals")?;
-        for channel in channels.iter_mut().take(end).skip(begin) {
-            let (avg, res) = if step.horizontal {
-                if channel.width <= 1 {
-                    return Err(EncodeError::InvalidConfig("hsqueeze width <= 1"));
-                }
+        // Stage every (avg, residual) pair first; only commit once all
+        // targets succeeded, so an UnrepresentableValue/OOM on a later
+        // channel never loses earlier channels' original samples.
+        let mut staged: Vec<(ModularChannel, ModularChannel)> = Vec::new();
+        try_reserve_exact(&mut staged, num, "squeeze staged")?;
+        for channel in &channels[begin..end] {
+            let pair = if step.horizontal {
                 hsqueeze_forward(channel)?
             } else {
-                if channel.height <= 1 {
-                    return Err(EncodeError::InvalidConfig("vsqueeze height <= 1"));
-                }
                 vsqueeze_forward(channel)?
             };
+            staged.push(pair);
+        }
+        let mut residuals: Vec<ModularChannel> = Vec::new();
+        try_reserve_exact(&mut residuals, num, "squeeze residuals")?;
+        for (channel, (avg, res)) in channels[begin..end].iter_mut().zip(staged) {
             *channel = avg;
             residuals.push(res);
         }
@@ -744,4 +756,51 @@ pub fn build_squeeze_steps(channels: &[ModularChannel], max_pairs: usize) -> Vec
         }
     }
     steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weighted_header_rejects_out_of_range_fields() {
+        let mut bw = BitWriter::new(1024);
+        let bad = WeightedHeader {
+            p1c: 32,
+            ..WeightedHeader::default()
+        };
+        assert!(matches!(
+            bad.write(&mut bw),
+            Err(EncodeError::UnrepresentableValue(_))
+        ));
+        let bad_w = WeightedHeader {
+            w0: 16,
+            ..WeightedHeader::default()
+        };
+        assert!(matches!(
+            bad_w.write(&mut bw),
+            Err(EncodeError::UnrepresentableValue(_))
+        ));
+        assert!(WeightedHeader::default().write(&mut bw).is_ok());
+    }
+
+    #[test]
+    fn squeeze_failure_leaves_channels_untouched() -> Result<()> {
+        let mut first = ModularChannel::try_new(2, 1, Some((0, 0)))?;
+        first.data = vec![2, 0];
+        let mut second = ModularChannel::try_new(2, 1, Some((0, 0)))?;
+        second.data = vec![i32::MAX, i32::MIN];
+        let mut channels = vec![first, second];
+        let steps = [SqueezeParams {
+            horizontal: true,
+            in_place: true,
+            begin_channel: 0,
+            num_channels: 2,
+        }];
+        assert!(apply_squeeze_forward(&mut channels, &steps).is_err());
+        assert_eq!(channels[0].data, vec![2, 0]);
+        assert_eq!(channels[1].data, vec![i32::MAX, i32::MIN]);
+        assert_eq!(channels.len(), 2);
+        Ok(())
+    }
 }

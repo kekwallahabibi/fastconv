@@ -633,21 +633,25 @@ fn lossy_rgba_force_squeeze_keeps_alpha_exact() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn working_budget_boundary_is_exact() {
-    // 16x16 RGB = 768 samples; charged peak is 32 bytes/sample.
+    // Charged peak: 32 bytes/sample + fixed overhead + per-context overhead
+    // for at most 5x channels contexts (RGB: 15 contexts).
+    let overhead = fc_jxl_enc::modular::WORKING_FIXED_OVERHEAD_BYTES
+        + 15 * fc_jxl_enc::modular::WORKING_PER_CONTEXT_OVERHEAD_BYTES;
     let pixels = vec![12u8; 16 * 16 * 3];
+    let charged = 768 * 32 + overhead;
     let mut cfg = EncodeConfig {
         lossless: true,
-        max_working_bytes: 768 * 32 - 1,
+        max_working_bytes: charged - 1,
         ..EncodeConfig::default()
     };
     assert!(matches!(
         encode_modular(&pixels, 16, 16, PixelFormat::Rgb8, &cfg),
         Err(EncodeError::LimitExceeded(_))
     ));
-    cfg.max_working_bytes = 768 * 32;
+    cfg.max_working_bytes = charged;
     assert!(encode_modular(&pixels, 16, 16, PixelFormat::Rgb8, &cfg).is_ok());
-    // A tight-but-admissible budget must fall back to non-palette coding,
-    // not hard-fail in the optional palette builder.
+    // Below the mandatory working set (entropy tables alone exceed 96 bytes)
+    // admission must fail before allocating.
     let tiny = vec![7u8, 8, 9];
     let tiny_cfg = EncodeConfig {
         lossless: true,
@@ -655,5 +659,15 @@ fn working_budget_boundary_is_exact() {
         max_working_bytes: 96,
         ..EncodeConfig::default()
     };
-    assert!(encode_modular(&tiny, 1, 1, PixelFormat::Rgb8, &tiny_cfg).is_ok());
+    assert!(matches!(
+        encode_modular(&tiny, 1, 1, PixelFormat::Rgb8, &tiny_cfg),
+        Err(EncodeError::LimitExceeded(_))
+    ));
+    // At exactly the mandatory budget a tiny image encodes (optional palette
+    // simply does not fit and falls back to plain coding).
+    let exact_cfg = EncodeConfig {
+        max_working_bytes: 3 * 32 + overhead,
+        ..tiny_cfg
+    };
+    assert!(encode_modular(&tiny, 1, 1, PixelFormat::Rgb8, &exact_cfg).is_ok());
 }
