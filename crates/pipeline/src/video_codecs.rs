@@ -29,12 +29,12 @@ use fastconv_domain::{VideoCodec, VideoQuality};
     reason = "rate-control helper is used only by feature-gated video tests"
 )]
 use fastconv_domain::{VideoEncodeMode, VideoRateControl};
+#[cfg(feature = "video-cpu-h264-dec")]
+use fc_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
 use fc_yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 #[cfg(feature = "video-cpu-av1-dec")]
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
-#[cfg(feature = "video-cpu-h264-dec")]
-use rusty_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 #[cfg(feature = "video-cpu-h265-dec")]
 use rusty_h265::Decoder as HevcDecoder;
 #[cfg(feature = "video-cpu-vp9-dec")]
@@ -890,10 +890,20 @@ pub(crate) fn decode_video_track(
             for (index, packet) in ordered.iter().enumerate() {
                 let annex_b = avcc_to_annex_b(&track.config, &packet.data, true)
                     .map_err(|reason| decode_error(path, reason))?;
-                let frame = decoder
+                let mut completed: Vec<H264YuvFrame> = Vec::new();
+                if let Some(frame) = decoder
                     .decode(&annex_b)
-                    .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?;
-                if let Some(frame) = frame {
+                    .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+                {
+                    completed.push(frame);
+                }
+                while let Some(frame) = decoder
+                    .decode(&[])
+                    .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+                {
+                    completed.push(frame);
+                }
+                for frame in completed {
                     let yuv = h264_frame(frame, packet.pts, packet.duration);
                     if needs_reorder {
                         reorder.push(yuv);
@@ -904,8 +914,26 @@ pub(crate) fn decode_video_track(
                     }
                 }
             }
+            while let Some(frame) = decoder
+                .decode(&[])
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                let (pts, duration) = ordered.last().map_or((0, 0), |p| (p.pts, p.duration));
+                let yuv = h264_frame(frame, pts, duration);
+                if needs_reorder {
+                    reorder.push(yuv);
+                } else {
+                    frames.push(yuv);
+                }
+            }
             if needs_reorder {
                 flush_h264_reorder_vec(&mut reorder, &mut frames);
+            }
+            if decoder.has_unfinished_picture() {
+                return Err(decode_error(
+                    path,
+                    "H.264 decode failed: truncated stream (incomplete final picture)",
+                ));
             }
             Ok(frames)
         }
@@ -1865,6 +1893,11 @@ mod streaming {
         ) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let mut decoder = H264Decoder::new();
+        // Charge the decoder's peak working set (current picture,
+        // filtered clone, MB state, cropped output, retained
+        // references) against the streaming byte budget before
+        // allocation; the decoder models it from coded geometry.
+        decoder.set_memory_budget_bytes(super::STREAMING_VIDEO_MEMORY_CAP_BYTES);
         let needs_reorder = has_b_frame_reordering(ordered);
         let future_mins = if needs_reorder {
             super::suffix_min_pts(ordered)
@@ -1873,13 +1906,27 @@ mod streaming {
         };
         let mut reorder: Vec<(H264YuvFrame, i64, u64)> =
             Vec::with_capacity(if needs_reorder { 16 } else { 0 });
+        let mut last_stamp: Option<(i64, u64)> = None;
         for (index, packet) in ordered.iter().enumerate() {
             let annex_b = avcc_to_annex_b(&track.config, &packet.data, true)
                 .map_err(|reason| decode_error(path, reason))?;
-            let frame = decoder
+            // Drain every completed picture from this access unit (the
+            // decoder queues any extras for later calls).
+            let mut frames: Vec<H264YuvFrame> = Vec::new();
+            if let Some(frame) = decoder
                 .decode(&annex_b)
-                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?;
-            if let Some(frame) = frame {
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                frames.push(frame);
+            }
+            while let Some(frame) = decoder
+                .decode(&[])
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                frames.push(frame);
+            }
+            last_stamp = Some((packet.pts, packet.duration));
+            for frame in frames {
                 if needs_reorder {
                     reorder.push((frame, packet.pts, packet.duration));
                     let future_min = future_mins.get(index + 1).copied();
@@ -1889,8 +1936,28 @@ mod streaming {
                 }
             }
         }
+        // End-of-stream drain: queued pictures still belong to the last
+        // access unit's timestamp.
+        if let Some((pts, duration)) = last_stamp {
+            while let Some(frame) = decoder
+                .decode(&[])
+                .map_err(|err| decode_error(path, format!("H.264 decode failed: {err}")))?
+            {
+                if needs_reorder {
+                    reorder.push((frame, pts, duration));
+                } else {
+                    emit_h264_frame(path, &frame, pts, duration, on_frame)?;
+                }
+            }
+        }
         if needs_reorder {
             flush_stream_h264_reorder(path, &mut reorder, on_frame)?;
+        }
+        if decoder.has_unfinished_picture() {
+            return Err(decode_error(
+                path,
+                "H.264 decode failed: truncated stream (incomplete final picture)",
+            ));
         }
         Ok(())
     }

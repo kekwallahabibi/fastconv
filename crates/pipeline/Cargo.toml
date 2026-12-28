@@ -33,8 +33,8 @@ container-mpegts = []
 
 # Pure-Rust CPU video codecs. Decoders and encoders are separate so hardware
 # builds can keep only the decode half.
-video-cpu-h264-dec = ["dep:rusty_h264"]
-video-cpu-h264-enc = ["dep:rusty_h264"]
+video-cpu-h264-dec = ["dep:fc-h264", "fc-h264/decoder"]
+video-cpu-h264-enc = ["dep:fc-h264", "fc-h264/encoder"]
 video-cpu-h264 = ["video-cpu-h264-dec", "video-cpu-h264-enc"]
 video-cpu-h265-dec = ["dep:rusty_h265"]
 video-cpu-h265 = ["video-cpu-h265-dec"]
@@ -56,7 +56,7 @@ mobile-99 = [
 ]
 mobile-99-jxl = ["mobile-99", "img-jxl"]
 # Pure-Rust decode-only mobile build: image/audio/remux plus AVIF/HEIC/AV1
-# decode. Drops the heavy CPU encoders (rav1e, heifer/encoder, rusty_h264,
+# decode. Drops the heavy CPU encoders (rav1e, heifer/encoder, fc-h264,
 # rusty_h265, rusty_vp9).
 mobile-99-hw = ["img-avif-dec", "img-heic-dec", "video-cpu-av1-dec"]
 all-codecs = [
@@ -98,7 +98,7 @@ fc-gif.workspace = true
 fc-ico = { workspace = true, optional = true }
 rav1e = { workspace = true, optional = true }
 rav1d-safe = { workspace = true, optional = true }
-rusty_h264 = { workspace = true, optional = true }
+fc-h264 = { workspace = true, optional = true }
 rusty_h265 = { workspace = true, optional = true }
 rusty_vp9 = { workspace = true, optional = true }
 fc-tiff = { workspace = true, optional = true }
