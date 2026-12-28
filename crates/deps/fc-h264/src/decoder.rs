@@ -328,7 +328,17 @@ impl Decoder {
                 return Err(DecodeError::Invalid("parameter sets changed mid-picture"));
             }
         }
-        let frame = self.decode_slice_data(&mut r, &header)?;
+        // On slice error, discard the partial picture so coverage and
+        // completion bookkeeping stay consistent for any caller that
+        // keeps using this decoder after an Err.
+        let frame = match self.decode_slice_data(&mut r, &header) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.cur = None;
+                self.cur_state = None;
+                return Err(err);
+            }
+        };
         Ok(frame)
     }
 
@@ -709,7 +719,7 @@ impl Decoder {
                 let mut cabac_state =
                     crate::cabac::CabacState::new(ctx.kind, header.cabac_init_idc, slice_qp);
                 let pos = crate::cabac::decode_slice_cabac(
-                    r,
+                    r.bytes(),
                     &mut cabac_state,
                     start_byte,
                     &mut cur_pic.pic,

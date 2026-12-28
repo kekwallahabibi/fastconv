@@ -6,7 +6,6 @@
 //! scaled by two.
 
 use crate::DecodeError;
-use crate::bitstream::BitReader;
 use crate::cavlc_dec::Partition;
 use crate::mb::{List, MbState, SliceCtx, SliceKind, pred_motion};
 use crate::params::{PicParams, ScalingLists, SeqParams};
@@ -770,7 +769,7 @@ fn neighbour_transform8(st: &MbState, slice_id: u32, mb_x: i32, mb_y: i32) -> us
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_slice_cabac(
-    r: &mut BitReader<'_>,
+    data: &[u8],
     cab: &mut CabacState,
     start_byte: usize,
     pic: &mut Picture,
@@ -785,12 +784,12 @@ pub(crate) fn decode_slice_cabac(
     poc_curr: i32,
     coverage: &mut [bool],
 ) -> Res<usize> {
-    let data = r.bytes().to_vec();
-    cab.init(&data, start_byte);
+    cab.init(data, start_byte);
     let mb_w = st.mb_w;
     let mb_total = st.mb_w * st.mb_h;
     let mut state = CabacSliceState::new(ctx.qp);
     let mut mb_idx = start_mb;
+    let mut terminated = false;
     while mb_idx < mb_total {
         // Refill zero-pads past EOF forever; without this guard a short
         // truncated slice decodes the whole picture size in garbage MBs.
@@ -805,7 +804,7 @@ pub(crate) fn decode_slice_cabac(
             return Err(DecodeError::Invalid("overlapping slice macroblocks"));
         }
         decode_mb_cabac(
-            &mut CabacWrap { cab, data: &data },
+            &mut CabacWrap { cab, data },
             pic,
             dpb,
             st,
@@ -822,9 +821,15 @@ pub(crate) fn decode_slice_cabac(
         coverage[mb_idx] = true;
         st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
         mb_idx += 1;
-        if cab.terminate(&data) == 1 {
+        if cab.terminate(data) == 1 {
+            terminated = true;
             break;
         }
+    }
+    // Reaching the macroblock limit without end_of_slice_flag means the
+    // slice tail is malformed/missing its terminator.
+    if mb_idx >= mb_total && !terminated {
+        return Err(DecodeError::Invalid("cabac end_of_slice"));
     }
     Ok(mb_idx)
 }
