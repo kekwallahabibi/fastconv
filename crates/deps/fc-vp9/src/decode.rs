@@ -3122,7 +3122,7 @@ impl DecoderState {
         {
             let mut dec = BoolDecoder::new(&data[comp_start..comp_end])?;
             self.parse_compressed_header(&mut hdr, &mut dec)?;
-            dec.exit_bool();
+            dec.exit_bool()?;
         }
 
         // Tile decode.
@@ -3223,7 +3223,7 @@ impl DecoderState {
                     ctx.mi_col_end = get_tile_offset(tile_col + 1, hdr.mi_cols, hdr.tile_cols_log2);
                     ctx.dec = BoolDecoder::new(&data[pos..tile_end])?;
                     ctx.decode_tile()?;
-                    ctx.dec.exit_bool();
+                    ctx.dec.exit_bool()?;
                     pos = tile_end;
                 }
             }

@@ -233,3 +233,20 @@ fn superframe_suppressed_keyframe_still_updates_references()
         }
     }
 }
+
+/// A tile partition truncated mid-stream must be reported as an overrun
+/// instead of decoding zero-padded garbage into a reference frame.
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+#[test]
+fn truncated_packet_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let packet = encode_one_packet(4)?;
+    let truncated = &packet[..packet.len() / 2];
+    let mut decoder = Vp9Decoder::new();
+    decoder.push(truncated, None)?;
+    match decoder.next_frame() {
+        Ok(_) => Err("truncated packet must not decode".into()),
+        Err(Error::Again) => Err("truncated packet must not ask for more input".into()),
+        Err(Error::InvalidData(_)) => Ok(()),
+        Err(err) => Err(format!("unexpected error kind: {err}").into()),
+    }
+}

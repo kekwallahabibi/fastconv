@@ -392,6 +392,7 @@ impl Tx1d {
 /// 2 = inverse WHT with shift 2 (row pass of lossless), 3 = inverse WHT
 /// with shift 0 (column pass of lossless). Input length must be 2^n (n<=5);
 /// for WHT it must be 4.
+#[cfg(feature = "encoder")]
 pub(crate) fn inv_1d_apply(input: &[i64], n: u32, kind: u8) -> Vec<i64> {
     let mut tx = Tx1d::new();
     for (i, &v) in input.iter().enumerate() {

@@ -2,15 +2,18 @@
 //! coder/decoder, per spec §9.1–§9.2. The boolean coder state is 16-bit
 //! `range`/`value` with a bit budget; probabilities are P(bit == 0) * 256.
 
+#[cfg(any(feature = "decoder", feature = "encoder"))]
 use crate::error::{Error, Result};
 
 /// MSB-first fixed-bit reader over a byte slice (spec §9.1).
+#[cfg(feature = "decoder")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
+#[cfg(feature = "decoder")]
 impl<'a> BitReader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
@@ -60,6 +63,7 @@ impl<'a> BitReader<'a> {
 }
 
 /// VP9 boolean decoder (spec §9.2).
+#[cfg(feature = "decoder")]
 #[derive(Debug, Clone)]
 pub(crate) struct BoolDecoder<'a> {
     data: &'a [u8],
@@ -69,8 +73,12 @@ pub(crate) struct BoolDecoder<'a> {
     value: u32,
     range: u32,
     max_bits: i64,
+    // Set when symbols demanded bits past the partition end; exit_bool
+    // reports it as an overrun instead of decoding zero-padded garbage.
+    overread: bool,
 }
 
+#[cfg(feature = "decoder")]
 impl<'a> BoolDecoder<'a> {
     /// `init_bool(sz)`: seed value with the first byte, then read (and check)
     /// the marker bool with probability 128, which must decode to 0.
@@ -89,6 +97,7 @@ impl<'a> BoolDecoder<'a> {
                 .map_err(|_| Error::invalid("VP9 partition size overflow"))?
                 .saturating_mul(8)
                 .saturating_sub(8),
+            overread: false,
         };
         if dec.read_bool(128) != 0 {
             return Err(Error::invalid("VP9 boolean marker is not zero"));
@@ -98,6 +107,7 @@ impl<'a> BoolDecoder<'a> {
 
     fn read_bit(&mut self) -> u32 {
         if self.max_bits <= 0 {
+            self.overread = true;
             return 0;
         }
         self.max_bits -= 1;
@@ -146,10 +156,14 @@ impl<'a> BoolDecoder<'a> {
     /// `exit_bool()`: consume padding bits (must be zero on conforming
     /// streams; tolerated here because partitions share fixed byte ranges and
     /// padding content carries no information).
-    pub(crate) fn exit_bool(&mut self) {
+    pub(crate) fn exit_bool(&mut self) -> Result<()> {
         while self.max_bits > 0 {
             let _ = self.read_bit();
         }
+        if self.overread {
+            return Err(Error::invalid("VP9 boolean partition overrun"));
+        }
+        Ok(())
     }
 }
 
@@ -159,16 +173,20 @@ impl<'a> BoolDecoder<'a> {
 /// overflow `bottom` past 255, in which case a carry propagates into the
 /// already-emitted bits. Renormalisation emits the top bit of `bottom`.
 /// The marker bool (0 at p=128) is encoded by [`BoolEncoder::new`].
+#[cfg(feature = "encoder")]
 #[derive(Debug, Clone)]
 pub(crate) struct BoolEncoder {
     range: u32,
     bottom: u32,
     bits: Vec<u8>,
-    // Latched when a fallible reservation fails; finish() then reports the
-    // failure instead of the process aborting on allocation growth (R-MEM-02).
+    // Latched when a fallible reservation fails or the hard capacity cap is
+    // exceeded; finish() then reports the failure instead of the process
+    // aborting on allocation growth (R-MEM-02).
     failed: bool,
+    cap: usize,
 }
 
+#[cfg(feature = "encoder")]
 impl BoolEncoder {
     pub(crate) fn new() -> Self {
         let mut enc = Self {
@@ -176,22 +194,25 @@ impl BoolEncoder {
             bottom: 0,
             bits: Vec::new(),
             failed: false,
+            cap: usize::MAX,
         };
         enc.write_bool(0, 128);
         enc
     }
 
-    /// Reserve a bit budget up front (one byte per emitted bit); growth
-    /// beyond the budget still goes through fallible chunk reservations.
-    pub(crate) fn with_capacity(bits_budget: usize) -> Result<Self> {
+    /// Reserve a bit budget up front (one byte per emitted bit) with a hard
+    /// capacity cap: growth beyond `cap` latches failure instead of
+    /// allocating, so peak writer memory is bounded by the caller's budget.
+    pub(crate) fn with_capacity(bits_budget: usize, cap: usize) -> Result<Self> {
         let mut bits: Vec<u8> = Vec::new();
-        bits.try_reserve_exact(bits_budget)
+        bits.try_reserve_exact(bits_budget.min(cap))
             .map_err(|_| Error::invalid("VP9 bool encoder allocation failed"))?;
         let mut enc = Self {
             range: 255,
             bottom: 0,
             bits,
             failed: false,
+            cap,
         };
         enc.write_bool(0, 128);
         Ok(enc)
@@ -199,6 +220,10 @@ impl BoolEncoder {
 
     fn ensure_capacity(&mut self, extra: usize) {
         if self.failed {
+            return;
+        }
+        if self.bits.len().saturating_add(extra) > self.cap {
+            self.failed = true;
             return;
         }
         let available = self.bits.capacity() - self.bits.len();
@@ -309,13 +334,14 @@ impl BoolEncoder {
     }
 }
 
+#[cfg(feature = "encoder")]
 impl Default for BoolEncoder {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "decoder", feature = "encoder"))]
 mod tests {
     use super::{BoolDecoder, BoolEncoder};
 

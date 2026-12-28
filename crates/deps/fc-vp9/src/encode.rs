@@ -263,6 +263,16 @@ fn writer_bit_budget(mi_count: usize) -> usize {
     mi_count.saturating_mul(64).saturating_add(4096)
 }
 
+/// Hard cap on boolean-writer entries (one byte per emitted bit). Per 8x8
+/// mode-info block the coded bits are bounded by the coefficient count
+/// (at most 96 coefficients at 4:2:0 in the finest partition) times the
+/// widest level/mode coding, plus partition/mode overhead; 2048 bits per
+/// mi covers that bound with headroom. Exceeding the cap is a codec error,
+/// never unbounded growth, so `encoder_workspace_bytes` can charge it.
+fn writer_bit_cap(mi_count: usize) -> usize {
+    mi_count.saturating_mul(2048).saturating_add(4096)
+}
+
 /// Checked estimate of the encoder's peak working set for one frame of the
 /// given dimensions: source + reconstruction padded `u16` planes, mode
 /// context vectors, boolean-writer reserves, and the packed output packet.
@@ -283,12 +293,10 @@ pub fn encoder_workspace_bytes(width: u32, height: u32) -> u64 {
         .saturating_add(mi_rows.saturating_mul(6))
         .saturating_add(mi_cols.div_ceil(8).saturating_mul(16))
         .saturating_add(mi_rows.div_ceil(8).saturating_mul(16));
-    let writer_entries = mi_count.saturating_mul(64).saturating_add(4096);
-    // Tile writer reserve + compressed-header writer reserve + packed
-    // outputs approximating both bit streams at byte granularity.
-    let writers = writer_entries
-        .saturating_mul(2)
-        .saturating_add(writer_entries / 4);
+    // Both boolean writers are hard-capped (see writer_bit_cap); charge
+    // both caps plus packed-byte approximations of the finished streams.
+    let writer_cap = mi_count.saturating_mul(2048).saturating_add(4096);
+    let writers = writer_cap.saturating_mul(2).saturating_add(writer_cap / 2);
     frame_buf
         .saturating_mul(2)
         .saturating_add(contexts)
@@ -353,7 +361,7 @@ impl EncoderInner {
         let data = self.encode_frame(planes, strides, width, height)?;
         let bits = (data.len() as f64) * 8.0;
         if let Some(bitrate) = self.bitrate_bps {
-            let target = bitrate / self.fps.max(1.0);
+            let target = bitrate / self.fps;
             if bits > target * 1.25 && self.qindex > 0 {
                 self.qindex = (self.qindex + 4).min(255);
             } else if bits < target * 0.75 && self.qindex > 1 {
@@ -460,7 +468,7 @@ impl EncoderInner {
             .map_err(|_| Error::invalid("VP9 encoder context allocation failed"))?;
         sub_modes_grid.resize(mi_count, [u8::try_from(DC_PRED).unwrap_or(0); 4]);
         let work = EncWork {
-            enc: BoolEncoder::with_capacity(writer_bit_budget(mi_count))?,
+            enc: BoolEncoder::with_capacity(writer_bit_budget(mi_count), writer_bit_cap(mi_count))?,
             recon,
             src,
             above_nonzero: vec![fallible(mi_cols.saturating_mul(2), 0)?; 3],
@@ -499,7 +507,8 @@ impl EncoderInner {
         // Compressed header (bool-coded; probs are defaults and we write
         // no diff updates, matching the decoder's reset state).
         {
-            let mut comp = BoolEncoder::with_capacity(writer_bit_budget(mi_count))?;
+            let mut comp =
+                BoolEncoder::with_capacity(writer_bit_budget(mi_count), writer_bit_cap(mi_count))?;
             if !work.lossless {
                 comp.write_literal(2, u32::try_from(TX_MODE_ALLOW_32X32).unwrap_or(0));
                 comp.write_literal(1, 1); // TX_MODE_SELECT
@@ -524,7 +533,8 @@ impl EncoderInner {
             }
             let comp_bytes = comp.finish()?;
             // Tile data.
-            work.enc = BoolEncoder::with_capacity(writer_bit_budget(mi_count))?;
+            work.enc =
+                BoolEncoder::with_capacity(writer_bit_budget(mi_count), writer_bit_cap(mi_count))?;
             let mut r = 0_usize;
             while r < work.mi_rows {
                 for row in &mut work.left_nonzero {
