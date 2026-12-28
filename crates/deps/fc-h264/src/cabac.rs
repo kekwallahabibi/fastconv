@@ -783,6 +783,7 @@ pub(crate) fn decode_slice_cabac(
     slice_id: u32,
     start_mb: usize,
     poc_curr: i32,
+    coverage: &mut [bool],
 ) -> Res<usize> {
     let data = r.bytes().to_vec();
     cab.init(&data, start_byte);
@@ -798,6 +799,11 @@ pub(crate) fn decode_slice_cabac(
         }
         let mb_x = i32::try_from(mb_idx % mb_w).unwrap_or(0);
         let mb_y = i32::try_from(mb_idx / mb_w).unwrap_or(0);
+        // Reject already-covered macroblocks before reconstructing them
+        // (same order as the CAVLC path).
+        if coverage.get(mb_idx).copied().unwrap_or(true) {
+            return Err(DecodeError::Invalid("overlapping slice macroblocks"));
+        }
         decode_mb_cabac(
             &mut CabacWrap { cab, data: &data },
             pic,
@@ -813,6 +819,7 @@ pub(crate) fn decode_slice_cabac(
             mb_y,
             poc_curr,
         )?;
+        coverage[mb_idx] = true;
         st.fill_ref_pics(mb_x, mb_y, &ctx.refs0, &ctx.refs1);
         mb_idx += 1;
         if cab.terminate(&data) == 1 {

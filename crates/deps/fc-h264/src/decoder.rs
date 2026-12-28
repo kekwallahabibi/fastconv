@@ -722,12 +722,9 @@ impl Decoder {
                     slice_id,
                     start_mb,
                     poc_curr,
+                    &mut cur_pic.coverage,
                 )?;
                 for idx in start_mb..pos {
-                    if cur_pic.coverage.get(idx).copied().unwrap_or(true) {
-                        return Err(DecodeError::Invalid("overlapping slice macroblocks"));
-                    }
-                    cur_pic.coverage[idx] = true;
                     st.mb_deblock_idc[idx] = u8::try_from(header.deblocking_idc).unwrap_or(0);
                     st.mb_alpha_off[idx] = header.alpha_offset;
                     st.mb_beta_off[idx] = header.beta_offset;
@@ -872,9 +869,11 @@ impl Decoder {
         cur.pic.ref_poc_blk_l0.clone_from(&st.ref0_pic);
         cur.pic.ref_poc_blk_l1.clone_from(&st.ref1_pic);
         cur.pic.mb_is_intra.clone_from(&st.mb_is_intra);
-        // Deblock a clone for output/DPB: intra prediction uses the raw
-        // (pre-filter) samples, motion compensation uses filtered refs.
-        let mut filtered = cur.pic.clone();
+        // Deblock in place: every slice of this picture has been decoded,
+        // so no further intra prediction reads the raw samples; motion
+        // compensation and output both use the filtered picture. (The
+        // former full-picture clone doubled peak plane allocations.)
+        let mut filtered = cur.pic;
         // Per-slice deblocking control lives in MbState (mb_deblock_idc +
         // offsets recorded per MB at decode time); edges whose Q slice
         // disables filtering are skipped inside deblock_range.

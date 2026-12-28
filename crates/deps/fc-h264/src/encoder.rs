@@ -64,23 +64,24 @@ impl EncoderConfig {
     /// Estimated encoder working set in bytes.
     #[must_use]
     pub fn memory_estimate(&self) -> MemoryEstimate {
-        let coded_w = self.width.div_ceil(16) * 16;
-        let coded_h = self.height.div_ceil(16) * 16;
+        let coded_w = self.width.div_ceil(16).saturating_mul(16);
+        let coded_h = self.height.div_ceil(16).saturating_mul(16);
         let per_ref = coded_w.saturating_mul(coded_h) / 2 * 3;
         // MbState byte size measured from its fields: ~60 B/MB of scalar
-        // arrays plus 36 B per 4x4 block (x16/MB) ≈ 640 B/MB.
+        // arrays plus 36 B per 4x4 block (x16/MB) ≈ 660 B/MB (rounded up
+        // to a conservative 672).
         let nmb = coded_w.saturating_mul(coded_h) / 256;
-        let mb_arrays = nmb.saturating_mul(640);
+        let mb_arrays = nmb.saturating_mul(672);
         // Live set inside encode_picture: source + reconstruction +
         // previous reference pictures (3 frames), one MbState, the
         // slice writer's reserved bound, and the final access-unit
         // assembly buffer sized from actual payload lengths (charged
         // at 2 bytes/sample + slack, its reservation bound).
         let coded_pixels = coded_w.saturating_mul(coded_h);
-        let scratch = coded_pixels
-            .saturating_mul(2)
-            .saturating_add(16_384)
-            .saturating_add(coded_pixels.saturating_mul(4) / 3 + 8192);
+        // Retained slice writer (can grow past its initial reservation
+        // on high-entropy frames) + final assembly buffer, bounded
+        // conservatively at 5 B/sample + slack.
+        let scratch = coded_pixels.saturating_mul(5).saturating_add(32_768);
         MemoryEstimate {
             per_ref_frame: per_ref,
             ref_frames: 2,
