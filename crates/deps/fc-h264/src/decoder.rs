@@ -242,18 +242,29 @@ impl Decoder {
         nal_ref_idc: u32,
         payload: &[u8],
     ) -> Res<Option<YuvFrame>> {
-        let rbsp = rbsp_from_nal(payload)?;
-        let mut r = BitReader::new(&rbsp);
-        // Snapshot POC state so a failed slice can roll back the commit
-        // made during header parsing (replacement pictures re-derive).
+        // Snapshot POC state so ANY failed slice rolls back the commit
+        // made during header parsing (replacement pictures re-derive
+        // from the pre-picture state; completed references/queued
+        // frames are preserved).
         let poc_before = self.poc_state.clone();
-        let header = match self.parse_slice_header(&mut r, idr, nal_ref_idc, &rbsp) {
-            Ok(header) => header,
+        match self.decode_slice_inner(idr, nal_ref_idc, payload) {
+            Ok(frame) => Ok(frame),
             Err(err) => {
                 self.poc_state = poc_before;
-                return Err(err);
+                Err(err)
             }
-        };
+        }
+    }
+
+    fn decode_slice_inner(
+        &mut self,
+        idr: bool,
+        nal_ref_idc: u32,
+        payload: &[u8],
+    ) -> Res<Option<YuvFrame>> {
+        let rbsp = rbsp_from_nal(payload)?;
+        let mut r = BitReader::new(&rbsp);
+        let header = self.parse_slice_header(&mut r, idr, nal_ref_idc, &rbsp)?;
         if header.redundant_pic_cnt > 0 {
             // Redundant slices repeat primary macroblocks; the primary
             // slices carry the picture (and its MB count/bookkeeping).
@@ -350,7 +361,6 @@ impl Decoder {
             Err(err) => {
                 self.cur = None;
                 self.cur_state = None;
-                self.poc_state = poc_before;
                 return Err(err);
             }
         };

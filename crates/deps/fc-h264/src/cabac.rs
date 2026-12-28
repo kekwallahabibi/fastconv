@@ -1244,20 +1244,23 @@ fn decode_mb_cabac(
                 continue;
             }
             for g in &groups {
-                if list == List::L0 {
-                    // This group's blocks become positionally coded at its
-                    // L0 turn: MVP availability (C-to-D substitution, B/C
-                    // copy-from-A) follows partition order, so an earlier
-                    // group counts as available even when it has no L0 MV
-                    // (reads (0,0)/ref-1), while later groups stay
-                    // unavailable until their turn.
-                    for part in g {
-                        for yy in part.by..part.by + part.bh {
-                            for xx in part.bx..part.bx + part.bw {
-                                let idx = st.w4() * (mb_y * 4 + yy).cast_unsigned() as usize
-                                    + (mb_x * 4 + xx).cast_unsigned() as usize;
-                                st.coded4[idx] = true;
-                                st.coded4_l1[idx] = true;
+                // This group's blocks become positionally coded at its
+                // turn for the current list only: MVP availability
+                // (C-to-D substitution, B/C copy-from-A) follows
+                // partition order per list, so an earlier group counts
+                // as available even when it has no MV for this list
+                // (reads (0,0)/ref-1), while later groups stay
+                // unavailable until their own turn for this list.
+                // Marking both lists at the L0 turn would expose later
+                // groups' reset L1 MVs as available during the L1 pass.
+                for part in g {
+                    for yy in part.by..part.by + part.bh {
+                        for xx in part.bx..part.bx + part.bw {
+                            let idx = st.w4() * (mb_y * 4 + yy).cast_unsigned() as usize
+                                + (mb_x * 4 + xx).cast_unsigned() as usize;
+                            match list {
+                                List::L0 => st.coded4[idx] = true,
+                                List::L1 => st.coded4_l1[idx] = true,
                             }
                         }
                     }
