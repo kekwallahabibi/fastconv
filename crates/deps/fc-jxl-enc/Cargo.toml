@@ -6,5 +6,8 @@ license.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+fc-jxl-dec = { path = "../fc-jxl-dec" }
+
 [lints]
 workspace = true

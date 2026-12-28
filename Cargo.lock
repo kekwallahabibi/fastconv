@@ -493,6 +493,9 @@ version = "0.1.0"
 [[package]]
 name = "fc-jxl-enc"
 version = "0.1.0"
+dependencies = [
+ "fc-jxl-dec",
+]
 
 [[package]]
 name = "fc-lzw"

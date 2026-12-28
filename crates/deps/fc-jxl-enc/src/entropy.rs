@@ -1122,6 +1122,21 @@ impl PreparedHuffman {
         uint_configs: &[HybridUintConfig],
         bw: &mut BitWriter,
     ) -> Result<Self> {
+        Self::write_header_multi(&[tokens], num_contexts, ctx_map, uint_configs, bw)
+    }
+
+    /// Like [`Self::write_header`], but histograms every token slice without
+    /// materialising a concatenated copy.
+    ///
+    /// # Errors
+    /// Returns [`EncodeError`] on invalid context maps, overflow, OOM, or writer failure.
+    pub fn write_header_multi(
+        token_slices: &[&[Token]],
+        num_contexts: usize,
+        ctx_map: &[u8],
+        uint_configs: &[HybridUintConfig],
+        bw: &mut BitWriter,
+    ) -> Result<Self> {
         if ctx_map.len() != num_contexts {
             return Err(EncodeError::InvalidEntropy("context map length mismatch"));
         }
@@ -1135,7 +1150,7 @@ impl PreparedHuffman {
             cfg.validate()?;
         }
         let mut max_token = try_vec_filled(num_clusters, 0u32, "huffman max token")?;
-        for &tok in tokens {
+        for &tok in token_slices.iter().flat_map(|tokens| tokens.iter()) {
             let cluster = *ctx_map
                 .get(tok.context as usize)
                 .ok_or(EncodeError::InvalidEntropy("token context out of range"))?
@@ -1161,7 +1176,7 @@ impl PreparedHuffman {
         for &max_tok in &max_token {
             all_freqs.push(try_vec_filled(max_tok as usize + 1, 0u64, "huffman freqs")?);
         }
-        for &tok in tokens {
+        for &tok in token_slices.iter().flat_map(|tokens| tokens.iter()) {
             let c = ctx_map[tok.context as usize] as usize;
             let (sym, _, _) = uint_configs[c].encode(tok.value);
             all_freqs[c][sym as usize] += 1;
@@ -1226,6 +1241,22 @@ impl PreparedAns {
         uint_configs: &[HybridUintConfig],
         bw: &mut BitWriter,
     ) -> Result<Self> {
+        Self::write_header_multi(&[tokens], num_contexts, ctx_map, uint_configs, bw)
+    }
+
+    /// Like [`Self::write_header`], but histograms every token slice without
+    /// materialising a concatenated copy.
+    ///
+    /// # Errors
+    /// Returns [`EncodeError`] if any token exceeds 255, context map is invalid,
+    /// or allocation/writer limits are exceeded.
+    pub fn write_header_multi(
+        token_slices: &[&[Token]],
+        num_contexts: usize,
+        ctx_map: &[u8],
+        uint_configs: &[HybridUintConfig],
+        bw: &mut BitWriter,
+    ) -> Result<Self> {
         if ctx_map.len() != num_contexts {
             return Err(EncodeError::InvalidEntropy("context map length mismatch"));
         }
@@ -1237,7 +1268,7 @@ impl PreparedAns {
             cfg.validate()?;
         }
         let mut max_sym = 0u32;
-        for &tok in tokens {
+        for &tok in token_slices.iter().flat_map(|tokens| tokens.iter()) {
             let cluster = *ctx_map
                 .get(tok.context as usize)
                 .ok_or(EncodeError::InvalidEntropy("token context out of range"))?
@@ -1292,7 +1323,7 @@ impl PreparedAns {
         for _ in 0..num_clusters {
             all_freqs.push(try_vec_filled(max_sym as usize + 1, 0u64, "ANS freqs")?);
         }
-        for &tok in tokens {
+        for &tok in token_slices.iter().flat_map(|tokens| tokens.iter()) {
             let c = ctx_map[tok.context as usize] as usize;
             let (sym, _, _) = uint_configs[c].encode(tok.value);
             all_freqs[c][sym as usize] += 1;
