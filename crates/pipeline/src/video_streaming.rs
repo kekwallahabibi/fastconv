@@ -27,6 +27,8 @@ use std::thread;
     allow(unused_imports, reason = "used by gated encoder arms and shared tests")
 )]
 use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoQuality, VideoRateControl};
+#[cfg(feature = "video-cpu-av1-enc")]
+use fc_av1_enc::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
 #[cfg(feature = "video-cpu-h264-enc")]
 use fc_h264::{
     Encoder as H264Encoder, EncoderConfig as H264EncoderConfig, Preset as H264Preset,
@@ -34,8 +36,6 @@ use fc_h264::{
 };
 #[cfg(feature = "video-cpu-vp9-enc")]
 use fc_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig, encoder_workspace_bytes};
-#[cfg(feature = "video-cpu-av1-enc")]
-use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
 
 #[cfg(feature = "video-cpu-h264-enc")]
 use super::h264_access_units;
@@ -692,7 +692,7 @@ enum SerialCodec {
     H264Bitrate { encoder: H264Encoder },
     #[cfg(feature = "video-cpu-av1-enc")]
     Av1 {
-        ctx: rav1e::Context<u8>,
+        ctx: fc_av1_enc::Context<u8>,
         width: usize,
         height: usize,
     },
@@ -893,13 +893,15 @@ impl SerialCodec {
 }
 
 #[cfg(feature = "video-cpu-av1-enc")]
-fn drain_av1(ctx: &mut rav1e::Context<u8>, path: &Path) -> Result<Units, PipelineError> {
+fn drain_av1(ctx: &mut fc_av1_enc::Context<u8>, path: &Path) -> Result<Units, PipelineError> {
     let mut units = Vec::new();
     loop {
         match ctx.receive_packet() {
             Ok(packet) => units.push((packet.data, packet.frame_type == FrameType::KEY)),
-            Err(rav1e::EncoderStatus::Encoded) => {}
-            Err(rav1e::EncoderStatus::NeedMoreData | rav1e::EncoderStatus::LimitReached) => break,
+            Err(fc_av1_enc::EncoderStatus::Encoded) => {}
+            Err(
+                fc_av1_enc::EncoderStatus::NeedMoreData | fc_av1_enc::EncoderStatus::LimitReached,
+            ) => break,
             Err(err) => return Err(encode_error(path, format!("AV1 receive failed: {err:?}"))),
         }
     }
@@ -1744,7 +1746,7 @@ impl CpuVideoStreamEncoder {
                 encoder_config.width = w;
                 encoder_config.height = h;
                 encoder_config.bit_depth = 8;
-                encoder_config.chroma_sampling = rav1e::color::ChromaSampling::Cs420;
+                encoder_config.chroma_sampling = fc_av1_enc::color::ChromaSampling::Cs420;
                 encoder_config.time_base =
                     Rational::new(u64::from(self.fps_den), u64::from(self.fps_num));
                 encoder_config.quantizer = quantizer;
@@ -1758,19 +1760,15 @@ impl CpuVideoStreamEncoder {
                     .unwrap_or(NonZeroUsize::MIN)
                     .get()
                     .clamp(1, thread_cap);
-                // rav1e retains up to eight reconstructed frames in each of two
-                // reference-frame sets (the second for lookahead), and its
-                // frames carry a padded border. Charge both sets at padded size
-                // plus per-thread tile scratch: five tight frames undercounted
-                // the live set, and the pool counters cannot see codec-owned
-                // frames in `finish()`.
+                // fc-av1-enc retains three padded frames (source, recon, and
+                // LAST_FRAME ref), plus one frame worth of tile outputs and the
+                // caller's input frame, plus per-thread tile scratch.
                 let padded_w = u64::from(geometry.width).saturating_add(64);
                 let padded_h = u64::from(geometry.height).saturating_add(64);
                 let padded_frame_bytes =
                     padded_w.saturating_mul(padded_h).saturating_mul(3) / 2_u64;
                 let (slots, working) = loop {
-                    let retained_frames =
-                        16_u64.saturating_add(u64::try_from(threads).unwrap_or(0));
+                    let retained_frames = 5_u64.saturating_add(u64::try_from(threads).unwrap_or(0));
                     let working = padded_frame_bytes
                         .saturating_mul(retained_frames)
                         .saturating_add(CODEC_WORKING_HEADROOM_BYTES);

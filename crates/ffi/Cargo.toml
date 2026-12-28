@@ -114,7 +114,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.rav1d-safe]
 opt-level = 3
-[profile.release-mobile.package.rav1e]
+[profile.release-mobile.package.fc-av1-enc]
 opt-level = 3
 [profile.release-mobile.package.heifer]
 opt-level = 3
@@ -160,6 +160,9 @@ opt-level = 3
 [profile.release-mobile.package.fc-gif]
 opt-level = 3
 [profile.release-mobile.package.fc-resample]
+opt-level = 3
+
+[profile.dev.package.fc-av1-enc]
 opt-level = 3
 
 [profile.dev.package.fc-lzw]

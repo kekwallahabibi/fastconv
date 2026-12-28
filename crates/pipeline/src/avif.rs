@@ -1,4 +1,4 @@
-//! Direct 8-bit AVIF encoding via rav1e + fc-avif-mux.
+//! Direct 8-bit AVIF encoding via fc-av1-enc + fc-avif-mux.
 //!
 //! Decoded pixels are converted once into full-range BT.601 YUV 4:2:0 and
 //! written straight into a still AV1 frame, avoiding the `ravif` RGBA8 -> u8
@@ -9,20 +9,20 @@ use std::path::Path;
 
 use fastconv_domain::{ChromaSubsampling, CompressionLevel, ImageQuality};
 #[cfg(feature = "img-avif-enc")]
+use fc_av1_enc::color::{
+    ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
+};
+#[cfg(feature = "img-avif-enc")]
+use fc_av1_enc::prelude::{
+    BlockSize, ChromaSampling, Config, EncoderConfig, Frame, PartitionRange, SceneDetectionSpeed,
+    SegmentationLevel, SpeedSettings, Tune,
+};
+#[cfg(feature = "img-avif-enc")]
 use fc_avif_mux::Aviffy;
 #[cfg(feature = "img-avif-enc")]
 use fc_yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     rgb_to_yuv420, rgb_to_yuv444, rgba_to_yuv420, rgba_to_yuv444,
-};
-#[cfg(feature = "img-avif-enc")]
-use rav1e::color::{
-    ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
-};
-#[cfg(feature = "img-avif-enc")]
-use rav1e::prelude::{
-    BlockSize, ChromaSampling, Config, EncoderConfig, Frame, PartitionRange, SceneDetectionSpeed,
-    SegmentationLevel, SpeedSettings, Tune,
 };
 
 use crate::PipelineError;
@@ -151,8 +151,10 @@ fn encode_av1_frame(
                     packet_data = packet.data;
                 }
             }
-            Err(rav1e::EncoderStatus::Encoded) => {}
-            Err(rav1e::EncoderStatus::NeedMoreData | rav1e::EncoderStatus::LimitReached) => break,
+            Err(fc_av1_enc::EncoderStatus::Encoded) => {}
+            Err(
+                fc_av1_enc::EncoderStatus::NeedMoreData | fc_av1_enc::EncoderStatus::LimitReached,
+            ) => break,
             Err(err) => {
                 return Err(PipelineError::EncodeFailed {
                     path: target.to_path_buf(),

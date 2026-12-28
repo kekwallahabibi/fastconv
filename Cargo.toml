@@ -18,6 +18,7 @@ members = [
     "crates/deps/fc-gif",
     "crates/deps/fc-png",
     "crates/deps/fc-avif-mux",
+    "crates/deps/fc-av1-enc",
     "crates/deps/fc-tiff",
     "crates/deps/fc-ico",
     "crates/deps/fc-resize",
@@ -94,8 +95,8 @@ fc-resample = { path = "crates/deps/fc-resample" }
 rav1d-safe = "0.6.0"
 rusty_h265 = "0.8.0"
 # Direct AVIF pipeline: fc-avif-mux (workspace) writes ISOBMFF boxes and
-# rav1e (BSD-2-Clause) encodes AV1 frames. flate2 stays zlib-rs based via png/tiff.
-rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
+# fc-av1-enc (workspace) encodes AV1 frames without NASM.
+fc-av1-enc = { path = "crates/deps/fc-av1-enc" }
 fc-aac = { path = "crates/deps/fc-aac" }
 fc-audio-demux = { path = "crates/deps/fc-audio-demux" }
 # AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
@@ -148,7 +149,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.rav1d-safe]
 opt-level = 3
-[profile.release-mobile.package.rav1e]
+[profile.release-mobile.package.fc-av1-enc]
 opt-level = 3
 [profile.release-mobile.package.heifer]
 opt-level = 3
@@ -273,7 +274,7 @@ opt-level = 3
 [profile.dev.package.zlib-rs]
 opt-level = 3
 
-[profile.dev.package.rav1e]
+[profile.dev.package.fc-av1-enc]
 opt-level = 3
 
 [profile.dev.package.fc-tiff]

@@ -3835,7 +3835,7 @@ mod tests {
     }
 
     fn write_tiny_avif(path: &Path, width: usize, height: usize) -> Result<(), ProbeError> {
-        use rav1e::prelude::{ChromaSampling, Config, EncoderConfig, EncoderStatus};
+        use fc_av1_enc::prelude::{ChromaSampling, Config, EncoderConfig, EncoderStatus};
 
         let mut enc = EncoderConfig::with_speed_preset(8);
         enc.width = width;

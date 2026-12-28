@@ -3,7 +3,7 @@
 //! The decoder keeps one `rav1d` context for the colour track and, when the
 //! file carries an `auxl` alpha track, a second one for alpha. All conversion
 //! scratch lives in one reusable buffer set, so a long animation does not
-//! allocate a fresh RGB image per frame. The encoder uses one `rav1e` context
+//! allocate a fresh RGB image per frame. The encoder uses one `fc-av1-enc` context
 //! for the whole sequence (plus a monochrome context for alpha) and muxes the
 //! compressed packets through the shared ISOBMFF sequence writer.
 
@@ -18,6 +18,14 @@ use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-avif-enc")]
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoQuality};
 #[cfg(feature = "img-avif-enc")]
+use fc_av1_enc::color::{
+    ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
+};
+#[cfg(feature = "img-avif-enc")]
+use fc_av1_enc::prelude::{
+    ChromaSampling, Config, EncoderConfig, SceneDetectionSpeed, SpeedSettings, Tune,
+};
+#[cfg(feature = "img-avif-enc")]
 use fc_yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, rgb_to_yuv420, rgba_to_yuv420};
 #[cfg(feature = "img-avif-dec")]
 use fc_yuv::{
@@ -30,14 +38,6 @@ use rav1d_safe::src::managed::{
     ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
     MatrixCoefficients as Rav1dMatrix, PixelLayout, Planes as Rav1dPlanes,
     Settings as Rav1dSettings,
-};
-#[cfg(feature = "img-avif-enc")]
-use rav1e::color::{
-    ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
-};
-#[cfg(feature = "img-avif-enc")]
-use rav1e::prelude::{
-    ChromaSampling, Config, EncoderConfig, SceneDetectionSpeed, SpeedSettings, Tune,
 };
 
 use crate::PipelineError;
@@ -1525,7 +1525,7 @@ fn pad_pixels(
 #[cfg(feature = "img-avif-enc")]
 fn fill_color_plane(
     path: &Path,
-    frame: &mut rav1e::prelude::Frame<u8>,
+    frame: &mut fc_av1_enc::prelude::Frame<u8>,
     pixels: &[u8],
     width: u32,
     height: u32,
@@ -1639,7 +1639,7 @@ fn fill_color_plane(
 #[cfg(feature = "img-avif-enc")]
 fn drain_packets(
     path: &Path,
-    ctx: &mut rav1e::Context<u8>,
+    ctx: &mut fc_av1_enc::Context<u8>,
     out: &mut Vec<EncodedPacket>,
     encoded_bytes: &mut u64,
 ) -> Result<(), PipelineError> {
@@ -1660,13 +1660,16 @@ fn drain_packets(
                     data: packet.data,
                     keyframe: matches!(
                         packet.frame_type,
-                        rav1e::prelude::FrameType::KEY | rav1e::prelude::FrameType::INTRA_ONLY
+                        fc_av1_enc::prelude::FrameType::KEY
+                            | fc_av1_enc::prelude::FrameType::INTRA_ONLY
                     ),
                     index: usize::try_from(packet.input_frameno).unwrap_or(usize::MAX),
                 });
             }
-            Err(rav1e::EncoderStatus::Encoded) => {}
-            Err(rav1e::EncoderStatus::NeedMoreData | rav1e::EncoderStatus::LimitReached) => break,
+            Err(fc_av1_enc::EncoderStatus::Encoded) => {}
+            Err(
+                fc_av1_enc::EncoderStatus::NeedMoreData | fc_av1_enc::EncoderStatus::LimitReached,
+            ) => break,
             Err(err) => return Err(encode_error(path, format!("AV1 packet failed: {err}"))),
         }
     }

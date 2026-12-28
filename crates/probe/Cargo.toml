@@ -65,7 +65,7 @@ fc-jpeg-dec.workspace = true
 [dev-dependencies]
 fc-avif-mux.workspace = true
 fc-jpeg-enc.workspace = true
-rav1e.workspace = true
+fc-av1-enc.workspace = true
 fc-webp.workspace = true
 
 [lints]
