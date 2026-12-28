@@ -573,6 +573,16 @@ fn dump_ivf_samples_for_external_oracle() -> Result<(), Box<dyn std::error::Erro
             1,
         ),
         (
+            "still_444_identity_lossless_64x64",
+            64,
+            64,
+            ChromaSampling::Cs444,
+            true,
+            0,
+            1,
+            1,
+        ),
+        (
             "video_420_160x120_12f",
             160,
             120,
@@ -607,10 +617,18 @@ fn dump_ivf_samples_for_external_oracle() -> Result<(), Box<dyn std::error::Erro
         enc.time_base = Rational::new(1, 30);
         enc.pixel_range = color::PixelRange::Full;
         if !chroma.is_monochrome() {
+            // The identity case exercises the implied-full-range
+            // `color_config` branch (no `color_range` bit coded); a decoder
+            // desync there fails the external-oracle decode/pixel check.
+            let matrix = if name == "still_444_identity_lossless_64x64" {
+                color::MatrixCoefficients::Identity
+            } else {
+                color::MatrixCoefficients::BT601
+            };
             enc.color_description = Some(color::ColorDescription {
                 color_primaries: color::ColorPrimaries::BT709,
                 transfer_characteristics: color::TransferCharacteristics::SRGB,
-                matrix_coefficients: color::MatrixCoefficients::BT601,
+                matrix_coefficients: matrix,
             });
         }
         let mut ctx = Config::new()
