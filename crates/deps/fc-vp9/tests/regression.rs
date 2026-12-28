@@ -1,16 +1,23 @@
 //! Regression tests for the Tier-3 OCR findings on the `fc-vp9` swap:
 //! pre-allocation dimension validation, `CS_RGB` rejection on profile 0,
 //! encoder multi-tile width rejection, and superframe last-displayable
-//! suppression.
+//! suppression. Each test is gated on the codec feature it exercises.
 
-use fc_vp9::{Error, Vp9Decoder, Vp9Encoder, Vp9EncoderConfig};
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+use fc_vp9::Error;
+#[cfg(feature = "decoder")]
+use fc_vp9::Vp9Decoder;
+#[cfg(feature = "encoder")]
+use fc_vp9::{Vp9Encoder, Vp9EncoderConfig};
 
+#[cfg(feature = "decoder")]
 struct BitWriter {
     bytes: Vec<u8>,
     cur: u8,
     nbits: u32,
 }
 
+#[cfg(feature = "decoder")]
 impl BitWriter {
     fn new() -> Self {
         Self {
@@ -42,6 +49,7 @@ impl BitWriter {
 }
 
 /// Minimal profile-0 keyframe uncompressed header (MSB-first fixed bits).
+#[cfg(feature = "decoder")]
 fn keyframe_header(width: u32, height: u32, color_space: u32) -> Vec<u8> {
     let mut bw = BitWriter::new();
     bw.write(2, 2); // frame marker
@@ -63,6 +71,7 @@ fn keyframe_header(width: u32, height: u32, color_space: u32) -> Vec<u8> {
     bw.finish()
 }
 
+#[cfg(feature = "decoder")]
 fn decode_first_error(pkt: &[u8]) -> Result<Error, Box<dyn std::error::Error>> {
     let mut decoder = Vp9Decoder::new();
     decoder.push(pkt, None)?;
@@ -72,29 +81,32 @@ fn decode_first_error(pkt: &[u8]) -> Result<Error, Box<dyn std::error::Error>> {
     }
 }
 
+#[cfg(feature = "decoder")]
 #[test]
 fn oversized_keyframe_header_is_rejected_before_allocation()
 -> Result<(), Box<dyn std::error::Error>> {
     let pkt = keyframe_header(65535, 65535, 0);
     let err = decode_first_error(&pkt)?;
     assert!(
-        matches!(err, Error::InvalidData(_)),
-        "expected InvalidData, got {err:?}"
+        matches!(&err, Error::InvalidData(msg) if msg.contains("out of range")),
+        "expected the dimension-cap InvalidData, got {err:?}"
     );
     Ok(())
 }
 
+#[cfg(feature = "decoder")]
 #[test]
 fn cs_rgb_on_profile_0_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
     let pkt = keyframe_header(64, 48, 7);
     let err = decode_first_error(&pkt)?;
     assert!(
-        matches!(err, Error::InvalidData(_)),
-        "expected InvalidData, got {err:?}"
+        matches!(&err, Error::InvalidData(msg) if msg.contains("CS_RGB")),
+        "expected the CS_RGB InvalidData, got {err:?}"
     );
     Ok(())
 }
 
+#[cfg(feature = "encoder")]
 #[test]
 fn encoder_rejects_width_above_single_tile_limit() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (4097_usize, 64_usize);
@@ -123,6 +135,7 @@ fn encoder_rejects_width_above_single_tile_limit() -> Result<(), Box<dyn std::er
     }
 }
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 fn encode_one_packet(phase: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let (width, height) = (64_usize, 48_usize);
     let cw = width / 2;
@@ -150,19 +163,27 @@ fn encode_one_packet(phase: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>
     }
 }
 
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+fn superframe(parts: &[&[u8]]) -> Vec<u8> {
+    let marker: u8 = 0xC0 | (1 << 3) | u8::try_from(parts.len() - 1).unwrap_or(0);
+    let mut packet = Vec::new();
+    for part in parts {
+        packet.extend_from_slice(part);
+    }
+    packet.push(marker);
+    for part in parts {
+        packet.extend_from_slice(&u16::try_from(part.len()).unwrap_or(u16::MAX).to_le_bytes());
+    }
+    packet.push(marker);
+    packet
+}
+
+#[cfg(all(feature = "encoder", feature = "decoder"))]
 #[test]
 fn superframe_emits_only_last_shown_layer() -> Result<(), Box<dyn std::error::Error>> {
     let p1 = encode_one_packet(1)?;
     let p2 = encode_one_packet(2)?;
-    // Superframe index: 2 frames, 2 size bytes each (little-endian).
-    let marker: u8 = 0xC0 | (1 << 3) | 1;
-    let mut packet = Vec::new();
-    packet.extend_from_slice(&p1);
-    packet.extend_from_slice(&p2);
-    packet.push(marker);
-    packet.extend_from_slice(&u16::try_from(p1.len()).unwrap_or(u16::MAX).to_le_bytes());
-    packet.extend_from_slice(&u16::try_from(p2.len()).unwrap_or(u16::MAX).to_le_bytes());
-    packet.push(marker);
+    let packet = superframe(&[&p1, &p2]);
 
     let mut decoder = Vp9Decoder::new();
     decoder.push(&packet, Some(7))?;
@@ -171,6 +192,38 @@ fn superframe_emits_only_last_shown_layer() -> Result<(), Box<dyn std::error::Er
     assert_eq!(frame.pts, Some(7));
     match decoder.next_frame() {
         Ok(_) => Err("earlier shown layers must be suppressed".into()),
+        Err(err) => {
+            assert!(
+                matches!(err, Error::Again),
+                "expected Again after the single output frame, got {err:?}"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// A suppressed (non-output) keyframe layer must still decode and refresh
+/// reference slots: a following `show_existing` frame displays slot 0.
+/// Packets: a keyframe (shown) plus the single byte `0x88`, which encodes
+/// marker 2, profile 0, `show_existing` = 1, `frame_to_show` = 0.
+#[cfg(all(feature = "encoder", feature = "decoder"))]
+#[test]
+fn superframe_suppressed_keyframe_still_updates_references()
+-> Result<(), Box<dyn std::error::Error>> {
+    let key = encode_one_packet(3)?;
+    let show_existing: [u8; 1] = [0x88];
+    let packet = superframe(&[&key, &show_existing]);
+
+    let mut decoder = Vp9Decoder::new();
+    decoder.push(&packet, Some(9))?;
+    let frame = decoder.next_frame().map_err(|err| {
+        format!("show_existing must resolve against the suppressed keyframe: {err}")
+    })?;
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    assert_eq!(frame.pts, Some(9));
+    match decoder.next_frame() {
+        Ok(_) => Err("the suppressed keyframe output must not be emitted".into()),
         Err(err) => {
             assert!(
                 matches!(err, Error::Again),

@@ -33,7 +33,7 @@ use fc_h264::{
     YuvPlanes as H264YuvPlanes,
 };
 #[cfg(feature = "video-cpu-vp9-enc")]
-use fc_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
+use fc_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig, encoder_workspace_bytes};
 #[cfg(feature = "video-cpu-av1-enc")]
 use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
 
@@ -1808,9 +1808,14 @@ impl CpuVideoStreamEncoder {
                     chain: Some(true),
                     ..Vp9EncoderConfig::default()
                 };
+                // Charge fc-vp9's actual encoder workspace (padded u16
+                // source/reconstruction planes, writer reserves, contexts,
+                // packed output) instead of a fixed allowance; the tight
+                // four-frame term remains as a floor for small frames.
                 let working = geometry
                     .frame_bytes
                     .saturating_mul(4)
+                    .max(encoder_workspace_bytes(geometry.width, geometry.height))
                     .saturating_add(CODEC_WORKING_HEADROOM_BYTES);
                 // Admit before the encoder is constructed so a tight cap fails
                 // without leaving an unjoined codec context.

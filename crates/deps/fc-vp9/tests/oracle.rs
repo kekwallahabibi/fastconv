@@ -1,3 +1,4 @@
+#![cfg(feature = "decoder")]
 //! Oracle test: decode libvpx-produced IVF streams and compare every frame
 //! byte-for-byte against the reference decoder's own decode. Gated on `FC_VP9_ORACLE_DIR`
 //! (skipped when unset) so normal `cargo test` stays hermetic.
@@ -28,7 +29,17 @@ fn check_file(ivf: &str, yuv: &str, w: usize, h: usize) -> Result<(), Box<dyn st
     let frames = read_ivf_frames(ivf)?;
     let reference = std::fs::read(yuv)?;
     let frame_bytes = w * h * 3 / 2;
+    if reference.is_empty() || reference.len() % frame_bytes != 0 {
+        return Err(format!(
+            "reference {yuv} length {} is not a positive multiple of frame size {frame_bytes}",
+            reference.len()
+        )
+        .into());
+    }
     let ref_frames = reference.len() / frame_bytes;
+    if ref_frames == 0 {
+        return Err(format!("reference {yuv} contains no frames").into());
+    }
     eprintln!(
         "{ivf}: {} coded frames, {} reference frames",
         frames.len(),
@@ -67,6 +78,9 @@ fn check_file(ivf: &str, yuv: &str, w: usize, h: usize) -> Result<(), Box<dyn st
             Err(Error::Again | Error::Eof) => break,
             Err(err) => return Err(format!("flush drain: {err}").into()),
         }
+    }
+    if decoded_frames.is_empty() {
+        return Err(format!("no frames decoded from {ivf}").into());
     }
     assert_eq!(
         decoded_frames.len(),

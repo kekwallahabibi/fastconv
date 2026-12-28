@@ -164,6 +164,9 @@ pub(crate) struct BoolEncoder {
     range: u32,
     bottom: u32,
     bits: Vec<u8>,
+    // Latched when a fallible reservation fails; finish() then reports the
+    // failure instead of the process aborting on allocation growth (R-MEM-02).
+    failed: bool,
 }
 
 impl BoolEncoder {
@@ -172,9 +175,39 @@ impl BoolEncoder {
             range: 255,
             bottom: 0,
             bits: Vec::new(),
+            failed: false,
         };
         enc.write_bool(0, 128);
         enc
+    }
+
+    /// Reserve a bit budget up front (one byte per emitted bit); growth
+    /// beyond the budget still goes through fallible chunk reservations.
+    pub(crate) fn with_capacity(bits_budget: usize) -> Result<Self> {
+        let mut bits: Vec<u8> = Vec::new();
+        bits.try_reserve_exact(bits_budget)
+            .map_err(|_| Error::invalid("VP9 bool encoder allocation failed"))?;
+        let mut enc = Self {
+            range: 255,
+            bottom: 0,
+            bits,
+            failed: false,
+        };
+        enc.write_bool(0, 128);
+        Ok(enc)
+    }
+
+    fn ensure_capacity(&mut self, extra: usize) {
+        if self.failed {
+            return;
+        }
+        let available = self.bits.capacity() - self.bits.len();
+        if available < extra {
+            let need = extra - available;
+            if self.bits.try_reserve(need).is_err() {
+                self.failed = true;
+            }
+        }
     }
 
     /// Number of bits emitted so far (for trial-cost estimates).
@@ -184,6 +217,10 @@ impl BoolEncoder {
     }
 
     fn carry(&mut self) {
+        self.ensure_capacity(1);
+        if self.failed {
+            return;
+        }
         let mut i = self.bits.len();
         while i > 0 {
             i -= 1;
@@ -199,6 +236,10 @@ impl BoolEncoder {
 
     fn renormalise(&mut self) {
         while self.range < 128 {
+            self.ensure_capacity(1);
+            if self.failed {
+                return;
+            }
             self.bits
                 .push(u8::try_from((self.bottom >> 7) & 1).unwrap_or(0));
             self.bottom = (self.bottom << 1) & 0xFF;
@@ -208,6 +249,9 @@ impl BoolEncoder {
 
     /// Encode one boolean with P(0) = p/256.
     pub(crate) fn write_bool(&mut self, bit: u32, p: u32) {
+        if self.failed {
+            return;
+        }
         let prob = p.clamp(1, 255);
         let split = 1 + (((self.range - 1) * prob) >> 8);
         if bit == 0 {
@@ -232,14 +276,19 @@ impl BoolEncoder {
     /// Finish: renormalise, then append the 8 bits of `bottom`, zero-pad to
     /// a byte boundary, and append a zero byte if the final byte would
     /// otherwise look like a superframe marker (0b110xxxxx).
-    #[must_use]
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>> {
+        self.ensure_capacity(16);
         self.renormalise();
+        if self.failed {
+            return Err(Error::invalid("VP9 bool encoder allocation failed"));
+        }
         for i in (0..8).rev() {
             self.bits
                 .push(u8::try_from((self.bottom >> i) & 1).unwrap_or(0));
         }
-        let mut out: Vec<u8> = Vec::with_capacity(self.bits.len() / 8 + 2);
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(self.bits.len() / 8 + 2)
+            .map_err(|_| Error::invalid("VP9 packed output allocation failed"))?;
         for chunk in self.bits.chunks(8) {
             let mut byte = 0_u8;
             for &bit in chunk {
@@ -256,7 +305,7 @@ impl BoolEncoder {
         {
             out.push(0);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -286,7 +335,7 @@ mod tests {
             symbols.push((bit, prob));
             enc.write_bool(bit, prob);
         }
-        let bytes = enc.finish();
+        let bytes = enc.finish()?;
         assert_ne!(bytes, [] as [u8; 0]);
         let mut dec = BoolDecoder::new(&bytes)?;
         for (bit, prob) in symbols {

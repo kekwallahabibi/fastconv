@@ -33,7 +33,7 @@ mod transform;
 #[cfg(feature = "decoder")]
 pub use decode::Vp9Decoder;
 #[cfg(feature = "encoder")]
-pub use encode::{EncodedPacket, Vp9Encoder, Vp9EncoderConfig};
+pub use encode::{EncodedPacket, Vp9Encoder, Vp9EncoderConfig, encoder_workspace_bytes};
 pub use error::{Error, Result};
 
 /// One decoded 8-bit (or 10/12-bit little-endian u16) planar 4:2:0 frame.

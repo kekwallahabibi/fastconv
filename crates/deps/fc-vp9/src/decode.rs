@@ -732,6 +732,7 @@ impl DecoderState {
                 hdr.reference_mode = SINGLE_REFERENCE;
             } else if dec.read_literal(1) == 0 {
                 hdr.reference_mode = COMPOUND_REFERENCE;
+                Self::setup_compound_reference_mode(hdr);
             } else {
                 hdr.reference_mode = REFERENCE_MODE_SELECT;
                 Self::setup_compound_reference_mode(hdr);
@@ -3084,9 +3085,10 @@ impl DecoderState {
                 "VP9 frame pixel count exceeds the decoder cap",
             ));
         }
-        // Reference scaling bounds (VP9 §6.2.4 semantics): each referenced
-        // frame may be at most 16x and at least 1/2 of the current size per
-        // axis. Outside this range the resampling intermediate in
+        // Reference scaling bounds: the resampling scale factor
+        // (16 * reference / current, in 1/16ths) must lie in [1, 32], i.e.
+        // current <= 16 * reference and reference <= 2 * current per axis.
+        // Outside this range the resampling intermediate in
         // predict_block_from_ref grows without bound (step_y >> 16).
         if !hdr.frame_is_intra {
             for i in 0..3 {
@@ -3096,7 +3098,7 @@ impl DecoderState {
                 }
                 let (cw, ch) = (u64::from(hdr.width), u64::from(hdr.height));
                 let (rw, rh) = (u64::from(rw), u64::from(rh));
-                if cw > 2 * rw || rw > 16 * cw || ch > 2 * rh || rh > 16 * ch {
+                if rw > 2 * cw || cw > 16 * rw || rh > 2 * ch || ch > 16 * rh {
                     return Err(Error::invalid(
                         "VP9 reference frame scaling ratio is out of range",
                     ));
@@ -3396,7 +3398,9 @@ fn peek_displayable(data: &[u8]) -> bool {
 #[derive(Debug, Default)]
 pub struct Vp9Decoder {
     state: DecoderState,
-    pending: std::collections::VecDeque<(Vec<u8>, Option<i64>)>,
+    // (packet bytes, pts, suppress_output): suppressed superframe layers
+    // still decode (updating references) but their frames are not emitted.
+    pending: std::collections::VecDeque<(Vec<u8>, Option<i64>, bool)>,
     ready: std::collections::VecDeque<crate::DecodedFrame>,
     flushed: bool,
 }
@@ -3417,20 +3421,16 @@ impl Vp9Decoder {
         // Spatial-scalability superframes may carry several shown layers;
         // only the last displayable frame is output, earlier shown layers
         // still decode (they update references) but are suppressed.
-        let last_shown = parts.iter().rposition(|part| peek_displayable(part));
+        let shown: Vec<bool> = parts.iter().map(|part| peek_displayable(part)).collect();
+        let last_shown = shown.iter().rposition(|&shown_flag| shown_flag);
         for (idx, sub) in parts.iter().enumerate() {
-            if let Some(last) = last_shown
-                && idx < last
-                && peek_displayable(sub)
-            {
-                continue;
-            }
+            let suppress = matches!(last_shown, Some(last) if idx < last && shown[idx]);
             let mut owned: Vec<u8> = Vec::new();
             owned
                 .try_reserve_exact(sub.len())
                 .map_err(|_| Error::invalid("VP9 packet allocation failed"))?;
             owned.extend_from_slice(sub);
-            self.pending.push_back((owned, pts));
+            self.pending.push_back((owned, pts, suppress));
         }
         Ok(())
     }
@@ -3447,7 +3447,7 @@ impl Vp9Decoder {
             if let Some(frame) = self.ready.pop_front() {
                 return Ok(frame);
             }
-            let Some((data, pts)) = self.pending.pop_front() else {
+            let Some((data, pts, suppress_output)) = self.pending.pop_front() else {
                 return Err(if self.flushed {
                     Error::Eof
                 } else {
@@ -3455,7 +3455,11 @@ impl Vp9Decoder {
                 });
             };
             match self.state.decode_coded_frame(&data, pts) {
-                Ok(Some(frame)) => self.ready.push_back(frame),
+                Ok(Some(frame)) => {
+                    if !suppress_output {
+                        self.ready.push_back(frame);
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => return Err(err),
             }

@@ -1,3 +1,4 @@
+#![cfg(all(feature = "encoder", feature = "decoder"))]
 //! Encoder roundtrip: encode synthetic 4:2:0 frames with `Vp9Encoder`
 //! and decode them back with `Vp9Decoder`. Lossless (qindex 0) must be
 //! bit-exact; lossy must stay within a small mean-absolute-error bound.
@@ -23,8 +24,12 @@ fn synthetic_frame(width: usize, height: usize, phase: usize) -> ([Vec<u8>; 3], 
     ([y, u, v], [width, cw, cw])
 }
 
-fn roundtrip(qindex: u32, frames: usize) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-    let (width, height) = (64_usize, 48_usize);
+fn roundtrip(
+    width: usize,
+    height: usize,
+    qindex: u32,
+    frames: usize,
+) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     let mut encoder = Vp9Encoder::default();
     encoder.configure(&Vp9EncoderConfig {
         qindex: Some(qindex),
@@ -110,7 +115,7 @@ fn roundtrip(qindex: u32, frames: usize) -> Result<Vec<Vec<u8>>, Box<dyn std::er
 #[test]
 fn lossless_roundtrip_is_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (64_usize, 48_usize);
-    let decoded_frames = roundtrip(0, 2)?;
+    let decoded_frames = roundtrip(64, 48, 0, 2)?;
     for (f, got) in decoded_frames.iter().enumerate() {
         let (planes, _) = synthetic_frame(width, height, f);
         let mut want: Vec<u8> = Vec::new();
@@ -122,10 +127,31 @@ fn lossless_roundtrip_is_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Widths above one 64px superblock exercise the tile-left-neighbor state
+/// across superblock boundaries (regression: tile start reset per SB).
+#[test]
+fn lossless_roundtrip_wider_than_one_superblock() -> Result<(), Box<dyn std::error::Error>> {
+    for (width, height) in [(72_usize, 48_usize), (128, 96), (192, 64)] {
+        let decoded_frames = roundtrip(width, height, 0, 2)?;
+        for (f, got) in decoded_frames.iter().enumerate() {
+            let (planes, _) = synthetic_frame(width, height, f);
+            let mut want: Vec<u8> = Vec::new();
+            for plane in &planes {
+                want.extend_from_slice(plane);
+            }
+            assert_eq!(
+                got, &want,
+                "lossless {width}x{height} frame {f} must roundtrip bit-exact"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn lossy_roundtrip_stays_close() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = (64_usize, 48_usize);
-    let decoded_frames = roundtrip(80, 2)?;
+    let decoded_frames = roundtrip(64, 48, 80, 2)?;
     for (f, got) in decoded_frames.iter().enumerate() {
         let (planes, _) = synthetic_frame(width, height, f);
         let mut want: Vec<u8> = Vec::new();

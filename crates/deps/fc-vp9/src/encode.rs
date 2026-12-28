@@ -256,6 +256,45 @@ fn apply_fwd(residual: &[i32], n0: usize, row_fwd: &[Vec<f64>], col_fwd: &[Vec<f
 
 type FwdPair = (Vec<Vec<f64>>, Vec<Vec<f64>>);
 
+/// Boolean-writer reserve budget in emitted-bit entries (one byte per bit
+/// in the writer's backing store), scaled by mode-info count. Growth beyond
+/// the reserve is fallible chunked reservation, never an abort.
+fn writer_bit_budget(mi_count: usize) -> usize {
+    mi_count.saturating_mul(64).saturating_add(4096)
+}
+
+/// Checked estimate of the encoder's peak working set for one frame of the
+/// given dimensions: source + reconstruction padded `u16` planes, mode
+/// context vectors, boolean-writer reserves, and the packed output packet.
+/// Pipelines charge this against their memory budget before admission
+/// instead of approximating the encoder workspace with a fixed allowance.
+#[must_use]
+pub fn encoder_workspace_bytes(width: u32, height: u32) -> u64 {
+    let mi_cols = u64::from(width).div_ceil(8);
+    let mi_rows = u64::from(height).div_ceil(8);
+    let mi_count = mi_cols.saturating_mul(mi_rows);
+    let padded_w = mi_cols.saturating_mul(8);
+    let padded_h = mi_rows.saturating_mul(8);
+    // One padded FrameBuf: u16 planes total 3 bytes per luma sample.
+    let frame_buf = padded_w.saturating_mul(padded_h).saturating_mul(3);
+    let contexts = mi_count
+        .saturating_mul(6)
+        .saturating_add(mi_cols.saturating_mul(6))
+        .saturating_add(mi_rows.saturating_mul(6))
+        .saturating_add(mi_cols.div_ceil(8).saturating_mul(16))
+        .saturating_add(mi_rows.div_ceil(8).saturating_mul(16));
+    let writer_entries = mi_count.saturating_mul(64).saturating_add(4096);
+    // Tile writer reserve + compressed-header writer reserve + packed
+    // outputs approximating both bit streams at byte granularity.
+    let writers = writer_entries
+        .saturating_mul(2)
+        .saturating_add(writer_entries / 4);
+    frame_buf
+        .saturating_mul(2)
+        .saturating_add(contexts)
+        .saturating_add(writers)
+}
+
 #[derive(Debug)]
 struct EncoderInner {
     qindex: u32,
@@ -407,20 +446,30 @@ impl EncoderInner {
         let recon = FrameBuf::new(width, height, 8, 1, 1)?;
         let mi_cols = ((usize::try_from(width).unwrap_or(0)) + 7) >> 3;
         let mi_rows = ((usize::try_from(height).unwrap_or(0)) + 7) >> 3;
+        let mi_count = mi_cols.saturating_mul(mi_rows);
+        let fallible = |n: usize, fill: u8| -> Result<Vec<u8>> {
+            let mut v: Vec<u8> = Vec::new();
+            v.try_reserve_exact(n)
+                .map_err(|_| Error::invalid("VP9 encoder context allocation failed"))?;
+            v.resize(n, fill);
+            Ok(v)
+        };
+        let mut sub_modes_grid: Vec<[u8; 4]> = Vec::new();
+        sub_modes_grid
+            .try_reserve_exact(mi_count)
+            .map_err(|_| Error::invalid("VP9 encoder context allocation failed"))?;
+        sub_modes_grid.resize(mi_count, [u8::try_from(DC_PRED).unwrap_or(0); 4]);
         let work = EncWork {
-            enc: BoolEncoder::new(),
+            enc: BoolEncoder::with_capacity(writer_bit_budget(mi_count))?,
             recon,
             src,
-            above_nonzero: vec![vec![0; mi_cols.saturating_mul(2)]; 3],
-            left_nonzero: vec![vec![0; mi_rows.saturating_mul(2)]; 3],
-            above_partition: vec![0; ((mi_cols + 7) >> 3).saturating_mul(8)],
-            left_partition: vec![0; ((mi_rows + 7) >> 3).saturating_mul(8)],
-            sub_modes_grid: vec![
-                [u8::try_from(DC_PRED).unwrap_or(0); 4];
-                mi_cols.saturating_mul(mi_rows)
-            ],
-            skips: vec![0; mi_cols.saturating_mul(mi_rows)],
-            tx_sizes: vec![0; mi_cols.saturating_mul(mi_rows)],
+            above_nonzero: vec![fallible(mi_cols.saturating_mul(2), 0)?; 3],
+            left_nonzero: vec![fallible(mi_rows.saturating_mul(2), 0)?; 3],
+            above_partition: fallible(((mi_cols + 7) >> 3).saturating_mul(8), 0)?,
+            left_partition: fallible(((mi_rows + 7) >> 3).saturating_mul(8), 0)?,
+            sub_modes_grid,
+            skips: fallible(mi_count, 0)?,
+            tx_sizes: fallible(mi_count, 0)?,
             mi_cols,
             mi_rows,
             mi_col_start: 0,
@@ -450,7 +499,7 @@ impl EncoderInner {
         // Compressed header (bool-coded; probs are defaults and we write
         // no diff updates, matching the decoder's reset state).
         {
-            let mut comp = BoolEncoder::new();
+            let mut comp = BoolEncoder::with_capacity(writer_bit_budget(mi_count))?;
             if !work.lossless {
                 comp.write_literal(2, u32::try_from(TX_MODE_ALLOW_32X32).unwrap_or(0));
                 comp.write_literal(1, 1); // TX_MODE_SELECT
@@ -473,9 +522,9 @@ impl EncoderInner {
             for _ in 0..3 {
                 comp.write_bool(0, 252);
             }
-            let comp_bytes = comp.finish();
+            let comp_bytes = comp.finish()?;
             // Tile data.
-            work.enc = BoolEncoder::new();
+            work.enc = BoolEncoder::with_capacity(writer_bit_budget(mi_count))?;
             let mut r = 0_usize;
             while r < work.mi_rows {
                 for row in &mut work.left_nonzero {
@@ -484,13 +533,15 @@ impl EncoderInner {
                 work.left_partition.fill(0);
                 let mut c = 0_usize;
                 while c < work.mi_cols {
-                    work.mi_col_start = c;
+                    // mi_col_start remains the tile start (0) across
+                    // superblocks; resetting it per superblock would make
+                    // encode_block treat intra-tile columns as tile edges.
                     let _ = work.encode_partition(r, c, BLOCK_64X64)?;
                     c += 8;
                 }
                 r += 8;
             }
-            let tile_bytes = std::mem::take(&mut work.enc).finish();
+            let tile_bytes = std::mem::take(&mut work.enc).finish()?;
             // Assemble frame.
             let mut bw = BitWriter::new();
             write_uncompressed_header(
@@ -502,6 +553,14 @@ impl EncoderInner {
                 comp_bytes.len(),
             );
             let mut frame = bw.finish();
+            let total_len = frame
+                .len()
+                .checked_add(comp_bytes.len())
+                .and_then(|n| n.checked_add(tile_bytes.len()))
+                .ok_or_else(|| Error::invalid("VP9 packet size overflow"))?;
+            frame
+                .try_reserve_exact(total_len - frame.len())
+                .map_err(|_| Error::invalid("VP9 packet allocation failed"))?;
             frame.extend_from_slice(&comp_bytes);
             frame.extend_from_slice(&tile_bytes);
             Ok(frame)
