@@ -17,7 +17,7 @@ Profiles (`Cargo.toml`):
 | Profile | Settings |
 | :-- | :-- |
 | `release` | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true` |
-| `release-mobile` | inherits `release`; `opt-level = "s"` globally, with all **35** hot-codec packages pinned back to `opt-level = 3` via `[profile.release-mobile.package.*]` overrides: images (resize/YUV/JPEG/PNG/WebP/TIFF/GIF) `fc-resize`, `fc-yuv`, `fc-jpeg-dec`, `fc-jpeg-enc`, `fc-png`, `fc-avif-parse`, `fdeflate`, `flate2`, `zlib-rs`, `fc-webp`, `fc-tiff`, `fc-gif`; AV1/AVIF/JPEG XL `rav1d-safe`, `rav1e`, `jxl`, `jxl-encoder`, `jixel`; HEIC `heifer`, `heifer-hevc-dec`, `heifer-hevc-enc`; H.264/H.265/VP9 `rusty_h264`, `rusty_h264-decoder`, `rusty_h264-encoder`, `rusty_h265`, `rusty_vp9`; audio `opus-pure`, `fc-aac`, `fc-mp3`, `fc-flac`, `fc-vorbis`, `symphonia`, `fc-resample`; codec helpers `fc-alac`, `fc-lzw`, `fc-deflate` |
+| `release-mobile` | inherits `release`; `opt-level = "s"` globally, with all **35** hot-codec packages pinned back to `opt-level = 3` via `[profile.release-mobile.package.*]` overrides: images (resize/YUV/JPEG/PNG/WebP/TIFF/GIF) `fc-resize`, `fc-yuv`, `fc-jpeg-dec`, `fc-jpeg-enc`, `fc-png`, `fc-avif-parse`, `fdeflate`, `flate2`, `zlib-rs`, `fc-webp`, `fc-tiff`, `fc-gif`; AV1/AVIF/JPEG XL `rav1d-safe`, `rav1e`, `jxl`, `jxl-encoder`, `jixel`; HEIC `heifer`, `heifer-hevc-dec`, `heifer-hevc-enc`; H.264/H.265/VP9 `rusty_h264`, `rusty_h264-decoder`, `rusty_h264-encoder`, `rusty_h265`, `fc-vp9`; audio `opus-pure`, `fc-aac`, `fc-mp3`, `fc-flac`, `fc-vorbis`, `symphonia`, `fc-resample`; codec helpers `fc-alac`, `fc-lzw`, `fc-deflate` |
 
 > The size tables below were measured with `vorbis-enc 0.1.1`. The in-tree
 > `fc-vorbis` replacement keeps the same `release-mobile` profile override, but
@@ -88,7 +88,7 @@ Each row is `size(mobile-99 + feature) - size(mobile-99)` with the same profile 
 | heifer total (`img-heic`) on `core-only` | 9,459,072 | 9.02 | 8,326,096 | +1,132,976 | +13.61% |
 | `rusty_h264` (`video-cpu-h264`) on `mobile-99-hw` | 17,229,800 | 16.43 | 14,947,392 | +2,282,408 | +15.27% |
 | `rusty_h265` (`video-cpu-h265`) on `mobile-99-hw` | 15,443,024 | 14.73 | 14,947,392 | +495,632 | +3.32% |
-| `rusty_vp9` (`video-cpu-vp9`) on `mobile-99-hw` | 15,664,368 | 14.94 | 14,947,392 | +716,976 | +4.80% |
+| `fc-vp9` (`video-cpu-vp9`) on `mobile-99-hw` | 15,664,368 | 14.94 | 14,947,392 | +716,976 | +4.80% |
 | `zenavif` + `rav1d-safe` (`img-avif-dec`) on `core-only` | 14,150,712 | 13.50 | 8,326,096 | +5,824,616 | +69.96% |
 
 ## Takeaway for Android packaging
@@ -197,7 +197,7 @@ requested.
 | heifer total (`img-heic`) on `core-only` | 11,374,192 | 10.85 | 10,016,688 | +1,357,504 | +13.55% |
 | `rusty_h264` (`video-cpu-h264`) on `mobile-99-hw` | 19,667,640 | 18.76 | 17,828,584 | +1,839,056 | +10.32% |
 | `rusty_h265` (`video-cpu-h265`) on `mobile-99-hw` | 18,385,712 | 17.53 | 17,828,584 | +557,128 | +3.12% |
-| `rusty_vp9` (`video-cpu-vp9`) on `mobile-99-hw` | 18,581,928 | 17.72 | 17,828,584 | +753,344 | +4.23% |
+| `fc-vp9` (`video-cpu-vp9`) on `mobile-99-hw` | 18,581,928 | 17.72 | 17,828,584 | +753,344 | +4.23% |
 | `zenavif` + `rav1d-safe` (`img-avif-dec`) on `core-only` | 16,855,552 | 16.07 | 10,016,688 | +6,838,864 | +68.27% |
 
 ### Phase 4 Android packaging takeaway

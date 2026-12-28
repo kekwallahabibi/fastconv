@@ -27,6 +27,8 @@ use std::thread;
     allow(unused_imports, reason = "used by gated encoder arms and shared tests")
 )]
 use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoQuality, VideoRateControl};
+#[cfg(feature = "video-cpu-vp9-enc")]
+use fc_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
 #[cfg(feature = "video-cpu-h264-enc")]
 use fc_h264::{
     Encoder as H264Encoder, EncoderConfig as H264EncoderConfig, Preset as H264Preset,
@@ -34,8 +36,6 @@ use fc_h264::{
 };
 #[cfg(feature = "video-cpu-av1-enc")]
 use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
-#[cfg(feature = "video-cpu-vp9-enc")]
-use rusty_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
 
 #[cfg(feature = "video-cpu-h264-enc")]
 use super::h264_access_units;
@@ -53,7 +53,7 @@ use crate::video_container::US_TIMESCALE;
 pub(crate) const STREAMING_VIDEO_MEMORY_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Headroom reserved for codec-internal state that has no published estimator
-/// (`rav1e`, `rusty_vp9`, `fc-jpeg-enc`). Keeping this explicit makes the cap
+/// (`rav1e`, `fc-vp9`, `fc-jpeg-enc`). Keeping this explicit makes the cap
 /// check reproducible instead of relying on luck. Four megabytes is enough for
 /// their scratch buffers without falsely rejecting tight-cap streams.
 #[cfg(any(feature = "video-cpu-av1-enc", feature = "video-cpu-vp9-enc"))]

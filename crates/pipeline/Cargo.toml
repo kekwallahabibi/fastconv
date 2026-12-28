@@ -38,8 +38,8 @@ video-cpu-h264-enc = ["dep:fc-h264", "fc-h264/encoder"]
 video-cpu-h264 = ["video-cpu-h264-dec", "video-cpu-h264-enc"]
 video-cpu-h265-dec = ["dep:rusty_h265"]
 video-cpu-h265 = ["video-cpu-h265-dec"]
-video-cpu-vp9-dec = ["dep:rusty_vp9"]
-video-cpu-vp9-enc = ["dep:rusty_vp9"]
+video-cpu-vp9-dec = ["dep:fc-vp9", "fc-vp9/decoder"]
+video-cpu-vp9-enc = ["dep:fc-vp9", "fc-vp9/encoder"]
 video-cpu-vp9 = ["video-cpu-vp9-dec", "video-cpu-vp9-enc"]
 video-cpu-av1-dec = ["dep:rav1d-safe"]
 video-cpu-av1-enc = ["dep:rav1e"]
@@ -57,7 +57,7 @@ mobile-99 = [
 mobile-99-jxl = ["mobile-99", "img-jxl"]
 # Pure-Rust decode-only mobile build: image/audio/remux plus AVIF/HEIC/AV1
 # decode. Drops the heavy CPU encoders (rav1e, heifer/encoder, fc-h264,
-# rusty_h265, rusty_vp9).
+# rusty_h265, fc-vp9).
 mobile-99-hw = ["img-avif-dec", "img-heic-dec", "video-cpu-av1-dec"]
 all-codecs = [
     "mobile-99",
@@ -100,7 +100,7 @@ rav1e = { workspace = true, optional = true }
 rav1d-safe = { workspace = true, optional = true }
 fc-h264 = { workspace = true, optional = true }
 rusty_h265 = { workspace = true, optional = true }
-rusty_vp9 = { workspace = true, optional = true }
+fc-vp9 = { workspace = true, optional = true }
 fc-tiff = { workspace = true, optional = true }
 fc-vorbis.workspace = true
 zenavif = { workspace = true, optional = true }

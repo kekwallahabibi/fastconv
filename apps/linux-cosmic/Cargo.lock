@@ -1100,6 +1100,7 @@ dependencies = [
  "fc-resample",
  "fc-tiff",
  "fc-vorbis",
+ "fc-vp9",
  "fc-wav",
  "fc-webp",
  "fc-yuv",
@@ -1110,7 +1111,6 @@ dependencies = [
  "rav1d-safe 0.6.0",
  "rav1e",
  "rusty_h265",
- "rusty_vp9",
  "zenavif",
 ]
 
@@ -1260,6 +1260,10 @@ version = "0.1.0"
 dependencies = [
  "fc-ogg",
 ]
+
+[[package]]
+name = "fc-vp9"
+version = "0.1.0"
 
 [[package]]
 name = "fc-wav"
@@ -3708,12 +3712,6 @@ name = "rusty_h265-accel"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be4ea69dc27acb7aec92a262fbc09ea14b2533d11e05bcd085732c40d31e1a3f"
-
-[[package]]
-name = "rusty_vp9"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46033a42db101a0d141e42e0ce93aa526dbd3ac1648acc787f07b52365a16d8d"
 
 [[package]]
 name = "rustybuzz"

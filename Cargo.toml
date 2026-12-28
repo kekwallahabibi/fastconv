@@ -36,6 +36,7 @@ members = [
     "crates/deps/fc-h265",
     "crates/deps/fc-jxl-enc",
     "crates/deps/fc-h264",
+    "crates/deps/fc-vp9",
     "xtask",
 ]
 
@@ -74,6 +75,7 @@ fc-jpeg-enc = { path = "crates/deps/fc-jpeg-enc" }
 fc-mp3 = { path = "crates/deps/fc-mp3" }
 fc-h265 = { path = "crates/deps/fc-h265" }
 fc-h264 = { path = "crates/deps/fc-h264", default-features = false }
+fc-vp9 = { path = "crates/deps/fc-vp9" }
 # JPEG XL decode is the in-tree `fc-jxl-dec` crate (see workspace deps above).
 # `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
 # LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
@@ -91,7 +93,6 @@ fc-resample = { path = "crates/deps/fc-resample" }
 # Pure-Rust video codecs for native transcoding (no C/FFI, AGPL-compatible licenses).
 rav1d-safe = "0.6.0"
 rusty_h265 = "0.8.0"
-rusty_vp9 = "0.3.0"
 # Direct AVIF pipeline: fc-avif-mux (workspace) writes ISOBMFF boxes and
 # rav1e (BSD-2-Clause) encodes AV1 frames. flate2 stays zlib-rs based via png/tiff.
 rav1e = { version = "0.8.1", default-features = false, features = ["asm", "threading"] }
@@ -157,7 +158,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.rusty_h265]
 opt-level = 3
-[profile.release-mobile.package.rusty_vp9]
+[profile.release-mobile.package.fc-vp9]
 opt-level = 3
 [profile.release-mobile.package.fc-opus]
 opt-level = 3
@@ -291,7 +292,7 @@ opt-level = 3
 [profile.dev.package.rusty_h265-accel]
 opt-level = 3
 
-[profile.dev.package.rusty_vp9]
+[profile.dev.package.fc-vp9]
 opt-level = 3
 
 [profile.dev.package.zenavif]
