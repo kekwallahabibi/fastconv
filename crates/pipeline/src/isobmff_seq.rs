@@ -55,7 +55,7 @@ pub(crate) struct HevcConfigData {
 /// The codec-specific sample entry payload shared by `meta` and `stsd`.
 #[derive(Debug, Clone)]
 pub(crate) enum SeqCodecConfig {
-    /// The four-byte `av1C` payload produced by rav1e's
+    /// The four-byte `av1C` payload produced by `fc-av1-enc`'s
     /// `Context::container_sequence_header()`.
     Avif(Vec<u8>),
     Heic(HevcConfigData),
