@@ -1305,10 +1305,13 @@ fn smooth_tendency(b: i64, a: i64, n: i64) -> i64 {
         }
     } else if b <= a && a <= n {
         diff = (4 * b - 3 * n - a - 6) / 12;
-        if diff - (diff & 1) < 2 * (b - a) {
+        // Negative `diff` flips which odd-rounding term (`diff +/- (diff & 1)`)
+        // bounds `first` vs `second`; matching `djxl v0.13.0` keeps the clamp
+        // anti-symmetric with the `b >= a >= n` branch.
+        if diff + (diff & 1) < 2 * (b - a) {
             diff = 2 * (b - a) - 1;
         }
-        if diff + (diff & 1) < 2 * (a - n) {
+        if diff - (diff & 1) < 2 * (a - n) {
             diff = 2 * (a - n);
         }
     }
@@ -1988,6 +1991,25 @@ pub(crate) fn decode_substream(
 )]
 mod wp_tests {
     use super::*;
+
+    /// Annex H.6.2 odd-rounding pin: `(b, a, n) = (0, 8, 9)` must clamp to
+    /// `-2` (pre-fix returned `-3`, yielding `second = 10 > n = 9`), and the
+    /// function must stay anti-symmetric under negation.
+    #[test]
+    fn smooth_tendency_increasing_odd_clamp_pinned() {
+        assert_eq!(smooth_tendency(0, 8, 9), -2);
+        for b in -16..=16 {
+            for a in -16..=16 {
+                for n in -16..=16 {
+                    assert_eq!(
+                        smooth_tendency(b, a, n),
+                        -smooth_tendency(-b, -a, -n),
+                        "anti-symmetry violated for ({b}, {a}, {n})"
+                    );
+                }
+            }
+        }
+    }
 
     // Golden sequence from the reference weighted predictor (libjxl):
     // same random inputs must produce the same predictions/properties.
