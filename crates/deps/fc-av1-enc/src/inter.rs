@@ -5,7 +5,7 @@
 use crate::cdf::CdfContext;
 use crate::ec::EcWriter;
 use crate::intra::block_sad;
-use crate::tables::SUBPEL_FILTER_REGULAR;
+use crate::tables::{SUBPEL_FILTER_REGULAR, SUBPEL_FILTER_REGULAR_SMALL};
 use crate::tx::round2;
 
 /// AV1 reference frame constants.
@@ -646,8 +646,15 @@ pub(crate) fn predict_inter(
         return;
     }
 
-    let fx = &SUBPEL_FILTER_REGULAR[sub_x];
-    let fy = &SUBPEL_FILTER_REGULAR[sub_y];
+    // Spec §7.11.3.4: prediction dimensions <= 4 use filter set 4, not the
+    // regular set (per-axis in the spec; fc blocks are square so dim covers both).
+    let table = if dim <= 4 {
+        &SUBPEL_FILTER_REGULAR_SMALL
+    } else {
+        &SUBPEL_FILTER_REGULAR
+    };
+    let fx = &table[sub_x];
+    let fy = &table[sub_y];
     let ext_h = dim + 7;
     for r in 0..ext_h {
         let ry = (y as isize + int_dy as isize + r as isize - 3).clamp(0, max_y) as usize;

@@ -10,7 +10,7 @@ use crate::coeffs::write_coeffs;
 use crate::ec::EcWriter;
 use crate::headers::{
     FrameHeaderParams, OBU_FRAME, OBU_SEQUENCE_HEADER, PRIMARY_REF_NONE, TileGrid, build_av1c,
-    write_frame_header, write_sequence_header,
+    is_identity_rgb, write_frame_header, write_sequence_header,
 };
 use crate::inter::{
     GLOBALMV, INTRA_FRAME, LAST_FRAME, MiGrid, Mv, NEARESTMV, NEARMV, NEWMV, find_mv_stack,
@@ -21,7 +21,7 @@ use crate::intra::{
     block_sse, predict_intra,
 };
 use crate::tx::{TxSize, TxType, ftx2d, itx2d, quantize_block};
-use crate::types::color::ChromaSampling;
+use crate::types::color::{ChromaSampling, PixelRange};
 use crate::types::{
     BlockSize, EncoderConfig, EncoderStatus, Frame, FrameType, InvalidConfig, MAX_FRAME_DIM,
     MAX_FRAME_PIXELS, Packet, Pixel, Plane,
@@ -77,6 +77,16 @@ fn validate_config(cfg: &EncoderConfig) -> Result<(), InvalidConfig> {
     }
     if cfg.quantizer > 255 {
         return Err(InvalidConfig::InvalidQuantizer(cfg.quantizer));
+    }
+    if cfg.error_resilient {
+        return Err(InvalidConfig::UnsupportedErrorResilient);
+    }
+    if !cfg.chroma_sampling.is_monochrome()
+        && cfg.color_description.is_some_and(is_identity_rgb)
+        && (!matches!(cfg.chroma_sampling, ChromaSampling::Cs444)
+            || !matches!(cfg.pixel_range, PixelRange::Full))
+    {
+        return Err(InvalidConfig::InvalidColorDescription);
     }
     if cfg.bitrate < 0 {
         return Err(InvalidConfig::InvalidBitrate(cfg.bitrate));
@@ -1961,7 +1971,7 @@ impl<T: Pixel> Context<T> {
         } else {
             self.rc_q_idx
         };
-        q.clamp(min_q, 240)
+        q.clamp(min_q, 255)
     }
 
     #[allow(
@@ -1980,7 +1990,7 @@ impl<T: Pixel> Context<T> {
         let delta = (err * 8.0).round().clamp(-16.0, 16.0);
         #[allow(clippy::cast_possible_truncation)]
         let next =
-            (i32::from(self.rc_q_idx) + delta as i32).clamp(i32::from(self.cfg.min_quantizer), 240);
+            (i32::from(self.rc_q_idx) + delta as i32).clamp(i32::from(self.cfg.min_quantizer), 255);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         {
             self.rc_q_idx = next as u8;
@@ -2181,7 +2191,13 @@ impl<T: Pixel> Context<T> {
                     rf.v.copy_from_slice(&self.recon_buf.v);
                 }
             } else {
-                self.ref_frame = Some(self.recon_buf.clone());
+                let mut copy =
+                    RawFrame::new_fallible(self.recon_buf.y.len(), self.recon_buf.u.len())
+                        .ok_or(EncoderStatus::Failure)?;
+                copy.y.copy_from_slice(&self.recon_buf.y);
+                copy.u.copy_from_slice(&self.recon_buf.u);
+                copy.v.copy_from_slice(&self.recon_buf.v);
+                self.ref_frame = Some(copy);
             }
         }
 

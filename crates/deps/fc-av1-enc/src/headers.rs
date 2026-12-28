@@ -2,7 +2,18 @@
 //! following AV1 Spec §5.5 / §5.9 and Annex A levels.
 
 use crate::bitwriter::{BitWriteError, BitWriter};
-use crate::types::color::{ChromaSampling, PixelRange};
+use crate::types::color::{
+    ChromaSampling, ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange,
+    TransferCharacteristics,
+};
+
+/// True for the BT.709 / sRGB / Identity (RGB) combination, for which AV1
+/// `color_config()` infers full range and 4:4:4 without coding `color_range`.
+pub(crate) fn is_identity_rgb(desc: ColorDescription) -> bool {
+    desc.color_primaries == ColorPrimaries::BT709
+        && desc.transfer_characteristics == TransferCharacteristics::SRGB
+        && desc.matrix_coefficients == MatrixCoefficients::Identity
+}
 use crate::types::{EncoderConfig, FrameType};
 
 pub(crate) const OBU_SEQUENCE_HEADER: u8 = 1;
@@ -16,9 +27,9 @@ pub(crate) const PRIMARY_REF_NONE: u8 = 7;
 pub(crate) fn select_level_idx(width: usize, height: usize, fps_num: u64, fps_den: u64) -> u8 {
     let pixels = (width as u64).saturating_mul(height as u64);
     let rate = if fps_den > 0 {
-        pixels.saturating_mul(fps_num).div_ceil(fps_den)
+        (u128::from(pixels) * u128::from(fps_num)).div_ceil(u128::from(fps_den))
     } else {
-        pixels.saturating_mul(30)
+        u128::from(pixels) * 30
     };
     let w = width as u64;
     let h = height as u64;
@@ -39,7 +50,7 @@ pub(crate) fn select_level_idx(width: usize, height: usize, fps_num: u64, fps_de
         (19, 35_651_584, 16_384, 8704, 8_556_380_160), // 6.3
     ];
     for &(idx, max_pic, max_w, max_h, max_rate) in levels {
-        if pixels <= max_pic && w <= max_w && h <= max_h && rate <= max_rate {
+        if pixels <= max_pic && w <= max_w && h <= max_h && rate <= u128::from(max_rate) {
             return idx;
         }
     }
@@ -145,10 +156,16 @@ pub(crate) fn write_sequence_header(cfg: &EncoderConfig) -> Result<Vec<u8>, BitW
     if cfg.chroma_sampling.is_monochrome() {
         bw.write_bit(is_full_range);
     } else {
-        bw.write_bit(is_full_range);
-        if profile == 0 {
-            // subsampling_x = 1, subsampling_y = 1 (implicit)
-            bw.write_bits(2, 0); // chroma_sample_position = CSP_UNKNOWN
+        // Spec §5.5.2: the BT.709/sRGB/Identity combination implies full
+        // range and 4:4:4, so neither color_range nor subsampling bits are
+        // coded; only separate_uv_delta_q follows.
+        let identity_rgb = cfg.color_description.is_some_and(is_identity_rgb);
+        if !identity_rgb {
+            bw.write_bit(is_full_range);
+            if profile == 0 {
+                // subsampling_x = 1, subsampling_y = 1 (implicit)
+                bw.write_bits(2, 0); // chroma_sample_position = CSP_UNKNOWN
+            }
         }
         bw.write_bit(false); // separate_uv_delta_q
     }

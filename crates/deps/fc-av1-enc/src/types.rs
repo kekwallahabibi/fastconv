@@ -545,6 +545,10 @@ pub enum InvalidConfig {
     InvalidTimeBase,
     /// `min_key_frame_interval` exceeds `max_key_frame_interval` when non-zero.
     InvalidKeyFrameInterval,
+    /// Error-resilient mode is not implemented (INTER frames would silently ignore it).
+    UnsupportedErrorResilient,
+    /// BT.709/sRGB/Identity description combined with non-4:4:4 sampling or limited range.
+    InvalidColorDescription,
     /// Allocation failed during context initialization.
     AllocationFailed,
 }
@@ -563,6 +567,10 @@ impl fmt::Display for InvalidConfig {
             Self::InvalidTimeBase => f.write_str("time base numerator and denominator must be > 0"),
             Self::InvalidKeyFrameInterval => {
                 f.write_str("min_key_frame_interval exceeds max_key_frame_interval")
+            }
+            Self::UnsupportedErrorResilient => f.write_str("error_resilient mode is not supported"),
+            Self::InvalidColorDescription => {
+                f.write_str("identity color description requires 4:4:4 full-range input")
             }
             Self::AllocationFailed => f.write_str("failed to allocate AV1 encoder working buffers"),
         }

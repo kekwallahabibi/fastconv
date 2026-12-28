@@ -238,11 +238,91 @@ fn rejects_invalid_configurations() {
     enc.quantizer = 256;
     assert_eq!(
         Config::new()
-            .with_encoder_config(enc)
+            .with_encoder_config(enc.clone())
             .new_context::<u8>()
             .err(),
         Some(InvalidConfig::InvalidQuantizer(256))
     );
+    enc.quantizer = 100;
+    enc.error_resilient = true;
+    assert_eq!(
+        Config::new()
+            .with_encoder_config(enc.clone())
+            .new_context::<u8>()
+            .err(),
+        Some(InvalidConfig::UnsupportedErrorResilient)
+    );
+    enc.error_resilient = false;
+    enc.color_description = Some(color::ColorDescription {
+        color_primaries: color::ColorPrimaries::BT709,
+        transfer_characteristics: color::TransferCharacteristics::SRGB,
+        matrix_coefficients: color::MatrixCoefficients::Identity,
+    });
+    // Identity RGB requires 4:4:4 full-range (enc is still Cs420/limited here).
+    assert_eq!(
+        Config::new()
+            .with_encoder_config(enc)
+            .new_context::<u8>()
+            .err(),
+        Some(InvalidConfig::InvalidColorDescription)
+    );
+}
+
+#[test]
+fn encodes_with_max_min_quantizer_and_bitrate() -> Result<(), Box<dyn std::error::Error>> {
+    // Regression: min_quantizer 241..=255 must not invert the rate-control
+    // clamp bound (previously capped at 240, panicking in send_frame).
+    let mut enc = EncoderConfig::with_speed_preset(8);
+    enc.width = 32;
+    enc.height = 32;
+    enc.quantizer = 255;
+    enc.min_quantizer = 255;
+    enc.bitrate = 100_000;
+    let mut ctx = Config::new().with_encoder_config(enc).new_context::<u8>()?;
+    let mut frame = ctx.new_frame();
+    for (pi, plane) in frame.planes.iter_mut().enumerate() {
+        for (r, row) in plane.rows_iter_mut().enumerate() {
+            for (c, px) in row.iter_mut().enumerate() {
+                *px = u8::try_from((r * 3 + c * 5 + pi * 60) % 256).unwrap_or(0);
+            }
+        }
+    }
+    ctx.send_frame(frame)?;
+    ctx.flush();
+    assert_ne!(ctx.receive_packet()?.data.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn encodes_identity_rgb_444_still() -> Result<(), Box<dyn std::error::Error>> {
+    let mut enc = EncoderConfig::with_speed_preset(8);
+    enc.width = 64;
+    enc.height = 64;
+    enc.chroma_sampling = ChromaSampling::Cs444;
+    enc.pixel_range = color::PixelRange::Full;
+    enc.still_picture = true;
+    enc.quantizer = 64;
+    enc.color_description = Some(color::ColorDescription {
+        color_primaries: color::ColorPrimaries::BT709,
+        transfer_characteristics: color::TransferCharacteristics::SRGB,
+        matrix_coefficients: color::MatrixCoefficients::Identity,
+    });
+    let mut ctx = Config::new().with_encoder_config(enc).new_context::<u8>()?;
+    let mut frame = ctx.new_frame();
+    for (pi, plane) in frame.planes.iter_mut().enumerate() {
+        let ph = plane.cfg.height;
+        let pw = plane.cfg.width;
+        for (r, row) in plane.rows_iter_mut().take(ph).enumerate() {
+            for (c, px) in row.iter_mut().take(pw).enumerate() {
+                *px = u8::try_from((r * 3 + c * 5 + pi * 60) % 256).unwrap_or(0);
+            }
+        }
+    }
+    ctx.send_frame(frame)?;
+    ctx.flush();
+    let pkt = ctx.receive_packet()?;
+    assert_ne!(pkt.data.len(), 0);
+    Ok(())
 }
 
 #[test]
