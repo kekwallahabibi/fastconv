@@ -22,7 +22,7 @@ pub(crate) const NEWMV: u8 = 17;
 pub(crate) type Mv = [i16; 2];
 
 const REF_CAT_LEVEL: u32 = 640;
-const MV_BORDER: i32 = 128 * 8; // 128 luma pixels in 1/8-pel units
+const MV_BORDER: i32 = 128; // 16 luma pixels (4 MI) in 1/8-pel units, per Spec clamp_mv
 
 /// Per-block mode grid storing metadata across a tile/frame for MV & mode context.
 #[derive(Clone)]
@@ -218,6 +218,10 @@ pub(crate) fn find_mv_stack(
     tile_r1: usize,
     tile_c0: usize,
     tile_c1: usize,
+    global_mi_row0: usize,
+    global_mi_col0: usize,
+    frame_mi_rows: usize,
+    frame_mi_cols: usize,
 ) -> MvStack {
     let mut stack = [[0_i16; 2]; 8];
     let mut weights = [0_u32; 8];
@@ -507,7 +511,14 @@ pub(crate) fn find_mv_stack(
     }
 
     for mv in &mut stack[..num_found] {
-        *mv = clamp_mv(*mv, mi_row, mi_col, b4, grid.rows, grid.cols);
+        *mv = clamp_mv(
+            *mv,
+            global_mi_row0 + mi_row,
+            global_mi_col0 + mi_col,
+            b4,
+            frame_mi_rows,
+            frame_mi_cols,
+        );
     }
 
     let (new_mv_ctx, ref_mv_ctx) = match close_matches {

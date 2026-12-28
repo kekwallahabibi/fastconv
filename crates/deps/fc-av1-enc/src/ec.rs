@@ -225,11 +225,15 @@ impl EcWriter {
             return None;
         }
 
-        // Propagate carries backward across precarry.
-        let mut carry = 0_u16;
+        // Propagate carries backward across precarry (u32 accumulator so a
+        // 0xFFFF slot plus carry cannot overflow/wrap).
+        let mut carry = 0_u32;
         for slot in self.precarry.iter_mut().rev() {
-            let sum = *slot + carry;
-            *slot = sum & 0xFF;
+            let sum = u32::from(*slot) + carry;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *slot = (sum & 0xFF) as u16;
+            }
             carry = sum >> 8;
         }
         if carry != 0 {

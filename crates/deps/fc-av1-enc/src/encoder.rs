@@ -401,7 +401,7 @@ fn encode_tile(task: &TileTask<'_>) -> Result<TileOutput, EncoderStatus> {
 
     let mut cdf = task.initial_cdf.clone();
     let mut ec = EcWriter::with_capacity(4096, MAX_PACKET_BYTES);
-    let mut scratch = TileScratch::new();
+    let mut scratch = Box::new(TileScratch::new());
     let lossless = task.base_q_idx == 0;
     let modes = if task.cfg.speed_settings.preset >= 9 {
         FAST_INTRA_MODES
@@ -1016,7 +1016,20 @@ fn encode_block(
     if !ctx.task.is_intra_frame
         && let Some(ref_f) = ctx.task.ref_frame
     {
-        let mv_stack = find_mv_stack(grid, mi_r, mi_c, b4, 0, ctx.tile_mi_h, 0, ctx.tile_mi_w);
+        let mv_stack = find_mv_stack(
+            grid,
+            mi_r,
+            mi_c,
+            b4,
+            0,
+            ctx.tile_mi_h,
+            0,
+            ctx.tile_mi_w,
+            ctx.task.sb_r0 * 16,
+            ctx.task.sb_c0 * 16,
+            layout.mi_rows,
+            layout.mi_cols,
+        );
         // Evaluate GLOBALMV=(0,0) first.
         predict_inter(
             &ref_f.y,
@@ -1217,7 +1230,7 @@ fn encode_block(
         let c_tx_sz = if ctx.lossless {
             TxSize::Tx4x4
         } else {
-            TxSize::from_log2(c_dim.min(32).trailing_zeros() as usize)
+            TxSize::from_log2(c_dim.trailing_zeros() as usize)
         };
         if c_dim <= 32 {
             let mut c_pred = [0_u8; 32 * 32];
@@ -1326,7 +1339,8 @@ fn encode_block(
             );
         }
         if !layout.mono {
-            let cfl_allowed = (ctx.lossless && dim == 8) || (!ctx.lossless && dim <= 32);
+            let cfl_allowed =
+                (ctx.lossless && (dim >> layout.sub_x) == 4) || (!ctx.lossless && dim <= 32);
             if cfl_allowed {
                 ec.encode_symbol(
                     best_intra_mode as usize,
@@ -1403,6 +1417,10 @@ fn encode_block(
                 ctx.tile_mi_h,
                 0,
                 ctx.tile_mi_w,
+                ctx.task.sb_r0 * 16,
+                ctx.task.sb_c0 * 16,
+                layout.mi_rows,
+                layout.mi_cols,
             ));
             match inter_mode {
                 NEWMV => {
@@ -1505,7 +1523,8 @@ fn encode_block(
                 );
             }
             if !layout.mono {
-                let cfl_allowed = (ctx.lossless && dim == 8) || (!ctx.lossless && dim <= 32);
+                let cfl_allowed =
+                    (ctx.lossless && (dim >> layout.sub_x) == 4) || (!ctx.lossless && dim <= 32);
                 if cfl_allowed {
                     ec.encode_symbol(
                         best_intra_mode as usize,
@@ -1711,7 +1730,7 @@ fn encode_block(
             let c_tx_sz = if ctx.lossless {
                 TxSize::Tx4x4
             } else {
-                TxSize::from_log2(c_dim.min(32).trailing_zeros() as usize)
+                TxSize::from_log2(c_dim.trailing_zeros() as usize)
             };
             let c_tx_dim = c_tx_sz.dim();
             let bw_eq_c = c_tx_dim == c_dim;
