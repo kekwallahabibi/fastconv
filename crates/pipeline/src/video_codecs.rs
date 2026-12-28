@@ -32,13 +32,13 @@ use fastconv_domain::{VideoEncodeMode, VideoRateControl};
 #[cfg(feature = "video-cpu-h264-dec")]
 use fc_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
+#[cfg(feature = "video-cpu-vp9-dec")]
+use fc_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 use fc_yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
 #[cfg(feature = "video-cpu-av1-dec")]
 use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h265-dec")]
 use rusty_h265::Decoder as HevcDecoder;
-#[cfg(feature = "video-cpu-vp9-dec")]
-use rusty_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 
 use crate::PipelineError;
 #[cfg(test)]
