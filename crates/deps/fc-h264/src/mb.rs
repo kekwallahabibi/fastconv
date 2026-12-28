@@ -323,7 +323,13 @@ impl MbState {
 
     /// Whether the 4x4 block at `(bx, by)` is already decoded in this picture
     /// and belongs to `slice_id` (MVP neighbour availability).
-    pub(crate) fn block_decoded_in_slice(&self, bx: i32, by: i32, slice_id: u32) -> bool {
+    pub(crate) fn block_decoded_in_slice(
+        &self,
+        bx: i32,
+        by: i32,
+        slice_id: u32,
+        list: List,
+    ) -> bool {
         let Some(mb_idx) = self.mb_index(bx.div_euclid(4), by.div_euclid(4)) else {
             return false;
         };
@@ -331,8 +337,30 @@ impl MbState {
             return false;
         }
         match self.block4_index(bx, by) {
-            Some(idx) => self.coded4[idx],
+            Some(idx) => match list {
+                List::L0 => self.coded4[idx],
+                List::L1 => self.coded4_l1[idx],
+            },
             None => false,
+        }
+    }
+
+    /// Positionally mark a partition's blocks coded for both lists.
+    /// Used where the partition's own turn is now (whole-MB direct);
+    /// group-wise turns mark per list in the MV passes instead.
+    pub(crate) fn mark_partition_coded(
+        &mut self,
+        mb_x: i32,
+        mb_y: i32,
+        part: &crate::cavlc_dec::Partition,
+    ) {
+        for yy in part.by..part.by + part.bh {
+            for xx in part.bx..part.bx + part.bw {
+                if let Some(idx) = self.block4_index(mb_x * 4 + xx, mb_y * 4 + yy) {
+                    self.coded4[idx] = true;
+                    self.coded4_l1[idx] = true;
+                }
+            }
         }
     }
 }
@@ -2237,7 +2265,7 @@ pub(crate) fn pred_motion(
     // (e.g. a later partition of the current MB). An intra C in the same
     // slice stays a (0,0)/ref−1 neighbour; substituting D there corrupts the
     // median predictor.
-    let c_positionally_unavailable = !st.block_decoded_in_slice(px + pw, py - 1, slice_id);
+    let c_positionally_unavailable = !st.block_decoded_in_slice(px + pw, py - 1, slice_id, list);
     if c_positionally_unavailable {
         let (d, d_ref) = neighbour_mv(st, slice_id, cur_mb_x, cur_mb_y, px - 1, py - 1, list);
         c = d;
@@ -2247,10 +2275,10 @@ pub(crate) fn pred_motion(
     // is available, B and C take A's MV/ref. "Unavailable" here means outside
     // the picture / another slice / not yet decoded — an intra neighbour is
     // available (contributing (0,0), ref −1) and does not trigger the copy.
-    let a_avail = st.block_decoded_in_slice(px - 1, py, slice_id);
-    let b_avail = st.block_decoded_in_slice(px, py - 1, slice_id);
+    let a_avail = st.block_decoded_in_slice(px - 1, py, slice_id, list);
+    let b_avail = st.block_decoded_in_slice(px, py - 1, slice_id, list);
     let c_avail = if c_positionally_unavailable {
-        st.block_decoded_in_slice(px - 1, py - 1, slice_id)
+        st.block_decoded_in_slice(px - 1, py - 1, slice_id, list)
     } else {
         true
     };

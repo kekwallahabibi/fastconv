@@ -886,6 +886,21 @@ pub(crate) fn decode_mb_cavlc(
                 continue;
             }
             for g in &groups {
+                // Positional availability for this list's turn (mirrors
+                // the CABAC pass): earlier groups count as available,
+                // later groups stay unavailable during this pass.
+                for part in g {
+                    for yy in part.by..part.by + part.bh {
+                        for xx in part.bx..part.bx + part.bw {
+                            if let Some(idx) = st.block4_index(mb_x * 4 + xx, mb_y * 4 + yy) {
+                                match list {
+                                    List::L0 => st.coded4[idx] = true,
+                                    List::L1 => st.coded4_l1[idx] = true,
+                                }
+                            }
+                        }
+                    }
+                }
                 for part in g {
                     if part.direct {
                         continue;
@@ -940,6 +955,7 @@ pub(crate) fn decode_mb_cavlc(
                     direct: true,
                 };
                 decode_direct_partition(st, ctx, dpb, slice_id, mb_x, mb_y, &part, poc_curr);
+                st.mark_partition_coded(mb_x, mb_y, &part);
             }
         }
         transform8_allowed = pps.transform_8x8 && sps.direct_8x8_inference;
@@ -1377,8 +1393,10 @@ pub(crate) fn decode_direct_partition(
             let bx = mb_x * 4 + xx;
             let by = mb_y * 4 + yy;
             let idx = st.w4() * (by).cast_unsigned() as usize + (bx).cast_unsigned() as usize;
-            st.coded4[idx] = true;
-            st.coded4_l1[idx] = true;
+            // Positional availability is marked separately at the
+            // partition's own turn (per-list group marking in the MV
+            // passes; whole-MB direct marks after derivation) so later
+            // groups stay unavailable during earlier predictions.
             st.direct4[idx] = true;
             if let Some((mv0_base, ref0, mv1_base, ref1, direct_zero)) = spatial_derived {
                 let cz = !direct_zero && col_zero_flag(ctx, dpb, mb_x, mb_y, xx, yy);
@@ -1424,7 +1442,7 @@ fn spatial_direct_mb(
         let (b, b_ref) = neighbour_mv(st, slice_id, mb_x, mb_y, mb_x * 4, mb_y * 4 - 1, list);
         let (mut c, mut c_ref) =
             neighbour_mv(st, slice_id, mb_x, mb_y, mb_x * 4 + 4, mb_y * 4 - 1, list);
-        if !st.block_decoded_in_slice(mb_x * 4 + 4, mb_y * 4 - 1, slice_id) {
+        if !st.block_decoded_in_slice(mb_x * 4 + 4, mb_y * 4 - 1, slice_id, list) {
             let (d, d_ref) =
                 neighbour_mv(st, slice_id, mb_x, mb_y, mb_x * 4 - 1, mb_y * 4 - 1, list);
             c = d;
@@ -1598,12 +1616,13 @@ pub(crate) fn decode_skip_mb(
             direct: true,
         };
         decode_direct_partition(st, ctx, dpb, slice_id, mb_x, mb_y, &part, poc_curr);
+        st.mark_partition_coded(mb_x, mb_y, &part);
     } else {
         // P_Skip (spec §8.4.1.3): MVP is (0,0) when neighbour A or B is
         // unavailable, or is a ref-0 zero MV; otherwise the median predictor.
         let (px, py) = (mb_x * 4, mb_y * 4);
-        let a_avail = st.block_decoded_in_slice(px - 1, py, slice_id);
-        let b_avail = st.block_decoded_in_slice(px, py - 1, slice_id);
+        let a_avail = st.block_decoded_in_slice(px - 1, py, slice_id, List::L0);
+        let b_avail = st.block_decoded_in_slice(px, py - 1, slice_id, List::L0);
         let (a_mv, a_ref) = crate::mb::neighbour_mv(st, slice_id, mb_x, mb_y, px - 1, py, List::L0);
         let (b_mv, b_ref) = crate::mb::neighbour_mv(st, slice_id, mb_x, mb_y, px, py - 1, List::L0);
         let mv = if !a_avail

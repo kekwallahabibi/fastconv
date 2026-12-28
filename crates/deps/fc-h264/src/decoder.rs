@@ -77,6 +77,10 @@ pub struct Decoder {
     /// Running total of plane capacities held in `frame_queue`
     /// (maintained at enqueue/dequeue; admission must not rescan).
     queued_bytes: u64,
+    /// Set when a discarded picture already restored its pre-picture
+    /// POC snapshot (the per-call wrapper must not overwrite it with
+    /// the-call-local snapshot, which includes this picture's commit).
+    poc_restored: bool,
 }
 
 struct CurPicture {
@@ -94,6 +98,10 @@ struct CurPicture {
     /// Per-MB coverage flags: completion counts unique covered
     /// macroblocks, and overlapping slices are rejected.
     coverage: Vec<bool>,
+    /// POC state from before this picture's first slice (restored when
+    /// the picture is discarded after a slice error, so replacement
+    /// pictures re-derive from the pre-picture state).
+    poc_before: PocState,
 }
 
 impl Decoder {
@@ -245,12 +253,16 @@ impl Decoder {
         // Snapshot POC state so ANY failed slice rolls back the commit
         // made during header parsing (replacement pictures re-derive
         // from the pre-picture state; completed references/queued
-        // frames are preserved).
+        // frames are preserved). Whole-picture discards restore the
+        // older per-picture snapshot instead (see decode_slice_inner).
         let poc_before = self.poc_state.clone();
-        match self.decode_slice_inner(idr, nal_ref_idc, payload) {
+        self.poc_restored = false;
+        match self.decode_slice_inner(idr, nal_ref_idc, payload, &poc_before) {
             Ok(frame) => Ok(frame),
             Err(err) => {
-                self.poc_state = poc_before;
+                if !self.poc_restored {
+                    self.poc_state = poc_before;
+                }
                 Err(err)
             }
         }
@@ -261,6 +273,7 @@ impl Decoder {
         idr: bool,
         nal_ref_idc: u32,
         payload: &[u8],
+        poc_before: &PocState,
     ) -> Res<Option<YuvFrame>> {
         let rbsp = rbsp_from_nal(payload)?;
         let mut r = BitReader::new(&rbsp);
@@ -348,6 +361,7 @@ impl Decoder {
                 sps: sps_snap,
                 pps: pps_snap,
                 coverage,
+                poc_before: poc_before.clone(),
             });
             self.cur_state = Some(st);
         } else {
@@ -359,7 +373,13 @@ impl Decoder {
         let frame = match self.decode_slice_data(&mut r, &header) {
             Ok(frame) => frame,
             Err(err) => {
-                self.cur = None;
+                // Discard the partial picture and restore the POC state
+                // from before its first slice (not this call's snapshot,
+                // which already includes the first slice's commit).
+                if let Some(cur) = self.cur.take() {
+                    self.poc_state = cur.poc_before;
+                    self.poc_restored = true;
+                }
                 self.cur_state = None;
                 return Err(err);
             }

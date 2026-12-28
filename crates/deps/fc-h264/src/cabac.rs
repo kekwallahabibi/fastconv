@@ -1326,6 +1326,7 @@ fn decode_mb_cabac(
             direct: true,
         };
         decode_direct_partition_cabac(st, ctx, dpb, slice_id, mb_x, mb_y, &part, poc_curr);
+        st.mark_partition_coded(mb_x, mb_y, &part);
         st.mb_direct[mb_idx] = true;
         transform8_allowed = pps.transform_8x8 && sps.direct_8x8_inference;
     }
