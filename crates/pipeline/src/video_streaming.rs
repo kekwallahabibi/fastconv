@@ -27,13 +27,13 @@ use std::thread;
     allow(unused_imports, reason = "used by gated encoder arms and shared tests")
 )]
 use fastconv_domain::{VideoCodec, VideoEncodeMode, VideoQuality, VideoRateControl};
-#[cfg(feature = "video-cpu-vp9-enc")]
-use fc_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
 #[cfg(feature = "video-cpu-h264-enc")]
 use fc_h264::{
     Encoder as H264Encoder, EncoderConfig as H264EncoderConfig, Preset as H264Preset,
     YuvPlanes as H264YuvPlanes,
 };
+#[cfg(feature = "video-cpu-vp9-enc")]
+use fc_vp9::{Error as Vp9Error, Vp9Encoder, Vp9EncoderConfig};
 #[cfg(feature = "video-cpu-av1-enc")]
 use rav1e::prelude::{Config, EncoderConfig, FrameType, Rational, SpeedSettings};
 
