@@ -293,10 +293,14 @@ pub fn encoder_workspace_bytes(width: u32, height: u32) -> u64 {
         .saturating_add(mi_rows.saturating_mul(6))
         .saturating_add(mi_cols.div_ceil(8).saturating_mul(16))
         .saturating_add(mi_rows.div_ceil(8).saturating_mul(16));
-    // Both boolean writers are hard-capped (see writer_bit_cap); charge
-    // both caps plus packed-byte approximations of the finished streams.
+    // Both boolean writers are hard-capped (see writer_bit_cap), but they
+    // are not live at full capacity simultaneously: the compressed-header
+    // writer finishes (packed to ~cap/8 bytes) before the tile writer
+    // starts, and the tile writer's packed output adds another ~cap/8 at
+    // finish. Peak writer memory is therefore ~1.25x one cap; charge 1.5x
+    // for transient trial-clone slack.
     let writer_cap = mi_count.saturating_mul(2048).saturating_add(4096);
-    let writers = writer_cap.saturating_mul(2).saturating_add(writer_cap / 2);
+    let writers = writer_cap.saturating_add(writer_cap / 2);
     frame_buf
         .saturating_mul(2)
         .saturating_add(contexts)

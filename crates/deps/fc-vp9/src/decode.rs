@@ -3050,10 +3050,92 @@ fn plane_dims(frame: &FrameBuf, plane: usize) -> (usize, usize) {
 
 impl DecoderState {
     /// Decode one coded frame (no superframe splitting). Returns the visible
-    /// frame if the coded frame shows one.
+    /// frame if the coded frame shows one. On failure the decoder state is
+    /// restored to its pre-frame snapshot, so a caller may continue with the
+    /// next packet after an error (the pipeline drops the decoder instead).
+    pub(crate) fn decode_coded_frame(
+        &mut self,
+        data: &[u8],
+        pts: Option<i64>,
+    ) -> Result<Option<crate::DecodedFrame>> {
+        let snapshot = (
+            self.probs.clone(),
+            self.seg.clone(),
+            self.counts.clone(),
+            self.lf_ref_deltas,
+            self.lf_mode_deltas,
+            self.ref_sign_bias,
+            self.prev_segment_ids.clone(),
+            self.cur_segment_ids.clone(),
+            self.prev_mvs.clone(),
+            self.prev_ref_frames.clone(),
+            self.have_prev_dims,
+            self.prev_width,
+            self.prev_height,
+            self.prev_show_frame_at_compute,
+            self.last_was_key,
+            self.started,
+            self.seq_bit_depth,
+            self.seq_color_space,
+            self.seq_color_range,
+            self.seq_subsampling_x,
+            self.seq_subsampling_y,
+        );
+        match self.decode_coded_frame_inner(data, pts) {
+            Ok(frame) => Ok(frame),
+            Err(err) => {
+                let (
+                    probs,
+                    seg,
+                    counts,
+                    lf_ref_deltas,
+                    lf_mode_deltas,
+                    ref_sign_bias,
+                    prev_segment_ids,
+                    cur_segment_ids,
+                    prev_mvs,
+                    prev_ref_frames,
+                    have_prev_dims,
+                    prev_width,
+                    prev_height,
+                    prev_show_frame_at_compute,
+                    last_was_key,
+                    started,
+                    seq_bit_depth,
+                    seq_color_space,
+                    seq_color_range,
+                    seq_subsampling_x,
+                    seq_subsampling_y,
+                ) = snapshot;
+                self.probs = probs;
+                self.seg = seg;
+                self.counts = counts;
+                self.lf_ref_deltas = lf_ref_deltas;
+                self.lf_mode_deltas = lf_mode_deltas;
+                self.ref_sign_bias = ref_sign_bias;
+                self.prev_segment_ids = prev_segment_ids;
+                self.cur_segment_ids = cur_segment_ids;
+                self.prev_mvs = prev_mvs;
+                self.prev_ref_frames = prev_ref_frames;
+                self.have_prev_dims = have_prev_dims;
+                self.prev_width = prev_width;
+                self.prev_height = prev_height;
+                self.prev_show_frame_at_compute = prev_show_frame_at_compute;
+                self.last_was_key = last_was_key;
+                self.started = started;
+                self.seq_bit_depth = seq_bit_depth;
+                self.seq_color_space = seq_color_space;
+                self.seq_color_range = seq_color_range;
+                self.seq_subsampling_x = seq_subsampling_x;
+                self.seq_subsampling_y = seq_subsampling_y;
+                Err(err)
+            }
+        }
+    }
+
     // Frame decode orchestrates header, tiles and output in spec order.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn decode_coded_frame(
+    fn decode_coded_frame_inner(
         &mut self,
         data: &[u8],
         pts: Option<i64>,
