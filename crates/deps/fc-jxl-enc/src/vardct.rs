@@ -1041,6 +1041,7 @@ pub(crate) fn write_vardct_frame(
     config: &EncodeConfig,
     options: VardctOptions,
     meta: &ImageMetadata,
+    file_header_size: Option<SizeHeader>,
     duration: u32,
     is_last: bool,
     out: &mut BitWriter,
@@ -1331,6 +1332,9 @@ pub(crate) fn write_vardct_frame(
     };
 
     budget.clamp_bw(out, config.max_output_bytes, *out_charged);
+    if let Some(size) = file_header_size {
+        write_file_header(size, meta, out)?;
+    }
     fh.write(meta, out)?;
     budget.sync_bw(out, out_charged, "output bitstream")?;
     let out_used = out.total_bits().div_ceil(8);
@@ -1632,8 +1636,8 @@ pub fn encode_vardct_with_options(
     let meta = ImageMetadata::still(format.is_gray(), format.has_alpha(), true);
     let mut out = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
     let mut out_charged = 0usize;
-    write_file_header(size, &meta, &mut out)?;
-    budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
+    // Defer file-header allocation until frame assembly (after XYB/DCT buffers
+    // are released) to preserve the still-image working-memory peak.
     write_vardct_frame(
         pixels,
         width,
@@ -1642,6 +1646,7 @@ pub fn encode_vardct_with_options(
         config,
         options,
         &meta,
+        Some(size),
         0,
         true,
         &mut out,
@@ -1829,6 +1834,21 @@ mod tests {
         let extra = vec![0u8; headroom];
         bw.append_aligned_bytes(&extra);
         bw.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn vardct_still_defers_header_allocation_past_dct_peak() -> Result<()> {
+        // Exact boundary reproducer: reserving the 256-byte file-header buffer
+        // before XYB/DCT buffers are freed caused LimitExceeded("raw_quant map")
+        // at max_working_bytes = 1_573_888 for a constant-127 256x256 Rgb8 still.
+        let pixels = vec![127u8; 256 * 256 * 3];
+        let cfg = EncodeConfig {
+            max_working_bytes: 1_573_888,
+            ..EncodeConfig::default()
+        };
+        let encoded = encode_vardct(&pixels, 256, 256, PixelFormat::Rgb8, &cfg)?;
+        assert_ne!(encoded, [] as [u8; 0]);
         Ok(())
     }
 }

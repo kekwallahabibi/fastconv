@@ -137,8 +137,38 @@ fn encode_modular_animation(
             frame.duration,
             is_last,
         )?;
+        // Charge the still-live frame buffer before growing `out` so the two
+        // allocations never exceed `config.max_working_bytes` together.
+        let frame_cap = frame_bytes.capacity();
+        let work_allowance =
+            config
+                .max_working_bytes
+                .checked_sub(frame_cap)
+                .ok_or(EncodeError::LimitExceeded(
+                    "frame buffer exceeds max_working_bytes",
+                ))?;
+        let needed_out = out
+            .total_bits()
+            .div_ceil(8)
+            .checked_add(frame_bytes.len())
+            .ok_or(EncodeError::SizeOverflow)?;
+        if out.capacity() > work_allowance || needed_out > work_allowance {
+            return Err(EncodeError::LimitExceeded(
+                "output buffer plus frame buffer exceeds max_working_bytes",
+            ));
+        }
+        out.set_max_bytes(config.max_output_bytes.min(work_allowance));
         out.append_aligned_bytes(&frame_bytes);
+        debug_assert!(
+            out.capacity().saturating_add(frame_cap) <= config.max_working_bytes,
+            "out capacity {} + frame capacity {} exceeded max_working_bytes {}",
+            out.capacity(),
+            frame_cap,
+            config.max_working_bytes
+        );
         out.check()?;
+        drop(frame_bytes);
+        out.set_max_bytes(config.max_output_bytes.min(config.max_working_bytes));
     }
     out.into_bytes()
 }
@@ -169,6 +199,7 @@ fn encode_vardct_animation(
             config,
             options,
             meta,
+            None,
             frame.duration,
             is_last,
             &mut out,

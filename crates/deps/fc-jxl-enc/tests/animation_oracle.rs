@@ -835,3 +835,56 @@ fn animation_rejects_invalid_inputs_and_enforces_cumulative_caps() -> Result<(),
     ));
     Ok(())
 }
+
+#[test]
+fn modular_animation_enforces_live_frame_plus_output_working_cap() -> Result<(), Box<dyn Error>> {
+    // 65 distinct pseudo-random 128x128 Gray8 noise frames with lossless Fastest
+    // and a 2 MiB working cap previously grew `out` to 2 MiB while `frame_bytes`
+    // (~18 KiB) remained live. It must now fail with LimitExceeded.
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let mut frame_bufs = Vec::with_capacity(65);
+    for _ in 0..65 {
+        let mut px = vec![0u8; 128 * 128];
+        for byte in &mut px {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = u8::try_from(state & 0xff).unwrap_or(0);
+        }
+        frame_bufs.push(px);
+    }
+    let frames: Vec<AnimationFrame<'_>> = frame_bufs
+        .iter()
+        .map(|px| AnimationFrame {
+            pixels: px.as_slice(),
+            duration: 10,
+        })
+        .collect();
+    let anim = AnimationParams {
+        tps_numerator: 1_000,
+        tps_denominator: 1,
+        num_loops: 0,
+    };
+    let cfg = EncodeConfig {
+        lossless: true,
+        distance: 0.0,
+        speed: Speed::Fastest,
+        num_threads: 1,
+        max_output_bytes: 4 * 1024 * 1024,
+        max_working_bytes: 2_097_152,
+    };
+    let encoded = encode_animation(&frames, 128, 128, PixelFormat::Gray8, &anim, &cfg)?;
+    assert!(encoded.len() <= cfg.max_working_bytes);
+
+    // When max_working_bytes fits the final output alone but cannot hold the
+    // output plus the still-live frame buffer, encoding must fail cleanly.
+    let tight_work = EncodeConfig {
+        max_working_bytes: encoded.len().saturating_add(100),
+        ..cfg
+    };
+    assert!(matches!(
+        encode_animation(&frames, 128, 128, PixelFormat::Gray8, &anim, &tight_work),
+        Err(EncodeError::LimitExceeded(_))
+    ));
+    Ok(())
+}
