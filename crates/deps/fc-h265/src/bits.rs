@@ -59,6 +59,24 @@ impl<'a> BitReader<'a> {
             .saturating_sub(self.bit_pos)
     }
 
+    /// Consumes `byte_alignment()` (§7.3.2.11): one `1` bit followed by zero
+    /// bits up to the next byte boundary, returning that byte offset.
+    #[cfg(feature = "decoder")]
+    pub(crate) fn read_byte_alignment(&mut self) -> Result<usize> {
+        if !self.read_flag()? {
+            return Err(Error::Invalid("alignment_bit_equal_to_one"));
+        }
+        let rem = self.bit_pos % 8;
+        if rem != 0 {
+            let pad = 8 - rem;
+            let bits = self.read_bits(u32::try_from(pad).unwrap_or(0))?;
+            if bits != 0 {
+                return Err(Error::Invalid("alignment_bit_equal_to_zero"));
+            }
+        }
+        Ok(self.bit_pos / 8)
+    }
+
     /// Reads one bit as a flag.
     pub(crate) fn read_flag(&mut self) -> Result<bool> {
         Ok(self.read_bits(1)? != 0)

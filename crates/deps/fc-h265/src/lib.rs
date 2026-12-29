@@ -6,9 +6,8 @@
 //! This crate covers only the parameter-set surface fastconv consumes —
 //! profile/tier/level, picture dimensions and conformance-window cropping,
 //! chroma format, bit depths, and the VUI colour description
-//! (`video_full_range_flag` / `matrix_coeffs`). Pixel decoding (CABAC, CTU,
-//! transforms, DPB) is deliberately out of scope and stays with the external
-//! pixel decoder.
+//! (`video_full_range_flag` / `matrix_coeffs`). Enabling the `decoder`
+//! feature adds the in-tree HEVC pixel decoder under [`dec`].
 //!
 //! All parsers are strict: every read is bounds-checked against the RBSP
 //! length and truncated or out-of-range fields are errors, never zero-padded
@@ -18,6 +17,8 @@
 
 use std::fmt;
 
+#[cfg(feature = "decoder")]
+pub mod dec;
 pub mod hvcc;
 pub mod nal;
 pub mod ps;
