@@ -1073,11 +1073,8 @@ fn decode_coding_unit(
     cqt_depth: u8,
 ) -> DecodeResult<()> {
     let cb_size = 1_usize << log2_cb_size;
-    let transquant_bypass = if pps.transquant_bypass_enabled {
-        cabac.decode_bin(&mut ctxs.models[ctx::CU_TRANSQUANT_BYPASS_FLAG])? != 0
-    } else {
-        false
-    };
+    let transquant_bypass = pps.transquant_bypass_enabled
+        && cabac.decode_bin(&mut ctxs.models[ctx::CU_TRANSQUANT_BYPASS_FLAG])? != 0;
 
     if sh.slice_type != SliceType::I {
         let left_skip = x0 > 0
@@ -1494,11 +1491,8 @@ fn decode_intra_cu(
             }
         }
     }
-    let is_nxn = if log2_cb_size == sps.log2_min_cb_size {
-        cabac.decode_bin(&mut ctxs.models[ctx::PART_MODE])? == 0
-    } else {
-        false
-    };
+    let is_nxn = log2_cb_size == sps.log2_min_cb_size
+        && cabac.decode_bin(&mut ctxs.models[ctx::PART_MODE])? == 0;
 
     let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
     let at_qg_boundary =

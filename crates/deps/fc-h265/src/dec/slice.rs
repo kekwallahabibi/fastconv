@@ -398,11 +398,7 @@ pub fn parse_slice_header(
 ) -> DecodeResult<SliceHeader> {
     let mut r = BitReader::new(rbsp);
     let first_slice = r.read_flag()?;
-    let no_output_of_prior_pics = if header.nal_unit_type.is_irap() {
-        r.read_flag()?
-    } else {
-        false
-    };
+    let no_output_of_prior_pics = header.nal_unit_type.is_irap() && r.read_flag()?;
     let pps_id = u8::try_from(r.read_ue_max(63)?)
         .map_err(|_| DecodeError::Invalid("slice pps_id overflow"))?;
 
@@ -668,11 +664,7 @@ pub fn parse_slice_header(
         if pps.chroma_qp_offset_list_enabled {
             sh.cu_chroma_qp_offset_enabled = r.read_flag()?;
         }
-        let deblock_override = if pps.deblocking_filter_override_enabled {
-            r.read_flag()?
-        } else {
-            false
-        };
+        let deblock_override = pps.deblocking_filter_override_enabled && r.read_flag()?;
         if deblock_override {
             sh.deblocking_filter_disabled = r.read_flag()?;
             if !sh.deblocking_filter_disabled {
