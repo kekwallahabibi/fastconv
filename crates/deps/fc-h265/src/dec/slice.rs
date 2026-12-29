@@ -957,10 +957,24 @@ pub struct RefPicSet {
 
 /// Derives the five RPS POC sets (§8.3.2, equations 8-5..8-12) and updates
 /// reference markings inside `dpb`.
+///
+/// For IDR pictures all prior references are marked unused/evicted and empty
+/// sets are returned. For BLA pictures (which carry `NoRaslOutputFlag == 1`),
+/// all prior references are cleared *before* resolving the signaled entries and
+/// are never re-marked, preserving §8.3.2 "no reference picture" entries
+/// without resurrecting pre-BLA pictures. Callers handling CRA pictures with
+/// `NoRaslOutputFlag == 1` must call [`Dpb::handle_irap_reset`] first.
 pub fn apply_rps(sh: &SliceHeader, sps: &Sps, dpb: &mut Dpb) -> RefPicSet {
     let mut rps = RefPicSet::default();
+    let is_bla = sh.nal_unit_type.is_bla();
     if sh.nal_unit_type.is_idr() {
+        dpb.mark_references(&[], &[]);
+        dpb.evict_unused();
         return rps;
+    }
+    if is_bla {
+        dpb.mark_references(&[], &[]);
+        dpb.evict_unused();
     }
     let poc = sh.poc;
     for &(delta, used) in &sh.st_rps.neg {
@@ -1000,6 +1014,9 @@ pub fn apply_rps(sh: &SliceHeader, sps: &Sps, dpb: &mut Dpb) -> RefPicSet {
         } else {
             rps.lt_foll.push(target);
         }
+    }
+    if is_bla {
+        return rps;
     }
     let mut st_keep = [0_i32; 16];
     let mut st_len = 0_usize;
@@ -1059,8 +1076,15 @@ pub fn build_ref_pic_lists(
     let mut temp_l0 = Vec::new();
     let mut temp_l1 = Vec::new();
     let num_curr = count_num_poc_total_curr(sh);
-    if num_curr == 0 {
-        return Err(DecodeError::Invalid("inter slice with empty Curr RPS"));
+    let rps_curr_count = rps
+        .st_curr_before
+        .len()
+        .saturating_add(rps.st_curr_after.len())
+        .saturating_add(rps.lt_curr.len());
+    if num_curr == 0 || rps_curr_count == 0 || rps_curr_count != num_curr {
+        return Err(DecodeError::Invalid(
+            "inter slice with empty or inconsistent Curr RPS",
+        ));
     }
 
     let lookup = |poc: i32, is_lt: bool| -> DecodeResult<RefPicListEntry> {
@@ -1079,6 +1103,7 @@ pub fn build_ref_pic_lists(
     let mod_l0_len = sh.ref_pic_list_mod_l0.as_ref().map_or(0, Vec::len);
     let min_l0 = target_l0.max(mod_l0_len);
     while temp_l0.len() < min_l0 {
+        let before = temp_l0.len();
         for &poc in &rps.st_curr_before {
             temp_l0.push(lookup(poc, false)?);
         }
@@ -1087,6 +1112,9 @@ pub fn build_ref_pic_lists(
         }
         for &poc in &rps.lt_curr {
             temp_l0.push(lookup(poc, true)?);
+        }
+        if temp_l0.len() == before {
+            return Err(DecodeError::Invalid("empty RefPicListTemp0 expansion"));
         }
     }
     let mut l0 = Vec::with_capacity(target_l0);
@@ -1109,6 +1137,7 @@ pub fn build_ref_pic_lists(
         let mod_l1_len = sh.ref_pic_list_mod_l1.as_ref().map_or(0, Vec::len);
         let min_l1 = target_l1.max(mod_l1_len);
         while temp_l1.len() < min_l1 {
+            let before = temp_l1.len();
             for &poc in &rps.st_curr_after {
                 temp_l1.push(lookup(poc, false)?);
             }
@@ -1117,6 +1146,9 @@ pub fn build_ref_pic_lists(
             }
             for &poc in &rps.lt_curr {
                 temp_l1.push(lookup(poc, true)?);
+            }
+            if temp_l1.len() == before {
+                return Err(DecodeError::Invalid("empty RefPicListTemp1 expansion"));
             }
         }
         if let Some(mods) = &sh.ref_pic_list_mod_l1 {
@@ -1155,35 +1187,66 @@ pub struct TileGrid {
 }
 
 impl TileGrid {
-    /// Derives the tile grid from `sps` and `pps` (§6.5.1).
+    /// Estimates the exact heap footprint in bytes of the boundary and CTB
+    /// mapping arrays for `sps` and `pps` (including when tiles are disabled).
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Invalid`] if explicit tile column/row widths do
-    /// not fit within the coded CTB grid, or [`DecodeError::Allocation`] /
-    /// [`DecodeError::Overflow`] on OOM / overflow.
+    /// Returns [`DecodeError::Invalid`] if the tile counts exceed the CTB grid
+    /// or [`DecodeError::Overflow`] on size overflow.
+    pub fn estimate_bytes(sps: &Sps, pps: &Pps) -> DecodeResult<usize> {
+        let (_, _, total_ctbs, num_cols, num_rows) = tile_grid_dims(sps, pps)?;
+        tile_grid_bytes(total_ctbs, num_cols, num_rows)
+    }
+
+    /// Exact heap footprint of this tile grid's allocated vectors in bytes.
+    #[must_use]
+    pub fn byte_footprint(&self) -> usize {
+        self.col_bd
+            .capacity()
+            .saturating_add(self.row_bd.capacity())
+            .saturating_add(self.rs_to_ts.capacity())
+            .saturating_add(self.ts_to_rs.capacity())
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(
+                self.tile_id_by_ts
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+    }
+
+    /// Derives the tile grid from `sps` and `pps` (§6.5.1) under
+    /// [`crate::dec::dpb::DEFAULT_MEMORY_BUDGET_BYTES`]. Callers sharing one
+    /// budget with decoded pictures should use [`Self::from_params_budgeted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::MemoryLimitExceeded`], [`DecodeError::Invalid`],
+    /// [`DecodeError::Allocation`], or [`DecodeError::Overflow`].
     pub fn from_params(sps: &Sps, pps: &Pps) -> DecodeResult<Self> {
-        let pic_w = usize::try_from(sps.pic_width_in_ctbs)
-            .map_err(|_| DecodeError::Overflow("pic_width_in_ctbs"))?;
-        let pic_h = usize::try_from(sps.pic_height_in_ctbs)
-            .map_err(|_| DecodeError::Overflow("pic_height_in_ctbs"))?;
-        let total_ctbs = pic_w
-            .checked_mul(pic_h)
-            .ok_or(DecodeError::Overflow("pic_size_in_ctbs"))?;
-        let num_cols = if pps.tiles_enabled {
-            usize::try_from(pps.num_tile_columns)
-                .map_err(|_| DecodeError::Overflow("num_tile_columns"))?
-        } else {
-            1
-        };
-        let num_rows = if pps.tiles_enabled {
-            usize::try_from(pps.num_tile_rows)
-                .map_err(|_| DecodeError::Overflow("num_tile_rows"))?
-        } else {
-            1
-        };
-        if num_cols == 0 || num_rows == 0 || num_cols > pic_w || num_rows > pic_h {
-            return Err(DecodeError::Invalid("tile count exceeds picture CTB grid"));
+        Self::from_params_budgeted(sps, pps, crate::dec::dpb::DEFAULT_MEMORY_BUDGET_BYTES)
+    }
+
+    /// Derives the tile grid from `sps` and `pps` (§6.5.1) after charging its
+    /// arrays (`col_bd`, `row_bd`, `rs_to_ts`, `ts_to_rs`, `tile_id_by_ts`)
+    /// against `remaining_budget` (R-MEM-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::MemoryLimitExceeded`] when `remaining_budget` is
+    /// zero or smaller than the grid's footprint, [`DecodeError::Invalid`] if
+    /// explicit tile dimensions do not fit within the CTB grid, or
+    /// [`DecodeError::Allocation`] / [`DecodeError::Overflow`] on OOM /
+    /// overflow.
+    pub fn from_params_budgeted(
+        sps: &Sps,
+        pps: &Pps,
+        remaining_budget: usize,
+    ) -> DecodeResult<Self> {
+        let (pic_w, pic_h, total_ctbs, num_cols, num_rows) = tile_grid_dims(sps, pps)?;
+        let required = tile_grid_bytes(total_ctbs, num_cols, num_rows)?;
+        if remaining_budget == 0 || required > remaining_budget {
+            return Err(DecodeError::MemoryLimitExceeded);
         }
         let col_bd =
             derive_tile_boundaries(pic_w, num_cols, pps.uniform_spacing, &pps.column_widths)?;
@@ -1210,7 +1273,7 @@ impl TileGrid {
                 tid += 1;
             }
         }
-        Ok(Self {
+        let grid = Self {
             num_cols,
             num_rows,
             pic_w_ctbs: pic_w,
@@ -1220,7 +1283,11 @@ impl TileGrid {
             rs_to_ts,
             ts_to_rs,
             tile_id_by_ts,
-        })
+        };
+        if grid.byte_footprint() > remaining_budget {
+            return Err(DecodeError::MemoryLimitExceeded);
+        }
+        Ok(grid)
     }
 
     /// Tile id owning raster-scan CTB address `ctb_rs`.
@@ -1229,6 +1296,53 @@ impl TileGrid {
         let &ts = self.rs_to_ts.get(ctb_rs)?;
         self.tile_id_by_ts.get(ts).copied()
     }
+}
+
+fn tile_grid_dims(sps: &Sps, pps: &Pps) -> DecodeResult<(usize, usize, usize, usize, usize)> {
+    let pic_w = usize::try_from(sps.pic_width_in_ctbs)
+        .map_err(|_| DecodeError::Overflow("pic_width_in_ctbs"))?;
+    let pic_h = usize::try_from(sps.pic_height_in_ctbs)
+        .map_err(|_| DecodeError::Overflow("pic_height_in_ctbs"))?;
+    let total_ctbs = pic_w
+        .checked_mul(pic_h)
+        .ok_or(DecodeError::Overflow("pic_size_in_ctbs"))?;
+    let num_cols = if pps.tiles_enabled {
+        usize::try_from(pps.num_tile_columns)
+            .map_err(|_| DecodeError::Overflow("num_tile_columns"))?
+    } else {
+        1
+    };
+    let num_rows = if pps.tiles_enabled {
+        usize::try_from(pps.num_tile_rows).map_err(|_| DecodeError::Overflow("num_tile_rows"))?
+    } else {
+        1
+    };
+    if num_cols == 0 || num_rows == 0 || num_cols > pic_w || num_rows > pic_h {
+        return Err(DecodeError::Invalid("tile count exceeds picture CTB grid"));
+    }
+    Ok((pic_w, pic_h, total_ctbs, num_cols, num_rows))
+}
+
+fn tile_grid_bytes(total_ctbs: usize, num_cols: usize, num_rows: usize) -> DecodeResult<usize> {
+    let per_ctb = size_of::<usize>()
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(size_of::<u32>()))
+        .ok_or(DecodeError::Overflow("tile map element bytes"))?;
+    let map_bytes = total_ctbs
+        .checked_mul(per_ctb)
+        .ok_or(DecodeError::Overflow("tile map bytes overflow"))?;
+    let col_bytes = num_cols
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<usize>()))
+        .ok_or(DecodeError::Overflow("tile col_bd bytes overflow"))?;
+    let row_bytes = num_rows
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(size_of::<usize>()))
+        .ok_or(DecodeError::Overflow("tile row_bd bytes overflow"))?;
+    map_bytes
+        .checked_add(col_bytes)
+        .and_then(|t| t.checked_add(row_bytes))
+        .ok_or(DecodeError::Overflow("tile grid total bytes overflow"))
 }
 
 fn derive_tile_boundaries(

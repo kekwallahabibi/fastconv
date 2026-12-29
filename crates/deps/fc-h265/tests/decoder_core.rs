@@ -424,3 +424,179 @@ fn long_term_msb_cycle_accumulates_across_absent_entry() -> DecodeResult<()> {
     assert_eq!(wrapped.lt_curr, vec![64]);
     Ok(())
 }
+
+#[test]
+fn deblock_info_has_requires_all_requested_bits() {
+    use fc_h265::dec::dpb::{DBF_HORIZ_TU_EDGE, DBF_VERT_TU_EDGE, DeblockInfo};
+    let mut info = DeblockInfo::default();
+    info.set(DBF_VERT_TU_EDGE);
+    assert!(info.has(DBF_VERT_TU_EDGE));
+    assert!(!info.has(DBF_VERT_TU_EDGE | DBF_HORIZ_TU_EDGE));
+    info.set(DBF_HORIZ_TU_EDGE);
+    assert!(info.has(DBF_VERT_TU_EDGE | DBF_HORIZ_TU_EDGE));
+}
+
+#[test]
+fn dpb_evicts_bumped_non_ref_before_rechecking_slot_limit() -> DecodeResult<()> {
+    let mut dpb = Dpb::new();
+    let mk = |poc: i32| Picture::try_new(16, 16, (0, 0, 0, 0), 1, 8, 8, 16, poc, None);
+    // max_num_reorder_pics = 2, max_dec_pic_buffering_minus1 = 2 (max_dpb = 3).
+    dpb.insert_and_bump(mk(8)?, true, 2, 2)?;
+    dpb.insert_and_bump(mk(10)?, false, 2, 2)?;
+    dpb.insert_and_bump(mk(16)?, true, 2, 2)?;
+    dpb.insert_and_bump(mk(12)?, true, 2, 2)?;
+    dpb.mark_references(&[12, 16], &[]);
+    dpb.evict_unused();
+    dpb.insert_and_bump(mk(13)?, false, 2, 2)?;
+    dpb.flush_all_pending();
+    let mut order = Vec::new();
+    while let Some(frame) = dpb.pop_frame() {
+        order.push(frame.poc);
+    }
+    assert_eq!(order, vec![8, 10, 12, 13, 16]);
+    Ok(())
+}
+
+#[test]
+fn dpb_charges_caller_retained_frames_and_budgeted_allocation() -> DecodeResult<()> {
+    let sps = Sps {
+        width: 16,
+        height: 16,
+        chroma_format_idc: 1,
+        sub_width_c: 2,
+        sub_height_c: 2,
+        bit_depth_luma: 8,
+        bit_depth_chroma: 8,
+        ctb_size: 16,
+        ..Sps::default()
+    };
+    let est = Picture::estimate_bytes(16, 16, 1, 16)?;
+    let mut dpb = Dpb::new();
+
+    // Zero budget and 1-byte-under budgets reject before allocating.
+    dpb.set_memory_budget_bytes(0);
+    assert_eq!(
+        dpb.allocate_picture_from_sps(&sps, 0, None).err(),
+        Some(DecodeError::MemoryLimitExceeded)
+    );
+    dpb.set_memory_budget_bytes(est - 1);
+    assert_eq!(
+        dpb.allocate_picture_from_sps(&sps, 0, None).err(),
+        Some(DecodeError::MemoryLimitExceeded)
+    );
+
+    // Exact-fit one-picture budget admits POC 0, emits it, and keeps charging
+    // while the caller retains the popped Frame.
+    dpb.set_memory_budget_bytes(est);
+    let pic0 = dpb.allocate_picture_from_sps(&sps, 0, Some(0))?;
+    dpb.insert_and_bump(pic0, false, 0, 4)?;
+    let held = dpb.pop_frame();
+    assert!(held.is_some());
+    assert!(dpb.slots().is_empty());
+    assert_eq!(dpb.retained_bytes(), est);
+    assert_eq!(
+        dpb.check_budget_for_new_picture(est),
+        Err(DecodeError::MemoryLimitExceeded)
+    );
+    assert_eq!(
+        dpb.allocate_picture_from_sps(&sps, 1, Some(30)).err(),
+        Some(DecodeError::MemoryLimitExceeded)
+    );
+    let pic1 = Picture::try_new(16, 16, (0, 0, 0, 0), 1, 8, 8, 16, 1, Some(30))?;
+    assert_eq!(
+        dpb.insert_and_bump(pic1, false, 0, 4),
+        Err(DecodeError::MemoryLimitExceeded)
+    );
+
+    // Dropping the caller-retained Frame releases the budget charge.
+    drop(held);
+    dpb.evict_unused();
+    assert_eq!(dpb.retained_bytes(), 0);
+    let pic1_ok = dpb.allocate_picture_from_sps(&sps, 1, Some(30))?;
+    dpb.insert_and_bump(pic1_ok, false, 0, 4)?;
+    assert_eq!(dpb.pop_frame().map(|f| f.poc), Some(1));
+    Ok(())
+}
+
+#[test]
+fn apply_rps_clears_prior_refs_for_idr_and_bla() -> DecodeResult<()> {
+    let sps = Sps {
+        log2_max_poc_lsb: 4,
+        ..Sps::default()
+    };
+    let mk = |poc: i32| Picture::try_new(16, 16, (0, 0, 0, 0), 1, 8, 8, 16, poc, None);
+
+    // IDR clears prior reference markings and returns empty RPS.
+    let mut dpb = Dpb::new();
+    dpb.insert_and_bump(mk(4)?, true, 4, 4)?;
+    let idr = fc_h265::dec::SliceHeader {
+        nal_unit_type: NalUnitType::IdrWRadl,
+        poc: 0,
+        ..fc_h265::dec::SliceHeader::default()
+    };
+    let rps = apply_rps(&idr, &sps, &mut dpb);
+    assert_eq!(rps, fc_h265::dec::RefPicSet::default());
+    assert!(dpb.find_by_poc(4).is_none());
+
+    // BLA clears prior references before resolving signaled entries and never
+    // restores a prior picture whose POC collides with a signaled entry.
+    let mut dpb = Dpb::new();
+    dpb.insert_and_bump(mk(4)?, true, 4, 4)?;
+    let mut bla = fc_h265::dec::SliceHeader {
+        nal_unit_type: NalUnitType::BlaWLp,
+        poc: 8,
+        ..fc_h265::dec::SliceHeader::default()
+    };
+    bla.st_rps.neg = vec![(-4, true)]; // POC 4 collides with pre-BLA picture
+    let rps = apply_rps(&bla, &sps, &mut dpb);
+    assert_eq!(rps.st_curr_before, vec![4]);
+    assert!(dpb.find_by_poc(4).is_none());
+    Ok(())
+}
+
+#[test]
+fn build_ref_pic_lists_rejects_inconsistent_rps_without_hanging() {
+    let dpb = Dpb::new();
+    let mut sh = fc_h265::dec::SliceHeader {
+        nal_unit_type: NalUnitType::TrailR,
+        slice_type: SliceType::P,
+        poc: 2,
+        num_ref_idx_l0_active: 1,
+        ..fc_h265::dec::SliceHeader::default()
+    };
+    sh.st_rps.neg = vec![(-2, true)];
+    let empty_rps = fc_h265::dec::RefPicSet::default();
+    assert!(matches!(
+        build_ref_pic_lists(&sh, &empty_rps, &dpb),
+        Err(DecodeError::Invalid(_))
+    ));
+}
+
+#[test]
+fn tile_grid_enforces_shared_budget_even_without_tiles() -> DecodeResult<()> {
+    let sps = Sps {
+        pic_width_in_ctbs: 5,
+        pic_height_in_ctbs: 4,
+        pic_size_in_ctbs: 20,
+        ..Sps::default()
+    };
+    let pps = Pps {
+        tiles_enabled: false,
+        ..Pps::default()
+    };
+    let est = TileGrid::estimate_bytes(&sps, &pps)?;
+    assert!(est > 0);
+    assert!(matches!(
+        TileGrid::from_params_budgeted(&sps, &pps, 0),
+        Err(DecodeError::MemoryLimitExceeded)
+    ));
+    assert!(matches!(
+        TileGrid::from_params_budgeted(&sps, &pps, est - 1),
+        Err(DecodeError::MemoryLimitExceeded)
+    ));
+    let grid = TileGrid::from_params_budgeted(&sps, &pps, est)?;
+    assert_eq!(grid.byte_footprint(), est);
+    assert_eq!(grid.num_cols, 1);
+    assert_eq!(grid.num_rows, 1);
+    Ok(())
+}

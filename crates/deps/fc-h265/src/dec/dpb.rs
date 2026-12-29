@@ -7,7 +7,7 @@
 //! prediction (TMVP/merge/AMVP) and loop filtering (deblocking/SAO).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::dec::{DecodeError, DecodeResult};
 use crate::ps::Sps;
@@ -134,7 +134,7 @@ impl DeblockInfo {
     /// Returns whether all bits in `mask` are set.
     #[must_use]
     pub const fn has(self, mask: u8) -> bool {
-        self.flags & mask != 0
+        (self.flags & mask) == mask
     }
 
     /// Sets the bits in `mask`.
@@ -283,6 +283,12 @@ impl Picture {
     /// Allocates a new picture for `sps` using checked arithmetic and fallible
     /// reservations.
     ///
+    /// This constructor does **not** check a memory budget on its own. Callers
+    /// sharing a budget (including [`TileGrid`](crate::dec::TileGrid) maps)
+    /// must preflight [`Self::estimate_bytes`] against
+    /// [`Dpb::check_budget_for_new_picture`] before calling this, or use
+    /// [`Dpb::allocate_picture_from_sps`].
+    ///
     /// # Errors
     ///
     /// Returns [`DecodeError::Unsupported`] for non-4:2:0/non-8/10-bit formats,
@@ -332,6 +338,9 @@ impl Picture {
     }
 
     /// Allocates a new picture from explicit geometry using fallible reserves.
+    ///
+    /// This constructor does **not** enforce a memory budget on its own; see
+    /// [`Self::try_new_from_sps`] and [`Dpb::allocate_picture_from_sps`].
     ///
     /// # Errors
     ///
@@ -520,6 +529,9 @@ pub struct Dpb {
     slots: Vec<DpbSlot>,
     /// FIFO queue of frames ready to be returned by `pop_frame`.
     output_queue: VecDeque<Frame>,
+    /// Weak handles to every picture inserted into this DPB so caller-retained
+    /// `Frame`s remain charged against `memory_budget_bytes` until dropped.
+    tracked: Vec<Weak<Picture>>,
     /// Peak byte budget spanning every simultaneously retained picture.
     memory_budget_bytes: usize,
 }
@@ -537,6 +549,7 @@ impl Dpb {
         Self {
             slots: Vec::new(),
             output_queue: VecDeque::new(),
+            tracked: Vec::new(),
             memory_budget_bytes: DEFAULT_MEMORY_BUDGET_BYTES,
         }
     }
@@ -552,22 +565,43 @@ impl Dpb {
         self.memory_budget_bytes
     }
 
-    /// Total bytes retained by pictures currently held in the DPB (both
-    /// reference slots and unpopped frames waiting in `output_queue`).
+    /// Total bytes retained by all still-live pictures managed by this DPB
+    /// (reference slots, unpopped `output_queue` frames, and caller-retained
+    /// `Frame` handles).
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
-        let mut total: usize = self
-            .slots
+        self.tracked
             .iter()
-            .map(|s| s.pic.byte_footprint())
-            .fold(0, usize::saturating_add);
-        for frame in &self.output_queue {
-            let ptr = Arc::as_ptr(&frame.picture);
-            if !self.slots.iter().any(|s| Arc::as_ptr(&s.pic) == ptr) {
-                total = total.saturating_add(frame.picture.byte_footprint());
-            }
-        }
-        total
+            .filter_map(Weak::upgrade)
+            .map(|pic| pic.byte_footprint())
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Preflights `sps` against [`Self::memory_budget_bytes`], allocates the
+    /// picture fallibly, and re-checks the actual allocated capacity before
+    /// returning it (R-MEM-01).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::MemoryLimitExceeded`] when the budget cannot
+    /// accommodate the new picture (including zero budget), or any geometry /
+    /// allocation error from [`Picture::try_new_from_sps`].
+    pub fn allocate_picture_from_sps(
+        &self,
+        sps: &Sps,
+        poc: i32,
+        pts: Option<i64>,
+    ) -> DecodeResult<Picture> {
+        let width = usize::try_from(sps.width).map_err(|_| DecodeError::Overflow("sps width"))?;
+        let height =
+            usize::try_from(sps.height).map_err(|_| DecodeError::Overflow("sps height"))?;
+        let ctb_size =
+            usize::try_from(sps.ctb_size).map_err(|_| DecodeError::Overflow("ctb_size"))?;
+        let est = Picture::estimate_bytes(width, height, sps.chroma_format_idc, ctb_size)?;
+        self.check_budget_for_new_picture(est)?;
+        let pic = Picture::try_new_from_sps(sps, poc, pts)?;
+        self.check_budget_for_new_picture(pic.byte_footprint())?;
+        Ok(pic)
     }
 
     /// All currently held DPB slots.
@@ -608,10 +642,11 @@ impl Dpb {
     }
 
     /// Removes all pictures that are neither marked for reference nor awaiting
-    /// output.
+    /// output, and drops expired weak tracking entries.
     pub fn evict_unused(&mut self) {
         self.slots
             .retain(|s| s.ref_status != RefStatus::Unused || (s.pic.output_flag && !s.outputted));
+        self.prune_released();
     }
 
     /// Clears all reference markings (e.g. on an IDR / BLA / CRA with
@@ -620,6 +655,7 @@ impl Dpb {
     pub fn handle_irap_reset(&mut self, no_output_of_prior_pics: bool) {
         if no_output_of_prior_pics {
             self.slots.clear();
+            self.prune_released();
         } else {
             self.flush_all_pending();
             for slot in &mut self.slots {
@@ -672,9 +708,14 @@ impl Dpb {
     /// `is_reference`), then bumps ready frames into the output queue
     /// according to `max_num_reorder_pics` and `max_dec_pic_buffering_minus1`.
     ///
+    /// Enforces [`Self::memory_budget_bytes`] against all live tracked
+    /// pictures before mutating DPB state.
+    ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Allocation`] if the DPB vector cannot grow.
+    /// Returns [`DecodeError::MemoryLimitExceeded`] when inserting `pic`
+    /// would exceed the budget, or [`DecodeError::Allocation`] if internal
+    /// tracking vectors cannot grow.
     pub fn insert_and_bump(
         &mut self,
         pic: Picture,
@@ -682,19 +723,26 @@ impl Dpb {
         max_num_reorder_pics: usize,
         max_dec_pic_buffering_minus1: usize,
     ) -> DecodeResult<()> {
-        let slot = DpbSlot {
-            pic: Arc::new(pic),
+        self.prune_released();
+        self.check_budget_for_new_picture(pic.byte_footprint())?;
+        self.slots
+            .try_reserve(1)
+            .map_err(|_| DecodeError::Allocation("DPB picture list"))?;
+        self.tracked
+            .try_reserve(1)
+            .map_err(|_| DecodeError::Allocation("DPB weak tracker"))?;
+
+        let arc = Arc::new(pic);
+        self.tracked.push(Arc::downgrade(&arc));
+        self.slots.push(DpbSlot {
+            pic: arc,
             ref_status: if is_reference {
                 RefStatus::ShortTerm
             } else {
                 RefStatus::Unused
             },
             outputted: false,
-        };
-        self.slots
-            .try_reserve(1)
-            .map_err(|_| DecodeError::Allocation("DPB picture list"))?;
-        self.slots.push(slot);
+        });
 
         let max_dpb = max_dec_pic_buffering_minus1
             .saturating_add(1)
@@ -703,6 +751,9 @@ impl Dpb {
             if !self.bump_lowest_poc() {
                 break;
             }
+            // Evict newly outputted non-reference pictures before re-checking
+            // the slot limit so later pictures are not bumped prematurely.
+            self.evict_unused();
         }
         self.evict_unused();
         Ok(())
@@ -715,15 +766,22 @@ impl Dpb {
         self.evict_unused();
     }
 
-    /// Clears all state (pictures and output queue).
+    /// Clears all DPB slots and queued output frames. Still-live
+    /// caller-retained frames remain tracked so resetting cannot bypass the
+    /// configured memory budget.
     pub fn reset(&mut self) {
         self.slots.clear();
         self.output_queue.clear();
+        self.prune_released();
     }
 
     /// Pops the next ready output frame, if any.
     pub fn pop_frame(&mut self) -> Option<Frame> {
         self.output_queue.pop_front()
+    }
+
+    fn prune_released(&mut self) {
+        self.tracked.retain(|w| w.strong_count() > 0);
     }
 
     /// Moves the single unoutput picture with the lowest POC to the output
