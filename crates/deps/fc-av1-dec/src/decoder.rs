@@ -229,6 +229,25 @@ impl CoreDecoder {
             .saturating_add(grain_bytes))
     }
 
+    fn finalize_grain_extra_bytes(
+        planes: &[Vec<u16>; 3],
+        ref_frame: &DecodedFrame,
+        grain_bytes: u64,
+        refresh_frame_flags: u8,
+    ) -> u64 {
+        // When refresh_frame_flags == 0, ref_frame_arc is not yet in self.refs
+        // (so retained_bytes() omits it) while both ref_frame_arc and its
+        // out_frame clone coexist during film-grain synthesis.
+        let ref_live = if refresh_frame_flags == 0 {
+            ref_frame.allocated_bytes().saturating_mul(2)
+        } else {
+            ref_frame.allocated_bytes()
+        };
+        Self::planes_capacity_bytes(planes)
+            .saturating_add(ref_live)
+            .saturating_add(grain_bytes)
+    }
+
     fn check_budget(&self, extra_bytes: u64) -> Result<()> {
         let live = self.retained_bytes();
         let projected = live
@@ -959,11 +978,12 @@ impl CoreDecoder {
                     seq.subsampling_y,
                     seq.mono_chrome,
                 )?;
-                self.check_budget(
-                    Self::planes_capacity_bytes(&planes)
-                        .saturating_add(ref_frame_arc.allocated_bytes())
-                        .saturating_add(grain_bytes),
-                )?;
+                self.check_budget(Self::finalize_grain_extra_bytes(
+                    &planes,
+                    &ref_frame_arc,
+                    grain_bytes,
+                    hdr.refresh_frame_flags,
+                ))?;
                 let mut out_frame = ref_frame_arc.try_clone()?;
                 apply_film_grain(
                     &mut planes,
@@ -1056,6 +1076,31 @@ mod tests {
             .saturating_add(64 * 64 * 2)
             .saturating_add(grain_working_bytes(64, 64, 1, 1, true)?);
         assert_eq!(mono_extra, mono_expected);
+
+        // When refresh_frame_flags == 0, both the unretained ref_frame_arc and
+        // its out_frame clone must be charged against the shared budget.
+        let mut p0 = Vec::new();
+        p0.try_reserve_exact(64 * 64)
+            .map_err(|_| Error::OutOfMemory)?;
+        let planes = [p0, Vec::new(), Vec::new()];
+        let planes_bytes = CoreDecoder::planes_capacity_bytes(&planes);
+        let grain_b = grain_working_bytes(64, 64, 1, 1, true)?;
+        let unretained_extra =
+            CoreDecoder::finalize_grain_extra_bytes(&planes, &mono_frame, grain_b, 0);
+        let retained_extra =
+            CoreDecoder::finalize_grain_extra_bytes(&planes, &mono_frame, grain_b, 1);
+        assert_eq!(
+            unretained_extra,
+            planes_bytes + mono_frame.allocated_bytes().saturating_mul(2) + grain_b
+        );
+        assert_eq!(
+            retained_extra,
+            planes_bytes + mono_frame.allocated_bytes() + grain_b
+        );
+        assert_eq!(
+            unretained_extra - retained_extra,
+            mono_frame.allocated_bytes()
+        );
         Ok(())
     }
 }
