@@ -1245,12 +1245,11 @@ pub const WORKING_FIXED_OVERHEAD_BYTES: usize = 64 * 1024;
 /// over 4096 slots) plus Huffman equivalents.
 pub const WORKING_PER_CONTEXT_OVERHEAD_BYTES: usize = 48 * 1024;
 
-fn check_working_budget(
+pub(crate) fn modular_working_bytes(
     width: usize,
     height: usize,
     format: PixelFormat,
-    max_working_bytes: usize,
-) -> Result<()> {
+) -> Result<usize> {
     let pixels = width.checked_mul(height).ok_or(EncodeError::SizeOverflow)?;
     let samples = pixels
         .checked_mul(format.channels())
@@ -1272,11 +1271,20 @@ fn check_working_budget(
                 .ok_or(EncodeError::SizeOverflow)?,
         )
         .ok_or(EncodeError::SizeOverflow)?;
-    let working = samples
+    samples
         .checked_mul(per_sample)
         .ok_or(EncodeError::SizeOverflow)?
         .checked_add(overhead)
-        .ok_or(EncodeError::SizeOverflow)?;
+        .ok_or(EncodeError::SizeOverflow)
+}
+
+fn check_working_budget(
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    max_working_bytes: usize,
+) -> Result<()> {
+    let working = modular_working_bytes(width, height, format)?;
     if working > max_working_bytes {
         return Err(EncodeError::LimitExceeded(
             "modular working buffers exceed max_working_bytes",

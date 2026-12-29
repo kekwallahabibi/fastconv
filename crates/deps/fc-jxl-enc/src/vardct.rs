@@ -264,12 +264,11 @@ impl VardctOptions {
     }
 }
 
-pub(crate) fn check_vardct_working_budget(
+pub(crate) fn vardct_working_bytes(
     width: usize,
     height: usize,
     format: PixelFormat,
-    max_working_bytes: usize,
-) -> Result<()> {
+) -> Result<usize> {
     let blocks_w = width.div_ceil(8);
     let blocks_h = height.div_ceil(8);
     let num_blocks = blocks_w
@@ -313,7 +312,16 @@ pub(crate) fn check_vardct_working_budget(
         .checked_add(alpha_bytes)
         .and_then(|n| n.checked_add(maps_and_dc))
         .ok_or(EncodeError::SizeOverflow)?;
-    if peak_dct.max(peak_maps) > max_working_bytes {
+    Ok(peak_dct.max(peak_maps))
+}
+
+pub(crate) fn check_vardct_working_budget(
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    max_working_bytes: usize,
+) -> Result<()> {
+    if vardct_working_bytes(width, height, format)? > max_working_bytes {
         return Err(EncodeError::LimitExceeded(
             "VarDCT working buffers exceed max_working_bytes",
         ));

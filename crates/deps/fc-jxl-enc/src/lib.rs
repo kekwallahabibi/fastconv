@@ -38,7 +38,9 @@ pub mod toc;
 pub mod vardct;
 pub mod vardct_math;
 
-pub use animation::{AnimationFrame, AnimationParams, encode_animation};
+pub use animation::{
+    AnimationFrame, AnimationParams, animation_min_working_bytes, encode_animation,
+};
 pub use api::{EncodeConfig, PixelFormat, Speed, distance_from_quality, validate_image_input};
 pub use error::{EncodeError, Result};
 pub use modular::{

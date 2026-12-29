@@ -25,6 +25,7 @@ use fc_jxl_dec::api::{
 use fc_jxl_enc::{
     AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
     EncodeConfig as JxlEncodeConfig, PixelFormat as JxlEncPixelFormat, Speed as JxlSpeed,
+    animation_min_working_bytes as jxl_animation_min_working_bytes,
     api::DEFAULT_MAX_WORKING_BYTES as JXL_MAX_WORKING_BYTES,
     distance_from_quality as jxl_distance_from_quality, encode_animation as jxl_encode_animation,
 };
@@ -3529,9 +3530,11 @@ where
     // they share one scratch ceiling derived from the validated ResourceBudget.
     let scratch_cap = resource_budget.max_scratch_bytes().get();
     let effective_budget = decoded_budget.min(scratch_cap).min(max_inflight_bytes);
+    let lossless = quality.get() == 100;
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut durations: Vec<u32> = Vec::new();
     let mut dimensions: Option<(u32, u32, u8)> = None;
+    let mut encoder_headroom = 0_u64;
     let mut pixel_cap_bytes = 0_u64;
     {
         let mut push = |info: AnimFrameInfo, pixels: &[u8]| -> Result<(), PipelineError> {
@@ -3575,6 +3578,21 @@ where
                             format!("unsupported JXL pixel layout: {} channels", info.channels),
                         ));
                     }
+                    let layout = if info.channels == 4 {
+                        JxlEncPixelFormat::Rgba8
+                    } else {
+                        JxlEncPixelFormat::Rgb8
+                    };
+                    let min_work = jxl_animation_min_working_bytes(
+                        info.width as usize,
+                        info.height as usize,
+                        layout,
+                        lossless,
+                    )
+                    .map_err(|err| {
+                        encode_error(path, format!("JXL animation working-size error: {err}"))
+                    })?;
+                    encoder_headroom = u64::try_from(min_work).unwrap_or(u64::MAX);
                     dimensions = Some(dims);
                 }
             }
@@ -3595,9 +3613,10 @@ where
                 .ok_or_else(|| encode_error(path, "JXL animation buffer size overflow"))?;
             let pending_est =
                 jxl_vec_cap_bytes(path, next_len, std::mem::size_of::<JxlEncoderFrame<'_>>())?;
-            // Reserve at least one raw frame of encoder headroom while buffering
-            // so streams that cannot fit in the shared cap fail early.
-            let base_est = jxl_checked_sum3(path, next_pixel_est, pending_est, frame_bytes)?;
+            // Reserve the chosen mode's real preflight working-memory need
+            // while buffering so streams without enough encoder headroom fail
+            // during admission rather than after buffering every frame.
+            let base_est = jxl_checked_sum3(path, next_pixel_est, pending_est, encoder_headroom)?;
             let dur_cap_bytes =
                 jxl_vec_cap_bytes(path, durations.capacity(), std::mem::size_of::<u32>())?;
             let frames_cap_bytes = jxl_reserve_slot(
@@ -3625,7 +3644,8 @@ where
             let next_pixel_actual = pixel_cap_bytes
                 .checked_add(copy_cap)
                 .ok_or_else(|| encode_error(path, "JXL animation buffer size overflow"))?;
-            let base_actual = jxl_checked_sum3(path, next_pixel_actual, pending_est, frame_bytes)?;
+            let base_actual =
+                jxl_checked_sum3(path, next_pixel_actual, pending_est, encoder_headroom)?;
             if jxl_checked_sum3(path, base_actual, frames_cap_bytes, dur_cap_bytes)?
                 > effective_budget
             {
@@ -3644,8 +3664,6 @@ where
     }
     let (width, height, channels) =
         dimensions.ok_or_else(|| encode_error(path, "JXL animation source produced no frames"))?;
-    let single_frame_bytes = byte_len(width, height, usize::from(channels))?;
-    let single_frame_u64 = u64::try_from(single_frame_bytes).unwrap_or(u64::MAX);
     let frames_cap_bytes =
         jxl_vec_cap_bytes(path, frames.capacity(), std::mem::size_of::<Vec<u8>>())?;
     let durations_cap_bytes =
@@ -3657,7 +3675,7 @@ where
         frames.len(),
         std::mem::size_of::<JxlEncoderFrame<'_>>(),
     )?;
-    if jxl_checked_sum3(path, base_retained, pending_est, single_frame_u64)? > effective_budget {
+    if jxl_checked_sum3(path, base_retained, pending_est, encoder_headroom)? > effective_budget {
         return Err(encode_error(
             path,
             "JXL animation leaves insufficient scratch memory for the encoder",
@@ -3689,7 +3707,7 @@ where
     })?;
     let remaining_for_encoder =
         JXL_MAX_WORKING_BYTES.min(usize::try_from(remaining_scratch).unwrap_or(usize::MAX));
-    if remaining_for_encoder < single_frame_bytes {
+    if u64::try_from(remaining_for_encoder).unwrap_or(u64::MAX) < encoder_headroom {
         return Err(encode_error(
             path,
             "JXL animation leaves insufficient scratch memory for the encoder",
@@ -3717,7 +3735,6 @@ where
         1,
         animation_worker_limit_for_frame(resource_budget, width, height),
     );
-    let lossless = quality.get() == 100;
     let config = JxlEncodeConfig {
         distance: if lossless {
             0.0
@@ -6611,6 +6628,61 @@ mod tests {
         assert!(
             tiny_admitted < 50,
             "outer Vec capacities must bound tiny-frame buffering (admitted {tiny_admitted})"
+        );
+
+        fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        Ok(())
+    }
+
+    #[cfg(feature = "img-jxl")]
+    #[test]
+    fn jxl_animation_reserves_mode_preflight_headroom_during_admission() -> Result<(), PipelineError>
+    {
+        let dir = temp_anim_dir("jxl-mode-headroom")?;
+        let path = dir.join("mode.jxl");
+        let file = create_rw(&path).map_err(|source| io_error(&path, source))?;
+        let quality = VideoQuality::new(100).map_err(|_| encode_error(&path, "quality"))?;
+        let observer = NoopObserver;
+        // Budget allows real encoder preflight + ~20 KiB, so a 64x64 RGB stream
+        // (12 KiB/frame) must reject during admission before buffering 10 frames.
+        let min_work = jxl_animation_min_working_bytes(64, 64, JxlEncPixelFormat::Rgb8, true)
+            .map_err(|err| encode_error(&path, err.to_string()))?;
+        let mode_budget = ResourceBudget::desktop_default()
+            .with_max_scratch_bytes(
+                u64::try_from(min_work)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(20_000),
+            )
+            .map_err(|err| encode_error(&path, err.to_string()))?;
+        let mode_pixels = solid_frame(64, 64, 3, [20, 40, 60, 255]);
+        let mut mode_admitted = 0usize;
+        let mode_overrun = encode_animation_stream_bounded(
+            VideoContainerFormat::Jxl,
+            quality,
+            1,
+            AnimationLoop::Infinite,
+            &file,
+            u64::MAX,
+            1,
+            u64::MAX,
+            1,
+            &mode_budget,
+            &observer,
+            |sink| {
+                for _ in 0..10 {
+                    sink(anim_info(64, 64, 100_000, 3), &mode_pixels)?;
+                    mode_admitted += 1;
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            mode_overrun,
+            Err(PipelineError::EncodeFailed { .. })
+        ));
+        assert!(
+            mode_admitted <= 2,
+            "mode working-memory headroom must reject early (admitted {mode_admitted})"
         );
 
         fs::remove_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
