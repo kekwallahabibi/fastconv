@@ -1,6 +1,6 @@
 //! Streaming decode and encode of animated AVIF (`avis`) image sequences.
 //!
-//! The decoder keeps one `rav1d` context for the colour track and, when the
+//! The decoder keeps one `fc-av1-dec` context for the colour track and, when the
 //! file carries an `auxl` alpha track, a second one for alpha. All conversion
 //! scratch lives in one reusable buffer set, so a long animation does not
 //! allocate a fresh RGB image per frame. The encoder uses one `fc-av1-enc` context
@@ -17,6 +17,12 @@ use std::path::Path;
 use fastconv_domain::VideoCodec;
 #[cfg(feature = "img-avif-enc")]
 use fastconv_domain::{AnimationLoop, ResourceBudget, VideoQuality};
+#[cfg(feature = "img-avif-dec")]
+use fc_av1_dec::managed::{
+    ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
+    MatrixCoefficients as Rav1dMatrix, PixelLayout, Planes as Rav1dPlanes,
+    Settings as Rav1dSettings,
+};
 #[cfg(feature = "img-avif-enc")]
 use fc_av1_enc::color::{
     ColorDescription, ColorPrimaries, MatrixCoefficients, PixelRange, TransferCharacteristics,
@@ -33,12 +39,6 @@ use fc_yuv::{
     yuv422_to_rgb, yuv444_to_rgb,
 };
 use fc_yuv::{YuvRange as SimdRange, YuvStandardMatrix};
-#[cfg(feature = "img-avif-dec")]
-use rav1d_safe::src::managed::{
-    ColorRange as Rav1dRange, Decoder as Rav1dDecoder, Frame as Rav1dFrame,
-    MatrixCoefficients as Rav1dMatrix, PixelLayout, Planes as Rav1dPlanes,
-    Settings as Rav1dSettings,
-};
 
 use crate::PipelineError;
 #[cfg(feature = "img-avif-dec")]
@@ -101,11 +101,11 @@ fn parse_config() -> fc_avif_parse::DecodeConfig {
 
 #[cfg(feature = "img-avif-dec")]
 fn decoder_settings() -> Rav1dSettings {
-    let mut settings = Rav1dSettings::default();
-    settings.threads = 1;
-    settings.max_frame_delay = 1;
-    settings.frame_size_limit = 128 * 1024 * 1024;
-    settings
+    Rav1dSettings {
+        threads: 1,
+        max_frame_delay: 1,
+        frame_size_limit: 128 * 1024 * 1024,
+    }
 }
 
 /// Lightweight metadata scan. No AV1 frame is decoded: only the box table and
@@ -257,8 +257,8 @@ enum ColorConversion {
 fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversion, PipelineError> {
     let path = Path::new("avif-decoder");
     if matrix == Rav1dMatrix::Identity {
-        // CICP 0 requires full range and unsampled chroma; rav1d's strict mode
-        // rejects subsampled identity streams. A limited-range identity signal
+        // CICP 0 requires full range and unsampled chroma; the decoder rejects
+        // subsampled identity streams. A limited-range identity signal
         // has no defined GBR expansion, so reject it instead of guessing.
         if range != Rav1dRange::Full {
             return Err(decode_error(
@@ -315,7 +315,7 @@ fn downshift(value: u16, bit_depth: u8) -> u8 {
 /// dimensions and ignoring the decoder's coded padding.
 #[cfg(feature = "img-avif-dec")]
 fn fill_plane8(
-    src: &rav1d_safe::src::managed::PlaneView8<'_>,
+    src: &fc_av1_dec::managed::PlaneView8<'_>,
     width: usize,
     rows: usize,
     stride: usize,
@@ -332,7 +332,7 @@ fn fill_plane8(
 /// Copies a decoded 10/12-bit plane into strided 8-bit scratch.
 #[cfg(feature = "img-avif-dec")]
 fn fill_plane16(
-    src: &rav1d_safe::src::managed::PlaneView16<'_>,
+    src: &fc_av1_dec::managed::PlaneView16<'_>,
     width: usize,
     rows: usize,
     stride: usize,

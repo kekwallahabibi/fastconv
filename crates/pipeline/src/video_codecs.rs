@@ -29,14 +29,14 @@ use fastconv_domain::{VideoCodec, VideoQuality};
     reason = "rate-control helper is used only by feature-gated video tests"
 )]
 use fastconv_domain::{VideoEncodeMode, VideoRateControl};
+#[cfg(feature = "video-cpu-av1-dec")]
+use fc_av1_dec::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h264-dec")]
 use fc_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
 #[cfg(feature = "video-cpu-vp9-dec")]
 use fc_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 use fc_yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
-#[cfg(feature = "video-cpu-av1-dec")]
-use rav1d_safe::src::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h265-dec")]
 use rusty_h265::Decoder as HevcDecoder;
 
@@ -623,7 +623,7 @@ fn hevc_picture_duration(
 )]
 #[cfg(all(test, feature = "video-cpu-av1-dec"))]
 fn av1_frame(
-    frame: &rav1d_safe::src::managed::Frame,
+    frame: &fc_av1_dec::managed::Frame,
     pts_us: i64,
     duration_us: u64,
     path: &Path,
@@ -986,9 +986,8 @@ pub(crate) fn decode_video_track(
         }
         #[cfg(feature = "video-cpu-av1-dec")]
         VideoCodec::Av1 => {
-            // `Av1Decoder::new()` uses rav1d-safe's default settings, which are
-            // `Strictness::Strict` since 0.6 (0.5 defaulted to lenient). Keep it:
-            // every decode/flush error below is propagated, never concealed.
+            // `Av1Decoder::new()` uses strict decoding: every decode/flush
+            // error below is propagated, never concealed.
             let mut decoder =
                 Av1Decoder::new().map_err(|err| decode_error(path, format!("{err}")))?;
             let mut frames = Vec::with_capacity(ordered.len());
@@ -1341,7 +1340,7 @@ mod streaming {
     #[cfg(feature = "video-cpu-av1-dec")]
     fn emit_av1_depth8<F>(
         path: &Path,
-        planes: &rav1d_safe::src::managed::Planes8<'_>,
+        planes: &fc_av1_dec::managed::Planes8<'_>,
         info: DecodedFrameInfo,
         width: usize,
         height: usize,
@@ -1413,7 +1412,7 @@ mod streaming {
     #[cfg(feature = "video-cpu-av1-dec")]
     fn emit_av1_depth16<F>(
         path: &Path,
-        planes: &rav1d_safe::src::managed::Planes16<'_>,
+        planes: &fc_av1_dec::managed::Planes16<'_>,
         shift: u8,
         info: DecodedFrameInfo,
         width: usize,
@@ -1490,10 +1489,10 @@ mod streaming {
     /// no matrix description at all.
     #[cfg(feature = "video-cpu-av1-dec")]
     pub(super) fn av1_color(
-        matrix: rav1d_safe::src::managed::MatrixCoefficients,
+        matrix: fc_av1_dec::managed::MatrixCoefficients,
         range: YuvRange,
     ) -> YuvColor {
-        use rav1d_safe::src::managed::MatrixCoefficients as Mc;
+        use fc_av1_dec::managed::MatrixCoefficients as Mc;
         match matrix {
             Mc::BT709 => YuvColor::specified(YuvMatrix::Bt709, range),
             Mc::BT2020NCL => YuvColor::specified(YuvMatrix::Bt2020, range),
@@ -1507,7 +1506,7 @@ mod streaming {
     #[cfg(feature = "video-cpu-av1-dec")]
     fn emit_av1_frame<F>(
         path: &Path,
-        frame: &rav1d_safe::src::managed::Frame,
+        frame: &fc_av1_dec::managed::Frame,
         pts_us: i64,
         duration_us: u64,
         on_frame: &mut F,
@@ -1536,8 +1535,8 @@ mod streaming {
         }
         let infos = frame.color_info();
         let range = match infos.color_range {
-            rav1d_safe::src::managed::ColorRange::Full => YuvRange::Full,
-            rav1d_safe::src::managed::ColorRange::Limited => YuvRange::Limited,
+            fc_av1_dec::managed::ColorRange::Full => YuvRange::Full,
+            fc_av1_dec::managed::ColorRange::Limited => YuvRange::Limited,
         };
         let color = av1_color(infos.matrix_coefficients, range);
         let info = DecodedFrameInfo {
@@ -3988,7 +3987,7 @@ mod tests {
     #[cfg(feature = "video-cpu-av1-dec")]
     #[test]
     fn av1_color_preserves_range_when_matrix_is_unspecified() {
-        use rav1d_safe::src::managed::MatrixCoefficients as Mc;
+        use fc_av1_dec::managed::MatrixCoefficients as Mc;
         for matrix in [Mc::Unspecified, Mc::Reserved] {
             assert_eq!(
                 streaming::av1_color(matrix, YuvRange::Full),

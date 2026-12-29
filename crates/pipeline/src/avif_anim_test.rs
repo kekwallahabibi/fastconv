@@ -11,8 +11,8 @@ use std::fs::File;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 
+use fc_av1_dec::managed::{ColorRange as Rav1dRange, MatrixCoefficients as Rav1dMatrix};
 use fc_yuv::{YuvRange as SimdRange, YuvStandardMatrix};
-use rav1d_safe::src::managed::{ColorRange as Rav1dRange, MatrixCoefficients as Rav1dMatrix};
 
 #[test]
 fn mobile_4k_animation_threads_cap_only_mobile_4k_frames() {

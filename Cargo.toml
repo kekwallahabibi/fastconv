@@ -38,6 +38,7 @@ members = [
     "crates/deps/fc-jxl-enc",
     "crates/deps/fc-h264",
     "crates/deps/fc-vp9",
+    "crates/deps/fc-av1-dec",
     "xtask",
 ]
 
@@ -64,6 +65,7 @@ fc-resize = { path = "crates/deps/fc-resize" }
 fc-jpeg-dec = { path = "crates/deps/fc-jpeg-dec" }
 fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 fc-yuv = { path = "crates/deps/fc-yuv" }
+fc-av1-dec = { path = "crates/deps/fc-av1-dec" }
 fc-alac = { path = "crates/deps/fc-alac" }
 fc-jxl-dec = { path = "crates/deps/fc-jxl-dec" }
 fc-jxl-enc = { path = "crates/deps/fc-jxl-enc" }
@@ -87,7 +89,6 @@ fc-deflate = { path = "crates/deps/fc-deflate" }
 fc-opus = { path = "crates/deps/fc-opus" }
 fc-resample = { path = "crates/deps/fc-resample" }
 # Pure-Rust video codecs for native transcoding (no C/FFI, AGPL-compatible licenses).
-rav1d-safe = "0.6.0"
 rusty_h265 = "0.8.0"
 # Direct AVIF pipeline: fc-avif-mux (workspace) writes ISOBMFF boxes and
 # fc-av1-enc (workspace) encodes AV1 frames without NASM.
@@ -122,6 +123,8 @@ opt-level = "s"
 opt-level = 3
 [profile.release-mobile.package.fc-yuv]
 opt-level = 3
+[profile.release-mobile.package.fc-av1-dec]
+opt-level = 3
 [profile.release-mobile.package.fc-jpeg-dec]
 opt-level = 3
 [profile.release-mobile.package.fc-jpeg-enc]
@@ -141,8 +144,6 @@ opt-level = 3
 [profile.release-mobile.package.zlib-rs]
 opt-level = 3
 [profile.release-mobile.package.fc-webp]
-opt-level = 3
-[profile.release-mobile.package.rav1d-safe]
 opt-level = 3
 [profile.release-mobile.package.fc-av1-enc]
 opt-level = 3
@@ -268,9 +269,6 @@ opt-level = 3
 [profile.dev.package.fc-tiff]
 opt-level = 3
 
-[profile.dev.package.rav1d-safe]
-opt-level = 3
-
 
 
 
@@ -288,6 +286,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-yuv]
+opt-level = 3
+
+[profile.dev.package.fc-av1-dec]
 opt-level = 3
 
 [profile.dev.package.fc-lzw]

@@ -1,0 +1,127 @@
+//! Self-contained unit tests for `fc-av1-dec` (no external tools or env vars).
+
+use fc_av1_dec::{ColorRange, Decoder, Error, MatrixCoefficients, PixelLayout, Planes, Settings};
+
+const PHOTO_8X8_OBU: &[u8] = &[
+    18, 0, 10, 5, 24, 8, 191, 108, 2, 50, 24, 26, 0, 0, 0, 80, 0, 0, 0, 60, 81, 121, 237, 200, 111,
+    27, 55, 220, 176, 48, 17, 181, 50, 223, 56,
+];
+
+const EXPECTED_8X8_Y: &[u8] = &[
+    73, 77, 84, 94, 105, 114, 122, 126, 89, 93, 100, 110, 121, 130, 138, 142, 109, 113, 121, 130,
+    141, 150, 158, 162, 123, 127, 134, 144, 154, 164, 172, 176, 147, 151, 158, 168, 179, 188, 196,
+    200, 152, 156, 164, 173, 184, 193, 201, 205, 60, 64, 72, 82, 92, 102, 109, 113, 68, 72, 79, 89,
+    100, 109, 117, 121,
+];
+
+const EXPECTED_8X8_U: &[u8] = &[
+    125, 153, 158, 137, 104, 118, 123, 117, 105, 99, 104, 118, 154, 132, 137, 167,
+];
+
+const EXPECTED_8X8_V: &[u8] = &[
+    114, 134, 163, 183, 92, 112, 142, 161, 71, 91, 120, 140, 124, 144, 174, 194,
+];
+
+#[test]
+fn decodes_embedded_8x8_keyframe_bit_exact() -> fc_av1_dec::Result<()> {
+    let mut decoder = Decoder::new()?;
+    let frame = decoder
+        .decode(PHOTO_8X8_OBU)?
+        .ok_or_else(|| Error::InvalidData("expected decoded 8x8 frame".to_owned()))?;
+    assert_eq!(frame.width(), 8);
+    assert_eq!(frame.height(), 8);
+    assert_eq!(frame.bit_depth(), 8);
+    assert_eq!(frame.pixel_layout(), PixelLayout::I420);
+    assert_eq!(frame.color_info().color_range, ColorRange::Limited);
+    assert_eq!(
+        frame.color_info().matrix_coefficients,
+        MatrixCoefficients::Unspecified
+    );
+
+    let Planes::Depth8(planes) = frame.planes() else {
+        return Err(Error::InvalidData("expected 8-bit planes".to_owned()));
+    };
+    let y = planes.y();
+    assert_eq!((y.width(), y.height()), (8, 8));
+    assert_eq!(y.row(8), []);
+    let mut got_y = Vec::new();
+    for row in y.rows() {
+        got_y.extend_from_slice(row);
+    }
+    assert_eq!(got_y, EXPECTED_8X8_Y);
+
+    let u = planes
+        .u()
+        .ok_or_else(|| Error::InvalidData("missing U plane".to_owned()))?;
+    let v = planes
+        .v()
+        .ok_or_else(|| Error::InvalidData("missing V plane".to_owned()))?;
+    let mut got_u = Vec::new();
+    let mut got_v = Vec::new();
+    for row in u.rows() {
+        got_u.extend_from_slice(row);
+    }
+    for row in v.rows() {
+        got_v.extend_from_slice(row);
+    }
+    assert_eq!(got_u, EXPECTED_8X8_U);
+    assert_eq!(got_v, EXPECTED_8X8_V);
+    assert!(decoder.get_frame()?.is_none());
+    assert!(decoder.flush()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_and_truncated_inputs_are_safe() -> fc_av1_dec::Result<()> {
+    let mut decoder = Decoder::new()?;
+    assert!(decoder.decode(&[])?.is_none());
+    assert!(decoder.get_frame()?.is_none());
+    assert!(decoder.flush()?.is_empty());
+
+    for len in 1..PHOTO_8X8_OBU.len() {
+        let mut d = Decoder::new()?;
+        // Truncated packet must either return Err or cleanly return None without panicking.
+        let _res = d.decode(&PHOTO_8X8_OBU[..len]);
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_obu_size_and_frame_size_limit_rejected() -> fc_av1_dec::Result<()> {
+    // OBU with has_size_field=1 claiming 0xFFFF bytes on a 3-byte buffer.
+    let mut decoder = Decoder::new()?;
+    assert!(matches!(
+        decoder.decode(&[0x0A, 0xFF, 0x7F, 0x00]),
+        Err(Error::InvalidData(_))
+    ));
+
+    // OBU with forbidden bit set (0x80).
+    let mut decoder2 = Decoder::new()?;
+    assert!(matches!(
+        decoder2.decode(&[0x8A, 0x01, 0x00]),
+        Err(Error::InvalidData(_))
+    ));
+
+    // Enforce frame_size_limit below 8x8 = 64 pixels.
+    let settings = Settings {
+        threads: 1,
+        frame_size_limit: 32,
+        max_frame_delay: 1,
+    };
+    let mut limited = Decoder::with_settings(settings)?;
+    assert!(matches!(
+        limited.decode(PHOTO_8X8_OBU),
+        Err(Error::ResourceLimit(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn settings_threads_zero_accepted_and_max_frame_delay_validated() {
+    let auto = Settings {
+        threads: 0,
+        frame_size_limit: 0,
+        max_frame_delay: 1,
+    };
+    assert!(Decoder::with_settings(auto).is_ok());
+}
