@@ -257,9 +257,188 @@ fn skip_sub_layer_hrd(
     Ok(())
 }
 
+/// Quantization scaling lists (§7.3.4, §7.4.5), stored in raster order
+/// `[y * width + x]` (4×4 = 16 coeffs, 8×8/16×16/32×32 = 64 coeffs with DC
+/// coefficients for 16×16 and 32×32).
+#[cfg(feature = "decoder")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalingLists {
+    /// `ScalingList[0][matrixId][0..16]` (4×4, matrixId 0..=5).
+    pub list_4x4: [[u8; 16]; 6],
+    /// `ScalingList[1][matrixId][0..64]` (8×8, matrixId 0..=5, raster `[y*8+x]`).
+    pub list_8x8: [[u8; 64]; 6],
+    /// `ScalingList[2][matrixId][0..64]` (16×16, matrixId 0..=5, raster `[y*8+x]`).
+    pub list_16x16: [[u8; 64]; 6],
+    /// `ScalingList[3][slot][0..64]` (32×32, slot 0 = intra Y / matrixId 0,
+    /// slot 1 = inter Y / matrixId 3, raster `[y*8+x]`).
+    pub list_32x32: [[u8; 64]; 2],
+    /// `scaling_list_dc_coef_minus8[0][matrixId] + 8` (16×16, matrixId 0..=5).
+    pub dc_16x16: [u8; 6],
+    /// `scaling_list_dc_coef_minus8[1][slot] + 8` (32×32, slot 0 = intra, 1 = inter).
+    pub dc_32x32: [u8; 2],
+}
+
+#[cfg(feature = "decoder")]
+impl Default for ScalingLists {
+    fn default() -> Self {
+        use crate::dec::tables::{DEFAULT_SCALING_8X8_INTER, DEFAULT_SCALING_8X8_INTRA};
+        Self {
+            list_4x4: [[16; 16]; 6],
+            list_8x8: [
+                DEFAULT_SCALING_8X8_INTRA,
+                DEFAULT_SCALING_8X8_INTRA,
+                DEFAULT_SCALING_8X8_INTRA,
+                DEFAULT_SCALING_8X8_INTER,
+                DEFAULT_SCALING_8X8_INTER,
+                DEFAULT_SCALING_8X8_INTER,
+            ],
+            list_16x16: [
+                DEFAULT_SCALING_8X8_INTRA,
+                DEFAULT_SCALING_8X8_INTRA,
+                DEFAULT_SCALING_8X8_INTRA,
+                DEFAULT_SCALING_8X8_INTER,
+                DEFAULT_SCALING_8X8_INTER,
+                DEFAULT_SCALING_8X8_INTER,
+            ],
+            list_32x32: [DEFAULT_SCALING_8X8_INTRA, DEFAULT_SCALING_8X8_INTER],
+            dc_16x16: [16; 6],
+            dc_32x32: [16; 2],
+        }
+    }
+}
+
+/// Parses `scaling_list_data()` (§7.3.4) and populates raster-ordered
+/// [`ScalingLists`] using §7.4.5 default/prediction rules.
+#[cfg(feature = "decoder")]
+fn parse_scaling_list_data(r: &mut BitReader<'_>) -> Result<ScalingLists> {
+    let mut sl = ScalingLists::default();
+    for size_id in 0..4_usize {
+        let step = if size_id == 3 { 3 } else { 1 };
+        let coef_num = 64_usize.min(1_usize << (4 + (size_id << 1)));
+        let mut matrix_id = 0_usize;
+        while matrix_id < 6 {
+            let slot = if size_id == 3 {
+                matrix_id / 3
+            } else {
+                matrix_id
+            };
+            if r.read_flag()? {
+                read_explicit_scaling_list(r, &mut sl, size_id, slot, coef_num)?;
+            } else {
+                let delta = r.read_ue_max(5)? as usize;
+                if delta * step > matrix_id {
+                    return Err(Error::Invalid("scaling_list_pred_matrix_id_delta"));
+                }
+                if delta == 0 {
+                    apply_default_scaling_list(&mut sl, size_id, slot, matrix_id < 3);
+                } else {
+                    let ref_matrix = matrix_id - delta * step;
+                    let ref_slot = if size_id == 3 {
+                        ref_matrix / 3
+                    } else {
+                        ref_matrix
+                    };
+                    copy_scaling_list_slot(&mut sl, size_id, slot, ref_slot);
+                }
+            }
+            matrix_id += step;
+        }
+    }
+    Ok(sl)
+}
+
+#[cfg(feature = "decoder")]
+fn read_explicit_scaling_list(
+    r: &mut BitReader<'_>,
+    sl: &mut ScalingLists,
+    size_id: usize,
+    slot: usize,
+    coef_num: usize,
+) -> Result<()> {
+    use crate::dec::tables::{SCAN_DIAG_4X4, SCAN_DIAG_8X8};
+    // Explicit coefficients in upright-diagonal scan order.
+    let mut next_coef: i32 = 8;
+    if size_id > 1 {
+        let dc = r.read_se()?;
+        if !(-7..=247).contains(&dc) {
+            return Err(Error::Invalid("scaling_list_dc_coef_minus8"));
+        }
+        let dc_val = u8::try_from(dc + 8).map_err(|_| Error::Invalid("scaling_list_dc_coef"))?;
+        next_coef = i32::from(dc_val);
+        if size_id == 2 {
+            sl.dc_16x16[slot] = dc_val;
+        } else {
+            sl.dc_32x32[slot] = dc_val;
+        }
+    }
+    for i in 0..coef_num {
+        let delta = r.read_se()?;
+        if !(-128..=127).contains(&delta) {
+            return Err(Error::Invalid("scaling_list_delta_coef"));
+        }
+        next_coef = (next_coef + delta + 256) & 0xFF;
+        if next_coef == 0 {
+            return Err(Error::Invalid("scaling_list_coef"));
+        }
+        let val = u8::try_from(next_coef).map_err(|_| Error::Invalid("scaling_list_coef"))?;
+        if size_id == 0 {
+            let (x, y) = SCAN_DIAG_4X4[i];
+            sl.list_4x4[slot][usize::from(y) * 4 + usize::from(x)] = val;
+        } else {
+            let (x, y) = SCAN_DIAG_8X8[i];
+            let idx = usize::from(y) * 8 + usize::from(x);
+            match size_id {
+                1 => sl.list_8x8[slot][idx] = val,
+                2 => sl.list_16x16[slot][idx] = val,
+                _ => sl.list_32x32[slot][idx] = val,
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "decoder")]
+fn apply_default_scaling_list(sl: &mut ScalingLists, size_id: usize, slot: usize, is_intra: bool) {
+    use crate::dec::tables::{DEFAULT_SCALING_8X8_INTER, DEFAULT_SCALING_8X8_INTRA};
+    let table = if is_intra {
+        DEFAULT_SCALING_8X8_INTRA
+    } else {
+        DEFAULT_SCALING_8X8_INTER
+    };
+    match size_id {
+        0 => sl.list_4x4[slot] = [16; 16],
+        1 => sl.list_8x8[slot] = table,
+        2 => {
+            sl.list_16x16[slot] = table;
+            sl.dc_16x16[slot] = 16;
+        }
+        _ => {
+            sl.list_32x32[slot] = table;
+            sl.dc_32x32[slot] = 16;
+        }
+    }
+}
+
+#[cfg(feature = "decoder")]
+fn copy_scaling_list_slot(sl: &mut ScalingLists, size_id: usize, dst: usize, src: usize) {
+    match size_id {
+        0 => sl.list_4x4[dst] = sl.list_4x4[src],
+        1 => sl.list_8x8[dst] = sl.list_8x8[src],
+        2 => {
+            sl.list_16x16[dst] = sl.list_16x16[src];
+            sl.dc_16x16[dst] = sl.dc_16x16[src];
+        }
+        _ => {
+            sl.list_32x32[dst] = sl.list_32x32[src];
+            sl.dc_32x32[dst] = sl.dc_32x32[src];
+        }
+    }
+}
+
 /// Walk of `scaling_list_data()` (§7.3.4). The coefficient values belong to
 /// the pixel decoder; only the syntax positions matter here, including the
 /// spec ranges that make malformed lists invalid.
+#[cfg(not(feature = "decoder"))]
 fn skip_scaling_list_data(r: &mut BitReader<'_>) -> Result<()> {
     for size_id in 0..4_u32 {
         let step = if size_id == 3 { 3 } else { 1 };
@@ -761,6 +940,8 @@ pub struct Sps {
     pub max_transform_hierarchy_depth_inter: u8,
     pub max_transform_hierarchy_depth_intra: u8,
     pub scaling_list_enabled: bool,
+    #[cfg(feature = "decoder")]
+    pub scaling_lists: Option<ScalingLists>,
     pub amp_enabled: bool,
     pub sao_enabled: bool,
     pub pcm_enabled: bool,
@@ -883,7 +1064,14 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         .map_err(|_| Error::Invalid("max transform depth overflow"))?;
     s.scaling_list_enabled = r.read_flag()?;
     if s.scaling_list_enabled && r.read_flag()? {
-        skip_scaling_list_data(&mut r)?;
+        #[cfg(feature = "decoder")]
+        {
+            s.scaling_lists = Some(parse_scaling_list_data(&mut r)?);
+        }
+        #[cfg(not(feature = "decoder"))]
+        {
+            skip_scaling_list_data(&mut r)?;
+        }
     }
     s.amp_enabled = r.read_flag()?;
     s.sao_enabled = r.read_flag()?;
@@ -1034,6 +1222,8 @@ pub struct Pps {
     pub deblocking_filter_disabled: bool,
     pub beta_offset_div2: i32,
     pub tc_offset_div2: i32,
+    #[cfg(feature = "decoder")]
+    pub scaling_lists: Option<ScalingLists>,
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level: u8,
     pub slice_segment_header_extension_present: bool,
@@ -1151,7 +1341,14 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
         }
     }
     if r.read_flag()? {
-        skip_scaling_list_data(&mut r)?;
+        #[cfg(feature = "decoder")]
+        {
+            p.scaling_lists = Some(parse_scaling_list_data(&mut r)?);
+        }
+        #[cfg(not(feature = "decoder"))]
+        {
+            skip_scaling_list_data(&mut r)?;
+        }
     }
     p.lists_modification_present = r.read_flag()?;
     p.log2_parallel_merge_level = u8::try_from(r.read_ue_max(4)? + 2)
